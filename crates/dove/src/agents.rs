@@ -771,6 +771,9 @@ pub struct AgentSession {
     work: SessionWork,
     /// The Flock flow it runs and its run, once the backend names it.
     flow: Option<FlowView>,
+    /// The flow it was given (at start or by the chip since); `None`: the
+    /// one the project resolves to.
+    flow_choice: Option<FlowChoice>,
     /// Guard firings, in the order they first fired; a firing sent again
     /// (its pause answered) replaces itself.
     guards: Vec<GuardFiring>,
@@ -824,6 +827,7 @@ impl AgentSession {
         this.auto_resume = dove_agents::native::agent_dir().map(|dir| AutoResumed::new(&dir));
         // `None` runs the flow the project resolves to (flow-design.md §2.4);
         // the chat's chip switches it later with `Command::SetFlow`.
+        this.flow_choice = flow.clone();
         let options = StartOptions { cwd, model: None, resume, flow };
         // Flock can look at dove itself: its `screenshot` tool captures the
         // window or a pane; `debug` drives the Debug panel's debugger, its
@@ -926,6 +930,7 @@ impl AgentSession {
             pending_rewind: None,
             work: SessionWork::default(),
             flow: None,
+            flow_choice: None,
             guards: Vec::new(),
             resumes_itself: false,
             resume_asked: false,
@@ -1447,10 +1452,16 @@ impl AgentSession {
         self.flow.as_ref()
     }
 
+    /// The flow it was given; `None`: the one the project resolves to.
+    pub fn flow_choice(&self) -> Option<&FlowChoice> {
+        self.flow_choice.as_ref()
+    }
+
     /// Run the task on `flow` from its next prompt, keeping the history
     /// (the task's ⋯ › Flow). The backend answers with the new snapshot, or
     /// a notice while a turn runs.
     pub fn set_flow(&mut self, flow: FlowChoice, cx: &mut Context<Self>) {
+        self.flow_choice = Some(flow.clone());
         self.send_core(Command::SetFlow { flow });
         self.flush(cx);
     }

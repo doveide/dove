@@ -1,17 +1,24 @@
 //! Settings › Agents › Tasks at once: a new task whose prompt would make
 //! more tasks work at once than the setting allows waits in Working, its
 //! prompt held here, and starts when one of the working tasks finishes,
-//! oldest first.
+//! oldest first. The held tasks are kept on disk as they change, so a quit
+//! or a crash doesn't lose them: each comes back waiting, in its order,
+//! when its project opens again.
 
-use std::time::Duration;
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
-use dove_agents::Attachment;
+use dove_agents::{AgentInfo, Attachment, FlowChoice};
 use gpui_kit::*;
+use serde::{Deserialize, Serialize};
 
 use super::ids;
 use crate::{
     agents::{AgentSession, AgentStore},
     settings::store,
+    tasks::Permission,
 };
 
 /// How often waiting tasks look for a free place.
@@ -21,15 +28,159 @@ struct Queued {
     session: WeakEntity<AgentSession>,
     prompt: String,
     attachments: Vec<Attachment>,
+    /// What brings it back after a quit; `None` for a flow's Test run,
+    /// which isn't kept.
+    kept: Option<Kept>,
 }
 
 #[derive(Default)]
 struct Waiting {
     list: Vec<Queued>,
     poll: Option<Task<()>>,
+    /// Held tasks an earlier dove kept, not back yet: each comes back
+    /// when its project opens.
+    saved: Vec<Kept>,
+    /// `saved` was read from disk.
+    loaded: bool,
+    /// Projects that opened, whose saved tasks come back once agents can
+    /// start.
+    wanted: Vec<PathBuf>,
+    restoring: Option<Task<()>>,
 }
 
 impl Global for Waiting {}
+
+/// A held task as it is kept across a quit: enough to start it again.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Kept {
+    /// The project it belongs to.
+    project: PathBuf,
+    /// Where it works: the project's folder, or its task worktree (on a
+    /// branch of its own).
+    cwd: PathBuf,
+    prompt: String,
+    #[serde(default)]
+    attachments: Vec<PathBuf>,
+    #[serde(default)]
+    always_allow: bool,
+    /// `provider/id`.
+    #[serde(default)]
+    model: Option<String>,
+    /// `None`: the flow the project resolves to.
+    #[serde(default)]
+    flow: Option<KeptFlow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+enum KeptFlow {
+    Builtin,
+    Saved { id: String },
+    File { path: PathBuf },
+}
+
+impl KeptFlow {
+    /// `None` for a Test run, which isn't kept.
+    fn of(flow: &FlowChoice) -> Option<Self> {
+        match flow {
+            FlowChoice::Builtin => Some(KeptFlow::Builtin),
+            FlowChoice::Saved(id) => Some(KeptFlow::Saved { id: id.to_string() }),
+            FlowChoice::File(path) => Some(KeptFlow::File { path: path.clone() }),
+            FlowChoice::TestRun { .. } => None,
+        }
+    }
+
+    fn choice(&self) -> FlowChoice {
+        match self {
+            KeptFlow::Builtin => FlowChoice::Builtin,
+            KeptFlow::Saved { id } => FlowChoice::Saved(id.as_str().into()),
+            KeptFlow::File { path } => FlowChoice::File(path.clone()),
+        }
+    }
+}
+
+/// Where the held tasks are kept; none in tests, which never touch dove's
+/// data.
+fn file() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    Some(dove_home::data_local_dir().unwrap_or_else(std::env::temp_dir).join("dove").join("waiting-tasks.json"))
+}
+
+/// The tasks kept in `path`, oldest first; none when there is no file or
+/// it can't be read.
+fn read(path: &Path) -> Vec<Kept> {
+    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
+    serde_json::from_str(&text).unwrap_or_else(|error| {
+        log::warn!("can't read the waiting tasks in {}: {error}", path.display());
+        Vec::new()
+    })
+}
+
+/// Keep `tasks` in `path`; with none, the file goes.
+fn write(path: &Path, tasks: &[Kept]) -> anyhow::Result<()> {
+    if tasks.is_empty() {
+        return match std::fs::remove_file(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        };
+    }
+    crate::settings::write_json(path, &tasks)
+}
+
+/// Read what an earlier dove kept, once.
+fn load(cx: &mut App) {
+    let waiting = cx.default_global::<Waiting>();
+    if !std::mem::replace(&mut waiting.loaded, true) {
+        waiting.saved = file().map(|path| read(&path)).unwrap_or_default();
+    }
+}
+
+/// Every held task as it is kept: those not back yet, then those waiting
+/// now, each in its order.
+fn kept(cx: &App) -> Vec<Kept> {
+    let Some(waiting) = cx.try_global::<Waiting>() else { return Vec::new() };
+    let now = waiting.list.iter().filter(|queued| queued.session.upgrade().is_some()).filter_map(|queued| queued.kept.clone());
+    waiting.saved.iter().cloned().chain(now).collect()
+}
+
+/// Keep the held tasks on disk as they are now.
+fn save(cx: &mut App) {
+    load(cx);
+    let Some(path) = file() else { return };
+    if let Err(error) = write(&path, &kept(cx)) {
+        log::warn!("can't keep the waiting tasks: {error:#}");
+    }
+}
+
+/// What brings `session` back after a quit, holding `prompt`. Its project:
+/// `project` when known, else the open project it works in.
+fn kept_of(session: &Entity<AgentSession>, prompt: &str, attachments: &[Attachment], project: Option<PathBuf>, cx: &App) -> Option<Kept> {
+    let s = session.read(cx);
+    let flow = match s.flow_choice() {
+        Some(flow) => Some(KeptFlow::of(flow)?),
+        None => None,
+    };
+    let cwd = s.cwd().to_path_buf();
+    let project = project.unwrap_or_else(|| {
+        crate::projects::open_roots(cx)
+            .into_iter()
+            .filter(|root| crate::tasks::in_project(root)(&cwd))
+            .max_by_key(|root| root.as_os_str().len())
+            .unwrap_or_else(|| cwd.clone())
+    });
+    Some(Kept {
+        project,
+        cwd,
+        prompt: prompt.to_owned(),
+        attachments: attachments.iter().map(|attachment| attachment.path.clone()).collect(),
+        always_allow: crate::tasks::permission(session, cx) == Permission::AlwaysAllow,
+        model: s.models().0.as_deref().map(str::to_owned),
+        flow,
+    })
+}
 
 /// How many tasks may work at once.
 pub fn limit() -> usize {
@@ -56,8 +207,14 @@ pub fn prompt_or_wait(session: &Entity<AgentSession>, prompt: String, attachment
         session.update(cx, |session, cx| session.prompt(prompt, attachments, cx));
         return;
     }
+    hold(session, prompt, attachments, None, cx);
+}
+
+/// Hold `session` with `prompt` at the end of the wait.
+fn hold(session: &Entity<AgentSession>, prompt: String, attachments: Vec<Attachment>, project: Option<PathBuf>, cx: &mut App) {
+    let kept = kept_of(session, &prompt, &attachments, project, cx);
     let queue = cx.default_global::<Waiting>();
-    queue.list.push(Queued { session: session.downgrade(), prompt, attachments });
+    queue.list.push(Queued { session: session.downgrade(), prompt, attachments, kept });
     if queue.poll.is_none() {
         let poll = cx.spawn(async move |cx| {
             loop {
@@ -70,6 +227,7 @@ pub fn prompt_or_wait(session: &Entity<AgentSession>, prompt: String, attachment
         });
         cx.default_global::<Waiting>().poll = Some(poll);
     }
+    save(cx);
     cx.refresh_windows();
 }
 
@@ -85,12 +243,78 @@ fn drain(cx: &mut App) -> bool {
             return false;
         }
         let next = cx.default_global::<Waiting>().list.remove(0);
+        save(cx);
         if let Some(session) = next.session.upgrade() {
             crate::tasks::budget::hold_new(&session, cx);
             session.update(cx, |session, cx| session.prompt(next.prompt, next.attachments, cx));
             cx.refresh_windows();
         }
     }
+}
+
+/// The project at `root` opened: the tasks an earlier dove kept waiting
+/// for it come back, waiting again in their order, once agents can start.
+pub fn restore(root: &Path, cx: &mut App) {
+    load(cx);
+    let waiting = cx.default_global::<Waiting>();
+    if !waiting.saved.iter().any(|kept| dove_os::paths::same_path(&kept.project, root)) {
+        return;
+    }
+    waiting.wanted.push(root.to_path_buf());
+    if !bring_back(cx) && cx.default_global::<Waiting>().restoring.is_none() {
+        let restoring = cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor().timer(POLL).await;
+                if cx.update(bring_back) {
+                    break;
+                }
+            }
+        });
+        cx.default_global::<Waiting>().restoring = Some(restoring);
+    }
+}
+
+/// `saved` split into the tasks of the projects `wanted` and the others,
+/// each in its order.
+fn split_wanted(saved: Vec<Kept>, wanted: &[PathBuf]) -> (Vec<Kept>, Vec<Kept>) {
+    saved.into_iter().partition(|kept| wanted.iter().any(|root| dove_os::paths::same_path(root, &kept.project)))
+}
+
+/// Start again the saved tasks of the projects that opened, each held:
+/// `false` while agents can't start yet.
+fn bring_back(cx: &mut App) -> bool {
+    let Some(info) = AgentStore::read_global(cx).startable().cloned() else { return false };
+    let waiting = cx.default_global::<Waiting>();
+    let wanted = std::mem::take(&mut waiting.wanted);
+    let (now, later) = split_wanted(std::mem::take(&mut waiting.saved), &wanted);
+    waiting.saved = later;
+    waiting.restoring = None;
+    for kept in now {
+        start_kept(&info, kept, cx);
+    }
+    true
+}
+
+/// Start `kept`'s task as it was, holding its prompt. Its worktree gone, it
+/// works in its project's folder.
+fn start_kept(info: &AgentInfo, kept: Kept, cx: &mut App) {
+    let cwd = if kept.cwd.is_dir() { kept.cwd } else { kept.project.clone() };
+    let flow = kept.flow.as_ref().map(KeptFlow::choice);
+    let session = AgentStore::global(cx).update(cx, |store, cx| match flow {
+        Some(flow) => store.start_with_flow(info, cwd, flow, cx),
+        None => store.start(info, cwd, cx),
+    });
+    crate::tasks::set_permission(&session, if kept.always_allow { Permission::AlwaysAllow } else { Permission::Ask }, cx);
+    if let Some(model) = kept.model {
+        session.update(cx, |session, cx| session.set_model(model.into(), cx));
+    }
+    let attachments = kept.attachments.into_iter().map(Attachment::from_path).collect();
+    hold(&session, kept.prompt, attachments, Some(kept.project), cx);
+}
+
+/// The tasks waiting for a free slot, in their order.
+pub fn held_sessions(cx: &App) -> Vec<Entity<AgentSession>> {
+    cx.try_global::<Waiting>().map(|waiting| waiting.list.iter().filter_map(|queued| queued.session.upgrade()).collect()).unwrap_or_default()
 }
 
 /// The prompt `session` waits to start with, while it waits.
@@ -107,6 +331,7 @@ pub fn forget(session: EntityId, cx: &mut App) {
         return;
     }
     cx.default_global::<Waiting>().list.retain(|queued| queued.session.entity_id() != session);
+    save(cx);
     cx.refresh_windows();
 }
 
@@ -165,7 +390,7 @@ mod tests {
         let cx = gpui_test::TestAppContext::single();
         cx.update(|cx| {
             let session = cx.new(|_| crate::agents::tests::session());
-            let queued = Queued { session: session.downgrade(), prompt: "fix the gutter".into(), attachments: Vec::new() };
+            let queued = Queued { session: session.downgrade(), prompt: "fix the gutter".into(), attachments: Vec::new(), kept: None };
             cx.default_global::<Waiting>().list.push(queued);
             assert_eq!(waiting_prompt(&session, cx).as_deref(), Some("fix the gutter"));
             session.update(cx, |session, cx| session.cancel(cx));
@@ -182,7 +407,7 @@ mod tests {
             crate::agents::tests::install_store(cx);
             let (held_one, other) = (cx.new(|_| crate::agents::tests::session()), cx.new(|_| crate::agents::tests::session()));
             assert_eq!(held(&held_one, cx), None, "a task that started waits for nothing");
-            let queued = Queued { session: held_one.downgrade(), prompt: "fix the gutter\nin the diff".into(), attachments: Vec::new() };
+            let queued = Queued { session: held_one.downgrade(), prompt: "fix the gutter\nin the diff".into(), attachments: Vec::new(), kept: None };
             cx.default_global::<Waiting>().list.push(queued);
             let shown = held(&held_one, cx).expect("it waits");
             assert_eq!(shown.prompt, "fix the gutter\nin the diff");
@@ -191,6 +416,67 @@ mod tests {
             assert_eq!(held(&other, cx), None);
             assert_eq!(waiting_count(cx, |_| true), 1);
             assert_eq!(waiting_count(cx, |_| false), 0);
+        });
+    }
+
+    fn kept(project: &str, cwd: &str, prompt: &str, flow: Option<KeptFlow>) -> Kept {
+        Kept {
+            project: project.into(),
+            cwd: cwd.into(),
+            prompt: prompt.into(),
+            attachments: Vec::new(),
+            always_allow: false,
+            model: None,
+            flow,
+        }
+    }
+
+    #[test]
+    fn held_tasks_come_back_from_their_file_as_they_were_in_their_order() {
+        let dir = std::env::temp_dir().join(format!("dove-waiting-tasks-{}", std::process::id()));
+        let path = dir.join("waiting-tasks.json");
+        let first = Kept {
+            attachments: vec!["/shots/gutter.png".into()],
+            always_allow: true,
+            model: Some("anthropic/claude-sonnet".into()),
+            ..kept("/p/markov", "/data/task-trees/markov-1/task-markov", "Build a Markov text generator", Some(KeptFlow::Saved { id: "team".into() }))
+        };
+        let second = kept("/p/todo", "/p/todo", "Add a REST API", None);
+        let third = kept("/p/plot", "/p/plot", "Plot in ASCII", Some(KeptFlow::File { path: "/p/plot/.dove/flows/review.dove-flow".into() }));
+        let tasks = vec![first.clone(), second, third];
+        write(&path, &tasks).unwrap();
+        assert_eq!(read(&path), tasks, "every choice and the order come back");
+        assert_eq!(KeptFlow::of(&first.flow.as_ref().unwrap().choice()), first.flow, "the flow comes back as chosen");
+        assert_eq!(KeptFlow::of(&FlowChoice::TestRun { flow: "x".into(), post: false, file: None }), None, "a Test run isn't kept");
+        write(&path, &[]).unwrap();
+        assert!(!path.exists(), "none waits: no file");
+        assert_eq!(read(&path), Vec::new());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_projects_saved_tasks_come_back_in_order_the_others_stay_saved() {
+        let saved = vec![kept("/p/a", "/p/a", "one", None), kept("/p/b", "/p/b", "two", None), kept("/p/a", "/p/a", "three", None)];
+        let (now, later) = split_wanted(saved, &["/p/a".into()]);
+        assert_eq!(now.iter().map(|kept| kept.prompt.as_str()).collect::<Vec<_>>(), ["one", "three"]);
+        assert_eq!(later.iter().map(|kept| kept.prompt.as_str()).collect::<Vec<_>>(), ["two"]);
+    }
+
+    #[test]
+    fn a_held_task_is_kept_with_how_it_was_started_after_those_not_back_yet() {
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            crate::agents::tests::install_store(cx);
+            let session = cx.new(|_| crate::agents::tests::session_in("/p/a"));
+            let older = kept("/p/b", "/p/b", "from before the quit", None);
+            let waiting = cx.default_global::<Waiting>();
+            waiting.loaded = true;
+            waiting.saved.push(older.clone());
+            hold(&session, "fix the gutter".into(), vec![Attachment::from_path("/shots/gutter.png")], Some("/p/a".into()), cx);
+            let held = Kept { attachments: vec!["/shots/gutter.png".into()], ..kept("/p/a", "/p/a", "fix the gutter", None) };
+            assert_eq!(super::kept(cx), [older.clone(), held]);
+            forget(session.entity_id(), cx);
+            assert_eq!(super::kept(cx), [older], "stopped while it waits, it is not kept");
         });
     }
 }
