@@ -611,6 +611,11 @@ fn block_label(info: &str, open: bool) -> (String, Option<String>, Option<String
 }
 
 impl Reply {
+    /// Whether the segments were made from `text`.
+    pub fn shows(&self, text: &str) -> bool {
+        self.applied == text
+    }
+
     /// Bring the segments in line with `text`: markdown that only grew is
     /// pushed to its view; code blocks are highlighted again when they
     /// change.

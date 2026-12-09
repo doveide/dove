@@ -180,10 +180,41 @@ pub(crate) fn turn_changes(items: &[Item], range: Range<usize>, workers: &[Worke
 }
 
 /// Lines added and removed from `old` (`None`: the file is new) to `new`,
-/// counted as the diff surface counts its rows.
+/// counted as the diff surface counts its rows. Remembered by the texts:
+/// the chat asks again for each edit on every frame, and diffing a big
+/// file takes milliseconds where hashing it takes a fraction of one.
 pub(crate) fn line_counts(old: Option<&str>, new: &str) -> (usize, usize) {
+    std::thread_local! {
+        static COUNTED: std::cell::RefCell<std::collections::HashMap<(u64, u64), (usize, usize)>> = Default::default();
+    }
+    let text_hash = |text: &str| {
+        let mut hasher = DefaultHasher::new();
+        text.hash(&mut hasher);
+        hasher.finish()
+    };
+    let key = (text_hash(old.unwrap_or_default()), text_hash(new));
+    if let Some(counts) = COUNTED.with(|counted| counted.borrow().get(&key).copied()) {
+        return counts;
+    }
+    #[cfg(test)]
+    DIFFED.with(|diffed| diffed.set(diffed.get() + 1));
     let summary = Diff::new(old.unwrap_or_default(), new, &DiffOptions::default()).summary();
-    (summary.added, summary.removed)
+    let counts = (summary.added, summary.removed);
+    COUNTED.with(|counted| {
+        let mut counted = counted.borrow_mut();
+        // A few thousand edits' counts; then start again.
+        if counted.len() >= 4096 {
+            counted.clear();
+        }
+        counted.insert(key, counts);
+    });
+    counts
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// How many diffs [`line_counts`] ran on this thread.
+    static DIFFED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`line_counts`], and the 0-based new line the change ends on: the last
@@ -493,5 +524,18 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), "before");
         assert!(!created.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_edit_is_diffed_once_however_often_the_chat_counts_it() {
+        let old = "fn a() {}\n".repeat(20_000);
+        let new = format!("{old}fn b() {{}}\n");
+        let before = DIFFED.with(std::cell::Cell::get);
+        // A second of frames at 60 Hz.
+        for _ in 0..60 {
+            assert_eq!(line_counts(Some(&old), &new), (1, 0));
+        }
+        assert_eq!(DIFFED.with(std::cell::Cell::get) - before, 1);
+        assert_eq!(line_counts(None, &new), (20_001, 0), "another pair of texts is diffed");
     }
 }
