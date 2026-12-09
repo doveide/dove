@@ -41,6 +41,8 @@ pub enum StartEvent {
     Bring,
     /// Settings, at this page (Settings, AI and models).
     Settings(Page),
+    /// Esc: back to the project All projects shows over.
+    Back,
 }
 
 /// What the screen knows of a recent project's folder.
@@ -645,6 +647,11 @@ impl Render for StartScreen {
                 let plain = !keys.modifiers.shift && !keys.modifiers.alt;
                 if keys.key == "f" && secondary && plain {
                     search.update(cx, |field, cx| field.focus(window, cx));
+                    cx.stop_propagation();
+                    return;
+                }
+                if keys.key == "escape" && !secondary && plain && this.menu.is_none() {
+                    cx.emit(StartEvent::Back);
                     cx.stop_propagation();
                     return;
                 }
