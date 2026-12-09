@@ -812,7 +812,8 @@ impl ProjectShell {
     /// started waiting on you in a project not shown; whether a status
     /// changed.
     fn read_statuses(&mut self, cx: &mut Context<Self>) -> bool {
-        let candidates = model::candidates(self.set.roots(), &self.recent);
+        let elsewhere = self.open_in_other_windows(cx);
+        let candidates = model::candidates(self.set.roots(), &elsewhere, &self.recent);
         let sources: Vec<status::Source> = candidates
             .iter()
             .map(|(root, open, _)| status::Source {
@@ -1355,6 +1356,30 @@ impl ProjectShell {
             .iter()
             .filter(|(handle, _)| *handle != here)
             .find_map(|(handle, shell)| shell.upgrade()?.read(cx).set.position(root).map(|_| *handle))
+    }
+
+    /// The projects open in dove's other windows, in window order.
+    fn open_in_other_windows(&self, cx: &App) -> Vec<PathBuf> {
+        let here = self.weak.entity_id();
+        let Some(shells) = cx.try_global::<Shells>() else {
+            return Vec::new();
+        };
+        shells
+            .0
+            .iter()
+            .filter(|(_, shell)| shell.entity_id() != here)
+            .filter_map(|(_, shell)| shell.upgrade())
+            .flat_map(|shell| shell.read(cx).set.roots().to_vec())
+            .collect()
+    }
+
+    /// The switcher's row of a project open in another window: that window
+    /// comes to the front, showing it; here when no window has it any more.
+    pub fn show_elsewhere(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        match self.open_elsewhere(&root, window, cx) {
+            Some(handle) => self.switch_to(root, handle, cx),
+            None => self.open(root, window, cx),
+        }
     }
 
     /// Bring the window where `root` is open to the front, showing it.
