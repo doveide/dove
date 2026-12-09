@@ -14,6 +14,7 @@
 
 pub mod request;
 pub mod rules;
+pub mod trust;
 
 use std::{
     collections::{BTreeMap, HashMap},

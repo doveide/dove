@@ -4,8 +4,6 @@
 //! the red card of a call a Never rule stopped without asking, with Allow
 //! this once and Edit the rule.
 
-use std::path::Path;
-
 use dove_agent::permissions::rules::{self, Effect, Rule, Target};
 use dove_agents::{Item, ToolCall, ToolStatus};
 use gpui_kit::assets::IconName;
@@ -203,13 +201,17 @@ pub fn render_outcome(task: &Entity<AgentSession>, call: &ToolCall, next: Option
     }
 }
 
-/// Let `command` run once after a Never rule stopped it, and tell the
+/// Let `command` run once after a Never rule stopped it (a one-time rule
+/// in the user's own file, used up by the next call of it), and tell the
 /// agent (`None`: the lead) it may run it now.
 fn allow_once(task: &Entity<AgentSession>, agent: Option<&str>, command: &str, window: &mut Window, cx: &mut App) {
-    let root = task.read(cx).cwd().to_path_buf();
     let mut rule = Rule::new(Target::Command, Effect::Allow, vec![command.to_owned()], Some(crate::tasks::title(task.read(cx)).to_string()));
     rule.once = true;
-    if let Err(error) = rules::add(&rules::project_file(Path::new(&root)), rule) {
+    let Some(agent_dir) = dove_agents::native::agent_dir() else {
+        crate::workspace::notify(window, cx, crate::project::NoticeLevel::Error, "Couldn't allow it: dove's folder isn't found.");
+        return;
+    };
+    if let Err(error) = rules::add(&rules::user_file(&agent_dir), rule) {
         crate::workspace::notify(window, cx, crate::project::NoticeLevel::Error, format!("Couldn't allow it: {error}"));
         return;
     }

@@ -10,8 +10,9 @@
 //! On schedule, On merge, On issue, On PR) **only while dove runs with the
 //! project open** (no catch-up for what happened while it was closed). The
 //! flows armed for an open project are the one it resolves to
-//! (`FlowStore::resolve`) and every flow of its own (`.dove/flows`, each
-//! firing runs the project's file):
+//! (`FlowStore::resolve`) and, once the user said yes for the project
+//! (`crate::pages::flows::project_trust`), every flow of its own
+//! (`.dove/flows`, each firing runs the project's file):
 //!
 //! - **file save**: a saved file of the project whose path (relative, `/`)
 //!   matches the node's glob, after its debounce (saves in between join);
@@ -236,6 +237,19 @@ pub fn file_saved(path: &Path, cx: &mut App) {
     if let Some(triggers) = cx.try_global::<GlobalTriggers>().map(|global| global.0.clone()) {
         triggers.update(cx, |triggers, cx| triggers.file_saved(path, cx));
     }
+}
+
+/// Arm the open projects' triggers again now (the user changed whether a
+/// project's own flows may start).
+pub fn rearm(cx: &mut App) {
+    if let Some(triggers) = cx.try_global::<GlobalTriggers>().map(|global| global.0.clone()) {
+        triggers.update(cx, |triggers, cx| triggers.rearm(cx));
+    }
+}
+
+/// Whether `flow` starts on its own: it has a trigger node that isn't off.
+pub fn starts_on_its_own(flow: &Flow) -> bool {
+    trigger_nodes(flow).next().is_some()
 }
 
 // Schedules.
@@ -588,11 +602,14 @@ pub struct Triggers {
 }
 
 /// An open project's flows that may carry triggers: the saved flow it
-/// resolves to, and its own (`.dove/flows`, those that open with no errors).
+/// resolves to, and its own (`.dove/flows`, those that open with no errors)
+/// once the user said yes for it.
 struct Armable {
     root: PathBuf,
     resolved: Option<FlowId>,
     own: Vec<(PathBuf, Arc<Flow>)>,
+    /// What its own files would do, when the user hasn't answered for it.
+    asks: Option<crate::pages::flows::project_trust::Brings>,
 }
 
 /// The trigger nodes of a flow's top level (not turned off).
@@ -661,13 +678,20 @@ impl Triggers {
             roots
                 .into_iter()
                 .map(|root| {
-                    let own = dove_flow::project::list(&root)
+                    let own: Vec<(PathBuf, Arc<Flow>)> = dove_flow::project::list(&root)
                         .into_iter()
                         .filter_map(|(file, flow)| flow.ok().map(|flow| (file, flow)))
                         .filter(|(_, flow)| !dove_flow::validate(flow).iter().any(|problem| problem.severity == dove_flow::Severity::Error))
                         .map(|(file, flow)| (file, Arc::new(flow)))
                         .collect();
-                    Armable { resolved: store.resolve(&root).0, own, root }
+                    // Its own flows start on their own only once the user said yes.
+                    let answer = dove_agent::permissions::trust::answer(&agent_dir, &root);
+                    let asks = answer.is_none().then(|| {
+                        let starting = own.iter().filter(|(_, flow)| starts_on_its_own(flow)).map(|(_, flow)| flow.name.clone()).collect();
+                        crate::pages::flows::project_trust::brings(&root, starting)
+                    });
+                    let own = if answer == Some(true) { own } else { Vec::new() };
+                    Armable { resolved: store.resolve(&root).0, own, root, asks }
                 })
                 .collect::<Vec<_>>()
         });
@@ -690,7 +714,11 @@ impl Triggers {
                 wanted.push((key, flow.clone(), config, kind.clone(), file.map(Path::to_path_buf)));
             }
         };
-        for Armable { root, resolved, own } in armable {
+        let mut asks = Vec::new();
+        for Armable { root, resolved, own, asks: brings } in armable {
+            if let Some(brings) = brings {
+                asks.push((root.clone(), brings));
+            }
             // The project's own flows, each run from its file.
             for (file, flow) in &own {
                 want(&root, dove_flow::project::reference(file), flow, Some(file.as_path()));
@@ -726,6 +754,9 @@ impl Triggers {
             self.start(&key, cx);
         }
         self.sessions.retain(|key, _| self.triggers.iter().any(|trigger| trigger.key == *key));
+        for (root, brings) in asks {
+            crate::pages::flows::project_trust::offer(root, brings, cx);
+        }
     }
 
     /// Start a schedule's timer or a PR trigger's polling.

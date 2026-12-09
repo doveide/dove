@@ -2287,6 +2287,7 @@ fn every_answer_of_a_request_reaches_the_agent() {
     // Always allow at a width: the rule lands, then the call runs once and
     // the next one the rule covers asks no more.
     let again = asked(&mut h);
+    crate::permissions::trust::set(&h.dir.join("agent"), &h.cwd, true).unwrap();
     rules::add(&rules::project_file(&h.cwd), Rule::new(Target::Command, Effect::Allow, vec!["cargo bench *".into()], Some("go".into()))).unwrap();
     h.send(Command::Respond { approval: again.id.clone(), option: crate::approval::ALLOW_ONCE.into() });
     // Any website, for this task only: every way of reaching the internet.
