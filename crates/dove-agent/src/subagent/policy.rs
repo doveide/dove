@@ -115,6 +115,24 @@ pub(crate) fn review_declined(tasks: &[TaskSpec], asked: bool, change: impl FnOn
     Some(note)
 }
 
+/// Why the built-in flow's agent `role` was skipped (the lead handed it
+/// nothing), for the run's record of its node. A review agent's says that
+/// nothing reviewed the lead's work, and when this team reviews.
+pub(crate) fn not_handed_work(role: &str) -> String {
+    if REVIEWS.is_match(role) {
+        format!(
+            "Nothing reviewed the lead's work: it didn't hand it to the {role}. Unless you ask for a review, Default \
+             team reviews only a large or risky change ({REVIEW_MIN_FILES} or more existing files, {REVIEW_MIN_LINES} \
+             or more changed lines, or security-sensitive code)."
+        )
+    } else {
+        format!(
+            "The lead did the work itself and handed none to the {role}: it hands out only independent parts big \
+             enough to pay for another agent."
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::prelude::v1::test;
