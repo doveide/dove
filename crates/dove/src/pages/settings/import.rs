@@ -71,8 +71,6 @@ const MAP: &[(&str, &str)] = &[
     ("files.insertFinalNewline", "files.final_newline"),
     ("files.autoSave", "files.auto_save"),
     ("files.exclude", "files.hide"),
-    ("terminal.integrated.fontSize", "terminal.font_size"),
-    ("terminal.integrated.cursorBlinking", "terminal.cursor_blink"),
     ("git.autofetch", "git.fetch_minutes"),
     ("git.postCommitCommand", "git.push_after_commit"),
 ];
@@ -728,5 +726,12 @@ mod tests {
         let found = installed_extensions(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(found, vec!["rust-lang.rust-analyzer", "vscodevim.vim"]);
+    }
+
+    #[test]
+    fn every_mapped_setting_exists() {
+        for (from, to) in MAP {
+            assert!(registry::find(to).is_some(), "{from} maps to {to}, which no setting has");
+        }
     }
 }
