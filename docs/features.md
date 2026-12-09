@@ -840,7 +840,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     command, and agents' terminals (as tabs or only under Run, and how long they stay after the
     task is done).
   - **AI and models:** your providers with this month's spend, Manage and a ⋯ menu (which models
-    show, refresh, change the key, a budget, disconnect), keys found in the environment, Add a
+    show, refresh, change the key, a budget, hide from pickers, sign out or remove the key),
+    keys found in the environment (one a role already runs on shows without Connect), Add a
     provider (search, categories, sign in or paste a key checked as you type, any
     OpenAI-compatible server), starred models (first in every model picker), which model does
     what, effort, what gets sent (files never sent, the project's file list), and spending (this
