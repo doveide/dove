@@ -72,7 +72,7 @@ The [latest release](https://github.com/doveide/dove/releases/latest) has packag
   - [11 · The models you already pay for](#11--the-models-you-already-pay-for)
   - [12 · Every project, live](#12--every-project-live)
   - [13 · Everything at Ctrl+K](#13--everything-at-ctrlk)
-  - [Dusk and Ivory](#dusk-and-ivory)
+  - [Dark and Light](#dark-and-light)
 - [Also in the box](#also-in-the-box)
 - [Repository](#repository)
 - [Community and contributing](#community-and-contributing)
@@ -175,7 +175,7 @@ cargo run --release --locked -p dove -- .
 ## First launch
 
 On first launch dove shows what it found on your machine; pick a provider under
-**Settings › Providers** (Ctrl+,) to give Flock a model. Environment variables such as
+**Settings › AI and models** (Ctrl+,) to give Flock a model. Environment variables such as
 `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` work too.
 
 ## What it does
@@ -264,10 +264,7 @@ dock, tab, split and resize; each folder keeps its layout. Build, run and test w
 
 ### 10 · Git, all of it
 
-Gutter marks, staging down to single lines, a commit graph across every branch, stacked branches
-with restack and submit, pull requests and their review threads through `gh`.
-
-<p align="center"><img src="assets/readme/git.webp" alt="The Git view: the commit graph with four lanes and merges, a diff with four lines selected to stage, and a stack of two branches."></p>
+Gutter marks, staging down to single lines, pull requests and their review threads through `gh`.
 
 ### 11 · Every test, one explorer
 
@@ -287,7 +284,7 @@ each one cost this week. Logins are encrypted on your machine.
 ### 13 · Every project, live
 
 Keep several projects open in one window. Each keeps its layout, terminals, builds and agents
-running while you look at another, and its pill in the top strip lights up when an agent needs you.
+running while you look at another, and the project picker shows which one has an agent waiting on you.
 Projects can live on this PC, an SSH host or WSL.
 
 <p align="center"><img src="assets/readme/projects.webp" alt="The Projects sheet: five open projects with their branches and changes."></p>
@@ -298,9 +295,9 @@ Commands, files and blocks in one fuzzy list. Type a question instead and it goe
 
 <p align="center"><img src="assets/readme/palette.webp" alt="The flight sheet with the query test: test commands, test files and blocks."></p>
 
-### Dusk and Ivory
+### Dark and Light
 
-Two themes, an accent colour, and motion at the pace you pick.
+Two themes (or the system's), an accent colour, and motion at the pace you pick.
 
 <p align="center"><img src="assets/readme/ivory.webp" alt="The code view in the light Ivory theme."></p>
 
@@ -328,7 +325,7 @@ crates/
   dove-llm/          model providers, the model catalog, sign-ins
   dove-flow/         Flock flows: the node graph and its format
   dove-terminal/     the terminal (alacritty_terminal on ConPTY)
-  dove-git/          git: status, staging, graph, stacks
+  dove-git/          git: status, staging, history, branches, sync
   dove-lsp/          language-server client
   dove-dap/          debug-adapter client
   dove-build/        build-system detection and diagnostics
@@ -340,6 +337,7 @@ crates/
   dove-review/       inline review threads
   dove-voice/        voice input: microphone and local speech-to-text
   dove-home/         where dove keeps its data
+  dove-os/           what dove asks of Windows, macOS and Linux, one API for each
   dove-ctl/          drives a running dove for scripted tests
 vendor/              GPUI and gpui-component, patched for dove
 tools/               the README's clips and stills, recorded from the real app

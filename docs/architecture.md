@@ -5,22 +5,29 @@ How the repository is laid out. The [README](../README.md) has the overview.
 ```
 crates/
   dove/            the app (binary)
-    theme.rs       every colour, radius, spacing and font token for Dusk and Ivory; file-type
+    theme.rs       every colour, radius, spacing and font token for Dark and Light; file-type
                    icon table; derives the gpui-component theme and the terminal palette
     motion.rs      the Pace setting, spring presets, staggering and FLIP helpers
-    settings.rs    settings.json (theme, pace, material, navigation) and layout files
+    settings.rs    settings.json (theme, pace, navigation) and layout files
+    settings/      every setting the Settings page shows, declared once (registry.rs), and their
+                   values from settings.json and each project's .dove/settings.json (store.rs)
+    shell/         the window's frame: the top bar above every view (top_bar.rs), the status
+                   bar below it (status_bar.rs) and the popups their items open (popups/)
+    pages/         the Agents, Changes, Run and Settings views, each one page that fills its
+                   view's dock; flows/ is the Flows page
+    kit/           the redesign's shared pieces: buttons, badges, keys, segmented controls,
+                   rings, step bars, role marks and surfaces
     chrome/        navigation chrome, fed plain data + actions:
-      top_strip.rs     dove mark and its menu, breadcrumb path, layout buttons, bell, caption buttons
-      flight_bar.rs    the floating bar: block chips, the agent stack and the flight sheet's input
+      top_strip.rs     window dragging and caption buttons, which the top bar uses
+      flight_bar.rs    All projects' floating bar: block chips, the agent stack and Ctrl K's input
       quick_fix.rs     the quick-fix popover under a squiggle: server fixes, explain with the agent
       nest.rs          the nest overview of every block as cards
-      agent_stack.rs   the bar's stack of running agents (shared agent UI helpers)
-      agents_popover.rs  the running-agents popover over the stack
+      agent_stack.rs   a stack of running agents' logos (shared agent UI helpers)
       agents_manager.rs  the agents manager sheet: the session tree and the selected agent's details
     projects/      several projects per window: the window's shell keeping a workspace per open
-                   project (mod.rs), the top strip's pills, peek and toasts (pills.rs), the
-                   Projects sheet (sheet.rs), All projects (dashboard.rs), live statuses
-                   (status.rs), `git clone` (clone.rs), and the open set, recents and sheet
+                   project (mod.rs), the project picker under the top bar's project chip
+                   (picker.rs), toasts (toasts.rs), All projects (dashboard.rs), live statuses
+                   (status.rs), `git clone` (clone.rs), and the open set, recents and picker
                    ordering as plain data (model.rs)
     panes/         dockable blocks: explorer, file (editor + markdown + images), terminal, git, agent, watch
                    (an agent's changes, live), build, problems, tests (test explorer and result
@@ -34,19 +41,19 @@ crates/
     pr_flock/      Flock on pull requests: the Open pull request sheet (sheet.rs), the
                    description written from a run (describe.rs), and addressing a review
                    (jobs.rs: threads as jobs, the brief, commit, push then reply; run.rs: the
-                   run following its Flock session); panes/agent/review.rs draws its card
+                   run following its Flock session); pages/changes/pull.rs shows its run
     changes/       change sets: what is compared (an agent's edits, a held change, git) as one
                    model the diff surface reads
-    views.rs       a project's views: Code and the full-window Git, Flow, Profiler and
-                   Orchestration layouts, which view a pane belongs to, switching and closing
+    views.rs       a project's views: Code, Agents, Changes and Run, and the full-window Flow,
+                   Profiler and Orchestration layouts, which view a pane belongs to, switching
+                   and closing
     workspace.rs   one project's views (a dock each), the chrome and overlays around them, pane
                    commands, layout persistence
     github/        pull requests through `gh api` (inbox, a PR's files and review threads,
                    reply, resolve, submit a review) with parsers tested on recorded answers, and
                    what dove keeps of them beside the repository (last seen, unsent comments)
-    palette.rs     the flight sheet (command palette and file finder)
-    settings_sheet.rs  the settings sheet (Appearance, Navigation, Desktop dock, Toolchains,
-                   Providers, Models & roles, Live Share, MCP)
+    palette.rs     Ctrl K: the command field's dropdown (files, symbols, tasks, settings,
+                   commands, asking AI)
     first_run/     the first run: Flock's card and sign-in, MCP sharing, languages, theme,
                    pace, keymap presets, VS Code import, cloning; its step state machine
     desktop_dock/  the desktop dock: its window and drag (view.rs), snap geometry (snap.rs),
@@ -102,13 +109,16 @@ crates/
                    (predict.rs) and teammates' agents on the Flock bus (bridge.rs)
   dove-flow/       Flock flows: the node graph a user designs for Flock (types and .dove-flow format,
                    ports and wires, validation, the built-in default flow, templates, the per-user store)
+  dove-os/         every operating-system primitive dove uses (processes, windows, the desktop,
+                   notifications, tray, badge, trash, open, shells, IPC): one API, with a
+                   Windows, a macOS and a Linux implementation of each
 assets/            brand images and .ico, bundled Inter + JetBrains Mono, file-type SVGs, provider marks
 ```
 
 Views read only `theme::tokens(cx)` and animate through `motion`; chrome is separate from
 panes; all icons are SVG (Lucide via gpui-component, Simple Icons for file types). The window
 is opaque and nothing in it blurs what is behind it, and every overlay
-(flight sheet, dock menu, path popover, agents popover, nest, settings, agents manager) is an
+(Ctrl K, the top bar's and the status bar's popups, nest, agents manager) is an
 absolutely positioned layer in `Workspace::render`, because the dock has no floating panes.
 
 Third-party assets: Inter and JetBrains Mono (SIL OFL 1.1, licences in `assets/fonts`),
