@@ -163,6 +163,8 @@ impl Session {
     /// UI thread.
     pub async fn start(command: &AdapterCommand, config: LaunchConfig, options: &StartOptions) -> Result<Started, ClientError> {
         let client = Arc::new(Client::start(command, config.cwd.as_deref())?);
+        let mut config = config;
+        config.lldb_vscode = crate::launch::is_lldb_vscode(&command.program);
         let arguments = config.arguments();
         let request = match config.request {
             RequestKind::Launch => "launch",

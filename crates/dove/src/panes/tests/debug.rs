@@ -139,6 +139,7 @@ fn plan(name: &str, target: DebugTarget) -> Launch {
         description,
         extra,
         build_first: false,
+        lldb_vscode: false,
     })
 }
 
@@ -158,6 +159,7 @@ fn attach_config(name: &str, pid: u32) -> LaunchConfig {
         description: format!("dotnet test host {pid}"),
         extra: Map::new(),
         build_first: false,
+        lldb_vscode: false,
     }
 }
 
