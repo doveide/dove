@@ -923,9 +923,16 @@ impl FlowRun {
         self.lock().reached.insert(path.clone());
         if node.off {
             // Turned off: what came in goes straight on, nothing else happens.
+            // A loop runs its body once: `body` on the way in, `done` when
+            // it comes back.
             self.set_node(path, NodeState::Done, Some("turned off".into()));
             let through = Payload { from: Some(path.clone()), ..payload.clone() };
-            return ["then", "yes", "approved", "body"].iter().map(|port| ((*port).to_owned(), through.clone())).collect();
+            let ports: &[&str] = match node.kind {
+                NodeKind::LoopUntil { .. } if port == "again" => &["done"],
+                NodeKind::LoopUntil { .. } => &["body"],
+                _ => &["then", "yes", "approved", "body"],
+            };
+            return ports.iter().map(|port| ((*port).to_owned(), through.clone())).collect();
         }
         match &node.kind {
             NodeKind::Agent(_) | NodeKind::TeamLead(_) => {
@@ -1502,9 +1509,29 @@ impl FlowRun {
     }
 
     /// Run `node` again with `payload` added to its work (a send-back
-    /// from Ask me): its outputs go on as they did before.
+    /// from Ask me): its outputs go on as they did before. The chat's own
+    /// agent takes `payload` as its next turn.
     pub(super) fn again(&self, node: NodePath, payload: Payload) {
+        if Some(&node) == self.compiled.entry.as_ref() {
+            self.entry_again(&node, payload.text, None);
+            return;
+        }
         self.activate(node, "retry".to_owned(), payload);
+    }
+
+    /// The entry agent's next turn is `instruction`, as a retry back-edge's
+    /// would be (unless it is busy with one).
+    fn entry_again(&self, entry: &NodePath, instruction: String, detail: Option<String>) {
+        {
+            let mut state = self.lock();
+            if state.entry_busy {
+                return;
+            }
+            state.entry_busy = true;
+            state.entry_retry = Some(instruction);
+        }
+        self.set_node(entry, NodeState::Running, detail);
+        (self.cx.wake)();
     }
 
     /// The largest input that reached `node` from another agent's step:
@@ -1532,17 +1559,7 @@ impl FlowRun {
         self.set_node(stopped, NodeState::Waiting, Some(format!("waits for {}", self.title(&to))));
         let instruction = your_note(note);
         if Some(&to) == self.compiled.entry.as_ref() {
-            // The entry agent's next turn, as a retry back-edge's would be.
-            {
-                let mut state = self.lock();
-                if state.entry_busy {
-                    return;
-                }
-                state.entry_busy = true;
-                state.entry_retry = Some(instruction);
-            }
-            self.set_node(&to, NodeState::Running, Some(format!("sends {} less", self.title(stopped))));
-            (self.cx.wake)();
+            self.entry_again(&to, instruction, Some(format!("sends {} less", self.title(stopped))));
             return;
         }
         self.again(to, Payload { from: Some(stopped.clone()), ..Payload::text(instruction) });
@@ -1659,8 +1676,10 @@ impl FlowRun {
         }
     }
 
-    /// A seat for a copy of `node` (the spawner, before it starts one).
-    pub fn admit(&self, node: &NodePath, abort: &AbortSignal) -> Option<Admission> {
+    /// A seat for a copy of `node` (the spawner, before it starts one):
+    /// `Ok(None)` when the run stopped first, `Err(why)` when a limit (a
+    /// team's, a "can ask" wire's) refuses another copy.
+    pub fn admit(&self, node: &NodePath, abort: &AbortSignal) -> Result<Option<Admission>, String> {
         // A team's limits: questions to members and spend, a run.
         if self.is_member(node)
             && let Some((team, swarm)) = self.team_of(node)
@@ -1671,16 +1690,18 @@ impl FlowRun {
                 let spent: f64 = state.spend.iter().filter(|(at, _)| at.as_ref().is_some_and(|at| at.starts_with(&prefix))).map(|(_, usd)| usd).sum();
                 if spent >= limit {
                     drop(state);
-                    log::info!("flow: {} spent its {limit:.2} a run", self.title(&team));
-                    return None;
+                    let why = format!("{} spent its ${limit:.2} for this run: no more of its members start.", self.title(&team));
+                    log::info!("flow: {why}");
+                    return Err(why);
                 }
             }
             if let Some(limit) = swarm.questions {
                 let asked = state.asked.entry(format!("{prefix}*").into()).or_default();
                 if *asked >= u32::from(limit) {
                     drop(state);
-                    log::info!("flow: {} asked its members {limit} times already", self.title(&team));
-                    return None;
+                    let why = format!("{} asked its members {limit} times already, its limit for this run.", self.title(&team));
+                    log::info!("flow: {why}");
+                    return Err(why);
                 }
                 *asked += 1;
             }
@@ -1693,13 +1714,14 @@ impl FlowRun {
                 let asked = state.asked.entry(node.clone()).or_default();
                 if *asked >= limit {
                     drop(state);
-                    log::info!("flow: {} was asked {limit} times already", self.title(node));
-                    return None;
+                    let why = format!("{} was asked {limit} times already, its limit for this run.", self.title(node));
+                    log::info!("flow: {why}");
+                    return Err(why);
                 }
                 *asked += 1;
             }
         }
-        self.gates.admit(node, abort)
+        Ok(self.gates.admit(node, abort))
     }
 
     /// Before each request of any agent of the run: blocks while the budget is paused.

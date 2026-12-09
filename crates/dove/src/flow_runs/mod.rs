@@ -41,6 +41,14 @@ pub fn store() -> Option<RunStore> {
     dove_agents::native::agent_dir().map(|dir| RunStore::open(&dir))
 }
 
+/// Drop every flow's runs past [`dove_flow::runs::KEEP_DAYS`], also of
+/// flows no longer listed (once, when dove starts; off the UI thread).
+pub fn prune(cx: &mut App) {
+    let Some(store) = store() else { return };
+    let now = chrono::Utc::now().timestamp_millis();
+    cx.background_executor().spawn(async move { store.prune(now) }).detach();
+}
+
 pub fn agent_dir() -> Option<PathBuf> {
     dove_agents::native::agent_dir()
 }

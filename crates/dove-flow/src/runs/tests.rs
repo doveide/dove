@@ -280,3 +280,33 @@ fn a_message_costs_its_nodes_spend_since_its_last_one() {
     assert!((cost(9_000) - 0.012).abs() < 1e-9, "since its last message");
     assert_eq!(run.said_cost("nobody", 9_000), None);
 }
+
+#[test]
+fn old_runs_of_every_flow_are_pruned_also_of_flows_no_longer_listed() {
+    let dir = std::env::temp_dir().join(format!("dove-flow-runs-{}", uuid::Uuid::now_v7()));
+    let store = RunStore::open(&dir);
+    let gone = RunHead { flow: FlowId::new("deleted"), ..head("old", DAY_MS) };
+    store.begin(gone).unwrap();
+    store.begin(head("old-rev", DAY_MS)).unwrap();
+    store.begin(head("new-rev", 50 * DAY_MS)).unwrap();
+    store.prune((2 + KEEP_DAYS) * DAY_MS);
+    assert!(store.find("old").is_none(), "a deleted flow's old run is gone");
+    assert!(store.find("old-rev").is_none());
+    assert!(store.find("new-rev").is_some(), "a run of the last 90 days is kept");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn runs_starting_at_once_get_different_numbers() {
+    let dir = std::env::temp_dir().join(format!("dove-flow-runs-{}", uuid::Uuid::now_v7()));
+    let store = RunStore::open(&dir);
+    let numbers: Vec<u32> = std::thread::scope(|scope| {
+        let store = &store;
+        let started: Vec<_> = (0..16).map(|n| scope.spawn(move || store.begin(head(&format!("run{n}"), DAY_MS)).unwrap().head.number)).collect();
+        started.into_iter().map(|run| run.join().unwrap()).collect()
+    });
+    let mut sorted = numbers.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, (1..=16).collect::<Vec<u32>>(), "{numbers:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
