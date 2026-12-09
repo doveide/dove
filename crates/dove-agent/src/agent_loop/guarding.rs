@@ -13,7 +13,7 @@ use dove_llm::{AssistantMessage, Content, Json, Model, StopReason, StreamOptions
 use super::{Agent, Block, text_of, tool_calls};
 use crate::{
     guards::{
-        behaviour::{Planned, Ran, Sighting},
+        behaviour::{self, Planned, Ran, Sighting},
         engine::{Act, CORRECTION, FIRING_ENTRY, GuardBook, Guards, dropped, pause_question, user_direction},
         judge,
     },
@@ -406,13 +406,15 @@ impl Agent {
     }
 
     /// What a response cost: spend velocity (against its budget, when it
-    /// has one), output spikes.
+    /// has one), output spikes (none for a response that writes files).
     pub(super) fn guard_spent(&mut self, message: &AssistantMessage) {
         if !self.guards.is_on() {
             return;
         }
         let budget = self.spend_budget();
-        let seen = self.guards.behaviour.spent(std::time::Instant::now(), message.usage.cost.total, message.usage.output, budget);
+        let writes = message.content.iter().any(|content| matches!(content, Content::ToolCall { name, .. } if behaviour::writes(name)));
+        let (cost, output) = (message.usage.cost.total, message.usage.output);
+        let seen = self.guards.behaviour.spent(std::time::Instant::now(), cost, output, writes, budget);
         self.guards.sightings(seen);
     }
 

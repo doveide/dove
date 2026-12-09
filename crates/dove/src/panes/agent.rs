@@ -11,7 +11,7 @@ pub mod flock;
 mod guards;
 #[cfg(automation)]
 pub(crate) use guards::automation_targets as guard_targets;
-pub(crate) use guards::{outcome as guard_outcome, probe as guard_probe, subject as guard_subject};
+pub(crate) use guards::{outcome as guard_outcome, probe as guard_probe, reason as guard_reason, subject as guard_subject};
 pub(crate) mod history;
 pub(crate) mod turns;
 

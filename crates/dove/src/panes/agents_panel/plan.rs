@@ -569,8 +569,9 @@ impl TaskView {
     }
 
     /// A guard's pause (cell 199977 "A guard steps in"): "Guard · tests
-    /// before push" with whom it paused at the right, why the guard is
-    /// there, and Stop, then Change approach and Continue.
+    /// before push" with whom it paused at the right, why it paused (the
+    /// reason the board's card says too), and Stop, then Change approach
+    /// and Continue.
     fn render_guard_pause(&self, approval: &Approval, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let session = self.session.read(cx);
         let firing = session.guard_pause(&approval.id);
@@ -578,7 +579,7 @@ impl TaskView {
             .map(|firing| firing.name.clone())
             .or_else(|| crate::approvals::guard_pause(&approval.title).map(str::to_owned))
             .unwrap_or_else(|| approval.title.to_string());
-        let why = firing.map(|firing| firing.why.trim().to_string()).filter(|why| !why.is_empty()).or_else(|| approval.detail.clone());
+        let why = firing.map(crate::panes::agent::guard_reason).filter(|why| !why.is_empty()).or_else(|| approval.detail.clone());
         let who = tasks::request_parts(&approval.title, None)
             .agent
             .and_then(|name| tasks::find_agent(session.subagents(), &name).map(|agent| agent.name.clone()))

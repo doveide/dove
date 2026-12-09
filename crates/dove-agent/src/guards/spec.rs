@@ -182,7 +182,7 @@ pub(crate) fn default_threshold(detector: Detector) -> u32 {
         Detector::Reread => 3,
         Detector::NoProgress => 10,
         // Percent of the pause level reached (behaviour.rs: a quarter of the
-        // agent's budget in five minutes, else $2 a minute).
+        // agent's budget in five minutes, at least $0.50, else $2 a minute).
         Detector::SpendVelocity => 100,
         Detector::TestWeakening
         | Detector::OutOfScope

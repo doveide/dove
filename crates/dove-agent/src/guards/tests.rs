@@ -705,24 +705,85 @@ fn spend_velocity_pauses_at_2_a_minute_or_a_quarter_of_the_budget() {
     let now = std::time::Instant::now();
     // No budget: the pause level is $2 a minute ($10 in the window).
     let mut behaviour = Behaviour::default();
-    assert_eq!(behaviour.spent(now, 1.0, 100, None)[0].count, 10, "$1 is 10% of $10");
-    assert_eq!(behaviour.spent(now, 9.0, 100, None)[0].count, 100);
+    assert_eq!(behaviour.spent(now, 1.0, 100, false, None)[0].count, 10, "$1 is 10% of $10");
+    assert_eq!(behaviour.spent(now, 9.0, 100, false, None)[0].count, 100);
     // A $8 budget: a quarter of it ($2) in five minutes pauses.
     let mut behaviour = Behaviour::default();
-    assert_eq!(behaviour.spent(now, 1.0, 100, Some(8.0))[0].count, 50);
-    let seen = behaviour.spent(now, 1.0, 100, Some(8.0));
+    assert_eq!(behaviour.spent(now, 1.0, 100, false, Some(8.0))[0].count, 50);
+    let seen = behaviour.spent(now, 1.0, 100, false, Some(8.0));
     assert_eq!(seen[0].count, 100);
     assert!(seen[0].detail.contains("25% of the $8.00 budget"), "{}", seen[0].detail);
     // The built-in guard fires at 100%.
     let mut guards = engine(super::packs::builtin_guards());
     guards.new_turn();
     let _ = guards.scan("fake/m1");
-    let seen = guards.behaviour.spent(now, 1.0, 100, Some(8.0));
+    let seen = guards.behaviour.spent(now, 1.0, 100, false, Some(8.0));
     guards.sightings(seen);
     assert!(matches!(guards.decide(false, &no_items), Act::Go), "50% of the level");
-    let seen = guards.behaviour.spent(now, 1.0, 100, Some(8.0));
+    let seen = guards.behaviour.spent(now, 1.0, 100, false, Some(8.0));
     guards.sightings(seen);
     assert!(matches!(guards.decide(false, &no_items), Act::Pause { firing, .. } if &*firing.guard == "builtin/spend-velocity"));
+}
+
+#[test]
+fn spend_velocity_never_pauses_under_50_cents_whatever_the_budget() {
+    let now = std::time::Instant::now();
+    // A $0.20 budget's quarter is 5 cents: 8 cents in five minutes is far
+    // from runaway spend, and the budget itself stops the task at its end.
+    let mut behaviour = Behaviour::default();
+    let seen = behaviour.spent(now, 0.08, 100, false, Some(0.20));
+    assert_eq!(seen[0].count, 16, "8 cents is 16% of the 50-cent floor");
+    assert!(seen[0].detail.contains("the pause level is $0.50 in five minutes"), "{}", seen[0].detail);
+    assert_eq!(behaviour.spent(now, 0.42, 100, false, Some(0.20))[0].count, 100, "50 cents in five minutes still pauses");
+}
+
+/// The steps of a run before its big one (#290): four ordinary steps of
+/// 5500 output tokens, at a cent each.
+fn ordinary_steps(guards: &mut Guards, now: std::time::Instant) {
+    guards.new_turn();
+    let _ = guards.scan("venice/deepseek-v4-1-flash");
+    for _ in 0..4 {
+        let seen = guards.behaviour.spent(now, 0.01, 5_500, false, None);
+        guards.sightings(seen);
+        assert!(matches!(guards.decide(false, &no_items), Act::Go));
+    }
+}
+
+#[test]
+fn a_big_step_that_writes_files_or_costs_cents_is_no_spike() {
+    let now = std::time::Instant::now();
+    let mut guards = engine(super::packs::builtin_guards());
+    ordinary_steps(&mut guards, now);
+    // The files written in one long step: output, not runaway spend.
+    let seen = guards.behaviour.spent(now, 0.03, 49_915, true, None);
+    assert!(seen.iter().all(|seen| seen.key != "spike"), "a step that writes files");
+    guards.sightings(seen);
+    assert!(matches!(guards.decide(false, &no_items), Act::Go), "the run cost $0.08: no pause");
+    // As big without a write, at 3 cents: a cheap model's long answer.
+    let seen = guards.behaviour.spent(now, 0.03, 49_915, false, None);
+    assert!(seen.iter().all(|seen| seen.key != "spike"), "a step that cost cents");
+    guards.sightings(seen);
+    assert!(matches!(guards.decide(false, &no_items), Act::Go));
+}
+
+#[test]
+fn a_runaway_step_still_pauses_and_says_so_everywhere() {
+    let now = std::time::Instant::now();
+    let mut guards = engine(super::packs::builtin_guards());
+    ordinary_steps(&mut guards, now);
+    // 120k tokens of text and no file, at $1.80: runaway output.
+    let seen = guards.behaviour.spent(now, 1.80, 120_000, false, None);
+    guards.sightings(seen);
+    let Act::Pause { firing, .. } = guards.decide(false, &no_items) else { panic!("a runaway step pauses") };
+    assert_eq!(&*firing.guard, "builtin/spend-velocity");
+    assert!(firing.summary.starts_with("120000 output tokens ($1.80) in one step"), "{}", firing.summary);
+    // The board's card and the notification read the request's title; the
+    // chat's card names the guard and says what it saw: the same line.
+    let (title, detail) = super::engine::pause_question(&firing, None);
+    assert_eq!(title, format!("Guard · Spend spiking: {}", firing.summary));
+    assert!(detail.contains(&firing.summary), "{detail}");
+    // What the guard is for covers what it saw: one step, not only the rate.
+    assert!(firing.why.contains("one step"), "{}", firing.why);
 }
 
 // ===== the ladder =====

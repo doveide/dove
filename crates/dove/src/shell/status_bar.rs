@@ -27,10 +27,12 @@ pub struct StatusInfo {
     /// Errors and warnings; `None` with no project open (no item at all).
     pub problems: Option<(usize, usize)>,
     /// Agents working, tasks waiting for a free slot (Settings › Agents ›
-    /// Tasks at once), and tasks waiting on you.
+    /// Tasks at once), and tasks waiting on you; then tasks of the other
+    /// projects waiting on you.
     pub working: usize,
     pub waiting: usize,
     pub needs_you: usize,
+    pub needs_elsewhere: usize,
     /// The active file's caret ("Ln 44, Col 17"), indentation ("Spaces: 4"),
     /// encoding and language.
     pub cursor: Option<SharedString>,
@@ -58,6 +60,7 @@ impl StatusInfo {
             working: 0,
             waiting: 0,
             needs_you: 0,
+            needs_elsewhere: 0,
             cursor: None,
             indent: None,
             encoding: None,
@@ -153,6 +156,7 @@ impl RenderOnce for StatusBar {
             working,
             waiting,
             needs_you,
+            needs_elsewhere,
             cursor,
             indent,
             encoding,
@@ -244,6 +248,37 @@ impl RenderOnce for StatusBar {
                         }),
                 )
         });
+        // Tasks of other projects waiting on you (#290): the bar says so
+        // whichever project is in front, and opens the projects list, which
+        // says which and goes there.
+        let elsewhere = (needs_elsewhere > 0).then(|| {
+            let text = match (needs_elsewhere, fit.compact_bar) {
+                (count, true) => format!("{count} elsewhere"),
+                (1, false) => "1 needs you in another project".to_owned(),
+                (count, false) => format!("{count} need you in other projects"),
+            };
+            let (popups, hover) = (popups.clone(), t.veil(0x0d));
+            div()
+                .id("status-elsewhere")
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(5.))
+                .h(px(22.))
+                .px(px(6.))
+                .mx(px(-6.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .hover(move |this| this.bg(hover))
+                .control(accesskit::Role::Button, "Projects", &t)
+                .aria_label(text.clone())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    let _ = popups.update(cx, |popups, cx| popups.toggle(Popup::ProjectPicker, window, cx));
+                })
+                .child(kit::dot(t.yellow))
+                .child(div().text_color(t.yellow).child(text))
+        });
         div()
             .id("status-bar")
             .role(accesskit::Role::Status)
@@ -278,6 +313,7 @@ impl RenderOnce for StatusBar {
             })
             .when(!fit.compact_bar, |this| this.children(problems))
             .children(agents)
+            .children(elsewhere)
             .children(extras)
             .child(div().flex_1())
             .when_some(cursor, |this, cursor| {

@@ -54,14 +54,21 @@ pub(crate) struct Ran<'a> {
 /// How long spend velocity looks back.
 const SPEND_WINDOW: Duration = Duration::from_secs(300);
 /// The spend in the window that pauses: this share of the budget when the
-/// agent has one (its flow run's, its own per task), else this much a
-/// minute. A sighting's count is the spend as a percent of it.
+/// agent has one (its flow run's, its own per task), but never under
+/// [`MIN_PAUSE_LEVEL`] (a quarter of a small budget is cents, and spending
+/// cents is no runaway), else this much a minute. A sighting's count is the
+/// spend as a percent of it.
 const BUDGET_SHARE: f64 = 0.25;
+const MIN_PAUSE_LEVEL: f64 = 0.50;
 const NO_BUDGET_PER_MINUTE: f64 = 2.0;
-/// An output this many times the average, and at least
-/// [`SPIKE_MIN_TOKENS`], is a spike.
+/// A step's output this many times the average, at least
+/// [`SPIKE_MIN_TOKENS`] and costing at least [`SPIKE_MIN_COST`], is a
+/// spike. A step that writes files is none: a file's content is output, and
+/// writing a project's files in one step is how a model starts it. A big
+/// step of a cheap model costs cents, no spike of spend.
 const SPIKE_FACTOR: u64 = 6;
 const SPIKE_MIN_TOKENS: u64 = 32_000;
+const SPIKE_MIN_COST: f64 = 0.25;
 /// Tools a repeated identical call of is legitimate or covered elsewhere.
 /// `wait_agents` and `inbox` wait on other agents: the same call is how
 /// they poll (DeepSeekCost's loop guard exempts them too).
@@ -230,7 +237,7 @@ pub(crate) fn call_paths(name: &str, args: &Json) -> Vec<String> {
     paths
 }
 
-fn writes(name: &str) -> bool {
+pub(crate) fn writes(name: &str) -> bool {
     matches!(name, "edit" | "write" | "delete" | "move")
 }
 
@@ -475,9 +482,10 @@ impl Behaviour {
     }
 
     /// A response's cost and output: the spend over the window against the
-    /// pause level (a share of `budget`, else per minute), as a percent of
-    /// it, and output spikes.
-    pub fn spent(&mut self, now: Instant, cost: f64, output: u64, budget: Option<f64>) -> Vec<Sighting> {
+    /// pause level (a share of `budget`, at least [`MIN_PAUSE_LEVEL`], else
+    /// per minute), as a percent of it, and output spikes. `writes_files`:
+    /// the response calls a tool that writes files.
+    pub fn spent(&mut self, now: Instant, cost: f64, output: u64, writes_files: bool, budget: Option<f64>) -> Vec<Sighting> {
         let mut seen = Vec::new();
         self.spend.push_back((now, cost));
         while self.spend.front().is_some_and(|(at, _)| now.duration_since(*at) > SPEND_WINDOW) {
@@ -486,7 +494,10 @@ impl Behaviour {
         let total: f64 = self.spend.iter().map(|(_, cost)| cost).sum();
         let minutes = SPEND_WINDOW.as_secs_f64() / 60.0;
         let (level, what) = match budget.filter(|budget| *budget > 0.0) {
-            Some(budget) => (budget * BUDGET_SHARE, format!("{:.0}% of the ${budget:.2} budget", BUDGET_SHARE * 100.0)),
+            Some(budget) if budget * BUDGET_SHARE > MIN_PAUSE_LEVEL => {
+                (budget * BUDGET_SHARE, format!("{:.0}% of the ${budget:.2} budget", BUDGET_SHARE * 100.0))
+            },
+            Some(_) => (MIN_PAUSE_LEVEL, format!("${MIN_PAUSE_LEVEL:.2}")),
             None => (NO_BUDGET_PER_MINUTE * minutes, format!("${NO_BUDGET_PER_MINUTE:.2}/min")),
         };
         let percent = (total / level * 100.0).round().min(f64::from(u32::MAX - 1)) as u32;
@@ -500,12 +511,12 @@ impl Behaviour {
             });
         }
         let (count, sum) = self.outputs;
-        if count >= 3 && output >= SPIKE_MIN_TOKENS && output > SPIKE_FACTOR * (sum / count) {
+        if count >= 3 && !writes_files && cost >= SPIKE_MIN_COST && output >= SPIKE_MIN_TOKENS && output > SPIKE_FACTOR * (sum / count) {
             seen.push(Sighting {
                 detector: Detector::SpendVelocity,
                 key: "spike".into(),
                 count: u32::MAX,
-                detail: format!("{output} output tokens in one step, {}× the average", output / (sum / count).max(1)),
+                detail: format!("{output} output tokens (${cost:.2}) in one step, {}× the average", output / (sum / count).max(1)),
                 call: None,
             });
         }

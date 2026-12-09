@@ -128,7 +128,9 @@ const DEFS: &[Def] = &[
         pack: &BEHAVIOUR,
         name: "spend-velocity",
         title: "Spend spiking",
-        description: "Spend per minute above the threshold (cents per minute, over the last five minutes).",
+        description: "Spend over the last five minutes above the pause level (a quarter of the task's budget, at least \
+                      $0.50; with no budget, $2 a minute), or one step with 6× the average output, at least 32k tokens \
+                      and $0.25 (a step that writes files doesn't count).",
         detector: Detector::SpendVelocity,
         threshold: None,
         ladder: &[Pause],
