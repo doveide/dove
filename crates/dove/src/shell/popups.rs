@@ -267,6 +267,8 @@ const GAP_OVER_STATUS_BAR: f32 = 6.;
 const EDGE: f32 = 8.;
 /// The selection before a key moves it: nothing picked.
 const NONE: usize = usize::MAX;
+/// The agents popup draws at most this many agent rows.
+const AGENT_ROWS: usize = 8;
 
 /// The shell's popups of one workspace.
 pub struct ShellPopups {
@@ -538,6 +540,9 @@ impl ShellPopups {
             Some(Popup::ProjectPicker) => {
                 picker::listing(&self.query(cx), window, cx).picks().into_iter().map(Target::Pick).collect()
             }
+            // With a request waiting it shows the requests' popover, whose
+            // buttons answer them: no row here for the keys to pick.
+            Some(Popup::Agents) if tasks::counts(cx).1 > 0 => Vec::new(),
             Some(Popup::Agents) => self.agent_targets(cx),
             Some(Popup::Problems) => {
                 let mut targets: Vec<Target> = self
@@ -741,7 +746,7 @@ impl ShellPopups {
     fn agent_targets(&self, cx: &App) -> Vec<Target> {
         let (needs, lines) = self.agent_rows(cx);
         let mut targets: Vec<Target> = needs.iter().map(NeedRow::target).collect();
-        targets.extend(lines.iter().map(|line| Target::OpenTask(line.session.clone())));
+        targets.extend(lines.iter().take(AGENT_ROWS).map(|line| Target::OpenTask(line.session.clone())));
         targets.extend([Target::PauseAll, Target::OpenAgents]);
         targets
     }
@@ -1246,10 +1251,12 @@ fn run_closed(target: Target, workspace: WeakEntity<Workspace>, window: &mut Win
             tasks::answer(&session, &approval, tasks::Answer::Allow, cx);
         }
         Target::OpenTask(session) => crate::panes::agents_panel::open_task(session, window, cx),
+        // The resumable pause the tray, the board and the task view give:
+        // every agent stops before its next step, until Resume.
         Target::PauseAll => {
             for task in tasks::tasks(cx) {
                 if matches!(task.column, Column::Working | Column::NeedsYou) {
-                    task.session.update(cx, |session, cx| session.cancel(cx));
+                    tasks::pause(&task.session, None, cx);
                 }
             }
         }
@@ -1495,7 +1502,7 @@ impl ShellPopups {
         if lines.is_empty() && slot == 0 {
             list = list.child(div().text_size(px(12.)).text_color(t.text_muted).child("No agents at work"));
         }
-        for line in lines.into_iter().take(8) {
+        for line in lines.into_iter().take(AGENT_ROWS) {
             let ix = slot;
             slot += 1;
             let open = self.this.clone();
@@ -1554,6 +1561,9 @@ impl ShellPopups {
     fn render_problems(&self, cx: &App) -> AnyElement {
         let t = tokens(cx);
         let rows = self.problem_rows(cx);
+        // The rows the keys walk (`targets`): a problem without a file has
+        // none, so the footer's links come after the rows drawn.
+        let count = rows.len();
         let (errors, warnings) = problems::counts(cx);
         let total = errors + warnings;
         let sources = self.problems.read(cx).sources().join(", ");
@@ -1623,7 +1633,6 @@ impl ShellPopups {
                     }),
             );
         }
-        let count = list_len(total);
         let (fix, open) = (self.this.clone(), self.this.clone());
         let footer = footer(&t)
             .child(
@@ -1960,11 +1969,6 @@ fn working_agents(cx: &App) -> Vec<(Role, SharedString)> {
         .into_iter()
         .flat_map(|task| task.agents.into_iter().filter(|agent| agent.working).map(|agent| (agent.role, agent.activity)))
         .collect()
-}
-
-/// The problems popup lists at most this many.
-fn list_len(total: usize) -> usize {
-    total.min(6)
 }
 
 /// A status bar popup's card.

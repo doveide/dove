@@ -586,8 +586,13 @@ pub enum Command {
     /// session, the lead too (`None`). A paused agent stops before its next
     /// request to the model (a tool already running finishes) and waits
     /// there with its context as it was; resumed, it goes on from there.
-    /// Resuming every agent resumes those paused one by one too.
+    /// Resuming every agent resumes those paused one by one too, but never
+    /// what the spending limit holds ([`Command::HoldForBudget`]).
     Hold { agent: Option<Arc<str>>, held: bool },
+    /// Hold (`held`) or let go every agent of the session for the spending
+    /// limit, as [`Command::Hold`] does for the user, and apart from it: an
+    /// agent waits while either holds it.
+    HoldForBudget { held: bool },
     /// Run the session on another flow from its next prompt; the chat keeps
     /// its history. Refused with a notice while a turn runs.
     SetFlow { flow: FlowChoice },

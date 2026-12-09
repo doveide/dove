@@ -203,11 +203,20 @@ pub fn tasks(cx: &App) -> Vec<TaskSummary> {
 /// [`tasks`] of the project at `root` (none: every task): a window's own
 /// project, which a window behind another doesn't find in `PaneDeps`.
 pub fn tasks_of(root: Option<&std::path::Path>, cx: &App) -> Vec<TaskSummary> {
-    let ours = project_filter(root);
+    sorted(cx, project_filter(root))
+}
+
+/// Every task of every project, as [`tasks`] orders them: the tray's, which
+/// stands for the whole app.
+pub fn all_tasks(cx: &App) -> Vec<TaskSummary> {
+    sorted(cx, |_| true)
+}
+
+fn sorted(cx: &App, keep: impl Fn(&AgentSession) -> bool) -> Vec<TaskSummary> {
     let mut tasks: Vec<TaskSummary> = AgentStore::read_global(cx)
         .sessions()
         .iter()
-        .filter(|session| ours(session.read(cx)))
+        .filter(|session| keep(session.read(cx)))
         .map(|session| summarize(session, cx))
         .collect();
     tasks.sort_by(|a, b| a.column.cmp(&b.column).then(b.last_activity.cmp(&a.last_activity)));
@@ -332,6 +341,7 @@ fn agent_line(agent: &Subagent, all: &[Subagent], to_keep: usize) -> AgentLine {
         Status::NeedsYou => "needs you".to_string(),
         Status::Working => agent.activity.as_deref().map(short_activity).unwrap_or_else(|| first_line(&agent.task)),
         Status::Starting => "starting".into(),
+        Status::Failed(error) if &**error == ABORTED => "stopped".into(),
         Status::Failed(error) => first_line(error),
         Status::Done | Status::Exited if to_keep == 1 => "1 line to keep".into(),
         Status::Done | Status::Exited if to_keep > 1 => format!("{to_keep} lines to keep"),
@@ -463,7 +473,8 @@ pub struct Failure {
 }
 
 /// What a task whose lead is in `status` stopped on: its own failure, else
-/// a failed agent's while nothing else of it works.
+/// a failed agent's while nothing else of it works. An agent cut off by a
+/// Stop ([`ABORTED`]) failed nothing: you stopped it.
 pub fn failure(status: &Status, agents: &[Subagent]) -> Option<Failure> {
     if let Status::Failed(error) = status {
         return Some(Failure { who: Role::Worker, agent: None, error: first_line(error).into() });
@@ -473,7 +484,7 @@ pub fn failure(status: &Status, agents: &[Subagent]) -> Option<Failure> {
         return None;
     }
     agents.iter().find_map(|agent| match &agent.status {
-        Status::Failed(error) => Some(Failure {
+        Status::Failed(error) if &**error != ABORTED => Some(Failure {
             who: agent_role(agent),
             agent: Some(agent.id.clone()),
             error: first_line(error).into(),
@@ -481,6 +492,10 @@ pub fn failure(status: &Status, agents: &[Subagent]) -> Option<Failure> {
         _ => None,
     })
 }
+
+/// What the runtime says of an agent whose run was cut off: its task was
+/// stopped (Stop, "Stop, keep changes") while it ran.
+const ABORTED: &str = "Aborted.";
 
 /// A subagent's role, by the agent definition it runs.
 pub fn agent_role(agent: &Subagent) -> Role {
@@ -649,6 +664,17 @@ pub fn resume(session: &Entity<AgentSession>, agent: Option<&str>, cx: &mut App)
 /// What of `session`'s task the user paused.
 pub fn paused(session: &Entity<AgentSession>, cx: &App) -> Pause {
     cx.try_global::<Paused>().and_then(|paused| paused.0.get(&session.entity_id())).cloned().unwrap_or_default()
+}
+
+/// Forget what the user paused of task `session` (it was stopped); `true`
+/// when something was, for the runtime to let it go too.
+pub fn forget_pause(session: EntityId, cx: &mut App) -> bool {
+    if cx.try_global::<Paused>().is_none_or(|paused| paused.0.get(&session).is_none_or(Pause::is_empty)) {
+        return false;
+    }
+    cx.default_global::<Paused>().0.remove(&session);
+    cx.refresh_windows();
+    true
 }
 
 /// Whether a task's agents ask before acting. Ask: they stop and ask
@@ -1967,5 +1993,27 @@ mod tests {
         assert_eq!(first_permission(true, Permission::AlwaysAllow), Permission::Ask);
         assert_eq!(first_permission(false, Permission::AlwaysAllow), Permission::AlwaysAllow);
         assert_eq!(first_permission(false, Permission::Ask), Permission::Ask);
+    }
+
+    #[test]
+    fn a_worker_cut_off_by_a_stop_is_no_failure() {
+        let stopped = agent("Worker1", "worker", "a", Status::Failed("Aborted.".into()));
+        assert_eq!(failure(&Status::Idle, std::slice::from_ref(&stopped)), None, "Stop, keep changes: not Needs you");
+        assert_eq!(super::agent_line(&stopped, std::slice::from_ref(&stopped), 0).activity.as_ref(), "stopped");
+        let failed = agent("Tester1", "runner", "b", Status::Failed("out of credits".into()));
+        assert_eq!(failure(&Status::Idle, &[stopped, failed]).unwrap().agent.as_deref(), Some("Tester1"));
+    }
+
+    #[test]
+    fn a_stop_ends_what_you_paused() {
+        use gpui_kit::AppContext as _;
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            let session = cx.new(|_| crate::agents::tests::session());
+            super::pause(&session, None, cx);
+            assert!(super::paused(&session, cx).all);
+            session.update(cx, |session, cx| session.cancel(cx));
+            assert!(super::paused(&session, cx).is_empty(), "the pause doesn't outlive Stop");
+        });
     }
 }

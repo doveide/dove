@@ -1870,6 +1870,7 @@ impl Agent {
                 self.shared.stops.stop(agent.as_deref(), &item);
             },
             Command::Hold { agent, held } => self.shared.hold.set(agent.as_deref(), held),
+            Command::HoldForBudget { held } => self.shared.hold.set_budget(held),
             // A worker's relayed approval, or an answer to a dialog that is gone.
             Command::Respond { approval, option } => {
                 if let Some(desk) = &self.desk {
@@ -1929,6 +1930,7 @@ impl Agent {
                 self.shared.stops.stop(agent.as_deref(), &item);
             },
             Command::Hold { agent, held } => self.shared.hold.set(agent.as_deref(), held),
+            Command::HoldForBudget { held } => self.shared.hold.set_budget(held),
             command @ (Command::Answer { .. } | Command::Message { .. }) => self.speak(command),
             Command::Close => {
                 self.closed = true;

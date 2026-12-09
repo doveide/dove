@@ -642,6 +642,9 @@ pub struct AgentSession {
     cwd: PathBuf,
     session: Option<dove_agents::Session>,
     title: Option<SharedString>,
+    /// The user named it ([`Self::rename`]): the agent's titles don't
+    /// replace that name.
+    renamed: bool,
     status: Status,
     usage: Usage,
     items: Vec<Item>,
@@ -726,6 +729,9 @@ pub struct AgentSession {
     /// clears that.
     auto_resumed: bool,
     events_task: Option<Task<()>>,
+    /// A worker's transcript ([`Self::watch_worker`]): the session it is
+    /// a worker of, whose backend answers its requests.
+    lead: Option<WeakEntity<AgentSession>>,
 }
 
 impl EventEmitter<AgentSessionEvent> for AgentSession {}
@@ -819,6 +825,7 @@ impl AgentSession {
             cwd,
             session: None,
             title: None,
+            renamed: false,
             status: Status::Starting,
             usage: Usage::default(),
             items: Vec::new(),
@@ -860,6 +867,7 @@ impl AgentSession {
             auto_resume: None,
             auto_resumed: false,
             events_task: None,
+            lead: None,
         }
     }
 
@@ -879,9 +887,11 @@ impl AgentSession {
             .unwrap_or_else(|| SharedString::from(self.info.name.clone()))
     }
 
-    /// The user renamed the chat (from the chat history; it is saved there).
+    /// The user renamed the chat (from the chat history or the board, which
+    /// save it): the agent's next title doesn't replace it.
     pub fn rename(&mut self, title: SharedString, cx: &mut Context<Self>) {
         self.title = Some(title);
+        self.renamed = true;
         cx.notify();
     }
 
@@ -1089,9 +1099,11 @@ impl AgentSession {
         }
         let (info, cwd) = (self.info.clone(), self.cwd.clone());
         let title = SharedString::from(name.to_string());
+        let lead = cx.weak_entity();
         let session = cx.new(|_| {
             let mut worker = AgentSession::blank(info, cwd);
             worker.title = Some(title);
+            worker.lead = Some(lead);
             worker
         });
         self.workers.push(Worker {
@@ -1281,8 +1293,16 @@ impl AgentSession {
         self.flush(cx);
     }
 
+    /// Stop what runs. A stop ends what you paused of the task and its
+    /// wait for a free slot too: its queued prompt is never sent, and its
+    /// next prompt isn't held.
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
         self.send_core(Command::Cancel);
+        let id = cx.entity_id();
+        if crate::tasks::forget_pause(id, cx) {
+            self.send_core(Command::Hold { agent: None, held: false });
+        }
+        crate::ai::queue::forget(id, cx);
         self.flush(cx);
     }
 
@@ -1294,8 +1314,18 @@ impl AgentSession {
         sent
     }
 
-    /// Answer the approval `approval` with `option`.
+    /// Answer the approval `approval` with `option`. A worker's transcript
+    /// has no backend: its lead answers (once this update is over, as the
+    /// lead resolves the request here too).
     pub fn respond(&mut self, approval: Arc<str>, option: Arc<str>, cx: &mut Context<Self>) {
+        if self.session.is_none()
+            && let Some(lead) = self.lead.clone()
+        {
+            cx.defer(move |cx| {
+                let _ = lead.update(cx, |lead, cx| lead.respond(approval, option, cx));
+            });
+            return;
+        }
         let sent = self.send_core(Command::Respond {
             approval: approval.clone(),
             option,
@@ -1994,10 +2024,11 @@ impl AgentSession {
                     }
                 }
             }
-            Event::Title(title) => {
+            Event::Title(title) if !self.renamed => {
                 let title = title.trim();
                 self.title = (!title.is_empty()).then(|| SharedString::from(title.to_string()));
             }
+            Event::Title(_) => {}
             Event::Rewound { user_index, text } => {
                 let ix = self
                     .items
@@ -3922,5 +3953,34 @@ pub(crate) mod tests {
         apply(&mut session, vec![Event::Rewound { user_index: 0, text: "flush per frame".into() }]);
         assert!(session.work().files().is_empty());
         assert!(session.work().activity().is_empty());
+    }
+
+    #[test]
+    fn a_workers_request_is_answered_through_its_lead() {
+        let cx = gpui_test::TestAppContext::single();
+        let (lead, worker) = cx.update(|cx| {
+            let lead = cx.new(|_| session());
+            let worker = lead.update(cx, |lead, cx| lead.watch_worker(&Arc::from("Worker1"), cx));
+            worker.update(cx, |worker, cx| worker.respond("a1".into(), "allow".into(), cx));
+            (lead, worker)
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            // No backend in a test: the lead says so, not the worker's
+            // transcript ("agent session has ended" there before).
+            assert!(worker.read(cx).items().is_empty(), "{:?}", worker.read(cx).items());
+            assert!(matches!(lead.read(cx).items(), [Item::Notice { text, .. }] if text.contains("session has ended")));
+        });
+    }
+
+    #[test]
+    fn a_task_you_renamed_keeps_its_name() {
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            let session = cx.new(|_| session());
+            session.update(cx, |session, cx| session.rename("gutter debounce".into(), cx));
+            feed(&session, vec![Event::Title("Fix the flaky watcher".into())], cx);
+            assert_eq!(session.read(cx).title().as_ref(), "gutter debounce", "the agent's title doesn't replace yours");
+        });
     }
 }

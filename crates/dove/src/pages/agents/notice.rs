@@ -55,6 +55,12 @@ pub fn open_task(session: Entity<AgentSession>, window: &mut Window, cx: &mut Ap
     cx.refresh_windows();
 }
 
+/// The request whose notice the pointer is over.
+#[derive(Default)]
+struct UnderPointer(Option<Arc<str>>);
+
+impl Global for UnderPointer {}
+
 /// The notice of the newest request waiting on you, drawn over the window
 /// while `away` (any view but the Agents board). `shown`: the task the open
 /// agents panel shows, whose request it answers itself. `beside`: how much
@@ -65,10 +71,16 @@ pub fn needs_you_notice(away: bool, shown: Option<EntityId>, beside: Pixels, cx:
         return None;
     }
     let dismissed = cx.try_global::<Dismissed>();
-    let task = tasks::tasks(cx)
+    let waiting: Vec<_> = tasks::tasks(cx)
         .into_iter()
         .filter(|task| task.column == Column::NeedsYou && Some(task.session.entity_id()) != shown)
-        .find(|task| task.request.as_ref().is_some_and(|request| !dismissed.is_some_and(|dismissed| dismissed.0.contains(&request.id))))?;
+        .filter(|task| task.request.as_ref().is_some_and(|request| !dismissed.is_some_and(|dismissed| dismissed.0.contains(&request.id))))
+        .collect();
+    // Under the pointer the notice keeps the request it shows: a newer one
+    // never slides under a click.
+    let held = cx.try_global::<UnderPointer>().and_then(|under| under.0.clone());
+    let at = waiting.iter().position(|task| task.request.as_ref().map(|request| &request.id) == held.as_ref()).unwrap_or(0);
+    let task = waiting.into_iter().nth(at)?;
     let session = task.session.clone();
     let named = task.request.as_ref()?;
     let approval: Approval = session.read(cx).approvals().find(|approval| approval.id == named.id)?.clone();
@@ -122,6 +134,10 @@ pub fn needs_you_notice(away: bool, shown: Option<EntityId>, beside: Pixels, cx:
                 div()
                     .id("needs-you-notice")
                     .occlude()
+                    .on_hover({
+                        let request = request.clone();
+                        move |hovered: &bool, _, cx| cx.default_global::<UnderPointer>().0 = hovered.then(|| request.clone())
+                    })
                     .flex()
                     .flex_col()
                     .w(px(340.))

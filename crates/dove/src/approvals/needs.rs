@@ -86,6 +86,9 @@ pub fn render_needs(cx: &App) -> AnyElement {
             _ => "Allow once",
         };
         let last = ix + 1 == count;
+        // Buttons keyed by the request, not its row: a list that changes
+        // under a click never moves another request under it.
+        let key = format!("{}-{}", session.entity_id(), approval.id);
         let (deny, allow, show) = ((session.clone(), approval.clone()), (session.clone(), approval.clone()), session.clone());
         let button = |id: String, label: &'static str| {
             let hover = t.veil(0x0d);
@@ -146,11 +149,11 @@ pub fn render_needs(cx: &App) -> AnyElement {
                         .w_full()
                         .gap(px(6.))
                         .child(div().flex_1())
-                        .child(button(format!("needs-open-{ix}"), "Open").on_click(move |_, window, cx| crate::panes::agents_panel::open_task(show.clone(), window, cx)))
-                        .child(button(format!("needs-deny-{ix}"), "Deny").on_click(move |_, _, cx| super::deny(&deny.0, &deny.1, None, cx)))
+                        .child(button(format!("needs-open-{key}"), "Open").on_click(move |_, window, cx| crate::panes::agents_panel::open_task(show.clone(), window, cx)))
+                        .child(button(format!("needs-deny-{key}"), "Deny").on_click(move |_, _, cx| super::deny(&deny.0, &deny.1, None, cx)))
                         .child(
                             div()
-                                .id(SharedString::from(format!("needs-allow-{ix}")))
+                                .id(SharedString::from(format!("needs-allow-{key}")))
                                 .py(px(3.))
                                 .px(px(9.))
                                 .rounded(px(6.))
