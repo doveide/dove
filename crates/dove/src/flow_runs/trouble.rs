@@ -12,6 +12,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use dove_agents::Approval;
 use dove_flow::runs;
+use dove_llm::FailureKind;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, h_flex,
@@ -393,9 +394,9 @@ fn wait(session: &Entity<AgentSession>, approval: &Approval, facts: &HashMap<Str
         .children(now.map(|now| h_flex().w_full().child(div().flex_1()).child(now)))
 }
 
-/// "Can't reach OpenRouter": the same model elsewhere, or keep waiting.
+/// "Couldn't reach OpenRouter after 10 tries", "The answer from Venice
+/// broke off 10 times": the same model elsewhere, or keep waiting.
 fn down(session: &Entity<AgentSession>, approval: &Approval, facts: &HashMap<String, String>, cx: &mut App, t: &Tokens) -> Div {
-    let provider = facts.get("provider").cloned().unwrap_or_default();
     let since = facts.get("since").and_then(|since| since.parse().ok());
     let id = approval.id.clone();
     let status = facts.get("status").cloned().map(|host| {
@@ -443,7 +444,11 @@ fn down(session: &Entity<AgentSession>, approval: &Approval, facts: &HashMap<Str
             t,
         ));
     }
-    frame(Tone::Red, IconName::WifiOff, 15., format!("Can't reach {provider}"), minutes_since(since), approval.title.clone(), t).children(status).child(ways)
+    // What every try ran into, as the agent said it: the WiFi mark only
+    // when no connection opened.
+    let what = facts.get("what").cloned().unwrap_or_default();
+    let icon = if facts.get("cause").is_some_and(|cause| *cause == FailureKind::Connect.to_string()) { IconName::WifiOff } else { IconName::TriangleAlert };
+    frame(Tone::Red, icon, 15., what, minutes_since(since), approval.title.clone(), t).children(status).child(ways)
 }
 
 /// "Reached this run's limit": a little more for this run, a new limit for
