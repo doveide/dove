@@ -369,6 +369,7 @@ struct Row {
     label: SharedString,
     hint: SharedString,
     tile: Option<(IconName, NodeColor)>,
+    /// Its keys as a binding writes them ("c", `secondary!("v")`).
     kbd: Option<&'static str>,
     section: Option<SharedString>,
 }
@@ -514,8 +515,8 @@ impl NodeSearch {
                 row.section = None;
             }
         } else {
-            rows.push(Row { pick: Pick::Comment, label: "Add a comment".into(), hint: "".into(), tile: Some((IconName::FileText, NodeColor::Grey)), kbd: Some("C"), section: Some("".into()) });
-            rows.push(Row { pick: Pick::Paste, label: "Paste".into(), hint: "".into(), tile: Some((IconName::Copy, NodeColor::Grey)), kbd: Some("Ctrl V"), section: None });
+            rows.push(Row { pick: Pick::Comment, label: "Add a comment".into(), hint: "".into(), tile: Some((IconName::FileText, NodeColor::Grey)), kbd: Some("c"), section: Some("".into()) });
+            rows.push(Row { pick: Pick::Paste, label: "Paste".into(), hint: "".into(), tile: Some((IconName::Copy, NodeColor::Grey)), kbd: Some(crate::actions::secondary!("v")), section: None });
         }
         rows
     }
@@ -588,7 +589,7 @@ impl Render for NodeSearch {
                     .child(div().text_size(px(12.5)).text_color(t.text).child(row.label.clone()))
                     .child(div().flex_1())
                     .child(div().text_size(px(11.5)).text_color(t.text_muted).child(row.hint.clone()))
-                    .children(row.kbd.map(|keys| div().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child(keys)))
+                    .children(row.kbd.map(|keys| div().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child(crate::actions::keys_name(keys))))
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(SearchEvent::Picked(pick.clone()))))
                     .into_any_element(),
             );

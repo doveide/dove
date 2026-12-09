@@ -924,7 +924,7 @@ fn render_follow(change: &AiChange, typed: bool, panel: WeakEntity<FilePanel>, t
                                 .child("Enter"),
                         ),
                 )
-                .child(div().flex_none().text_size(px(11.5)).text_color(t.text_faint).whitespace_nowrap().child("Undo a line with Ctrl Z · Esc closes")),
+                .child(div().flex_none().text_size(px(11.5)).text_color(t.text_faint).whitespace_nowrap().child(concat!("Undo a line with ", crate::actions::secondary_name!(), " Z · Esc closes"))),
         )
         .when(typed, |this| {
             this.child(

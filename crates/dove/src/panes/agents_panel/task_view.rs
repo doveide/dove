@@ -1600,7 +1600,7 @@ pub(super) fn context_items(composer: &Entity<Composer>, symbols: Rc<dyn Fn(&mut
                 composer.set_text(format!("{text}{}Read this page: https://", if text.is_empty() { "" } else { "\n" }), window, cx);
             })
         }),
-        MenuItem::new("An image or screenshot…").icon(IconName::Paperclip).kbd("Ctrl V").on_select(move |_, cx| image.update(cx, |composer, cx| composer.choose_files(cx))),
+        MenuItem::new("An image or screenshot…").icon(IconName::Paperclip).kbd(crate::palette::keys_in(&gpui_kit::component::input::Paste, &["Input"], cx).unwrap_or_default()).on_select(move |_, cx| image.update(cx, |composer, cx| composer.choose_files(cx))),
     ]
 }
 

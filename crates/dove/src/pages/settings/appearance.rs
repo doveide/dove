@@ -141,7 +141,13 @@ pub const SETTINGS: &[Setting] = &[
         .desc("The same as Text › Code text size.")
         .words("font size bigger larger editor accessibility"),
     Setting::new("appearance.read_progress", Page::Appearance, "Accessibility", "Read agents' progress", Def::Str("needs"), Control::Select(READ_OUT))
-        .desc("What Narrator or NVDA reads out as agents work.")
+        .desc(if cfg!(target_os = "macos") {
+            "What VoiceOver reads out as agents work."
+        } else if cfg!(windows) {
+            "What Narrator or NVDA reads out as agents work."
+        } else {
+            "What Orca reads out as agents work."
+        })
         .words("screen reader narrator nvda announce accessibility"),
     Setting::new("appearance.graphics", Page::Appearance, "Graphics", "Graphics adapter", Def::Null, Control::Block(controls::graphics))
         .words("gpu graphics card adapter software rendering lean")

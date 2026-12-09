@@ -75,7 +75,7 @@ pub const SETTINGS: &[Setting] = &[
         Control::Toggle,
     )
     .words("confirm close kill running process"),
-    Setting::new("terminal.open_links", Page::Terminal, "Behaviour", "Open links with Ctrl + click", Def::Bool(true), Control::Toggle)
+    Setting::new("terminal.open_links", Page::Terminal, "Behaviour", concat!("Open links with ", crate::actions::secondary_name!(), " + click"), Def::Bool(true), Control::Toggle)
         .words("url hyperlink click browser"),
     Setting::new("terminal.agents.show", Page::Terminal, "Agents' terminals", "Show agents' terminals", Def::Str("tabs"), Control::Select(AGENTS_SHOW))
         .desc("You can always watch, and take over with one click.")

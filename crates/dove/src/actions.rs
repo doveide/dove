@@ -547,6 +547,33 @@ pub fn binding_chips(keymap: &Keymap, action: &dyn Action) -> Vec<SharedString> 
     binding.keystrokes().iter().flat_map(|keystroke| Kbd::parts(keystroke.as_keystroke())).collect()
 }
 
+/// The key chips of `action`'s latest binding that holds with the focus
+/// under `contexts` (outermost first): the editor's Copy, not the
+/// terminal's.
+pub fn binding_chips_in(keymap: &Keymap, action: &dyn Action, contexts: &[&str]) -> Vec<SharedString> {
+    let stack: Vec<KeyContext> = contexts.iter().filter_map(|context| KeyContext::parse(context).ok()).collect();
+    // As the keymap matches: a context at any depth of the stack.
+    let holds = |binding: &&KeyBinding| binding.predicate().is_none_or(|predicate| (1..=stack.len()).any(|depth| predicate.eval(&stack[..depth])));
+    let Some(binding) = keymap.bindings_for_action(action).rfind(holds) else {
+        return Vec::new();
+    };
+    binding.keystrokes().iter().flat_map(|keystroke| Kbd::parts(keystroke.as_keystroke())).collect()
+}
+
+/// `keys` ("cmd-enter", "ctrl-k ctrl-s") in the platform's names, as the
+/// chips print them: "⌘ ⏎" on macOS, "Ctrl Enter" elsewhere.
+pub fn keys_name(keys: &str) -> SharedString {
+    let os = if cfg!(target_os = "macos") {
+        OperatingSystem::Mac
+    } else if cfg!(windows) {
+        OperatingSystem::Windows
+    } else {
+        OperatingSystem::Linux
+    };
+    let strokes = keys.split(' ').filter_map(|stroke| Keystroke::parse_with_os(stroke, os).ok());
+    strokes.flat_map(|stroke| Kbd::parts(&stroke)).collect::<Vec<_>>().join(" ").into()
+}
+
 /// Where a command is listed in the palette.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandGroup {
@@ -1174,6 +1201,33 @@ mod tests {
         assert_eq!(action_for("alt-w", &card), Some(AlwaysAllowRequest.name()));
         assert_eq!(action_for("alt-a", &needs_you), Some(AllowRequest.name()));
         assert_eq!(action_for("alt-d", &needs_you), None);
+    }
+
+    #[test]
+    fn hints_name_the_key_bound_where_the_focus_is() {
+        use gpui_kit::component::input;
+        // The editor's Copy and the terminal's are bound in their own
+        // contexts; the editor's menu prints the editor's.
+        let keymap = Keymap::new(vec![
+            KeyBinding::new(secondary!("c"), input::Copy, Some("Input")),
+            KeyBinding::new("ctrl-shift-c", input::Copy, Some(TERMINAL_CONTEXT)),
+            KeyBinding::new(secondary!("i"), AskAgentAboutSelection, Some(FILE_CONTEXT)),
+        ]);
+        let editor = [FILE_CONTEXT, "Input"];
+        let copy = binding_chips_in(&keymap, &input::Copy, &editor).join(" ");
+        let ask = binding_chips_in(&keymap, &AskAgentAboutSelection, &editor).join(" ");
+        if cfg!(target_os = "macos") {
+            assert_eq!(copy, "⌘ C", "Cmd C, never Ctrl C, on a Mac");
+            assert_eq!(ask, "⌘ I");
+            assert_eq!(keys_name("cmd-enter").as_ref(), "⌘ ⏎");
+            assert_eq!(keys_name("cmd-k cmd-s").as_ref(), "⌘ K ⌘ S");
+        } else {
+            assert_eq!(copy, "Ctrl C");
+            assert_eq!(ask, "Ctrl I");
+            assert_eq!(keys_name("ctrl-enter").as_ref(), "Ctrl Enter");
+        }
+        assert_eq!(binding_chips_in(&keymap, &input::Copy, &[TERMINAL_CONTEXT]).join(" "), keys_name("ctrl-shift-c").as_ref());
+        assert!(binding_chips_in(&keymap, &input::Paste, &editor).is_empty(), "no binding, no hint");
     }
 }
 

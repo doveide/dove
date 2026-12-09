@@ -29,6 +29,9 @@ use crate::{
 /// The longest a menu waits for the server's refactors and git.
 const PREFETCH: Duration = Duration::from_millis(400);
 
+/// The key contexts of the focused editor, for the keys its menus print.
+const EDITOR: &[&str] = &[crate::actions::FILE_CONTEXT, "Input"];
+
 /// What a line's last commit says, for the Git submenu's row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Blame {
@@ -314,7 +317,7 @@ impl FilePanel {
                 .disabled(!self.lsp.as_ref().is_some_and(|lsp| lsp.has_formatting(cx)))
                 .on_select(|window, cx| window.dispatch_action(Box::new(FormatDocument), cx)),
             MenuItem::separator(),
-            MenuItem::new(about("Ask AI about")).ai().kbd("Ctrl I").on_select(self.on_pane(|this, window, cx| this.send_to_agents(Ask::AboutCode, window, cx), cx)),
+            MenuItem::new(about("Ask AI about")).ai().kbd(crate::palette::keys_for(&crate::actions::AskAgentAboutSelection, cx).unwrap_or_default()).on_select(self.on_pane(|this, window, cx| this.send_to_agents(Ask::AboutCode, window, cx), cx)),
             MenuItem::new(about("Explain")).ai().on_select(self.on_pane(|this, window, cx| this.send_to_agents(Ask::Explain, window, cx), cx)),
             MenuItem::new(match &symbol {
                 Some(symbol) => format!("Write tests for {symbol}"),
@@ -340,13 +343,13 @@ impl FilePanel {
         let comment = line_comment(crate::panes::language_for(&self.path)).is_some();
         let mut items = vec![
             MenuItem::header(header, Some(detail.into())),
-            MenuItem::new("Ask AI about this").ai().kbd("Ctrl I").on_select(self.on_pane(|this, window, cx| this.send_to_agents(Ask::AboutCode, window, cx), cx)),
+            MenuItem::new("Ask AI about this").ai().kbd(crate::palette::keys_for(&crate::actions::AskAgentAboutSelection, cx).unwrap_or_default()).on_select(self.on_pane(|this, window, cx| this.send_to_agents(Ask::AboutCode, window, cx), cx)),
             MenuItem::new("Fix").ai().on_select(self.on_pane(|this, window, cx| this.send_to_agents(Ask::Fix, window, cx), cx)),
             MenuItem::new("Explain").ai().on_select(self.on_pane(|this, window, cx| this.send_to_agents(Ask::Explain, window, cx), cx)),
             MenuItem::new("Add to chat")
                 .icon(IconName::Plus)
                 .detail("as context")
-                .kbd("Ctrl L")
+                .kbd(crate::palette::keys_in(&super::AddToChat, EDITOR, cx).unwrap_or_default())
                 .on_select(self.on_pane(|this, window, cx| this.send_to_agents(Ask::AddToChat, window, cx), cx)),
             self.give_item(cx),
             MenuItem::separator(),
@@ -473,7 +476,7 @@ impl FilePanel {
                 .detail("describe it")
                 .on_select(self.on_pane(|this, window, cx| this.send_to_agents(Ask::AboutCode, window, cx), cx)),
         );
-        MenuItem::new("Refactor").kbd("Ctrl Shift R").submenu(items)
+        MenuItem::new("Refactor").submenu(items)
     }
 
     /// Give to an agent ›: the agents of the current task (the one the
@@ -526,11 +529,11 @@ impl FilePanel {
     fn clipboard_items(&self, selection: bool, editable: bool, found: &Prefetched, cx: &mut Context<Self>) -> Vec<MenuItem> {
         vec![
             MenuItem::new("Cut")
-                .kbd("Ctrl X")
+                .kbd(crate::palette::keys_in(&input::Cut, EDITOR, cx).unwrap_or_default())
                 .disabled(!(selection && editable))
                 .on_select(|window, cx| window.dispatch_action(Box::new(input::Cut), cx)),
-            MenuItem::new("Copy").kbd("Ctrl C").disabled(!selection).on_select(|window, cx| window.dispatch_action(Box::new(input::Copy), cx)),
-            MenuItem::new("Paste").kbd("Ctrl V").disabled(!editable).on_select(|window, cx| window.dispatch_action(Box::new(input::Paste), cx)),
+            MenuItem::new("Copy").kbd(crate::palette::keys_in(&input::Copy, EDITOR, cx).unwrap_or_default()).disabled(!selection).on_select(|window, cx| window.dispatch_action(Box::new(input::Copy), cx)),
+            MenuItem::new("Paste").kbd(crate::palette::keys_in(&input::Paste, EDITOR, cx).unwrap_or_default()).disabled(!editable).on_select(|window, cx| window.dispatch_action(Box::new(input::Paste), cx)),
             MenuItem::new("Copy as").submenu(self.copy_as_items(found, cx)).submenu_width(300.),
         ]
     }
@@ -601,7 +604,7 @@ impl FilePanel {
         );
         items.push(
             MenuItem::new("Open in Changes")
-                .kbd("Ctrl 3")
+                .kbd(crate::palette::keys_for(&crate::actions::ShowChangesView, cx).unwrap_or_default())
                 .on_select(move |window, cx| crate::pages::changes::reveal_file(&path, Some(line), window, cx)),
         );
         MenuItem::new("Git").submenu(items).submenu_width(300.)
@@ -655,7 +658,7 @@ impl FilePanel {
             MenuItem::new(format!("Undo all of {role}'s changes")).on_select(self.on_pane(move |this, window, cx| this.settle_agent(ix, false, window, cx), cx)),
             MenuItem::separator(),
             // The selection, else the change's own lines.
-            MenuItem::new("Copy").kbd("Ctrl C").on_select(self.on_pane(
+            MenuItem::new("Copy").kbd(crate::palette::keys_in(&input::Copy, EDITOR, cx).unwrap_or_default()).on_select(self.on_pane(
                 move |this, window, cx| {
                     if this.editor.read(cx).selected_range().is_empty() {
                         let text = this.lines_text(&hunk.placed.lines, cx);
@@ -752,7 +755,7 @@ impl FilePanel {
             MenuItem::new("Show line history")
                 .disabled(!self.tracked)
                 .on_select(self.on_pane(move |this, _, cx| this.open_line_history(line, cx), cx)),
-            MenuItem::new("Copy link to line").kbd("Ctrl Alt C").disabled(link.is_none()).on_select(move |_, cx| {
+            MenuItem::new("Copy link to line").disabled(link.is_none()).on_select(move |_, cx| {
                 if let Some(link) = &link {
                     cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
                 }
