@@ -219,10 +219,14 @@ fn run(command: TrayCommand, cx: &mut App) {
             }
         }
         TrayCommand::PauseNotifications => super::pause(super::Pause::HourFromNow, cx),
-        TrayCommand::Quit => {
-            hide(cx);
-            cx.quit();
-        }
+        // As every Quit: open windows ask about unsaved files and agents first.
+        TrayCommand::Quit => crate::projects::quit_then(
+            |cx| {
+                hide(cx);
+                cx.quit();
+            },
+            cx,
+        ),
     }
 }
 
