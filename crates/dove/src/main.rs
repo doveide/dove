@@ -329,6 +329,8 @@ fn main() {
             // Later launches hand their folders to this instance (a window
             // opens for them when none is left).
             if main_instance && opened.is_ok() {
+                // The other windows open at the last quit come back too.
+                projects::restore_windows(window_size(cx), cx);
                 projects::instance::serve(cx, move |folder, cx| reopen(folder, fallback.clone(), cx));
             }
             if let Err(err) = opened {
