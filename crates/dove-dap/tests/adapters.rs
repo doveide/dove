@@ -63,6 +63,7 @@ fn config(adapter: AdapterId, name: &str, program: &Path, cwd: &Path) -> LaunchC
         description: String::new(),
         extra: Default::default(),
         build_first: false,
+        lldb_vscode: false,
     }
 }
 
