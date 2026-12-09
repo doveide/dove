@@ -92,7 +92,17 @@ pub(crate) fn github_link(remote: &str, commit: &str, relative: &str, first: u32
         .or_else(|| remote.strip_prefix("https://github.com/"))
         .or_else(|| remote.strip_prefix("ssh://git@github.com/"))?;
     let lines = if first == last { format!("L{first}") } else { format!("L{first}-L{last}") };
-    Some(format!("https://github.com/{repo}/blob/{commit}/{relative}#{lines}"))
+    // Each name percent-encoded: a `#`, `?`, `%` or space in it would end
+    // or change the address.
+    let mut path = String::with_capacity(relative.len());
+    for byte in relative.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'_' | b'~') {
+            path.push(char::from(byte));
+        } else {
+            path.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    Some(format!("https://github.com/{repo}/blob/{commit}/{path}#{lines}"))
 }
 
 /// The comment that starts a line in `language`.
@@ -855,8 +865,6 @@ impl FilePanel {
         let path: PathBuf = self.path.clone();
         let job = cx.background_executor().spawn(async move {
             let index = crate::panes::flow::run::git(&root, &["show", &format!(":{relative}")]).unwrap_or_default();
-            // `git` adds stderr after a line break: take what `show` printed.
-            let index = index.strip_suffix("\n\n").map(str::to_string).unwrap_or(index);
             let worktree = std::fs::read_to_string(&path).map_err(|err| anyhow::anyhow!("{err}"))?.replace("\r\n", "\n");
             let diff = dove_diff::Diff::new(&index, &worktree, &dove_diff::DiffOptions::default());
             let block = diff
@@ -993,5 +1001,14 @@ mod tests {
         assert_eq!(on, ["// \tlet a = 1;", "// \u{a0}let b = 2;"]);
         let refs: Vec<&str> = on.iter().map(String::as_str).collect();
         assert_eq!(toggle_comments(&refs, "//"), lines);
+    }
+
+    #[test]
+    fn a_github_link_encodes_the_names_in_its_path() {
+        assert_eq!(
+            github_link("https://github.com/dove/dove", "abc", "C#/My Program?%.cs", 5, 5).as_deref(),
+            Some("https://github.com/dove/dove/blob/abc/C%23/My%20Program%3F%25.cs#L5")
+        );
+        assert_eq!(github_link("https://github.com/dove/dove", "abc", "docs/café.md", 1, 1).as_deref(), Some("https://github.com/dove/dove/blob/abc/docs/caf%C3%A9.md#L1"));
     }
 }
