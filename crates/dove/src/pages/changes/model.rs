@@ -129,8 +129,10 @@ pub fn ago(seconds: i64) -> String {
         s if s < minute => "now".into(),
         s if s < hour => format!("{} min ago", s / minute),
         s if s < day => format!("{}h ago", s / hour),
-        s if s < 2 * day => "yesterday".into(),
-        s if s < 14 * day => format!("{} days ago", s / day),
+        s if s < 14 * day => match super::gitkit::days_back(s) {
+            ..=1 => "yesterday".into(),
+            days => format!("{days} days ago"),
+        },
         s if s < 60 * day => format!("{} weeks ago", s / (7 * day)),
         s => format!("{} months ago", s / (30 * day)),
     }
@@ -142,6 +144,7 @@ pub fn age(seconds: i64) -> String {
     match words.as_str() {
         "now" => "new".into(),
         "yesterday" => "1 day old".into(),
+        "1h ago" => "1 hour old".into(),
         _ => words.replace(" ago", " old").replace("h old", " hours old"),
     }
 }
@@ -290,11 +293,12 @@ mod tests {
         assert_eq!(ago(5), "now");
         assert_eq!(ago(4 * 60 + 10), "4 min ago");
         assert_eq!(ago(2 * 3600 + 59), "2h ago");
-        assert_eq!(ago(30 * 3600), "yesterday");
+        assert_eq!(ago(86_400), "yesterday");
         assert_eq!(ago(3 * 86_400), "3 days ago");
         assert_eq!(ago(21 * 86_400), "3 weeks ago");
         assert_eq!(age(21 * 86_400), "3 weeks old");
         assert_eq!(age(3 * 3600), "3 hours old");
+        assert_eq!(age(90 * 60), "1 hour old");
         assert_eq!(ago(-10), "now", "a clock ahead of the commit");
     }
 
