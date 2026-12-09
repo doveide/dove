@@ -45,12 +45,16 @@ pub(super) fn run(run: &FlowRun, path: &NodePath, kind: &NodeKind, token: &Paylo
     run.set_node(path, NodeState::Running, None);
     let (ok, text, data) = match kind {
         NodeKind::RunCommand { command, timeout_secs, .. } => {
-            let command = report::render(command, &report::Vars::of_input(run, &input));
-            let mut args = json!({ "command": command });
-            if let Some(timeout) = timeout_secs {
-                args["timeout"] = json!(timeout);
+            match report::render_command(command, &report::Vars::of_input(run, &input), crate::tools::bash::shell().kind) {
+                Ok(command) => {
+                    let mut args = json!({ "command": command });
+                    if let Some(timeout) = timeout_secs {
+                        args["timeout"] = json!(timeout);
+                    }
+                    call(run, &title, "bash", args, cwd, abort)
+                },
+                Err(error) => (false, error, None),
             }
-            call(run, &title, "bash", args, cwd, abort)
         },
         NodeKind::RunTests { filter, .. } => {
             let mut args = json!({ "op": "test" });

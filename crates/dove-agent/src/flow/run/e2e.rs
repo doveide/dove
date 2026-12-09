@@ -721,6 +721,12 @@ fn report_node(id: &str, when: &str, destinations: Json) -> Json {
     json!({ "id": id, "at": [0, 0], "kind": "reportToYou", "chat": true, "destinations": destinations, "when": when })
 }
 
+/// The quote a Run command node puts around a value for this computer's
+/// shell.
+fn shell_quote() -> char {
+    if crate::tools::bash::shell().kind == crate::tools::bash::ShellKind::PowerShell { '\'' } else { '"' }
+}
+
 fn no_model(_: &Context) -> (Vec<Content>, StopReason) {
     answer("Summary.")
 }
@@ -790,7 +796,7 @@ fn ask_me_first_takes_approved_and_declined() {
         assert_eq!(h.until_finished(n), RunOutcome::Success);
     }
     let commands: Vec<String> = h.bash.lock().unwrap().iter().map(|(args, _)| args["command"].as_str().unwrap().to_owned()).collect();
-    assert_eq!(commands, ["deploy v2", "echo skipped"]);
+    assert_eq!(commands, [format!("deploy {q}v2{q}", q = shell_quote()), "echo skipped".to_owned()]);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1028,8 +1034,8 @@ fn a_follow_up_starts_a_new_run_with_the_last_report() {
     h.until_finished(2);
     let commands: Vec<String> = h.bash.lock().unwrap().iter().map(|(args, _)| args["command"].as_str().unwrap().to_owned()).collect();
     assert_eq!(commands.len(), 2);
-    assert_eq!(commands[0], "echo first");
-    assert!(commands[1].starts_with("echo second\n\n# Last run's report\nSummary of: ran echo first"), "{commands:?}");
+    assert_eq!(commands[0], format!("echo {q}first{q}", q = shell_quote()));
+    assert!(commands[1].starts_with("echo ") && commands[1].contains("second\n\n# Last run's report\nSummary of: ran echo "), "{commands:?}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1083,7 +1089,7 @@ fn a_message_during_a_run_with_no_agent_to_steer_waits_for_the_next_run_and_the_
     h.until_finished(2);
     let commands: Vec<String> = h.bash.lock().unwrap().iter().map(|(args, _)| args["command"].as_str().unwrap().to_owned()).collect();
     assert_eq!(commands.len(), 2);
-    assert!(commands[1].starts_with("echo second"), "{commands:?}");
+    assert!(commands[1].starts_with(&format!("echo {}second", shell_quote())), "{commands:?}");
     assert!(shown(&h), "the run it started shows it");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1114,7 +1120,8 @@ fn fire_runs_a_trigger_and_queues_behind_a_run() {
     h.until_finished(2);
     let commands: Vec<String> = h.bash.lock().unwrap().iter().map(|(args, _)| args["command"].as_str().unwrap().to_owned()).collect();
     assert_eq!(commands.len(), 2);
-    assert!(commands[0].starts_with("check a.rs") && commands[1].starts_with("check b.rs"), "{commands:?}");
+    assert!(commands[0].starts_with(&format!("check {}a.rs", shell_quote())), "{commands:?}");
+    assert!(commands[1].starts_with(&format!("check {}b.rs", shell_quote())), "{commands:?}");
     let triggers: Vec<String> = h
         .flow()
         .iter()

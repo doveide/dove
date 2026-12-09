@@ -1,10 +1,12 @@
 //! Files never sent to a model (Settings › AI and models › Never send these
 //! files, `privacy.neverSend` in `config.json`): `read` refuses them, the
-//! file walks of `search` and `files` skip them, and attached files that
-//! match aren't read. Patterns work like `.gitignore` lines: a name or glob
+//! file walks of `search` and `files` skip them (named as a place to look
+//! too), and attached files that match aren't read. Commands an agent runs
+//! aren't covered. Patterns work like `.gitignore` lines: a name or glob
 //! without a slash matches that name anywhere (`.env`, `*.pem`), a trailing
 //! slash matches a folder anywhere (`secrets/`), and one with a slash inside
-//! matches from the project's root (`config/prod.json`).
+//! matches from the project's root (`config/prod.json`). Letter case doesn't
+//! matter (`.ENV` is `.env`).
 //!
 //! The runtime sets the patterns as it loads its settings; the process
 //! shares them, as it shares the config they come from.
@@ -67,9 +69,9 @@ pub fn matches(patterns: &[String], relative: &str, is_dir: bool) -> bool {
     })
 }
 
-/// `*` and `?` against one path part.
+/// `*` and `?` against one path part, in any letter case.
 fn glob(pattern: &str, text: &str) -> bool {
-    let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
+    let (p, t): (Vec<char>, Vec<char>) = (pattern.to_lowercase().chars().collect(), text.to_lowercase().chars().collect());
     let (mut pi, mut ti) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
     while ti < t.len() {
@@ -120,5 +122,14 @@ mod tests {
         assert!(!matches(&patterns, "app/config/prod.json", false));
         assert!(matches(&patterns, "build/out/a.js", false));
         assert!(!matches(&patterns, "src/build/a.js", false));
+    }
+
+    #[test]
+    fn letter_case_does_not_matter() {
+        let patterns = defaults();
+        assert!(matches(&patterns, ".ENV", false));
+        assert!(matches(&patterns, "certs/SERVER.PEM", false));
+        assert!(matches(&patterns, "Secrets/token.txt", false));
+        assert!(matches(&["Config/Prod.json".to_owned()], "config/prod.json", false));
     }
 }
