@@ -48,7 +48,8 @@ fn wait_for_slot(abort: &AbortSignal) -> Result<(), String> {
 }
 
 fn answer_of(reply: &Value) -> SearchAnswer {
-    let results: Vec<&Value> = reply["results"].as_array().into_iter().flatten().filter(|result| text_of(result, &["url"]).is_some()).collect();
+    let results: Vec<&Value> =
+        reply["results"].as_array().into_iter().flatten().filter(|result| text_of(result, &["url"]).is_some()).collect();
     let summaries: Vec<String> = results
         .iter()
         .filter_map(|result| {

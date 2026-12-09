@@ -86,7 +86,13 @@ pub fn schema() -> Value {
                 property["enumDescriptions"] = Value::from(
                     choices
                         .iter()
-                        .map(|choice| if choice.description.is_empty() { choice.label.to_string() } else { format!("{}: {}", choice.label, choice.description) })
+                        .map(|choice| {
+                            if choice.description.is_empty() {
+                                choice.label.to_string()
+                            } else {
+                                format!("{}: {}", choice.label, choice.description)
+                            }
+                        })
                         .collect::<Vec<_>>(),
                 );
             }
@@ -148,11 +154,8 @@ pub fn banner(path: &Path, cx: &App) -> Option<AnyElement> {
     let t = tokens(cx);
     let project = path.parent().and_then(Path::file_name).is_some_and(|dir| dir == ".dove");
     // Saved with a mistake in it: the settings it held last stay.
-    let error = if project {
-        path.parent().and_then(Path::parent).and_then(store::project_error)
-    } else {
-        crate::settings::user_file_error()
-    };
+    let error =
+        if project { path.parent().and_then(Path::parent).and_then(store::project_error) } else { crate::settings::user_file_error() };
     let text: SharedString = match (&error, project) {
         (Some(why), _) => {
             format!("dove can't read this file ({why}). Until it's fixed, dove keeps the settings it had and saves no change to it.").into()
@@ -201,21 +204,17 @@ pub fn unreadable_notice(why: String, window: &mut Window, cx: &mut App) {
         .content(|_, _, cx| {
             h_flex()
                 .mt(px(8.))
-                .child(
-                    Button::new("settings-unreadable-open")
-                        .primary()
-                        .small()
-                        .label("Open settings.json")
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            if let Some(workspace) = cx.try_global::<crate::panes::PaneDeps>().map(|deps| deps.workspace.clone()) {
-                                let file = store::user_file();
-                                window.defer(cx, move |window, cx| {
-                                    let _ = workspace.update(cx, |workspace, cx| workspace.open_file(file, window, cx));
-                                });
-                            }
-                            this.dismiss(window, cx);
-                        })),
-                )
+                .child(Button::new("settings-unreadable-open").primary().small().label("Open settings.json").on_click(cx.listener(
+                    |this, _: &ClickEvent, window, cx| {
+                        if let Some(workspace) = cx.try_global::<crate::panes::PaneDeps>().map(|deps| deps.workspace.clone()) {
+                            let file = store::user_file();
+                            window.defer(cx, move |window, cx| {
+                                let _ = workspace.update(cx, |workspace, cx| workspace.open_file(file, window, cx));
+                            });
+                        }
+                        this.dismiss(window, cx);
+                    },
+                )))
                 .into_any_element()
         });
     window.push_notification(notification, cx);
@@ -242,7 +241,8 @@ mod tests {
 
     #[test]
     fn hints_say_the_kind_and_default_or_the_choices() {
-        const CHOICES: &[Choice] = &[Choice::new(Def::Str("ask"), "Ask"), Choice::new(Def::Str("allow"), "Allow"), Choice::new(Def::Str("never"), "Never")];
+        const CHOICES: &[Choice] =
+            &[Choice::new(Def::Str("ask"), "Ask"), Choice::new(Def::Str("allow"), "Allow"), Choice::new(Def::Str("never"), "Never")];
         let select = Setting::new("a.b", Page::Agents, "", "", Def::Str("ask"), Control::Select(CHOICES));
         assert_eq!(hint(&select), "ask \u{b7} allow \u{b7} never");
         let number = Setting::new("a.c", Page::Agents, "", "", Def::Int(80), Control::Number { min: 0., max: 100., step: 5., unit: "%" });

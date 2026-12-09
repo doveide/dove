@@ -120,13 +120,8 @@ impl TestsPanel {
                 for module in &package.modules {
                     if module.cases.iter().any(|&case| entry.states[case] == State::Failed) {
                         self.expanded.insert(GroupKey::Project(entry.key.clone()));
-                        self.expanded
-                            .insert(GroupKey::Package(entry.key.clone(), package.name.clone()));
-                        self.expanded.insert(GroupKey::Module(
-                            entry.key.clone(),
-                            package.name.clone(),
-                            module.name.clone(),
-                        ));
+                        self.expanded.insert(GroupKey::Package(entry.key.clone(), package.name.clone()));
+                        self.expanded.insert(GroupKey::Module(entry.key.clone(), package.name.clone(), module.name.clone()));
                     }
                 }
             }
@@ -137,15 +132,8 @@ impl TestsPanel {
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let query = self.filter.read(cx).value().to_string();
         let store = self.store.read(cx);
-        let views: Vec<ProjectView<'_>> = store
-            .projects
-            .iter()
-            .map(|entry| ProjectView {
-                key: &entry.key,
-                cases: &entry.cases,
-                packages: &entry.packages,
-            })
-            .collect();
+        let views: Vec<ProjectView<'_>> =
+            store.projects.iter().map(|entry| ProjectView { key: &entry.key, cases: &entry.cases, packages: &entry.packages }).collect();
         let view = View {
             expanded: &self.expanded,
             query: &query,
@@ -154,10 +142,8 @@ impl TestsPanel {
             group_modules: self.group_modules,
             hide_passed: self.hide_passed,
         };
-        let mut rows: Vec<PaneRow> = tree::rows(&views, &view, |project, case| store.projects[project].states[case])
-            .into_iter()
-            .map(PaneRow::Tree)
-            .collect();
+        let mut rows: Vec<PaneRow> =
+            tree::rows(&views, &view, |project, case| store.projects[project].states[case]).into_iter().map(PaneRow::Tree).collect();
         if !view.filtering() {
             rows.extend(
                 store
@@ -212,10 +198,7 @@ impl TestsPanel {
             let Some(test) = entry.cases.get(case) else {
                 return;
             };
-            Selected::Case {
-                project: entry.key.clone(),
-                id: test.id.clone(),
-            }
+            Selected::Case { project: entry.key.clone(), id: test.id.clone() }
         };
         self.store.update(cx, |store, cx| store.select(Some(selected), cx));
         self.show_detail(window, cx);
@@ -226,8 +209,7 @@ impl TestsPanel {
         let Some(key) = self.store.read(cx).projects.get(project).map(|entry| entry.key.clone()) else {
             return;
         };
-        self.store
-            .update(cx, |store, cx| store.select(Some(Selected::Project { project: key }), cx));
+        self.store.update(cx, |store, cx| store.select(Some(Selected::Project { project: key }), cx));
         self.show_detail(window, cx);
     }
 
@@ -241,19 +223,13 @@ impl TestsPanel {
     /// Open the file a test is defined in, at its line.
     fn go_to(&self, project: usize, case: usize, window: &mut Window, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
-        let Some(location) = store
-            .projects
-            .get(project)
-            .and_then(|entry| entry.cases.get(case))
-            .and_then(|case| case.location.clone())
+        let Some(location) = store.projects.get(project).and_then(|entry| entry.cases.get(case)).and_then(|case| case.location.clone())
         else {
             return;
         };
         let workspace = self.deps.workspace.clone();
         window.defer(cx, move |window, cx| {
-            let _ = workspace.update(cx, |workspace, cx| {
-                workspace.open_file_at(location.path, location.line, location.col, window, cx)
-            });
+            let _ = workspace.update(cx, |workspace, cx| workspace.open_file_at(location.path, location.line, location.col, window, cx));
         });
     }
 
@@ -262,10 +238,9 @@ impl TestsPanel {
         let request = {
             let store = self.store.read(cx);
             let project = match row {
-                Row::Project { project, .. }
-                | Row::Package { project, .. }
-                | Row::Module { project, .. }
-                | Row::Case { project, .. } => *project,
+                Row::Project { project, .. } | Row::Package { project, .. } | Row::Module { project, .. } | Row::Case { project, .. } => {
+                    *project
+                }
             };
             let Some(entry) = store.projects.get(project) else {
                 return;
@@ -276,10 +251,7 @@ impl TestsPanel {
                 Row::Module { package, module, .. } => tree::group_cases(&entry.packages, Some(*package), Some(*module)),
                 Row::Case { case, .. } => vec![*case],
             };
-            Request::Cases(
-                entry.key.clone(),
-                cases.into_iter().map(|case| entry.cases[case].id.clone()).collect(),
-            )
+            Request::Cases(entry.key.clone(), cases.into_iter().map(|case| entry.cases[case].id.clone()).collect())
         };
         self.run(request, cx);
     }
@@ -335,22 +307,13 @@ impl TestsPanel {
                 .flex_none()
                 .gap(px(5.))
                 .child(Icon::new(icon).size(px(13.)).text_color(color))
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .text_color(t.text)
-                        .child(SharedString::from(value.to_string())),
-                )
+                .child(div().text_size(px(12.5)).text_color(t.text).child(SharedString::from(value.to_string())))
                 .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
         };
         let time = match (store.progress(), store.elapsed()) {
             (Some((done, planned)), elapsed) => {
                 let elapsed = elapsed.map(format::duration).unwrap_or_default();
-                if planned > 0 {
-                    format!("{done}/{planned} · {elapsed}")
-                } else {
-                    format!("{done} · {elapsed}")
-                }
+                if planned > 0 { format!("{done}/{planned} · {elapsed}") } else { format!("{done} · {elapsed}") }
             }
             (None, Some(elapsed)) => format::duration(elapsed),
             (None, None) => String::new(),
@@ -366,9 +329,7 @@ impl TestsPanel {
             .child(count(IconName::CircleCheck, t.status_done, counts.passed, "Passed"))
             .child(count(IconName::CircleX, t.danger, counts.failed, "Failed"))
             .child(count(IconName::CircleDashed, t.text_muted, counts.skipped, "Skipped"))
-            .when(not_run > 0, |this| {
-                this.child(count(IconName::Circle, t.line_number, not_run, "Not run"))
-            })
+            .when(not_run > 0, |this| this.child(count(IconName::Circle, t.line_number, not_run, "Not run")))
             .child(div().flex_1())
             .child(
                 div()
@@ -388,13 +349,7 @@ impl TestsPanel {
         let running = store.is_running() || store.is_pending();
         let has_tests = store.projects.iter().any(|entry| !entry.cases.is_empty() || entry.project.kind == Kind::Custom);
         let watch = store.watch;
-        let on = ease(
-            ease_id("tests-watch", cx.entity_id().as_u64()),
-            if watch { 1. } else { 0. },
-            SELECT_EASE,
-            window,
-            cx,
-        );
+        let on = ease(ease_id("tests-watch", cx.entity_id().as_u64()), if watch { 1. } else { 0. }, SELECT_EASE, window, cx);
         let primary = |id: &'static str, icon: IconName, label: &'static str| {
             h_flex()
                 .id(id)
@@ -423,9 +378,7 @@ impl TestsPanel {
                 .bg(t.raised_bg)
                 .text_size(px(12.5))
                 .text_color(t.text)
-                .when(enabled, |this| {
-                    this.cursor_pointer().hover(|style| style.bg(t.hover_bg))
-                })
+                .when(enabled, |this| this.cursor_pointer().hover(|style| style.bg(t.hover_bg)))
                 .when(!enabled, |this| this.opacity(0.5))
                 .child(Icon::new(icon).size(px(13.)).text_color(t.text_secondary))
                 .child(label)
@@ -445,13 +398,11 @@ impl TestsPanel {
                 .into_any_element()
         };
         let run_all = (running || failed > 0).then(|| {
-            secondary("tests-run-all", IconName::Play, "Run all", has_tests && !running).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    if !running {
-                        this.run(Request::All, cx);
-                    }
-                },
-            ))
+            secondary("tests-run-all", IconName::Play, "Run all", has_tests && !running).on_click(cx.listener(move |this, _, _, cx| {
+                if !running {
+                    this.run(Request::All, cx);
+                }
+            }))
         });
         let watch_toggle = h_flex()
             .id("tests-watch")
@@ -465,18 +416,8 @@ impl TestsPanel {
             .border_color(mix(t.border_strong, t.accent_border, on * 0.5))
             .cursor_pointer()
             .hover(|style| style.bg(t.hover_bg))
-            .child(
-                div()
-                    .size(px(6.))
-                    .rounded_full()
-                    .bg(mix(t.text_muted, t.status_done, on)),
-            )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(mix(t.text_secondary, t.text, on))
-                    .child("Watch"),
-            )
+            .child(div().size(px(6.)).rounded_full().bg(mix(t.text_muted, t.status_done, on)))
+            .child(div().text_size(px(12.)).text_color(mix(t.text_secondary, t.text, on)).child("Watch"))
             .tooltip(move |window, cx| {
                 Tooltip::new(if watch {
                     "Saving a file reruns its project's tests · on"
@@ -526,14 +467,10 @@ impl TestsPanel {
             .border_color(t.border)
             .child(Icon::new(IconName::Search).size(px(13.)).text_color(t.text_muted))
             .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&self.filter)
-                        .small()
-                        .appearance(false)
-                        .cleanable(true)
-                        .px_0()
-                        .text_size(px(12.5)),
-                ),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&self.filter).small().appearance(false).cleanable(true).px_0().text_size(px(12.5))),
             )
             .child(
                 div()
@@ -566,20 +503,8 @@ impl TestsPanel {
             _ => false,
         };
         let hovered = self.hovered == Some(ix);
-        let hover = ease(
-            ease_id("tests-row-hover", ix as u64),
-            if hovered && !selected { 1. } else { 0. },
-            HOVER_EASE,
-            window,
-            cx,
-        );
-        let picked = ease(
-            ease_id("tests-row-selected", ix as u64),
-            if selected { 1. } else { 0. },
-            SELECT_EASE,
-            window,
-            cx,
-        );
+        let hover = ease(ease_id("tests-row-hover", ix as u64), if hovered && !selected { 1. } else { 0. }, HOVER_EASE, window, cx);
+        let picked = ease(ease_id("tests-row-selected", ix as u64), if selected { 1. } else { 0. }, SELECT_EASE, window, cx);
         let body = match row {
             PaneRow::Tree(Row::Case { project, case, depth, state }) => {
                 self.render_case(ix, project, case, depth, state, hovered, picked, &t, cx)
@@ -614,10 +539,8 @@ impl TestsPanel {
         let store = self.store.read(cx);
         let entry = &store.projects[project];
         let test = &entry.cases[case];
-        let duration = entry.results[case]
-            .as_ref()
-            .and_then(|result| result.duration)
-            .map(|duration| SharedString::from(format::duration(duration)));
+        let duration =
+            entry.results[case].as_ref().and_then(|result| result.duration).map(|duration| SharedString::from(format::duration(duration)));
         let name = SharedString::from(test.name.clone());
         let can_debug = entry.project.kind != Kind::Custom;
         let has_location = test.location.is_some();
@@ -629,27 +552,25 @@ impl TestsPanel {
             h_flex()
                 .flex_none()
                 .gap(px(2.))
-                .child(row_button(("tests-run-case", ix), IconName::Play, "Run test", t).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.run_row(&run_row, cx);
-                    },
-                )))
+                .child(row_button(("tests-run-case", ix), IconName::Play, "Run test", t).on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.run_row(&run_row, cx);
+                })))
                 .when(can_debug, |this| {
-                    this.child(row_button(("tests-debug-case", ix), IconName::Bug, "Debug test", t).on_click(
-                        cx.listener(move |this, _, window, cx| {
+                    this.child(row_button(("tests-debug-case", ix), IconName::Bug, "Debug test", t).on_click(cx.listener(
+                        move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.debug(project, case, window, cx);
-                        }),
-                    ))
+                        },
+                    )))
                 })
                 .when(has_location, |this| {
-                    this.child(row_button(("tests-goto-case", ix), IconName::FileCode, "Go to test", t).on_click(
-                        cx.listener(move |this, _, window, cx| {
+                    this.child(row_button(("tests-goto-case", ix), IconName::FileCode, "Go to test", t).on_click(cx.listener(
+                        move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.go_to(project, case, window, cx);
-                        }),
-                    ))
+                        },
+                    )))
                 })
         });
         h_flex()
@@ -679,12 +600,7 @@ impl TestsPanel {
                 Some(actions) => this.child(actions),
                 None => this.when_some(duration, |this, duration| {
                     this.child(
-                        div()
-                            .flex_none()
-                            .font_family(t.mono_font.clone())
-                            .text_size(px(11.))
-                            .text_color(t.line_number)
-                            .child(duration),
+                        div().flex_none().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.line_number).child(duration),
                     )
                 }),
             })
@@ -700,42 +616,19 @@ impl TestsPanel {
     fn render_group(&self, ix: usize, row: Row, hovered: bool, t: &Tokens, cx: &mut Context<Self>) -> Stateful<Div> {
         let store = self.store.read(cx);
         let (project, depth, expanded, summary) = match row {
-            Row::Project {
-                project,
-                depth,
-                expanded,
-                summary,
-            }
-            | Row::Package {
-                project,
-                depth,
-                expanded,
-                summary,
-                ..
-            }
-            | Row::Module {
-                project,
-                depth,
-                expanded,
-                summary,
-                ..
-            } => (project, depth, expanded, summary),
+            Row::Project { project, depth, expanded, summary }
+            | Row::Package { project, depth, expanded, summary, .. }
+            | Row::Module { project, depth, expanded, summary, .. } => (project, depth, expanded, summary),
             Row::Case { .. } => unreachable!("cases are drawn by render_case"),
         };
         let entry = &store.projects[project];
         let (name, icon, key) = match row {
-            Row::Project { .. } => (
-                SharedString::from(entry.project.name.clone()),
-                kind_icon(entry.project.kind, t),
-                GroupKey::Project(entry.key.clone()),
-            ),
+            Row::Project { .. } => {
+                (SharedString::from(entry.project.name.clone()), kind_icon(entry.project.kind, t), GroupKey::Project(entry.key.clone()))
+            }
             Row::Package { package, .. } => {
                 let name = entry.packages[package].name.clone();
-                (
-                    SharedString::from(name.clone()),
-                    kind_icon(entry.project.kind, t),
-                    GroupKey::Package(entry.key.clone(), name),
-                )
+                (SharedString::from(name.clone()), kind_icon(entry.project.kind, t), GroupKey::Package(entry.key.clone(), name))
             }
             Row::Module { package, module, .. } => {
                 let package = &entry.packages[package];
@@ -757,12 +650,10 @@ impl TestsPanel {
         let chevron_angle = if expanded { 0. } else { -std::f32::consts::FRAC_PI_2 };
         let run_row = row.clone();
         let action = hovered.then(|| {
-            row_button(("tests-run-group", ix), IconName::Play, "Run these tests", t).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.run_row(&run_row, cx);
-                },
-            ))
+            row_button(("tests-run-group", ix), IconName::Play, "Run these tests", t).on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.run_row(&run_row, cx);
+            }))
         });
         let log_project = project;
         h_flex()
@@ -773,12 +664,7 @@ impl TestsPanel {
             .gap(px(7.))
             .rounded(px(7.))
             .cursor_pointer()
-            .child(
-                Icon::new(IconName::ChevronDown)
-                    .size(px(12.))
-                    .text_color(t.text_muted)
-                    .rotate(radians(chevron_angle)),
-            )
+            .child(Icon::new(IconName::ChevronDown).size(px(12.)).text_color(t.text_muted).rotate(radians(chevron_angle)))
             .child(icon.size(px(14.)).flex_none())
             .child(status_icon(summary.state, 14., t))
             .child(
@@ -796,11 +682,7 @@ impl TestsPanel {
             .map(|this| match action {
                 Some(action) => this.child(action),
                 None => this.child(
-                    div()
-                        .flex_none()
-                        .text_size(px(11.5))
-                        .text_color(if summary.running > 0 { t.accent } else { t.text_muted })
-                        .child(meta),
+                    div().flex_none().text_size(px(11.5)).text_color(if summary.running > 0 { t.accent } else { t.text_muted }).child(meta),
                 ),
             })
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -817,12 +699,9 @@ impl TestsPanel {
         let entry = &store.projects[project];
         let (meta, color, state, tip): (SharedString, Hsla, State, Option<SharedString>) = match &entry.discovery {
             Discovering::Running => ("discovering…".into(), t.text_muted, State::Running, None),
-            Discovering::Failed(message) => (
-                format!("{} · couldn't list tests", entry.project.label).into(),
-                t.danger,
-                State::Failed,
-                Some(message.clone()),
-            ),
+            Discovering::Failed(message) => {
+                (format!("{} · couldn't list tests", entry.project.label).into(), t.danger, State::Failed, Some(message.clone()))
+            }
             Discovering::Ready if entry.project.kind == Kind::Custom => {
                 ("custom · run to see tests".into(), t.text_muted, State::NotRun, None)
             }
@@ -851,9 +730,7 @@ impl TestsPanel {
             )
             .child(div().flex_1())
             .child(div().flex_none().text_size(px(11.5)).text_color(color).child(meta))
-            .when_some(tip, |this, tip| {
-                this.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            })
+            .when_some(tip, |this, tip| this.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
             .on_click(cx.listener(move |this, _, window, cx| this.select_log(project, window, cx)))
     }
 
@@ -866,10 +743,7 @@ impl TestsPanel {
         } else if filtering {
             ("No matching tests", "Change the filter or the status to see more.")
         } else {
-            (
-                "No tests found",
-                "dove runs cargo, go test, CTest, pytest, vitest, jest, node --test and dotnet test projects.",
-            )
+            ("No tests found", "dove runs cargo, go test, CTest, pytest, vitest, jest, node --test and dotnet test projects.")
         };
         let offer = !store.is_detecting() && !filtering;
         v_flex()
@@ -880,14 +754,7 @@ impl TestsPanel {
             .p(px(16.))
             .child(Icon::new(IconName::FlaskConical).size(px(22.)).text_color(t.text_muted))
             .child(div().text_size(t.row_size).text_color(t.text_secondary).child(title))
-            .child(
-                div()
-                    .max_w(px(300.))
-                    .text_center()
-                    .text_size(px(12.))
-                    .text_color(t.text_muted)
-                    .child(detail),
-            )
+            .child(div().max_w(px(300.)).text_center().text_size(px(12.)).text_color(t.text_muted).child(detail))
             .when(offer, |this| {
                 this.child(
                     div()
@@ -985,12 +852,9 @@ impl Panel for TestsPanel {
         let weak = cx.weak_entity();
         let item = |label: &'static str, icon: IconName, enabled: bool, action: fn(&mut Self, &mut Window, &mut Context<Self>)| {
             let weak = weak.clone();
-            PopupMenuItem::new(label)
-                .icon(icon)
-                .disabled(!enabled)
-                .on_click(move |_, window, cx| {
-                    let _ = weak.update(cx, |this, cx| action(this, window, cx));
-                })
+            PopupMenuItem::new(label).icon(icon).disabled(!enabled).on_click(move |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| action(this, window, cx));
+            })
         };
         let check = |label: &'static str, checked: bool, action: fn(&mut Self, &mut Context<Self>)| {
             let weak = weak.clone();
@@ -999,34 +863,26 @@ impl Panel for TestsPanel {
             })
         };
         let menu = menu
-            .item(item("Run all", IconName::Play, has_projects && !running, |this, _, cx| {
-                this.run(Request::All, cx)
+            .item(item("Run all", IconName::Play, has_projects && !running, |this, _, cx| this.run(Request::All, cx)))
+            .item(item("Rerun failed", IconName::RotateCcw, failed && !running, |this, _, cx| this.run(Request::Failed, cx)))
+            .item(item("Stop", IconName::Square, running, |this, _, cx| this.store.update(cx, |store, cx| store.stop(cx))))
+            .separator()
+            .item(check("Group by project", self.group_projects, |this, cx| {
+                this.group_projects = !this.group_projects;
+                this.rebuild(cx);
             }))
-        .item(item("Rerun failed", IconName::RotateCcw, failed && !running, |this, _, cx| {
-            this.run(Request::Failed, cx)
-        }))
-        .item(item("Stop", IconName::Square, running, |this, _, cx| {
-            this.store.update(cx, |store, cx| store.stop(cx))
-        }))
-        .separator()
-        .item(check("Group by project", self.group_projects, |this, cx| {
-            this.group_projects = !this.group_projects;
-            this.rebuild(cx);
-        }))
-        .item(check("Group by file", self.group_modules, |this, cx| {
-            this.group_modules = !this.group_modules;
-            this.rebuild(cx);
-        }))
-        .separator()
-        .item(item("Refresh tests", IconName::RefreshCw, !running, |this, _, cx| {
-            this.store.update(cx, |store, cx| store.refresh(cx))
-        }))
-        .item(item(
-            if has_custom { "Edit test command…" } else { "Add a test command…" },
-            IconName::SquareTerminal,
-            true,
-            |this, window, cx| this.open_form(window, cx),
-        ));
+            .item(check("Group by file", self.group_modules, |this, cx| {
+                this.group_modules = !this.group_modules;
+                this.rebuild(cx);
+            }))
+            .separator()
+            .item(item("Refresh tests", IconName::RefreshCw, !running, |this, _, cx| this.store.update(cx, |store, cx| store.refresh(cx))))
+            .item(item(
+                if has_custom { "Edit test command…" } else { "Add a test command…" },
+                IconName::SquareTerminal,
+                true,
+                |this, window, cx| this.open_form(window, cx),
+            ));
         if has_custom {
             menu.item(item("Remove test command", IconName::Trash, true, |this, _, cx| {
                 this.store.update(cx, |store, cx| store.set_custom(None, cx))

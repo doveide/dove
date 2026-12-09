@@ -287,14 +287,53 @@ fn framed_window() {
         let class = w!("DoveDesktopTestFramed");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(framed_proc), lpszClassName: class, ..Default::default() });
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
-        let window =
-            CreateWindowExW(WS_EX_NOACTIVATE, class, w!("dove test: licence"), style, OFF_SCREEN, OFF_SCREEN, 360, 160, None, None, None, None)
-                .unwrap();
+        let window = CreateWindowExW(
+            WS_EX_NOACTIVATE,
+            class,
+            w!("dove test: licence"),
+            style,
+            OFF_SCREEN,
+            OFF_SCREEN,
+            360,
+            160,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         let child = WS_CHILD | WS_VISIBLE;
-        CreateWindowExW(Default::default(), w!("Static"), w!("The licence key is missing."), child, 10, 10, 320, 24, Some(window), None, None, None)
-            .unwrap();
+        CreateWindowExW(
+            Default::default(),
+            w!("Static"),
+            w!("The licence key is missing."),
+            child,
+            10,
+            10,
+            320,
+            24,
+            Some(window),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         let id = Some(HMENU(8 as *mut _));
-        CreateWindowExW(Default::default(), w!("Button"), w!("&Dismiss"), child | WS_TABSTOP, 240, 80, 90, 28, Some(window), id, None, None).unwrap();
+        CreateWindowExW(
+            Default::default(),
+            w!("Button"),
+            w!("&Dismiss"),
+            child | WS_TABSTOP,
+            240,
+            80,
+            90,
+            28,
+            Some(window),
+            id,
+            None,
+            None,
+        )
+        .unwrap();
     }
 }
 
@@ -741,7 +780,10 @@ fn a_command_that_shows_a_dialog_ends_the_call_and_runs_on_as_a_service() {
     assert!(began.elapsed() < Duration::from_secs(60), "ended on the dialog, not on the timeout: {:?}\n{text}", began.elapsed());
     assert!(output.is_error, "{text}");
     let name = text.split("as service `").nth(1).and_then(|rest| rest.split('`').next()).unwrap_or_else(|| panic!("{text}")).to_owned();
-    assert!(text.starts_with("[Still running after ") && text.contains(&format!(", as service `{name}`: it is showing a dialog]\n")), "{text}");
+    assert!(
+        text.starts_with("[Still running after ") && text.contains(&format!(", as service `{name}`: it is showing a dialog]\n")),
+        "{text}"
+    );
     assert!(text.contains("starting"), "what it printed so far: {text}");
     let window = assert_dialog(&h, &output, "It");
     assert!(text.contains(&format!("It keeps running as service `{name}`. To get past it, get the button that fits pressed")), "{text}");

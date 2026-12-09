@@ -123,10 +123,7 @@ pub fn overlay(run: &RunView, graph: Option<&dove_flow::model::Graph>, now: Inst
         for node in &graph.nodes {
             let waits = !node.kind.is_trigger();
             if waits && !nodes.contains_key(node.id.as_str()) {
-                nodes.insert(
-                    node.id.as_str().into(),
-                    NodeRun { state: NodeState::Queued, ..NodeRun::default() },
-                );
+                nodes.insert(node.id.as_str().into(), NodeRun { state: NodeState::Queued, ..NodeRun::default() });
             }
         }
     }
@@ -203,7 +200,8 @@ impl FlowRunPanel {
         let Some(session) = self.session(cx) else { return };
         let (changes, key, flow, overlay) = {
             let Some(view) = session.read(cx).flow() else { return };
-            let overlay = view.run.as_ref().map(|run| overlay(run, view.flow.as_deref().map(|flow| &flow.graph), Instant::now())).unwrap_or_default();
+            let overlay =
+                view.run.as_ref().map(|run| overlay(run, view.flow.as_deref().map(|flow| &flow.graph), Instant::now())).unwrap_or_default();
             (view.changes, (view.id.clone(), view.rev), view.flow.clone(), overlay)
         };
         if self.fed == Some(changes) {
@@ -355,15 +353,11 @@ impl FlowRunPanel {
             .border_b_1()
             .border_color(t.warning.opacity(0.35))
             .child(div().flex_none().size(px(7.)).rounded_full().bg(t.warning))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(12.5))
-                    .text_color(t.warning)
-                    .child(format!("Paused · spent {} of {} budget", usd(run.spent_usd), usd(limit))),
-            );
+            .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(t.warning).child(format!(
+                "Paused · spent {} of {} budget",
+                usd(run.spent_usd),
+                usd(limit)
+            )));
         for (ix, amount) in continue_options(limit).into_iter().enumerate() {
             row = row.child(
                 action_button(("flow-run-continue", ix), format!("Continue up to {}", usd(amount)), ix == 0, t)
@@ -451,14 +445,11 @@ impl Panel for FlowRunPanel {
             }
             None => name,
         };
-        h_flex()
-            .gap(px(9.))
-            .child(header_tile(IconName::Workflow, &t))
-            .child(
-                v_flex()
-                    .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(name))
-                    .child(div().text_size(px(11.)).text_color(t.text_muted).child(meta)),
-            )
+        h_flex().gap(px(9.)).child(header_tile(IconName::Workflow, &t)).child(
+            v_flex()
+                .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(name))
+                .child(div().text_size(px(11.)).text_color(t.text_muted).child(meta)),
+        )
     }
 
     /// The status pill, Open chat and Stop.
@@ -489,7 +480,10 @@ impl Panel for FlowRunPanel {
             h_flex()
                 .gap(px(8.))
                 .children(run.as_ref().map(|run| self.render_status(run, &t, cx)))
-                .child(button("flow-run-open-chat", "Open chat").on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_chat(window, cx))))
+                .child(
+                    button("flow-run-open-chat", "Open chat")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_chat(window, cx))),
+                )
                 .when(running && !paused, |row| {
                     row.child(button("flow-run-stop", "Stop").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.stop(cx))))
                 }),
@@ -539,7 +533,13 @@ mod tests {
         let mut view = None;
         FlowView::apply(
             &mut view,
-            FlowEvent::Loaded { flow: "rb".into(), name: "Research + build".into(), rev: 3, chosen_by: ChosenBy::Project, file: file.into() },
+            FlowEvent::Loaded {
+                flow: "rb".into(),
+                name: "Research + build".into(),
+                rev: 3,
+                chosen_by: ChosenBy::Project,
+                file: file.into(),
+            },
             Instant::now(),
         );
         view
@@ -583,7 +583,8 @@ mod tests {
         assert_eq!(status(&current, now).text, "Paused · spent $10.02 of $10");
         assert_eq!(status(&current, now).tone, Tone::Paused);
 
-        current.finished = Some(crate::agents::Finished { outcome: RunOutcome::Success, cost_usd: 1.2, duration: Duration::from_secs(100), files: None });
+        current.finished =
+            Some(crate::agents::Finished { outcome: RunOutcome::Success, cost_usd: 1.2, duration: Duration::from_secs(100), files: None });
         assert_eq!(status(&current, now).text, "Done · 1m 40s · 2 agents · $1.20");
     }
 

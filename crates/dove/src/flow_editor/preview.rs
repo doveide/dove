@@ -61,9 +61,13 @@ pub fn preview(flow: &Flow, w: f32, h: f32, changes: &FlowDiff, cx: &App) -> Any
         let mark = changes.wire(wire);
         // A removed or added node's wires go with it, unlabelled.
         let label: Option<(Option<IconName>, String, Hsla)> = match mark {
-            Some(mark) if [&wire.from.node, &wire.to.node].iter().all(|id| !matches!(changes.nodes.get(*id), Some(Mark::Added | Mark::Removed))) => {
+            Some(mark)
+                if [&wire.from.node, &wire.to.node]
+                    .iter()
+                    .all(|id| !matches!(changes.nodes.get(*id), Some(Mark::Added | Mark::Removed))) =>
+            {
                 Some((geometry::is_ask(wire).then_some(IconName::Reply), diff::wire_label(mark, wire), with_alpha(mark_color(mark), 0x80)))
-            },
+            }
             Some(_) => None,
             None => wire.retry.map(|retry| {
                 let kind = flow.graph.node(&wire.from.node).map_or(NodeKind::OnPrompt, |node| node.kind.clone());
@@ -111,7 +115,12 @@ pub fn preview(flow: &Flow, w: f32, h: f32, changes: &FlowDiff, cx: &App) -> Any
         let [sx, sy] = view.to_screen([rect.x, rect.y]);
         let (cw, ch) = (rect.w * z, rect.h * z);
         let faded = fade && !changes.touches(&node.id);
-        ports.extend(card.ports.iter().map(|slot| PortShape { at: [node.at[0] + slot.at[0], node.at[1] + slot.at[1]], pin: slot.pin, lit: false, dimmed: faded }));
+        ports.extend(card.ports.iter().map(|slot| PortShape {
+            at: [node.at[0] + slot.at[0], node.at[1] + slot.at[1]],
+            pin: slot.pin,
+            lit: false,
+            dimmed: faded,
+        }));
         // A changed node's head holds its name and the "changed" pill, not its tag ("yes / no").
         let untagged;
         let shown = if changes.nodes.get(&node.id) == Some(&Mark::Changed) && card.tag.is_some() {
@@ -121,7 +130,20 @@ pub fn preview(flow: &Flow, w: f32, h: f32, changes: &FlowDiff, cx: &App) -> Any
             card
         };
         let drawn = node_card::render(
-            CardView { node, card: shown, screen: [sx, sy], zoom: z, selected: false, problem: false, ai: false, run: None, fresh: None, on_model: None, on_fix: None, on_off: None },
+            CardView {
+                node,
+                card: shown,
+                screen: [sx, sy],
+                zoom: z,
+                selected: false,
+                problem: false,
+                ai: false,
+                run: None,
+                fresh: None,
+                on_model: None,
+                on_fix: None,
+                on_off: None,
+            },
             &t,
         );
         root = if faded { root.child(div().absolute().top_0().left_0().size_full().opacity(0.5).child(drawn)) } else { root.child(drawn) };
@@ -143,7 +165,13 @@ pub fn preview(flow: &Flow, w: f32, h: f32, changes: &FlowDiff, cx: &App) -> Any
                     // Solid, over whatever the head shows at its right.
                     .child(
                         div().rounded(px(4. * z)).bg(f.node_bg).child(
-                            div().px(px(6. * z)).rounded(px(4. * z)).bg(with_alpha(t.yellow, 0x33)).text_size(px(10. * z)).text_color(t.yellow).child("changed"),
+                            div()
+                                .px(px(6. * z))
+                                .rounded(px(4. * z))
+                                .bg(with_alpha(t.yellow, 0x33))
+                                .text_size(px(10. * z))
+                                .text_color(t.yellow)
+                                .child("changed"),
                         ),
                     ),
             ),
@@ -165,21 +193,24 @@ pub fn preview(flow: &Flow, w: f32, h: f32, changes: &FlowDiff, cx: &App) -> Any
                         .text_color(t.red)
                         .child("Removed in this version"),
                 )
-            },
+            }
             None => root,
         };
     }
     let node_bg = f.node_bg;
     let danger = t.red;
     root.child(
-        canvas(|_, _, _| {}, move |bounds, (), window, _| {
-            for rect in &removed {
-                paint::paint_dashed_outline(*rect, bounds.origin, &view, danger, window);
-            }
-            for port in &ports {
-                paint::paint_port(port, bounds.origin, &view, &f, node_bg, window);
-            }
-        })
+        canvas(
+            |_, _, _| {},
+            move |bounds, (), window, _| {
+                for rect in &removed {
+                    paint::paint_dashed_outline(*rect, bounds.origin, &view, danger, window);
+                }
+                for port in &ports {
+                    paint::paint_port(port, bounds.origin, &view, &f, node_bg, window);
+                }
+            },
+        )
         .absolute()
         .size_full(),
     )
@@ -194,7 +225,9 @@ pub fn preview(flow: &Flow, w: f32, h: f32, changes: &FlowDiff, cx: &App) -> Any
 /// design draws "212 lines".
 pub(super) fn clear_spot(path: &geometry::WirePath, rects: &[Rect], z: f32, half: f32) -> [f32; 2] {
     let (dx, dy) = ((half + 4.) / z, 12. / z);
-    let clear = |p: [f32; 2]| rects.iter().all(|rect| !(p[0] > rect.x - dx && p[0] < rect.right() + dx && p[1] > rect.y - dy && p[1] < rect.bottom() + dy));
+    let clear = |p: [f32; 2]| {
+        rects.iter().all(|rect| !(p[0] > rect.x - dx && p[0] < rect.right() + dx && p[1] > rect.y - dy && p[1] < rect.bottom() + dy))
+    };
     if clear(path.label_at) || path.segments.is_empty() {
         return path.label_at;
     }

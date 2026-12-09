@@ -171,7 +171,11 @@ pub(super) struct Flight {
 
 impl Flight {
     /// What following the agent takes: what it does wakes the review.
-    fn subscriptions(watch: &Entity<AgentSession>, worker: Option<&(Entity<AgentSession>, Arc<str>)>, cx: &mut Context<ReviewDoc>) -> Vec<Subscription> {
+    fn subscriptions(
+        watch: &Entity<AgentSession>,
+        worker: Option<&(Entity<AgentSession>, Arc<str>)>,
+        cx: &mut Context<ReviewDoc>,
+    ) -> Vec<Subscription> {
         let mut subscriptions = vec![cx.subscribe(watch, |this, _, _: &AgentSessionEvent, cx| this.follow_flights(cx))];
         if let Some((lead, _)) = worker {
             subscriptions.push(cx.subscribe(lead, |this, _, event: &AgentSessionEvent, cx| {
@@ -248,7 +252,10 @@ impl ReviewDoc {
             if agent_id(session, &read.info().name, cx) == agent.id {
                 return Some(Route::Session(session.clone()));
             }
-            worker_names(read).into_iter().find(|name| agent_id(session, name, cx) == agent.id).map(|name| Route::Worker { lead: session.clone(), name })
+            worker_names(read)
+                .into_iter()
+                .find(|name| agent_id(session, name, cx) == agent.id)
+                .map(|name| Route::Worker { lead: session.clone(), name })
         };
         self.session.as_ref().and_then(of).or_else(|| AgentStore::read_global(cx).sessions().iter().find_map(of))
     }
@@ -257,7 +264,9 @@ impl ReviewDoc {
     pub fn reachable(&self, agent: &Agent, cx: &App) -> Result<(), SharedString> {
         match self.route(agent, cx) {
             None => Err(format!("{} can't be reached: its session is no longer open.", agent.name).into()),
-            Some(Route::Session(session) | Route::Worker { lead: session, .. }) if !session.read(cx).is_live() => Err(format!("{}'s session has ended.", agent.name).into()),
+            Some(Route::Session(session) | Route::Worker { lead: session, .. }) if !session.read(cx).is_live() => {
+                Err(format!("{}'s session has ended.", agent.name).into())
+            }
             Some(_) => Ok(()),
         }
     }
@@ -265,9 +274,17 @@ impl ReviewDoc {
     /// Deliver `message`, `attachments` with it (a reply's). With `follow`,
     /// the agent's answers to its threads are read back into them. An
     /// error says why it could not go.
-    pub fn deliver(&mut self, message: Outgoing, follow: bool, attachments: Vec<Attachment>, cx: &mut Context<Self>) -> Result<(), SharedString> {
+    pub fn deliver(
+        &mut self,
+        message: Outgoing,
+        follow: bool,
+        attachments: Vec<Attachment>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), SharedString> {
         let name = message.to.name.clone();
-        let route = self.route(&message.to, cx).ok_or_else(|| SharedString::from(format!("{name} can't be reached: its session is no longer open.")))?;
+        let route = self
+            .route(&message.to, cx)
+            .ok_or_else(|| SharedString::from(format!("{name} can't be reached: its session is no longer open.")))?;
         let text = message.text.clone();
         let (watch, worker, prompt) = match route {
             Route::Session(session) => {
@@ -524,7 +541,6 @@ impl ReviewThreads {
             || self.set.read(cx).agent_session().is_some_and(|(session, _)| is_flock(session.read(cx).info()))
     }
 
-
     /// Whether the bar's clock runs: a message is out and its turn is not
     /// over, or a thread is being worked on.
     fn clock_runs(&self, cx: &App) -> bool {
@@ -583,7 +599,12 @@ impl ReviewThreads {
             let reports = fresh
                 .iter()
                 .filter(|message| message.kind == MessageKind::Result)
-                .filter_map(|message| Some((Agent::new(agent_id(&session, &message.from, cx), message.from.to_string()), ReviewerReport::from_result(&message.body)?)))
+                .filter_map(|message| {
+                    Some((
+                        Agent::new(agent_id(&session, &message.from, cx), message.from.to_string()),
+                        ReviewerReport::from_result(&message.body)?,
+                    ))
+                })
                 .collect();
             self.findings_read = messages.len();
             reports
@@ -598,7 +619,9 @@ impl ReviewThreads {
             let seen = |review: &Review, known: &str, body: &str| {
                 review.threads().iter().any(|thread| {
                     thread.anchor.path == known
-                        && thread.comments.first().is_some_and(|comment| comment.body == body && matches!(&comment.author, Author::Agent(agent) if agent.name == reviewer.name))
+                        && thread.comments.first().is_some_and(|comment| {
+                            comment.body == body && matches!(&comment.author, Author::Agent(agent) if agent.name == reviewer.name)
+                        })
                 })
             };
             let found: Vec<(dove_review::Issue, String, String)> = report
@@ -608,7 +631,11 @@ impl ReviewThreads {
                     let path = issue.location().0.to_string();
                     let known = self.known_path(&path)?;
                     issue.path = issue.path.replacen(&path, &known, 1);
-                    let body = if issue.fix.trim().is_empty() { issue.problem.trim().to_string() } else { format!("{}\n\n{}", issue.problem.trim(), issue.fix.trim()) };
+                    let body = if issue.fix.trim().is_empty() {
+                        issue.problem.trim().to_string()
+                    } else {
+                        format!("{}\n\n{}", issue.problem.trim(), issue.fix.trim())
+                    };
                     (!seen(&self.review, &known, &body)).then_some((issue, known, body))
                 })
                 .collect();
@@ -620,9 +647,12 @@ impl ReviewThreads {
             // Another view of this review may have read the same result a
             // moment ago: what counts is what the review holds now.
             let took = self.edit(cx, |review| {
-                let issues: Vec<dove_review::Issue> = found.into_iter().filter(|(_, known, body)| !seen(review, known, body)).map(|(issue, ..)| issue).collect();
+                let issues: Vec<dove_review::Issue> =
+                    found.into_iter().filter(|(_, known, body)| !seen(review, known, body)).map(|(issue, ..)| issue).collect();
                 let first = review.next_id();
-                review.import_findings(&issues, &reviewer, first, now(), edit, |path| texts.iter().find(|(known, _)| known == path).map(|(_, text)| &**text))
+                review.import_findings(&issues, &reviewer, first, now(), edit, |path| {
+                    texts.iter().find(|(known, _)| known == path).map(|(_, text)| &**text)
+                })
             });
             match took {
                 Ok(ids) => imported += ids.len(),
@@ -635,7 +665,11 @@ impl ReviewThreads {
             let (session, read) = (session.entity_id(), self.findings_read);
             let told = cx.default_global::<FindingsTold>().0.insert(session, read);
             if told.is_none_or(|told| told < read) {
-                let text = if imported == 1 { "A reviewer found 1 problem; it waits in the review.".to_string() } else { format!("A reviewer found {imported} problems; they wait in the review.") };
+                let text = if imported == 1 {
+                    "A reviewer found 1 problem; it waits in the review.".to_string()
+                } else {
+                    format!("A reviewer found {imported} problems; they wait in the review.")
+                };
                 cx.emit(ReviewEvent::Notice(text.into()));
             }
             self.changed(None, cx);

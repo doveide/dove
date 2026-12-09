@@ -7,18 +7,14 @@ use gpui_kit::SharedString;
 
 /// The user's letter: their OS user name's first.
 pub fn letter() -> SharedString {
-    static LETTER: LazyLock<SharedString> = LazyLock::new(|| {
-        first_letter(&std::env::var("USERNAME").or_else(|_| std::env::var("USER")).unwrap_or_default())
-    });
+    static LETTER: LazyLock<SharedString> =
+        LazyLock::new(|| first_letter(&std::env::var("USERNAME").or_else(|_| std::env::var("USER")).unwrap_or_default()));
     LETTER.clone()
 }
 
 /// "wren" → "W" ("?" for an empty name).
 pub fn first_letter(name: &str) -> SharedString {
-    name.trim()
-        .chars()
-        .next()
-        .map_or_else(|| SharedString::new_static("?"), |c| c.to_uppercase().collect::<String>().into())
+    name.trim().chars().next().map_or_else(|| SharedString::new_static("?"), |c| c.to_uppercase().collect::<String>().into())
 }
 
 #[cfg(test)]

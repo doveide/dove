@@ -54,7 +54,10 @@ mod tests {
     #[test]
     fn the_home_folder_is_written_as_a_tilde() {
         let Some(home) = crate::paths::home_dir() else { return };
-        assert_eq!(tilde(&home.join(".config").join("dove")), format!("~/{}", std::path::Path::new(".config").join("dove").to_string_lossy()));
+        assert_eq!(
+            tilde(&home.join(".config").join("dove")),
+            format!("~/{}", std::path::Path::new(".config").join("dove").to_string_lossy())
+        );
         let elsewhere = std::path::Path::new("/elsewhere/dove");
         assert_eq!(tilde(elsewhere), elsewhere.to_string_lossy());
     }

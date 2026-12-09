@@ -226,9 +226,7 @@ impl ModelsConfig {
                 }
             }
             for custom in &provider.models {
-                let existing = models
-                    .iter()
-                    .position(|model| model.provider.as_ref() == provider_id && model.id.as_ref() == custom.id);
+                let existing = models.iter().position(|model| model.provider.as_ref() == provider_id && model.id.as_ref() == custom.id);
                 match existing {
                     Some(index) => patch(&mut models[index], &custom.patch, provider_id),
                     None => {
@@ -266,10 +264,7 @@ pub fn add_endpoint(agent_dir: &Path, name: &str, base_url: &str, keyless: bool)
         "use letters, digits, '-', '_' or '.' in the name"
     );
     anyhow::ensure!(super::spec::provider(name).is_none(), "{name} is a provider dove knows; give the server a name of its own");
-    anyhow::ensure!(
-        base_url.starts_with("http://") || base_url.starts_with("https://"),
-        "the base URL starts with http:// or https://"
-    );
+    anyhow::ensure!(base_url.starts_with("http://") || base_url.starts_with("https://"), "the base URL starts with http:// or https://");
     let path = ["models.yml", "models.yaml"]
         .iter()
         .map(|file| agent_dir.join(file))
@@ -401,9 +396,7 @@ fn thinking(config: Option<&ThinkingConfig>, reasoning: bool, api: Api) -> Optio
         Api::AnthropicMessages => {
             ThinkingSpec { mode: ThinkingMode::Budget, efforts: vec![Minimal, Low, Medium, High, XHigh], budgets: None }
         }
-        Api::GoogleGenerativeAi => {
-            ThinkingSpec { mode: ThinkingMode::Budget, efforts: vec![Minimal, Low, Medium, High], budgets: None }
-        }
+        Api::GoogleGenerativeAi => ThinkingSpec { mode: ThinkingMode::Budget, efforts: vec![Minimal, Low, Medium, High], budgets: None },
         _ => ThinkingSpec { mode: ThinkingMode::Effort, efforts: vec![Low, Medium, High], budgets: None },
     })
 }
@@ -451,13 +444,7 @@ fn new_model(
     models: &[Model],
 ) -> Option<Model> {
     let sibling = models.iter().find(|model| model.provider.as_ref() == provider_id);
-    let api = custom
-        .patch
-        .api
-        .as_deref()
-        .and_then(|api| parse_api(api, provider_id))
-        .or(provider_api)
-        .or(sibling.map(|model| model.api));
+    let api = custom.patch.api.as_deref().and_then(|api| parse_api(api, provider_id)).or(provider_api).or(sibling.map(|model| model.api));
     let base_url = custom
         .patch
         .base_url
@@ -502,8 +489,7 @@ fn run_secret_command(command: &str) -> Option<String> {
         return None;
     }
     let mut child = dove_os::spawn::shell_line(command);
-    let mut child =
-        dove_os::spawn::quiet(&mut child).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut child = dove_os::spawn::quiet(&mut child).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let mut stdout = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
         let mut out = String::new();

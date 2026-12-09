@@ -103,7 +103,15 @@ impl TopFunctionsPanel {
         });
     }
 
-    fn render_row(&self, stat: FuncStat, max_self: f64, total: f64, selected: Option<u32>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(
+        &self,
+        stat: FuncStat,
+        max_self: f64,
+        total: f64,
+        selected: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = tokens(cx);
         let store = self.store.read(cx);
         let Some(loaded) = &store.loaded else {
@@ -164,13 +172,7 @@ impl TopFunctionsPanel {
 }
 
 fn cell(text: String, width: f32, color: Hsla, t: &Tokens) -> Div {
-    div()
-        .flex_none()
-        .w(px(width))
-        .font_family(t.mono_font.clone())
-        .text_size(px(11.5))
-        .text_color(color)
-        .child(text)
+    div().flex_none().w(px(width)).font_family(t.mono_font.clone()).text_size(px(11.5)).text_color(color).child(text)
 }
 
 impl EventEmitter<PanelEvent> for TopFunctionsPanel {}
@@ -205,13 +207,11 @@ impl Panel for TopFunctionsPanel {
             .child(tile(IconName::ListChecks, t.text_secondary))
             .child(div().flex_none().child("Top functions"))
             .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::NORMAL)
-                    .text_color(t.text_muted)
-                    .child(if ranged { "by self time · in the selected range" } else { "by self time" }),
+                div().min_w_0().truncate().text_size(px(12.)).font_weight(FontWeight::NORMAL).text_color(t.text_muted).child(if ranged {
+                    "by self time · in the selected range"
+                } else {
+                    "by self time"
+                }),
             )
     }
 
@@ -327,9 +327,7 @@ impl Render for TopFunctionsPanel {
                         "profile-top-functions",
                         count,
                         cx.processor(move |this, range: Range<usize>, window, cx| {
-                            range
-                                .map(|ix| this.render_row(rows[ix], max_self, total, selected, window, cx))
-                                .collect::<Vec<_>>()
+                            range.map(|ix| this.render_row(rows[ix], max_self, total, selected, window, cx)).collect::<Vec<_>>()
                         }),
                     )
                     .flex_1()

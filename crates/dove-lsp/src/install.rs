@@ -196,11 +196,7 @@ pub fn plan(registry: &Registry, server: &Server, machine: &Machine) -> Result<P
             let node = match locate::node(registry, machine) {
                 Some(found) => Some(found.program),
                 None => {
-                    let asset = registry
-                        .node
-                        .download
-                        .get(&machine.platform)
-                        .ok_or(Blocked::Needs(Toolchain::Node))?;
+                    let asset = registry.node.download.get(&machine.platform).ok_or(Blocked::Needs(Toolchain::Node))?;
                     steps.push(Step::Node { version: registry.node.version.clone(), asset: asset.clone() });
                     None
                 }
@@ -770,7 +766,12 @@ mod tests {
         }
     }
 
-    fn machine<'a>(servers: &Path, platform: &str, which: &'a dyn Fn(&str) -> Option<PathBuf>, run: &'a dyn Fn(&Path, &[String]) -> Option<String>) -> Machine<'a> {
+    fn machine<'a>(
+        servers: &Path,
+        platform: &str,
+        which: &'a dyn Fn(&str) -> Option<PathBuf>,
+        run: &'a dyn Fn(&Path, &[String]) -> Option<String>,
+    ) -> Machine<'a> {
         Machine { which, run, servers_dir: Some(servers.to_path_buf()), platform: platform.to_owned() }
     }
 
@@ -787,10 +788,7 @@ mod tests {
         let Step::Download { asset } = &windows.steps[0] else { panic!("{windows:?}") };
         assert!(asset.url.ends_with("taplo-windows-x86_64.zip"));
         assert_eq!(windows.target(), servers.join("taplo").join("0.10.0"));
-        assert_eq!(
-            plan(registry, taplo, &machine(servers, "plan9-mips", &nothing, &no_run)),
-            Err(Blocked::NoBuild("plan9-mips".into()))
-        );
+        assert_eq!(plan(registry, taplo, &machine(servers, "plan9-mips", &nothing, &no_run)), Err(Blocked::NoBuild("plan9-mips".into())));
 
         // An npm package without Node.js: Node.js first, then npm with it.
         let json = registry.server("vscode-json-language-server").unwrap();
@@ -840,10 +838,7 @@ mod tests {
             compile_commands: false,
             initialization_options: None,
             settings: None,
-            install: Some(Install::Download {
-                version: "1.0".into(),
-                download: [("test".to_owned(), asset.clone())].into(),
-            }),
+            install: Some(Install::Download { version: "1.0".into(), download: [("test".to_owned(), asset.clone())].into() }),
         };
         (server, asset)
     }
@@ -894,10 +889,8 @@ mod tests {
         let err = execute(&plan, &server, &tampered, &mut |_| {}, &AtomicBool::new(false)).unwrap_err().to_string();
         assert!(err.contains("doesn't match its checksum"), "{err}");
         assert_eq!(fs::read_to_string(earlier.join("fls")).unwrap(), "old");
-        let left: Vec<String> = fs::read_dir(dir.path().join("fls"))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
+        let left: Vec<String> =
+            fs::read_dir(dir.path().join("fls")).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(left, ["1.0"], "no partial folder or download is left behind");
     }
 

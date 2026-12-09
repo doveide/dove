@@ -102,28 +102,14 @@ pub fn parse_agent(text: &str) -> Option<AgentDef> {
     let name = string("name")?.to_owned();
     let description = string("description")?.to_owned();
     // Definitions written before a tool's rename keep working.
-    let tools = field("tools")
-        .map(string_list)
-        .map(|tools| tools.iter().map(|tool| crate::tools::current_name(tool).to_owned()).collect());
+    let tools = field("tools").map(string_list).map(|tools| tools.iter().map(|tool| crate::tools::current_name(tool).to_owned()).collect());
     let model = field("model").map(string_list).unwrap_or_default();
     let role = string("role").map(|role| role.trim_start_matches('@').to_owned());
-    let thinking = string("thinking")
-        .and_then(|level| serde_json::from_value::<Effort>(Value::String(level.to_lowercase())).ok());
+    let thinking = string("thinking").and_then(|level| serde_json::from_value::<Effort>(Value::String(level.to_lowercase())).ok());
     let output = field("output").cloned();
     let mcp = field("mcp").and_then(Value::as_bool).unwrap_or(true);
     let isolated = field("isolated").and_then(Value::as_bool).unwrap_or(false);
-    Some(AgentDef {
-        name,
-        description,
-        tools,
-        role,
-        model,
-        thinking,
-        output,
-        mcp,
-        isolated,
-        system_prompt: body.trim().to_owned(),
-    })
+    Some(AgentDef { name, description, tools, role, model, thinking, output, mcp, isolated, system_prompt: body.trim().to_owned() })
 }
 
 /// A CSV string or a list.
@@ -194,8 +180,7 @@ fn block(lines: &[(usize, &str)], index: &mut usize, indent: usize) -> Value {
             break;
         }
         let entry = line.trim_start();
-        let Some((key, value)) = entry.split_once(':').filter(|(_, value)| value.is_empty() || value.starts_with(' '))
-        else {
+        let Some((key, value)) = entry.split_once(':').filter(|(_, value)| value.is_empty() || value.starts_with(' ')) else {
             break;
         };
         *index += 1;
@@ -228,9 +213,7 @@ fn block_scalar(lines: &[(usize, &str)], index: &mut usize, indent: usize, folde
 fn scalar(text: &str) -> Value {
     let text = strip_comment(text);
     if let Some(inner) = text.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
-        return Value::Array(
-            inner.split(',').map(str::trim).filter(|item| !item.is_empty()).map(scalar).collect(),
-        );
+        return Value::Array(inner.split(',').map(str::trim).filter(|item| !item.is_empty()).map(scalar).collect());
     }
     if text.starts_with('"') || text.starts_with('\'') {
         return Value::String(unquote(text).replace("\\\"", "\""));
@@ -319,11 +302,7 @@ mod tests {
             "---\nname: runner\ndescription: project runner\ntools: [read, grep]\nrole: \"@runner\"\nmodel:\n  - openai/gpt-5\n  - anthropic/claude-haiku-5-5\n---\nProject body\n",
         )
         .unwrap();
-        fs::write(
-            agent_dir.join("agents/runner.md"),
-            "---\nname: runner\ndescription: user runner\n---\nUser body\n",
-        )
-        .unwrap();
+        fs::write(agent_dir.join("agents/runner.md"), "---\nname: runner\ndescription: user runner\n---\nUser body\n").unwrap();
         fs::write(
             agent_dir.join("agents/writer.md"),
             "---\r\nname: writer # inline comment\r\ndescription: >\r\n  writes\r\n  docs\r\nthinking: HIGH\r\nisolated: true\r\n---\r\nWrite.\r\n",

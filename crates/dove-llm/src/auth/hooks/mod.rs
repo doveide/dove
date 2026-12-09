@@ -70,8 +70,7 @@ pub(crate) type RefreshHook = fn(&ProviderSpec, &OAuthCredentials, Env<'_>) -> a
 /// Runs on mapped credentials with the raw token response, after a login's
 /// exchange or a refresh (`after-exchange` / `after-refresh`); `stored` is
 /// the previous credential on refresh.
-pub(crate) type AfterExchangeHook =
-    fn(&mut OAuthCredentials, &Json, Phase, Option<&OAuthCredentials>) -> anyhow::Result<()>;
+pub(crate) type AfterExchangeHook = fn(&mut OAuthCredentials, &Json, Phase, Option<&OAuthCredentials>) -> anyhow::Result<()>;
 /// Credentials from the environment (`env hook=…`: ADC, AWS profiles,
 /// Foundry); `None` when the environment has none.
 pub(crate) type EnvHook = fn(&ProviderSpec, Env<'_>) -> Option<ResolvedAuth>;
@@ -118,11 +117,8 @@ const LOGIN: &[(&str, LoginHook)] = &[
     ("snowflake", snowflake::login),
     ("xiaomi", xiaomi::login),
 ];
-const REFRESH: &[(&str, RefreshHook)] = &[
-    ("cursor", cursor::refresh),
-    ("github-copilot", github_copilot::refresh),
-    ("snowflake", snowflake::refresh),
-];
+const REFRESH: &[(&str, RefreshHook)] =
+    &[("cursor", cursor::refresh), ("github-copilot", github_copilot::refresh), ("snowflake", snowflake::refresh)];
 const AFTER_EXCHANGE: &[(&str, AfterExchangeHook)] = &[
     ("anthropic-identity", identity::anthropic_identity),
     ("factory-droid-region", factory_droid::attach),

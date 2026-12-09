@@ -97,16 +97,14 @@ impl Tool {
                 Some(_) => "Download samply from its GitHub release".into(),
                 None => "Build samply with cargo install".into(),
             }),
-            Tool::PySpy => python()
-                .map(|_| "Install py-spy with pip".into())
-                .ok_or_else(|| "py-spy needs Python with pip to install".into()),
+            Tool::PySpy => {
+                python().map(|_| "Install py-spy with pip".into()).ok_or_else(|| "py-spy needs Python with pip to install".into())
+            }
             Tool::DotnetTrace => dove_os::paths::find_program("dotnet")
                 .map(|_| "Install dotnet-trace as a .NET tool".into())
                 .ok_or_else(|| "dotnet-trace needs the .NET SDK to install".into()),
             Tool::Go => Err("Install Go from https://go.dev/dl/".into()),
-            Tool::Xperf if cfg!(all(windows, target_arch = "x86_64")) => {
-                Ok("Download xperf from Microsoft's Windows SDK".into())
-            }
+            Tool::Xperf if cfg!(all(windows, target_arch = "x86_64")) => Ok("Download xperf from Microsoft's Windows SDK".into()),
             Tool::Xperf => Err("dove installs xperf on x64 Windows only".into()),
         }
     }
@@ -154,7 +152,8 @@ pub fn install(tool: Tool, progress: &dyn Fn(Progress), cancel: &AtomicBool) -> 
         Tool::Samply => match prebuilt_target() {
             Some((target, ext)) => install_samply_release(target, ext, progress, cancel)?,
             None => {
-                let cargo = dove_os::paths::find_program("cargo").ok_or("samply has no prebuilt for this machine and cargo is not installed")?;
+                let cargo =
+                    dove_os::paths::find_program("cargo").ok_or("samply has no prebuilt for this machine and cargo is not installed")?;
                 run_installer(&cargo, &["install", "--locked", "samply"], progress, cancel)?;
             }
         },
@@ -176,12 +175,7 @@ pub fn install(tool: Tool, progress: &dyn Fn(Progress), cancel: &AtomicBool) -> 
     tool.find().ok_or_else(|| format!("{} was installed but cannot be found", tool.name()))
 }
 
-fn install_samply_release(
-    target: &str,
-    ext: &str,
-    progress: &dyn Fn(Progress),
-    cancel: &AtomicBool,
-) -> Result<(), String> {
+fn install_samply_release(target: &str, ext: &str, progress: &dyn Fn(Progress), cancel: &AtomicBool) -> Result<(), String> {
     let base = "https://github.com/mstange/samply/releases/latest/download";
     let asset = format!("samply-{target}.{ext}");
     let dir = tools_dir().join("samply");
@@ -322,20 +316,12 @@ fn install_xperf(progress: &dyn Fn(Progress), cancel: &AtomicBool) -> Result<(),
             }
         }
     }
-    if crate::etw::own_xperf().is_file() {
-        Ok(())
-    } else {
-        Err("The Windows Performance Toolkit package had no xperf.exe".into())
-    }
+    if crate::etw::own_xperf().is_file() { Ok(()) } else { Err("The Windows Performance Toolkit package had no xperf.exe".into()) }
 }
 
 /// Run an installer to the end, forwarding its output.
 fn run_installer(program: &Path, args: &[&str], progress: &dyn Fn(Progress), cancel: &AtomicBool) -> Result<(), String> {
-    progress(Progress::Line(format!(
-        "{} {}",
-        program.file_stem().unwrap_or_default().to_string_lossy(),
-        args.join(" ")
-    )));
+    progress(Progress::Line(format!("{} {}", program.file_stem().unwrap_or_default().to_string_lossy(), args.join(" "))));
     let mut command = Command::new(program);
     command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     // A group of its own, so cancelling reaches what it starts.
@@ -370,9 +356,5 @@ fn run_installer(program: &Path, args: &[&str], progress: &dyn Fn(Progress), can
         let _ = reader.join();
     }
     let status = child.wait().map_err(|err| err.to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("{} failed: {}", program.display(), tail.join("\n")))
-    }
+    if status.success() { Ok(()) } else { Err(format!("{} failed: {}", program.display(), tail.join("\n"))) }
 }

@@ -45,8 +45,7 @@ fn host() -> Session {
 
 /// Joins `host` as `name` and lets them in; `others` see them join.
 fn join(host: &Session, name: &str, others: &[&Session]) -> Session {
-    let guest = Session::join(&Identity::generate(), &host.link().expect("link"), info(name), Network::Local)
-        .expect("join");
+    let guest = Session::join(&Identity::generate(), &host.link().expect("link"), info(name), Network::Local).expect("join");
     match next(host) {
         ShareEvent::JoinRequest(who) => {
             assert_eq!(who.id, guest.me().id);
@@ -265,9 +264,7 @@ async fn stalled_peer() {
     let ours = net::bind(&Identity::generate(), Network::Local, false).await.expect("bind");
     let peer = net::bind(&Identity::generate(), Network::Local, true).await.expect("bind");
     let addr = net::ticket(&peer, Network::Local).await.endpoint_addr().clone();
-    let (conn, theirs) = tokio::join!(ours.connect(addr, ALPN), async {
-        peer.accept().await.expect("incoming").await
-    });
+    let (conn, theirs) = tokio::join!(ours.connect(addr, ALPN), async { peer.accept().await.expect("incoming").await });
     let (conn, theirs) = (conn.expect("connect"), theirs.expect("accept"));
     let (send, recv) = conn.open_bi().await.expect("open");
     let (net_tx, _net_rx) = mpsc::unbounded_channel();

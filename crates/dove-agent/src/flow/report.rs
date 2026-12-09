@@ -6,12 +6,16 @@
 
 use std::{collections::HashMap, ops::ControlFlow, process::Command as Process, time::Duration};
 
-use dove_agent_model::{Event, FlowEvent, Item, NoticeLevel, NodeState, RunOutcome};
+use dove_agent_model::{Event, FlowEvent, Item, NodeState, NoticeLevel, RunOutcome};
 use dove_flow::{Destination, ReportContent, ReportWhen};
 use dove_llm::{AbortSignal, Context, Json, Message, StopReason, StreamEvent, StreamOptions, UserMessage, price};
 use serde_json::Map;
 
-use super::{FlowRun, NodePath, Payload, RunMode, budget::usd, run::{RunReport, tail}};
+use super::{
+    FlowRun, NodePath, Payload, RunMode,
+    budget::usd,
+    run::{RunReport, tail},
+};
 use crate::{
     agent_loop::{now_ms, text_of},
     approval::Policy,
@@ -71,11 +75,11 @@ pub(super) fn render(text: &str, vars: &Vars) -> String {
             Some(close) if vars.0.contains_key(&after[..close]) => {
                 out.push_str(&vars.0[&after[..close]]);
                 rest = &after[close + 1..];
-            },
+            }
             _ => {
                 out.push('{');
                 rest = after;
-            },
+            }
         }
     }
     out.push_str(rest);
@@ -162,31 +166,31 @@ pub(super) fn render_command(text: &str, vars: &Vars, shell: ShellKind) -> Resul
         let escape = if powershell { '`' } else { '\\' };
         match spot {
             Spot::Comment if c == '\n' => _ = stack.pop(),
-            Spot::Comment => {},
+            Spot::Comment => {}
             Spot::Block if c == '#' && take('>') => _ = stack.pop(),
-            Spot::Block => {},
+            Spot::Block => {}
             Spot::Arith(open) if c == '(' => {
                 if let Some(top) = stack.last_mut() {
                     *top = Spot::Arith(open + 1);
                 }
-            },
+            }
             Spot::Arith(0) if c == ')' && take(')') => _ = stack.pop(),
             Spot::Arith(open) if c == ')' => {
                 if let Some(top) = stack.last_mut() {
                     *top = Spot::Arith(open.saturating_sub(1));
                 }
-            },
-            Spot::Arith(_) => {},
+            }
+            Spot::Arith(_) => {}
             Spot::Single if single(c) => _ = stack.pop(),
-            Spot::Single => {},
+            Spot::Single => {}
             Spot::AnsiC if c == '\\' => escaped = true,
             Spot::AnsiC if c == '\'' => _ = stack.pop(),
-            Spot::AnsiC => {},
+            Spot::AnsiC => {}
             Spot::Double if c == escape => escaped = true,
             Spot::Double if double(c) => _ = stack.pop(),
             Spot::Double if c == '`' => stack.push(Spot::Backtick),
             Spot::Double if c == '$' && take('(') => stack.push(if !powershell && take('(') { Spot::Arith(0) } else { Spot::Subst }),
-            Spot::Double => {},
+            Spot::Double => {}
             _ if c == escape => escaped = true,
             _ if single(c) => stack.push(Spot::Single),
             _ if double(c) => stack.push(Spot::Double),
@@ -201,7 +205,7 @@ pub(super) fn render_command(text: &str, vars: &Vars, shell: ShellKind) -> Resul
             _ if c == '(' => stack.push(Spot::Paren),
             Spot::Paren | Spot::Subst if c == ')' => _ = stack.pop(),
             _ if c == '#' && starts_word => stack.push(Spot::Comment),
-            _ => {},
+            _ => {}
         }
     }
     Ok(out)
@@ -278,7 +282,9 @@ pub(super) fn light(run: &FlowRun, system: &str, user: &str, abort: &AbortSignal
 pub(super) fn light_as(run: &FlowRun, selector: &str, system: &str, user: &str, abort: &AbortSignal) -> Result<String, String> {
     let shared = &run.cx.shared;
     let anchor = run.spawner.get().and_then(|spawner| spawner.model.clone());
-    let picked = Some(selector.trim()).filter(|selector| !selector.is_empty()).and_then(|selector| shared.resolve_model_for(selector, anchor.as_ref()));
+    let picked = Some(selector.trim())
+        .filter(|selector| !selector.is_empty())
+        .and_then(|selector| shared.resolve_model_for(selector, anchor.as_ref()));
     let (model, _) = picked
         .or_else(|| shared.resolve_model_for("@runner", anchor.as_ref()))
         .or_else(|| anchor.clone().map(|model| (model, None)))
@@ -320,8 +326,7 @@ pub(super) fn light_as(run: &FlowRun, selector: &str, system: &str, user: &str, 
 /// The run settled with `outcome`: Report to you runs (chat, destinations)
 /// and its content is kept for the chat's answer and the next run.
 pub(super) fn report(run: &FlowRun, outcome: &RunOutcome) -> RunReport {
-    let reports: Vec<(NodePath, dove_flow::ReportNode)> =
-        run.report_nodes().map(|(path, node)| (path, node.clone())).collect();
+    let reports: Vec<(NodePath, dove_flow::ReportNode)> = run.report_nodes().map(|(path, node)| (path, node.clone())).collect();
     let posts = reports.iter().any(|(_, node)| node.destinations.iter().any(|dest| dest.enabled));
     // The built-in flow reports nothing but its lead's answer: nothing to gather.
     let quiet = run.mode() == RunMode::Entry && run.compiled.is_builtin() && !posts;
@@ -425,12 +430,12 @@ fn summarize(run: &FlowRun, full: &str) -> String {
             } else {
                 summary.to_owned()
             }
-        },
+        }
         Ok(_) => tail(full, SUMMARY_CHARS).to_owned(),
         Err(error) => {
             log::warn!("flow report summary: {error}");
             tail(full, SUMMARY_CHARS).to_owned()
-        },
+        }
     }
 }
 
@@ -455,7 +460,11 @@ fn deliver(run: &FlowRun, dest: &Destination, vars: &Vars) {
         return;
     }
     if !run.cx.post {
-        run.ui(Event::ItemAdded(Item::Notice { id: run.item_id(), level: NoticeLevel::Info, text: format!("Would post to {label}: {text}") }));
+        run.ui(Event::ItemAdded(Item::Notice {
+            id: run.item_id(),
+            level: NoticeLevel::Info,
+            text: format!("Would post to {label}: {text}"),
+        }));
         reported(true, true, text);
         return;
     }
@@ -585,7 +594,10 @@ mod tests {
         assert_eq!(bash("echo {input}"), bash("echo \"{input}\""), "bare or in double quotes, the same");
         assert_eq!(bash("echo '{input}'"), "echo 'Use `cargo test` and \"$(touch x)\"; it'\\''s $HOME \\ done\nnext'");
         assert_eq!(bash("echo $'{input}'"), "echo $'Use `cargo test` and \"$(touch x)\"; it\\'s $HOME \\\\ done\nnext'");
-        assert_eq!(bash("echo \"$(printf %s {input})\""), "echo \"$(printf %s \"Use \\`cargo test\\` and \\\"\\$(touch x)\\\"; it's \\$HOME \\\\ done\nnext\")\"");
+        assert_eq!(
+            bash("echo \"$(printf %s {input})\""),
+            "echo \"$(printf %s \"Use \\`cargo test\\` and \\\"\\$(touch x)\\\"; it's \\$HOME \\\\ done\nnext\")\""
+        );
         assert_eq!(bash("true # {input}"), "true # Use `cargo test` and \"$(touch x)\"; it's $HOME \\ done next");
         assert_eq!(bash("echo \\{input}"), "echo \\{input}", "an escaped brace is a brace");
         assert_eq!(bash("echo 'a' {input}"), format!("echo 'a' {}", bash("{input}")));

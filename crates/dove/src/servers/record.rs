@@ -172,7 +172,11 @@ mod tests {
         assert_eq!(recorded.len(), 1, "written as it started");
 
         let left = survivors(recorded, &me, &identity);
-        assert_eq!(left, [Server { dove: me.clone(), ..server(crashed, vec![live.clone()]) }], "only the process that is still the one it was");
+        assert_eq!(
+            left,
+            [Server { dove: me.clone(), ..server(crashed, vec![live.clone()]) }],
+            "only the process that is still the one it was"
+        );
         save(&path, &me, &left, &identity).unwrap();
         assert_eq!(load(&path), left, "kept listed until stopped, in case this dove closes too");
 

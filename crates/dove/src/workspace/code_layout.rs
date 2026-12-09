@@ -16,15 +16,15 @@ use super::*;
 use gpui_kit::component::dock::DockArrangement;
 
 use crate::{
+    narrow::{self, Fit, Over},
     panes::{
         agents_panel::AgentsPanel,
-        sidebar::{SidebarEvent, SidebarPanel},
         output::OutputPanel,
+        sidebar::{SidebarEvent, SidebarPanel},
         skin::{AGENTS_PANEL, Holds, SIDEBAR, default_dock_size},
         terminal::Shell,
     },
     settings::CodeLayout,
-    narrow::{self, Fit, Over},
 };
 
 /// How many recently closed tabs the ⋯ menu remembers.
@@ -208,10 +208,8 @@ impl Workspace {
         let terminal = panel_handle(self.new_terminal_panel(window, cx));
         let problems = panel_handle(cx.new(|cx| ProblemsPanel::new(self.deps(), window, cx)));
         let output = panel_handle(cx.new(|cx| OutputPanel::new(self.deps(), window, cx)));
-        DockLayout::v_split().child(
-            DockLayout::tabs().panel_view(terminal, cx).panel_view(problems, cx).panel_view(output, cx).active_index(0),
-            None,
-        )
+        DockLayout::v_split()
+            .child(DockLayout::tabs().panel_view(terminal, cx).panel_view(problems, cx).panel_view(output, cx).active_index(0), None)
     }
 
     /// Replace every pane of the Code view with the default arrangement:
@@ -332,7 +330,8 @@ impl Workspace {
                     }
                     let view = panel.view();
                     let terminal = view.clone().downcast::<TerminalPanel>().is_ok();
-                    let bottom_pane = terminal || view.clone().downcast::<ProblemsPanel>().is_ok() || view.clone().downcast::<OutputPanel>().is_ok();
+                    let bottom_pane =
+                        terminal || view.clone().downcast::<ProblemsPanel>().is_ok() || view.clone().downcast::<OutputPanel>().is_ok();
                     match placement {
                         DockPlacement::Bottom if tree.find_panel_node(id) != Some(bottom) => moves.push((id, tabs(bottom))),
                         DockPlacement::Bottom => {}
@@ -391,7 +390,8 @@ impl Workspace {
                     .filter(|id| area.panel(*id).is_some_and(|panel| part_of(panel, cx).is_some()))
                     .filter_map(|part| {
                         let node = tree.find_panel_node(part)?;
-                        let others: Vec<PanelId> = tree.panels().filter(|id| *id != part && tree.find_panel_node(*id) == Some(node)).collect();
+                        let others: Vec<PanelId> =
+                            tree.panels().filter(|id| *id != part && tree.find_panel_node(*id) == Some(node)).collect();
                         (!others.is_empty()).then_some((part, node, others))
                     })
                     .collect()
@@ -420,11 +420,7 @@ impl Workspace {
         self.separate_parts(window, cx);
         let layout = self.settings.code_layout;
         self.dock_area.update(cx, |dock, cx| {
-            let arrangement = DockArrangement {
-                bottom_beside: layout.bottom_right,
-                bottom_maximized: false,
-                closed_bottom_strip: false,
-            };
+            let arrangement = DockArrangement { bottom_beside: layout.bottom_right, bottom_maximized: false, closed_bottom_strip: false };
             dock.set_arrangement(arrangement, cx);
             if !layout.bottom_panel && dock.is_dock_open(DockPlacement::Bottom) {
                 dock.toggle_dock(DockPlacement::Bottom, window, cx);
@@ -911,14 +907,15 @@ impl Workspace {
         if over.is_none() {
             self.code.over = None;
         }
-        cx.set_global(narrow::AgentsPin {
-            sliding: over == Some(Over::Agents),
-            pinned: self.code.pinned_agents && fit.agents_rail,
-        });
+        cx.set_global(narrow::AgentsPin { sliding: over == Some(Over::Agents), pinned: self.code.pinned_agents && fit.agents_rail });
         let left = (view == ViewKind::Code && self.code.rail_sidebar.is_some())
             .then(|| narrow::left_rail(self.code.tab, over == Some(Over::Sidebar), &t).into_any_element());
         let root = self.root(cx);
-        let right = (!self.blank && matches!(view, ViewKind::Code | ViewKind::Agents) && fit.agents_rail && self.settings.code_layout.agents_panel && !self.code.pinned_agents)
+        let right = (!self.blank
+            && matches!(view, ViewKind::Code | ViewKind::Agents)
+            && fit.agents_rail
+            && self.settings.code_layout.agents_panel
+            && !self.code.pinned_agents)
             .then(|| narrow::agents_rail(&root, over == Some(Over::Agents), cx).into_any_element());
         // The agents panel hidden (its edge dragged shut, Settings › Layout,
         // the shortcut) keeps its rail on its side, as the hidden sidebar
@@ -955,7 +952,6 @@ pub(super) struct NarrowLayers {
 }
 
 impl Workspace {
-
     /// Ctrl J. Shown again with nothing in it, it opens a terminal,
     /// Problems and Output.
     pub(super) fn toggle_bottom_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1092,12 +1088,7 @@ impl Workspace {
 
     /// The file tabs closed lately and still not open, newest first.
     pub(crate) fn recently_closed(&self, cx: &App) -> Vec<(PathBuf, Instant)> {
-        self.code
-            .closed
-            .iter()
-            .filter(|(path, _)| self.open_file_panel(path, cx).is_none())
-            .cloned()
-            .collect()
+        self.code.closed.iter().filter(|(path, _)| self.open_file_panel(path, cx).is_none()).cloned().collect()
     }
 
     /// The files opened lately, newest first, with their paths under the

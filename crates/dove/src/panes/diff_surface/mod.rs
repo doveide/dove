@@ -60,12 +60,10 @@ use crate::{
     theme::{ThemeId, tokens},
 };
 use compute::{FileData, Highlights};
-use model::{
-    Body, FoldOpen, HEADER_HEIGHT, HostRow, ItemKind, LINE_HEIGHT, Sheet, SheetInput, Stack, row_in_span, row_line, wrap_prefix,
-};
 pub use interact::Selection;
 pub use lookup::Lookups;
 pub use model::Mode;
+use model::{Body, FoldOpen, HEADER_HEIGHT, HostRow, ItemKind, LINE_HEIGHT, Sheet, SheetInput, Stack, row_in_span, row_line, wrap_prefix};
 pub(crate) use parts::{count_label, counts, icon_button, size_label, status_tile};
 pub(crate) use tree::{Shown, TreeFile, TreeRow, row_of, shown, tree_rows};
 
@@ -852,7 +850,8 @@ impl DiffSurface {
         let row = self.row_of(&data, side, line);
         if state.sheet.row_top(row, state.wrapped.as_deref()).is_none() {
             let mode = self.mode;
-            let folded = data.regions.iter().enumerate().find(|(_, region)| (region.start(mode)..region.start(mode) + region.len()).contains(&row));
+            let folded =
+                data.regions.iter().enumerate().find(|(_, region)| (region.start(mode)..region.start(mode) + region.len()).contains(&row));
             if let Some((index, region)) = folded {
                 let open = state.open.get(index).copied().unwrap_or_default();
                 let opened = model::reveal_in_fold(open, region.len(), row - region.start(mode), REVEAL_CONTEXT);
@@ -971,7 +970,8 @@ impl DiffSurface {
         // nor news.
         let own = edit::own_change(&mut self.own_write, changed);
         self.anchored(|this| {
-            let mut before: HashMap<FileId, FileState> = std::mem::take(&mut this.files).into_iter().map(|state| (state.id, state)).collect();
+            let mut before: HashMap<FileId, FileState> =
+                std::mem::take(&mut this.files).into_iter().map(|state| (state.id, state)).collect();
             for id in ids {
                 let state = before.remove(&id).unwrap_or_else(|| {
                     this.serials += 1;
@@ -1081,7 +1081,8 @@ impl DiffSurface {
                         }
                     }
                 }
-                state.wrapped = if wrap { wrap_prefix(&data.diff, mode, data.side(Side::Old), data.side(Side::New), columns) } else { None };
+                state.wrapped =
+                    if wrap { wrap_prefix(&data.diff, mode, data.side(Side::Old), data.side(Side::New), columns) } else { None };
                 let mut host_rows: Vec<HostRow> = hosts
                     .iter()
                     .filter(|host| host.line < data.diff.lines(host.side).len())
@@ -1160,7 +1161,11 @@ impl DiffSurface {
             (ItemKind::Body(Body::Editor), _) => {
                 let within = (local - item.top).max(0.);
                 let line = (within / f64::from(LINE_HEIGHT)).floor();
-                return Some(Anchor { file: state.id, line: Some((Side::New, line as usize)), offset: within - line * f64::from(LINE_HEIGHT) });
+                return Some(Anchor {
+                    file: state.id,
+                    line: Some((Side::New, line as usize)),
+                    offset: within - line * f64::from(LINE_HEIGHT),
+                });
             }
             _ => {}
         }
@@ -1957,7 +1962,8 @@ pub fn register(cx: &mut App) {
 }
 
 /// The surface's keys that are also characters to type.
-pub(crate) const TYPED_KEYS: [&str; 20] = ["]", "[", "w", "h", "shift-x", "j", "k", "x", "z", "v", "o", "l", "/", "y", "shift-y", "u", "shift-u", "s", "space", "e"];
+pub(crate) const TYPED_KEYS: [&str; 20] =
+    ["]", "[", "w", "h", "shift-x", "j", "k", "x", "z", "v", "o", "l", "/", "y", "shift-y", "u", "shift-u", "s", "space", "e"];
 
 impl Render for DiffSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

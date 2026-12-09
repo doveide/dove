@@ -189,11 +189,7 @@ pub fn themes(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
                     .child(label),
             )
     };
-    let system = div()
-        .flex()
-        .size_full()
-        .child(div().w_1_2().h_full().bg(system_dark))
-        .child(div().w_1_2().h_full().bg(system_light));
+    let system = div().flex().size_full().child(div().w_1_2().h_full().bg(system_dark)).child(div().w_1_2().h_full().bg(system_light));
     div()
         .flex()
         .items_center()

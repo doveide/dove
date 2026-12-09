@@ -37,10 +37,7 @@ pub struct ImageFile {
 impl ImageFile {
     /// The base64 image block for the model.
     pub fn content(&self) -> Content {
-        Content::Image {
-            data: base64::engine::general_purpose::STANDARD.encode(&self.bytes),
-            mime_type: self.mime.to_owned(),
-        }
+        Content::Image { data: base64::engine::general_purpose::STANDARD.encode(&self.bytes), mime_type: self.mime.to_owned() }
     }
 }
 
@@ -83,8 +80,7 @@ pub fn load_image(path: &Path) -> Result<ImageFile, String> {
         ));
     }
     let bytes = fs::read(path).map_err(|error| format!("Cannot read '{display}': {error}"))?;
-    let mime = sniff_bytes(&bytes[..bytes.len().min(12)])
-        .ok_or_else(|| format!("'{display}' is not a PNG, JPEG, GIF or WebP image"))?;
+    let mime = sniff_bytes(&bytes[..bytes.len().min(12)]).ok_or_else(|| format!("'{display}' is not a PNG, JPEG, GIF or WebP image"))?;
     let dimensions = imagesize::blob_size(&bytes).map_err(|error| format!("Cannot decode '{display}': {error}"))?;
     let clamp = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
     Ok(ImageFile { mime, width: clamp(dimensions.width), height: clamp(dimensions.height), bytes })
@@ -103,13 +99,7 @@ pub fn image_output(path: &Path, caption: Option<String>, source: ImageSource) -
         is_error: false,
         details: ToolDetails {
             locations: vec![path.to_path_buf()],
-            images: vec![ShownImage {
-                path: path.to_path_buf(),
-                caption,
-                width: image.width,
-                height: image.height,
-                source,
-            }],
+            images: vec![ShownImage { path: path.to_path_buf(), caption, width: image.width, height: image.height, source }],
             ..ToolDetails::default()
         },
     }

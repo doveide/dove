@@ -81,13 +81,14 @@ fn validate(key: &str, endpoints: &[(String, String)]) -> anyhow::Result<()> {
         let http = Http::new(VALIDATION_TIMEOUT);
         let bearer = format!("Bearer {key}");
         let body = serde_json::json!({ "model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "ping"}] });
-        let response = match http.post_json(&format!("{}/chat/completions", base_url.trim_end_matches('/')), &[("Authorization", &bearer)], &body) {
-            Ok(response) => response,
-            Err(err) => {
-                last = Some(err);
-                continue;
-            }
-        };
+        let response =
+            match http.post_json(&format!("{}/chat/completions", base_url.trim_end_matches('/')), &[("Authorization", &bearer)], &body) {
+                Ok(response) => response,
+                Err(err) => {
+                    last = Some(err);
+                    continue;
+                }
+            };
         if response.ok() {
             return Ok(());
         }
@@ -124,7 +125,11 @@ mod tests {
         });
         let regions = |key: &str| {
             assert!(is_token_plan_key(key));
-            Ok(vec![(format!("{base}/sgp"), "mimo-flash".to_owned()), (format!("{base}/ams"), "mimo-flash".to_owned()), (format!("{base}/cn"), "m".to_owned())])
+            Ok(vec![
+                (format!("{base}/sgp"), "mimo-flash".to_owned()),
+                (format!("{base}/ams"), "mimo-flash".to_owned()),
+                (format!("{base}/cn"), "m".to_owned()),
+            ])
         };
         let ui = ScriptUi::new(&["tp-abc"]);
         assert_eq!(login_with(&ui, regions).unwrap(), LoginOutcome::ApiKey("tp-abc".into()));

@@ -144,13 +144,7 @@ impl BuildWatch for Builds {
     fn started(&self, job: Job, root: &Path, command: &str) -> Option<BuildMirror> {
         let (sender, events) = smol::channel::unbounded();
         let stop = Arc::new(AtomicBool::new(false));
-        let request = BuildRequest::Started {
-            job,
-            root: root.to_path_buf(),
-            command: command.to_owned(),
-            events,
-            stop: stop.clone(),
-        };
+        let request = BuildRequest::Started { job, root: root.to_path_buf(), command: command.to_owned(), events, stop: stop.clone() };
         self.0.send_blocking(request).ok()?;
         Some(BuildMirror { events: sender, stop })
     }

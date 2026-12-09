@@ -165,7 +165,13 @@ impl ChangesPage {
         let read = view.read.clone();
         let tab = view.tab;
         let body = match &read {
-            None => div().flex().flex_col().gap(px(10.)).p(px(14.)).children((0..4usize).map(|ix| crate::kit::skeleton(("pull-skeleton", ix), relative(0.6).into(), 12., &t, cx))).into_any_element(),
+            None => div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .p(px(14.))
+                .children((0..4usize).map(|ix| crate::kit::skeleton(("pull-skeleton", ix), relative(0.6).into(), 12., &t, cx)))
+                .into_any_element(),
             Some(Err(error)) => div().p(px(14.)).text_size(px(12.5)).text_color(t.text_muted).child(error.clone()).into_any_element(),
             Some(Ok(pr)) => {
                 self.ensure_reply_boxes(pr, window, cx);
@@ -190,7 +196,9 @@ impl ChangesPage {
     /// A reply box for each open thread, made the first time it shows.
     fn ensure_reply_boxes(&mut self, pr: &Conversation, window: &mut Window, cx: &mut Context<Self>) {
         let missing: Vec<String> = match &self.mode {
-            Mode::Pull(view) => pr.open_threads().filter(|thread| !view.replies.contains_key(&thread.id)).map(|thread| thread.id.clone()).collect(),
+            Mode::Pull(view) => {
+                pr.open_threads().filter(|thread| !view.replies.contains_key(&thread.id)).map(|thread| thread.id.clone()).collect()
+            }
             _ => return,
         };
         for id in missing {
@@ -220,8 +228,14 @@ impl ChangesPage {
             .px(px(14.))
             .border_b_1()
             .border_color(t.veil(0x0f))
-            .child(Icon::new(IconName::GitPullRequest).size(px(12.)).text_color(if pr.state == PrState::Merged { t.purple } else { t.green }))
-            .child(div().min_w_0().truncate().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(pr.title.clone()))
+            .child(Icon::new(IconName::GitPullRequest).size(px(12.)).text_color(if pr.state == PrState::Merged {
+                t.purple
+            } else {
+                t.green
+            }))
+            .child(
+                div().min_w_0().truncate().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(pr.title.clone()),
+            )
             .child(div().flex_none().text_size(px(12.5)).text_color(t.text_muted).child(format!("#{}", pr.number)))
             .child(
                 div()
@@ -256,7 +270,11 @@ impl ChangesPage {
 
     fn render_pull_sub(&self, pr: &Conversation, tab: PullTab, t: &Tokens, cx: &mut Context<Self>) -> Div {
         let (passed, total) = pr.checks_passed();
-        let labels: Vec<SharedString> = vec!["Conversation".into(), format!("Files {}", pr.changed_files).into(), if total == 0 { "Checks".into() } else { format!("Checks {passed} of {total}").into() }];
+        let labels: Vec<SharedString> = vec![
+            "Conversation".into(),
+            format!("Files {}", pr.changed_files).into(),
+            if total == 0 { "Checks".into() } else { format!("Checks {passed} of {total}").into() },
+        ];
         let picked = match tab {
             PullTab::Conversation => 0,
             PullTab::Files => 1,
@@ -323,14 +341,34 @@ impl ChangesPage {
                     .items_center()
                     .gap(px(10.))
                     .child(avatar(review.author == pr.login, t))
-                    .child(div().flex_none().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(who(&review.author, &pr.login)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text)
+                            .child(who(&review.author, &pr.login)),
+                    )
                     .child(div().flex_none().text_size(px(12.)).text_color(t.text_muted).child(format!("{what} {when}")))
                     .child(div().flex_1())
-                    .when(!review.body.is_empty(), |this| this.child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.text_secondary).child(format!("\u{201c}{}\u{201d}", review.body.lines().next().unwrap_or_default())))),
+                    .when(!review.body.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(t.text_secondary)
+                                .child(format!("\u{201c}{}\u{201d}", review.body.lines().next().unwrap_or_default())),
+                        )
+                    }),
             );
         } else if pr.state == PrState::Open && pr.threads.is_empty() {
             let asked: Vec<&str> = pr.requested.iter().map(String::as_str).collect();
-            let words = if asked.is_empty() { "Nobody has reviewed it yet.".to_owned() } else { format!("Nobody has reviewed it yet. Asked: {}.", and_list(&asked)) };
+            let words = if asked.is_empty() {
+                "Nobody has reviewed it yet.".to_owned()
+            } else {
+                format!("Nobody has reviewed it yet. Asked: {}.", and_list(&asked))
+            };
             list = list.child(div().text_size(px(12.5)).text_color(t.text_muted).child(words));
         }
         let language_of = |path: &str| crate::panes::language_for(std::path::Path::new(path));
@@ -344,7 +382,8 @@ impl ChangesPage {
             list = list.child(self.render_thread(ix, thread, &pr.login, language_of(&thread.path), t, cx));
         }
         if let Some(failed) = pr.checks.iter().find(|check| check.state == CheckState::Failed) {
-            let passed: Vec<&str> = pr.checks.iter().filter(|check| check.state == CheckState::Passed).map(|check| check.name.as_str()).collect();
+            let passed: Vec<&str> =
+                pr.checks.iter().filter(|check| check.state == CheckState::Passed).map(|check| check.name.as_str()).collect();
             let url = failed.url.clone();
             let name = failed.name.clone();
             let number = pr.number;
@@ -398,8 +437,18 @@ impl ChangesPage {
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(if open == 1 { "1 review comment to answer".to_owned() } else { format!("{open} review comments to answer") }))
-                    .child(div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_muted).child("Fix PR comments makes the changes, replies to each comment, and asks you before pushing.")),
+                    .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(if open == 1 {
+                        "1 review comment to answer".to_owned()
+                    } else {
+                        format!("{open} review comments to answer")
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(17.))
+                            .text_color(t.text_muted)
+                            .child("Fix PR comments makes the changes, replies to each comment, and asks you before pushing."),
+                    ),
             )
             .child(Btn::new("pull-reply-myself", "Reply myself").outline().on_click(cx.listener(move |this, _, window, cx| {
                 if let (Some(first), Some(view)) = (first.as_ref(), this.pull_view())
@@ -430,7 +479,14 @@ impl ChangesPage {
 
     /// The review run's card: its steps, what it is at, and (once its
     /// fixes are ready) Push and reply.
-    fn render_fix_run(&self, pr: &Conversation, session: Entity<crate::agents::AgentSession>, run: Entity<ReviewRun>, t: &Tokens, cx: &mut Context<Self>) -> Div {
+    fn render_fix_run(
+        &self,
+        pr: &Conversation,
+        session: Entity<crate::agents::AgentSession>,
+        run: Entity<ReviewRun>,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
         use crate::pr_flock::jobs::JobState;
         let summary = crate::tasks::summarize(&session, cx);
         let run_read = run.read(cx);
@@ -460,8 +516,26 @@ impl ChangesPage {
         let steps = [
             ("Reader", Step::Done),
             ("Fixer", if working { Step::Now } else { Step::Done }),
-            ("Ask you", if waiting { Step::Now } else if working { Step::Later } else { Step::Done }),
-            ("Push", if finished && pushed > 0 { Step::Done } else if pushing { Step::Now } else { Step::Later }),
+            (
+                "Ask you",
+                if waiting {
+                    Step::Now
+                } else if working {
+                    Step::Later
+                } else {
+                    Step::Done
+                },
+            ),
+            (
+                "Push",
+                if finished && pushed > 0 {
+                    Step::Done
+                } else if pushing {
+                    Step::Now
+                } else {
+                    Step::Later
+                },
+            ),
         ];
         let chip = |label: &'static str, step: Step| {
             let mut chip = div()
@@ -483,9 +557,14 @@ impl ChangesPage {
             chip.child(label)
         };
         let comments = pr.open_comments();
-        let mut plan = div().flex().flex_col().gap(px(4.)).child(plan_line(Some(true), format!("Read {} and the threads' code", if comments == 1 { "1 comment".to_owned() } else { format!("{comments} comments") }), t));
+        let mut plan = div().flex().flex_col().gap(px(4.)).child(plan_line(
+            Some(true),
+            format!("Read {} and the threads' code", if comments == 1 { "1 comment".to_owned() } else { format!("{comments} comments") }),
+            t,
+        ));
         for job in &jobs {
-            let words = job.thread.comments.first().map(|comment| comment.body.lines().next().unwrap_or_default().to_owned()).unwrap_or_default();
+            let words =
+                job.thread.comments.first().map(|comment| comment.body.lines().next().unwrap_or_default().to_owned()).unwrap_or_default();
             let line = match &job.state {
                 JobState::Queued => format!("Next: {}", job.thread.path),
                 JobState::Working => format!("{}: {words}", job.thread.path),
@@ -519,8 +598,17 @@ impl ChangesPage {
                     .child(Icon::new(IconName::GitFork).size(px(13.)).text_color(t.yellow))
                     .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(title))
                     .child(div().flex_1())
-                    .child(div().text_size(px(11.5)).text_color(t.text_muted).child(crate::tasks::spent(summary.started.elapsed(), summary.cost)))
-                    .child(Btn::new("pull-run-open", "Open task").outline().on_click(move |_, window, cx| crate::pages::agents::open_task(open.clone(), window, cx))),
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(t.text_muted)
+                            .child(crate::tasks::spent(summary.started.elapsed(), summary.cost)),
+                    )
+                    .child(
+                        Btn::new("pull-run-open", "Open task")
+                            .outline()
+                            .on_click(move |_, window, cx| crate::pages::agents::open_task(open.clone(), window, cx)),
+                    ),
             )
             .child(div().flex().flex_wrap().items_center().gap(px(4.)).children(steps.into_iter().map(|(label, step)| chip(label, step))))
             .child(plan)
@@ -547,7 +635,9 @@ impl ChangesPage {
     fn folded_thread(&self, ix: usize, thread: &conversation::Thread, login: &str, t: &Tokens, cx: &mut Context<Self>) -> Stateful<Div> {
         let id = thread.id.clone();
         let first = thread.comments.first();
-        let words = first.map(|comment| format!("{}: \u{201c}{}\u{201d}", who(&comment.author, login), comment.body.lines().next().unwrap_or_default())).unwrap_or_default();
+        let words = first
+            .map(|comment| format!("{}: \u{201c}{}\u{201d}", who(&comment.author, login), comment.body.lines().next().unwrap_or_default()))
+            .unwrap_or_default();
         let count = thread.comments.len();
         div()
             .id(("pull-folded", ix))
@@ -571,28 +661,40 @@ impl ChangesPage {
                 cx.notify();
             }))
             .child(Icon::new(IconName::ChevronRight).size(px(12.)).text_color(t.text_muted))
-            .child(div().flex_none().font_family(t.mono_font.clone()).text_size(px(12.)).text_color(t.text_secondary).child(thread.path.clone()))
+            .child(
+                div()
+                    .flex_none()
+                    .font_family(t.mono_font.clone())
+                    .text_size(px(12.))
+                    .text_color(t.text_secondary)
+                    .child(thread.path.clone()),
+            )
             .child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.text_muted).child(words))
             .child(div().flex_1())
-            .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(if count == 1 { "1 comment".to_owned() } else { format!("{count} comments") }))
+            .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(if count == 1 {
+                "1 comment".to_owned()
+            } else {
+                format!("{count} comments")
+            }))
     }
 
-    fn render_thread(&self, ix: usize, thread: &conversation::Thread, login: &str, language: &str, t: &Tokens, cx: &mut Context<Self>) -> Div {
+    fn render_thread(
+        &self,
+        ix: usize,
+        thread: &conversation::Thread,
+        login: &str,
+        language: &str,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let rows = conversation::snippet(&thread.hunk, 2);
         let texts: Vec<String> = rows.iter().map(|(_, text)| text.clone()).collect();
         let highlighted = gitkit::highlighted(&texts, language, cx);
         let last = rows.len().saturating_sub(1);
         let path = thread.path.clone();
         let line = thread.line.or(thread.original_line).unwrap_or(1);
-        let mut snippet = div()
-            .flex()
-            .flex_col()
-            .rounded(px(7.))
-            .bg(t.panel_bg)
-            .border_1()
-            .border_color(t.veil(0x12))
-            .overflow_hidden()
-            .child(
+        let mut snippet =
+            div().flex().flex_col().rounded(px(7.)).bg(t.panel_bg).border_1().border_color(t.veil(0x12)).overflow_hidden().child(
                 div()
                     .flex()
                     .items_center()
@@ -603,7 +705,15 @@ impl ChangesPage {
                     .border_b_1()
                     .border_color(t.veil(0x0f))
                     .child(file_icon(std::path::Path::new(&thread.path), t.text_secondary, t).size(px(14.)))
-                    .child(div().min_w_0().truncate().font_family(t.mono_font.clone()).text_size(px(11.5)).text_color(t.text_secondary).child(thread.path.clone()))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(t.mono_font.clone())
+                            .text_size(px(11.5))
+                            .text_color(t.text_secondary)
+                            .child(thread.path.clone()),
+                    )
                     .child(div().flex_1())
                     .child(
                         div()
@@ -619,35 +729,53 @@ impl ChangesPage {
                     ),
             );
         for (row, ((number, _), (text, highlights))) in rows.iter().zip(highlighted).enumerate() {
-            snippet = snippet.child(gitkit::code_row(*number, text, highlights, if row == last { Mark::Commented } else { Mark::Plain }, t));
+            snippet =
+                snippet.child(gitkit::code_row(*number, text, highlights, if row == last { Mark::Commented } else { Mark::Plain }, t));
         }
-        let mut card = div().flex().flex_col().gap(px(10.)).py(px(12.)).px(px(14.)).rounded(px(10.)).bg(t.raised_bg).border_1().border_color(t.veil(0x12)).child(snippet);
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .py(px(12.))
+            .px(px(14.))
+            .rounded(px(10.))
+            .bg(t.raised_bg)
+            .border_1()
+            .border_color(t.veil(0x12))
+            .child(snippet);
         let now = gitkit::now_unix();
         for comment in &thread.comments {
             let mine = comment.author == login;
             card = card.child(
-                div()
-                    .flex()
-                    .gap(px(10.))
-                    .child(avatar(mine, t))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(who(&comment.author, login)))
-                                    .child(div().text_size(px(11.5)).text_color(t.text_muted).child(gitkit::tiny_age(now - comment.created.timestamp())))
-                                    .when(mine, |this| this.child(div().text_size(px(11.)).text_color(t.text_muted).child("you"))),
-                            )
-                            .child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text_secondary).child(comment.body.clone())),
-                    ),
+                div().flex().gap(px(10.)).child(avatar(mine, t)).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text)
+                                        .child(who(&comment.author, login)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(t.text_muted)
+                                        .child(gitkit::tiny_age(now - comment.created.timestamp())),
+                                )
+                                .when(mine, |this| this.child(div().text_size(px(11.)).text_color(t.text_muted).child("you"))),
+                        )
+                        .child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text_secondary).child(comment.body.clone())),
+                ),
             );
         }
         if thread.resolved {
@@ -657,7 +785,8 @@ impl ChangesPage {
         let Some(input) = view.replies.get(&thread.id).cloned() else { return card };
         let drafted = view.drafts.get(&thread.id).cloned();
         let sending = view.sending.contains(&thread.id);
-        let (draft_id, resolve_id, send_id, discard_id, rewrite_id) = (thread.id.clone(), thread.id.clone(), thread.id.clone(), thread.id.clone(), thread.id.clone());
+        let (draft_id, resolve_id, send_id, discard_id, rewrite_id) =
+            (thread.id.clone(), thread.id.clone(), thread.id.clone(), thread.id.clone(), thread.id.clone());
         match drafted {
             Some(drafted) => card
                 .child(
@@ -677,7 +806,11 @@ impl ChangesPage {
                                 .items_center()
                                 .gap(px(5.))
                                 .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple))
-                                .child(div().text_size(px(11.)).text_color(t.purple).child(if drafted.writing { "Drafting\u{2026}".to_owned() } else { format!("Draft \u{b7} {}", drafted.model) })),
+                                .child(div().text_size(px(11.)).text_color(t.purple).child(if drafted.writing {
+                                    "Drafting\u{2026}".to_owned()
+                                } else {
+                                    format!("Draft \u{b7} {}", drafted.model)
+                                })),
                         )
                         .child(Input::new(&input).appearance(false).px_0().py_0().text_size(px(12.5))),
                 )
@@ -686,7 +819,12 @@ impl ChangesPage {
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .child(Btn::new(("pull-rewrite", ix), "Rewrite").outline().disabled(drafted.writing).on_click(cx.listener(move |this, _, window, cx| this.draft_reply(rewrite_id.clone(), window, cx))))
+                        .child(
+                            Btn::new(("pull-rewrite", ix), "Rewrite")
+                                .outline()
+                                .disabled(drafted.writing)
+                                .on_click(cx.listener(move |this, _, window, cx| this.draft_reply(rewrite_id.clone(), window, cx))),
+                        )
                         .child(div().text_size(px(11.5)).text_color(t.text_muted).child("Edit it right in the box"))
                         .child(div().flex_1())
                         .child(Btn::new(("pull-discard", ix), "Discard").outline().on_click(cx.listener(move |this, _, window, cx| {
@@ -698,7 +836,12 @@ impl ChangesPage {
                             }
                             cx.notify();
                         })))
-                        .child(Btn::new(("pull-send", ix), "Send reply").primary().disabled(drafted.writing || sending).on_click(cx.listener(move |this, _, window, cx| this.send_reply(send_id.clone(), window, cx)))),
+                        .child(
+                            Btn::new(("pull-send", ix), "Send reply")
+                                .primary()
+                                .disabled(drafted.writing || sending)
+                                .on_click(cx.listener(move |this, _, window, cx| this.send_reply(send_id.clone(), window, cx))),
+                        ),
                 ),
             None => card.child(
                 div()
@@ -733,7 +876,12 @@ impl ChangesPage {
                                     .child(div().text_size(px(11.5)).text_color(t.purple).child("Draft a reply")),
                             ),
                     )
-                    .child(Btn::new(("pull-resolve", ix), "Resolve").outline().disabled(sending).on_click(cx.listener(move |this, _, window, cx| this.resolve_thread(resolve_id.clone(), window, cx)))),
+                    .child(
+                        Btn::new(("pull-resolve", ix), "Resolve")
+                            .outline()
+                            .disabled(sending)
+                            .on_click(cx.listener(move |this, _, window, cx| this.resolve_thread(resolve_id.clone(), window, cx))),
+                    ),
             ),
         }
     }
@@ -752,7 +900,8 @@ impl ChangesPage {
         let Some(Ok(pr)) = self.pull_view().and_then(|view| view.read.clone()) else { return };
         let Some(thread) = pr.threads.iter().find(|thread| thread.id == id) else { return };
         let hunk = if crate::ai::never_send(None, std::path::Path::new(&thread.path)) { crate::ai::LEFT_OUT } else { thread.hunk.as_str() };
-        let mut prompt = format!("Pull request: {}\nFile: {}\n\nThe code the comment is on:\n{}\n\nThe thread:\n", pr.title, thread.path, hunk);
+        let mut prompt =
+            format!("Pull request: {}\nFile: {}\n\nThe code the comment is on:\n{}\n\nThe thread:\n", pr.title, thread.path, hunk);
         for comment in &thread.comments {
             prompt.push_str(&format!("{}: {}\n", comment.author, comment.body));
         }
@@ -885,18 +1034,24 @@ impl ChangesPage {
             )
             .child(div().flex_1())
             .when(pr.state == PrState::Open, |this| {
-                this.child(gitkit::seg("pull-merge-how", &["Squash".into(), "Merge".into(), "Rebase".into()], match how {
-                    MergeHow::Squash => 0,
-                    MergeHow::Merge => 1,
-                    MergeHow::Rebase => 2,
-                }, t, move |ix, _, cx| {
-                    let _ = page.update(cx, |this, cx| {
-                        if let Some(view) = this.pull_view() {
-                            view.how = [MergeHow::Squash, MergeHow::Merge, MergeHow::Rebase][ix];
-                        }
-                        cx.notify();
-                    });
-                }))
+                this.child(gitkit::seg(
+                    "pull-merge-how",
+                    &["Squash".into(), "Merge".into(), "Rebase".into()],
+                    match how {
+                        MergeHow::Squash => 0,
+                        MergeHow::Merge => 1,
+                        MergeHow::Rebase => 2,
+                    },
+                    t,
+                    move |ix, _, cx| {
+                        let _ = page.update(cx, |this, cx| {
+                            if let Some(view) = this.pull_view() {
+                                view.how = [MergeHow::Squash, MergeHow::Merge, MergeHow::Rebase][ix];
+                            }
+                            cx.notify();
+                        });
+                    },
+                ))
                 .child(
                     div()
                         .id("pull-merge")
@@ -910,7 +1065,13 @@ impl ChangesPage {
                         .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .when(!can, |this| this.bg(t.veil(0x14)).text_color(t.text).opacity(0.5))
-                        .when(can, |this| this.bg(t.primary).text_color(t.on_primary).cursor_pointer().hover(|this| this.opacity(0.9)).on_click(cx.listener(|this, _, window, cx| this.merge_pull(window, cx))))
+                        .when(can, |this| {
+                            this.bg(t.primary)
+                                .text_color(t.on_primary)
+                                .cursor_pointer()
+                                .hover(|this| this.opacity(0.9))
+                                .on_click(cx.listener(|this, _, window, cx| this.merge_pull(window, cx)))
+                        })
                         .child("Merge"),
                 )
             })
@@ -962,7 +1123,12 @@ impl ChangesPage {
             _ => None,
         };
         let how = merged.as_ref().map_or(MergeHow::Merge, |merged| merged.how);
-        let when = merged.as_ref().map(|merged| merged.at).or(pr.merged_at.map(|at| at.timestamp())).map(|at| gitkit::long_ago(gitkit::now_unix() - at)).unwrap_or_default();
+        let when = merged
+            .as_ref()
+            .map(|merged| merged.at)
+            .or(pr.merged_at.map(|at| at.timestamp()))
+            .map(|at| gitkit::long_ago(gitkit::now_unix() - at))
+            .unwrap_or_default();
         let short = pr.merge_commit.as_deref().map(|id| id[..id.len().min(7)].to_owned());
         let detail = match (how, short) {
             (MergeHow::Squash, Some(short)) => format!("squashed as {short} \u{b7} {when}"),
@@ -974,7 +1140,13 @@ impl ChangesPage {
         let (head, base, delete_head, switch_base) = (pr.head.clone(), pr.base.clone(), pr.head.clone(), pr.base.clone());
         let on_base = current.as_deref() == Some(base.as_str());
         // A fork's branch of the same name is not yours to delete.
-        let local = !pr.fork && self.side.branches.as_ref().and_then(|branches| branches.as_ref().ok()).is_none_or(|branches| branches.local.iter().any(|branch| branch.name == head));
+        let local = !pr.fork
+            && self
+                .side
+                .branches
+                .as_ref()
+                .and_then(|branches| branches.as_ref().ok())
+                .is_none_or(|branches| branches.local.iter().any(|branch| branch.name == head));
         let merged_tip = pr.head_oid.clone();
         let tasks = merged.map(|merged| merged.tasks).unwrap_or_default();
         Some(
@@ -994,7 +1166,13 @@ impl ChangesPage {
                         .items_center()
                         .gap(px(8.))
                         .child(Icon::new(IconName::GitPullRequest).size(px(12.)).text_color(t.purple))
-                        .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(format!("Merged into {base}")))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text)
+                                .child(format!("Merged into {base}")),
+                        )
                         .child(div().text_size(px(11.5)).text_color(t.text_muted).child(detail)),
                 )
                 .when(local || !on_base, |this| {
@@ -1005,29 +1183,37 @@ impl ChangesPage {
                             .gap(px(8.))
                             .child(div().text_size(px(12.)).text_color(t.text_secondary).child("Tidy up:"))
                             .when(local, |this| {
-                                this.child(Btn::new("pull-delete-branch", format!("Delete {head}")).outline().on_click(cx.listener(move |this, _, window, cx| {
-                                    let (head, base, merged_tip) = (delete_head.clone(), switch_base.clone(), merged_tip.clone());
-                                    this.side.branches = None;
-                                    this.run_git(
-                                        "Deleting the branch",
-                                        move |root| {
-                                            if current_branch(&root).as_deref() == Some(head.as_str()) {
-                                                dove_git::sync::switch(&root, &base, false)?;
-                                            }
-                                            // Squashed or rebased, its commits are in the base only as
-                                            // new ones: GitHub's head commit says what was merged.
-                                            if merged_tip.is_empty() { dove_git::sync::delete_branch(&root, &head) } else { dove_git::sync::delete_merged_branch(&root, &head, &merged_tip) }
-                                        },
-                                        report,
-                                        window,
-                                        cx,
-                                    )
-                                })))
+                                this.child(Btn::new("pull-delete-branch", format!("Delete {head}")).outline().on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        let (head, base, merged_tip) = (delete_head.clone(), switch_base.clone(), merged_tip.clone());
+                                        this.side.branches = None;
+                                        this.run_git(
+                                            "Deleting the branch",
+                                            move |root| {
+                                                if current_branch(&root).as_deref() == Some(head.as_str()) {
+                                                    dove_git::sync::switch(&root, &base, false)?;
+                                                }
+                                                // Squashed or rebased, its commits are in the base only as
+                                                // new ones: GitHub's head commit says what was merged.
+                                                if merged_tip.is_empty() {
+                                                    dove_git::sync::delete_branch(&root, &head)
+                                                } else {
+                                                    dove_git::sync::delete_merged_branch(&root, &head, &merged_tip)
+                                                }
+                                            },
+                                            report,
+                                            window,
+                                            cx,
+                                        )
+                                    },
+                                )))
                             })
                             .when(!on_base, |this| {
-                                this.child(Btn::new("pull-switch-base", format!("Switch to {base} and pull")).primary().on_click(cx.listener(move |this, _, window, cx| {
-                                    this.ask_switch(base.clone(), false, true, window, cx);
-                                })))
+                                this.child(Btn::new("pull-switch-base", format!("Switch to {base} and pull")).primary().on_click(
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.ask_switch(base.clone(), false, true, window, cx);
+                                    }),
+                                ))
                             }),
                     )
                 })
@@ -1051,8 +1237,17 @@ impl ChangesPage {
                 .gap(px(8.))
                 .px(px(14.))
                 .pb(px(8.))
-                .child(div().flex_1().text_size(px(12.)).text_color(t.text_muted).child(format!("{} \u{b7} +{} \u{2212}{}", model::files(pr.changed_files as usize), pr.additions, pr.deletions)))
-                .child(Btn::new("pull-open-diff", "Open the diff").outline().on_click(cx.listener(move |this, _, window, cx| this.open_pr_diff(number, window, cx)))),
+                .child(div().flex_1().text_size(px(12.)).text_color(t.text_muted).child(format!(
+                    "{} \u{b7} +{} \u{2212}{}",
+                    model::files(pr.changed_files as usize),
+                    pr.additions,
+                    pr.deletions
+                )))
+                .child(
+                    Btn::new("pull-open-diff", "Open the diff")
+                        .outline()
+                        .on_click(cx.listener(move |this, _, window, cx| this.open_pr_diff(number, window, cx))),
+                ),
         );
         for (ix, file) in pr.files.iter().enumerate() {
             let (name, folder) = model::name_and_folder(&file.path);
@@ -1081,7 +1276,12 @@ impl ChangesPage {
 
     fn render_pull_checks(&self, pr: &Conversation, t: &Tokens, _: &mut Context<Self>) -> AnyElement {
         if pr.checks.is_empty() {
-            return div().p(px(14.)).text_size(px(12.5)).text_color(t.text_muted).child("No checks ran on this pull request.").into_any_element();
+            return div()
+                .p(px(14.))
+                .text_size(px(12.5))
+                .text_color(t.text_muted)
+                .child("No checks ran on this pull request.")
+                .into_any_element();
         }
         let mut list = div().flex().flex_col().py(px(8.));
         for (ix, check) in pr.checks.iter().enumerate() {
@@ -1101,10 +1301,24 @@ impl ChangesPage {
                     .px(px(14.))
                     .child(crate::kit::icon_or_spinner(icon, 14., color))
                     .child(div().flex_none().text_size(px(12.5)).text_color(t.text).child(check.name.clone()))
-                    .children(check.title.clone().map(|title| div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(title)))
+                    .children(
+                        check
+                            .title
+                            .clone()
+                            .map(|title| div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(title)),
+                    )
                     .child(div().flex_1())
                     .when_some(url, |this, url| {
-                        this.child(div().id(("pull-check-log", ix)).control(accesskit::Role::Link, "See log", t).text_size(px(11.5)).text_color(t.blue).cursor_pointer().on_click(move |_, _, cx| cx.open_url(&url)).child("See log"))
+                        this.child(
+                            div()
+                                .id(("pull-check-log", ix))
+                                .control(accesskit::Role::Link, "See log", t)
+                                .text_size(px(11.5))
+                                .text_color(t.blue)
+                                .cursor_pointer()
+                                .on_click(move |_, _, cx| cx.open_url(&url))
+                                .child("See log"),
+                        )
                     }),
             );
         }
@@ -1158,7 +1372,14 @@ fn plan_line(done: Option<bool>, words: String, t: &Tokens) -> Div {
             Some(false) => crate::kit::spinner(13., t.blue).into_any_element(),
             None => Icon::new(IconName::X).size(px(13.)).text_color(t.red).into_any_element(),
         })
-        .child(div().min_w_0().truncate().text_size(px(12.)).text_color(if done == Some(false) { t.text } else { t.text_secondary }).child(words))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(12.))
+                .text_color(if done == Some(false) { t.text } else { t.text_secondary })
+                .child(words),
+        )
 }
 
 fn and_list(items: &[&str]) -> String {

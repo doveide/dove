@@ -21,22 +21,13 @@ pub const TABS_H: f32 = 44.;
 /// A details section: its heading (and what's at the heading's right),
 /// then its rows, 7 apart, a hairline under it.
 pub fn section(title: impl Into<SharedString>, right: Option<AnyElement>, t: &Tokens) -> Div {
-    v_flex()
-        .w_full()
-        .flex_none()
-        .gap(px(7.))
-        .pt(px(11.))
-        .pb(px(11.))
-        .px(px(14.))
-        .border_b_1()
-        .border_color(t.veil(0x0f))
-        .child(
-            h_flex()
-                .w_full()
-                .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.text_secondary).child(title.into()))
-                .child(div().flex_1())
-                .children(right),
-        )
+    v_flex().w_full().flex_none().gap(px(7.)).pt(px(11.)).pb(px(11.)).px(px(14.)).border_b_1().border_color(t.veil(0x0f)).child(
+        h_flex()
+            .w_full()
+            .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.text_secondary).child(title.into()))
+            .child(div().flex_1())
+            .children(right),
+    )
 }
 
 /// A muted right-hand note for a section heading ("from Analyst", "2 of up to 5").
@@ -122,21 +113,23 @@ pub fn blue(id: impl Into<ElementId>, label: impl Into<SharedString>, t: &Tokens
         .bg(bg)
         .cursor_pointer()
         .hover(move |style| style.bg(bg.opacity(0.88)))
-        .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(gpui::white()).whitespace_nowrap().child(label.into()))
+        .child(
+            div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(gpui::white()).whitespace_nowrap().child(label.into()),
+        )
 }
 
 /// Option segments ("Only what the Lead sends | Also the request",
 /// "Edit | Runs | Versions"): `on(ix)` picks one.
-pub fn options(id: &'static str, labels: &[&'static str], picked: usize, t: &Tokens, on: impl Fn(usize, &mut Window, &mut App) + 'static) -> Stateful<Div> {
+pub fn options(
+    id: &'static str,
+    labels: &[&'static str],
+    picked: usize,
+    t: &Tokens,
+    on: impl Fn(usize, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
     let on = std::rc::Rc::new(on);
-    h_flex()
-        .id(id)
-        .flex_none()
-        .p(px(2.))
-        .gap(px(2.))
-        .rounded(px(7.))
-        .bg(t.veil(0x0f))
-        .children(labels.iter().enumerate().map(|(ix, label)| {
+    h_flex().id(id).flex_none().p(px(2.)).gap(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)).children(labels.iter().enumerate().map(
+        |(ix, label)| {
             let on = on.clone();
             let selected = ix == picked;
             let hover = t.veil(0x0d);
@@ -155,7 +148,8 @@ pub fn options(id: &'static str, labels: &[&'static str], picked: usize, t: &Tok
                 // The one picked already changes nothing.
                 .when(!selected, |opt| opt.on_click(move |_, window, cx| on(ix, window, cx)))
                 .child(*label)
-        }))
+        },
+    ))
 }
 
 /// The stepper: − value unit +.
@@ -179,7 +173,11 @@ pub fn stepper(
             .cursor_pointer()
             .hover(move |style| style.bg(hover))
             .on_click(move |_, window, cx| on_step(up, window, cx))
-            .child(Icon::new(if up { IconName::Plus } else { IconName::Minus }).size(px(if up { 15. } else { 16. })).text_color(t.text_secondary))
+            .child(
+                Icon::new(if up { IconName::Plus } else { IconName::Minus })
+                    .size(px(if up { 15. } else { 16. }))
+                    .text_color(t.text_secondary),
+            )
     };
     h_flex()
         .flex_none()

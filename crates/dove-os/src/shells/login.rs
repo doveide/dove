@@ -88,8 +88,7 @@ fn parse(output: &[u8]) -> Option<Vec<(OsString, OsString)>> {
         .filter_map(|entry| {
             let equals = entry.iter().position(|&byte| byte == b'=')?;
             let (name, value) = (&entry[..equals], &entry[equals + 1..]);
-            (!name.is_empty() && !SKIP.contains(&name))
-                .then(|| (OsString::from_vec(name.to_vec()), OsString::from_vec(value.to_vec())))
+            (!name.is_empty() && !SKIP.contains(&name)).then(|| (OsString::from_vec(name.to_vec()), OsString::from_vec(value.to_vec())))
         })
         .collect();
     vars.iter().any(|(name, _)| name == "PATH").then_some(vars)

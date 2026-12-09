@@ -89,12 +89,19 @@ mod tests {
     };
 
     fn credentials(_: Option<&str>, _: &str) -> anyhow::Result<AwsCredentials> {
-        Ok(AwsCredentials { access_key_id: "AKIDMANTLE".into(), secret_access_key: "secret".into(), session_token: None, expires_at_ms: None })
+        Ok(AwsCredentials {
+            access_key_id: "AKIDMANTLE".into(),
+            secret_access_key: "secret".into(),
+            session_token: None,
+            expires_at_ms: None,
+        })
     }
 
     #[test]
     fn region_bearer_and_sigv4() {
-        let env = |pairs: &'static [(&'static str, &'static str)]| move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).to_owned());
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).to_owned())
+        };
         let headers = vec![("content-type".to_owned(), "application/json".to_owned()), ("authorization".to_owned(), "Bearer ".to_owned())];
         let base = "https://bedrock-mantle.{region}.api.aws/openai/v1/responses";
         let key = ResolvedAuth { kind: AuthKind::ApiKey, token: "bedrock-key".into(), ..Default::default() };
@@ -102,14 +109,20 @@ mod tests {
         assert_eq!(url, "https://bedrock-mantle.us-west-2.api.aws/openai/v1/responses");
 
         let keyless = ResolvedAuth::default();
-        let (_, sent) = prepare_with(&keyless, base, headers.clone(), b"{}", &env(&[("AWS_BEARER_TOKEN_BEDROCK", "env-key")]), credentials, 0).unwrap();
+        let (_, sent) =
+            prepare_with(&keyless, base, headers.clone(), b"{}", &env(&[("AWS_BEARER_TOKEN_BEDROCK", "env-key")]), credentials, 0).unwrap();
         assert_eq!(sent.iter().filter(|(name, _)| name == "authorization").count(), 1);
         assert!(sent.contains(&("authorization".into(), "Bearer env-key".into())));
 
         let signed_url = "https://bedrock-mantle.eu-north-1.api.aws/openai/v1/responses";
-        let (_, sent) = prepare_with(&keyless, signed_url, headers, b"{}", &env(&[("AWS_REGION", "us-east-1")]), credentials, 1_794_564_000_000).unwrap();
+        let (_, sent) =
+            prepare_with(&keyless, signed_url, headers, b"{}", &env(&[("AWS_REGION", "us-east-1")]), credentials, 1_794_564_000_000)
+                .unwrap();
         let authorization = &sent.iter().find(|(name, _)| name == "authorization").unwrap().1;
-        assert!(authorization.starts_with("AWS4-HMAC-SHA256 Credential=AKIDMANTLE/20261113/eu-north-1/bedrock-mantle/aws4_request"), "{authorization}");
+        assert!(
+            authorization.starts_with("AWS4-HMAC-SHA256 Credential=AKIDMANTLE/20261113/eu-north-1/bedrock-mantle/aws4_request"),
+            "{authorization}"
+        );
         assert!(sent.iter().any(|(name, value)| name == "x-amz-date" && value == "20261113T100000Z"));
     }
 

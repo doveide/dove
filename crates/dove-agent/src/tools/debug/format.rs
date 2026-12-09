@@ -42,11 +42,7 @@ pub fn focus_frame(frames: &[StackFrame], reason: &str) -> usize {
     if reason == "step" {
         return 0;
     }
-    frames
-        .iter()
-        .take(3)
-        .position(|frame| frame.source.as_ref().is_some_and(|source| source.file(Path::is_file).is_some()))
-        .unwrap_or(0)
+    frames.iter().take(3).position(|frame| frame.source.as_ref().is_some_and(|source| source.file(Path::is_file).is_some())).unwrap_or(0)
 }
 
 /// Whether `frame`'s code is its disassembly (a step there is one
@@ -93,11 +89,7 @@ pub fn variable_row(variable: &Variable, depth: usize, expanded: bool) -> String
 
 /// A value on one line, cut at [`MAX_VALUE`].
 pub fn one_line(value: &str) -> String {
-    let joined: String = if value.contains('\n') {
-        value.lines().map(str::trim).collect::<Vec<_>>().join(" ")
-    } else {
-        value.to_owned()
-    };
+    let joined: String = if value.contains('\n') { value.lines().map(str::trim).collect::<Vec<_>>().join(" ") } else { value.to_owned() };
     let (cut, truncated) = util::truncate_chars(&joined, MAX_VALUE);
     if truncated { format!("{cut}…") } else { cut.into_owned() }
 }

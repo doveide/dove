@@ -263,7 +263,13 @@ mod tests {
         let paths: Vec<_> = mine(&files, root, &HashSet::new(), &arrived).into_iter().map(|file| file.path).collect();
         assert_eq!(
             paths,
-            ["crates/dove-git/src/lib.rs", "crates/dove-git/Cargo.toml", "crates/dove-git/src/gutter.rs", "crates/dove/src/settings.rs", "docs/settings.md"],
+            [
+                "crates/dove-git/src/lib.rs",
+                "crates/dove-git/Cargo.toml",
+                "crates/dove-git/src/gutter.rs",
+                "crates/dove/src/settings.rs",
+                "docs/settings.md"
+            ],
             "staged, then yours, then the kept files as the agent listed them"
         );
     }
@@ -305,7 +311,8 @@ mod tests {
 
     #[test]
     fn agent_files_go_in_the_order_they_were_first_written() {
-        let edited: Vec<PathBuf> = ["/r/gutter.rs", "/r/settings.rs", "/r/gutter.rs", "/r/docs/settings.md"].iter().map(PathBuf::from).collect();
+        let edited: Vec<PathBuf> =
+            ["/r/gutter.rs", "/r/settings.rs", "/r/gutter.rs", "/r/docs/settings.md"].iter().map(PathBuf::from).collect();
         // The change set lists them in tree order.
         let mut files = vec![Some("/r/docs/settings.md"), None, Some("/r/settings.rs"), Some("/r/gutter.rs")];
         in_edit_order(&mut files, |file| file.map(Path::new), &edited);
@@ -321,7 +328,11 @@ mod tests {
     #[test]
     fn a_staged_file_an_agent_has_pending_is_yours_to_commit() {
         let root = Path::new("/r");
-        let files = [status("a.rs", Some(ChangeKind::Modified), None), status("b.rs", Some(ChangeKind::Modified), None), status("c.rs", None, Some(ChangeKind::Modified))];
+        let files = [
+            status("a.rs", Some(ChangeKind::Modified), None),
+            status("b.rs", Some(ChangeKind::Modified), None),
+            status("c.rs", None, Some(ChangeKind::Modified)),
+        ];
         let pending = HashSet::from([root.join("b.rs"), root.join("c.rs")]);
         let paths: Vec<_> = mine(&files, root, &pending, &HashMap::new()).into_iter().map(|file| file.path).collect();
         assert_eq!(paths, ["a.rs", "b.rs"], "the commit takes b.rs too");

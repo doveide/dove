@@ -28,17 +28,10 @@ pub(super) fn make_executable(path: &Path, mode: Option<u32>) -> io::Result<()> 
 }
 
 pub(super) fn install_dirs() -> Vec<PathBuf> {
-    [
-        "/opt/homebrew/opt/llvm/bin",
-        "/usr/local/opt/llvm/bin",
-        "/usr/local/go/bin",
-        "/usr/local/bin",
-        "/opt/homebrew/bin",
-        "/usr/bin",
-    ]
-    .into_iter()
-    .map(PathBuf::from)
-    .collect()
+    ["/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin", "/usr/local/go/bin", "/usr/local/bin", "/opt/homebrew/bin", "/usr/bin"]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect()
 }
 
 pub(super) fn app_roots() -> Vec<PathBuf> {
@@ -52,10 +45,7 @@ pub(super) fn app_roots() -> Vec<PathBuf> {
 }
 
 pub(super) fn runtime_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|dir| dir.is_absolute())
-        .unwrap_or_else(std::env::temp_dir);
+    let base = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|dir| dir.is_absolute()).unwrap_or_else(std::env::temp_dir);
     runtime_dir_in(&base, euid())
 }
 
@@ -75,7 +65,7 @@ pub(super) fn private_dir(dir: &Path) -> io::Result<()> {
 fn private_dir_for(dir: &Path, uid: u32) -> io::Result<()> {
     match std::fs::DirBuilder::new().mode(0o700).create(dir) {
         Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
-        _ => {},
+        _ => {}
     }
     // The entry itself: a link, even to a folder of the user's, is refused.
     if std::fs::symlink_metadata(dir).is_ok_and(|meta| owner_only_folder(&meta, uid)) {

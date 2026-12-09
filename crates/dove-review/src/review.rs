@@ -194,7 +194,8 @@ impl Review {
 
     /// Address a thread that has not been sent to another agent.
     pub fn address_to(&mut self, id: ThreadId, to: Agent) -> Result<(), Refused> {
-        let thread = self.thread_in(id, &[ThreadState::Draft, ThreadState::Pending, ThreadState::Finding], "address it to another agent")?;
+        let thread =
+            self.thread_in(id, &[ThreadState::Draft, ThreadState::Pending, ThreadState::Finding], "address it to another agent")?;
         thread.addressed_to = Some(to);
         Ok(())
     }
@@ -308,7 +309,8 @@ impl Review {
     /// The same for every open thread addressed to `agent`, which is what
     /// its first tool call after a review message means.
     pub fn agent_started_all(&mut self, agent: &Agent) -> Vec<Transition> {
-        let addressed = |thread: &&mut Thread| thread.state == ThreadState::Open && thread.addressed_to.as_ref().is_some_and(|to| to.id == agent.id);
+        let addressed =
+            |thread: &&mut Thread| thread.state == ThreadState::Open && thread.addressed_to.as_ref().is_some_and(|to| to.id == agent.id);
         self.threads.iter_mut().filter(addressed).map(|thread| set_state(thread, ThreadState::Working)).collect()
     }
 
@@ -321,7 +323,14 @@ impl Review {
     /// reviewer saying "looks fixed" for one, and the thread stays "to
     /// check": only the user resolves. A reply from another agent while the
     /// addressed one is still at work is added without changing the state.
-    pub fn agent_replied(&mut self, id: ThreadId, agent: &Agent, body: impl Into<String>, time: Timestamp, edits: &[u32]) -> Result<Transition, Refused> {
+    pub fn agent_replied(
+        &mut self,
+        id: ThreadId,
+        agent: &Agent,
+        body: impl Into<String>,
+        time: Timestamp,
+        edits: &[u32],
+    ) -> Result<Transition, Refused> {
         let thread = self.thread_in(id, &[ThreadState::Open, ThreadState::Working, ThreadState::ToCheck], "take a reply")?;
         thread.comments.push(Comment { author: Author::Agent(agent.clone()), body: body.into(), suggestion: None, time });
         for &edit in edits {

@@ -6,11 +6,7 @@
 /// ASCII letters, digits and `-`.
 fn base(name: &str) -> String {
     let first = name.split_whitespace().next().unwrap_or_default();
-    let handle: String = first
-        .chars()
-        .map(|c| c.to_ascii_lowercase())
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-        .collect();
+    let handle: String = first.chars().map(|c| c.to_ascii_lowercase()).filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
     let handle = handle.trim_matches('-');
     if handle.is_empty() { "teammate".to_owned() } else { handle.to_owned() }
 }

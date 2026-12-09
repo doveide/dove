@@ -41,10 +41,7 @@ pub(super) fn shown(help: &lsp::SignatureHelp) -> Option<Signature> {
     Some(Signature {
         label: signature.label.clone(),
         // A parameter the label doesn't show has nothing to say here.
-        parameter_doc: parameter
-            .as_ref()
-            .and_then(|_| parameters[active].documentation.as_ref())
-            .and_then(first_paragraph),
+        parameter_doc: parameter.as_ref().and_then(|_| parameters[active].documentation.as_ref()).and_then(first_paragraph),
         parameter,
         doc: signature.documentation.as_ref().and_then(first_paragraph),
         index,
@@ -87,12 +84,7 @@ fn find_whole(label: &str, from: usize, text: &str) -> Option<Range<usize>> {
         !before && !after
     };
     let found = |at: usize| from + at..from + at + text.len();
-    label[from..]
-        .match_indices(text)
-        .map(|(at, _)| at)
-        .find(|at| whole(from + at))
-        .or_else(|| label[from..].find(text))
-        .map(found)
+    label[from..].match_indices(text).map(|(at, _)| at).find(|at| whole(from + at)).or_else(|| label[from..].find(text)).map(found)
 }
 
 /// The byte of `text` at UTF-16 unit `units`, its end when past it.
@@ -113,12 +105,7 @@ fn first_paragraph(documentation: &lsp::Documentation) -> Option<String> {
         lsp::Documentation::String(text) => text,
         lsp::Documentation::MarkupContent(content) => &content.value,
     };
-    let paragraph: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .skip_while(|line| line.is_empty())
-        .take_while(|line| !line.is_empty())
-        .collect();
+    let paragraph: Vec<&str> = text.lines().map(str::trim).skip_while(|line| line.is_empty()).take_while(|line| !line.is_empty()).collect();
     (!paragraph.is_empty()).then(|| paragraph.join(" "))
 }
 
@@ -180,8 +167,7 @@ mod tests {
         let signature = shown(&help(json!({ "signatures": signatures }))).unwrap();
         assert_eq!((signature.label.as_str(), highlighted(&signature)), ("f(x, y)", Some("x")));
         // Both out of range.
-        let signature =
-            shown(&help(json!({ "signatures": signatures, "activeSignature": 7, "activeParameter": 9 }))).unwrap();
+        let signature = shown(&help(json!({ "signatures": signatures, "activeSignature": 7, "activeParameter": 9 }))).unwrap();
         assert_eq!((signature.label.as_str(), highlighted(&signature)), ("f(x, y)", Some("x")));
         // A signature without parameters highlights nothing.
         let signature = shown(&help(json!({ "signatures": signatures, "activeSignature": 1, "activeParameter": 0 }))).unwrap();

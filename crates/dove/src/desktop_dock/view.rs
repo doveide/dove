@@ -33,9 +33,10 @@ use super::{
     platform::{self, Native, Shape},
     ring::{self, Sweep},
     settings::{DockSettings, DoubleClick},
-    snap::{self, Align, Monitor, Orientation, Placement, Rect, Reach, Side, Target},
+    snap::{self, Align, Monitor, Orientation, Placement, Reach, Rect, Side, Target},
     watch::{QUIET_START, Watch, plural},
 };
+use crate::panes::agent::composer::{Composer, ComposerDeps, ComposerEvent, SteerBox};
 use crate::{
     agents::AgentStore,
     chrome::agent_stack::{agent_logo, format_cost, format_elapsed},
@@ -43,7 +44,6 @@ use crate::{
     panes::PaneDeps,
     theme::{Tokens, tokens},
 };
-use crate::panes::agent::composer::{Composer, ComposerDeps, ComposerEvent, SteerBox};
 
 /// The id of the dock's system notification (one at a time: a newer one
 /// replaces it).
@@ -95,19 +95,12 @@ struct Presence {
 
 impl Presence {
     fn hidden() -> Self {
-        Self {
-            on: false,
-            since: ago(Duration::from_secs(10)),
-        }
+        Self { on: false, since: ago(Duration::from_secs(10)) }
     }
 
     /// 0 (gone) to 1 (fully there), eased.
     fn level(&self, duration: Duration) -> f32 {
-        let t = if duration.is_zero() {
-            1.
-        } else {
-            (self.since.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.)
-        };
+        let t = if duration.is_zero() { 1. } else { (self.since.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.) };
         let eased = ease_out(t);
         if self.on { eased } else { 1. - eased }
     }
@@ -267,12 +260,7 @@ pub struct DockView {
 impl DockView {
     pub fn new(settings: DockSettings, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = AgentStore::global(cx);
-        let look = SteerBox {
-            lines: 3,
-            scale: settings.size.factor(),
-            framed: true,
-            icon: Some((IconName::Sparkles, |t| t.accent)),
-        };
+        let look = SteerBox { lines: 3, scale: settings.size.factor(), framed: true, icon: Some((IconName::Sparkles, |t| t.accent)) };
         // No folder of its own: attachment chips name whole paths.
         let deps = ComposerDeps { cwd: PathBuf::new(), agent_name: "…".into() };
         let steer = cx.new(|cx| Composer::steer_box(deps, look, window, cx));
@@ -391,10 +379,7 @@ impl DockView {
         };
         if visible {
             self.monitors = platform::monitors();
-            self.shown = Presence {
-                on: true,
-                since: Instant::now(),
-            };
+            self.shown = Presence { on: true, since: Instant::now() };
             // Place it before it shows: a hidden window draws no frames.
             let geometry = self.geometry(self.monitor().map_or(1., |monitor| monitor.scale));
             self.applied_window = Some(geometry.window);
@@ -445,11 +430,7 @@ impl DockView {
         self.all = snaps.clone();
         self.model = model::build(snaps, self.settings.agents);
         let now = Instant::now();
-        let live: Vec<Arc<str>> = self
-            .all
-            .iter()
-            .filter_map(|snap| snap.approval.as_ref().map(|approval| approval.id.clone()))
-            .collect();
+        let live: Vec<Arc<str>> = self.all.iter().filter_map(|snap| snap.approval.as_ref().map(|approval| approval.id.clone())).collect();
         self.approvals_seen.retain(|id, _| live.contains(id));
         for id in live {
             self.approvals_seen.entry(id).or_insert(now);
@@ -495,11 +476,7 @@ impl DockView {
         // a question's age, a toast's life.
         let shown = std::mem::take(&mut self.model);
         self.rebuild(cx);
-        if redraw
-            || !model::draws_same(&shown, &self.model)
-            || !self.approvals_seen.is_empty()
-            || !self.toasts.is_empty()
-        {
+        if redraw || !model::draws_same(&shown, &self.model) || !self.approvals_seen.is_empty() || !self.toasts.is_empty() {
             cx.notify();
         }
     }
@@ -531,14 +508,7 @@ impl DockView {
             // Questions show as the live approval toast.
             return;
         };
-        self.toasts.push(Toast {
-            id: self.next_toast,
-            kind,
-            key,
-            title,
-            detail,
-            born: Instant::now(),
-        });
+        self.toasts.push(Toast { id: self.next_toast, kind, key, title, detail, born: Instant::now() });
         self.next_toast += 1;
         if self.toasts.len() > MAX_TOASTS {
             self.toasts.remove(0);
@@ -549,11 +519,7 @@ impl DockView {
 
     fn monitor(&self) -> Option<&Monitor> {
         let by_id = |id: &str| self.monitors.iter().find(|monitor| monitor.id == id);
-        self.settings
-            .monitor
-            .as_deref()
-            .and_then(by_id)
-            .or_else(|| self.monitors.first())
+        self.settings.monitor.as_deref().and_then(by_id).or_else(|| self.monitors.first())
     }
 
     fn placement(&self) -> Placement {
@@ -593,11 +559,7 @@ impl DockView {
 
     fn reach(&self, scale: f32) -> Reach {
         let factor = self.settings.size.factor() * scale;
-        Reach {
-            width: PANEL_W * factor,
-            height: (REACH_H + CARD_GAP) * factor,
-            side: (PANEL_W + SIDE_GAP) * factor,
-        }
+        Reach { width: PANEL_W * factor, height: (REACH_H + CARD_GAP) * factor, side: (PANEL_W + SIDE_GAP) * factor }
     }
 
     /// Where everything is, with room around it for the cards' shadows
@@ -634,52 +596,23 @@ impl DockView {
             };
         }
         if let Some(settle) = &self.settle {
-            let t = if settle.duration.is_zero() {
-                1.
-            } else {
-                ease_out(settle.since.elapsed().as_secs_f32() / settle.duration.as_secs_f32())
-            };
+            let t =
+                if settle.duration.is_zero() { 1. } else { ease_out(settle.since.elapsed().as_secs_f32() / settle.duration.as_secs_f32()) };
             let lerp = |a: f32, b: f32| a + (b - a) * t;
-            let bar = Rect::new(
-                lerp(settle.from.x, settle.to.x),
-                lerp(settle.from.y, settle.to.y),
-                settle.to.w,
-                settle.to.h,
-            );
-            return Geometry {
-                window: bar,
-                bar,
-                orientation: Orientation::Horizontal,
-                side: Side::Up,
-                align: Align::Center,
-                bare: true,
-            };
+            let bar = Rect::new(lerp(settle.from.x, settle.to.x), lerp(settle.from.y, settle.to.y), settle.to.w, settle.to.h);
+            return Geometry { window: bar, bar, orientation: Orientation::Horizontal, side: Side::Up, align: Align::Center, bare: true };
         }
         let placement = self.placement();
         let orientation = placement.orientation();
         let Some(monitor) = self.monitor() else {
             let (w, h) = self.bar_size(orientation, scale);
             let bar = Rect::new(0., 0., w, h);
-            return Geometry {
-                window: bar,
-                bar,
-                orientation,
-                side: Side::Up,
-                align: Align::Center,
-                bare: true,
-            };
+            return Geometry { window: bar, bar, orientation, side: Side::Up, align: Align::Center, bare: true };
         };
         let size = self.bar_size(orientation, monitor.scale);
         let bar = snap::place(monitor, placement, size);
         let frame = snap::frame(monitor, &bar, orientation, self.reach(monitor.scale));
-        Geometry {
-            window: frame.window,
-            bar,
-            orientation,
-            side: frame.side,
-            align: frame.align,
-            bare: false,
-        }
+        Geometry { window: frame.window, bar, orientation, side: frame.side, align: frame.align, bare: false }
     }
 
     /// The bar's place on screen now, physical pixels.
@@ -741,10 +674,7 @@ impl DockView {
             self.side_task = None;
             if self.side_card != Some(ix) {
                 self.side_card = Some(ix);
-                self.side_presence = Presence {
-                    on: true,
-                    since: Instant::now(),
-                };
+                self.side_presence = Presence { on: true, since: Instant::now() };
             }
             cx.notify();
         } else if self.side_card == Some(ix) {
@@ -771,10 +701,7 @@ impl DockView {
         let Some(cursor) = platform::cursor() else {
             return;
         };
-        self.press = Some(Press {
-            cursor,
-            bar: self.bar_rect(window.scale_factor()),
-        });
+        self.press = Some(Press { cursor, bar: self.bar_rect(window.scale_factor()) });
     }
 
     fn pointer_moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -797,9 +724,7 @@ impl DockView {
         drag.rect.x = cursor.0 - drag.grab.0;
         drag.rect.y = cursor.1 - drag.grab.1;
         let rect = drag.rect;
-        let scale_of = |monitors: &[Monitor]| {
-            snap::monitor_at(monitors, cursor).map_or(1., |ix| monitors[ix].scale)
-        };
+        let scale_of = |monitors: &[Monitor]| snap::monitor_at(monitors, cursor).map_or(1., |ix| monitors[ix].scale);
         let target_scale = scale_of(&self.monitors);
         let vertical = self.bar_size(Orientation::Vertical, target_scale);
         let target = snap::resolve(&self.monitors, cursor, &rect, vertical, self.settings.snap);
@@ -813,17 +738,10 @@ impl DockView {
     fn begin_drag(&mut self, press: Press, window: &mut Window) {
         let scale = window.scale_factor();
         let (w, h) = self.bar_size(Orientation::Horizontal, scale);
-        let grab = (
-            (press.cursor.0 - press.bar.x).clamp(0., w),
-            (press.cursor.1 - press.bar.y).clamp(0., h),
-        );
+        let grab = ((press.cursor.0 - press.bar.x).clamp(0., w), (press.cursor.1 - press.bar.y).clamp(0., h));
         // From the vertical bar the pointer keeps to the mark's end.
         let grab = if press.bar.h > h { (grab.0.min(h / 2.), grab.1.min(h / 2.)) } else { grab };
-        self.drag = Some(Drag {
-            grab,
-            rect: Rect::new(press.cursor.0 - grab.0, press.cursor.1 - grab.1, w, h),
-            target: None,
-        });
+        self.drag = Some(Drag { grab, rect: Rect::new(press.cursor.0 - grab.0, press.cursor.1 - grab.1, w, h), target: None });
         self.dragged = true;
         self.hover_task = None;
         self.expanded = Presence::hidden();
@@ -846,17 +764,9 @@ impl DockView {
         };
         let duration = motion::duration(SETTLE, cx);
         if target.placement.orientation() == Orientation::Horizontal && !duration.is_zero() {
-            self.settle = Some(Settle {
-                from: drag.rect,
-                to: target.rect,
-                since: Instant::now(),
-                duration,
-            });
+            self.settle = Some(Settle { from: drag.rect, to: target.rect, since: Instant::now(), duration });
         } else {
-            self.shown = Presence {
-                on: true,
-                since: Instant::now(),
-            };
+            self.shown = Presence { on: true, since: Instant::now() };
         }
         self.settings.monitor = Some(monitor.id.clone());
         self.settings.positions.insert(monitor.id.clone(), target.placement);
@@ -896,10 +806,7 @@ impl DockView {
             },
             snap: self.settings.snap,
             bar: to_bounds(&drag.rect),
-            at: (
-                ((cx_ghost - monitor.work.x) / scale).round() as i32,
-                ((cy_ghost - monitor.work.y) / scale).round() as i32,
-            ),
+            at: (((cx_ghost - monitor.work.x) / scale).round() as i32, ((cy_ghost - monitor.work.y) / scale).round() as i32),
             label: placement.map_or("free", Placement::label),
             factor: self.settings.size.factor(),
         };
@@ -1084,11 +991,8 @@ impl DockView {
 
     /// A small rounded button: `primary` fills it with the accent.
     fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, primary: bool, k: f32, t: &Tokens) -> Stateful<Div> {
-        let (bg, fg, hover) = if primary {
-            (t.accent, t.on_primary, t.accent.opacity(0.88))
-        } else {
-            (t.text.opacity(0.08), t.text, t.text.opacity(0.14))
-        };
+        let (bg, fg, hover) =
+            if primary { (t.accent, t.on_primary, t.accent.opacity(0.88)) } else { (t.text.opacity(0.08), t.text, t.text.opacity(0.14)) };
         div()
             .id(id)
             .flex_none()
@@ -1229,13 +1133,9 @@ impl DockView {
                         .child(format!("+{}", model.overflow)),
                 )
         });
-        let rings = if vertical {
-            v_flex().flex_none().gap(px(6. * k)).items_center()
-        } else {
-            h_flex().flex_none().gap(px(4. * k))
-        }
-        .children(avatars)
-        .children(more);
+        let rings = if vertical { v_flex().flex_none().gap(px(6. * k)).items_center() } else { h_flex().flex_none().gap(px(4. * k)) }
+            .children(avatars)
+            .children(more);
 
         let (headline, tone) = model.headline();
         let tone_color = match tone {
@@ -1259,17 +1159,14 @@ impl DockView {
                     .flex_none()
                     .gap(px(1.))
                     .child(
-                        h_flex()
-                            .gap(px(6. * k))
-                            .child(div().flex_none().size(px(7. * k)).rounded_full().bg(tone_color))
-                            .child(
-                                div()
-                                    .text_size(px(12.5 * k))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.text)
-                                    .whitespace_nowrap()
-                                    .child(headline),
-                            ),
+                        h_flex().gap(px(6. * k)).child(div().flex_none().size(px(7. * k)).rounded_full().bg(tone_color)).child(
+                            div()
+                                .text_size(px(12.5 * k))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text)
+                                .whitespace_nowrap()
+                                .child(headline),
+                        ),
                     )
                     .child(
                         div()
@@ -1301,10 +1198,7 @@ impl DockView {
                 bar.hover_listener_mode(HoverListenerMode::InputModalityIndependent)
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.set_hover_bar(*hovered, cx)))
             })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, window, cx| this.press(window, cx)),
-            )
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, window, cx| this.press(window, cx)))
             .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
                 if this.dragged {
                     return;
@@ -1335,17 +1229,12 @@ impl DockView {
         let answer = |kind: ApprovalKind, label: &'static str, primary: bool, cx: &mut Context<Self>| {
             question.option(kind).map(|option| {
                 let (approval, option) = (question.id.clone(), option.id.clone());
-                Self::button(
-                    ElementId::NamedInteger(label.into(), session),
-                    label,
-                    primary,
-                    k,
-                    t,
-                )
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.respond(session, approval.clone(), option.clone(), cx);
-                }))
+                Self::button(ElementId::NamedInteger(label.into(), session), label, primary, k, t).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.respond(session, approval.clone(), option.clone(), cx);
+                    },
+                ))
             })
         };
         let actions = if self.settings.approvals {
@@ -1383,26 +1272,16 @@ impl DockView {
             }
         } else {
             let key = snap.key.clone();
-            h_flex().w_full().child(div().flex_1()).child(
-                Self::button("dock-question-open", "Open in Dove", true, k, t).on_click(cx.listener(
-                    move |this, _: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        this.open_agent(&key, cx);
-                    },
-                )),
-            )
+            h_flex().w_full().child(div().flex_1()).child(Self::button("dock-question-open", "Open in Dove", true, k, t).on_click(
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_agent(&key, cx);
+                }),
+            ))
         };
-        let age = self
-            .approvals_seen
-            .get(&question.id)
-            .map(|seen| seen.elapsed())
-            .unwrap_or_default();
+        let age = self.approvals_seen.get(&question.id).map(|seen| seen.elapsed()).unwrap_or_default();
         let age: SharedString = if age < Duration::from_secs(60) { "now".into() } else { format_elapsed(age) };
-        let title: SharedString = if toast {
-            format!("{} needs you", snap.label).into()
-        } else {
-            question.title.clone()
-        };
+        let title: SharedString = if toast { format!("{} needs you", snap.label).into() } else { question.title.clone() };
         let detail = if toast { Some(question.notice()) } else { question.detail.clone() };
         let header = h_flex()
             .w_full()
@@ -1433,9 +1312,7 @@ impl DockView {
                         }
                     })),
             )
-            .when(toast, |header| {
-                header.child(div().flex_none().text_size(px(11. * k)).text_color(t.text_muted).child(age))
-            });
+            .when(toast, |header| header.child(div().flex_none().text_size(px(11. * k)).text_color(t.text_muted).child(age)));
         let card = v_flex().w(px(width)).gap(px(if toast { 10. } else { 8. } * k));
         if toast {
             card.relative()
@@ -1451,12 +1328,7 @@ impl DockView {
                 .child(actions)
                 .into_any_element()
         } else {
-            card.p(px(10. * k))
-                .rounded(px(12. * k))
-                .bg(t.warning.opacity(0.12))
-                .child(header)
-                .child(actions)
-                .into_any_element()
+            card.p(px(10. * k)).rounded(px(12. * k)).bg(t.warning.opacity(0.12)).child(header).child(actions).into_any_element()
         }
     }
 
@@ -1516,13 +1388,7 @@ impl DockView {
                             .truncate()
                             .child(toast.title.clone()),
                     )
-                    .child(
-                        div()
-                            .text_size(px(11. * k))
-                            .text_color(t.text_muted)
-                            .truncate()
-                            .child(toast.detail.clone()),
-                    ),
+                    .child(div().text_size(px(11. * k)).text_color(t.text_muted).truncate().child(toast.detail.clone())),
             )
             .into_any_element()
     }
@@ -1570,13 +1436,7 @@ impl DockView {
                             .truncate()
                             .child(snap.label.clone()),
                     )
-                    .child(
-                        div()
-                            .text_size(px(11.5 * k))
-                            .text_color(t.text_secondary)
-                            .truncate()
-                            .child(snap.activity.clone()),
-                    ),
+                    .child(div().text_size(px(11.5 * k)).text_color(t.text_secondary).truncate().child(snap.activity.clone())),
             )
             .child(
                 v_flex()
@@ -1584,12 +1444,7 @@ impl DockView {
                     .gap(px(3. * k))
                     .items_end()
                     .font_family(t.mono_font.clone())
-                    .child(
-                        div()
-                            .text_size(px(11.5 * k))
-                            .text_color(t.text)
-                            .child(snap.cost.map(format_cost).unwrap_or_else(|| "—".into())),
-                    )
+                    .child(div().text_size(px(11.5 * k)).text_color(t.text).child(snap.cost.map(format_cost).unwrap_or_else(|| "—".into())))
                     .child(div().text_size(px(11. * k)).text_color(t.text_muted).child(second)),
             )
             .into_any_element()
@@ -1622,21 +1477,8 @@ impl DockView {
                     .flex_1()
                     .min_w_0()
                     .gap(px(1.))
-                    .child(
-                        div()
-                            .text_size(px(14. * k))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.text)
-                            .truncate()
-                            .child(project),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5 * k))
-                            .text_color(t.text_muted)
-                            .truncate()
-                            .child(sub.join(" · ")),
-                    ),
+                    .child(div().text_size(px(14. * k)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).truncate().child(project))
+                    .child(div().text_size(px(11.5 * k)).text_color(t.text_muted).truncate().child(sub.join(" · "))),
             )
             .child(
                 h_flex()
@@ -1658,12 +1500,8 @@ impl DockView {
             );
         let question = model.approval();
         let asked = question.map(|(snap, _)| snap.key.clone());
-        let rows: Vec<(usize, &AgentSnap)> = model
-            .agents
-            .iter()
-            .enumerate()
-            .filter(|(_, snap)| Some(&snap.key) != asked.as_ref())
-            .collect();
+        let rows: Vec<(usize, &AgentSnap)> =
+            model.agents.iter().enumerate().filter(|(_, snap)| Some(&snap.key) != asked.as_ref()).collect();
         let list_h = rows.len().min(MAX_ROWS) as f32 * ROW_H * k;
         let list = v_flex()
             .id("dock-rows")
@@ -1726,19 +1564,9 @@ impl DockView {
                 }
             }))
             .child(self.region_probe(14. * k, CARD_SHADOW))
-            .child(
-                h_flex()
-                    .gap(px(8. * k))
-                    .child(self.logo(&snap.key, px(20. * k), t, cx))
-                    .child(
-                        div()
-                            .text_size(px(12.5 * k))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.text)
-                            .truncate()
-                            .child(snap.label.clone()),
-                    ),
-            )
+            .child(h_flex().gap(px(8. * k)).child(self.logo(&snap.key, px(20. * k), t, cx)).child(
+                div().text_size(px(12.5 * k)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).truncate().child(snap.label.clone()),
+            ))
             .child(
                 div()
                     .w_full()
@@ -1748,24 +1576,13 @@ impl DockView {
                     .line_clamp(3)
                     .child(snap.detail.clone()),
             )
-            .child(
-                div()
-                    .w_full()
-                    .h(px(4. * k))
-                    .rounded(px(2. * k))
-                    .bg(t.text.opacity(0.08))
-                    .child(
-                        div()
-                            .h_full()
-                            .rounded(px(2. * k))
-                            .bg(color)
-                            .with_spring(
-                                ("dock-side-progress", snap.key.session),
-                                SpringAnimation::new(motion::spring_move()).to(progress),
-                                move |bar, progress| bar.w(relative(progress.clamp(0., 1.))),
-                            ),
-                    ),
-            )
+            .child(div().w_full().h(px(4. * k)).rounded(px(2. * k)).bg(t.text.opacity(0.08)).child(
+                div().h_full().rounded(px(2. * k)).bg(color).with_spring(
+                    ("dock-side-progress", snap.key.session),
+                    SpringAnimation::new(motion::spring_move()).to(progress),
+                    move |bar, progress| bar.w(relative(progress.clamp(0., 1.))),
+                ),
+            ))
             .child(
                 h_flex()
                     .gap(px(10. * k))
@@ -1783,13 +1600,7 @@ impl DockView {
                             .text_color(t.text_muted)
                             .child(format_elapsed(elapsed))
                     }))
-                    .child(
-                        div()
-                            .text_size(px(11. * k))
-                            .text_color(t.text_muted)
-                            .whitespace_nowrap()
-                            .child("click to open · drag to move"),
-                    ),
+                    .child(div().text_size(px(11. * k)).text_color(t.text_muted).whitespace_nowrap().child("click to open · drag to move")),
             )
             .into_any_element()
     }
@@ -1854,24 +1665,14 @@ impl Render for DockView {
 
         // Logical position of a physical rectangle in the window. The window's
         // own scale is the monitor's.
-        let local = |rect: &Rect| {
-            (
-                (rect.x - geometry.window.x) / scale,
-                (rect.y - geometry.window.y) / scale,
-                rect.w / scale,
-                rect.h / scale,
-            )
-        };
+        let local =
+            |rect: &Rect| ((rect.x - geometry.window.x) / scale, (rect.y - geometry.window.y) / scale, rect.w / scale, rect.h / scale);
         let (bar_x, bar_y, bar_w, bar_h) = local(&geometry.bar);
         let (_, _, window_w, window_h) = local(&geometry.window);
         self.region.borrow_mut().shapes.clear();
 
         let shown = self.shown.level(fade);
-        let mut root = div()
-            .id("desktop-dock")
-            .relative()
-            .size_full()
-            .opacity(shown);
+        let mut root = div().id("desktop-dock").relative().size_full().opacity(shown);
 
         let bar = self.render_bar(&geometry, k, &t, cx);
         root = root.child(div().absolute().left(px(bar_x)).top(px(bar_y)).child(bar));
@@ -1894,11 +1695,8 @@ impl Render for DockView {
                     let stack = |child: AnyElement, width: f32, lift: f32| {
                         let x = place_x(width);
                         let column = div().absolute().left(px(x)).w(px(width));
-                        let column = if up {
-                            column.bottom(px(window_h - bar_y + gap - lift))
-                        } else {
-                            column.top(px(bar_y + bar_h + gap - lift))
-                        };
+                        let column =
+                            if up { column.bottom(px(window_h - bar_y + gap - lift)) } else { column.top(px(bar_y + bar_h + gap - lift)) };
                         column.child(child)
                     };
                     if expanded > 0. {
@@ -1939,14 +1737,7 @@ impl Render for DockView {
                         let width = PANEL_W * k;
                         let panel = self.render_panel(width, k, &t, cx);
                         let top = bar_y.min(window_h - REACH_H * k).max(0.);
-                        root = root.child(
-                            div()
-                                .absolute()
-                                .left(px(side_x(width)))
-                                .top(px(top))
-                                .opacity(expanded)
-                                .child(panel),
-                        );
+                        root = root.child(div().absolute().left(px(side_x(width))).top(px(top)).opacity(expanded).child(panel));
                     } else if let Some(ix) = self.side_card
                         && let Some(snap) = self.model.agents.get(ix).cloned()
                     {
@@ -1958,22 +1749,11 @@ impl Render for DockView {
                             let card_h = 104. * k;
                             let top = (avatar_y - card_h / 2.).min(window_h - card_h).max(0.);
                             let card = self.render_side_card(&snap, k, &t, cx);
-                            root = root.child(
-                                div()
-                                    .absolute()
-                                    .left(px(side_x(width)))
-                                    .top(px(top))
-                                    .opacity(level)
-                                    .child(card),
-                            );
+                            root = root.child(div().absolute().left(px(side_x(width))).top(px(top)).opacity(level).child(card));
                             // The pointer from the card to the avatar.
                             let tip_x = if left { bar_x - SIDE_GAP * k + 9. * k } else { bar_x + bar_w + SIDE_GAP * k - 9. * k };
                             let base_x = if left { tip_x - 7. * k } else { tip_x + 7. * k };
-                            let points = vec![
-                                (base_x, avatar_y - 6. * k),
-                                (tip_x, avatar_y),
-                                (base_x, avatar_y + 6. * k),
-                            ];
+                            let points = vec![(base_x, avatar_y - 6. * k), (tip_x, avatar_y), (base_x, avatar_y + 6. * k)];
                             if level > 0.5 {
                                 self.region.borrow_mut().shapes.push(Shape::Polygon(points.clone()));
                             }

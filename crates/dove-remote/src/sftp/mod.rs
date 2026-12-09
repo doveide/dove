@@ -52,7 +52,10 @@ pub struct RemoteEntry {
 pub enum ConnState {
     Idle,
     Connecting,
-    Ready { transport: Transport, home: String },
+    Ready {
+        transport: Transport,
+        home: String,
+    },
     /// The last attempt failed, with a message for the user.
     Failed(String),
 }
@@ -105,8 +108,7 @@ enum OpError {
 
 /// The global pool, created on first use.
 pub fn pool() -> &'static SftpPool {
-    static POOL: LazyLock<SftpPool> =
-        LazyLock::new(|| SftpPool::with_connector(Box::new(|alias| Box::pin(connect::connect_alias(alias)))));
+    static POOL: LazyLock<SftpPool> = LazyLock::new(|| SftpPool::with_connector(Box::new(|alias| Box::pin(connect::connect_alias(alias)))));
     &POOL
 }
 
@@ -118,8 +120,7 @@ impl SftpPool {
             .enable_all()
             .build()
             .expect("the SFTP runtime starts");
-        let shared =
-            Arc::new(Shared { runtime: runtime.handle().clone(), hosts: Mutex::new(HashMap::new()), connect });
+        let shared = Arc::new(Shared { runtime: runtime.handle().clone(), hosts: Mutex::new(HashMap::new()), connect });
         Self { runtime, shared }
     }
 
@@ -147,9 +148,7 @@ impl SftpPool {
             Phase::Connecting(_) => ConnState::Connecting,
             // A dropped connection is replaced by the next operation.
             Phase::Ready(connection) if !connection.is_alive() => ConnState::Idle,
-            Phase::Ready(connection) => {
-                ConnState::Ready { transport: connection.transport, home: connection.home.clone() }
-            }
+            Phase::Ready(connection) => ConnState::Ready { transport: connection.transport, home: connection.home.clone() },
             Phase::Failed(message) => ConnState::Failed(message.clone()),
         }
     }
@@ -235,10 +234,9 @@ impl SftpPool {
                         let connection = shared.connection(&task_alias).await?;
                         op(connection).await.map_err(|error| match error {
                             OpError::Fs(error) => error,
-                            OpError::Lost(message) => io::Error::new(
-                                io::ErrorKind::ConnectionAborted,
-                                format!("lost the connection to {task_alias}: {message}"),
-                            ),
+                            OpError::Lost(message) => {
+                                io::Error::new(io::ErrorKind::ConnectionAborted, format!("lost the connection to {task_alias}: {message}"))
+                            }
                         })
                     }
                     Err(OpError::Fs(error)) => Err(error),
@@ -264,10 +262,7 @@ impl Shared {
         lock(&self.hosts)
             .entry(alias.to_string())
             .or_insert_with(|| {
-                Arc::new(Slot {
-                    alias: alias.to_string(),
-                    state: Mutex::new(SlotState { phase: Phase::Idle, generation: 0 }),
-                })
+                Arc::new(Slot { alias: alias.to_string(), state: Mutex::new(SlotState { phase: Phase::Idle, generation: 0 }) })
             })
             .clone()
     }
@@ -402,16 +397,10 @@ fn op_error(path: &str, error: SftpError) -> OpError {
                 StatusCode::OpUnsupported => io::ErrorKind::Unsupported,
                 _ => io::ErrorKind::Other,
             };
-            let message = if status.error_message.is_empty() {
-                status.status_code.to_string()
-            } else {
-                status.error_message
-            };
+            let message = if status.error_message.is_empty() { status.status_code.to_string() } else { status.error_message };
             OpError::Fs(io::Error::new(kind, format!("{path}: {message}")))
         }
-        SftpError::Limited(_) | SftpError::UnexpectedPacket => {
-            OpError::Fs(io::Error::other(format!("{path}: {error}")))
-        }
+        SftpError::Limited(_) | SftpError::UnexpectedPacket => OpError::Fs(io::Error::other(format!("{path}: {error}"))),
         SftpError::IO(_) | SftpError::Timeout | SftpError::UnexpectedBehavior(_) => OpError::Lost(error.to_string()),
     }
 }

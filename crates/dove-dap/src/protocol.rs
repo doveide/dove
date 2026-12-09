@@ -46,9 +46,7 @@ impl Response {
             .and_then(|error| error.get("format"))
             .and_then(Value::as_str)
             .map(|format| fill_error_format(format, self.body.get("error").and_then(|e| e.get("variables"))));
-        format
-            .or_else(|| self.message.clone())
-            .unwrap_or_else(|| format!("{} failed", self.command))
+        format.or_else(|| self.message.clone()).unwrap_or_else(|| format!("{} failed", self.command))
     }
 }
 
@@ -445,15 +443,8 @@ mod tests {
         assert_eq!(response.error_text(), "could not find x");
 
         // Requests serialize as the adapter expects, without null arguments.
-        let request = Message::Request(Request {
-            seq: 1,
-            command: "threads".into(),
-            arguments: Value::Null,
-        });
-        assert_eq!(
-            serde_json::to_value(&request).unwrap(),
-            json!({"type": "request", "seq": 1, "command": "threads"})
-        );
+        let request = Message::Request(Request { seq: 1, command: "threads".into(), arguments: Value::Null });
+        assert_eq!(serde_json::to_value(&request).unwrap(), json!({"type": "request", "seq": 1, "command": "threads"}));
     }
 
     #[test]

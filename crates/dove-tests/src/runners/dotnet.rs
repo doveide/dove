@@ -26,8 +26,8 @@ use dove_build::{BuildEvent, Diagnostic, Severity, Tool};
 use regex::Regex;
 
 use crate::{
-    Command, DebugTarget, Discovery, Failure, Kind, Location, Outcome, OutputParser, Project, RunPlan, Selection,
-    TestCase, TestEvent, TestResult, TestRunner, resolve,
+    Command, DebugTarget, Discovery, Failure, Kind, Location, Outcome, OutputParser, Project, RunPlan, Selection, TestCase, TestEvent,
+    TestResult, TestRunner, resolve,
 };
 
 pub struct DotnetRunner;
@@ -58,18 +58,11 @@ impl TestRunner for DotnetRunner {
         }
         files.sort();
         files.dedup();
-        files
-            .into_iter()
-            .filter(|file| is_test_project(file))
-            .map(|file| project(&dotnet, &file))
-            .collect()
+        files.into_iter().filter(|file| is_test_project(file)).map(|file| project(&dotnet, &file)).collect()
     }
 
     fn discover(&self, project: &Project) -> Result<Discovery, String> {
-        let command = Command::new(&project.program, &project.root)
-            .arg("test")
-            .args(&project.base_args)
-            .args(["--list-tests", "--nologo"]);
+        let command = Command::new(&project.program, &project.root).arg("test").args(&project.base_args).args(["--list-tests", "--nologo"]);
         let output = crate::output(&command)?;
         let text = format!("{}\n{}", output.stdout, output.stderr);
         let (names, listed) = parse_list(&text);
@@ -81,10 +74,7 @@ impl TestRunner for DotnetRunner {
             return Err(format!("`{}` failed:\n{}", command.display(), text.trim()));
         }
         let index = SourceIndex::scan(&project.root);
-        let cases = names
-            .iter()
-            .map(|name| test_case(name, &project.name, &index))
-            .collect();
+        let cases = names.iter().map(|name| test_case(name, &project.name, &index)).collect();
         Ok(Discovery { cases, diagnostics, ..Discovery::default() })
     }
 
@@ -107,10 +97,7 @@ impl TestRunner for DotnetRunner {
                 }
             }
         }
-        Ok(RunPlan {
-            steps,
-            parser: Box::new(DotnetParser::new(&project.root, &project.name, trx)),
-        })
+        Ok(RunPlan { steps, parser: Box::new(DotnetParser::new(&project.root, &project.name, trx)) })
     }
 
     fn debug(&self, project: &Project, case: &TestCase) -> Result<Command, String> {
@@ -130,8 +117,7 @@ impl TestRunner for DotnetRunner {
     /// The same waiting `dotnet test` as [`DotnetRunner::debug`], for dove
     /// to read the host's `Process Id: N` and attach netcoredbg.
     fn debug_target(&self, project: &Project, case: &TestCase) -> Result<DebugTarget, String> {
-        self.debug(project, case)
-            .map(|command| DebugTarget::DotnetHost { command })
+        self.debug(project, case).map(|command| DebugTarget::DotnetHost { command })
     }
 }
 
@@ -141,9 +127,7 @@ fn project(dotnet: &Path, file: &Path) -> Project {
     let root = file.parent().map_or_else(PathBuf::new, Path::to_path_buf);
     Project {
         kind: Kind::Dotnet,
-        name: file
-            .file_stem()
-            .map_or_else(String::new, |stem| stem.to_string_lossy().into_owned()),
+        name: file.file_stem().map_or_else(String::new, |stem| stem.to_string_lossy().into_owned()),
         root,
         label: Kind::Dotnet.label(),
         program: dotnet.to_path_buf(),
@@ -153,9 +137,7 @@ fn project(dotnet: &Path, file: &Path) -> Project {
 }
 
 fn extension(path: &Path) -> String {
-    path.extension()
-        .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default()
+    path.extension().map(|extension| extension.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
 }
 
 /// Whether the project file at `path` is a test project.
@@ -165,9 +147,7 @@ fn is_test_project(path: &Path) -> bool {
 
 fn is_test_project_text(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
-    text.contains("microsoft.net.test.sdk")
-        || text.contains("mstest.sdk")
-        || text.contains("<istestproject>true</istestproject>")
+    text.contains("microsoft.net.test.sdk") || text.contains("mstest.sdk") || text.contains("<istestproject>true</istestproject>")
 }
 
 /// The project files a `.sln` or `.slnx` lists that exist.
@@ -188,13 +168,8 @@ fn solution_projects(solution: &Path) -> Vec<PathBuf> {
 fn solution_entries(text: &str) -> Vec<&str> {
     static SLN: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"(?m)^Project\("[^"]*"\)\s*=\s*"[^"]*",\s*"([^"]+\.(?i:cs|fs|vb)proj)""#).expect("valid"));
-    static SLNX: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"<Project\s[^>]*Path="([^"]+\.(?i:cs|fs|vb)proj)""#).expect("valid"));
-    SLN.captures_iter(text)
-        .chain(SLNX.captures_iter(text))
-        .filter_map(|captures| captures.get(1))
-        .map(|path| path.as_str())
-        .collect()
+    static SLNX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"<Project\s[^>]*Path="([^"]+\.(?i:cs|fs|vb)proj)""#).expect("valid"));
+    SLN.captures_iter(text).chain(SLNX.captures_iter(text)).filter_map(|captures| captures.get(1)).map(|path| path.as_str()).collect()
 }
 
 /// `path` without `.` components and with `..` folded, so a project found
@@ -336,8 +311,7 @@ fn starts_tests(line: &str) -> bool {
 /// test from running.
 fn sdk_missing(line: &str) -> Option<Diagnostic> {
     let message = line.trim();
-    let missing =
-        message.starts_with("No .NET SDKs were found") || message.starts_with("A compatible .NET SDK was not found");
+    let missing = message.starts_with("No .NET SDKs were found") || message.starts_with("A compatible .NET SDK was not found");
     missing.then(|| Diagnostic {
         path: None,
         line: 0,
@@ -362,11 +336,7 @@ struct BuildErrors {
 
 impl BuildErrors {
     fn new(root: &Path) -> Self {
-        Self {
-            parser: dove_build::Parser::new(Tool::CFamily, root),
-            events: Vec::new(),
-            seen: Vec::new(),
-        }
+        Self { parser: dove_build::Parser::new(Tool::CFamily, root), events: Vec::new(), seen: Vec::new() }
     }
 
     fn line(&mut self, line: &str, out: &mut Vec<Diagnostic>) {
@@ -485,8 +455,7 @@ fn trx_outcome(word: &str) -> Outcome {
 /// `Expected: 10000` / `Actual:   9976` lines, NUnit's `Expected: 10000` /
 /// `But was:  9976`, MSTest's `Expected:<10000>. Actual:<9976>.`.
 fn expected_actual(message: &str) -> (Option<String>, Option<String>) {
-    static MSTEST: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?s)Expected:<(.*)>\. Actual:<(.*)>\.").expect("valid"));
+    static MSTEST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)Expected:<(.*)>\. Actual:<(.*)>\.").expect("valid"));
     if let Some(captures) = MSTEST.captures(message) {
         return (Some(captures[1].to_owned()), Some(captures[2].to_owned()));
     }
@@ -529,12 +498,7 @@ fn stack_location(stack: &str, root: &Path) -> Option<Location> {
 fn failure(message: &str, stack: &str, root: &Path) -> Failure {
     let message = message.trim().replace("\r\n", "\n");
     let (expected, actual) = expected_actual(&message);
-    Failure {
-        message,
-        expected,
-        actual,
-        location: stack_location(stack, root),
-    }
+    Failure { message, expected, actual, location: stack_location(stack, root) }
 }
 
 /// Lines of `text` (CRLF or LF) as owned strings, without trailing empty
@@ -552,17 +516,13 @@ fn text_lines(text: &str, out: &mut Vec<String>) {
 fn parse_trx(xml: &str, root: &Path) -> Result<Vec<TestResult>, String> {
     let document = roxmltree::Document::parse(xml).map_err(|err| format!("could not read the TRX report: {err}"))?;
     fn child<'a, 'input>(node: roxmltree::Node<'a, 'input>, name: &str) -> Option<roxmltree::Node<'a, 'input>> {
-        node.children()
-            .find(|child| child.is_element() && child.tag_name().name() == name)
+        node.children().find(|child| child.is_element() && child.tag_name().name() == name)
     }
     fn text<'a>(node: Option<roxmltree::Node<'a, '_>>) -> &'a str {
         node.and_then(|node| node.text()).unwrap_or("")
     }
     let mut results = Vec::new();
-    for node in document
-        .descendants()
-        .filter(|node| node.is_element() && node.tag_name().name() == "UnitTestResult")
-    {
+    for node in document.descendants().filter(|node| node.is_element() && node.tag_name().name() == "UnitTestResult") {
         if child(node, "InnerResults").is_some() {
             continue;
         }
@@ -631,13 +591,15 @@ struct Grammar {
     method: Regex,
 }
 
-static CSHARP: LazyLock<Grammar> = LazyLock::new(|| Grammar {
+static CSHARP: LazyLock<Grammar> = LazyLock::new(|| {
+    Grammar {
     namespace: Regex::new(r"^\s*namespace\s+([\w.]+)").expect("valid"),
     class: Regex::new(r"\b(?:class|record|struct)\s+(\w+)").expect("valid"),
     method: Regex::new(
         r"^\s*(?:\[[^\]]*\]\s*)*(?:(?:public|internal|protected|private|static|async|virtual|override|sealed|unsafe|new)\s+)+[\w<>\[\],.?]+\s+(\w+)\s*(?:<[^>()]*>)?\s*\(",
     )
     .expect("valid"),
+}
 });
 
 static FSHARP: LazyLock<Grammar> = LazyLock::new(|| Grammar {
@@ -704,14 +666,11 @@ impl SourceIndex {
                 continue;
             };
             let column = line[..name.start()].chars().count() as u32 + 1;
-            self.methods
-                .entry(name.as_str().trim_matches('`').to_owned())
-                .or_default()
-                .push(Definition {
-                    namespace: namespace.clone(),
-                    class: class.clone(),
-                    location: Location::new(path, number as u32 + 1, column),
-                });
+            self.methods.entry(name.as_str().trim_matches('`').to_owned()).or_default().push(Definition {
+                namespace: namespace.clone(),
+                class: class.clone(),
+                location: Location::new(path, number as u32 + 1, column),
+            });
         }
     }
 
@@ -816,12 +775,7 @@ impl DotnetParser {
 
     fn flush(&mut self, out: &mut Vec<TestEvent>) {
         self.section = Section::None;
-        let Some(Pending {
-            mut result,
-            message,
-            stack,
-        }) = self.pending.take()
-        else {
+        let Some(Pending { mut result, message, stack }) = self.pending.take() else {
             return;
         };
         let stack = stack.join("\n");
@@ -855,11 +809,7 @@ impl OutputParser for DotnetParser {
             self.flush(out);
             let mut result = TestResult::new(name, outcome);
             result.duration = duration;
-            self.pending = Some(Pending {
-                result,
-                message: Vec::new(),
-                stack: Vec::new(),
-            });
+            self.pending = Some(Pending { result, message: Vec::new(), stack: Vec::new() });
             return;
         }
         let Some(pending) = &mut self.pending else { return };
@@ -867,10 +817,9 @@ impl OutputParser for DotnetParser {
         match trimmed {
             "Error Message:" => self.section = Section::Message,
             "Stack Trace:" => self.section = Section::Stack,
-            "Standard Output Messages:"
-            | "Standard Error Messages:"
-            | "Debug Traces Messages:"
-            | "Additional Information Messages:" => self.section = Section::Output,
+            "Standard Output Messages:" | "Standard Error Messages:" | "Debug Traces Messages:" | "Additional Information Messages:" => {
+                self.section = Section::Output
+            }
             _ if trimmed.starts_with("Results File:")
                 || trimmed.starts_with("Test Run ")
                 || trimmed.starts_with("Total tests:")
@@ -885,10 +834,7 @@ impl OutputParser for DotnetParser {
                 Section::Message if pending.message.is_empty() => pending.message.push(trimmed.to_owned()),
                 Section::Message => pending.message.push(line.to_owned()),
                 Section::Stack => pending.stack.push(line.trim_start_matches(' ').to_owned()),
-                Section::Output => pending
-                    .result
-                    .output
-                    .push(line.strip_prefix(' ').unwrap_or(line).to_owned()),
+                Section::Output => pending.result.output.push(line.strip_prefix(' ').unwrap_or(line).to_owned()),
             },
         }
     }
@@ -958,13 +904,7 @@ mod tests {
     }
 
     fn case(id: &str) -> TestCase {
-        TestCase {
-            id: id.into(),
-            package: "Calc.Tests".into(),
-            module: String::new(),
-            name: id.into(),
-            location: None,
-        }
+        TestCase { id: id.into(), package: "Calc.Tests".into(), module: String::new(), name: id.into(), location: None }
     }
 
     #[test]
@@ -1017,10 +957,7 @@ mod tests {
 
     #[test]
     fn reads_live_results_then_the_report() {
-        let events = run(
-            include_str!("../../fixtures/dotnet/console.txt"),
-            Some(include_str!("../../fixtures/dotnet/xunit.trx")),
-        );
+        let events = run(include_str!("../../fixtures/dotnet/console.txt"), Some(include_str!("../../fixtures/dotnet/xunit.trx")));
         let lines = events.iter().filter(|event| matches!(event, TestEvent::Line(_))).count();
         assert_eq!(lines, include_str!("../../fixtures/dotnet/console.txt").lines().count());
         assert!(!events.iter().any(|event| matches!(event, TestEvent::Diagnostic(_))));
@@ -1090,10 +1027,7 @@ mod tests {
         let old_xunit = "Assert.Equal() Failure\nExpected: \"abc\"\nActual:   \"abd\"";
         assert_eq!(expected_actual(old_xunit), (Some("\"abc\"".into()), Some("\"abd\"".into())));
         let mstest = "Assert.AreEqual failed. Expected:<1 (System.Int32)>. Actual:<1 (System.Int64)>. ";
-        assert_eq!(
-            expected_actual(mstest),
-            (Some("1 (System.Int32)".into()), Some("1 (System.Int64)".into()))
-        );
+        assert_eq!(expected_actual(mstest), (Some("1 (System.Int32)".into()), Some("1 (System.Int64)".into())));
         assert_eq!(expected_actual("Assert.True() Failure"), (None, None));
     }
 

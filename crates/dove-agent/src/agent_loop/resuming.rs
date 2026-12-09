@@ -89,7 +89,9 @@ pub(crate) fn notice(found: &Interrupted, unfinished: &[String]) -> String {
 /// The notice where nothing can be resumed: the session's flow runs
 /// without a lead, and a flow run isn't saved to go on from.
 pub(crate) fn notice_unresumable(flow: &str) -> String {
-    format!("Interrupted: dove closed while the Flock flow ‘{flow}’ ran, so it didn't finish. Its run can't go on from where it stopped: send the prompt again to run it again.")
+    format!(
+        "Interrupted: dove closed while the Flock flow ‘{flow}’ ran, so it didn't finish. Its run can't go on from where it stopped: send the prompt again to run it again."
+    )
 }
 
 /// The notice where Resume brought nothing back and this agent's own turn
@@ -122,7 +124,7 @@ pub(crate) fn asked(branch: &[Entry]) -> String {
                 let text = super::split_user_content(&user.content).0;
                 let own = !["<flock-briefing>", "<system-reminder"].iter().any(|mark| text.trim_start().starts_with(mark));
                 own.then_some(text)
-            },
+            }
             _ => None,
         })
         .unwrap_or_default()
@@ -155,7 +157,9 @@ pub(crate) fn split(cut: Vec<SavedAgent>, parent: Option<&str>) -> (Vec<(SavedAg
 /// asked, which agents are back (`revived`) and which could not be
 /// (`failed`: name and why).
 pub(crate) fn lead_note(turn: bool, revived: &[String], failed: &[(String, String)]) -> String {
-    let mut note = String::from("<system-reminder reason=\"resumed\">\ndove closed while this session was working, and has reopened. Nothing new was asked.");
+    let mut note = String::from(
+        "<system-reminder reason=\"resumed\">\ndove closed while this session was working, and has reopened. Nothing new was asked.",
+    );
     if turn {
         note.push_str(
             " Go on with your turn from where it stopped. A call that was running when dove closed has a result that says \
@@ -311,7 +315,10 @@ mod tests {
         // Agents only: the lead's turn had ended, it has nothing to go on with itself.
         let waiting = lead_note(false, &["W1".into()], &[]);
         assert!(!waiting.contains("Go on with your turn"), "{waiting}");
-        assert!(waiting.contains("@W1 goes on from where dove's closing stopped it") && waiting.contains("Its result reaches you"), "{waiting}");
+        assert!(
+            waiting.contains("@W1 goes on from where dove's closing stopped it") && waiting.contains("Its result reaches you"),
+            "{waiting}"
+        );
 
         let prompt = agent_prompt("write the parser", &["Sub".into()]);
         assert!(prompt.starts_with("dove closed while you were working, and has reopened"), "{prompt}");

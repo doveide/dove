@@ -10,8 +10,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use windows::{
     Win32::UI::Shell::{
-        ASSOCF_IS_PROTOCOL, ASSOCF_NOFIXUPS, ASSOCF_VERIFY, ASSOCSTR_COMMAND, AssocQueryStringW, SHCNE_ASSOCCHANGED,
-        SHCNF_FLUSH, SHCNF_IDLIST, SHChangeNotify,
+        ASSOCF_IS_PROTOCOL, ASSOCF_NOFIXUPS, ASSOCF_VERIFY, ASSOCSTR_COMMAND, AssocQueryStringW, SHCNE_ASSOCCHANGED, SHCNF_FLUSH,
+        SHCNF_IDLIST, SHChangeNotify,
     },
     core::{PCWSTR, PWSTR},
 };
@@ -160,8 +160,7 @@ impl Transaction {
         let journal = dir.join(JOURNAL);
         let bytes = serde_json::to_vec(&snapshot).map_err(|err| Error::Os(err.to_string()))?;
         fs::write(&journal, bytes).context(|| format!("writing {}", journal.display()))?;
-        let mut transaction =
-            Self { scheme: scheme.to_owned(), dir: dir.to_owned(), helper: helper.to_owned(), snapshot: Some(snapshot) };
+        let mut transaction = Self { scheme: scheme.to_owned(), dir: dir.to_owned(), helper: helper.to_owned(), snapshot: Some(snapshot) };
         if let Err(err) = transaction.activate() {
             if let Err(restore) = transaction.end() {
                 log::warn!("OAuth callback: undoing a failed registration: {restore}");
@@ -212,10 +211,9 @@ fn recover(scheme: &str, dir: &Path, helper: &Path) -> Result<()> {
             log::warn!("OAuth callback: dropping an unreadable journal {}: {err}", journal.display());
             let _ = fs::remove_file(&journal);
             return Ok(());
-        },
+        }
     };
-    restore(scheme, &snapshot, helper, dir)
-        .context(|| "restoring the URL handler a previous dove login left registered".into())?;
+    restore(scheme, &snapshot, helper, dir).context(|| "restoring the URL handler a previous dove login left registered".into())?;
     let _ = fs::remove_file(&journal);
     Ok(())
 }
@@ -228,11 +226,8 @@ fn new_id() -> String {
 
 fn prepare(scheme: &str) -> Result<Snapshot> {
     let layout = Layout::new(scheme);
-    let keys = layout
-        .paths
-        .iter()
-        .map(|path| Ok(KeySnapshot { path: path.clone(), present: key_exists(path)? }))
-        .collect::<Result<Vec<_>>>()?;
+    let keys =
+        layout.paths.iter().map(|path| Ok(KeySnapshot { path: path.clone(), present: key_exists(path)? })).collect::<Result<Vec<_>>>()?;
     let values = layout
         .values
         .iter()
@@ -245,11 +240,7 @@ fn validate_snapshot(scheme: &str, snapshot: &Snapshot) -> Result<Layout> {
     let layout = Layout::new(scheme);
     let keys_ok = snapshot.keys.len() == 4 && snapshot.keys.iter().zip(&layout.paths).all(|(key, path)| key.path == *path);
     let values_ok = snapshot.values.len() == 4
-        && snapshot
-            .values
-            .iter()
-            .zip(&layout.values)
-            .all(|(value, (path, name))| value.path == *path && value.name == *name);
+        && snapshot.values.iter().zip(&layout.values).all(|(value, (path, name))| value.path == *path && value.name == *name);
     if snapshot.version != SNAPSHOT_VERSION || !snapshot.scheme.eq_ignore_ascii_case(scheme) || !keys_ok || !values_ok {
         bail!("invalid OAuth callback registry journal");
     }
@@ -291,12 +282,7 @@ fn restore(scheme: &str, snapshot: &Snapshot, helper: &Path, dir: &Path) -> Resu
 }
 
 fn owned_values(scheme: &str, id: &str, command: &OsStr) -> [RawValue; 4] {
-    [
-        reg_sz(OsStr::new(&format!("URL:{scheme} Protocol"))),
-        reg_sz(OsStr::new("")),
-        reg_sz(command),
-        reg_sz(OsStr::new(id)),
-    ]
+    [reg_sz(OsStr::new(&format!("URL:{scheme} Protocol"))), reg_sz(OsStr::new("")), reg_sz(command), reg_sz(OsStr::new(id))]
 }
 
 fn hkcu() -> RegKey {
@@ -325,8 +311,7 @@ fn read_value(path: &str, name: &str) -> Result<Option<RawValue>> {
 }
 
 fn write_value(path: &str, name: &str, value: &RawValue) -> Result<()> {
-    let (key, _) =
-        hkcu().create_subkey_with_flags(path, KEY_READ | KEY_WRITE).context(|| format!("creating HKCU\\{path}"))?;
+    let (key, _) = hkcu().create_subkey_with_flags(path, KEY_READ | KEY_WRITE).context(|| format!("creating HKCU\\{path}"))?;
     let value = RegValue { bytes: value.bytes.clone(), vtype: reg_type(value.value_type)? };
     key.set_raw_value(name, &value).context(|| format!("writing HKCU\\{path} value {name:?}"))
 }
@@ -408,10 +393,10 @@ fn shell_path(path: &Path) -> Result<PathBuf> {
             root.push(share);
             root.push(r"\");
             PathBuf::from(root)
-        },
+        }
         Prefix::Verbatim(_) | Prefix::DeviceNS(_) => {
             bail!("the Windows shell can't launch a URL handler stored under {}", path.display())
-        },
+        }
     };
     shell.extend(components.filter(|component| !matches!(component, Component::RootDir)));
     Ok(shell)

@@ -63,12 +63,21 @@ enum Configuring {
 pub enum Phase {
     Idle,
     /// The build runner builds it (run `run`).
-    Building { run: u64 },
+    Building {
+        run: u64,
+    },
     /// The build failed (run `run`), so it never started.
-    BuildFailed { run: u64 },
+    BuildFailed {
+        run: u64,
+    },
     /// It could not start: nothing to run, or the program would not launch.
-    Failed { message: SharedString },
-    Running { pid: u32, started: Instant },
+    Failed {
+        message: SharedString,
+    },
+    Running {
+        pid: u32,
+        started: Instant,
+    },
     /// It ended: `stopped` by the user, else on its own, as `ended` says;
     /// `panic` when its output says it panicked.
     Ended {
@@ -336,9 +345,7 @@ impl Program {
             && let Some(stop) = &self.stop
         {
             stop.store(true, Ordering::SeqCst);
-            let _ = std::thread::Builder::new()
-                .name("dove-run-stop".into())
-                .spawn(move || dove_os::process::kill_tree(pid));
+            let _ = std::thread::Builder::new().name("dove-run-stop".into()).spawn(move || dove_os::process::kill_tree(pid));
         }
     }
 
@@ -440,9 +447,7 @@ impl Program {
         let (mut child, tree, output) = match spawned {
             Ok(spawned) => spawned,
             Err(err) => {
-                self.phase = Phase::Failed {
-                    message: format!("Could not start {}: {err}", run.program.display()).into(),
-                };
+                self.phase = Phase::Failed { message: format!("Could not start {}: {err}", run.program.display()).into() };
                 cx.notify();
                 return;
             }
@@ -571,13 +576,7 @@ impl Program {
         }
         let stopped = self.stop.as_ref().is_some_and(|stop| stop.load(Ordering::SeqCst));
         let panic = (!stopped).then(|| log::last_panic(self.raw_tail.iter().map(String::as_str))).flatten();
-        self.phase = Phase::Ended {
-            pid,
-            ended,
-            after: started.elapsed(),
-            stopped,
-            panic,
-        };
+        self.phase = Phase::Ended { pid, ended, after: started.elapsed(), stopped, panic };
         self.stdin = None;
         self.stop = None;
         cx.notify();
@@ -610,7 +609,9 @@ fn without_debugger(adapter: dove_dap::AdapterId, program: &Path, args: &[String
         AdapterId::JsDebug => ("node", &[]),
         AdapterId::Netcoredbg if program.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dll")) => ("dotnet", &[]),
         AdapterId::Delve if program.is_dir() => ("go", &["run"]),
-        AdapterId::LldbDap | AdapterId::CodeLldb | AdapterId::Netcoredbg | AdapterId::Delve => return (program.to_path_buf(), args.to_vec()),
+        AdapterId::LldbDap | AdapterId::CodeLldb | AdapterId::Netcoredbg | AdapterId::Delve => {
+            return (program.to_path_buf(), args.to_vec());
+        }
     };
     let mut all: Vec<String> = before.iter().map(|word| (*word).to_owned()).collect();
     all.push(program.to_string_lossy().into_owned());
@@ -653,7 +654,10 @@ fn output_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
 /// comes, so a prompt without a newline shows at once: chunks of at most
 /// [`CHUNK`] bytes, cut after a whole character. Ends with the pipe, or
 /// once `send` says no.
-pub(super) fn read_chunks(mut pipe: impl Read + Send + 'static, mut send: impl FnMut(String) -> bool + Send + 'static) -> io::Result<std::thread::JoinHandle<()>> {
+pub(super) fn read_chunks(
+    mut pipe: impl Read + Send + 'static,
+    mut send: impl FnMut(String) -> bool + Send + 'static,
+) -> io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new().name("dove-run-output".into()).spawn(move || {
         let mut buffer = vec![0; CHUNK];
         let mut kept = 0;
@@ -732,13 +736,7 @@ mod tests {
     use std::prelude::rust_2024::test;
 
     fn ended(ended: Ended, stopped: bool) -> Phase {
-        Phase::Ended {
-            pid: 1,
-            ended,
-            after: Duration::from_secs(3),
-            stopped,
-            panic: None,
-        }
+        Phase::Ended { pid: 1, ended, after: Duration::from_secs(3), stopped, panic: None }
     }
 
     #[test]
@@ -805,7 +803,12 @@ mod tests {
         for _ in 0..10 {
             for (line, ended) in split_output(&open, &flood) {
                 assert!(line.len() < MAX_LINE + CHUNK, "{}", line.len());
-                open = if ended { lines += 1; String::new() } else { line };
+                open = if ended {
+                    lines += 1;
+                    String::new()
+                } else {
+                    line
+                };
             }
         }
         assert!(lines >= 4, "{lines}");
@@ -853,7 +856,10 @@ mod tests {
         assert_eq!(all, ["/p/app.py", "--port", "8000"]);
         assert_eq!(without_debugger(AdapterId::JsDebug, Path::new("/p/server.js"), &[]).0, PathBuf::from("node"));
         assert_eq!(without_debugger(AdapterId::Netcoredbg, Path::new("/p/bin/App.dll"), &[]).0, PathBuf::from("dotnet"));
-        assert_eq!(without_debugger(AdapterId::LldbDap, Path::new("/p/target/debug/app"), &args), (PathBuf::from("/p/target/debug/app"), args.to_vec()));
+        assert_eq!(
+            without_debugger(AdapterId::LldbDap, Path::new("/p/target/debug/app"), &args),
+            (PathBuf::from("/p/target/debug/app"), args.to_vec())
+        );
     }
 
     #[test]

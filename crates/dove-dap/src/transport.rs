@@ -32,10 +32,7 @@ pub fn read_message(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
             return Err(invalid(format!("bad header line {header:?}")));
         };
         if name.trim().eq_ignore_ascii_case("content-length") {
-            let value: usize = value
-                .trim()
-                .parse()
-                .map_err(|_| invalid(format!("bad Content-Length {value:?}")))?;
+            let value: usize = value.trim().parse().map_err(|_| invalid(format!("bad Content-Length {value:?}")))?;
             if value > MAX_MESSAGE {
                 return Err(invalid(format!("message of {value} bytes")));
             }
@@ -107,14 +104,8 @@ mod tests {
         write_message(&mut bytes, br#"{"type":"event","event":"initialized","seq":3}"#).unwrap();
         write_message(&mut bytes, br#"{"type":"response","request_seq":1,"seq":4}"#).unwrap();
         let mut reader = io::BufReader::with_capacity(4, Trickle(bytes, 0));
-        assert_eq!(
-            read_message(&mut reader).unwrap().unwrap(),
-            br#"{"type":"event","event":"initialized","seq":3}"#
-        );
-        assert_eq!(
-            read_message(&mut reader).unwrap().unwrap(),
-            br#"{"type":"response","request_seq":1,"seq":4}"#
-        );
+        assert_eq!(read_message(&mut reader).unwrap().unwrap(), br#"{"type":"event","event":"initialized","seq":3}"#);
+        assert_eq!(read_message(&mut reader).unwrap().unwrap(), br#"{"type":"response","request_seq":1,"seq":4}"#);
         assert!(read_message(&mut reader).unwrap().is_none());
     }
 

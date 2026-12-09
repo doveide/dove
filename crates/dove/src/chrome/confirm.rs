@@ -280,12 +280,13 @@ impl ConfirmLayer {
         // focus to go back to.
         let mut restore = window.focused(cx).filter(|focused| *focused != self.focus);
         if let Some(open) = self.shown.take()
-            && !open.closing {
-                if let Some(sender) = &open.answer {
-                    let _ = sender.try_send(open.picker.cancel);
-                }
-                restore = open.restore;
+            && !open.closing
+        {
+            if let Some(sender) = &open.answer {
+                let _ = sender.try_send(open.picker.cancel);
             }
+            restore = open.restore;
+        }
         let picker = Picker::new(&question);
         self.shown = Some(Shown { question, picker, answer: Some(answer), restore, closing: false, waiting: Vec::new() });
         self.generation += 1;
@@ -320,9 +321,10 @@ impl ConfirmLayer {
         window.block_tooltips(false);
         let restore = shown.restore.take();
         if (self.focus.contains_focused(window, cx) || window.focused(cx).is_none())
-            && let Some(restore) = restore {
-                restore.focus(window, cx);
-            }
+            && let Some(restore) = restore
+        {
+            restore.focus(window, cx);
+        }
         self.generation += 1;
         let fade = motion::duration(FADE_OUT, cx);
         if fade.is_zero() {
@@ -417,7 +419,11 @@ impl ConfirmLayer {
             .cursor_pointer()
             .hover(move |style| style.bg(hover))
             .child(choice.label.clone())
-            .children(keys.into_iter().flatten().map(|key| div().flex_none().font_family(t.mono_font.clone()).text_size(px(10.5)).text_color(hint_ink).child(key)))
+            .children(
+                keys.into_iter()
+                    .flatten()
+                    .map(|key| div().flex_none().font_family(t.mono_font.clone()).text_size(px(10.5)).text_color(hint_ink).child(key)),
+            )
             .child(
                 canvas(
                     move |bounds, _, _| {
@@ -452,17 +458,14 @@ impl Render for ConfirmLayer {
         let glass = Hsla { a: t.popover_bg.a.max(0.94), ..t.popover_bg };
 
         let detail = shown.question.detail.as_ref().map(|detail| {
-            v_flex().gap(px(2.)).children(detail.split('\n').map(|line| {
-                if line.is_empty() { div().h(px(6.)) } else { div().child(SharedString::from(line.to_string())) }
-            }))
+            v_flex().gap(px(2.)).children(
+                detail
+                    .split('\n')
+                    .map(|line| if line.is_empty() { div().h(px(6.)) } else { div().child(SharedString::from(line.to_string())) }),
+            )
         });
-        let buttons: Vec<AnyElement> = shown
-            .question
-            .choices
-            .iter()
-            .enumerate()
-            .map(|(index, choice)| self.render_button(index, choice, shown, &t, cx))
-            .collect();
+        let buttons: Vec<AnyElement> =
+            shown.question.choices.iter().enumerate().map(|(index, choice)| self.render_button(index, choice, shown, &t, cx)).collect();
 
         let card = v_flex()
             .id("confirm-card")
@@ -515,20 +518,30 @@ impl Render for ConfirmLayer {
             .child(div().id("confirm-scrim").absolute().inset_0().bg(t.scrim).when(open, |scrim| {
                 scrim
                     .occlude()
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, window, cx| this.press(Key::Escape, window, cx)))
-                    .on_mouse_down(MouseButton::Right, cx.listener(|this, _: &MouseDownEvent, window, cx| this.press(Key::Escape, window, cx)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseDownEvent, window, cx| this.press(Key::Escape, window, cx)),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _: &MouseDownEvent, window, cx| this.press(Key::Escape, window, cx)),
+                    )
             }))
             .child(div().absolute().inset_0().flex().items_center().justify_center().child(card));
         let overlay = match (open, fade_in.is_zero(), fade_out.is_zero()) {
             (true, false, _) => overlay
-                .with_animation(("confirm-fade", self.generation), Animation::new(fade_in).with_easing(ease_out_quint()), |overlay, delta| {
-                    overlay.opacity(delta)
-                })
+                .with_animation(
+                    ("confirm-fade", self.generation),
+                    Animation::new(fade_in).with_easing(ease_out_quint()),
+                    |overlay, delta| overlay.opacity(delta),
+                )
                 .into_any_element(),
             (false, _, false) => overlay
-                .with_animation(("confirm-fade", self.generation), Animation::new(fade_out).with_easing(ease_out_quint()), |overlay, delta| {
-                    overlay.opacity(1. - delta)
-                })
+                .with_animation(
+                    ("confirm-fade", self.generation),
+                    Animation::new(fade_out).with_easing(ease_out_quint()),
+                    |overlay, delta| overlay.opacity(1. - delta),
+                )
                 .into_any_element(),
             _ => overlay.into_any_element(),
         };

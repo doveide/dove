@@ -8,13 +8,18 @@ use std::collections::HashSet;
 use dove_build::Job;
 use dove_tests::tree::{self, GroupKey, ProjectView, Row, State, StatusFilter, Summary, View};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, h_flex, tooltip::{ManagedTooltipExt as _, Tooltip}, v_flex};
+use gpui_kit::component::{
+    Icon, h_flex,
+    tooltip::{ManagedTooltipExt as _, Tooltip},
+    v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{
-    BottomTab, OutputSource, RunPage, TestFilter, listen,
+    BottomTab, OutputSource, RunPage, TestFilter,
     background::{self, Process},
+    listen,
     program::{self, Phase as ProgramPhase},
 };
 use crate::{
@@ -83,12 +88,18 @@ impl RunPage {
                     })),
             )
             .child(div().flex_1())
-            .child(Btn::new("run-run", "Run").icon(IconName::Play).tooltip("Run without the debugger (Ctrl+F5)").on_click(
-                cx.listener(|this, _, window, cx| this.run_program(window, cx)),
-            ))
-            .child(Btn::new("run-debug", "Debug").icon(IconName::Bug).tooltip("Debug (F5)").on_click(cx.listener(
-                |this, _, window, cx| this.debug_program(window, cx),
-            )));
+            .child(
+                Btn::new("run-run", "Run")
+                    .icon(IconName::Play)
+                    .tooltip("Run without the debugger (Ctrl+F5)")
+                    .on_click(cx.listener(|this, _, window, cx| this.run_program(window, cx))),
+            )
+            .child(
+                Btn::new("run-debug", "Debug")
+                    .icon(IconName::Bug)
+                    .tooltip("Debug (F5)")
+                    .on_click(cx.listener(|this, _, window, cx| this.debug_program(window, cx))),
+            );
         let card = self.session_card(&t, cx).map(|card| render_card(card, &t));
         let adapter = self.render_needs_adapter(&t, cx);
         let nothing = self.nothing_to_run(cx).then(|| self.render_nothing(&t, cx));
@@ -105,11 +116,7 @@ impl RunPage {
         v_flex()
             .size_full()
             .bg(t.chrome_bg)
-            .child(
-                canvas(move |bounds, _, _| origin.set(bounds.origin), |_, _, _, _| {})
-                    .absolute()
-                    .size_full(),
-            )
+            .child(canvas(move |bounds, _, _| origin.set(bounds.origin), |_, _, _, _| {}).absolute().size_full())
             .child(header)
             .children(card)
             .children(adapter)
@@ -211,10 +218,14 @@ impl RunPage {
                         .border_1()
                         .border_color(with_alpha(t.red, 0x59))
                         .child(
-                            h_flex()
-                                .gap(px(7.))
-                                .child(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.red))
-                                .child(div().text_size(px(12.5)).line_height(px(17.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Can't start the debugger")),
+                            h_flex().gap(px(7.)).child(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.red)).child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .line_height(px(17.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text)
+                                    .child("Can't start the debugger"),
+                            ),
                         )
                         .child(
                             div()
@@ -288,7 +299,9 @@ impl RunPage {
                         .unwrap_or_default();
                     let line = match reason.as_ref() {
                         "breakpoint" | "function breakpoint" | "data breakpoint" => format!("Breakpoint in {place}"),
-                        "exception" | "panic" => text.clone().map_or_else(|| format!("Stopped on an error in {place}"), |text| text.to_string()),
+                        "exception" | "panic" => {
+                            text.clone().map_or_else(|| format!("Stopped on an error in {place}"), |text| text.to_string())
+                        }
                         "step" => format!("Stepped to {place}"),
                         "pause" => format!("Paused in {place}"),
                         "entry" => "Stopped at the start".to_owned(),
@@ -317,7 +330,9 @@ impl RunPage {
         };
         // An agent's session: "Tester · dove-git tests" with its mark.
         let debug_card = match (debug_card, debugger::driver::agent(store, cx).filter(|agent| !agent.taken)) {
-            (Some(card), Some(agent)) => Some(Card { icon: CardIcon::Role(agent.role), title: format!("{} \u{b7} {}", agent.name, card.title).into(), ..card }),
+            (Some(card), Some(agent)) => {
+                Some(Card { icon: CardIcon::Role(agent.role), title: format!("{} \u{b7} {}", agent.name, card.title).into(), ..card })
+            }
             (card, _) => card,
         };
         if debug_card.is_some() {
@@ -355,12 +370,9 @@ impl RunPage {
                 actions: vec![restart(), self.stop_program_button(t)],
             },
             ProgramPhase::BuildFailed { run } => {
-                let errors = self
-                    .builds
-                    .read(cx)
-                    .run()
-                    .filter(|build| build.id == *run)
-                    .map_or(0, |build| build.reported().iter().filter(|diagnostic| diagnostic.severity == dove_build::Severity::Error).count());
+                let errors = self.builds.read(cx).run().filter(|build| build.id == *run).map_or(0, |build| {
+                    build.reported().iter().filter(|diagnostic| diagnostic.severity == dove_build::Severity::Error).count()
+                });
                 Card {
                     icon: CardIcon::Alert,
                     title,
@@ -484,24 +496,20 @@ impl RunPage {
                     .px(px(16.))
                     .pb(px(12.))
                     .child(empty_icon(IconName::Play, 15., t))
-                    .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Nothing set up to run yet"))
                     .child(
-                        div()
-                            .w(px(220.))
-                            .text_center()
-                            .text_size(px(12.5))
-                            .line_height(px(18.))
-                            .text_color(t.text_muted)
-                            .child(text),
+                        div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Nothing set up to run yet"),
+                    )
+                    .child(div().w(px(220.)).text_center().text_size(px(12.5)).line_height(px(18.)).text_color(t.text_muted).child(text))
+                    .child(
+                        h_flex().pt(px(4.)).child(
+                            Btn::new("run-add-config", "Add one yourself")
+                                .on_click(cx.listener(|this, _, window, cx| this.add_configuration(window, cx))),
+                        ),
                     )
                     .child(
-                        h_flex().pt(px(4.)).child(Btn::new("run-add-config", "Add one yourself").on_click(cx.listener(
-                            |this, _, window, cx| this.add_configuration(window, cx),
-                        ))),
-                    )
-                    .child(ai_button("run-set-up", "Set up from this project", t).on_click(cx.listener(|this, _, window, cx| {
-                        this.set_up_from_project(window, cx)
-                    }))),
+                        ai_button("run-set-up", "Set up from this project", t)
+                            .on_click(cx.listener(|this, _, window, cx| this.set_up_from_project(window, cx))),
+                    ),
             )
             .when(!found.is_empty(), |this| {
                 this.child(
@@ -553,7 +561,11 @@ impl RunPage {
             };
             h_flex()
                 .id(("run-task", job as usize))
-                .control(accesskit::Role::Button, if running { format!("{command}, running: show its output") } else { format!("Run {command}") }, t)
+                .control(
+                    accesskit::Role::Button,
+                    if running { format!("{command}, running: show its output") } else { format!("Run {command}") },
+                    t,
+                )
                 .w_full()
                 .h(px(26.))
                 .px(px(10.))
@@ -594,7 +606,11 @@ impl RunPage {
             };
             h_flex()
                 .id(("run-more-task", ix))
-                .control(accesskit::Role::Button, if running { format!("{command}, running: show its output") } else { format!("Run {command}") }, t)
+                .control(
+                    accesskit::Role::Button,
+                    if running { format!("{command}, running: show its output") } else { format!("Run {command}") },
+                    t,
+                )
                 .w_full()
                 .h(px(26.))
                 .px(px(10.))
@@ -637,7 +653,8 @@ impl RunPage {
         let single = store.projects.iter().map(|entry| entry.packages.len()).sum::<usize>() == 1;
         for entry in &store.projects {
             let project = GroupKey::Project(entry.key.clone());
-            let busy = |cases: Vec<usize>| cases.into_iter().any(|case| matches!(entry.states.get(case), Some(State::Failed | State::Running)));
+            let busy =
+                |cases: Vec<usize>| cases.into_iter().any(|case| matches!(entry.states.get(case), Some(State::Failed | State::Running)));
             for package in &entry.packages {
                 let key = GroupKey::Package(entry.key.clone(), package.name.clone());
                 if (single || busy(package.cases().collect())) && !self.closed.contains(&key) {
@@ -747,12 +764,15 @@ impl RunPage {
                 .gap(px(1.))
                 .child(
                     h_flex().px(px(16.)).pt(px(8.)).child(
-                        Btn::new("run-failed-tests", if counts.failed == 1 { "Run 1 failed test".to_owned() } else { format!("Run {} failed tests", counts.failed) })
-                            .icon(IconName::Play)
-                            .on_click(listen(self.weak.clone(), |this, _, window, cx| {
-                                this.tests.update(cx, |store, cx| store.run(Request::Failed, cx));
-                                this.show_tab(BottomTab::Tests, window, cx);
-                            })),
+                        Btn::new(
+                            "run-failed-tests",
+                            if counts.failed == 1 { "Run 1 failed test".to_owned() } else { format!("Run {} failed tests", counts.failed) },
+                        )
+                        .icon(IconName::Play)
+                        .on_click(listen(self.weak.clone(), |this, _, window, cx| {
+                            this.tests.update(cx, |store, cx| store.run(Request::Failed, cx));
+                            this.show_tab(BottomTab::Tests, window, cx);
+                        })),
                     ),
                 )
                 .when(hidden > 0, |this| {
@@ -782,7 +802,14 @@ impl RunPage {
             let selected = self.test_filter == filter;
             h_flex()
                 .id(id)
-                .control(accesskit::Role::Tab, match count.filter(|count| *count > 0) { Some(count) => format!("{label}, {count}"), None => label.to_owned() }, t)
+                .control(
+                    accesskit::Role::Tab,
+                    match count.filter(|count| *count > 0) {
+                        Some(count) => format!("{label}, {count}"),
+                        None => label.to_owned(),
+                    },
+                    t,
+                )
                 .aria_selected(selected)
                 .gap(px(4.))
                 .py(px(2.))
@@ -865,15 +892,8 @@ impl RunPage {
     fn render_tree(&mut self, t: &Tokens, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let expanded = self.open_groups(cx);
         let store = self.tests.read(cx);
-        let views: Vec<ProjectView<'_>> = store
-            .projects
-            .iter()
-            .map(|entry| ProjectView {
-                key: &entry.key,
-                cases: &entry.cases,
-                packages: &entry.packages,
-            })
-            .collect();
+        let views: Vec<ProjectView<'_>> =
+            store.projects.iter().map(|entry| ProjectView { key: &entry.key, cases: &entry.cases, packages: &entry.packages }).collect();
         let status = match self.test_filter {
             TestFilter::Failed => StatusFilter::Failed,
             _ => StatusFilter::All,
@@ -921,7 +941,9 @@ impl RunPage {
         // A project whose discovery found nothing: its packages (or the
         // project), each saying where it looked.
         let mut empty: Vec<AnyElement> = Vec::new();
-        for entry in store.projects.iter().filter(|entry| entry.cases.is_empty() && entry.discovery == tests_pane::store::Discovering::Ready) {
+        for entry in
+            store.projects.iter().filter(|entry| entry.cases.is_empty() && entry.discovery == tests_pane::store::Discovering::Ready)
+        {
             if entry.untested.is_empty() {
                 empty.push(self.no_tests(entry.project.name.clone(), entry.project.kind, t, cx));
                 continue;
@@ -981,7 +1003,14 @@ impl RunPage {
         };
         h_flex()
             .id(("test-group", ix))
-            .control(accesskit::Role::TreeItem, match &trailing { Some((text, _)) => format!("{name}, {text}"), None => name.to_string() }, t)
+            .control(
+                accesskit::Role::TreeItem,
+                match &trailing {
+                    Some((text, _)) => format!("{name}, {text}"),
+                    None => name.to_string(),
+                },
+                t,
+            )
             .aria_expanded(expanded)
             .w_full()
             .h(px(24.))
@@ -991,11 +1020,7 @@ impl RunPage {
             .rounded(px(6.))
             .cursor_pointer()
             .hover(|style| style.bg(t.veil(0x0a)))
-            .child(
-                Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight })
-                    .size(px(14.))
-                    .text_color(t.text_muted),
-            )
+            .child(Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(14.)).text_color(t.text_muted))
             .child(div().truncate().text_size(px(12.5)).text_color(t.text).child(name))
             .child(div().flex_1())
             .children(trailing.map(|(text, color)| div().flex_none().text_size(px(11.5)).text_color(color).child(text)))
@@ -1049,28 +1074,39 @@ impl RunPage {
         // A long name keeps its room and the buttons give theirs from the
         // right, down to Run (frame "Run tab · tests, tasks and processes",
         // Hover a test: "Open the test" is cut off by on_save_only_skips_live).
-        let buttons = hovered.then(|| h_flex()
-            .min_w(px(22.))
-            .overflow_hidden()
-            .gap(px(7.))
-            .child(hover_button("test-run", IconName::Play, 15., "Run this test").on_click(listen(self.weak.clone(), move |this, _, window, cx| {
-                cx.stop_propagation();
-                let (project, id) = run_key.clone();
-                this.tests.update(cx, |store, cx| store.run(Request::Cases(project, vec![id]), cx));
-                this.show_tab(BottomTab::Tests, window, cx);
-            })))
-            .child(hover_button("test-debug", IconName::Bug, 15., "Debug this test").on_click(listen(self.weak.clone(), move |this, _, window, cx| {
-                cx.stop_propagation();
-                let _ = &debug_key;
-                tests_pane::debug::start(project_entry.clone(), case_value.clone(), this.workspace(), window, cx);
-                this.show_tab(BottomTab::Console, window, cx);
-            })))
-            .child(hover_button("test-open", IconName::FileText, 13., "Open the test").on_click(listen(self.weak.clone(), move |this, _, window, cx| {
-                cx.stop_propagation();
-                if let Some(location) = &location {
-                    this.open_in_code(location.path.clone(), location.line, window, cx);
-                }
-            }))));
+        let buttons = hovered.then(|| {
+            h_flex()
+                .min_w(px(22.))
+                .overflow_hidden()
+                .gap(px(7.))
+                .child(hover_button("test-run", IconName::Play, 15., "Run this test").on_click(listen(
+                    self.weak.clone(),
+                    move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        let (project, id) = run_key.clone();
+                        this.tests.update(cx, |store, cx| store.run(Request::Cases(project, vec![id]), cx));
+                        this.show_tab(BottomTab::Tests, window, cx);
+                    },
+                )))
+                .child(hover_button("test-debug", IconName::Bug, 15., "Debug this test").on_click(listen(
+                    self.weak.clone(),
+                    move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        let _ = &debug_key;
+                        tests_pane::debug::start(project_entry.clone(), case_value.clone(), this.workspace(), window, cx);
+                        this.show_tab(BottomTab::Console, window, cx);
+                    },
+                )))
+                .child(hover_button("test-open", IconName::FileText, 13., "Open the test").on_click(listen(
+                    self.weak.clone(),
+                    move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        if let Some(location) = &location {
+                            this.open_in_code(location.path.clone(), location.line, window, cx);
+                        }
+                    },
+                )))
+        });
         h_flex()
             .when(hovered, |this| this.overflow_hidden())
             .id(("test-case", ix))
@@ -1169,7 +1205,8 @@ impl RunPage {
         if let Some((port, owner)) = &process.port_taken {
             let says = match owner {
                 Some(owner) => {
-                    let since = owner.running_for.map(|running| format!(", started {} ago", background::coarse(running))).unwrap_or_default();
+                    let since =
+                        owner.running_for.map(|running| format!(", started {} ago", background::coarse(running))).unwrap_or_default();
                     format!("Port {port} is in use by {} (pid {}){since}.", owner.name, owner.pid)
                 }
                 None => format!("Port {port} is in use."),
@@ -1183,7 +1220,14 @@ impl RunPage {
                         .w_full()
                         .gap(px(8.))
                         .child(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.red))
-                        .child(div().font_family(t.mono_font.clone()).text_size(px(12.)).text_color(t.text).truncate().child(process.command.clone()))
+                        .child(
+                            div()
+                                .font_family(t.mono_font.clone())
+                                .text_size(px(12.))
+                                .text_color(t.text)
+                                .truncate()
+                                .child(process.command.clone()),
+                        )
                         .child(div().flex_1())
                         .child(div().text_size(px(11.5)).text_color(t.red).child("stopped")),
                 )
@@ -1192,11 +1236,15 @@ impl RunPage {
                     h_flex()
                         .gap(px(6.))
                         .when_some(owner.clone(), |this, owner| {
-                            this.child(Btn::new(("bg-free", key as usize), format!("Stop pid {}", owner.pid)).on_click(listen(self.weak.clone(), 
-                                move |this, _, _, cx| this.background.update(cx, |background, cx| background.free_port(key, cx)),
-                            )))
+                            this.child(
+                                Btn::new(("bg-free", key as usize), format!("Stop pid {}", owner.pid))
+                                    .on_click(listen(self.weak.clone(), move |this, _, _, cx| {
+                                        this.background.update(cx, |background, cx| background.free_port(key, cx))
+                                    })),
+                            )
                         })
-                        .child(Btn::new(("bg-next-port", key as usize), format!("Use port {next}")).on_click(listen(self.weak.clone(), 
+                        .child(Btn::new(("bg-next-port", key as usize), format!("Use port {next}")).on_click(listen(
+                            self.weak.clone(),
                             move |this, _, window, cx| {
                                 let started = this.background.update(cx, |background, cx| background.restart(key, Some(next), cx));
                                 match started {
@@ -1205,9 +1253,11 @@ impl RunPage {
                                 }
                             },
                         )))
-                        .child(Btn::new(("bg-dismiss", key as usize), "Dismiss").on_click(listen(self.weak.clone(), move |this, _, _, cx| {
-                            this.background.update(cx, |background, cx| background.stop(key, cx))
-                        }))),
+                        .child(
+                            Btn::new(("bg-dismiss", key as usize), "Dismiss").on_click(listen(self.weak.clone(), move |this, _, _, cx| {
+                                this.background.update(cx, |background, cx| background.stop(key, cx))
+                            })),
+                        ),
                 )
                 .into_any_element();
         }
@@ -1249,7 +1299,14 @@ impl RunPage {
             .into_any_element()
     }
 
-    fn open_process_menu(&mut self, key: u64, address: Option<SharedString>, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_process_menu(
+        &mut self,
+        key: u64,
+        address: Option<SharedString>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let this = cx.weak_entity();
         let mut items = Vec::new();
         if let Some(address) = address.clone() {
@@ -1307,10 +1364,7 @@ impl RunPage {
                         None => each.name.clone(),
                     };
                     let picked = target.as_deref() == Some(each.name.as_str()) && each_config == config;
-                    let selection = dove_build::Selection {
-                        target: Some(each.name.clone()),
-                        config: each_config.clone(),
-                    };
+                    let selection = dove_build::Selection { target: Some(each.name.clone()), config: each_config.clone() };
                     let run = this.clone();
                     let mut item = MenuItem::new(label).icon(IconName::Play).check_icon(picked).on_select(move |window, cx| {
                         build::select_run(selection.clone(), cx);
@@ -1327,7 +1381,8 @@ impl RunPage {
         // with Python, a JavaScript file with Node: `program::without_debugger`).
         match dove_dap::launch::load_file(&self.root(cx), None) {
             Ok(configs) => {
-                let runnable = configs.into_iter().filter(|config| config.request == dove_dap::RequestKind::Launch && config.program.is_some());
+                let runnable =
+                    configs.into_iter().filter(|config| config.request == dove_dap::RequestKind::Launch && config.program.is_some());
                 for config in runnable {
                     let run = this.clone();
                     let (name, description) = (config.name.clone(), config.description.clone());
@@ -1339,9 +1394,11 @@ impl RunPage {
             }
             Err(error) => {
                 let edit = this.clone();
-                items.push(MenuItem::new("launch.json can't be read").icon(IconName::TriangleAlert).detail(error).on_select(move |window, cx| {
-                    let _ = edit.update(cx, |this, cx| this.edit_configurations(window, cx));
-                }));
+                items.push(MenuItem::new("launch.json can't be read").icon(IconName::TriangleAlert).detail(error).on_select(
+                    move |window, cx| {
+                        let _ = edit.update(cx, |this, cx| this.edit_configurations(window, cx));
+                    },
+                ));
             }
         }
         let tests = if self.tests_are_ours(cx) { self.tests.read(cx).projects.as_slice() } else { &[] };
@@ -1422,13 +1479,11 @@ and say which commands build, check and test it. Keep what is already there."
 fn dev_scripts(root: &std::path::Path) -> Vec<(String, std::path::PathBuf, String)> {
     let mut dirs = vec![root.to_path_buf()];
     if let Ok(entries) = std::fs::read_dir(root) {
-        dirs.extend(
-            entries
-                .flatten()
-                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-                .map(|entry| entry.path())
-                .filter(|dir| !dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.') || name == "node_modules" || name == "target")),
-        );
+        dirs.extend(entries.flatten().filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir())).map(|entry| entry.path()).filter(
+            |dir| {
+                !dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.') || name == "node_modules" || name == "target")
+            },
+        ));
     }
     dirs.into_iter()
         .filter_map(|dir| {
@@ -1654,7 +1709,10 @@ mod tests {
 
     #[test]
     fn dev_scripts_prefer_dev_then_start() {
-        assert_eq!(dev_script(r#"{"name":"docs site","scripts":{"build":"vite build","dev":"vite"}}"#), Some((Some("docs site".into()), "dev".into())));
+        assert_eq!(
+            dev_script(r#"{"name":"docs site","scripts":{"build":"vite build","dev":"vite"}}"#),
+            Some((Some("docs site".into()), "dev".into()))
+        );
         assert_eq!(dev_script(r#"{"scripts":{"start":"node server.js"}}"#), Some((None, "start".into())));
         assert_eq!(dev_script(r#"{"scripts":{"build":"tsc"}}"#), None);
         assert_eq!(dev_script("not json"), None);

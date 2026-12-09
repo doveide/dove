@@ -207,7 +207,11 @@ impl Review {
             };
             match files.last_mut() {
                 Some(file) if file.path == thread.anchor.path => file.threads.push(summary),
-                _ => files.push(FileThreads { path: thread.anchor.path.clone(), removed: self.is_file_removed(&thread.anchor.path), threads: vec![summary] }),
+                _ => files.push(FileThreads {
+                    path: thread.anchor.path.clone(),
+                    removed: self.is_file_removed(&thread.anchor.path),
+                    threads: vec![summary],
+                }),
             }
         }
         files
@@ -217,9 +221,13 @@ impl Review {
     /// view draws the lane from this once per file rather than asking line
     /// by line.
     pub fn markers(&self, path: &str, side: Side) -> Vec<LineMarker> {
-        let mut threads: Vec<&Thread> = self.threads.iter().filter(|thread| thread.anchor.path == path && thread.anchor.side == side).collect();
+        let mut threads: Vec<&Thread> =
+            self.threads.iter().filter(|thread| thread.anchor.path == path && thread.anchor.side == side).collect();
         threads.sort_by(|a, b| order(a).cmp(&order(b)));
-        threads.into_iter().map(|thread| LineMarker { thread: thread.id, marker: thread.marker(), range: thread.anchor.range.clone() }).collect()
+        threads
+            .into_iter()
+            .map(|thread| LineMarker { thread: thread.id, marker: thread.marker(), range: thread.anchor.range.clone() })
+            .collect()
     }
 
     /// The marker to draw on `line`: that of the thread that starts there.

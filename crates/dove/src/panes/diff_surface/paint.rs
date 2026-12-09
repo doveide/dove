@@ -14,8 +14,7 @@ use super::{
     glyphs::{Glyphs, Laid},
     interact::Span,
     model::{
-        HEADER_HEIGHT, ItemKind, LINE_HEIGHT, Mode, display_columns, display_offset, expand_tabs, hanging_indent, row_in_span,
-        wrap_breaks,
+        HEADER_HEIGHT, ItemKind, LINE_HEIGHT, Mode, display_columns, display_offset, expand_tabs, hanging_indent, row_in_span, wrap_breaks,
     },
     select::Match,
 };
@@ -184,7 +183,14 @@ impl Shapes {
         }
         let glyphs: Vec<ShapedLine> = (0..10u8)
             .map(|digit| {
-                let run = TextRun { len: 1, font: font(t.mono_font.clone()), color, background_color: None, underline: None, strikethrough: None };
+                let run = TextRun {
+                    len: 1,
+                    font: font(t.mono_font.clone()),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
                 window.text_system().shape_line(SharedString::from(((b'0' + digit) as char).to_string()), size, &[run], None)
             })
             .collect();
@@ -473,7 +479,10 @@ impl DiffSurface {
 
         // The header of the file the viewport starts in stays at the top
         // until the next header pushes it out.
-        let pinned = self.stack.file_at((top - f64::from(self.lead)).max(0.)).filter(|&place| top >= f64::from(self.lead) && self.file_top(place) < top);
+        let pinned = self
+            .stack
+            .file_at((top - f64::from(self.lead)).max(0.))
+            .filter(|&place| top >= f64::from(self.lead) && self.file_top(place) < top);
         let first = self.stack.file_at((from - f64::from(self.lead)).max(0.)).unwrap_or(0);
         let mut place = first;
         while place < self.files.len() {
@@ -493,27 +502,66 @@ impl DiffSurface {
                     ItemKind::Header if pinned == Some(place) => {}
                     ItemKind::Header => {
                         let element = self.header(place, false, window, cx);
-                        headers.push(Placed { element, x: 0., y: screen(item_top), width, height: HEADER_HEIGHT, moving: moving(item_top) });
+                        headers.push(Placed {
+                            element,
+                            x: 0.,
+                            y: screen(item_top),
+                            width,
+                            height: HEADER_HEIGHT,
+                            moving: moving(item_top),
+                        });
                     }
-                    ItemKind::Rows(rows_span) => self.plan_rows(place, rows_span, item_top, from, to, top, slide, span, &mut rows, &mut blocks, window, cx),
+                    ItemKind::Rows(rows_span) => {
+                        self.plan_rows(place, rows_span, item_top, from, to, top, slide, span, &mut rows, &mut blocks, window, cx)
+                    }
                     ItemKind::Fold(region) => {
                         // A fold inside the selection is part of it.
                         let selected = span.is_some_and(|span| span.covers(place, item.row));
                         let element = self.fold_row(place, *region, selected, window, cx);
-                        blocks.push(Placed { element, x: 0., y: screen(item_top), width, height: item.height as f32, moving: moving(item_top) });
+                        blocks.push(Placed {
+                            element,
+                            x: 0.,
+                            y: screen(item_top),
+                            width,
+                            height: item.height as f32,
+                            moving: moving(item_top),
+                        });
                     }
                     ItemKind::Body(body) => {
                         let element = self.body(place, *body, window, cx);
-                        blocks.push(Placed { element, x: 0., y: screen(item_top), width, height: item.height as f32, moving: moving(item_top) });
+                        blocks.push(Placed {
+                            element,
+                            x: 0.,
+                            y: screen(item_top),
+                            width,
+                            height: item.height as f32,
+                            moving: moving(item_top),
+                        });
                     }
                     ItemKind::Host(key) => {
                         if let Some(host) = self.host.clone() {
                             let sheet = &self.files[place].sheet;
-                            let below: f64 = sheet.items[..index].iter().rev().take_while(|item| matches!(item.kind, ItemKind::Host(_))).map(|item| item.height).sum();
-                            let room = super::RowRoom { width: px(width), seam: (geometry.mode == Mode::Split).then(|| px(geometry.cell_x(Side::New))), below: px(below as f32) };
+                            let below: f64 = sheet.items[..index]
+                                .iter()
+                                .rev()
+                                .take_while(|item| matches!(item.kind, ItemKind::Host(_)))
+                                .map(|item| item.height)
+                                .sum();
+                            let room = super::RowRoom {
+                                width: px(width),
+                                seam: (geometry.mode == Mode::Split).then(|| px(geometry.cell_x(Side::New))),
+                                below: px(below as f32),
+                            };
                             let element = (host.row)(*key, room, window, cx);
                             host_blocks.push((blocks.len(), *key));
-                            blocks.push(Placed { element, x: 0., y: screen(item_top), width, height: item.height as f32, moving: moving(item_top) });
+                            blocks.push(Placed {
+                                element,
+                                x: 0.,
+                                y: screen(item_top),
+                                width,
+                                height: item.height as f32,
+                                moving: moving(item_top),
+                            });
                         }
                     }
                 }
@@ -644,7 +692,18 @@ impl DiffSurface {
         });
 
         let mut y = span_top + first_top;
-        let mut shaper = Shaper { shapes: &mut self.shapes, data: &data, colors: colors.as_deref(), serial, epoch, frame, geometry, wrap, scroll_x, t: &t };
+        let mut shaper = Shaper {
+            shapes: &mut self.shapes,
+            data: &data,
+            colors: colors.as_deref(),
+            serial,
+            epoch,
+            frame,
+            geometry,
+            wrap,
+            scroll_x,
+            t: &t,
+        };
         let mut push = |row: usize, cells: [Option<Cell>; 2], y: f64, rows: &mut Vec<RowPaint>, window: &mut Window| {
             let display_rows = wrapped.map_or(1, |prefix| prefix[row + 1] - prefix[row]);
             let height = f64::from(display_rows) * line_height;
@@ -696,7 +755,13 @@ impl DiffSurface {
                     let segment = first_segment(y, from, line_height);
                     let shape = shaper.shape(side, line, row.pair, segment, window);
                     let both = row.kind == RowKind::Context;
-                    let mut cell = Cell { quiet: quiet(row.block), numbers: [row.old, row.new], shape: Some(shape), newline: newline(side, line, both), ..Cell::new(side, line, tone) };
+                    let mut cell = Cell {
+                        quiet: quiet(row.block),
+                        numbers: [row.old, row.new],
+                        shape: Some(shape),
+                        newline: newline(side, line, both),
+                        ..Cell::new(side, line, tone)
+                    };
                     marked.mark(&mut cell, first + offset, || first + offset, false, data.line(side, line));
                     y += push(first + offset, [Some(cell), None], y, rows, window);
                 }
@@ -724,7 +789,13 @@ impl DiffSurface {
                                 newline: newline(side, line, false),
                                 ..Cell::new(side, line, if changed { tone } else { Tone::Plain })
                             };
-                            marked.mark(&mut cell, first + offset, || data.diff.row_of(side, line), mirrored && side == Side::Old, data.line(side, line));
+                            marked.mark(
+                                &mut cell,
+                                first + offset,
+                                || data.diff.row_of(side, line),
+                                mirrored && side == Side::Old,
+                                data.line(side, line),
+                            );
                             cell
                         }
                         None => Cell::new(side, 0, Tone::Filler),
@@ -798,7 +869,12 @@ impl DiffSurface {
                 slot += 1;
             }
             if flag != 0 {
-                marks.push(RulerMark { top: start as f32 * 2., height: (slot - start) as f32 * 2., added: flag & 1 != 0, removed: flag & 2 != 0 });
+                marks.push(RulerMark {
+                    top: start as f32 * 2.,
+                    height: (slot - start) as f32 * 2.,
+                    added: flag & 1 != 0,
+                    removed: flag & 2 != 0,
+                });
             }
         }
         let marks = Rc::new(marks);
@@ -896,7 +972,16 @@ impl Shaper<'_> {
         shape
     }
 
-    fn build(&mut self, side: Side, line: usize, source: &str, wraps: bool, window_start: usize, pair: Option<Pair>, window: &mut Window) -> LineShape {
+    fn build(
+        &mut self,
+        side: Side,
+        line: usize,
+        source: &str,
+        wraps: bool,
+        window_start: usize,
+        pair: Option<Pair>,
+        window: &mut Window,
+    ) -> LineShape {
         let shown = expand_tabs(source);
         let tabs = matches!(shown, Cow::Owned(_));
         let to_shown = |offset: usize| if tabs { display_offset(source, offset) } else { offset.min(source.len()) };
@@ -907,7 +992,9 @@ impl Shaper<'_> {
         let mut pieces: Vec<(usize, f32, u32)> = vec![(0, 0., 0)];
         if wraps {
             let hang = hanging_indent(source, self.geometry.columns) as f32 * advance;
-            pieces.extend(wrap_breaks(source, self.geometry.columns).into_iter().enumerate().map(|(row, at)| (to_shown(at), hang, row as u32 + 1)));
+            pieces.extend(
+                wrap_breaks(source, self.geometry.columns).into_iter().enumerate().map(|(row, at)| (to_shown(at), hang, row as u32 + 1)),
+            );
         } else if shown.len() > CHUNK {
             let mut at = CHUNK;
             let mut column = 0;
@@ -936,7 +1023,8 @@ impl Shaper<'_> {
             .filter_map(|(span, style)| {
                 let start = (span.start as usize).max(range.start) - range.start;
                 let end = (span.end as usize).min(range.end) - range.start;
-                (start < end && source.is_char_boundary(start) && source.is_char_boundary(end)).then(|| (to_shown(start)..to_shown(end), *style))
+                (start < end && source.is_char_boundary(start) && source.is_char_boundary(end))
+                    .then(|| (to_shown(start)..to_shown(end), *style))
             })
             .collect();
 
@@ -944,11 +1032,9 @@ impl Shaper<'_> {
         let run = |len: usize, style: Option<&HighlightStyle>| TextRun {
             len,
             font: match style {
-                Some(style) => Font {
-                    weight: style.font_weight.unwrap_or(base.weight),
-                    style: style.font_style.unwrap_or(base.style),
-                    ..base.clone()
-                },
+                Some(style) => {
+                    Font { weight: style.font_weight.unwrap_or(base.weight), style: style.font_style.unwrap_or(base.style), ..base.clone() }
+                }
                 None => base.clone(),
             },
             color: style.and_then(|style| style.color).unwrap_or(self.t.text),
@@ -997,7 +1083,14 @@ impl Shaper<'_> {
         let (emphasis, whitespace_only) = match pair {
             Some(pair) if source.len() <= EMPHASIS_LIMIT => {
                 let (ranges, whitespace_only) = self.data.emphasis(side, &pair);
-                (ranges.into_iter().map(|range| to_shown(range.start)..to_shown(range.end)).filter(|range| range.start < range.end).collect(), whitespace_only)
+                (
+                    ranges
+                        .into_iter()
+                        .map(|range| to_shown(range.start)..to_shown(range.end))
+                        .filter(|range| range.start < range.end)
+                        .collect(),
+                    whitespace_only,
+                )
             }
             _ => (Vec::new(), false),
         };
@@ -1044,7 +1137,13 @@ impl Element for SurfaceElement {
         None
     }
 
-    fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, ()) {
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         style.size.height = relative(1.).into();
@@ -1079,7 +1178,10 @@ impl Element for SurfaceElement {
             .map(|&side| {
                 let left = geometry.cell_x(side) + geometry.code;
                 let width = (geometry.cell_x(side) + geometry.cell_width(side) - left).max(0.);
-                window.insert_hitbox(Bounds::new(bounds.origin + point(px(left), px(0.)), size(px(width), bounds.size.height)), HitboxBehavior::Normal)
+                window.insert_hitbox(
+                    Bounds::new(bounds.origin + point(px(left), px(0.)), size(px(width), bounds.size.height)),
+                    HitboxBehavior::Normal,
+                )
             })
             .collect();
         let (static_mask, moving_mask) = masks(bounds, plan.slide);
@@ -1216,7 +1318,9 @@ fn paint_rows(plan: &Plan, bounds: Bounds<Pixels>, moving: bool, shift: f32, win
             if let Some(color) = color {
                 window.paint_quad(fill(rect(x, y, width, row.height), color.opacity(tint)));
                 let bar_x = x + geometry.code - CODE_GAP - EDGE + BAR_X;
-                window.paint_quad(fill(rect(bar_x, y + BAR_INSET, BAR_WIDTH, row.height - 2. * BAR_INSET), color.opacity(bar)).corner_radii(px(1.5)));
+                window.paint_quad(
+                    fill(rect(bar_x, y + BAR_INSET, BAR_WIDTH, row.height - 2. * BAR_INSET), color.opacity(bar)).corner_radii(px(1.5)),
+                );
             }
             // A picked line tints its lane and numbers; the change the
             // keys are on has the bar alone.
@@ -1224,7 +1328,10 @@ fn paint_rows(plan: &Plan, bounds: Bounds<Pixels>, moving: bool, shift: f32, win
                 window.paint_quad(fill(rect(x, y, geometry.code - CODE_GAP - EDGE, row.height), palette.picked));
             }
             if cell.picked || row.current {
-                window.paint_quad(fill(rect(x + LANE - PICK_BAR - 1., y, PICK_BAR, row.height), palette.accent.opacity(if cell.picked { 1. } else { 0.55 })));
+                window.paint_quad(fill(
+                    rect(x + LANE - PICK_BAR - 1., y, PICK_BAR, row.height),
+                    palette.accent.opacity(if cell.picked { 1. } else { 0.55 }),
+                ));
             }
             let Some(shape) = &cell.shape else {
                 continue;
@@ -1244,24 +1351,32 @@ fn paint_rows(plan: &Plan, bounds: Bounds<Pixels>, moving: bool, shift: f32, win
                     // The line's end is selected too: a column after it.
                     if *runs_on {
                         let (display_row, end) = shape.end();
-                        window.paint_quad(fill(rect(code_x + end, line_top(display_row), geometry.advance, LINE_HEIGHT), palette.selection));
+                        window
+                            .paint_quad(fill(rect(code_x + end, line_top(display_row), geometry.advance, LINE_HEIGHT), palette.selection));
                     }
                 }
                 if let Some(color) = emphasized {
                     for range in &shape.emphasis {
                         for (display_row, from, span) in shape.spans(range) {
                             let top = line_top(display_row) + BAR_INSET;
-                            window.paint_quad(fill(rect(code_x + from - 1., top, span + 2., LINE_HEIGHT - 2. * BAR_INSET), color.opacity(emphasis)).corner_radii(px(3.)));
+                            window.paint_quad(
+                                fill(rect(code_x + from - 1., top, span + 2., LINE_HEIGHT - 2. * BAR_INSET), color.opacity(emphasis))
+                                    .corner_radii(px(3.)),
+                            );
                         }
                     }
                     if shape.whitespace_only {
                         paint_space_dots(shape, code_x, y, palette.dot, bounds, window);
                     }
                 }
-                let pill = |from: f32, display_row: u32, span: f32| rect(code_x + from - 1., line_top(display_row) + BAR_INSET, span + 2., LINE_HEIGHT - 2. * BAR_INSET);
+                let pill = |from: f32, display_row: u32, span: f32| {
+                    rect(code_x + from - 1., line_top(display_row) + BAR_INSET, span + 2., LINE_HEIGHT - 2. * BAR_INSET)
+                };
                 for (range, at) in &cell.found {
                     for (display_row, from, span) in shape.spans(range) {
-                        window.paint_quad(fill(pill(from, display_row, span), if *at { palette.found_at } else { palette.found }).corner_radii(px(2.)));
+                        window.paint_quad(
+                            fill(pill(from, display_row, span), if *at { palette.found_at } else { palette.found }).corner_radii(px(2.)),
+                        );
                     }
                 }
                 if let Some(range) = &cell.name {
@@ -1353,7 +1468,10 @@ fn paint_space_dots(shape: &LineShape, code_x: f32, y: f32, color: Hsla, bounds:
                 }
                 let left = f32::from(segment.line.x_for_index(offset - segment.start));
                 let right = f32::from(segment.line.x_for_index(offset + 1 - segment.start));
-                let center = point(px(code_x + segment.x + (left + right) / 2. - 1.), px(y + segment.row as f32 * LINE_HEIGHT + LINE_HEIGHT / 2. - 1.));
+                let center = point(
+                    px(code_x + segment.x + (left + right) / 2. - 1.),
+                    px(y + segment.row as f32 * LINE_HEIGHT + LINE_HEIGHT / 2. - 1.),
+                );
                 window.paint_quad(fill(Bounds::new(bounds.origin + center, size(px(2.), px(2.))), color).corner_radii(px(1.)));
             }
         }
@@ -1383,10 +1501,10 @@ fn mix_ink(text: Hsla, color: Hsla) -> Hsla {
 
 fn shaped_label(text: &'static str, color: Hsla, window: &mut Window, cx: &mut App) -> ShapedLine {
     let t = tokens(cx);
-    let run = TextRun { len: text.len(), font: font(t.ui_font.clone()), color, background_color: None, underline: None, strikethrough: None };
+    let run =
+        TextRun { len: text.len(), font: font(t.ui_font.clone()), color, background_color: None, underline: None, strikethrough: None };
     window.text_system().shape_line(SharedString::new_static(text), px(11.), &[run], None)
 }
-
 
 /// The overview ruler and the scrollbar thumb over it.
 fn paint_ruler(plan: &Plan, bounds: Bounds<Pixels>, window: &mut Window) {

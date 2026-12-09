@@ -13,10 +13,9 @@
 #![recursion_limit = "1024"]
 
 mod actions;
+mod agents;
 mod ai;
 mod app_menu;
-mod cli;
-mod agents;
 mod approvals;
 mod assets;
 mod automation;
@@ -24,6 +23,7 @@ mod browser_live;
 mod capture;
 mod changes;
 mod chrome;
+mod cli;
 mod crash;
 mod desktop_dock;
 mod diagram;
@@ -37,15 +37,15 @@ mod fuzzy;
 mod github;
 mod guards;
 mod history;
+mod keys;
 mod kit;
-mod pages;
 mod lean;
 mod live_share;
 mod lsp;
 pub mod motion;
-mod keys;
 mod narrow;
 mod notify;
+mod pages;
 mod palette;
 mod panes;
 mod pr_flock;
@@ -61,8 +61,8 @@ mod theme;
 mod tool_watch;
 mod toolchains;
 mod user;
-mod views;
 mod viewport_math;
+mod views;
 mod win_icon;
 mod workspace;
 
@@ -87,11 +87,7 @@ fn usage() -> ! {
 /// The folder argument `path` (a file stands for its folder), canonical; a
 /// path that is no folder ends the launch.
 fn folder_argument(path: PathBuf) -> PathBuf {
-    let path = if path.is_file() {
-        path.parent().map(PathBuf::from).unwrap_or(path)
-    } else {
-        path
-    };
+    let path = if path.is_file() { path.parent().map(PathBuf::from).unwrap_or(path) } else { path };
     if path.is_dir() {
         return workspace::dunce_canonical(&path);
     }
@@ -141,23 +137,12 @@ fn main() {
     if automation {
         // A test instance must not read the user's files: say where it looks.
         let home = dove_home::home_dir();
-        log::info!(
-            "automation: home folder {:?} (DOVE_HOME {})",
-            home,
-            if dove_home::overridden().is_some() { "set" } else { "not set" },
-        );
+        log::info!("automation: home folder {:?} (DOVE_HOME {})", home, if dove_home::overridden().is_some() { "set" } else { "not set" },);
     }
     // The directory the launch came from: an elevated relaunch passes it as
     // `--cwd=`, since it starts in another one.
-    let launched_in = args
-        .cwd
-        .clone()
-        .filter(|path| path.is_dir())
-        .or_else(|| std::env::current_dir().ok());
-    let fallback = launched_in
-        .as_deref()
-        .map(workspace::dunce_canonical)
-        .unwrap_or_else(|| PathBuf::from("."));
+    let launched_in = args.cwd.clone().filter(|path| path.is_dir()).or_else(|| std::env::current_dir().ok());
+    let fallback = launched_in.as_deref().map(workspace::dunce_canonical).unwrap_or_else(|| PathBuf::from("."));
     // With Settings › General › Run Dove as administrator on (Windows; off by
     // default), a launch without the rights relaunches through UAC and exits.
     elevate::ensure(&args, &fallback, automation);
@@ -224,121 +209,120 @@ fn main() {
             }
         }
     });
-    app
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            // Every window's confirmation card: before the first window.
-            chrome::confirm::init(cx);
-            // Every window's Open pull request sheet, likewise.
-            pr_flock::init(cx);
-            // Every window's image viewer (the chat's pictures, opened big).
-            chrome::image_viewer::init(cx);
-            assets::load_fonts(cx);
-            lean::init(settings::store::get("appearance.lean_look", None), cx);
-            motion::apply_pace(cx);
-            motion::apply_motion(cx);
-            automation::force_reduced_motion(cx);
-            // A stored "System" theme follows the system's light or dark.
-            let theme_id = theme::preference(cx).resolve(cx.window_appearance());
-            theme::init(theme_id, cx);
-            // Before any settings sheet: it reads the store when built.
-            agents::AgentStore::init(cx);
-            // The saved Flock flows (the composer's chip) and their triggers.
-            flow_triggers::init(cx);
-            desktop_dock::DesktopDock::init(cx);
-            driving::DrivingIndicator::init(cx);
-            actions::bind_keys(cx);
-            first_run::keymap::install(cx);
-            dove_terminal::init(cx);
-            // Before the first window: each opens at the text size.
-            shell::text_size::init(cx);
-            projects::init(cx);
-            if !main_instance {
-                cx.set_global(projects::Isolated);
-            }
-            panes::register(cx);
-            remote::init(cx);
-            live_share::init(cx);
-            panes::debug::init(cx);
-            panes::file::init(cx);
-            lsp::suggest::init(cx);
-            pages::settings::init(cx);
-            // The bell's notifications (and Windows'), the tray, and what
-            // agents spend.
-            notify::init(cx);
-            spending::init(cx);
-            // "Run #21 failed at Run tests".
-            flow_runs::notices::init(cx);
-            // Runs past 90 days, also of flows deleted since.
-            flow_runs::prune(cx);
-            {
-                let fallback = fallback.clone();
-                notify::tray::set_reopen(move |cx| reopen(None, fallback.clone(), cx), cx);
-            }
-            // After every key binding: the user's own shortcuts replace
-            // them, and the menu items show the result.
-            first_run::keymap::install_user_keys(cx);
-            app_menu::install(cx);
-            // Settings › Git and GitHub › Check GitHub for new commits.
-            pages::changes::auto_fetch::start(cx);
+    app.run(move |cx| {
+        gpui_kit::init(cx);
+        // Every window's confirmation card: before the first window.
+        chrome::confirm::init(cx);
+        // Every window's Open pull request sheet, likewise.
+        pr_flock::init(cx);
+        // Every window's image viewer (the chat's pictures, opened big).
+        chrome::image_viewer::init(cx);
+        assets::load_fonts(cx);
+        lean::init(settings::store::get("appearance.lean_look", None), cx);
+        motion::apply_pace(cx);
+        motion::apply_motion(cx);
+        automation::force_reduced_motion(cx);
+        // A stored "System" theme follows the system's light or dark.
+        let theme_id = theme::preference(cx).resolve(cx.window_appearance());
+        theme::init(theme_id, cx);
+        // Before any settings sheet: it reads the store when built.
+        agents::AgentStore::init(cx);
+        // The saved Flock flows (the composer's chip) and their triggers.
+        flow_triggers::init(cx);
+        desktop_dock::DesktopDock::init(cx);
+        driving::DrivingIndicator::init(cx);
+        actions::bind_keys(cx);
+        first_run::keymap::install(cx);
+        dove_terminal::init(cx);
+        // Before the first window: each opens at the text size.
+        shell::text_size::init(cx);
+        projects::init(cx);
+        if !main_instance {
+            cx.set_global(projects::Isolated);
+        }
+        panes::register(cx);
+        remote::init(cx);
+        live_share::init(cx);
+        panes::debug::init(cx);
+        panes::file::init(cx);
+        lsp::suggest::init(cx);
+        pages::settings::init(cx);
+        // The bell's notifications (and Windows'), the tray, and what
+        // agents spend.
+        notify::init(cx);
+        spending::init(cx);
+        // "Run #21 failed at Run tests".
+        flow_runs::notices::init(cx);
+        // Runs past 90 days, also of flows deleted since.
+        flow_runs::prune(cx);
+        {
+            let fallback = fallback.clone();
+            notify::tray::set_reopen(move |cx| reopen(None, fallback.clone(), cx), cx);
+        }
+        // After every key binding: the user's own shortcuts replace
+        // them, and the menu items show the result.
+        first_run::keymap::install_user_keys(cx);
+        app_menu::install(cx);
+        // Settings › Git and GitHub › Check GitHub for new commits.
+        pages::changes::auto_fetch::start(cx);
 
-            // A Mac app stays in the Dock with no window open (the main
-            // instance; `reopen` opens one again). Elsewhere dove quits,
-            // unless agents still work and Settings › Notifications keeps
-            // Dove in the tray then (on a Mac its menu bar item shows
-            // then). This handler decides alone: GPUI's own quit on the
-            // last window closing would leave the tray dead.
-            cx.set_quit_mode(QuitMode::Explicit);
-            cx.on_window_closed(move |cx, _| {
-                if !cx.windows().is_empty() {
-                    return;
-                }
-                let kept = notify::tray::may_keep_running(main_instance) && notify::tray::keep_running(cx);
-                if !kept && !(dove_os::tray::lives_in_dock() && main_instance) {
-                    cx.quit();
-                }
-            })
-            .detach();
-
-            // The window and taskbar icon follow dove's theme; the window
-            // shows the open projects (crate::projects).
-            let opened = projects::open_window(
-                set,
-                main_instance,
-                window_size(cx),
-                cx,
-                |window, cx| {
-                    // Without a graphics card, the lean look: before the first frame.
-                    lean::detect(window, cx);
-                    // `DOVE_AUTOMATION=1`: serve the automation pipe for this
-                    // window.
-                    automation::start(window, cx);
-                },
-                |window, _, cx| {
-                    // The desktop dock shows while this window is minimized.
-                    desktop_dock::DesktopDock::attach_main(window, cx);
-                    // Once the window has its notification layer.
-                    if let Some(log) = last_crash {
-                        window.defer(cx, move |window, cx| crash::notice(log, window, cx));
-                    }
-                    if let Some(why) = settings_error {
-                        window.defer(cx, move |window, cx| pages::settings::json::unreadable_notice(why, window, cx));
-                    }
-                },
-            );
-            // Later launches hand their folders to this instance (a window
-            // opens for them when none is left).
-            if main_instance && opened.is_ok() {
-                // The other windows open at the last quit come back too.
-                projects::restore_windows(window_size(cx), cx);
-                projects::instance::serve(cx, move |folder, cx| reopen(folder, fallback.clone(), cx));
+        // A Mac app stays in the Dock with no window open (the main
+        // instance; `reopen` opens one again). Elsewhere dove quits,
+        // unless agents still work and Settings › Notifications keeps
+        // Dove in the tray then (on a Mac its menu bar item shows
+        // then). This handler decides alone: GPUI's own quit on the
+        // last window closing would leave the tray dead.
+        cx.set_quit_mode(QuitMode::Explicit);
+        cx.on_window_closed(move |cx, _| {
+            if !cx.windows().is_empty() {
+                return;
             }
-            if let Err(err) = opened {
-                eprintln!("dove: could not open a window: {err:#}");
+            let kept = notify::tray::may_keep_running(main_instance) && notify::tray::keep_running(cx);
+            if !kept && !(dove_os::tray::lives_in_dock() && main_instance) {
                 cx.quit();
             }
-            cx.activate(true);
-        });
+        })
+        .detach();
+
+        // The window and taskbar icon follow dove's theme; the window
+        // shows the open projects (crate::projects).
+        let opened = projects::open_window(
+            set,
+            main_instance,
+            window_size(cx),
+            cx,
+            |window, cx| {
+                // Without a graphics card, the lean look: before the first frame.
+                lean::detect(window, cx);
+                // `DOVE_AUTOMATION=1`: serve the automation pipe for this
+                // window.
+                automation::start(window, cx);
+            },
+            |window, _, cx| {
+                // The desktop dock shows while this window is minimized.
+                desktop_dock::DesktopDock::attach_main(window, cx);
+                // Once the window has its notification layer.
+                if let Some(log) = last_crash {
+                    window.defer(cx, move |window, cx| crash::notice(log, window, cx));
+                }
+                if let Some(why) = settings_error {
+                    window.defer(cx, move |window, cx| pages::settings::json::unreadable_notice(why, window, cx));
+                }
+            },
+        );
+        // Later launches hand their folders to this instance (a window
+        // opens for them when none is left).
+        if main_instance && opened.is_ok() {
+            // The other windows open at the last quit come back too.
+            projects::restore_windows(window_size(cx), cx);
+            projects::instance::serve(cx, move |folder, cx| reopen(folder, fallback.clone(), cx));
+        }
+        if let Err(err) = opened {
+            eprintln!("dove: could not open a window: {err:#}");
+            cx.quit();
+        }
+        cx.activate(true);
+    });
 }
 
 /// A new window's size: 1500×940, at most 92% of the primary display.
@@ -367,14 +351,9 @@ fn reopen(folder: Option<PathBuf>, fallback: PathBuf, cx: &mut App) {
     if let Err(err) = settings.save() {
         log::warn!("could not save settings: {err:#}");
     }
-    let opened = projects::open_window(
-        set,
-        true,
-        window_size(cx),
-        cx,
-        lean::detect,
-        |window, _, cx| desktop_dock::DesktopDock::attach_main(window, cx),
-    );
+    let opened = projects::open_window(set, true, window_size(cx), cx, lean::detect, |window, _, cx| {
+        desktop_dock::DesktopDock::attach_main(window, cx)
+    });
     if let Err(err) = opened {
         log::warn!("could not open a window: {err:#}");
     }
@@ -397,10 +376,7 @@ fn env_logger_init() {
         }
         fn flush(&self) {}
     }
-    let level = std::env::var("RUST_LOG")
-        .ok()
-        .and_then(|level| level.parse().ok())
-        .unwrap_or(log::LevelFilter::Warn);
+    let level = std::env::var("RUST_LOG").ok().and_then(|level| level.parse().ok()).unwrap_or(log::LevelFilter::Warn);
     static LOGGER: std::sync::OnceLock<StderrLogger> = std::sync::OnceLock::new();
     let logger = LOGGER.get_or_init(|| StderrLogger(level));
     if log::set_logger(logger).is_ok() {

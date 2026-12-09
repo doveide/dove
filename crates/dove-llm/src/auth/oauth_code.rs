@@ -287,15 +287,21 @@ mod tests {
                 assert_eq!(body["code"], "zc");
                 assert_eq!(body["redirect_uri"], "zcode://zai-auth/callback");
                 assert!(body.get("code_verifier").is_none() && body.get("grant_type").is_none());
-                Reply::json(200, json!({"code": 0, "data": {"zai": {"access_token": "short"}, "user": {"email": "z@example.com", "id": 42}}}))
+                Reply::json(
+                    200,
+                    json!({"code": 0, "data": {"zai": {"access_token": "short"}, "user": {"email": "z@example.com", "id": 42}}}),
+                )
             }
             ("POST", "/api/auth/z/login") => Reply::json(200, json!({"code": 200, "data": {"access_token": "biz"}})),
-            ("GET", "/api/biz/customer/getCustomerInfo") => {
-                Reply::json(200, json!({"code": 200, "data": {"organizations": [{"organizationId": "o", "projects": [{"projectId": "p"}]}]}}))
-            }
+            ("GET", "/api/biz/customer/getCustomerInfo") => Reply::json(
+                200,
+                json!({"code": 200, "data": {"organizations": [{"organizationId": "o", "projects": [{"projectId": "p"}]}]}}),
+            ),
             ("GET", "/api/biz/v1/organization/o/projects/p/api_keys") => Reply::json(200, json!({"code": 200, "data": []})),
             ("POST", "/api/biz/v1/organization/o/projects/p/api_keys") => Reply::json(200, json!({"code": 200, "data": {"apiKey": "id1"}})),
-            ("GET", "/api/biz/v1/organization/o/projects/p/api_keys/copy/id1") => Reply::json(200, json!({"code": 200, "data": {"secretKey": "sec"}})),
+            ("GET", "/api/biz/v1/organization/o/projects/p/api_keys/copy/id1") => {
+                Reply::json(200, json!({"code": 200, "data": {"secretKey": "sec"}}))
+            }
             other => panic!("unexpected {other:?}"),
         });
         let (provider, mut rule) = rule("zai-coding-plan", &server, "https://zcode.z.ai");

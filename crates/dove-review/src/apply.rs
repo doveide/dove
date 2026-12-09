@@ -109,7 +109,8 @@ impl Review {
     pub fn apply_suggestion(&mut self, id: ThreadId, text: &str, edit: u32) -> Result<AppliedSuggestion, Refused> {
         self.can_apply(id, text)?;
         let thread = self.thread_mut(id)?;
-        let replacement: Vec<String> = thread.own_suggestion().ok_or(Refused::NoSuggestion(id))?.lines().into_iter().map(str::to_owned).collect();
+        let replacement: Vec<String> =
+            thread.own_suggestion().ok_or(Refused::NoSuggestion(id))?.lines().into_iter().map(str::to_owned).collect();
         let lines = LineIndex::new(text);
         let was = thread.anchor.range.clone();
         let new_text = replace_lines(text, &lines, &was, &replacement);
@@ -154,7 +155,8 @@ impl Review {
         let lines = LineIndex::new(text);
         let now = thread.anchor.range.clone();
 
-        let original: Vec<String> = if applied.was.is_empty() { Vec::new() } else { applied.original.split('\n').map(str::to_owned).collect() };
+        let original: Vec<String> =
+            if applied.was.is_empty() { Vec::new() } else { applied.original.split('\n').map(str::to_owned).collect() };
         let new_text = replace_lines(text, &lines, &now, &original);
         thread.applied = None;
         thread.anchor.range = applied.was.clone();
@@ -173,7 +175,9 @@ impl Review {
 
 /// Whether the lines `range` of `text` are exactly `expected`.
 fn holds(text: &str, lines: &LineIndex, range: &Range<usize>, expected: &[&str]) -> bool {
-    range.end <= lines.len() && range.len() == expected.len() && range.clone().zip(expected).all(|(line, expected)| lines.line(text, line) == *expected)
+    range.end <= lines.len()
+        && range.len() == expected.len()
+        && range.clone().zip(expected).all(|(line, expected)| lines.line(text, line) == *expected)
 }
 
 /// `text` with the lines `range` replaced by `replacement`.

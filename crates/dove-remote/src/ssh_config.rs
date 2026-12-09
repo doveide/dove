@@ -103,13 +103,7 @@ impl SshConfig {
         config
     }
 
-    fn parse_into(
-        &mut self,
-        text: &str,
-        current: &mut usize,
-        include: &mut dyn FnMut(&str) -> Vec<String>,
-        depth: usize,
-    ) {
+    fn parse_into(&mut self, text: &str, current: &mut usize, include: &mut dyn FnMut(&str) -> Vec<String>, depth: usize) {
         for line in text.lines() {
             let Some((keyword, args)) = split_line(line) else {
                 continue;
@@ -214,10 +208,7 @@ impl SshConfig {
         }
         let host_name = host_name.unwrap_or_else(|| alias.to_string());
         let remote_user = user.clone().unwrap_or_else(local_user);
-        let identity_files = identity_files
-            .into_iter()
-            .map(|file| self.expand_path(&file, alias, &host_name, &remote_user))
-            .collect();
+        let identity_files = identity_files.into_iter().map(|file| self.expand_path(&file, alias, &host_name, &remote_user)).collect();
         SshHost {
             alias: alias.to_string(),
             host_name,
@@ -385,10 +376,7 @@ fn read_include(pattern: &str, ssh_dir: &Path, home: &Path) -> Vec<String> {
             entries
                 .flatten()
                 .map(|entry| entry.path())
-                .filter(|path| {
-                    path.is_file()
-                        && path.file_name().is_some_and(|file| glob_match(&name, &file.to_string_lossy()))
-                })
+                .filter(|path| path.is_file() && path.file_name().is_some_and(|file| glob_match(&name, &file.to_string_lossy())))
                 .collect()
         })
         .unwrap_or_default();
@@ -448,10 +436,7 @@ Host *
         assert_eq!(host.user.as_deref(), Some("can"));
         assert_eq!(host.port, 22);
         assert!(host.identities_only);
-        assert_eq!(
-            host.identity_files,
-            [PathBuf::from("/home/can/.ssh/id_ed25519_build"), PathBuf::from("/home/can/.ssh/id_can")]
-        );
+        assert_eq!(host.identity_files, [PathBuf::from("/home/can/.ssh/id_ed25519_build"), PathBuf::from("/home/can/.ssh/id_can")]);
         assert!(host.is_direct());
     }
 

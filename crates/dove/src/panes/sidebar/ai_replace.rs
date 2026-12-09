@@ -144,7 +144,10 @@ impl AiReplace {
     pub fn new(description: String, candidates: Vec<Candidate>, total: usize, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| {
             // The description wraps, as long as it is (Enter picks).
-            let mut input = TextareaState::new(window, cx).auto_grow(1, 4).submit_on_enter(true).placeholder("Describe the change: what to rename, what to leave alone");
+            let mut input = TextareaState::new(window, cx)
+                .auto_grow(1, 4)
+                .submit_on_enter(true)
+                .placeholder("Describe the change: what to rename, what to leave alone");
             input.set_value(description, window, cx);
             // The suggested description selected: typing replaces it,
             // Enter takes it as it is.
@@ -225,9 +228,21 @@ impl Render for AiReplace {
         let footer = match &self.state {
             State::Describing => h_flex()
                 .gap(px(8.))
-                .child(div().flex_1().text_size(px(11.5)).text_color(t.text_muted).child(format!("{} matches to go through", self.candidates.len())))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(11.5))
+                        .text_color(t.text_muted)
+                        .child(format!("{} matches to go through", self.candidates.len())),
+                )
                 .child(Btn::new("ai-replace-close", "Close").small().on_click(cx.listener(|_, _, _, cx| cx.emit(AiReplaceEvent::Close))))
-                .child(Btn::new("ai-replace-pick", "Pick matches").small().primary().kbd("Enter").on_click(cx.listener(|this, _, _, cx| this.pick(cx)))),
+                .child(
+                    Btn::new("ai-replace-pick", "Pick matches")
+                        .small()
+                        .primary()
+                        .kbd("Enter")
+                        .on_click(cx.listener(|this, _, _, cx| this.pick(cx))),
+                ),
             State::Picking { .. } => h_flex()
                 .gap(px(8.))
                 .child(spinner(13., t.purple))
@@ -247,8 +262,19 @@ impl Render for AiReplace {
                 };
                 h_flex()
                     .gap(px(8.))
-                    .child(div().flex_1().text_size(px(11.5)).text_color(t.text_muted).child(format!("{picked} picked of {}{model}", self.total)))
-                    .child(Btn::new("ai-replace-preview", "Preview").small().disabled(picked == 0).on_click(cx.listener(|_, _, _, cx| cx.emit(AiReplaceEvent::Preview))))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(11.5))
+                            .text_color(t.text_muted)
+                            .child(format!("{picked} picked of {}{model}", self.total)),
+                    )
+                    .child(
+                        Btn::new("ai-replace-preview", "Preview")
+                            .small()
+                            .disabled(picked == 0)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(AiReplaceEvent::Preview))),
+                    )
                     .child(
                         Btn::new("ai-replace-go", format!("Replace {picked}"))
                             .small()

@@ -108,7 +108,9 @@ pub(super) fn list(abs: &Path, display: &str, request: &Request) -> ToolOutput {
         }
     };
     for entry in entries(abs) {
-        if entry.dir && let Some(what) = summarised(&entry.name) {
+        if entry.dir
+            && let Some(what) = summarised(&entry.name)
+        {
             folders += 1;
             add(&mut rows, format!("  {}/  {what}, {}, not listed", entry.name, count_entries(&entry.path)));
             continue;
@@ -130,7 +132,9 @@ pub(super) fn list(abs: &Path, display: &str, request: &Request) -> ToolOutput {
         }
         add(&mut rows, format!("  {}/", entry.name));
         for child in children {
-            if child.dir && let Some(what) = summarised(&child.name) {
+            if child.dir
+                && let Some(what) = summarised(&child.name)
+            {
                 folders += 1;
                 add(&mut rows, format!("    {}/  {what}, {}, not listed", child.name, count_entries(&child.path)));
             } else if !shown(&child) {
@@ -156,7 +160,11 @@ pub(super) fn list(abs: &Path, display: &str, request: &Request) -> ToolOutput {
         footer.push(format!("{} more rows not shown: read a subfolder", thousands(more)));
     }
     if hidden > 0 {
-        footer.push(format!("{} gitignored {} not listed (hidden: true lists them)", thousands(hidden), if hidden == 1 { "entry" } else { "entries" }));
+        footer.push(format!(
+            "{} gitignored {} not listed (hidden: true lists them)",
+            thousands(hidden),
+            if hidden == 1 { "entry" } else { "entries" }
+        ));
     }
     let body = if rows.is_empty() { "  (empty)".to_owned() } else { rows.join("\n") };
     util::ok(format!("{name}\n{body}\n{}", footer.join(" · ")))

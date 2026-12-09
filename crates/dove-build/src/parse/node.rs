@@ -59,14 +59,12 @@ mod tests {
 
     #[test]
     fn stylish_problems() {
-        let problem = eslint_problem("  3:7   error    'x' is assigned a value but never used  no-unused-vars")
-            .expect("a problem");
+        let problem = eslint_problem("  3:7   error    'x' is assigned a value but never used  no-unused-vars").expect("a problem");
         assert_eq!((problem.line, problem.col), (3, 7));
         assert_eq!(problem.severity, Severity::Error);
         assert_eq!(problem.message, "'x' is assigned a value but never used");
         assert_eq!(problem.code.as_deref(), Some("no-unused-vars"));
-        let problem = eslint_problem("  10:1  warning  Unexpected console statement            no-console")
-            .expect("a problem");
+        let problem = eslint_problem("  10:1  warning  Unexpected console statement            no-console").expect("a problem");
         assert_eq!(problem.severity, Severity::Warning);
         assert_eq!(problem.message, "Unexpected console statement");
         assert!(eslint_problem("✖ 2 problems (1 error, 1 warning)").is_none());
@@ -91,11 +89,8 @@ mod tests {
 
     #[test]
     fn tsc_lines() {
-        let (_, diagnostics, _) = run(
-            Tool::Node,
-            Path::new("/app"),
-            "src/app.ts(3,7): error TS2322: Type 'string' is not assignable to type 'number'.",
-        );
+        let (_, diagnostics, _) =
+            run(Tool::Node, Path::new("/app"), "src/app.ts(3,7): error TS2322: Type 'string' is not assignable to type 'number'.");
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].code.as_deref(), Some("TS2322"));
         assert_eq!(diagnostics[0].source, "tsc");

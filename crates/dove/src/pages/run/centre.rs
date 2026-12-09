@@ -9,13 +9,17 @@ use std::{collections::VecDeque, ops::Range, path::PathBuf, rc::Rc};
 use dove_build::{Diagnostic, Severity};
 use dove_tests::tree::State;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, h_flex, input::Input, tooltip::{ManagedTooltipExt as _, Tooltip}, v_flex};
+use gpui_kit::component::{
+    Icon, h_flex,
+    input::Input,
+    tooltip::{ManagedTooltipExt as _, Tooltip},
+    v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{
-    BottomTab, EDITOR_HEIGHT, ExplainFor, LevelFilter, OutputSource, RunPage, Split,
-    give,
+    BottomTab, EDITOR_HEIGHT, ExplainFor, LevelFilter, OutputSource, RunPage, Split, give,
     log::{Level, LogLine},
     program::{Phase as ProgramPhase, Program},
     sidebar::{ai_button, empty_icon, progress_bar},
@@ -326,53 +330,67 @@ impl RunPage {
         let body = match self.tab {
             BottomTab::Console => self.render_console(t, cx),
             BottomTab::Output => self.render_output(t, window, cx),
-            BottomTab::Terminal => self.terminal.clone().map(|terminal| div().size_full().child(terminal).into_any_element()).unwrap_or_else(|| div().into_any_element()),
+            BottomTab::Terminal => self
+                .terminal
+                .clone()
+                .map(|terminal| div().size_full().child(terminal).into_any_element())
+                .unwrap_or_else(|| div().into_any_element()),
             BottomTab::Tests => self.render_tests_tab(t, cx),
-            BottomTab::Problems => self.problems.clone().map(|problems| div().size_full().child(problems).into_any_element()).unwrap_or_else(|| div().into_any_element()),
+            BottomTab::Problems => self
+                .problems
+                .clone()
+                .map(|problems| div().size_full().child(problems).into_any_element())
+                .unwrap_or_else(|| div().into_any_element()),
         };
-        v_flex()
-            .size_full()
-            .bg(t.panel_bg)
-            .child(bar)
-            .child(div().flex_1().min_h_0().w_full().child(body))
-            .into_any_element()
+        v_flex().size_full().bg(t.panel_bg).child(bar).child(div().flex_1().min_h_0().w_full().child(body)).into_any_element()
     }
 
     fn render_tab_bar(&self, tabs: &[BottomTab], full: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let failed = self.tests.read(cx).counts().failed;
         let (errors, warnings) = crate::panes::problems::counts(cx);
         let output_label = self.output_label(self.program.read(cx), cx);
-        let items = tabs.iter().map(|&tab| {
-            let selected = tab == self.tab;
-            let (label, badge): (SharedString, Option<(String, Hsla)>) = match tab {
-                BottomTab::Console => ("Debug console".into(), None),
-                BottomTab::Output => (output_label.clone(), None),
-                BottomTab::Terminal => ("Terminal".into(), None),
-                BottomTab::Tests => ("Tests".into(), (failed > 0).then(|| (format!("{failed} failed"), t.red))),
-                BottomTab::Problems => ("Problems".into(), Some(((errors + warnings).to_string(), if errors > 0 { t.red } else { t.text_muted }))),
-            };
-            h_flex()
-                .id(("run-tab", tab as usize))
-                .control(accesskit::Role::Tab, match &badge { Some((text, _)) => format!("{label}, {text}"), None => label.to_string() }, t)
-                .aria_selected(selected)
-                .flex_none()
-                .h_full()
-                .px(px(if full { 12. } else { 11. }))
-                .gap(px(6.))
-                .cursor_pointer()
-                .when(selected, |this| this.bg(t.veil(0x0a)))
-                .when(selected && full, |this| this.border_b_2().border_color(t.text))
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .when(selected, |this| this.font_weight(FontWeight::MEDIUM).text_color(t.text))
-                        .when(!selected, |this| this.text_color(t.text_secondary))
-                        .child(label),
-                )
-                .children(badge.map(|(text, color)| div().text_size(px(11.5)).text_color(color).child(text)))
-                .on_click(cx.listener(move |this, _, window, cx| this.show_tab(tab, window, cx)))
-        })
-        .collect::<Vec<_>>();
+        let items = tabs
+            .iter()
+            .map(|&tab| {
+                let selected = tab == self.tab;
+                let (label, badge): (SharedString, Option<(String, Hsla)>) = match tab {
+                    BottomTab::Console => ("Debug console".into(), None),
+                    BottomTab::Output => (output_label.clone(), None),
+                    BottomTab::Terminal => ("Terminal".into(), None),
+                    BottomTab::Tests => ("Tests".into(), (failed > 0).then(|| (format!("{failed} failed"), t.red))),
+                    BottomTab::Problems => {
+                        ("Problems".into(), Some(((errors + warnings).to_string(), if errors > 0 { t.red } else { t.text_muted })))
+                    }
+                };
+                h_flex()
+                    .id(("run-tab", tab as usize))
+                    .control(
+                        accesskit::Role::Tab,
+                        match &badge {
+                            Some((text, _)) => format!("{label}, {text}"),
+                            None => label.to_string(),
+                        },
+                        t,
+                    )
+                    .aria_selected(selected)
+                    .flex_none()
+                    .h_full()
+                    .px(px(if full { 12. } else { 11. }))
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .when(selected, |this| this.bg(t.veil(0x0a)))
+                    .when(selected && full, |this| this.border_b_2().border_color(t.text))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .when(selected, |this| this.font_weight(FontWeight::MEDIUM).text_color(t.text))
+                            .when(!selected, |this| this.text_color(t.text_secondary))
+                            .child(label),
+                    )
+                    .children(badge.map(|(text, color)| div().text_size(px(11.5)).text_color(color).child(text)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.show_tab(tab, window, cx)))
+            })
+            .collect::<Vec<_>>();
         let action = self.tab_bar_action(t, cx);
         h_flex()
             .flex_none()
@@ -396,7 +414,9 @@ impl RunPage {
     fn output_label(&self, program: &Program, cx: &App) -> SharedString {
         if self.shows_debug_log(cx) {
             return match super::program::run_label(cx) {
-                Some(label) if !self.debug.read(cx).live().is_some_and(|live| live.is_paused()) => format!("Output · {}", label.split(" · ").next().unwrap_or(&label)).into(),
+                Some(label) if !self.debug.read(cx).live().is_some_and(|live| live.is_paused()) => {
+                    format!("Output · {}", label.split(" · ").next().unwrap_or(&label)).into()
+                }
                 _ => "Output".into(),
             };
         }
@@ -455,7 +475,8 @@ impl RunPage {
 
     fn render_console(&mut self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         // An agent's session: whose it is, and Take over.
-        let strip = debugger::driver::strip("run-console", t, cx).map(|strip| div().w_full().pb(px(10.)).font_family(t.ui_font.clone()).child(strip));
+        let strip = debugger::driver::strip("run-console", t, cx)
+            .map(|strip| div().w_full().pb(px(10.)).font_family(t.ui_font.clone()).child(strip));
         let store = self.debug.read(cx);
         let lines: Vec<AnyElement> = store
             .console()
@@ -476,22 +497,16 @@ impl RunPage {
                 _ => "Start debugging to evaluate".into(),
             }
         };
-        let explain = self.explain.as_ref().filter(|explain| explain.about == ExplainFor::State).map(|explain| self.render_explain(explain, t, cx));
+        let explain =
+            self.explain.as_ref().filter(|explain| explain.about == ExplainFor::State).map(|explain| self.render_explain(explain, t, cx));
         let input = h_flex()
             .w_full()
             .pt(px(4.))
             .gap(px(6.))
             .child(div().flex_none().font_family(t.mono_font.clone()).text_size(px(12.)).text_color(t.blue).child("› "))
-            .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&self.console_input)
-                        .appearance(false)
-                        .px_0()
-                        .py_0()
-                        .text_size(px(12.))
-                        .font_family(t.mono_font.clone()),
-                ),
-            );
+            .child(div().flex_1().min_w_0().child(
+                Input::new(&self.console_input).appearance(false).px_0().py_0().text_size(px(12.)).font_family(t.mono_font.clone()),
+            ));
         let _ = placeholder;
         div()
             .id("run-console")
@@ -605,9 +620,9 @@ impl RunPage {
             OutputSource::Background(key) => self.render_process_output(key, t, cx),
             OutputSource::Program if self.program.read(cx).is_active() => self.render_program_output(t, window, cx),
             _ if self.builds.read(cx).run().is_some() => self.render_task_output(t, cx),
-            _ => self
-                .render_discovery_output(t, cx)
-                .unwrap_or_else(|| empty_state(IconName::Terminal, "Nothing has run yet", "Output from your app, tasks, and tests shows here.".into(), t)),
+            _ => self.render_discovery_output(t, cx).unwrap_or_else(|| {
+                empty_state(IconName::Terminal, "Nothing has run yet", "Output from your app, tasks, and tests shows here.".into(), t)
+            }),
         }
     }
 
@@ -676,7 +691,11 @@ impl RunPage {
                 let lines = this.shown_log(cx);
                 // The line after a panic's header is its message: in the
                 // panic's colour too.
-                let after_panic = |line: usize| line.checked_sub(1).and_then(|before| lines.get(before)).is_some_and(|before| super::log::panic_place(&before.message).is_some());
+                let after_panic = |line: usize| {
+                    line.checked_sub(1)
+                        .and_then(|before| lines.get(before))
+                        .is_some_and(|before| super::log::panic_place(&before.message).is_some())
+                };
                 range
                     .filter_map(|ix| visible.get(ix).and_then(|&line| lines.get(line).map(|found| (ix, found.clone(), after_panic(line)))))
                     .collect::<Vec<_>>()
@@ -703,10 +722,13 @@ impl RunPage {
                     .px(px(16.))
                     .gap(px(8.))
                     .child(
-                        h_flex()
-                            .gap(px(8.))
-                            .child(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.red))
-                            .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(format!("{} didn't start", program_name(program)))),
+                        h_flex().gap(px(8.)).child(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.red)).child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text)
+                                .child(format!("{} didn't start", program_name(program))),
+                        ),
                     )
                     .child(div().text_size(px(12.)).text_color(t.text_secondary).child(message))
                     .into_any_element();
@@ -744,14 +766,10 @@ impl RunPage {
             .border_color(t.veil(0x12))
             .child(div().font_family(t.mono_font.clone()).text_size(px(13.)).text_color(t.text_muted).child("›"))
             .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&self.stdin)
-                        .appearance(false)
-                        .px_0()
-                        .py_0()
-                        .text_size(px(12.5))
-                        .disabled(!running),
-                ),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&self.stdin).appearance(false).px_0().py_0().text_size(px(12.5)).disabled(!running)),
             )
             .child(div().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_faint).child("Enter"));
         let _ = name;
@@ -772,7 +790,14 @@ impl RunPage {
             let selected = self.level == level;
             h_flex()
                 .id(id)
-                .control(accesskit::Role::Tab, match count { Some((count, _)) => format!("{label}, {count}"), None => label.to_owned() }, t)
+                .control(
+                    accesskit::Role::Tab,
+                    match count {
+                        Some((count, _)) => format!("{label}, {count}"),
+                        None => label.to_owned(),
+                    },
+                    t,
+                )
                 .aria_selected(selected)
                 .gap(px(4.))
                 .py(px(2.))
@@ -811,8 +836,18 @@ impl RunPage {
                     .rounded(px(6.))
                     .bg(t.veil(0x0d))
                     .child(segment("output-all", "All", None, LevelFilter::All))
-                    .child(segment("output-warnings", "Warnings", Some((warnings, if warnings > 0 { t.yellow } else { t.text_muted })), LevelFilter::Warnings))
-                    .child(segment("output-errors", "Errors", Some((errors, if errors > 0 { t.red } else { t.text_muted })), LevelFilter::Errors)),
+                    .child(segment(
+                        "output-warnings",
+                        "Warnings",
+                        Some((warnings, if warnings > 0 { t.yellow } else { t.text_muted })),
+                        LevelFilter::Warnings,
+                    ))
+                    .child(segment(
+                        "output-errors",
+                        "Errors",
+                        Some((errors, if errors > 0 { t.red } else { t.text_muted })),
+                        LevelFilter::Errors,
+                    )),
             )
             .child(
                 crate::kit::field(t)
@@ -823,7 +858,9 @@ impl RunPage {
                     .gap(px(7.))
                     .rounded(px(6.))
                     .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_faint))
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.output_filter).appearance(false).px_0().py_0().text_size(px(12.)))),
+                    .child(
+                        div().flex_1().min_w_0().child(Input::new(&self.output_filter).appearance(false).px_0().py_0().text_size(px(12.))),
+                    ),
             )
             .child(div().flex_1())
             .child(
@@ -923,12 +960,7 @@ impl RunPage {
             .font_family(t.mono_font.clone())
             .when(record, |this| {
                 this.child(div().flex_none().text_size(px(11.5)).text_color(t.text_faint).child(line.time.clone())).child(
-                    div()
-                        .flex_none()
-                        .w(px(40.))
-                        .text_size(px(11.5))
-                        .text_color(level_color)
-                        .child(line.level.map_or("", Level::label)),
+                    div().flex_none().w(px(40.)).text_size(px(11.5)).text_color(level_color).child(line.level.map_or("", Level::label)),
                 )
             })
             .children(line.target.clone().map(|target| div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(target)))
@@ -977,13 +1009,18 @@ impl RunPage {
         };
         let says = panic.as_ref().map(|panic| {
             let message = if panic.message.is_empty() { "it panicked".to_owned() } else { panic.message.to_string() };
-            format!("A panic in {} line {}: {message}.", panic.place.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(), panic.place.line)
+            format!(
+                "A panic in {} line {}: {message}.",
+                panic.place.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(),
+                panic.place.line
+            )
         });
         let open = panic.as_ref().and_then(|panic| {
             let (path, line) = (program.resolve(&panic.place.path)?, panic.place.line);
-            Some(Btn::new("crash-open", format!("Open {}", panic.place.label())).on_click(cx.listener(move |this, _, window, cx| {
-                this.open_place(path.clone(), line, window, cx)
-            })))
+            Some(
+                Btn::new("crash-open", format!("Open {}", panic.place.label()))
+                    .on_click(cx.listener(move |this, _, window, cx| this.open_place(path.clone(), line, window, cx))),
+            )
         });
         let red = t.red;
         div()
@@ -1002,12 +1039,9 @@ impl RunPage {
                     .bg(with_alpha(red, 0x14))
                     .border_1()
                     .border_color(with_alpha(red, 0x59))
-                    .child(
-                        h_flex()
-                            .gap(px(7.))
-                            .child(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(red))
-                            .child(div().text_size(px(12.5)).line_height(px(17.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title)),
-                    )
+                    .child(h_flex().gap(px(7.)).child(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(red)).child(
+                        div().text_size(px(12.5)).line_height(px(17.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title),
+                    ))
                     .children(says.map(|says| div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(says)))
                     .child(
                         h_flex()
@@ -1018,16 +1052,24 @@ impl RunPage {
                                 let ProgramPhase::Ended { ended, panic, .. } = program.phase().clone() else { return };
                                 let place = panic.as_ref().map(|panic| format!("{}:{}", panic.place.path.display(), panic.place.line));
                                 let message = panic.as_ref().map(|panic| panic.message.to_string()).unwrap_or_default();
-                                let output: Vec<String> = program.lines().iter().rev().take(40).rev().map(|line| line.message.to_string()).collect();
-                                let prompt = give::explain_crash(&program_name(program), super::program::ended_words(ended).as_deref(), place.as_deref().map(|place| (place, message.as_str())), &output);
+                                let output: Vec<String> =
+                                    program.lines().iter().rev().take(40).rev().map(|line| line.message.to_string()).collect();
+                                let prompt = give::explain_crash(
+                                    &program_name(program),
+                                    super::program::ended_words(ended).as_deref(),
+                                    place.as_deref().map(|place| (place, message.as_str())),
+                                    &output,
+                                );
                                 this.explain(ExplainFor::Crash, "Explain the crash".into(), prompt, cx);
                                 this.show_output(OutputSource::Program, window, cx);
                             })))
                             .children(open)
                             .child(div().flex_1())
-                            .child(Btn::new("crash-debug", "Run in debugger").icon(IconName::Bug).on_click(cx.listener(|this, _, window, cx| {
-                                this.debug_program(window, cx)
-                            }))),
+                            .child(
+                                Btn::new("crash-debug", "Run in debugger")
+                                    .icon(IconName::Bug)
+                                    .on_click(cx.listener(|this, _, window, cx| this.debug_program(window, cx))),
+                            ),
                     ),
             )
             .into_any_element()
@@ -1042,17 +1084,7 @@ impl RunPage {
         let meta = format!("{command} · {} s", run.elapsed_time().as_secs().max(1));
         let errors: Vec<Diagnostic> = run.reported().iter().filter(|diagnostic| diagnostic.severity == Severity::Error).cloned().collect();
         let root = run.root().to_path_buf();
-        self.problem_list_view(
-            format!("The build failed, so {name} didn't start"),
-            meta,
-            None,
-            errors,
-            root,
-            command,
-            true,
-            t,
-            cx,
-        )
+        self.problem_list_view(format!("The build failed, so {name} didn't start"), meta, None, errors, root, command, true, t, cx)
     }
 
     /// A task's output: while it runs, its progress over the log; once it
@@ -1072,7 +1104,14 @@ impl RunPage {
                     .w_full()
                     .gap(px(8.))
                     .child(spinner(13., t.text_secondary))
-                    .child(div().font_family(t.mono_font.clone()).text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(command))
+                    .child(
+                        div()
+                            .font_family(t.mono_font.clone())
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text)
+                            .child(command),
+                    )
                     .child(div().text_size(px(12.)).text_color(t.text_muted).child(format!("{who} · {} s", elapsed.as_secs())))
                     .child(div().flex_1())
                     .child(red_button("task-stop", "Stop", t).on_click(|_, _, cx| crate::panes::build::stop(cx)));
@@ -1097,7 +1136,11 @@ impl RunPage {
                 let diagnostics: Vec<Diagnostic> = run
                     .reported()
                     .iter()
-                    .filter(|diagnostic| if success { diagnostic.severity == Severity::Warning } else { diagnostic.severity == Severity::Error })
+                    .filter(
+                        |diagnostic| {
+                            if success { diagnostic.severity == Severity::Warning } else { diagnostic.severity == Severity::Error }
+                        },
+                    )
                     .cloned()
                     .collect();
                 if diagnostics.is_empty() || self.full_output {
@@ -1110,7 +1153,14 @@ impl RunPage {
                         .w_full()
                         .gap(px(8.))
                         .child(Icon::new(icon).size(px(12.)).text_color(color))
-                        .child(div().font_family(t.mono_font.clone()).text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(command.clone()))
+                        .child(
+                            div()
+                                .font_family(t.mono_font.clone())
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text)
+                                .child(command.clone()),
+                        )
                         .child(div().text_size(px(12.)).text_color(t.text_muted).child(format!("{said} · {} s", elapsed.as_secs().max(1))))
                         .child(div().flex_1())
                         .child(link("task-again", "Run again", t.text_secondary).on_click(cx.listener(move |this, _, _, cx| {
@@ -1153,7 +1203,14 @@ impl RunPage {
             .child(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(icon_color))
             .map(|this| match &mono_title {
                 Some(command) => this
-                    .child(div().font_family(t.mono_font.clone()).text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(command.clone()))
+                    .child(
+                        div()
+                            .font_family(t.mono_font.clone())
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text)
+                            .child(command.clone()),
+                    )
                     .child(div().text_size(px(12.)).text_color(t.text_muted).child(meta.clone())),
                 None => this.child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(title.clone())),
             })
@@ -1165,34 +1222,37 @@ impl RunPage {
                 }))),
                 None => this.child(div().text_size(px(11.5)).text_color(t.text_muted).child(meta.clone())),
             });
-        let rows = diagnostics.iter().enumerate().map(|(ix, diagnostic)| {
-            // "gutter.rs:61": the file's name, as the test detail's place
-            // (frame "Run tab · tests, tasks and processes", A task with
-            // warnings).
-            let place = diagnostic.path.as_ref().map(|path| {
-                let name = path.file_name().map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy());
-                (path.clone(), format!("{name}:{}", diagnostic.line), diagnostic.line)
-            });
-            h_flex()
-                .w_full()
-                .h(px(22.))
-                .gap(px(8.))
-                .child(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(icon_color))
-                .children(place.map(|(path, label, line)| {
-                    div()
-                        .id(("problem-place", ix))
-                        .control(accesskit::Role::Link, format!("Open {label}"), t)
-                        .flex_none()
-                        .font_family(t.mono_font.clone())
-                        .text_size(px(11.5))
-                        .text_color(t.blue)
-                        .cursor_pointer()
-                        .child(label)
-                        .on_click(cx.listener(move |this, _, window, cx| this.open_place(path.clone(), line, window, cx)))
-                }))
-                .child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.text_secondary).child(diagnostic.message.clone()))
-        })
-        .collect::<Vec<_>>();
+        let rows = diagnostics
+            .iter()
+            .enumerate()
+            .map(|(ix, diagnostic)| {
+                // "gutter.rs:61": the file's name, as the test detail's place
+                // (frame "Run tab · tests, tasks and processes", A task with
+                // warnings).
+                let place = diagnostic.path.as_ref().map(|path| {
+                    let name = path.file_name().map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy());
+                    (path.clone(), format!("{name}:{}", diagnostic.line), diagnostic.line)
+                });
+                h_flex()
+                    .w_full()
+                    .h(px(22.))
+                    .gap(px(8.))
+                    .child(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(icon_color))
+                    .children(place.map(|(path, label, line)| {
+                        div()
+                            .id(("problem-place", ix))
+                            .control(accesskit::Role::Link, format!("Open {label}"), t)
+                            .flex_none()
+                            .font_family(t.mono_font.clone())
+                            .text_size(px(11.5))
+                            .text_color(t.blue)
+                            .cursor_pointer()
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, window, cx| this.open_place(path.clone(), line, window, cx)))
+                    }))
+                    .child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.text_secondary).child(diagnostic.message.clone()))
+            })
+            .collect::<Vec<_>>();
         let count = diagnostics.len();
         let fix_label = if count > 1 { format!("Fix all {count} with AI") } else { "Fix with AI".to_owned() };
         let (fix_diagnostics, give_diagnostics) = (diagnostics.clone(), diagnostics);
@@ -1278,18 +1338,19 @@ impl RunPage {
                     .pt(px(10.))
                     .px(px(16.))
                     .gap(px(8.))
-                    .child(div().font_family(t.mono_font.clone()).text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(process.command.clone()))
+                    .child(
+                        div()
+                            .font_family(t.mono_font.clone())
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text)
+                            .child(process.command.clone()),
+                    )
                     .child(div().text_size(px(12.)).text_color(t.text_muted).child(format!("pid {} · {state}{who}", process.pid))),
             )
-            .child(
-                div()
-                    .id(("process-output", key as usize))
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scroll()
-                    .child(v_flex().w_full().py(px(10.)).px(px(16.)).gap(px(3.)).font_family(t.mono_font.clone()).text_size(px(12.)).children(lines)),
-            )
+            .child(div().id(("process-output", key as usize)).flex_1().min_h_0().w_full().overflow_y_scroll().child(
+                v_flex().w_full().py(px(10.)).px(px(16.)).gap(px(3.)).font_family(t.mono_font.clone()).text_size(px(12.)).children(lines),
+            ))
             .into_any_element()
     }
 
@@ -1312,17 +1373,23 @@ impl RunPage {
                     .py(px(12.))
                     .px(px(16.))
                     .gap(px(8.))
-                    .child(
-                        h_flex()
-                            .gap(px(8.))
-                            .child(spinner(13., t.text_secondary))
-                            .child(div().text_size(px(12.5)).text_color(t.text).child(if planned > 0 { format!("Running tests · {done} of {planned}") } else { format!("Running tests · {done} done") })),
-                    )
+                    .child(h_flex().gap(px(8.)).child(spinner(13., t.text_secondary)).child(
+                        div().text_size(px(12.5)).text_color(t.text).child(if planned > 0 {
+                            format!("Running tests · {done} of {planned}")
+                        } else {
+                            format!("Running tests · {done} done")
+                        }),
+                    ))
                     .child(progress_bar(if planned > 0 { done as f32 / planned as f32 } else { 0. }, 4., t))
                     .into_any_element();
             }
             if counts.total == 0 {
-                return empty_state(IconName::FlaskConical, "No test results yet", "Run the tests from the list, or a test from its row.".into(), t);
+                return empty_state(
+                    IconName::FlaskConical,
+                    "No test results yet",
+                    "Run the tests from the list, or a test from its row.".into(),
+                    t,
+                );
             }
             let failed = counts.failed;
             return v_flex()
@@ -1333,9 +1400,24 @@ impl RunPage {
                 .child(
                     h_flex()
                         .gap(px(8.))
-                        .child(Icon::new(if failed > 0 { IconName::TriangleAlert } else { IconName::CircleCheck }).size(px(12.)).text_color(if failed > 0 { t.red } else { t.green }))
-                        .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(format!("{} passed · {} failed", counts.passed, failed)))
-                        .children(store.last_duration.map(|duration| div().text_size(px(12.)).text_color(t.text_muted).child(format!("in {}", crate::panes::tests::format::duration(duration))))),
+                        .child(
+                            Icon::new(if failed > 0 { IconName::TriangleAlert } else { IconName::CircleCheck })
+                                .size(px(12.))
+                                .text_color(if failed > 0 { t.red } else { t.green }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text)
+                                .child(format!("{} passed · {} failed", counts.passed, failed)),
+                        )
+                        .children(store.last_duration.map(|duration| {
+                            div()
+                                .text_size(px(12.))
+                                .text_color(t.text_muted)
+                                .child(format!("in {}", crate::panes::tests::format::duration(duration)))
+                        })),
                 )
                 .child(div().text_size(px(12.)).text_color(t.text_muted).child("Pick a test in the list to see its result."))
                 .into_any_element();
@@ -1347,8 +1429,12 @@ impl RunPage {
         let failure = result.as_ref().and_then(|result| result.failure.clone());
         let duration = result.as_ref().and_then(|result| result.duration);
         let said = match state {
-            State::Failed => duration.map_or_else(|| "failed".to_owned(), |duration| format!("failed after {}", crate::panes::tests::format::duration(duration))),
-            State::Passed => duration.map_or_else(|| "passed".to_owned(), |duration| format!("passed in {}", crate::panes::tests::format::duration(duration))),
+            State::Failed => duration.map_or_else(
+                || "failed".to_owned(),
+                |duration| format!("failed after {}", crate::panes::tests::format::duration(duration)),
+            ),
+            State::Passed => duration
+                .map_or_else(|| "passed".to_owned(), |duration| format!("passed in {}", crate::panes::tests::format::duration(duration))),
             State::Running => "running".to_owned(),
             State::Queued => "waiting to run".to_owned(),
             State::Skipped => "skipped".to_owned(),
@@ -1356,7 +1442,8 @@ impl RunPage {
         };
         let place = failure.as_ref().and_then(|failure| failure.location.clone()).or_else(|| case.location.clone());
         let place_link = place.clone().map(|place| {
-            let label = format!("{}:{}", place.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(), place.line);
+            let label =
+                format!("{}:{}", place.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(), place.line);
             div()
                 .id("test-place")
                 .control(accesskit::Role::Link, format!("Open {label}"), t)
@@ -1377,7 +1464,14 @@ impl RunPage {
             .w_full()
             .gap(px(8.))
             .child(Icon::new(icon).size(px(12.)).text_color(color))
-            .child(div().font_family(t.mono_font.clone()).text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(name.clone()))
+            .child(
+                div()
+                    .font_family(t.mono_font.clone())
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text)
+                    .child(name.clone()),
+            )
             .child(div().text_size(px(12.)).text_color(t.text_muted).child(said))
             .child(div().flex_1())
             .children(place_link);
@@ -1390,28 +1484,36 @@ impl RunPage {
                 .text_color(t.error_text)
                 .child(crate::panes::tests::format::first_line(&failure.message).to_owned())
         });
-        let compare = failure.as_ref().and_then(|failure| Some((failure.expected.clone()?, failure.actual.clone()?))).map(|(expected, actual)| {
-            let card = |label: &'static str, value: String, color: Hsla, fill: Hsla| {
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(3.))
-                    .py(px(8.))
-                    .px(px(10.))
-                    .rounded(px(7.))
-                    .bg(fill)
-                    .child(div().text_size(px(11.5)).text_color(t.text_muted).child(label))
-                    .child(div().truncate().font_family(t.mono_font.clone()).text_size(px(12.5)).text_color(color).child(value))
-            };
-            h_flex()
-                .w_full()
-                .gap(px(10.))
-                .child(card("Expected", expected, t.green, with_alpha(t.green, 0x12)))
-                .child(card("Got", actual, t.red, with_alpha(t.red, 0x12)))
-        });
+        let compare =
+            failure.as_ref().and_then(|failure| Some((failure.expected.clone()?, failure.actual.clone()?))).map(|(expected, actual)| {
+                let card = |label: &'static str, value: String, color: Hsla, fill: Hsla| {
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(3.))
+                        .py(px(8.))
+                        .px(px(10.))
+                        .rounded(px(7.))
+                        .bg(fill)
+                        .child(div().text_size(px(11.5)).text_color(t.text_muted).child(label))
+                        .child(div().truncate().font_family(t.mono_font.clone()).text_size(px(12.5)).text_color(color).child(value))
+                };
+                h_flex().w_full().gap(px(10.)).child(card("Expected", expected, t.green, with_alpha(t.green, 0x12))).child(card(
+                    "Got",
+                    actual,
+                    t.red,
+                    with_alpha(t.red, 0x12),
+                ))
+            });
         let fixing = self.fixing(&entry.key, &case.id, cx);
         let (project_key, case_id) = (entry.key.clone(), case.id.clone());
-        let prompt = crate::panes::tests::detail::agent_prompt(&entry.project.name, &entry.project.root, case, result.as_deref(), entry.command.as_deref());
+        let prompt = crate::panes::tests::detail::agent_prompt(
+            &entry.project.name,
+            &entry.project.root,
+            case,
+            result.as_deref(),
+            entry.command.as_deref(),
+        );
         let (fix_prompt, give_prompt) = (prompt.clone(), prompt);
         let (fix_key, give_key) = ((project_key.clone(), case_id.clone()), (project_key.clone(), case_id.clone()));
         let (debug_project, debug_case) = (entry.project.clone(), case.clone());
@@ -1422,10 +1524,12 @@ impl RunPage {
                 .child(ai_button("test-fix", "Fix with AI", t).on_click(cx.listener(move |this, _, window, cx| {
                     this.hand_to_agent(fix_prompt.clone(), None, vec![fix_key.clone()], window, cx);
                 })))
-                .child(Btn::new("test-give", "Give to Tester").icon(IconName::FlaskConical).on_click(cx.listener(move |this, _, window, cx| {
-                    let target = working_task(Role::Tester, cx);
-                    this.hand_to_agent(give_prompt.clone(), target, vec![give_key.clone()], window, cx);
-                })))
+                .child(Btn::new("test-give", "Give to Tester").icon(IconName::FlaskConical).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        let target = working_task(Role::Tester, cx);
+                        this.hand_to_agent(give_prompt.clone(), target, vec![give_key.clone()], window, cx);
+                    },
+                )))
                 .child(Btn::new("test-debug", "Debug this test").icon(IconName::Bug).on_click(cx.listener(move |this, _, window, cx| {
                     crate::panes::tests::debug::start(debug_project.clone(), debug_case.clone(), this.workspace(), window, cx);
                     this.show_tab(BottomTab::Console, window, cx);
@@ -1470,7 +1574,9 @@ impl RunPage {
                     .children(actions)
                     .children(rerun)
                     .when(!output.is_empty(), |this| {
-                        this.child(v_flex().w_full().pt(px(4.)).gap(px(3.)).font_family(t.mono_font.clone()).text_size(px(12.)).children(output))
+                        this.child(
+                            v_flex().w_full().pt(px(4.)).gap(px(3.)).font_family(t.mono_font.clone()).text_size(px(12.)).children(output),
+                        )
                     }),
             )
             .into_any_element()
@@ -1501,7 +1607,16 @@ impl RunPage {
                     None => line.message.to_string(),
                 })
                 .collect(),
-            output: self.shown_log(cx).iter().rev().take(60).collect::<Vec<_>>().into_iter().rev().map(|line| line.message.to_string()).collect(),
+            output: self
+                .shown_log(cx)
+                .iter()
+                .rev()
+                .take(60)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(|line| line.message.to_string())
+                .collect(),
         }
     }
 }
@@ -1516,9 +1631,7 @@ pub(crate) fn program_name(program: &Program) -> SharedString {
 fn console_line(kind: LineKind, text: SharedString, t: &Tokens) -> AnyElement {
     let row = h_flex().w_full().min_h(px(16.)).gap(px(6.));
     match kind {
-        LineKind::Input => row
-            .child(div().flex_none().text_color(t.blue).child("› "))
-            .child(div().text_color(t.text).child(text)),
+        LineKind::Input => row.child(div().flex_none().text_color(t.blue).child("› ")).child(div().text_color(t.text).child(text)),
         LineKind::Value(kind) => row.child(div().text_color(value_color(kind, t)).child(text)),
         LineKind::Error => row.child(div().text_color(t.red).child(text)),
         LineKind::Stderr => row.child(div().text_color(t.error_text).child(text)),
@@ -1594,7 +1707,15 @@ fn red_button(id: &'static str, label: &'static str, t: &Tokens) -> Stateful<Div
 
 /// A text link.
 fn link(id: &'static str, label: &'static str, color: Hsla) -> Stateful<Div> {
-    div().id(id).role(accesskit::Role::Link).aria_label(label).flex_none().text_size(px(12.)).text_color(color).cursor_pointer().child(label)
+    div()
+        .id(id)
+        .role(accesskit::Role::Link)
+        .aria_label(label)
+        .flex_none()
+        .text_size(px(12.))
+        .text_color(color)
+        .cursor_pointer()
+        .child(label)
 }
 
 /// The task to hand work to: a live one with an agent in `role`, else the

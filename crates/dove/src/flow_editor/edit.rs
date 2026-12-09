@@ -10,8 +10,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use dove_flow::model::{
-    Comment, Flow, FlowLimits, Graph, GuardRef, Node, NodeId, NodeKind, PortId, PortRef, Pos, Swarm, SwarmId, TalkMode, Wire,
-    WireId, WireKind,
+    Comment, Flow, FlowLimits, Graph, GuardRef, Node, NodeId, NodeKind, PortId, PortRef, Pos, Swarm, SwarmId, TalkMode, Wire, WireId,
+    WireKind,
 };
 use serde::{Deserialize, Serialize};
 
@@ -141,32 +141,21 @@ impl Edit {
 
     pub fn inverse(&self) -> Edit {
         match self {
-            Edit::Insert { scope, nodes, wires } => {
-                Edit::Remove { scope: scope.clone(), nodes: nodes.clone(), wires: wires.clone() }
+            Edit::Insert { scope, nodes, wires } => Edit::Remove { scope: scope.clone(), nodes: nodes.clone(), wires: wires.clone() },
+            Edit::Remove { scope, nodes, wires } => Edit::Insert { scope: scope.clone(), nodes: nodes.clone(), wires: wires.clone() },
+            Edit::Move { scope, moves } => {
+                Edit::Move { scope: scope.clone(), moves: moves.iter().map(|(id, from, to)| (id.clone(), *to, *from)).collect() }
             }
-            Edit::Remove { scope, nodes, wires } => {
-                Edit::Insert { scope: scope.clone(), nodes: nodes.clone(), wires: wires.clone() }
-            }
-            Edit::Move { scope, moves } => Edit::Move {
-                scope: scope.clone(),
-                moves: moves.iter().map(|(id, from, to)| (id.clone(), *to, *from)).collect(),
-            },
             Edit::SetNode { scope, node, before, after } => {
                 Edit::SetNode { scope: scope.clone(), node: node.clone(), before: after.clone(), after: before.clone() }
             }
-            Edit::SetWire { scope, before, after } => {
-                Edit::SetWire { scope: scope.clone(), before: after.clone(), after: before.clone() }
-            }
-            Edit::PutNode { scope, before, after } => {
-                Edit::PutNode { scope: scope.clone(), before: after.clone(), after: before.clone() }
-            }
+            Edit::SetWire { scope, before, after } => Edit::SetWire { scope: scope.clone(), before: after.clone(), after: before.clone() },
+            Edit::PutNode { scope, before, after } => Edit::PutNode { scope: scope.clone(), before: after.clone(), after: before.clone() },
             Edit::SetComments { scope, before, after } => {
                 Edit::SetComments { scope: scope.clone(), before: after.clone(), after: before.clone() }
             }
             Edit::SetFlow { before, after } => Edit::SetFlow { before: after.clone(), after: before.clone() },
-            Edit::PutSwarm { id, before, after } => {
-                Edit::PutSwarm { id: id.clone(), before: after.clone(), after: before.clone() }
-            }
+            Edit::PutSwarm { id, before, after } => Edit::PutSwarm { id: id.clone(), before: after.clone(), after: before.clone() },
             Edit::Replace { before, after } => Edit::Replace { before: after.clone(), after: before.clone() },
             Edit::Batch(edits) => Edit::Batch(edits.iter().rev().map(Edit::inverse).collect()),
         }
@@ -439,7 +428,10 @@ pub fn make_swarm(
             .iter()
             .find(|node| {
                 node.kind.agent().is_some()
-                    && !outer.wires.iter().any(|wire| wire.to.node == node.id && inside(&wire.from.node) && wire.kind == WireKind::HandsWorkTo)
+                    && !outer
+                        .wires
+                        .iter()
+                        .any(|wire| wire.to.node == node.id && inside(&wire.from.node) && wire.kind == WireKind::HandsWorkTo)
             })
             .map(|node| node.id.clone()),
     };
@@ -554,8 +546,7 @@ pub fn make_swarm(
     let offset = lead_size.map_or([INNER_LEFT, 0.], |[_, h]| [MEMBERS_LEFT, h + MEMBERS_BELOW]);
     let shift = |at: Pos| [at[0] - min_x + offset[0], at[1] - min_y + offset[1]];
     let mut inner_nodes: Vec<Node> = picked.iter().map(|node| Node { at: shift(node.at), ..(*node).clone() }).collect();
-    let mut inner_wires: Vec<Wire> =
-        outer.wires.iter().filter(|wire| inside(&wire.from.node) && inside(&wire.to.node)).cloned().collect();
+    let mut inner_wires: Vec<Wire> = outer.wires.iter().filter(|wire| inside(&wire.from.node) && inside(&wire.to.node)).cloned().collect();
     let wire = |kind: WireKind, from: (&NodeId, &str), to: (&NodeId, &str), ids: &mut Ids| Wire {
         after_limit: Default::default(),
         ask: None,
@@ -595,10 +586,14 @@ pub fn make_swarm(
                     }
             })
         };
-        let asked: Vec<NodeId> =
-            picked.iter().filter(|member| member.kind.agent().is_some() && !run_inside(&member.id)).map(|member| member.id.clone()).collect();
+        let asked: Vec<NodeId> = picked
+            .iter()
+            .filter(|member| member.kind.agent().is_some() && !run_inside(&member.id))
+            .map(|member| member.id.clone())
+            .collect();
         for member in &asked {
-            inner_wires.push(Wire { ask: Some(Default::default()), ..wire(WireKind::HandsWorkTo, (&node.id, "hands"), (member, "task"), ids) });
+            inner_wires
+                .push(Wire { ask: Some(Default::default()), ..wire(WireKind::HandsWorkTo, (&node.id, "hands"), (member, "task"), ids) });
         }
         inner_nodes.insert(0, node);
     }
@@ -646,7 +641,8 @@ pub fn make_swarm(
     for from in &done_from {
         inner_wires.push(wire(WireKind::RunsNext, (&from.node, from.port.as_str()), (&output, "done"), ids));
     }
-    inner_nodes.insert(0, Node { name: String::new(), color: None, off: false, id: input.clone(), at: [0., entry_y], kind: NodeKind::SwarmInput });
+    inner_nodes
+        .insert(0, Node { name: String::new(), color: None, off: false, id: input.clone(), at: [0., entry_y], kind: NodeKind::SwarmInput });
     inner_nodes.push(Node {
         name: String::new(),
         color: None,
@@ -656,11 +652,8 @@ pub fn make_swarm(
         kind: NodeKind::SwarmOutput { outputs: outputs.iter().map(|(name, _)| name.clone()).collect() },
     });
 
-    let entry_name = first
-        .as_ref()
-        .and_then(|first| picked.iter().find(|node| node.id == *first))
-        .map(|node| node_name(flow, node))
-        .unwrap_or_default();
+    let entry_name =
+        first.as_ref().and_then(|first| picked.iter().find(|node| node.id == *first)).map(|node| node_name(flow, node)).unwrap_or_default();
     let swarm_name = if entry_name.is_empty() { "Team".to_owned() } else { format!("{entry_name} team") };
     let swarm = swarm_id(flow, &swarm_name);
     let def = Swarm { name: swarm_name, graph: Graph { comments: Vec::new(), nodes: inner_nodes, wires: inner_wires }, ..Swarm::default() };
@@ -672,7 +665,14 @@ pub fn make_swarm(
         (right.max(node.at[0] + w), bottom.max(node.at[1] + h))
     });
     let center = [(min_x + max_right) / 2., (min_y + max_bottom) / 2.];
-    let mut swarm_node = Node { name: String::new(), color: None, off: false, id: node_id.clone(), at: [0., 0.], kind: NodeKind::Swarm { swarm: swarm.clone() } };
+    let mut swarm_node = Node {
+        name: String::new(),
+        color: None,
+        off: false,
+        id: node_id.clone(),
+        at: [0., 0.],
+        kind: NodeKind::Swarm { swarm: swarm.clone() },
+    };
     let mut flow_with_def = flow.clone();
     flow_with_def.swarms.insert(swarm.clone(), def.clone());
     let [w, h] = size(&flow_with_def, &swarm_node);
@@ -844,7 +844,8 @@ pub fn ungroup(
     let removed = Edit::remove(flow, scope, &BTreeSet::from([swarm_node.clone()]), &BTreeSet::new())?;
     let mut after = flow.clone();
     removed.apply(&mut after);
-    let still_placed = |graph: &Graph| graph.nodes.iter().any(|node| matches!(&node.kind, NodeKind::Swarm { swarm: placed } if placed == swarm));
+    let still_placed =
+        |graph: &Graph| graph.nodes.iter().any(|node| matches!(&node.kind, NodeKind::Swarm { swarm: placed } if placed == swarm));
     let mut edits = vec![removed];
     if !still_placed(&after.graph) && !after.swarms.values().any(|other| still_placed(&other.graph)) {
         let put = Edit::PutSwarm { id: swarm.clone(), before: Some(def.clone()), after: None };
@@ -882,12 +883,8 @@ impl Fragment {
         if nodes.is_empty() {
             return None;
         }
-        let wires = graph
-            .wires
-            .iter()
-            .filter(|wire| selection.contains(&wire.from.node) && selection.contains(&wire.to.node))
-            .cloned()
-            .collect();
+        let wires =
+            graph.wires.iter().filter(|wire| selection.contains(&wire.from.node) && selection.contains(&wire.to.node)).cloned().collect();
         let mut swarms = BTreeMap::new();
         let mut pending: Vec<SwarmId> = nodes
             .iter()

@@ -14,10 +14,7 @@ pub const DONE_KEY: &str = "first_run_done";
 pub fn first_run_done(raw: &Value) -> bool {
     match raw.get(DONE_KEY) {
         Some(stored) => stored.as_bool().unwrap_or(false),
-        None => raw
-            .get("last_folder")
-            .and_then(Value::as_str)
-            .is_some_and(|folder| !folder.trim().is_empty()),
+        None => raw.get("last_folder").and_then(Value::as_str).is_some_and(|folder| !folder.trim().is_empty()),
     }
 }
 

@@ -29,10 +29,7 @@ pub fn list() -> Vec<ProcessInfo> {
     let mut system = System::new();
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
-        ProcessRefreshKind::new()
-            .with_memory()
-            .with_exe(UpdateKind::OnlyIfNotSet)
-            .with_cmd(UpdateKind::OnlyIfNotSet),
+        ProcessRefreshKind::new().with_memory().with_exe(UpdateKind::OnlyIfNotSet).with_cmd(UpdateKind::OnlyIfNotSet),
     );
     let own = std::process::id();
     let mut processes: Vec<ProcessInfo> = system
@@ -79,9 +76,7 @@ pub fn language_of(process: &ProcessInfo) -> Language {
     let Some(exe) = &process.exe else {
         return Language::Cpp;
     };
-    let runtime_config = exe
-        .file_stem()
-        .map(|stem| exe.with_file_name(format!("{}.runtimeconfig.json", stem.to_string_lossy())));
+    let runtime_config = exe.file_stem().map(|stem| exe.with_file_name(format!("{}.runtimeconfig.json", stem.to_string_lossy())));
     if runtime_config.is_some_and(|path| path.is_file()) || has_clr_header(exe).unwrap_or(false) {
         return Language::CSharp;
     }
@@ -110,11 +105,7 @@ fn has_clr_header(path: &Path) -> io::Result<bool> {
         return Ok(false);
     }
     let u16_at = |at: usize| header.get(at..at + 2).map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]));
-    let u32_at = |at: usize| {
-        header
-            .get(at..at + 4)
-            .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-    };
+    let u32_at = |at: usize| header.get(at..at + 4).map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
     let optional = 24;
     let optional_size = u16_at(20).unwrap_or(0) as usize;
     let (count_at, directories_at) = match u16_at(optional) {
@@ -171,13 +162,7 @@ mod tests {
     use super::*;
 
     fn process(name: &str, exe: Option<PathBuf>) -> ProcessInfo {
-        ProcessInfo {
-            pid: 10,
-            name: name.into(),
-            exe,
-            command: name.into(),
-            memory: 0,
-        }
+        ProcessInfo { pid: 10, name: name.into(), exe, command: name.into(), memory: 0 }
     }
 
     /// A minimal PE32+ image: DOS header, PE signature, COFF header and an

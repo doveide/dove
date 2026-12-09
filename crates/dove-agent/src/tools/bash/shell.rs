@@ -66,11 +66,7 @@ impl Shell {
 
     /// Windows PowerShell 5 (`powershell.exe`), which lacks `&&` and `||`.
     pub(crate) fn is_windows_powershell(&self) -> bool {
-        self.kind == ShellKind::PowerShell
-            && self
-                .program
-                .file_stem()
-                .is_some_and(|stem| stem.eq_ignore_ascii_case("powershell"))
+        self.kind == ShellKind::PowerShell && self.program.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("powershell"))
     }
 }
 

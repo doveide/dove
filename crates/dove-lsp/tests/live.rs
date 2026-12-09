@@ -25,8 +25,9 @@ use dove_lsp::{
     install::{self, Http},
     locate::{self, Custom, Machine},
     lsp_types::{CompletionResponse, Position},
-    path_to_uri, uri_to_path,
+    path_to_uri,
     registry::registry,
+    uri_to_path,
 };
 
 /// How long a server may take to start and report.
@@ -67,12 +68,18 @@ fn check(language: &str, file: &str, text: &str, expectations: &[Expect]) {
             let plan = install::plan(registry, server, &machine).unwrap();
             println!("{}: {}", language.id, plan.describe());
             let mut last = String::new();
-            install::execute(&plan, server, &Http, &mut |progress| {
-                if progress.fraction.is_none() && progress.message != last {
-                    println!("  {}", progress.message);
-                    last = progress.message;
-                }
-            }, &AtomicBool::new(false))
+            install::execute(
+                &plan,
+                server,
+                &Http,
+                &mut |progress| {
+                    if progress.fraction.is_none() && progress.message != last {
+                        println!("  {}", progress.message);
+                        last = progress.message;
+                    }
+                },
+                &AtomicBool::new(false),
+            )
             .unwrap();
             locate::locate(registry, language, &machine, &Custom::default()).expect("found after installing")
         }
@@ -97,13 +104,15 @@ fn check(language: &str, file: &str, text: &str, expectations: &[Expect]) {
     })
     .unwrap();
     let deadline = Instant::now() + PATIENCE;
-    let next = || smol::block_on(async {
-        smol::future::or(async { events.recv().await.ok() }, async {
-            smol::Timer::at(deadline).await;
-            None
+    let next = || {
+        smol::block_on(async {
+            smol::future::or(async { events.recv().await.ok() }, async {
+                smol::Timer::at(deadline).await;
+                None
+            })
+            .await
         })
-        .await
-    });
+    };
     loop {
         match next() {
             Some(Event::Started(_)) => break,
@@ -296,7 +305,12 @@ fn typescript() {
 #[test]
 #[ignore = "downloads servers"]
 fn python() {
-    check("python", "main.py", "count: int = \"three\"\nprint(count)\n", &[Expect::Problem("not assignable"), Expect::Hover(1, 1, "print")]);
+    check(
+        "python",
+        "main.py",
+        "count: int = \"three\"\nprint(count)\n",
+        &[Expect::Problem("not assignable"), Expect::Hover(1, 1, "print")],
+    );
 }
 
 #[test]

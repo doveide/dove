@@ -425,7 +425,12 @@ fn network_failures(output: &str) -> Vec<String> {
 fn step_captions(output: &str) -> Vec<String> {
     output
         .lines()
-        .filter(|line| line.starts_with('[') && line.split_once("] ").is_some_and(|(head, _)| head[1..].contains('/') && head[1..].split('/').all(|n| n.parse::<usize>().is_ok())))
+        .filter(|line| {
+            line.starts_with('[')
+                && line
+                    .split_once("] ")
+                    .is_some_and(|(head, _)| head[1..].contains('/') && head[1..].split('/').all(|n| n.parse::<usize>().is_ok()))
+        })
         .map(str::to_string)
         .collect()
 }
@@ -477,7 +482,11 @@ fn element_object(element: &str) -> Object {
 
 /// A window as a step names it: its title, or its id in mono.
 fn window_object(window: &str) -> Object {
-    if window.bytes().all(|b| b.is_ascii_digit()) { Object::Code(window.to_string().into()) } else { Object::Name(window.to_string().into()) }
+    if window.bytes().all(|b| b.is_ascii_digit()) {
+        Object::Code(window.to_string().into())
+    } else {
+        Object::Name(window.to_string().into())
+    }
 }
 
 fn computer_step(call: &ToolCall, mut step: Step) -> Step {
@@ -522,7 +531,9 @@ fn shots(call: &ToolCall, body: &Body, cx: &mut Context<TaskView>) -> Vec<AnyEle
             let Item::Image { path, caption, width, height, .. } = image else { return None };
             // Other apps: its size and where it came from.
             let note = window_name.as_ref().map(|window| {
-                let window = window.clone().or_else(|| caption.as_deref().and_then(|caption| caption.strip_prefix("Screenshot of ")).map(str::to_string));
+                let window = window
+                    .clone()
+                    .or_else(|| caption.as_deref().and_then(|caption| caption.strip_prefix("Screenshot of ")).map(str::to_string));
                 let size = format!("{width} × {height}");
                 match window {
                     Some(window) => format!("{size} · captured from {window}"),
@@ -549,8 +560,11 @@ fn shot(
 ) -> AnyElement {
     let shown_width = (width as f32).min(SHOT_WIDTH);
     let full_height = if width > 0 { shown_width * height as f32 / width as f32 } else { 160. };
-    let label = SharedString::from(caption.as_deref().map_or_else(|| "Open screenshot".to_string(), |caption| format!("Open screenshot: {caption}")));
-    let hover = vec![BoxShadow { color: t.veil(0x40), offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(1.), inset: false }];
+    let label = SharedString::from(
+        caption.as_deref().map_or_else(|| "Open screenshot".to_string(), |caption| format!("Open screenshot: {caption}")),
+    );
+    let hover =
+        vec![BoxShadow { color: t.veil(0x40), offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(1.), inset: false }];
     v_flex()
         .gap(px(5.))
         .child(
@@ -627,10 +641,11 @@ fn console_view(lines: &[ConsoleLine], t: &Tokens) -> AnyElement {
         .line_height(px(16.))
         .children(shown.map(|line| {
             let color = if line.error { error_text(t) } else { t.text_secondary };
-            v_flex()
-                .w_full()
-                .child(div().w_full().truncate().text_color(color).child(SharedString::from(line.text.clone())))
-                .children(line.at.as_ref().map(|at| div().w_full().truncate().text_color(t.text_muted).child(SharedString::from(format!("  at {at}")))))
+            v_flex().w_full().child(div().w_full().truncate().text_color(color).child(SharedString::from(line.text.clone()))).children(
+                line.at
+                    .as_ref()
+                    .map(|at| div().w_full().truncate().text_color(t.text_muted).child(SharedString::from(format!("  at {at}")))),
+            )
         }))
         .into_any_element()
 }
@@ -690,7 +705,12 @@ fn domain(url: &str) -> String {
 /// numbers ("[1][2]", the chips under it) left out.
 fn answer_text(answer: &str) -> String {
     let paragraph = answer.trim().split("\n\n").next().unwrap_or_default();
-    let text = paragraph.lines().map(|line| line.trim().trim_start_matches(['#', '>', '-', '*']).trim()).collect::<Vec<_>>().join(" ").replace("**", "");
+    let text = paragraph
+        .lines()
+        .map(|line| line.trim().trim_start_matches(['#', '>', '-', '*']).trim())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace("**", "");
     let mut out = String::with_capacity(text.len());
     let mut rest = text.as_str();
     while let Some(open) = rest.find('[') {
@@ -720,7 +740,11 @@ fn search_card(query: &str, answer: &str, sources: &[WebSource], who: &str, cost
         let hover = t.veil(0x1a);
         h_flex()
             .id(body.at.id(&format!("web-source-{ix}")))
-            .control(accesskit::Role::Link, format!("Source {}: {}", ix + 1, if source.title.is_empty() { &site } else { &source.title }), t)
+            .control(
+                accesskit::Role::Link,
+                format!("Source {}: {}", ix + 1, if source.title.is_empty() { &site } else { &source.title }),
+                t,
+            )
             .flex_none()
             .h(px(16.))
             .px(px(7.))
@@ -750,9 +774,25 @@ fn search_card(query: &str, answer: &str, sources: &[WebSource], who: &str, cost
         .child(card::header(IconName::Globe, "Searched the web", None, Some(pill(pill_label.into(), Tone::Quiet, t)), t))
         .child(
             card::body()
-                .child(div().w_full().truncate().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child(SharedString::from(query.to_string())))
+                .child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .font_family(t.mono_font.clone())
+                        .text_size(px(11.))
+                        .text_color(t.text_muted)
+                        .child(SharedString::from(query.to_string())),
+                )
                 .when(!answer.is_empty(), |this| {
-                    this.child(div().w_full().line_clamp(3).text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(SharedString::from(answer)))
+                    this.child(
+                        div()
+                            .w_full()
+                            .line_clamp(3)
+                            .text_size(px(12.))
+                            .line_height(px(17.))
+                            .text_color(t.text_secondary)
+                            .child(SharedString::from(answer)),
+                    )
                 })
                 .when(!sources.is_empty(), |this| this.child(h_flex().w_full().flex_wrap().gap(px(6.)).children(chips))),
         )
@@ -828,7 +868,9 @@ fn next_move(items: &[Item], item: usize, working: bool) -> Option<String> {
             let (verb, object) = line(call, running);
             match object {
                 Object::Code(text) | Object::Note(text) | Object::Name(text) | Object::Place(text) => format!("{verb} {text}."),
-                Object::Files(paths) => format!("{verb} {}.", paths.iter().map(|path| super::file_name(path)).collect::<Vec<_>>().join(", ")),
+                Object::Files(paths) => {
+                    format!("{verb} {}.", paths.iter().map(|path| super::file_name(path)).collect::<Vec<_>>().join(", "))
+                }
                 _ => format!("{verb}."),
             }
         }
@@ -850,8 +892,16 @@ fn fetch_card(page: &Page, body: &Body, cx: &mut Context<TaskView>) -> AnyElemen
         });
         let words = [Some(status_reason(page.status)), next].into_iter().flatten().collect::<Vec<_>>().join(" ");
         return card::shell(t)
-            .child(card::header(IconName::Globe, "Fetched", Some(shown.into()), Some(pill(format!("HTTP {}", page.status).into(), Tone::Bad, t)), t))
-            .child(card::body().child(div().w_full().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_secondary).child(SharedString::from(words))))
+            .child(card::header(
+                IconName::Globe,
+                "Fetched",
+                Some(shown.into()),
+                Some(pill(format!("HTTP {}", page.status).into(), Tone::Bad, t)),
+                t,
+            ))
+            .child(card::body().child(
+                div().w_full().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_secondary).child(SharedString::from(words)),
+            ))
             .into_any_element();
     }
     let open = body.view.open_steps.contains(&(at.from, at.item));
@@ -879,10 +929,25 @@ fn fetch_card(page: &Page, body: &Body, cx: &mut Context<TaskView>) -> AnyElemen
             this.child(
                 card::body()
                     .when_some(page.title, |this, title| {
-                        this.child(div().w_full().truncate().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(SharedString::from(title.to_string())))
+                        this.child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text)
+                                .child(SharedString::from(title.to_string())),
+                        )
                     })
                     .when_some(page.quote, |this, quote| {
-                        this.child(div().w_full().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_secondary).child(SharedString::from(quote.to_string())))
+                        this.child(
+                            div()
+                                .w_full()
+                                .text_size(px(11.5))
+                                .line_height(px(16.))
+                                .text_color(t.text_secondary)
+                                .child(SharedString::from(quote.to_string())),
+                        )
                     }),
             )
         })
@@ -940,10 +1005,18 @@ mod tests {
     #[test]
     fn browser_ops_read_as_what_they_did() {
         let done = End::Took(None);
-        let opened = call("browser: open http://localhost:4321/settings", ToolStatus::Done, "Opened tab t1.\nt1 · Settings — http://localhost:4321/settings");
+        let opened = call(
+            "browser: open http://localhost:4321/settings",
+            ToolStatus::Done,
+            "Opened tab t1.\nt1 · Settings — http://localhost:4321/settings",
+        );
         assert_eq!(worded(&opened, done.clone()), ("Opened".into(), Object::Code("localhost:4321/settings".into())));
         // The result names what a ref pointed at.
-        let clicked = call("browser: click e12", ToolStatus::Done, "Clicked button \"Save changes\".\nt1 · Settings — http://localhost:4321/settings");
+        let clicked = call(
+            "browser: click e12",
+            ToolStatus::Done,
+            "Clicked button \"Save changes\".\nt1 · Settings — http://localhost:4321/settings",
+        );
         assert_eq!(worded(&clicked, done.clone()), ("Clicked".into(), Object::Name("“Save changes”".into())));
         // Before it has, the title's ref.
         let clicking = call("browser: click e12", ToolStatus::Running, "");
@@ -951,13 +1024,23 @@ mod tests {
         assert_eq!(worded(&clicking, End::NeedsYou).0, "Wants to click");
         let typed = call("browser: type #delay", ToolStatus::Done, "Typed 6 characters into textbox \"Gutter delay\" [ref=e7].");
         assert_eq!(worded(&typed, done.clone()), ("Typed into".into(), Object::Name("“Gutter delay”".into())));
-        assert_eq!(worded(&call("browser: press Enter", ToolStatus::Done, "Pressed Enter."), done.clone()), ("Pressed".into(), Object::Code("Enter".into())));
-        let steps = call("browser: steps 3", ToolStatus::Done, "[1/3] Opening localhost:3000\nt1 · App — http://localhost:3000/\n\n[2/3] Clicking “Add”\n\n[3/3] Reading the console");
+        assert_eq!(
+            worded(&call("browser: press Enter", ToolStatus::Done, "Pressed Enter."), done.clone()),
+            ("Pressed".into(), Object::Code("Enter".into()))
+        );
+        let steps = call(
+            "browser: steps 3",
+            ToolStatus::Done,
+            "[1/3] Opening localhost:3000\nt1 · App — http://localhost:3000/\n\n[2/3] Clicking “Add”\n\n[3/3] Reading the console",
+        );
         let step = Web.step(&steps, base(done.clone()));
         assert_eq!((&*step.verb, step.object.clone(), step.opens), ("Used the browser", Object::Note("3 steps".into()), true));
         assert_eq!(step_captions(&steps.output), ["[1/3] Opening localhost:3000", "[2/3] Clicking “Add”", "[3/3] Reading the console"]);
         // Saved before titles said the op: its url, opened.
-        assert_eq!(worded(&call("browser: http://localhost:3000", ToolStatus::Done, ""), done), ("Opened".into(), Object::Code("localhost:3000".into())));
+        assert_eq!(
+            worded(&call("browser: http://localhost:3000", ToolStatus::Done, ""), done),
+            ("Opened".into(), Object::Code("localhost:3000".into()))
+        );
     }
 
     #[test]
@@ -969,23 +1052,36 @@ mod tests {
         assert_eq!(step.badge, Some(Badge::pill("2 errors", Tone::Bad)));
         assert!(step.shows_body && step.opens);
         let lines = console_lines(output);
-        assert_eq!(lines[1], ConsoleLine { text: "TypeError: gutter is undefined".into(), at: Some("settings.tsx:88".into()), error: true });
+        assert_eq!(
+            lines[1],
+            ConsoleLine { text: "TypeError: gutter is undefined".into(), at: Some("settings.tsx:88".into()), error: true }
+        );
         assert_eq!(lines.len(), 3);
         // Nothing new: no body, and it says so.
-        let quiet = Web.step(&call("browser: console", ToolStatus::Done, "t1: no console messages or page errors since the last check."), base(End::Took(None)));
+        let quiet = Web.step(
+            &call("browser: console", ToolStatus::Done, "t1: no console messages or page errors since the last check."),
+            base(End::Took(None)),
+        );
         assert_eq!((quiet.detail, quiet.opens, quiet.badge), (Some("nothing new".into()), false, None));
     }
 
     #[test]
     fn other_apps_name_the_element_and_the_window() {
-        let looked = call("computer: screenshot Dove Preview", ToolStatus::Done, "Screenshot of \"Dove Preview\" (dove.exe, 1280×720 px at 0,0): image 1280×720, scale 1.000.");
+        let looked = call(
+            "computer: screenshot Dove Preview",
+            ToolStatus::Done,
+            "Screenshot of \"Dove Preview\" (dove.exe, 1280×720 px at 0,0): image 1280×720, scale 1.000.",
+        );
         let step = Web.step(&looked, base(End::Took(None)));
         assert_eq!((&*step.verb, step.object.clone(), step.shows_body), ("Looked at", Object::Name("Dove Preview".into()), true));
         let click = call("computer: click Reload in Dove Preview", ToolStatus::Pending, "");
         assert_eq!(worded(&click, End::NeedsYou), ("Wants to click".into(), Object::Name("“Reload”".into())));
         assert_eq!(worded(&call("computer: click e4 in 6612", ToolStatus::Done, ""), End::Took(None)).1, Object::Code("e4".into()));
         // A point in a window: the window.
-        assert_eq!(worded(&call("computer: type Notepad", ToolStatus::Done, ""), End::Took(None)), ("Typed into".into(), Object::Name("Notepad".into())));
+        assert_eq!(
+            worded(&call("computer: type Notepad", ToolStatus::Done, ""), End::Took(None)),
+            ("Typed into".into(), Object::Name("Notepad".into()))
+        );
         assert_eq!(worded(&call("computer: screenshot", ToolStatus::Done, ""), End::Took(None)).1, Object::Name("your screen".into()));
     }
 

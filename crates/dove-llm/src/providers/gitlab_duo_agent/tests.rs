@@ -111,12 +111,7 @@ struct Sockets {
 
 impl Sockets {
     fn new(scripts: Vec<Script>) -> Arc<Self> {
-        Arc::new(Self {
-            scripts: Mutex::new(scripts.into()),
-            opened: Mutex::default(),
-            log: Arc::default(),
-            closed: Arc::default(),
-        })
+        Arc::new(Self { scripts: Mutex::new(scripts.into()), opened: Mutex::default(), log: Arc::default(), closed: Arc::default() })
     }
 
     fn connector(self: &Arc<Self>) -> Arc<Connector> {
@@ -180,10 +175,7 @@ fn streams_reasoning_and_tool_calls_across_turns() {
                 text(json!({"requestID": "req-1", "runMCPTool": {"name": "read", "args": "{\"path\":\"a.txt\"}"}})),
             ];
         }
-        assert_eq!(
-            message,
-            &json!({"actionResponse": {"requestID": "req-1", "plainTextResponse": {"response": "file body"}}})
-        );
+        assert_eq!(message, &json!({"actionResponse": {"requestID": "req-1", "plainTextResponse": {"response": "file body"}}}));
         vec![
             checkpoint(json!([
                 {"message_type": "request", "content": "hello"},
@@ -221,7 +213,9 @@ fn streams_reasoning_and_tool_calls_across_turns() {
     let host = base.trim_start_matches("http://");
     assert_eq!(
         url,
-        format!("ws://{host}/api/v4/ai/duo_workflows/ws?project_id=7&namespace_id=42&root_namespace_id=42&user_selected_model_identifier=claude_pinned&workflow_definition=ambient")
+        format!(
+            "ws://{host}/api/v4/ai/duo_workflows/ws?project_id=7&namespace_id=42&root_namespace_id=42&user_selected_model_identifier=claude_pinned&workflow_definition=ambient"
+        )
     );
     let header = |name: &str| headers.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone());
     assert_eq!(header("authorization").as_deref(), Some("Bearer rails-token"));

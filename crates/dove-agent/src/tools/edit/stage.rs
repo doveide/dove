@@ -14,9 +14,10 @@ use std::{
 
 use super::{
     args::{BlockOp, Entry, Kind, LineChange, Pair, text_lines},
-    diff, render,
     block::{self, Lookup},
+    diff,
     outcome::{Failure, kind},
+    render,
     replace::{self, quote},
     udiff::{self, Hunk},
     version::file_version,
@@ -75,7 +76,12 @@ enum Missed<'e> {
     /// A numbered change: its paragraph, in the file's numbering.
     Line(String),
     /// A replacement, matched again against the file as it is.
-    Pair { pair: &'e Pair, which: String, prefix: &'e str, failure: Failure },
+    Pair {
+        pair: &'e Pair,
+        which: String,
+        prefix: &'e str,
+        failure: Failure,
+    },
     Other(Failure),
 }
 
@@ -155,13 +161,21 @@ fn plan<'e>(cx: &ToolCx, entries: &'e [Entry]) -> Result<Vec<Group<'e>>, Failure
             Kind::Diff(text) => {
                 for file in udiff::parse(text, entry.path.as_deref()).map_err(|failure| failure.under(&prefix))? {
                     match (file.old_path, file.new_path) {
-                        (None, Some(new)) => add(&mut groups, &new, planned(Item::Hunks { hunks: file.hunks, create: true, rename_to: None })),
+                        (None, Some(new)) => {
+                            add(&mut groups, &new, planned(Item::Hunks { hunks: file.hunks, create: true, rename_to: None }))
+                        }
                         (Some(old), None) => add(&mut groups, &old, planned(Item::Delete)),
                         (Some(old), Some(new)) => {
                             let renamed = !same_key(&cx.resolve(&old), &cx.resolve(&new));
-                            add(&mut groups, &old, planned(Item::Hunks { hunks: file.hunks, create: false, rename_to: renamed.then_some(new) }));
+                            add(
+                                &mut groups,
+                                &old,
+                                planned(Item::Hunks { hunks: file.hunks, create: false, rename_to: renamed.then_some(new) }),
+                            );
                         }
-                        (None, None) => return Err(Failure::new(kind::ARGS, format!("{prefix}a diff from /dev/null to /dev/null changes nothing."))),
+                        (None, None) => {
+                            return Err(Failure::new(kind::ARGS, format!("{prefix}a diff from /dev/null to /dev/null changes nothing.")));
+                        }
                     }
                 }
             }
@@ -180,7 +194,11 @@ struct Range {
 }
 
 fn shown(range: &Range) -> String {
-    if range.start == range.end { format!("the gap before line {}", range.start + 1) } else { format!("lines {}", numbered::span(range.start as u32 + 1, range.end as u32)) }
+    if range.start == range.end {
+        format!("the gap before line {}", range.start + 1)
+    } else {
+        format!("lines {}", numbered::span(range.start as u32 + 1, range.end as u32))
+    }
 }
 
 /// Rows `first..=last` of `lines` (clamped, capped) for a refusal.
@@ -224,10 +242,7 @@ fn check_change(change: &LineChange, now: &[&str], seen: Option<&[&str]>, fresh:
         let count = text.trim_end_matches(['\r', '\n']).split('\n').count();
         (count > 1).then_some((at, count))
     });
-    let two_for_one = !insert
-        && change.from == change.to
-        && change.expect.len() == 2
-        && !same_line(&change.expect[0], &change.expect[1]);
+    let two_for_one = !insert && change.from == change.to && change.expect.len() == 2 && !same_line(&change.expect[0], &change.expect[1]);
     if multiline.is_some() || two_for_one {
         let place = match (insert, change.from == change.to) {
             (true, _) => format!("insert before line {}", change.from),
@@ -243,7 +258,8 @@ fn check_change(change: &LineChange, now: &[&str], seen: Option<&[&str]>, fresh:
                 change.to.max(change.from),
             ),
             None => {
-                let to = (change.from + 1..=total.min(change.from + REFUSAL_ROWS)).find(|&n| line(n).is_some_and(|have| same_line(have, &change.expect[1])));
+                let to = (change.from + 1..=total.min(change.from + REFUSAL_ROWS))
+                    .find(|&n| line(n).is_some_and(|have| same_line(have, &change.expect[1])));
                 let hint = to.map_or(String::new(), |to| format!(" (did you mean `to`: {to}?)"));
                 (format!("`expect` has two different lines but the range is one line{hint}"), to.unwrap_or(change.from + 1))
             }
@@ -284,8 +300,7 @@ fn check_change(change: &LineChange, now: &[&str], seen: Option<&[&str]>, fresh:
         } else {
             (change.from..=change.to).collect()
         };
-        if let Some(n) = checked.iter().find(|&&n| seen.get(n as usize - 1).is_none_or(|was| !same_line(was, line(n).unwrap_or(""))))
-        {
+        if let Some(n) = checked.iter().find(|&&n| seen.get(n as usize - 1).is_none_or(|was| !same_line(was, line(n).unwrap_or("")))) {
             problems.push(format!("line {n} changed since the version you read"));
         }
     }
@@ -295,7 +310,11 @@ fn check_change(change: &LineChange, now: &[&str], seen: Option<&[&str]>, fresh:
     if !problems.is_empty() {
         return Err(format!(
             "{label}{}: {}. The file there now:\n{}",
-            if insert { format!("insert before line {}", change.from) } else { format!("lines {}", numbered::span(change.from, change.to)) },
+            if insert {
+                format!("insert before line {}", change.from)
+            } else {
+                format!("lines {}", numbered::span(change.from, change.to))
+            },
             problems.join("; "),
             rows(now, change.from.saturating_sub(1), change.to.max(change.from) + 1)
         ));
@@ -345,14 +364,21 @@ fn block_range(
             let seen = util::split_lines(seen_text);
             match block::find(path, seen_text, &seen, symbol, line) {
                 Lookup::One(was) => {
-                    seen.get(was.docs as usize - 1..was.last as usize).map(|lines| lines.iter().map(|line| line.trim_end()).collect::<Vec<_>>())
-                        == now.get(found.docs as usize - 1..found.last as usize).map(|lines| lines.iter().map(|line| line.trim_end()).collect::<Vec<_>>())
+                    seen.get(was.docs as usize - 1..was.last as usize)
+                        .map(|lines| lines.iter().map(|line| line.trim_end()).collect::<Vec<_>>())
+                        == now
+                            .get(found.docs as usize - 1..found.last as usize)
+                            .map(|lines| lines.iter().map(|line| line.trim_end()).collect::<Vec<_>>())
                 }
                 _ => false,
             }
         });
         if !unchanged {
-            let why = if seen_text.is_some() { "and the block changed with it" } else { "and this session didn't keep that version to compare the block with" };
+            let why = if seen_text.is_some() {
+                "and the block changed with it"
+            } else {
+                "and this session didn't keep that version to compare the block with"
+            };
             return Err(Failure::new(
                 kind::STALE,
                 format!(
@@ -416,13 +442,15 @@ pub fn stage(cx: &ToolCx, entries: &[Entry]) -> Result<Vec<Staged>, Failure> {
         let names: Vec<String> = ready
             .iter()
             .map(|group| {
-                let mut names: Vec<&str> = group.items.iter().map(|planned| planned.prefix.trim_end_matches(": ")).filter(|name| !name.is_empty()).collect();
+                let mut names: Vec<&str> =
+                    group.items.iter().map(|planned| planned.prefix.trim_end_matches(": ")).filter(|name| !name.is_empty()).collect();
                 names.dedup();
                 if names.is_empty() { group.display.clone() } else { format!("{} ({})", names.join(", "), group.display) }
             })
             .collect();
         let them = if names.len() == 1 { "it" } else { "them" };
-        failure.message = format!("{} would apply; send {them} again unchanged, with these corrected:\n\n{}", listing(&names), failure.message);
+        failure.message =
+            format!("{} would apply; send {them} again unchanged, with these corrected:\n\n{}", listing(&names), failure.message);
     }
     Err(failure)
 }
@@ -456,10 +484,18 @@ fn stage_group(cx: &ToolCx, group: &Group, all: &[Group], destinations: &mut Has
     let creating = items.iter().any(|planned| matches!(planned.item, Item::Hunks { create: true, .. }));
     if creating {
         if items.len() > 1 {
-            return Err(Failure::new(kind::CONFLICT, format!("{first_prefix}{display} is created by a diff and changed again in the same call; send its whole text once.")));
+            return Err(Failure::new(
+                kind::CONFLICT,
+                format!("{first_prefix}{display} is created by a diff and changed again in the same call; send its whole text once."),
+            ));
         }
         if std::fs::metadata(abs).is_ok_and(|meta| meta.len() > 0) {
-            return Err(Failure::new(kind::EXISTS, format!("{first_prefix}the diff creates {display} (from /dev/null), but it exists; diff against its text, or replace it with write.")));
+            return Err(Failure::new(
+                kind::EXISTS,
+                format!(
+                    "{first_prefix}the diff creates {display} (from /dev/null), but it exists; diff against its text, or replace it with write."
+                ),
+            ));
         }
         let Item::Hunks { hunks, .. } = &items[0].item else { unreachable!("checked above") };
         let mut text = hunks.iter().flat_map(udiff::added).collect::<Vec<_>>().join("\n");
@@ -478,7 +514,10 @@ fn stage_group(cx: &ToolCx, group: &Group, all: &[Group], destinations: &mut Has
     let bytes = util::read_bytes(abs).map_err(|error| {
         let failure = read_failure(&error, display);
         if failure.kind == kind::NOT_FOUND {
-            Failure::new(kind::NOT_FOUND, format!("{first_prefix}{display} doesn't exist. edit changes existing files; create one with write."))
+            Failure::new(
+                kind::NOT_FOUND,
+                format!("{first_prefix}{display} doesn't exist. edit changes existing files; create one with write."),
+            )
         } else {
             failure.under(&first_prefix)
         }
@@ -494,7 +533,10 @@ fn stage_group(cx: &ToolCx, group: &Group, all: &[Group], destinations: &mut Has
         })
         .collect();
     if deletes > 0 && items.len() > 1 {
-        return Err(Failure::new(kind::CONFLICT, format!("{first_prefix}{display} is deleted and changed in the same call; send one or the other.")));
+        return Err(Failure::new(
+            kind::CONFLICT,
+            format!("{first_prefix}{display} is deleted and changed in the same call; send one or the other."),
+        ));
     }
     if moves.len() > 1 {
         return Err(Failure::new(kind::CONFLICT, format!("{first_prefix}{display} is moved twice in one call.")));
@@ -519,7 +561,10 @@ fn stage_group(cx: &ToolCx, group: &Group, all: &[Group], destinations: &mut Has
         Err(error) if edits_text => {
             return Err(Failure::new(
                 kind::NOT_TEXT,
-                format!("{first_prefix}{display} is not UTF-8 text (first bad byte at offset {}); edit changes UTF-8 text only.", error.utf8_error().valid_up_to()),
+                format!(
+                    "{first_prefix}{display} is not UTF-8 text (first bad byte at offset {}); edit changes UTF-8 text only.",
+                    error.utf8_error().valid_up_to()
+                ),
             ));
         }
         Err(_) => None,
@@ -638,7 +683,9 @@ fn stage_group(cx: &ToolCx, group: &Group, all: &[Group], destinations: &mut Has
                             texts.push(std::mem::replace(&mut text, next));
                             landed.push(Landed { planned, index, span: None, before: texts.len() - 1 });
                         }
-                        Err(failure) => missed.push(Missed::Pair { pair, failure: failure.under(&planned.prefix), which, prefix: &planned.prefix }),
+                        Err(failure) => {
+                            missed.push(Missed::Pair { pair, failure: failure.under(&planned.prefix), which, prefix: &planned.prefix })
+                        }
                     }
                 }
             }
@@ -659,7 +706,13 @@ fn stage_group(cx: &ToolCx, group: &Group, all: &[Group], destinations: &mut Has
     // ones that would.
     if !missed.is_empty() {
         let would = would_apply(&landed, &texts, &text);
-        return Err(refused(missed, &would, texts.first().map(String::as_str), (display, &current, stale_from.as_deref()), first_prefix.is_empty()));
+        return Err(refused(
+            missed,
+            &would,
+            texts.first().map(String::as_str),
+            (display, &current, stale_from.as_deref()),
+            first_prefix.is_empty(),
+        ));
     }
 
     let new_bytes = match &file {
@@ -675,10 +728,16 @@ fn stage_group(cx: &ToolCx, group: &Group, all: &[Group], destinations: &mut Has
             let dest_display = util::display_path(cx.cwd, &dest);
             let renaming_case = same_key(&dest_key, key);
             if !renaming_case && std::fs::symlink_metadata(&dest).is_ok() {
-                return Err(Failure::new(kind::EXISTS, format!("{prefix}{dest_display} exists; a move never replaces a file. Pick another name, or delete it first.")));
+                return Err(Failure::new(
+                    kind::EXISTS,
+                    format!("{prefix}{dest_display} exists; a move never replaces a file. Pick another name, or delete it first."),
+                ));
             }
             if all.iter().any(|other| same_key(&other.key, &dest_key) && !same_key(&other.key, key)) {
-                return Err(Failure::new(kind::CONFLICT, format!("{prefix}{dest_display} is changed in this call and also the target of a move.")));
+                return Err(Failure::new(
+                    kind::CONFLICT,
+                    format!("{prefix}{dest_display} is changed in this call and also the target of a move."),
+                ));
             }
             let folded = util::slash(&dest_key).to_lowercase();
             if let Some(other) = destinations.insert(folded, display.clone()) {
@@ -689,7 +748,10 @@ fn stage_group(cx: &ToolCx, group: &Group, all: &[Group], destinations: &mut Has
         }
         None => {
             if Some(&text) == original.as_ref() {
-                return Err(Failure::new(kind::NO_CHANGE, format!("{first_prefix}the edit leaves {display} as it is ({current}); nothing to write.")));
+                return Err(Failure::new(
+                    kind::NO_CHANGE,
+                    format!("{first_prefix}the edit leaves {display} as it is ({current}); nothing to write."),
+                ));
             }
             Outcome::Write { text, bytes: new_bytes }
         }
@@ -703,36 +765,52 @@ fn stage_group(cx: &ToolCx, group: &Group, all: &[Group], destinations: &mut Has
 /// it (`original`, set when any did) for messages in its numbering. `lead`
 /// says nothing was written (a single-file call; a `files` call says so
 /// for every file).
-fn refused(missed: Vec<Missed>, would: &[String], original: Option<&str>, (display, current, stale_from): (&str, &str, Option<&str>), lead: bool) -> Failure {
+fn refused(
+    missed: Vec<Missed>,
+    would: &[String],
+    original: Option<&str>,
+    (display, current, stale_from): (&str, &str, Option<&str>),
+    lead: bool,
+) -> Failure {
     let mut paragraphs = Vec::new();
     let mut others = Vec::new();
     for missed in missed {
         match missed {
             Missed::Line(paragraph) => paragraphs.push(paragraph),
-            Missed::Pair { pair, which, prefix, failure } => others.push(match original.map(|original| replace::apply(original, pair, &which, display)) {
-                Some(Err(again)) => again.under(prefix),
-                _ => failure,
-            }),
+            Missed::Pair { pair, which, prefix, failure } => {
+                others.push(match original.map(|original| replace::apply(original, pair, &which, display)) {
+                    Some(Err(again)) => again.under(prefix),
+                    _ => failure,
+                })
+            }
             Missed::Other(failure) => others.push(failure),
         }
     }
     let lines = (!paragraphs.is_empty()).then(|| {
         let (failure_kind, opening) = match stale_from {
-            Some(old) => (kind::STALE, format!("{display} changed since {old} (it is {current} now), and lines you change changed with it.")),
+            Some(old) => {
+                (kind::STALE, format!("{display} changed since {old} (it is {current} now), and lines you change changed with it."))
+            }
             None => (kind::EXPECT_MISMATCH, format!("{display} doesn't hold the lines this edit expects.")),
         };
         Failure::new(
             failure_kind,
-            format!("{opening}\n\n{}\n\nSend the change again with version \"{current}\" and the line numbers and text shown above.", paragraphs.join("\n\n")),
+            format!(
+                "{opening}\n\n{}\n\nSend the change again with version \"{current}\" and the line numbers and text shown above.",
+                paragraphs.join("\n\n")
+            ),
         )
     });
-    let mut failure =
-        joined(lines.into_iter().chain(others)).unwrap_or_else(|| Failure::new(kind::NO_CHANGE, format!("Nothing in the edit applies to {display}.")));
+    let mut failure = joined(lines.into_iter().chain(others))
+        .unwrap_or_else(|| Failure::new(kind::NO_CHANGE, format!("Nothing in the edit applies to {display}.")));
     if !would.is_empty() {
         let lead = if lead { "Nothing was written. " } else { "" };
         let them = if would.len() == 1 { "it" } else { "them" };
-        failure.message =
-            format!("{lead}{} would apply to {display}; send {them} again unchanged, with these corrected:\n\n{}", listing(would), failure.message);
+        failure.message = format!(
+            "{lead}{} would apply to {display}; send {them} again unchanged, with these corrected:\n\n{}",
+            listing(would),
+            failure.message
+        );
     }
     failure
 }

@@ -67,7 +67,11 @@ impl LeftOut {
 impl std::fmt::Display for LeftOut {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let files = if self.files == 1 { "1 file".to_owned() } else { format!("{} files", self.files) };
-        write!(f, "Untracked files weren't copied into the task's branch: {files}, {} MB — add them to .gitignore or commit them", self.bytes.div_ceil(1024 * 1024))
+        write!(
+            f,
+            "Untracked files weren't copied into the task's branch: {files}, {} MB — add them to .gitignore or commit them",
+            self.bytes.div_ceil(1024 * 1024)
+        )
     }
 }
 
@@ -149,7 +153,10 @@ pub fn record(tree: &Path, branch: &str) -> Result<()> {
 
 /// The starting state kept for `branch` (a tree id), if one was.
 pub fn start_of(dir: &Path, branch: &str) -> Option<String> {
-    git(dir, &["rev-parse", "--verify", "--quiet", &format!("{}^{{tree}}", start_ref(branch))]).ok().map(|id| id.trim().to_owned()).filter(|id| !id.is_empty())
+    git(dir, &["rev-parse", "--verify", "--quiet", &format!("{}^{{tree}}", start_ref(branch))])
+        .ok()
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty())
 }
 
 /// Forget `branch`'s starting state (it is merged or thrown away).
@@ -168,7 +175,8 @@ pub fn snapshot(dir: &Path) -> Result<String> {
         fs::copy(&index, &scratch)?;
     }
     let caches = not_caches();
-    let tree = with_index(dir, &scratch, &with_work_paths(&["add", "-A"], &caches)).and_then(|_| with_index(dir, &scratch, &["write-tree"]));
+    let tree =
+        with_index(dir, &scratch, &with_work_paths(&["add", "-A"], &caches)).and_then(|_| with_index(dir, &scratch, &["write-tree"]));
     let _ = fs::remove_file(&scratch);
     Ok(tree?.trim().to_owned())
 }
@@ -229,7 +237,8 @@ pub struct ChangedSince {
 impl std::fmt::Display for ChangedSince {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let names = self.files.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
-        let (count, them) = if self.files.len() == 1 { ("1 file".to_owned(), "it") } else { (format!("{} files", self.files.len()), "them") };
+        let (count, them) =
+            if self.files.len() == 1 { ("1 file".to_owned(), "it") } else { (format!("{} files", self.files.len()), "them") };
         if self.recorded {
             write!(f, "{count} in {} changed since the task started, and merging would write over {them}: {names}", self.base)
         } else {
@@ -289,7 +298,9 @@ impl Aside {
     pub fn kept(&self) -> Vec<String> {
         self.files
             .iter()
-            .filter_map(|(_, _, orig)| orig.as_ref()?.strip_prefix(&self.checkout).ok().map(|orig| orig.to_string_lossy().replace('\\', "/")))
+            .filter_map(|(_, _, orig)| {
+                orig.as_ref()?.strip_prefix(&self.checkout).ok().map(|orig| orig.to_string_lossy().replace('\\', "/"))
+            })
             .collect()
     }
 
@@ -341,5 +352,9 @@ fn orig_for(file: &Path) -> PathBuf {
 /// A fresh folder under dove's data for files set aside for one merge.
 pub fn backup_dir() -> PathBuf {
     let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-    dove_home::data_local_dir().unwrap_or_else(std::env::temp_dir).join("dove").join("merge-backups").join(format!("{at}-{}", std::process::id()))
+    dove_home::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("dove")
+        .join("merge-backups")
+        .join(format!("{at}-{}", std::process::id()))
 }

@@ -234,9 +234,9 @@ impl<'a> Msg<'a> {
     /// The first length-delimited field whose number is not in `known`
     /// (a oneof member this build does not model).
     pub fn first_unknown(&self, known: &[u32], min: u32) -> Option<u32> {
-        self.fields.iter().find_map(|(number, value)| {
-            (matches!(value, Value::Bytes(_)) && *number >= min && !known.contains(number)).then_some(*number)
-        })
+        self.fields
+            .iter()
+            .find_map(|(number, value)| (matches!(value, Value::Bytes(_)) && *number >= min && !known.contains(number)).then_some(*number))
     }
 
     /// `map<string, bytes>` entries, in wire order (a later key replaces an
@@ -347,9 +347,9 @@ pub(crate) fn decode_json_value(bytes: &[u8]) -> anyhow::Result<Json> {
             }
             Json::Object(map)
         }
-        (6, Value::Bytes(list)) => Json::Array(
-            Msg::decode(list)?.all_bytes(1).into_iter().map(decode_json_value).collect::<anyhow::Result<_>>()?,
-        ),
+        (6, Value::Bytes(list)) => {
+            Json::Array(Msg::decode(list)?.all_bytes(1).into_iter().map(decode_json_value).collect::<anyhow::Result<_>>()?)
+        }
         _ => bail!("malformed google.protobuf.Value"),
     })
 }

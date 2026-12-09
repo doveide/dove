@@ -46,10 +46,13 @@ fn pass(drift: &mut Drift) -> bool {
 }
 
 fn experiment(drift: &mut Drift) -> bool {
-    step(drift, &[
-        ("write", json!({ "path": "$TMPDIR/bench.py", "content": "x" }), "Created bench.py", false),
-        ("bash", json!({ "command": "cd \"$TMPDIR\" && python bench.py" }), "11.4 us/message", false),
-    ])
+    step(
+        drift,
+        &[
+            ("write", json!({ "path": "$TMPDIR/bench.py", "content": "x" }), "Created bench.py", false),
+            ("bash", json!({ "command": "cd \"$TMPDIR\" && python bench.py" }), "11.4 us/message", false),
+        ],
+    )
 }
 
 fn look(drift: &mut Drift) -> bool {
@@ -137,10 +140,13 @@ fn a_project_change_starts_over_and_a_failed_write_is_none() {
         experiment(&mut drift);
     }
     // A change (an edit's `files` too) and a passing check: STEPS more to go.
-    assert!(!step(&mut drift, &[
-        ("edit", json!({ "files": [{ "path": "src/b.py", "edits": [] }] }), "ok", false),
-        ("bash", json!({ "command": "python -m pytest -q" }), "3 passed", false),
-    ]));
+    assert!(!step(
+        &mut drift,
+        &[
+            ("edit", json!({ "files": [{ "path": "src/b.py", "edits": [] }] }), "ok", false),
+            ("bash", json!({ "command": "python -m pytest -q" }), "3 passed", false),
+        ]
+    ));
     for _ in 1..STEPS - 1 {
         assert!(!experiment(&mut drift));
     }
@@ -252,7 +258,8 @@ fn backtest() {
                         let Block::Call(call) = block else { continue };
                         let (name, args) = resolve(&call.name, &call.args);
                         calls.push((call.id.clone(), name.clone(), args));
-                        let (output, is_error) = call.result.as_ref().map_or((String::new(), false), |result| (result.output.clone(), result.is_error));
+                        let (output, is_error) =
+                            call.result.as_ref().map_or((String::new(), false), |result| (result.output.clone(), result.is_error));
                         results.push(result(&name, &output, is_error));
                     }
                     if calls.is_empty() {

@@ -10,8 +10,7 @@ use std::{
 };
 
 use dove_dap::{
-    Session, SessionEvent, install, launch,
-    process,
+    Session, SessionEvent, install, launch, process,
     protocol::{ExceptionBreakpointsFilter, SourceBreakpoint},
     session::{Granularity, StartOptions},
 };
@@ -101,11 +100,8 @@ impl Inner {
     }
 
     fn source_breakpoints(&self, path: &Path) -> Vec<SourceBreakpoint> {
-        let mut found: Vec<&Breakpoint> = self
-            .breakpoints
-            .iter()
-            .filter(|breakpoint| breakpoint.enabled && same_file(&breakpoint.path, path))
-            .collect();
+        let mut found: Vec<&Breakpoint> =
+            self.breakpoints.iter().filter(|breakpoint| breakpoint.enabled && same_file(&breakpoint.path, path)).collect();
         found.sort_by_key(|breakpoint| breakpoint.line);
         found.into_iter().map(source_breakpoint).collect()
     }
@@ -125,10 +121,8 @@ impl Inner {
     fn apply(&mut self, path: &Path, requested: &[SourceBreakpoint], set: &[dove_dap::protocol::Breakpoint]) {
         self.ids.retain(|(_, file, _)| !same_file(file, path));
         for (asked, got) in requested.iter().zip(set) {
-            if let Some(breakpoint) = self
-                .breakpoints
-                .iter_mut()
-                .find(|breakpoint| breakpoint.line == asked.line && same_file(&breakpoint.path, path))
+            if let Some(breakpoint) =
+                self.breakpoints.iter_mut().find(|breakpoint| breakpoint.line == asked.line && same_file(&breakpoint.path, path))
             {
                 breakpoint.verified = Some(got.verified);
                 breakpoint.message = got.message.clone();
@@ -213,13 +207,10 @@ fn resolve(target: Target, cwd: &Path) -> Result<dove_dap::LaunchConfig, String>
         Target::Config(name) => {
             let configs = launch::load_file(cwd, None)?;
             let names: Vec<String> = configs.iter().map(|config| config.name.clone()).collect();
-            configs
-                .into_iter()
-                .find(|config| config.name.eq_ignore_ascii_case(&name))
-                .ok_or_else(|| match names.is_empty() {
-                    true => format!("No launch configuration \"{name}\": there is no .dove/launch.json here."),
-                    false => format!("No launch configuration \"{name}\"; there are: {}.", names.join(", ")),
-                })?
+            configs.into_iter().find(|config| config.name.eq_ignore_ascii_case(&name)).ok_or_else(|| match names.is_empty() {
+                true => format!("No launch configuration \"{name}\": there is no .dove/launch.json here."),
+                false => format!("No launch configuration \"{name}\"; there are: {}.", names.join(", ")),
+            })?
         }
         Target::Program { program, args, cwd, stop_on_entry } => {
             if !program.exists() {
@@ -305,11 +296,7 @@ impl DebugBackend for Standalone {
 
     fn snapshot(&self) -> Snapshot {
         let inner = self.lock();
-        Snapshot {
-            state: inner.state.clone(),
-            stops: inner.stops,
-            session: inner.session.clone(),
-        }
+        Snapshot { state: inner.state.clone(), stops: inner.stops, session: inner.session.clone() }
     }
 
     fn wait(&self, timeout: Duration) {
@@ -329,10 +316,7 @@ impl DebugBackend for Standalone {
         let session = self.session()?;
         let thread = match self.paused_thread() {
             Some(thread) => thread,
-            None => smol::block_on(session.threads())
-                .map_err(|err| err.to_string())?
-                .first()
-                .map_or(0, |thread| thread.id),
+            None => smol::block_on(session.threads()).map_err(|err| err.to_string())?.first().map_or(0, |thread| thread.id),
         };
         smol::block_on(session.pause(thread)).map_err(|err| err.to_string())
     }
@@ -360,9 +344,7 @@ impl DebugBackend for Standalone {
         let path = breakpoint.path.clone();
         {
             let mut inner = self.lock();
-            inner
-                .breakpoints
-                .retain(|existing| !(existing.line == breakpoint.line && same_file(&existing.path, &breakpoint.path)));
+            inner.breakpoints.retain(|existing| !(existing.line == breakpoint.line && same_file(&existing.path, &breakpoint.path)));
             inner.breakpoints.push(breakpoint);
         }
         self.sync_file(&path)
@@ -454,11 +436,8 @@ fn pump(shared: &Shared, session: &Arc<Session>, generation: u64) {
             SessionEvent::Stopped(stopped) => {
                 inner.stops += 1;
                 inner.flush_partial();
-                inner.state = State::Paused {
-                    thread: stopped.thread_id,
-                    reason: stopped.reason,
-                    text: stopped.text.or(stopped.description),
-                };
+                inner.state =
+                    State::Paused { thread: stopped.thread_id, reason: stopped.reason, text: stopped.text.or(stopped.description) };
             }
             SessionEvent::Continued(continued) => {
                 let all = continued.all_threads_continued.unwrap_or(true);
@@ -482,10 +461,8 @@ fn pump(shared: &Shared, session: &Arc<Session>, generation: u64) {
                     .and_then(|id| inner.ids.iter().find(|(known, _, _)| *known == id))
                     .map(|(_, path, line)| (path.clone(), *line));
                 if let Some((path, line)) = place
-                    && let Some(found) = inner
-                        .breakpoints
-                        .iter_mut()
-                        .find(|existing| existing.line == line && same_file(&existing.path, &path))
+                    && let Some(found) =
+                        inner.breakpoints.iter_mut().find(|existing| existing.line == line && same_file(&existing.path, &path))
                 {
                     found.verified = Some(breakpoint.verified);
                     found.message = breakpoint.message;

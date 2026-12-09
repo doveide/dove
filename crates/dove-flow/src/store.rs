@@ -304,7 +304,7 @@ impl FlowStore {
             Err(_) => {
                 let source = self.path(id).ok_or_else(|| LoadError::Io(not_a_file(id)))?;
                 fs::read(&source).map_err(|error| LoadError::Io(error.to_string()))?
-            },
+            }
         };
         write_atomic(path, &bytes).map_err(|error| LoadError::Io(error.to_string()))
     }
@@ -407,11 +407,7 @@ fn read_flow(path: &Path) -> Result<Flow, LoadError> {
 }
 
 fn not_a_file(id: &FlowId) -> String {
-    if id.as_str() == BUILTIN_ID {
-        "the built-in flow has no file".to_owned()
-    } else {
-        format!("`{id}` isn't a flow id")
-    }
+    if id.as_str() == BUILTIN_ID { "the built-in flow has no file".to_owned() } else { format!("`{id}` isn't a flow id") }
 }
 
 /// Whether `id` names a file in the flows folder: not the built-in, no path
@@ -491,7 +487,7 @@ pub fn describe(flow: &Flow) -> String {
             NodeKind::Agent(agent) | NodeKind::TeamLead(agent) => {
                 let role = if agent.role.trim().is_empty() { "Agent" } else { agent.role.trim() };
                 Some(if agent.limits.copies > 1 { format!("{role} ×{}", agent.limits.copies) } else { role.to_owned() })
-            },
+            }
             NodeKind::Swarm { swarm } => Some(flow.swarms.get(swarm).map_or_else(|| swarm.to_string(), |swarm| swarm.name.clone())),
             _ => None,
         }
@@ -505,8 +501,7 @@ pub fn describe(flow: &Flow) -> String {
         })
     };
     let mut level: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut frontier: Vec<&str> =
-        graph.nodes.iter().filter(|node| node.kind.is_trigger()).map(|node| node.id.as_str()).collect();
+    let mut frontier: Vec<&str> = graph.nodes.iter().filter(|node| node.kind.is_trigger()).map(|node| node.id.as_str()).collect();
     if frontier.is_empty() {
         frontier = graph.nodes.iter().filter(|node| !fed(&node.id)).map(|node| node.id.as_str()).collect();
     }
@@ -555,12 +550,8 @@ fn write_temp(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
         fs::create_dir_all(dir)?;
     }
     let name = path.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?;
-    let temp = path.with_file_name(format!(
-        ".{}.{}-{}.tmp",
-        name.to_string_lossy(),
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
+    let temp =
+        path.with_file_name(format!(".{}.{}-{}.tmp", name.to_string_lossy(), std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
     let mut file = fs::File::create(&temp)?;
     let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
@@ -594,9 +585,7 @@ fn repository_root(dir: &Path) -> Option<PathBuf> {
         return Some(dir.to_path_buf());
     };
     let git_dir = normalize(&dir.join(git_dir));
-    let common = fs::read_to_string(git_dir.join("commondir"))
-        .ok()
-        .map(|common| normalize(&git_dir.join(common.trim())));
+    let common = fs::read_to_string(git_dir.join("commondir")).ok().map(|common| normalize(&git_dir.join(common.trim())));
     match common {
         Some(common) if common.file_name().is_some_and(|name| name == ".git") => common.parent().map(Path::to_path_buf),
         // A submodule or a bare repository's worktree: the folder itself.
@@ -610,12 +599,12 @@ fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
-            Component::CurDir => {},
+            Component::CurDir => {}
             Component::ParentDir => {
                 if !out.pop() {
                     out.push(component);
                 }
-            },
+            }
             other => out.push(other),
         }
     }

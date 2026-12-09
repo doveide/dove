@@ -47,7 +47,17 @@ pub(super) fn queued_rows(session: &Entity<AgentSession>, composer: &Entity<Comp
                     .text_color(t.blue)
                     .child("Queued"),
             )
-            .child(div().flex_1().min_w_0().max_h(px(34.)).overflow_hidden().text_size(px(12.)).line_height(px(17.)).text_color(t.text).child(said))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .max_h(px(34.))
+                    .overflow_hidden()
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .text_color(t.text)
+                    .child(said),
+            )
             .when(attached > 0, |this| {
                 this.child(
                     h_flex()
@@ -73,18 +83,24 @@ pub(super) fn queued_rows(session: &Entity<AgentSession>, composer: &Entity<Comp
                     .child("Send now")
                     .on_click(move |_, _, cx| send.update(cx, |session, cx| session.send_queued_now(ix, cx))),
             )
-            .child(IconBtn::new(("queued-edit", ix), IconName::Pencil).size(18., 13.).radius(4.).tooltip("Edit").on_click(move |_, window, cx| {
-                let Some(queued) = edit.update(cx, |session, cx| session.take_queued(ix, cx)) else { return };
-                composer.update(cx, |composer, cx| {
-                    composer.restore(queued.text, queued.attachments, window, cx);
-                    composer.focus(window, cx);
-                });
-            }))
-            .child(IconBtn::new(("queued-remove", ix), IconName::Trash).size(18., 13.).radius(4.).tooltip("Remove from the queue").on_click(move |_, _, cx| {
-                remove.update(cx, |session, cx| {
-                    session.take_queued(ix, cx);
-                });
-            }));
+            .child(IconBtn::new(("queued-edit", ix), IconName::Pencil).size(18., 13.).radius(4.).tooltip("Edit").on_click(
+                move |_, window, cx| {
+                    let Some(queued) = edit.update(cx, |session, cx| session.take_queued(ix, cx)) else { return };
+                    composer.update(cx, |composer, cx| {
+                        composer.restore(queued.text, queued.attachments, window, cx);
+                        composer.focus(window, cx);
+                    });
+                },
+            ))
+            .child(
+                IconBtn::new(("queued-remove", ix), IconName::Trash).size(18., 13.).radius(4.).tooltip("Remove from the queue").on_click(
+                    move |_, _, cx| {
+                        remove.update(cx, |session, cx| {
+                            session.take_queued(ix, cx);
+                        });
+                    },
+                ),
+            );
         v_flex()
             .w_full()
             .gap(px(6.))

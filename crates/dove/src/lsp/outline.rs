@@ -25,11 +25,7 @@ pub struct OutlineSymbol {
 
 /// The outline of a file from a server's answer, positions turned into
 /// characters of `rope` (the text the server answered about).
-pub(super) fn of_response(
-    response: Option<lsp::DocumentSymbolResponse>,
-    rope: &Rope,
-    encoding: PositionEncoding,
-) -> Vec<OutlineSymbol> {
+pub(super) fn of_response(response: Option<lsp::DocumentSymbolResponse>, rope: &Rope, encoding: PositionEncoding) -> Vec<OutlineSymbol> {
     let convert = |range: lsp::Range| editor_range(rope, range, encoding);
     match response {
         None => Vec::new(),
@@ -122,13 +118,11 @@ mod tests {
 
     fn names(tree: &[OutlineSymbol]) -> Vec<String> {
         tree.iter()
-            .map(|node| {
-                if node.children.is_empty() {
-                    node.name.clone()
-                } else {
-                    format!("{}[{}]", node.name, names(&node.children).join(","))
-                }
-            })
+            .map(
+                |node| {
+                    if node.children.is_empty() { node.name.clone() } else { format!("{}[{}]", node.name, names(&node.children).join(",")) }
+                },
+            )
             .collect()
     }
 

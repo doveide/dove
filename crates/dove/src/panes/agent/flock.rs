@@ -125,7 +125,8 @@ mod tests {
 
     #[test]
     fn a_result_reads_as_its_first_readable_line() {
-        let wrapped = |output: &str| format!("<agent-report from=\"Server\" agent=\"worker\">\n<output>\n{output}\n</output>\n</agent-report>");
+        let wrapped =
+            |output: &str| format!("<agent-report from=\"Server\" agent=\"worker\">\n<output>\n{output}\n</output>\n</agent-report>");
         // A JSON result reads as its summary, else its first text value.
         assert_eq!(plain_line(&wrapped("{\n  \"summary\": \"Server routes done\",\n  \"files\": [\"a.rs\"]\n}")), "Server routes done");
         assert_eq!(plain_line(&wrapped("{\n  \"files\": [\"src/api.rs\"],\n  \"ok\": true\n}")), "src/api.rs");

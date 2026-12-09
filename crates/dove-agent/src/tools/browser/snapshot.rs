@@ -83,9 +83,8 @@ fn is_true(value: Option<&Json>) -> bool {
 fn attrs(node: &Json) -> String {
     let mut out = String::new();
     if VALUED.contains(&role(node))
-        && let Some(value) = node["value"]["value"].as_str().map(str::to_owned).or_else(|| {
-            node["value"]["value"].as_f64().map(|number| number.to_string())
-        })
+        && let Some(value) =
+            node["value"]["value"].as_str().map(str::to_owned).or_else(|| node["value"]["value"].as_f64().map(|number| number.to_string()))
         && !value.is_empty()
     {
         out.push_str(&format!(" value=\"{}\"", clip(&value, NAME_CHARS)));
@@ -149,7 +148,13 @@ impl<'a> Tree<'a> {
         if !name.is_empty() {
             children.retain(|child| !(child.is_text() && name.contains(child.name.as_str())));
         }
-        out.push(Out { role: role.to_owned(), name, attrs: attrs(node), reference: node["backendDOMNodeId"].as_i64(), children: merge_text(children) });
+        out.push(Out {
+            role: role.to_owned(),
+            name,
+            attrs: attrs(node),
+            reference: node["backendDOMNodeId"].as_i64(),
+            children: merge_text(children),
+        });
     }
 }
 

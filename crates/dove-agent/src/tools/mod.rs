@@ -18,28 +18,28 @@ pub(crate) mod diagnose;
 pub mod edit;
 pub mod files;
 pub mod gateway;
-pub(crate) mod message;
 pub mod image;
 pub mod lsp;
+pub(crate) mod message;
 pub(crate) mod numbered;
 pub mod plan;
 pub mod read;
 pub(crate) mod scan;
 pub mod scratch;
 pub mod search;
-pub mod show_image;
 pub mod service;
+pub mod show_image;
 pub mod task;
+pub(crate) mod view;
 pub mod waiting;
 pub mod web;
 pub mod write;
 pub mod yield_;
-pub(crate) mod view;
 
 #[cfg(test)]
-pub(crate) mod testing;
-#[cfg(test)]
 mod foundation_tests;
+#[cfg(test)]
+pub(crate) mod testing;
 pub(crate) mod util;
 
 use std::{
@@ -51,8 +51,8 @@ use std::{
 pub use ask::{AskAnswer, AskOption, AskQuestion};
 use dove_agent_model::{Diff, Exit, ToolCard};
 use dove_llm::{AbortSignal, Content, Json, ToolSpec, Usage};
-pub use image::{ShownImage, image_output};
 pub use edit::{EditStore, file_version};
+pub use image::{ShownImage, image_output};
 pub use plan::{PlanItem, PlanState};
 pub use scratch::Scratch;
 pub use yield_::Yielded;
@@ -376,7 +376,21 @@ mod tests {
         let tools = builtin_tools();
         let names: Vec<String> = tools.iter().map(|tool| tool.spec().name).collect();
         let mut expected = vec![
-            "read", "write", "edit", "bash", "search", "files", "plan", "ask", "task", "show_image", "lsp", "browser", "web", "service", "build",
+            "read",
+            "write",
+            "edit",
+            "bash",
+            "search",
+            "files",
+            "plan",
+            "ask",
+            "task",
+            "show_image",
+            "lsp",
+            "browser",
+            "web",
+            "service",
+            "build",
         ];
         if dove_os::desktop::supported() {
             expected.push("computer");

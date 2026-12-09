@@ -23,7 +23,9 @@ pub fn gateway_call<'a>(name: &str, args: &'a Value) -> Option<(&'a str, Value)>
         Some(Value::String(text)) => serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.clone())),
         Some(other) => other.clone(),
         None => match args {
-            Value::Object(map) => Value::Object(map.iter().filter(|(key, _)| *key != "name").map(|(k, v)| (k.clone(), v.clone())).collect()),
+            Value::Object(map) => {
+                Value::Object(map.iter().filter(|(key, _)| *key != "name").map(|(k, v)| (k.clone(), v.clone())).collect())
+            }
             _ => Value::Object(Default::default()),
         },
     };
@@ -41,8 +43,10 @@ pub fn tool_kind(name: &str, args: &Value) -> ToolKind {
         "read" => ToolKind::Read,
         "write" | "edit" | "ast_edit" | "notebook" => ToolKind::Edit,
         // dove's `lsp`: a rename or an applied code action writes files.
-        "lsp" if str_arg(args, "op") == Some("rename")
-            || (str_arg(args, "op").is_some_and(|op| op.starts_with("code_action")) && args.get("apply").is_some_and(|apply| !apply.is_null())) =>
+        "lsp"
+            if str_arg(args, "op") == Some("rename")
+                || (str_arg(args, "op").is_some_and(|op| op.starts_with("code_action"))
+                    && args.get("apply").is_some_and(|apply| !apply.is_null())) =>
         {
             ToolKind::Edit
         }
@@ -158,9 +162,7 @@ pub fn tool_title(name: &str, args: &Value, intent: Option<&str>) -> String {
     {
         return format!("{name}: {}{}", first_line(pattern), places(args, "path"));
     }
-    let subject = ["path", "command", "pattern", "query", "url"]
-        .iter()
-        .find_map(|key| str_arg(args, key));
+    let subject = ["path", "command", "pattern", "query", "url"].iter().find_map(|key| str_arg(args, key));
     match subject {
         Some(subject) if is_internal_url(subject) => first_line(subject).to_owned(),
         Some(subject) => format!("{name}: {}", first_line(subject)),
@@ -298,9 +300,9 @@ pub fn str_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
 
 /// `xd://…`, `local://…`, `skill://…`: internal resources, not files.
 pub fn is_internal_url(value: &str) -> bool {
-    value.split_once("://").is_some_and(|(scheme, _)| {
-        scheme.len() > 1 && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    })
+    value
+        .split_once("://")
+        .is_some_and(|(scheme, _)| scheme.len() > 1 && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
 }
 
 #[cfg(test)]
@@ -339,32 +341,54 @@ mod tests {
         assert_eq!(tool_title("service", &json!({ "op": "start", "name": "web", "command": "npm run dev" }), None), "service start web");
         assert_eq!(tool_title("build", &json!({ "op": "test" }), None), "build test");
         assert_eq!(tool_title("computer", &json!({ "op": "windows" }), None), "computer: windows");
+        assert_eq!(tool_title("computer", &json!({ "op": "click", "element": "e4", "window": 6612 }), None), "computer: click e4 in 6612");
         assert_eq!(
-            tool_title("computer", &json!({ "op": "click", "element": "e4", "window": 6612 }), None),
-            "computer: click e4 in 6612"
+            tool_title("browser", &json!({ "op": "open", "url": "http://localhost:4321/settings" }), None),
+            "browser: open http://localhost:4321/settings"
         );
-        assert_eq!(tool_title("browser", &json!({ "op": "open", "url": "http://localhost:4321/settings" }), None), "browser: open http://localhost:4321/settings");
-        assert_eq!(tool_title("browser", &json!({ "op": "click", "role": "button", "name": "Save changes" }), None), "browser: click “Save changes”");
+        assert_eq!(
+            tool_title("browser", &json!({ "op": "click", "role": "button", "name": "Save changes" }), None),
+            "browser: click “Save changes”"
+        );
         assert_eq!(tool_title("browser", &json!({ "op": "press", "key": "Enter" }), None), "browser: press Enter");
         assert_eq!(tool_title("browser", &json!({ "op": "console" }), None), "browser: console");
-        assert_eq!(tool_title("browser", &json!({ "op": "open", "url": "x", "steps": [{ "op": "click" }, { "op": "text" }] }), None), "browser: steps 3");
+        assert_eq!(
+            tool_title("browser", &json!({ "op": "open", "url": "x", "steps": [{ "op": "click" }, { "op": "text" }] }), None),
+            "browser: steps 3"
+        );
         // Without an op, as any call: its url.
         assert_eq!(tool_title("browser", &json!({ "url": "https://docs.rs/notify" }), None), "https://docs.rs/notify");
         assert_eq!(tool_kind("lsp", &json!({ "op": "rename", "new_name": "b" })), ToolKind::Edit);
         assert_eq!(tool_kind("lsp", &json!({ "op": "code_actions", "apply": "2" })), ToolKind::Edit);
         assert_eq!(tool_kind("lsp", &json!({ "op": "references" })), ToolKind::Search);
-        assert_eq!(tool_title("debug", &json!({ "op": "break", "file": "src/gutter.rs", "line": 47 }), Some("Stop in spawn")), "debug break src/gutter.rs:47");
-        assert_eq!(tool_title("debug", &json!({ "op": "start", "program": "target/debug/dove", "args": ["x"] }), None), "debug start target/debug/dove");
+        assert_eq!(
+            tool_title("debug", &json!({ "op": "break", "file": "src/gutter.rs", "line": 47 }), Some("Stop in spawn")),
+            "debug break src/gutter.rs:47"
+        );
+        assert_eq!(
+            tool_title("debug", &json!({ "op": "start", "program": "target/debug/dove", "args": ["x"] }), None),
+            "debug start target/debug/dove"
+        );
         assert_eq!(tool_title("debug", &json!({ "op": "start", "pid": 412 }), None), "debug start pid 412");
         assert_eq!(tool_title("debug", &json!({ "op": "eval", "expr": "gutter.debounce_ms" }), None), "debug eval gutter.debounce_ms");
         assert_eq!(tool_title("debug", &json!({ "op": "step_over", "timeout": 5 }), None), "debug step_over");
         assert_eq!(tool_title("debug", &json!({ "op": "break" }), None), "debug break", "no file yet: the op alone");
-        assert_eq!(tool_title("lsp", &json!({ "op": "references", "path": "src/a.rs", "line": 4, "symbol": "debounce" }), None), "lsp references debounce");
-        assert_eq!(tool_title("lsp", &json!({ "op": "rename", "symbol": "debounce", "new_name": "debounce_ms" }), None), "lsp rename debounce → debounce_ms");
+        assert_eq!(
+            tool_title("lsp", &json!({ "op": "references", "path": "src/a.rs", "line": 4, "symbol": "debounce" }), None),
+            "lsp references debounce"
+        );
+        assert_eq!(
+            tool_title("lsp", &json!({ "op": "rename", "symbol": "debounce", "new_name": "debounce_ms" }), None),
+            "lsp rename debounce → debounce_ms"
+        );
         assert_eq!(tool_title("lsp", &json!({ "op": "diagnostics", "path": "src/gutter.rs" }), None), "lsp diagnostics src/gutter.rs");
         assert_eq!(tool_title("lsp", &json!({ "op": "diagnostics" }), None), "lsp diagnostics");
         let asked = json!({ "to": "Reviewer", "question": "Is 0 ms allowed?\nmore", "timeout_seconds": 30 });
-        assert_eq!(tool_title("ask_agent", &asked, Some("Ask the reviewer")), "ask_agent: Reviewer: Is 0 ms allowed?", "whom and what, over its intent");
+        assert_eq!(
+            tool_title("ask_agent", &asked, Some("Ask the reviewer")),
+            "ask_agent: Reviewer: Is 0 ms allowed?",
+            "whom and what, over its intent"
+        );
         assert_eq!(tool_title("ask_agent", &json!({ "to": "@alice" }), None), "ask_agent: @alice", "the question still streaming");
         assert_eq!(tool_title("handoff", &json!({ "to": "Tester", "summary": "…" }), None), "handoff: Tester");
         assert_eq!(tool_title("wait_agents", &json!({ "names": ["Worker", "Tester"] }), None), "wait_agents: Worker, Tester");
@@ -413,7 +437,10 @@ mod tests {
 
     #[test]
     fn search_titles_name_what_was_looked_for_then_where() {
-        assert_eq!(tool_title("search", &json!({ "query": "fn main", "paths": ["src", "tests"] }), None), "search: \"fn main\" in src, tests");
+        assert_eq!(
+            tool_title("search", &json!({ "query": "fn main", "paths": ["src", "tests"] }), None),
+            "search: \"fn main\" in src, tests"
+        );
         assert_eq!(tool_title("search", &json!({ "query": "todo!" }), None), "search: \"todo!\"");
         assert_eq!(tool_title("search", &json!({ "query": "x", "paths": ["src"] }), Some("Finding x")), "Finding x");
         assert_eq!(tool_title("files", &json!({ "patterns": ["*.rs", "docs/"], "paths": "crates" }), None), "files: *.rs, docs/ in crates");

@@ -86,19 +86,33 @@ impl Tally {
 pub enum LiveEvent {
     /// The page changed: a JPEG of the viewport, and the viewport's size in
     /// CSS px (what [`LiveTarget`] boxes are in).
-    Frame { jpeg: Arc<[u8]>, viewport: (f64, f64) },
+    Frame {
+        jpeg: Arc<[u8]>,
+        viewport: (f64, f64),
+    },
     /// The current tab's address.
     Url(String),
     /// `ops` calls of burst `burst` came in so far (calls the model made
     /// together, waiting their turn on the browser).
-    Queued { burst: u64, ops: usize },
+    Queued {
+        burst: u64,
+        ops: usize,
+    },
     /// An op starts.
     Step(LiveStep),
     /// The op found its element: the caption names it, the box and the
     /// click point show over the page.
-    Aim { call_id: String, caption: String, target: LiveTarget },
+    Aim {
+        call_id: String,
+        caption: String,
+        target: LiveTarget,
+    },
     /// The op ended; `read`: the value it read (`eval`).
-    Done { call_id: String, ok: bool, read: Option<String> },
+    Done {
+        call_id: String,
+        ok: bool,
+        read: Option<String>,
+    },
     Tally(Tally),
     /// The user took the browser over (headed) or handed it back.
     TakenOver(bool),
@@ -529,15 +543,7 @@ pub(super) struct LiveCall {
 
 impl LiveCall {
     /// The op found its element (`label` as `Call::label` gives it).
-    pub fn aim(
-        &self,
-        args: &Json,
-        node: i64,
-        label: &str,
-        rect: Option<[f64; 4]>,
-        point: Option<(f64, f64)>,
-        nearby: Option<Nearby>,
-    ) {
+    pub fn aim(&self, args: &Json, node: i64, label: &str, rect: Option<[f64; 4]>, point: Option<(f64, f64)>, nearby: Option<Nearby>) {
         let (tag, name) = tag(node, label);
         let caption = caption(&self.op, args, name.as_deref());
         let Some(rect) = rect else { return };
@@ -583,14 +589,7 @@ impl Live {
     /// A call of `agent`'s starts, holding the browser. `open` without a
     /// browser starts the session's view at once, so it shows the browser
     /// coming up.
-    pub fn start(
-        self: &Arc<Self>,
-        call_id: &str,
-        agent: Option<&str>,
-        op: &str,
-        args: &Json,
-        has_browser: bool,
-    ) -> Option<LiveCall> {
+    pub fn start(self: &Arc<Self>, call_id: &str, agent: Option<&str>, op: &str, args: &Json, has_browser: bool) -> Option<LiveCall> {
         let mut state = self.state();
         if state.agent.as_deref() != agent {
             state.agent = agent.map(str::to_owned);
@@ -610,12 +609,7 @@ impl Live {
             burst,
             index,
         }));
-        Some(LiveCall {
-            events: mirror.events.clone(),
-            call_id: call_id.to_owned(),
-            op: op.to_owned(),
-            lead: mirror.control.hold().shown,
-        })
+        Some(LiveCall { events: mirror.events.clone(), call_id: call_id.to_owned(), op: op.to_owned(), lead: mirror.control.hold().shown })
     }
 
     /// A call ended.

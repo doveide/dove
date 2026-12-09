@@ -29,10 +29,7 @@ impl Global for VoiceService {}
 /// Where the speech model lives: it is large and re-downloadable, so the
 /// local (not roaming) data folder.
 fn models_dir() -> PathBuf {
-    dove_home::data_local_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("dove")
-        .join("voice")
+    dove_home::data_local_dir().unwrap_or_else(std::env::temp_dir).join("dove").join("voice")
 }
 
 pub(super) fn service(cx: &mut App) -> Voice {
@@ -91,11 +88,7 @@ pub(super) fn join(typed: &str, said: &str) -> String {
     if said.is_empty() {
         return typed.to_string();
     }
-    if typed.is_empty() || typed.ends_with(char::is_whitespace) {
-        format!("{typed}{said}")
-    } else {
-        format!("{typed} {said}")
-    }
+    if typed.is_empty() || typed.ends_with(char::is_whitespace) { format!("{typed}{said}") } else { format!("{typed} {said}") }
 }
 
 /// `34%` of the model downloaded, from the stream's `Downloading` event.

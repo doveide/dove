@@ -76,23 +76,13 @@ struct Timing {
 
 impl LineFade {
     pub(crate) fn new(collection: LineBackgroundCollection) -> Self {
-        Self {
-            state: Rc::new(RefCell::new(State {
-                collection,
-                lines: Vec::new(),
-                running: false,
-                disposed: false,
-            })),
-        }
+        Self { state: Rc::new(RefCell::new(State { collection, lines: Vec::new(), running: false, disposed: false })) }
     }
 
     /// Show `backgrounds`: new lines fade in, lines left out fade out, and
     /// lines whose colour changed blend to it.
     pub(crate) fn set(&self, backgrounds: Vec<LineBackground>, cx: &mut App) {
-        let timing = Timing {
-            fade: motion::duration(SELECT_EASE, cx),
-            retint: motion::duration(HOVER_EASE, cx),
-        };
+        let timing = Timing { fade: motion::duration(SELECT_EASE, cx), retint: motion::duration(HOVER_EASE, cx) };
         let ranges = self.state.borrow().collection.get_ranges(cx);
         {
             let mut state = self.state.borrow_mut();
@@ -145,11 +135,8 @@ impl LineFade {
             let now = Instant::now();
             state.lines.retain(|line| !(line.leaving && line.done(now)));
             let animating = state.lines.iter().any(|line| !line.done(now));
-            let backgrounds: Vec<LineBackground> = state
-                .lines
-                .iter()
-                .map(|line| LineBackground::new(line.range.clone(), line.color(now)))
-                .collect();
+            let backgrounds: Vec<LineBackground> =
+                state.lines.iter().map(|line| LineBackground::new(line.range.clone(), line.color(now))).collect();
             let release = state.disposed && state.lines.is_empty();
             (state.collection.clone(), backgrounds, animating, release)
         };
@@ -182,14 +169,7 @@ fn retarget(current: Vec<Line>, backgrounds: Vec<LineBackground>, now: Instant, 
                 duration: if line.leaving { timing.fade } else { timing.retint },
                 leaving: false,
             },
-            None => Line {
-                range,
-                from: transparent(to),
-                to,
-                started: now,
-                duration: timing.fade,
-                leaving: false,
-            },
+            None => Line { range, from: transparent(to), to, started: now, duration: timing.fade, leaving: false },
         };
         shown.push(line);
     }
@@ -201,14 +181,7 @@ fn retarget(current: Vec<Line>, backgrounds: Vec<LineBackground>, now: Instant, 
                 return line;
             }
             let from = line.color(now);
-            Line {
-                from,
-                to: transparent(from),
-                started: now,
-                duration: timing.fade,
-                leaving: true,
-                ..line
-            }
+            Line { from, to: transparent(from), started: now, duration: timing.fade, leaving: true, ..line }
         })
         .collect();
     leaving.sort_by_key(|line| line.range.start);
@@ -226,10 +199,7 @@ mod tests {
     use super::*;
     use core::prelude::v1::test;
 
-    const TIMING: Timing = Timing {
-        fade: Duration::from_millis(100),
-        retint: Duration::from_millis(60),
-    };
+    const TIMING: Timing = Timing { fade: Duration::from_millis(100), retint: Duration::from_millis(60) };
 
     fn color(h: f32, a: f32) -> Hsla {
         Hsla { h, s: 0.5, l: 0.5, a }
@@ -279,10 +249,7 @@ mod tests {
     #[test]
     fn no_motion_is_instant() {
         let now = Instant::now();
-        let instant = Timing {
-            fade: Duration::ZERO,
-            retint: Duration::ZERO,
-        };
+        let instant = Timing { fade: Duration::ZERO, retint: Duration::ZERO };
         let a = color(0.1, 0.2);
         let lines = retarget(Vec::new(), vec![LineBackground::new(0..5, a)], now, instant);
         assert_eq!(lines[0].color(now), a);

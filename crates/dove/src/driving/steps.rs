@@ -193,10 +193,10 @@ pub struct StepsToast {
 impl Render for StepsToast {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
-        let (name, task) = self.who.as_ref().map_or_else(
-            || (SharedString::from("Flock"), SharedString::default()),
-            |who| (who.name.clone(), who.task.clone()),
-        );
+        let (name, task) = self
+            .who
+            .as_ref()
+            .map_or_else(|| (SharedString::from("Flock"), SharedString::default()), |who| (who.name.clone(), who.task.clone()));
         let title = if task.is_empty() { name.to_string() } else { format!("{name} · {task}") };
         let header = v_flex()
             .h(px(HEADER))

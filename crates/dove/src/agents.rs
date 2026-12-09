@@ -24,9 +24,9 @@ mod flow_view;
 pub use delivery::Route;
 #[cfg(test)]
 pub use delivery::{Delivery, Sent};
-pub use flow_view::{FlowView, RunView, clock, usd};
 #[cfg(test)]
 pub use flow_view::Finished;
+pub use flow_view::{FlowView, RunView, clock, usd};
 
 use delivery::Deliveries;
 
@@ -42,9 +42,9 @@ use std::{
 };
 
 use dove_agents::{
-    AgentInfo, Approval, Attachment, BoardTask, Command, CompactionEvent, Diff, EffortInfo, Event, FlowChoice, GuardAnswer,
-    GuardFiring, InstallState, Item, ItemId, MessageKind, ModelInfo, NoticeLevel as ItemNoticeLevel,
-    RunId, StartOptions, Status, Subagent, ToolCall, ToolKind, ToolStatus, TriggerPayload, Usage,
+    AgentInfo, Approval, Attachment, BoardTask, Command, CompactionEvent, Diff, EffortInfo, Event, FlowChoice, GuardAnswer, GuardFiring,
+    InstallState, Item, ItemId, MessageKind, ModelInfo, NoticeLevel as ItemNoticeLevel, RunId, StartOptions, Status, Subagent, ToolCall,
+    ToolKind, ToolStatus, TriggerPayload, Usage,
     auto_resume::AutoResumed,
     mcp::{self, McpServer},
 };
@@ -216,10 +216,7 @@ impl AgentStore {
     /// The running session of the saved session `id` (Flock's id in
     /// `dove.db`), if one is open: a chat is never opened twice.
     pub fn session_of_chat(&self, id: &str, cx: &App) -> Option<Entity<AgentSession>> {
-        self.sessions
-            .iter()
-            .find(|session| session.read(cx).session_id().is_some_and(|known| &**known == id))
-            .cloned()
+        self.sessions.iter().find(|session| session.read(cx).session_id().is_some_and(|known| &**known == id)).cloned()
     }
 
     /// MCP servers configured for the project in other tools' configs.
@@ -266,13 +263,7 @@ impl AgentStore {
                 }
             }
             None => {
-                panes.push(PaneRecord {
-                    window,
-                    node,
-                    title: title.clone(),
-                    bounds,
-                    seen: now,
-                });
+                panes.push(PaneRecord { window, node, title: title.clone(), bounds, seen: now });
                 changed = true;
             }
         }
@@ -317,13 +308,7 @@ impl AgentStore {
 
     /// [`Self::start`] on the Flock flow `flow` rather than the one the
     /// project resolves to (a trigger's flow, the editor's Test run).
-    pub fn start_with_flow(
-        &mut self,
-        agent: &AgentInfo,
-        cwd: PathBuf,
-        flow: FlowChoice,
-        cx: &mut Context<Self>,
-    ) -> Entity<AgentSession> {
+    pub fn start_with_flow(&mut self, agent: &AgentInfo, cwd: PathBuf, flow: FlowChoice, cx: &mut Context<Self>) -> Entity<AgentSession> {
         self.start_session(agent, cwd, None, Some(flow), false, cx)
     }
 
@@ -437,11 +422,7 @@ impl AgentStore {
         let Some(project) = cx.try_global::<PaneDeps>().map(|deps| deps.project.clone()) else {
             return;
         };
-        if self
-            .project
-            .as_ref()
-            .is_some_and(|(current, _)| current.entity_id() == project.entity_id())
-        {
+        if self.project.as_ref().is_some_and(|(current, _)| current.entity_id() == project.entity_id()) {
             return;
         }
         let subscription = cx.subscribe(&project, |this, _, event: &ProjectEvent, cx| {
@@ -966,9 +947,7 @@ impl AgentSession {
 
     /// The agent's title for the session, or the agent's name.
     pub fn title(&self) -> SharedString {
-        self.title
-            .clone()
-            .unwrap_or_else(|| SharedString::from(self.info.name.clone()))
+        self.title.clone().unwrap_or_else(|| SharedString::from(self.info.name.clone()))
     }
 
     /// The user renamed the chat (from the chat history or the board, which
@@ -1160,9 +1139,7 @@ impl AgentSession {
         {
             worker.asked = true;
             let agent = name.clone();
-            let load = cx
-                .background_executor()
-                .spawn(async move { dove_agents::native::worker_transcript(&session_id, &agent) });
+            let load = cx.background_executor().spawn(async move { dove_agents::native::worker_transcript(&session_id, &agent) });
             let target = session.downgrade();
             let agent = name.clone();
             worker._load = Some(cx.spawn(async move |this, cx| {
@@ -1196,13 +1173,7 @@ impl AgentSession {
             worker.lead = Some(lead);
             worker
         });
-        self.workers.push(Worker {
-            name: name.clone(),
-            session,
-            asked: false,
-            replayed: false,
-            _load: None,
-        });
+        self.workers.push(Worker { name: name.clone(), session, asked: false, replayed: false, _load: None });
         self.workers.len() - 1
     }
 
@@ -1223,9 +1194,7 @@ impl AgentSession {
     fn deliver_to_workers(&mut self, cx: &mut Context<Self>) {
         for (agent, mut events) in self.take_worker_events() {
             let ix = self.worker_index(&agent, cx);
-            self.workers[ix]
-                .session
-                .update(cx, |worker, cx| worker.apply_batch(&mut events, cx));
+            self.workers[ix].session.update(cx, |worker, cx| worker.apply_batch(&mut events, cx));
         }
     }
 
@@ -1424,10 +1393,7 @@ impl AgentSession {
             });
             return;
         }
-        let sent = self.send_core(Command::Respond {
-            approval: approval.clone(),
-            option,
-        });
+        let sent = self.send_core(Command::Respond { approval: approval.clone(), option });
         if !sent {
             self.flush(cx);
             return;
@@ -1544,9 +1510,8 @@ impl AgentSession {
     /// What dove's closing cut off, while the session waits to be resumed;
     /// `None` once it goes on.
     pub fn interruption(&self) -> Option<Interruption> {
-        (self.status == Status::Interrupted && !self.prompt_pending && self.is_live()).then(|| Interruption {
-            agents: self.subagents.iter().filter(|agent| agent.status == Status::Interrupted).count(),
-        })
+        (self.status == Status::Interrupted && !self.prompt_pending && self.is_live())
+            .then(|| Interruption { agents: self.subagents.iter().filter(|agent| agent.status == Status::Interrupted).count() })
     }
 
     /// "Retry now": a turn waiting out a provider error (an outage, a rate
@@ -1728,15 +1693,9 @@ impl AgentSession {
     fn dispatch(&mut self, text: String, attachments: Vec<Attachment>, route: Route) -> bool {
         let steer = route == Route::Steer;
         let command = if steer {
-            Command::Steer {
-                text: text.clone(),
-                attachments: attachments.clone(),
-            }
+            Command::Steer { text: text.clone(), attachments: attachments.clone() }
         } else {
-            Command::Prompt {
-                text: text.clone(),
-                attachments: attachments.clone(),
-            }
+            Command::Prompt { text: text.clone(), attachments: attachments.clone() }
         };
         if !self.send_core(command) {
             return false;
@@ -1791,9 +1750,7 @@ impl AgentSession {
 
     /// Bring [`Self::work`] up to date with item `ix`, just added or replaced.
     fn observe_work(&mut self, ix: usize) {
-        let Self {
-            work, items, times, cwd, ..
-        } = self;
+        let Self { work, items, times, cwd, .. } = self;
         work.observe(ix, items, times[ix], cwd);
     }
 
@@ -1823,12 +1780,7 @@ impl AgentSession {
     /// Index of the `turn`th user item (0-based), or the end of the items
     /// when there are not that many.
     fn turn_start(&self, turn: usize) -> usize {
-        self.items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| matches!(item, Item::User { .. }))
-            .nth(turn)
-            .map_or(self.items.len(), |(ix, _)| ix)
+        self.items.iter().enumerate().filter(|(_, item)| matches!(item, Item::User { .. })).nth(turn).map_or(self.items.len(), |(ix, _)| ix)
     }
 
     fn user_turns(&self) -> usize {
@@ -1941,8 +1893,7 @@ impl AgentSession {
             // An item of the agent's own work (not a notice, which the
             // loop adds for a failed compaction or request, say): it goes
             // on from what was delivered.
-            if self.items.len() > shown
-                && matches!(self.items.last(), Some(Item::Assistant { .. } | Item::Thinking { .. } | Item::Tool(_)))
+            if self.items.len() > shown && matches!(self.items.last(), Some(Item::Assistant { .. } | Item::Thinking { .. } | Item::Tool(_)))
             {
                 applied.queue |= self.deliveries.agent_went_on();
             }
@@ -1960,11 +1911,7 @@ impl AgentSession {
             self.outbox.push(AgentSessionEvent::ItemsRemoved(added_from..start_len));
         }
         for (ix, replaced) in self.changed.drain(..) {
-            self.outbox.push(if replaced {
-                AgentSessionEvent::ItemChanged(ix)
-            } else {
-                AgentSessionEvent::TextAppended(ix)
-            });
+            self.outbox.push(if replaced { AgentSessionEvent::ItemChanged(ix) } else { AgentSessionEvent::TextAppended(ix) });
         }
         if self.items.len() > added_from {
             self.outbox.push(AgentSessionEvent::ItemsAdded(added_from..self.items.len()));
@@ -2117,23 +2064,8 @@ impl AgentSession {
                     applied.flock = true;
                 }
             }
-            Event::AgentMessage {
-                id,
-                from,
-                to,
-                body,
-                kind,
-                reply_to,
-                ..
-            } => {
-                self.messages.push(FlockMessage {
-                    id,
-                    from,
-                    to,
-                    body,
-                    kind,
-                    reply_to,
-                });
+            Event::AgentMessage { id, from, to, body, kind, reply_to, .. } => {
+                self.messages.push(FlockMessage { id, from, to, body, kind, reply_to });
                 applied.activity = true;
             }
             Event::TaskBoard { tasks } => {
@@ -2157,19 +2089,13 @@ impl AgentSession {
                 // diff there even when the item arrives later. A replayed
                 // transcript has other ids, so the call would show twice.
                 if !self.workers.iter().any(|worker| worker.name == agent && worker.replayed) {
-                    self.worker_inbox
-                        .push((agent.clone(), Event::ItemUpdated(Item::Tool(call.clone()))));
+                    self.worker_inbox.push((agent.clone(), Event::ItemUpdated(Item::Tool(call.clone()))));
                 }
                 // Item ids are each agent's own (`dove-tool-3` in every
                 // worker): the same call is the same agent's same id.
                 match self.worker_edits.iter_mut().find(|edit| edit.agent == agent && edit.call.id == call.id) {
                     Some(edit) => edit.call = call,
-                    None => self.worker_edits.push(WorkerEdit {
-                        agent,
-                        call,
-                        after_item: self.items.len(),
-                        held,
-                    }),
+                    None => self.worker_edits.push(WorkerEdit { agent, call, after_item: self.items.len(), held }),
                 }
                 applied.flock = true;
             }
@@ -2220,22 +2146,10 @@ impl AgentSession {
                             compacting.written = written;
                         }
                     }
-                    CompactionEvent::Done {
-                        before,
-                        after,
-                        kept_turns,
-                        summary,
-                    } => {
+                    CompactionEvent::Done { before, after, kept_turns, summary } => {
                         self.compacting = None;
                         let turns = self.user_turns().saturating_sub(kept_turns);
-                        self.compactions.push(Compaction {
-                            at: self.turn_start(turns),
-                            turns,
-                            before,
-                            after,
-                            kept_turns,
-                            summary,
-                        });
+                        self.compactions.push(Compaction { at: self.turn_start(turns), turns, before, after, kept_turns, summary });
                     }
                     CompactionEvent::Failed { error } => {
                         self.compacting = None;
@@ -2253,13 +2167,8 @@ impl AgentSession {
             }
             Event::Title(_) => {}
             Event::Rewound { user_index, text } => {
-                let ix = self
-                    .items
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, item)| matches!(item, Item::User { .. }))
-                    .nth(user_index)
-                    .map(|(ix, _)| ix);
+                let ix =
+                    self.items.iter().enumerate().filter(|(_, item)| matches!(item, Item::User { .. })).nth(user_index).map(|(ix, _)| ix);
                 if let Some(ix) = ix {
                     self.truncate_items(ix);
                 }
@@ -2292,15 +2201,14 @@ impl AgentSession {
                 self.turn_started = (!held && self.is_working()).then(Instant::now);
                 applied.status = true;
                 applied.activity = held;
-            },
+            }
             Event::Exited { code, error } => {
                 self.held = false;
                 self.session = None;
                 self.approvals.clear();
                 // Workers end with the lead: their transcripts stop running.
                 for agent in self.subagents.iter().filter(|agent| is_running(&agent.status)) {
-                    self.worker_inbox
-                        .push((agent.name.as_str().into(), Event::Exited { code: None, error: None }));
+                    self.worker_inbox.push((agent.name.as_str().into(), Event::Exited { code: None, error: None }));
                 }
                 self.turn_started = None;
                 self.compacting = None;
@@ -2388,8 +2296,7 @@ impl AgentSession {
             _ => self.turn_started = None,
         }
         // A turn ending (done, failed) or the agent asking is an activity.
-        applied.activity = (was_working && matches!(status, Status::Done | Status::Idle | Status::Failed(_)))
-            || status == Status::NeedsYou;
+        applied.activity = (was_working && matches!(status, Status::Done | Status::Idle | Status::Failed(_))) || status == Status::NeedsYou;
         self.status = status;
         applied.status = true;
         // The turn is over (or never started): what the loop did not say
@@ -2514,10 +2421,7 @@ impl ChangedFile {
             (true, Some(Some(first)), Some(Some(last))) if self.edits.len() > 1 => {
                 edits::line_counts(first.old_text.as_deref(), &last.new_text)
             }
-            _ => self
-                .edits
-                .iter()
-                .fold((0, 0), |(added, removed), edit| (added + edit.added, removed + edit.removed)),
+            _ => self.edits.iter().fold((0, 0), |(added, removed), edit| (added + edit.added, removed + edit.removed)),
         };
     }
 }
@@ -2607,20 +2511,13 @@ impl SessionWork {
 
     /// Forget everything but the revision, before deriving it again.
     fn clear(&mut self) {
-        *self = Self {
-            revision: self.revision + 1,
-            ..Self::default()
-        };
+        *self = Self { revision: self.revision + 1, ..Self::default() };
     }
 
     /// Take item `ix` (just added or replaced) into account.
     fn observe(&mut self, ix: usize, items: &[Item], time: SystemTime, cwd: &Path) {
         let row = match &items[ix] {
-            Item::User { text, .. } => Activity {
-                title: clip(text, MESSAGE_CHARS),
-                status: None,
-                time,
-            },
+            Item::User { text, .. } => Activity { title: clip(text, MESSAGE_CHARS), status: None, time },
             Item::Tool(call) => match self.observe_tool(ix, call, items, time, cwd) {
                 Some(row) => row,
                 None => return,
@@ -2652,18 +2549,12 @@ impl SessionWork {
             // Todo lists and thinking are no work on files.
             ToolKind::Think => return None,
         };
-        let path = call
-            .diff
-            .as_ref()
-            .map(|diff| diff.path.clone())
-            .or_else(|| call.locations.first().cloned());
+        let path = call.diff.as_ref().map(|diff| diff.path.clone()).or_else(|| call.locations.first().cloned());
         match kind {
             ActivityKind::Read => {
                 for location in &call.locations {
                     if !self.reads.iter().any(|read| read.path == *location) {
-                        self.reads.push(ReadFile {
-                            path: location.clone(),
-                        });
+                        self.reads.push(ReadFile { path: location.clone() });
                     }
                 }
             }
@@ -2674,11 +2565,7 @@ impl SessionWork {
             }
             _ => {}
         }
-        Some(Activity {
-            title: title_of(kind, call, path.as_deref(), cwd),
-            status: Some(call.status),
-            time,
-        })
+        Some(Activity { title: title_of(kind, call, path.as_deref(), cwd), status: Some(call.status), time })
     }
 
     /// Record edit `ix` of `path`.
@@ -2719,14 +2606,7 @@ impl SessionWork {
                 }
                 None => (0, 0, None),
             };
-            let edit = FileEdit {
-                item: ix,
-                fingerprint,
-                added,
-                removed,
-                line,
-                deleted,
-            };
+            let edit = FileEdit { item: ix, fingerprint, added, removed, line, deleted };
             match edit_ix {
                 Some(edit_ix) => file.edits[edit_ix] = edit,
                 None => {
@@ -2738,21 +2618,14 @@ impl SessionWork {
             file.aggregate(items);
             self.revision += 1;
             file.revision = self.revision;
-            self.totals = self
-                .files
-                .iter()
-                .fold((0, 0), |(added, removed), file| (added + file.added, removed + file.removed));
+            self.totals = self.files.iter().fold((0, 0), |(added, removed), file| (added + file.added, removed + file.removed));
         }
         let line = self.files[file_ix].edits.iter().find(|edit| edit.item == ix).and_then(|edit| edit.line);
 
         match call.status {
             ToolStatus::Running | ToolStatus::Done => {
                 if self.current.as_ref().is_none_or(|current| current.item <= ix) {
-                    self.current = Some(EditLocation {
-                        path: path.to_path_buf(),
-                        line,
-                        item: ix,
-                    });
+                    self.current = Some(EditLocation { path: path.to_path_buf(), line, item: ix });
                 }
             }
             ToolStatus::Pending => {}
@@ -2776,11 +2649,7 @@ impl SessionWork {
                 )
             })
             .max_by_key(|(_, edit)| edit.item)
-            .map(|(file, edit)| EditLocation {
-                path: file.path.clone(),
-                line: edit.line,
-                item: edit.item,
-            })
+            .map(|(file, edit)| EditLocation { path: file.path.clone(), line: edit.line, item: edit.item })
     }
 }
 
@@ -2821,10 +2690,7 @@ fn clip(text: &str, max: usize) -> SharedString {
 
 /// `path` relative to `cwd`, with `/` separators.
 fn display_path(path: &Path, cwd: &Path) -> String {
-    path.strip_prefix(cwd)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
+    path.strip_prefix(cwd).unwrap_or(path).to_string_lossy().replace('\\', "/")
 }
 
 /// An activity row's title.
@@ -2863,13 +2729,7 @@ pub(crate) mod tests {
     /// A blank session working in `cwd`.
     pub(crate) fn session_in(cwd: &str) -> AgentSession {
         AgentSession::blank(
-            AgentInfo {
-                name: "Test".into(),
-                description: "".into(),
-                version: None,
-                install: InstallState::Installed,
-                signed_in: None,
-            },
+            AgentInfo { name: "Test".into(), description: "".into(), version: None, install: InstallState::Installed, signed_in: None },
             PathBuf::from(cwd),
         )
     }
@@ -2913,10 +2773,7 @@ pub(crate) mod tests {
     }
 
     fn assistant(id: &str, text: &str) -> Item {
-        Item::Assistant {
-            id: id.into(),
-            text: text.into(),
-        }
+        Item::Assistant { id: id.into(), text: text.into() }
     }
 
     fn tool(id: &str, status: ToolStatus) -> Item {
@@ -2959,10 +2816,7 @@ pub(crate) mod tests {
 
         let events = apply(
             &mut session,
-            vec![
-                Event::TextDelta { id: "a".into(), delta: "lo".into() },
-                Event::TextDelta { id: "a".into(), delta: ", world".into() },
-            ],
+            vec![Event::TextDelta { id: "a".into(), delta: "lo".into() }, Event::TextDelta { id: "a".into(), delta: ", world".into() }],
         );
         assert_eq!(text_of(&session.items()[0]), "Hello, world");
         // Two deltas to one item are one change.
@@ -2972,13 +2826,8 @@ pub(crate) mod tests {
     #[test]
     fn deltas_to_an_item_added_in_the_same_batch_only_report_the_add() {
         let mut session = session();
-        let events = apply(
-            &mut session,
-            vec![
-                Event::ItemAdded(assistant("a", "a")),
-                Event::TextDelta { id: "a".into(), delta: "b".into() },
-            ],
-        );
+        let events =
+            apply(&mut session, vec![Event::ItemAdded(assistant("a", "a")), Event::TextDelta { id: "a".into(), delta: "b".into() }]);
         assert_eq!(text_of(&session.items()[0]), "ab");
         assert_eq!(events, vec![AgentSessionEvent::ItemsAdded(0..1)]);
     }
@@ -2994,10 +2843,7 @@ pub(crate) mod tests {
     #[test]
     fn updates_replace_items_by_id() {
         let mut session = session();
-        apply(
-            &mut session,
-            vec![Event::ItemAdded(assistant("a", "one")), Event::ItemAdded(tool("t", ToolStatus::Running))],
-        );
+        apply(&mut session, vec![Event::ItemAdded(assistant("a", "one")), Event::ItemAdded(tool("t", ToolStatus::Running))]);
         let events = apply(&mut session, vec![Event::ItemUpdated(assistant("a", "final"))]);
         assert_eq!(text_of(&session.items()[0]), "final");
         assert_eq!(session.items().len(), 2);
@@ -3008,13 +2854,8 @@ pub(crate) mod tests {
     fn a_replacement_after_deltas_reports_the_item_replaced() {
         let mut session = session();
         apply(&mut session, vec![Event::ItemAdded(assistant("a", "x"))]);
-        let events = apply(
-            &mut session,
-            vec![
-                Event::TextDelta { id: "a".into(), delta: "y".into() },
-                Event::ItemUpdated(assistant("a", "z")),
-            ],
-        );
+        let events =
+            apply(&mut session, vec![Event::TextDelta { id: "a".into(), delta: "y".into() }, Event::ItemUpdated(assistant("a", "z"))]);
         assert_eq!(events, vec![AgentSessionEvent::ItemChanged(0)]);
     }
 
@@ -3067,11 +2908,7 @@ pub(crate) mod tests {
             title: "Run cargo test?".into(),
             detail: None,
             tool: Some("t".into()),
-            options: vec![ApprovalOption {
-                id: "allow".into(),
-                label: "Allow".into(),
-                kind: ApprovalKind::AllowOnce,
-            }],
+            options: vec![ApprovalOption { id: "allow".into(), label: "Allow".into(), kind: ApprovalKind::AllowOnce }],
         };
         let events = apply(&mut session, vec![Event::ApprovalRequested(approval)]);
         assert!(events.contains(&AgentSessionEvent::Activity));
@@ -3089,7 +2926,14 @@ pub(crate) mod tests {
     fn a_wait_that_retries_by_itself_leaves_the_task_working() {
         let mut session = session();
         apply(&mut session, vec![Event::Status(Status::Working)]);
-        let approval = |id: &str| Approval { id: id.into(), request: None, title: "Rate limited".into(), detail: None, tool: None, options: Vec::new() };
+        let approval = |id: &str| Approval {
+            id: id.into(),
+            request: None,
+            title: "Rate limited".into(),
+            detail: None,
+            tool: None,
+            options: Vec::new(),
+        };
         apply(&mut session, vec![Event::ApprovalRequested(approval("Reverser-pause-wait-1"))]);
         assert!(!session.needs_you());
         assert_eq!(session.status(), &Status::Working);
@@ -3115,18 +2959,9 @@ pub(crate) mod tests {
     fn exiting_with_an_error_fails_with_a_notice() {
         let mut session = session();
         apply(&mut session, vec![Event::Status(Status::Working)]);
-        let events = apply(
-            &mut session,
-            vec![Event::Exited {
-                code: Some(1),
-                error: None,
-            }],
-        );
+        let events = apply(&mut session, vec![Event::Exited { code: Some(1), error: None }]);
         assert_eq!(session.status(), &Status::Failed("exited with code 1".into()));
-        assert!(matches!(
-            session.items().last(),
-            Some(Item::Notice { level: ItemNoticeLevel::Error, .. })
-        ));
+        assert!(matches!(session.items().last(), Some(Item::Notice { level: ItemNoticeLevel::Error, .. })));
         assert!(events.contains(&AgentSessionEvent::Activity));
         assert!(!session.is_live());
     }
@@ -3151,11 +2986,7 @@ pub(crate) mod tests {
     }
 
     fn user(id: &str, text: &str) -> Item {
-        Item::User {
-            id: id.into(),
-            text: text.into(),
-            attachments: Vec::new(),
-        }
+        Item::User { id: id.into(), text: text.into(), attachments: Vec::new() }
     }
 
     /// A session wired to a fake backend: the commands it sends come out
@@ -3278,11 +3109,7 @@ pub(crate) mod tests {
     #[test]
     fn an_interrupted_session_waits_for_one_resume() {
         let (mut session, sent) = live_session();
-        let workers = vec![
-            worker("W1", Status::Interrupted),
-            worker("W2", Status::Interrupted),
-            worker("Old", Status::Done),
-        ];
+        let workers = vec![worker("W1", Status::Interrupted), worker("W2", Status::Interrupted), worker("Old", Status::Done)];
         deliver(&mut session, vec![Event::Subagents(workers), Event::Status(Status::Interrupted)]);
         // Off (the default): nothing goes on until the user says so.
         assert!(sent_texts(&sent).is_empty());
@@ -3430,9 +3257,9 @@ pub(crate) mod tests {
         let emitted = deliver(&mut second, vec![Event::Status(Status::Interrupted)]);
         assert!(sent_texts(&sent).is_empty(), "not resumed by itself again");
         assert!(second.interruption().is_some(), "Resume is offered");
-        let said = second.items().iter().any(|item| {
-            matches!(item, Item::Notice { level: ItemNoticeLevel::Warning, text, .. } if text.starts_with("Not resumed by itself"))
-        });
+        let said = second.items().iter().any(
+            |item| matches!(item, Item::Notice { level: ItemNoticeLevel::Warning, text, .. } if text.starts_with("Not resumed by itself")),
+        );
         assert!(said, "the chat says why: {:?}", second.items());
         assert!(emitted.iter().any(|event| matches!(event, AgentSessionEvent::ItemsAdded(_))));
         // The user resumes it, and this time its turn ends.
@@ -3509,12 +3336,16 @@ pub(crate) mod tests {
         assert!(session.steer_waits_for_tool());
 
         // The call's output, another call starting: both still wait.
-        let events = deliver(&mut session, vec![Event::ItemUpdated(tool("t1", ToolStatus::Running)), Event::ItemAdded(tool("t2", ToolStatus::Done))]);
+        let events = deliver(
+            &mut session,
+            vec![Event::ItemUpdated(tool("t1", ToolStatus::Running)), Event::ItemAdded(tool("t2", ToolStatus::Done))],
+        );
         assert!(!events.contains(&AgentSessionEvent::QueueChanged));
         assert_eq!(deliveries(&session).len(), 2);
 
         // The call ends and the loop takes the first steer: its echo.
-        let events = deliver(&mut session, vec![Event::ItemUpdated(tool("t1", ToolStatus::Done)), Event::ItemAdded(user("u2", "use pnpm"))]);
+        let events =
+            deliver(&mut session, vec![Event::ItemUpdated(tool("t1", ToolStatus::Done)), Event::ItemAdded(user("u2", "use pnpm"))]);
         assert!(events.contains(&AgentSessionEvent::QueueChanged));
         assert_eq!(deliveries(&session), [("use pnpm", Delivery::Delivered), ("and skip the tests", Delivery::Steering)]);
         assert!(!session.steer_waits_for_tool());
@@ -3830,12 +3661,7 @@ pub(crate) mod tests {
 
         deliver(
             &mut session,
-            vec![Event::Compaction(CompactionEvent::Done {
-                before: 812_000,
-                after: 41_000,
-                kept_turns: 1,
-                summary: "## Goal\nx".into(),
-            })],
+            vec![Event::Compaction(CompactionEvent::Done { before: 812_000, after: 41_000, kept_turns: 1, summary: "## Goal\nx".into() })],
         );
         assert!(session.compacting().is_none());
         let [compaction] = session.compactions() else { panic!("one compaction") };
@@ -3993,10 +3819,7 @@ pub(crate) mod tests {
         let grouped = lead.take_worker_events();
         let names: Vec<&str> = grouped.iter().map(|(name, _)| &**name).collect();
         assert_eq!(names, ["Csv", "Json"]);
-        assert!(matches!(
-            grouped[0].1.as_slice(),
-            [Event::ItemAdded(_), Event::TextDelta { .. }]
-        ));
+        assert!(matches!(grouped[0].1.as_slice(), [Event::ItemAdded(_), Event::TextDelta { .. }]));
         assert!(matches!(
             grouped[1].1.as_slice(),
             [Event::Status(Status::Working), Event::ItemUpdated(Item::Tool(tool))] if *tool == call
@@ -4027,10 +3850,7 @@ pub(crate) mod tests {
         assert_eq!(events[0], AgentSessionEvent::TextAppended(1));
         assert!(events.contains(&AgentSessionEvent::ItemsAdded(2..3)));
 
-        let events = apply(
-            &mut worker,
-            vec![Event::ItemUpdated(edit("e", ToolStatus::Done, Some("a\n"), "c\n"))],
-        );
+        let events = apply(&mut worker, vec![Event::ItemUpdated(edit("e", ToolStatus::Done, Some("a\n"), "c\n"))]);
         assert_eq!(events[0], AgentSessionEvent::ItemChanged(2));
         assert_eq!(worker.work().files().len(), 1, "its edits are its own work");
 
@@ -4040,11 +3860,7 @@ pub(crate) mod tests {
             title: "Run cargo test?".into(),
             detail: None,
             tool: Some("e".into()),
-            options: vec![ApprovalOption {
-                id: "allow".into(),
-                label: "Approve".into(),
-                kind: ApprovalKind::AllowOnce,
-            }],
+            options: vec![ApprovalOption { id: "allow".into(), label: "Approve".into(), kind: ApprovalKind::AllowOnce }],
         };
         apply(&mut worker, vec![Event::ApprovalRequested(approval)]);
         assert!(worker.needs_you());
@@ -4061,10 +3877,7 @@ pub(crate) mod tests {
         let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
         worker.prepend_items(vec![(user("dove-user-0", "task"), at), (assistant("dove-assistant-1", "before"), at)]);
         let events = std::mem::take(&mut worker.outbox);
-        assert_eq!(
-            events,
-            vec![AgentSessionEvent::ItemsRemoved(0..1), AgentSessionEvent::ItemsAdded(0..3)]
-        );
+        assert_eq!(events, vec![AgentSessionEvent::ItemsRemoved(0..1), AgentSessionEvent::ItemsAdded(0..3)]);
         assert_eq!(worker.item_index("live"), Some(2));
         assert_eq!(text_of(&worker.items()[0]), "task");
         // Deltas still find the live item.
@@ -4153,10 +3966,7 @@ pub(crate) mod tests {
         // An echo alias into the range that goes.
         session.index.insert("backend-u2".into(), 2);
 
-        let events = apply(
-            &mut session,
-            vec![Event::Rewound { user_index: 1, text: "now the tests".into() }],
-        );
+        let events = apply(&mut session, vec![Event::Rewound { user_index: 1, text: "now the tests".into() }]);
         assert_eq!(events, vec![AgentSessionEvent::ItemsRemoved(2..5)]);
         assert_eq!(session.items(), &[user("u1", "fix the gutter"), assistant("a1", "done")]);
         assert_eq!(session.item_index("u2"), None);
@@ -4177,27 +3987,17 @@ pub(crate) mod tests {
     #[test]
     fn a_rewind_and_new_items_in_one_batch() {
         let mut session = session();
-        apply(
-            &mut session,
-            vec![Event::ItemAdded(user("u1", "one")), Event::ItemAdded(assistant("a1", "x"))],
-        );
+        apply(&mut session, vec![Event::ItemAdded(user("u1", "one")), Event::ItemAdded(assistant("a1", "x"))]);
         let events = apply(
             &mut session,
             vec![
                 Event::TextDelta { id: "a1".into(), delta: "y".into() },
                 Event::Rewound { user_index: 0, text: "one".into() },
-                Event::ItemAdded(Item::Notice {
-                    id: "n".into(),
-                    level: ItemNoticeLevel::Info,
-                    text: "rewound".into(),
-                }),
+                Event::ItemAdded(Item::Notice { id: "n".into(), level: ItemNoticeLevel::Info, text: "rewound".into() }),
             ],
         );
         // The change to a removed item is not reported.
-        assert_eq!(
-            events,
-            vec![AgentSessionEvent::ItemsRemoved(0..2), AgentSessionEvent::ItemsAdded(0..1)]
-        );
+        assert_eq!(events, vec![AgentSessionEvent::ItemsRemoved(0..2), AgentSessionEvent::ItemsAdded(0..1)]);
         assert_eq!(session.items().len(), 1);
         assert_eq!(session.item_index("n"), Some(0));
     }
@@ -4220,11 +4020,7 @@ pub(crate) mod tests {
             status,
             output: String::new(),
             locations: vec![PathBuf::from("./src/queue.rs")],
-            diff: Some(Diff {
-                path: PathBuf::from("./src/queue.rs"),
-                old_text: old.map(str::to_owned),
-                new_text: new.into(),
-            }),
+            diff: Some(Diff { path: PathBuf::from("./src/queue.rs"), old_text: old.map(str::to_owned), new_text: new.into() }),
             duration: None,
             card: None,
             input: None,
@@ -4252,17 +4048,11 @@ pub(crate) mod tests {
 
         // A status change alone keeps the counts and the revision of the file.
         let revision = work.files()[0].revision;
-        apply(
-            &mut session,
-            vec![Event::ItemUpdated(edit("e2", ToolStatus::Done, Some("a\nB\nc\n"), "a\nB\nc\nd\n"))],
-        );
+        apply(&mut session, vec![Event::ItemUpdated(edit("e2", ToolStatus::Done, Some("a\nB\nc\n"), "a\nB\nc\nd\n"))]);
         assert_eq!(session.work().files()[0].revision, revision);
 
         // A failed latest edit hands the caret back to the one before.
-        apply(
-            &mut session,
-            vec![Event::ItemUpdated(edit("e2", ToolStatus::Failed, Some("a\nB\nc\n"), "a\nB\nc\nd\n"))],
-        );
+        apply(&mut session, vec![Event::ItemUpdated(edit("e2", ToolStatus::Failed, Some("a\nB\nc\n"), "a\nB\nc\nd\n"))]);
         assert_eq!(session.work().current().map(|current| current.item), Some(0));
     }
 

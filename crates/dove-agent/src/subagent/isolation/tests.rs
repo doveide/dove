@@ -131,14 +131,18 @@ fn the_leads_toolchain_goes_with_a_worker_whose_copy_would_run_another() {
     let worker = Isolation::create(&lead, &s.worktrees(), "Worker1").unwrap();
     let toolchain = |env: Vec<(String, String)>| env.into_iter().find(|(name, _)| name == "RUSTUP_TOOLCHAIN").map(|(_, value)| value);
     // `rustup override set` for the lead's directory: the copy lies outside it.
-    let overridden = |dir: &Path| Some(if dir == lead { "1.80-x86_64-pc-windows-msvc" } else { "stable-x86_64-pc-windows-msvc" }.to_owned());
+    let overridden =
+        |dir: &Path| Some(if dir == lead { "1.80-x86_64-pc-windows-msvc" } else { "stable-x86_64-pc-windows-msvc" }.to_owned());
     assert_eq!(toolchain(worker.env_with(overridden)).as_deref(), Some("1.80-x86_64-pc-windows-msvc"));
     // The copy runs the lead's by itself (a `rust-toolchain` file inside the
     // tree, the default), or there is no rustup: nothing is pinned.
     assert_eq!(toolchain(worker.env_with(|_| Some("stable-x86_64-pc-windows-msvc".to_owned()))), None);
     assert_eq!(toolchain(worker.env_with(|_| None)), None);
     // rustup's answer is the name, then why.
-    assert_eq!(toolchain_name("1.80-x86_64-pc-windows-msvc (directory override for 'C:\\code\\dove')\n"), Some("1.80-x86_64-pc-windows-msvc"));
+    assert_eq!(
+        toolchain_name("1.80-x86_64-pc-windows-msvc (directory override for 'C:\\code\\dove')\n"),
+        Some("1.80-x86_64-pc-windows-msvc")
+    );
     assert_eq!(toolchain_name("/opt/my rust/stage1 (overridden by '/code/rust-toolchain.toml')\n"), Some("/opt/my rust/stage1"));
     assert_eq!(toolchain_name(""), None);
 }
@@ -358,7 +362,8 @@ fn paths_map_between_the_copy_and_the_tree() {
         short.args_to_copy(json!("C:\\Users\\RUNNER~1\\dove\\a.rs and C:/Users/runneradmin/dove/b.rs")),
         json!("C:\\agent\\worktrees\\s\\W1\\a.rs and C:/agent/worktrees/s/W1/b.rs")
     );
-    let nested = PathMap { main: PathBuf::from("/private/var/t/dove"), given: Some(PathBuf::from("/var/t/dove")), copy: PathBuf::from("/a/W1") };
+    let nested =
+        PathMap { main: PathBuf::from("/private/var/t/dove"), given: Some(PathBuf::from("/var/t/dove")), copy: PathBuf::from("/a/W1") };
     assert_eq!(nested.args_to_copy(json!("/private/var/t/dove/x /var/t/dove/y")), json!("/a/W1/x /a/W1/y"));
 }
 
@@ -542,7 +547,14 @@ fn a_stopped_worker_with_only_new_files_saves_them_and_they_apply() {
     assert!(!s.worktrees().join("Worker1").exists());
 
     let saved = saved_changes(&agent_dir, "session-1");
-    assert_eq!(saved, vec![SavedChange { worker: "Worker1".into(), patch: patch.clone(), files: vec!["src/tt.rs".into(), "tests/transposition.rs".into()] }]);
+    assert_eq!(
+        saved,
+        vec![SavedChange {
+            worker: "Worker1".into(),
+            patch: patch.clone(),
+            files: vec!["src/tt.rs".into(), "tests/transposition.rs".into()]
+        }]
+    );
     // From a folder inside the project, the patch applies at its root.
     fs::create_dir_all(s.project().join("src")).unwrap();
     let files = apply_saved(&agent_dir, "session-1", "Worker1", &s.project().join("src")).unwrap();

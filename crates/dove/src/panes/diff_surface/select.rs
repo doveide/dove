@@ -244,7 +244,8 @@ mod tests {
     /// replaced.
     fn edited(count: usize, changed: &[usize]) -> (String, String) {
         let old = (0..count).map(|line| format!("line {line}\n")).collect();
-        let new = (0..count).map(|line| if changed.contains(&line) { format!("changed {line}\n") } else { format!("line {line}\n") }).collect();
+        let new =
+            (0..count).map(|line| if changed.contains(&line) { format!("changed {line}\n") } else { format!("line {line}\n") }).collect();
         (old, new)
     }
 
@@ -330,22 +331,13 @@ mod tests {
         let point = |row, offset| TextPoint { row, offset };
         // Unified: rows are fn, -one, +two, +three, }.
         assert_eq!(text_between(&diff, old, new, Mode::Unified, Side::New, point(0, 3), point(0, 4)), "a");
-        assert_eq!(
-            text_between(&diff, old, new, Mode::Unified, Side::New, point(1, 4), point(3, 9)),
-            "one();\n    two();\n    three"
-        );
+        assert_eq!(text_between(&diff, old, new, Mode::Unified, Side::New, point(1, 4), point(3, 9)), "one();\n    two();\n    three");
         // Backwards is the same text.
-        assert_eq!(
-            text_between(&diff, old, new, Mode::Unified, Side::New, point(3, 9), point(1, 4)),
-            "one();\n    two();\n    three"
-        );
+        assert_eq!(text_between(&diff, old, new, Mode::Unified, Side::New, point(3, 9), point(1, 4)), "one();\n    two();\n    three");
         // Split: one side only; the filler opposite `three` adds nothing.
         assert_eq!(diff.side_row_count(), 4);
         assert_eq!(text_between(&diff, old, new, Mode::Split, Side::Old, point(0, 0), point(3, 1)), "fn a() {\n    one();\n}");
-        assert_eq!(
-            text_between(&diff, old, new, Mode::Split, Side::New, point(1, 4), point(2, 11)),
-            "two();\n    three()"
-        );
+        assert_eq!(text_between(&diff, old, new, Mode::Split, Side::New, point(1, 4), point(2, 11)), "two();\n    three()");
         // An offset past the line, or inside a character, is clamped.
         let accented = Diff::new("é\n", "é\n", &DiffOptions::default());
         assert_eq!(text_between(&accented, "é\n", "é\n", Mode::Unified, Side::New, point(0, 1), point(0, 99)), "é");

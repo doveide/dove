@@ -58,12 +58,7 @@ impl Dashboard {
                 this.in_project(Box::new(ShowAgents), window, cx);
             }
         })];
-        Self {
-            shell,
-            focus_handle: cx.focus_handle(),
-            agent_stack,
-            _subscriptions: subscriptions,
-        }
+        Self { shell, focus_handle: cx.focus_handle(), agent_stack, _subscriptions: subscriptions }
     }
 
     /// Go back to the shown project and run `action` there.
@@ -114,13 +109,25 @@ fn in_project(
 }
 
 /// Switch to the project at `root` and open `session`'s block there.
-fn open_session(shell: &WeakEntity<ProjectShell>, root: PathBuf, session: Entity<crate::agents::AgentSession>, window: &mut Window, cx: &mut App) {
+fn open_session(
+    shell: &WeakEntity<ProjectShell>,
+    root: PathBuf,
+    session: Entity<crate::agents::AgentSession>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     in_project(shell, root, window, cx, move |workspace, window, cx| workspace.open_session(session, window, cx));
 }
 
 /// Switch to the project at `root` and show `session`'s change in its
 /// Changes view, where it is reviewed.
-fn review_session(shell: &WeakEntity<ProjectShell>, root: PathBuf, session: Entity<crate::agents::AgentSession>, window: &mut Window, cx: &mut App) {
+fn review_session(
+    shell: &WeakEntity<ProjectShell>,
+    root: PathBuf,
+    session: Entity<crate::agents::AgentSession>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     in_project(shell, root, window, cx, move |workspace, window, cx| {
         workspace.open_agent_changes(session, crate::changes::Who::Everyone, crate::changes::Span::Session, window, cx)
     });
@@ -210,14 +217,7 @@ impl Render for Dashboard {
             .w_full()
             .h(px(44.))
             .gap(px(10.))
-            .child(
-                div()
-                    .text_size(px(20.))
-                    .line_height(px(24.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.text)
-                    .child("Projects"),
-            )
+            .child(div().text_size(px(20.)).line_height(px(24.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Projects"))
             .child(div().text_size(px(12.5)).text_color(t.text_secondary).child(summary))
             .child(div().flex_1())
             .child(segmented(view, &view_shell, &t))
@@ -245,10 +245,7 @@ impl Render for Dashboard {
             .font_family(t.ui_font.clone())
             .line_height(relative(1.21))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                let sheet_open = this
-                    .shell
-                    .upgrade()
-                    .is_some_and(|shell| shell.read(cx).picker_shown(cx));
+                let sheet_open = this.shell.upgrade().is_some_and(|shell| shell.read(cx).picker_shown(cx));
                 if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() && !sheet_open {
                     let shell = this.shell.clone();
                     window.defer(cx, move |window, cx| {
@@ -257,34 +254,22 @@ impl Render for Dashboard {
                 }
             }))
             .child(
-                v_flex()
-                    .size_full()
-                    .child(strip)
-                    .child(
-                        v_flex()
-                            .id("dove-dashboard-body")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .px(px(GUTTER))
-                            .pt(px(12.))
-                            .pb(bar_top + px(GUTTER))
-                            .gap(px(16.))
-                            .child(header)
-                            .child(body),
-                    ),
+                v_flex().size_full().child(strip).child(
+                    v_flex()
+                        .id("dove-dashboard-body")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .px(px(GUTTER))
+                        .pt(px(12.))
+                        .pb(bar_top + px(GUTTER))
+                        .gap(px(16.))
+                        .child(header)
+                        .child(body),
+                ),
             )
             .children(under_bar)
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom(t.dock_bar_bottom)
-                    .flex()
-                    .justify_center()
-                    .child(bar),
-            )
+            .child(div().absolute().left_0().right_0().bottom(t.dock_bar_bottom).flex().justify_center().child(bar))
             .children(over_bar)
             .into_any_element()
     }
@@ -307,30 +292,24 @@ fn header_summary(statuses: &[ProjectStatus]) -> String {
 }
 
 fn segmented(view: DashboardView, shell: &WeakEntity<ProjectShell>, t: &Tokens) -> impl IntoElement {
-    h_flex()
-        .flex_none()
-        .gap(px(2.))
-        .p(px(2.))
-        .rounded(px(8.))
-        .bg(t.well_bg)
-        .children(DashboardView::ALL.into_iter().map(|option| {
-            let active = option == view;
-            let shell = shell.clone();
-            div()
-                .id(("dove-dashboard-view", option as usize))
-                .px(px(10.))
-                .py(px(3.))
-                .rounded(px(6.))
-                .text_size(px(12.))
-                .line_height(px(15.))
-                .text_color(if active { t.text } else { t.text_muted })
-                .when(active, |el| el.bg(t.raised_bg))
-                .when(!active, |el| el.cursor_pointer().hover(|style| style.text_color(t.text_secondary)))
-                .on_click(move |_, _, cx| {
-                    let _ = shell.update(cx, |shell, cx| shell.set_view(option, cx));
-                })
-                .child(option.label())
-        }))
+    h_flex().flex_none().gap(px(2.)).p(px(2.)).rounded(px(8.)).bg(t.well_bg).children(DashboardView::ALL.into_iter().map(|option| {
+        let active = option == view;
+        let shell = shell.clone();
+        div()
+            .id(("dove-dashboard-view", option as usize))
+            .px(px(10.))
+            .py(px(3.))
+            .rounded(px(6.))
+            .text_size(px(12.))
+            .line_height(px(15.))
+            .text_color(if active { t.text } else { t.text_muted })
+            .when(active, |el| el.bg(t.raised_bg))
+            .when(!active, |el| el.cursor_pointer().hover(|style| style.text_color(t.text_secondary)))
+            .on_click(move |_, _, cx| {
+                let _ = shell.update(cx, |shell, cx| shell.set_view(option, cx));
+            })
+            .child(option.label())
+    }))
 }
 
 /// Which statuses get a card: something needs you or runs or finished, or
@@ -371,11 +350,7 @@ fn live(statuses: &Rc<[ProjectStatus]>, shown_ix: usize, width: f32, shell: &Wea
     }
     // The idle projects take the rest of the last row, or a row of their own.
     let free = columns - in_row;
-    let idle_width = if in_row > 0 && free > 0 {
-        free as f32 * card_width + (free - 1) as f32 * GUTTER
-    } else {
-        width
-    };
+    let idle_width = if in_row > 0 && free > 0 { free as f32 * card_width + (free - 1) as f32 * GUTTER } else { width };
     let idle_block = idle_section(statuses, &idle, idle_width, shell, t);
     if in_row > 0 && free > 0 {
         row = row.child(idle_block);
@@ -394,13 +369,7 @@ fn idle_section(statuses: &[ProjectStatus], idle: &[usize], width: f32, shell: &
     let tile_width = (width - IDLE_GAP * (per_row - 1) as f32) / per_row as f32;
     let mut section = v_flex().flex_none().w(px(width)).gap(px(8.));
     if !idle.is_empty() {
-        section = section.child(
-            div()
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.text_muted)
-                .child("Idle"),
-        );
+        section = section.child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text_muted).child("Idle"));
         let mut grid = h_flex().w_full().flex_wrap().gap(px(IDLE_GAP));
         for ix in idle {
             grid = grid.child(idle_tile(&statuses[*ix], tile_width, shell, t));
@@ -422,12 +391,7 @@ fn idle_section(statuses: &[ProjectStatus], idle: &[usize], width: f32, shell: &
             .hover(|style| style.bg(t.hover_bg))
             .on_click(|_, window, cx| window.dispatch_action(Box::new(ProjectSwitcher), cx))
             .child(Icon::new(IconName::Plus).size(px(14.)).text_color(t.text_secondary))
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .text_color(t.text_secondary)
-                    .child("Open or clone a project"),
-            ),
+            .child(div().text_size(px(12.5)).text_color(t.text_secondary).child("Open or clone a project")),
     )
 }
 
@@ -453,21 +417,8 @@ fn idle_tile(status: &ProjectStatus, width: f32, shell: &WeakEntity<ProjectShell
             v_flex()
                 .min_w_0()
                 .gap(px(1.))
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.text)
-                        .child(status.name.clone()),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(11.5))
-                        .text_color(t.text_muted)
-                        .child(idle_detail(status)),
-                ),
+                .child(div().truncate().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(status.name.clone()))
+                .child(div().truncate().text_size(px(11.5)).text_color(t.text_muted).child(idle_detail(status))),
         )
 }
 
@@ -482,15 +433,18 @@ fn idle_detail(status: &ProjectStatus) -> String {
 }
 
 /// A project's live card.
-fn card(status: &ProjectStatus, shown_ix: usize, width: f32, shell: &WeakEntity<ProjectShell>, t: &Tokens, cx: &App) -> impl IntoElement + use<> {
+fn card(
+    status: &ProjectStatus,
+    shown_ix: usize,
+    width: f32,
+    shell: &WeakEntity<ProjectShell>,
+    t: &Tokens,
+    cx: &App,
+) -> impl IntoElement + use<> {
     let shown = status.open == Some(shown_ix);
     let needs = status.agents.iter().find(|agent| agent.approval.is_some()).cloned();
     let (border, border_width, shadow) = if needs.is_some() {
-        (
-            t.warning,
-            1.5,
-            BoxShadow::new(px(0.), px(0.), t.warning.opacity(0.2)).blur_radius(px(20.)),
-        )
+        (t.warning, 1.5, BoxShadow::new(px(0.), px(0.), t.warning.opacity(0.2)).blur_radius(px(20.)))
     } else if shown {
         (t.accent.opacity(0.67), 1.5, t.nest_card_shadow.clone())
     } else {
@@ -528,10 +482,7 @@ fn card(status: &ProjectStatus, shown_ix: usize, width: f32, shell: &WeakEntity<
         );
     }
     if status.running == 0
-        && let Some(done) = status
-            .agents
-            .iter()
-            .find(|agent| agent.state == AgentState::Done && agent.changes.0 > 0)
+        && let Some(done) = status.agents.iter().find(|agent| agent.state == AgentState::Done && agent.changes.0 > 0)
     {
         card = card.child(done_block(status, done, shell, t));
     }
@@ -570,12 +521,7 @@ fn card(status: &ProjectStatus, shown_ix: usize, width: f32, shell: &WeakEntity<
         );
     }
     if status.agents.is_empty() && status.events.is_empty() {
-        card = card.child(
-            div()
-                .text_size(px(12.))
-                .text_color(t.text_muted)
-                .child("No agents here yet. Start one from the flight bar."),
-        );
+        card = card.child(div().text_size(px(12.)).text_color(t.text_muted).child("No agents here yet. Start one from the flight bar."));
     }
     card.child(div().flex_1()).child(card_footer(status, shown, shell, t))
 }
@@ -585,23 +531,11 @@ fn card_header(status: &ProjectStatus, shown: bool, t: &Tokens) -> Div {
     if let Some(name) = &status.branch {
         branch = branch
             .child(Icon::new(IconName::GitBranch).size(px(11.)).text_color(t.text_muted))
-            .child(
-                div()
-                    .truncate()
-                    .font_family(t.mono_font.clone())
-                    .text_size(px(11.))
-                    .text_color(t.text_muted)
-                    .child(name.clone()),
-            );
+            .child(div().truncate().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child(name.clone()));
     }
     if let Some(dirty) = status.dirty.filter(|dirty| *dirty > 0) {
         branch = branch.child(
-            div()
-                .flex_none()
-                .font_family(t.mono_font.clone())
-                .text_size(px(11.))
-                .text_color(t.git_modified)
-                .child(format!("±{dirty}")),
+            div().flex_none().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.git_modified).child(format!("±{dirty}")),
         );
     }
     if shown {
@@ -617,14 +551,7 @@ fn card_header(status: &ProjectStatus, shown: bool, t: &Tokens) -> Div {
                 .flex_1()
                 .min_w_0()
                 .gap(px(1.))
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.text)
-                        .child(status.name.clone()),
-                )
+                .child(div().truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(status.name.clone()))
                 .child(branch),
         )
         .when(status.cost > 0., |row| {
@@ -665,19 +592,17 @@ fn approval_block(status: &ProjectStatus, agent: &AgentRow, shell: &WeakEntity<P
     let (open_shell, root, session) = (shell.clone(), status.root.clone(), agent.session.clone());
     // Dark ink on the amber button in Dusk, as in the frame; light in Ivory.
     let on_warning = if t.dark { t.raised_bg } else { t.on_primary };
-    Some(v_flex()
-        .flex_none()
-        .w_full()
-        .gap(px(8.))
-        .px(px(12.))
-        .py(px(10.))
-        .rounded(px(10.))
-        .bg(t.warning.opacity(0.12))
-        .child(
-            h_flex()
-                .gap(px(8.))
-                .child(agent_logo(&agent.info, px(20.), t))
-                .child(
+    Some(
+        v_flex()
+            .flex_none()
+            .w_full()
+            .gap(px(8.))
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(10.))
+            .bg(t.warning.opacity(0.12))
+            .child(
+                h_flex().gap(px(8.)).child(agent_logo(&agent.info, px(20.), t)).child(
                     div()
                         .flex_1()
                         .min_w_0()
@@ -687,50 +612,47 @@ fn approval_block(status: &ProjectStatus, agent: &AgentRow, shell: &WeakEntity<P
                         .text_color(t.text)
                         .child(approval.title.clone()),
                 ),
-        )
-        .when_some(approval.detail.clone(), |block, detail| {
-            block.child(
-                div()
-                    .truncate()
-                    .font_family(t.mono_font.clone())
-                    .text_size(px(11.))
-                    .text_color(t.text_secondary)
-                    .child(detail.lines().next().unwrap_or_default().to_string()),
             )
-        })
-        .child(
-            h_flex()
-                .w_full()
-                .gap(px(6.))
-                .when(
-                    avatar::offers(agent, ApprovalKind::RejectOnce) || avatar::offers(agent, ApprovalKind::RejectAlways),
-                    |row| {
+            .when_some(approval.detail.clone(), |block, detail| {
+                block.child(
+                    div()
+                        .truncate()
+                        .font_family(t.mono_font.clone())
+                        .text_size(px(11.))
+                        .text_color(t.text_secondary)
+                        .child(detail.lines().next().unwrap_or_default().to_string()),
+                )
+            })
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(6.))
+                    .when(avatar::offers(agent, ApprovalKind::RejectOnce) || avatar::offers(agent, ApprovalKind::RejectAlways), |row| {
                         row.child(avatar::button("dove-dashboard-deny", "Deny", t.raised_bg, t.text, None, false, t).on_click(
                             move |_, _, cx| {
                                 cx.stop_propagation();
                                 avatar::respond(&deny, ApprovalKind::RejectOnce, cx);
                             },
                         ))
-                    },
-                )
-                .child(avatar::button("dove-dashboard-open", "Open", t.raised_bg, t.text, None, false, t).on_click(
-                    move |_, window, cx| {
-                        cx.stop_propagation();
-                        open_session(&open_shell, root.clone(), session.clone(), window, cx);
-                    },
-                ))
-                .child(div().flex_1())
-                .when(avatar::offers(agent, ApprovalKind::AllowOnce), |row| {
-                    row.child(avatar::button("dove-dashboard-allow", "Allow once", t.warning, on_warning, None, true, t).on_click(
-                        move |_, _, cx| {
+                    })
+                    .child(avatar::button("dove-dashboard-open", "Open", t.raised_bg, t.text, None, false, t).on_click(
+                        move |_, window, cx| {
                             cx.stop_propagation();
-                            avatar::respond(&allow, ApprovalKind::AllowOnce, cx);
+                            open_session(&open_shell, root.clone(), session.clone(), window, cx);
                         },
                     ))
-                }),
-        ))
+                    .child(div().flex_1())
+                    .when(avatar::offers(agent, ApprovalKind::AllowOnce), |row| {
+                        row.child(avatar::button("dove-dashboard-allow", "Allow once", t.warning, on_warning, None, true, t).on_click(
+                            move |_, _, cx| {
+                                cx.stop_propagation();
+                                avatar::respond(&allow, ApprovalKind::AllowOnce, cx);
+                            },
+                        ))
+                    }),
+            ),
+    )
 }
-
 
 fn progress_row(agent: &AgentRow, t: &Tokens) -> Div {
     let color = avatar::state_color(agent.state, t);
@@ -751,17 +673,12 @@ fn progress_row(agent: &AgentRow, t: &Tokens) -> Div {
         )
         .child(div().flex_1().child(progress_bar(agent.progress.unwrap_or(0.), color, 240., t).w_full()))
         .child(
-            div()
-                .flex_none()
-                .w(px(32.))
-                .text_right()
-                .font_family(t.mono_font.clone())
-                .text_size(px(11.))
-                .text_color(t.text_muted)
-                .child(match agent.progress {
+            div().flex_none().w(px(32.)).text_right().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child(
+                match agent.progress {
                     Some(progress) => format!("{}%", (progress * 100.).round() as u32),
                     None => "…".into(),
-                }),
+                },
+            ),
         )
 }
 
@@ -777,38 +694,25 @@ fn done_block(status: &ProjectStatus, agent: &AgentRow, shell: &WeakEntity<Proje
         .rounded(px(10.))
         .bg(t.well_bg)
         .child(
-            h_flex()
-                .gap(px(10.))
-                .child(Icon::new(IconName::CircleCheck).size(px(16.)).text_color(t.git_added))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(2.))
-                        .child(div().truncate().text_size(px(12.5)).text_color(t.text).child(agent.name.clone()))
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(11.5))
-                                .text_color(t.text_muted)
-                                .child(format!(
-                                    "{} · +{added} −{removed} in {files} {} · ready to review",
-                                    agent.info.name,
-                                    if files == 1 { "file" } else { "files" }
-                                )),
-                        ),
-                ),
-        )
-        .child(
-            h_flex().w_full().child(div().flex_1()).child(
-                avatar::button("dove-dashboard-review", "Review diff", t.raised_bg, t.text, None, false, t).on_click(
-                    move |_, window, cx| {
-                        cx.stop_propagation();
-                        review_session(&shell, root.clone(), session.clone(), window, cx);
-                    },
-                ),
+            h_flex().gap(px(10.)).child(Icon::new(IconName::CircleCheck).size(px(16.)).text_color(t.git_added)).child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(div().truncate().text_size(px(12.5)).text_color(t.text).child(agent.name.clone()))
+                    .child(div().truncate().text_size(px(11.5)).text_color(t.text_muted).child(format!(
+                        "{} · +{added} −{removed} in {files} {} · ready to review",
+                        agent.info.name,
+                        if files == 1 { "file" } else { "files" }
+                    ))),
             ),
         )
+        .child(h_flex().w_full().child(div().flex_1()).child(
+            avatar::button("dove-dashboard-review", "Review diff", t.raised_bg, t.text, None, false, t).on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                review_session(&shell, root.clone(), session.clone(), window, cx);
+            }),
+        ))
 }
 
 /// The build's or the tests' state, when this project has one.
@@ -824,34 +728,19 @@ fn build_line(status: &ProjectStatus, t: &Tokens) -> Option<Div> {
             (Some(true), _) => (IconName::CircleCheck, t.git_added, format!("{label} passed")),
             (Some(false), _) => (IconName::CircleX, t.danger, format!("{label} failed")),
         };
-        row = row.child(
-            h_flex()
-                .gap(px(6.))
-                .text_color(color)
-                .child(Icon::new(icon).size(px(13.)))
-                .child(text),
-        );
+        row = row.child(h_flex().gap(px(6.)).text_color(color).child(Icon::new(icon).size(px(13.))).child(text));
     }
     if let Some(tests) = status.tests.filter(|tests| tests.running || tests.failed > 0 || tests.watching) {
         any = true;
         let (color, text) = if tests.running {
-            let progress = tests
-                .progress
-                .map(|(done, total)| format!(" {done}/{total}"))
-                .unwrap_or_default();
+            let progress = tests.progress.map(|(done, total)| format!(" {done}/{total}")).unwrap_or_default();
             (t.accent, format!("tests running{progress}"))
         } else if tests.failed > 0 {
             (t.danger, format!("{} tests failed", tests.failed))
         } else {
             (t.text_secondary, "watching tests".into())
         };
-        row = row.child(
-            h_flex()
-                .gap(px(6.))
-                .text_color(color)
-                .child(Icon::new(IconName::FlaskConical).size(px(13.)))
-                .child(text),
-        );
+        row = row.child(h_flex().gap(px(6.)).text_color(color).child(Icon::new(IconName::FlaskConical).size(px(13.))).child(text));
     }
     any.then_some(row)
 }
@@ -869,32 +758,28 @@ fn card_footer(status: &ProjectStatus, shown: bool, shell: &WeakEntity<ProjectSh
         };
         div().text_size(px(11.5)).text_color(t.accent).child(text)
     } else {
-        div()
-            .text_size(px(11.5))
-            .text_color(t.text_muted)
-            .child(format!("{} today", format_cost(status.cost_today)))
+        div().text_size(px(11.5)).text_color(t.text_muted).child(format!("{} today", format_cost(status.cost_today)))
     };
     let root = status.root.clone();
     let shell = shell.clone();
-    h_flex()
-        .flex_none()
-        .w_full()
-        .child(left)
-        .child(div().flex_1())
-        .child(if shown {
-            div()
-                .text_size(px(11.5))
-                .text_color(t.accent)
-                .child("current")
-                .into_any_element()
-        } else {
-            avatar::button(SharedString::from(format!("dove-dashboard-go-{}", status.root.display())), "Open", t.raised_bg, t.text, None, false, t)
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    go(&shell, root.clone(), window, cx);
-                })
-                .into_any_element()
+    h_flex().flex_none().w_full().child(left).child(div().flex_1()).child(if shown {
+        div().text_size(px(11.5)).text_color(t.accent).child("current").into_any_element()
+    } else {
+        avatar::button(
+            SharedString::from(format!("dove-dashboard-go-{}", status.root.display())),
+            "Open",
+            t.raised_bg,
+            t.text,
+            None,
+            false,
+            t,
+        )
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            go(&shell, root.clone(), window, cx);
         })
+        .into_any_element()
+    })
 }
 
 /// Grid: every project as a compact card.
@@ -1040,11 +925,7 @@ fn list_view(statuses: &Rc<[ProjectStatus]>, shown_ix: usize, shell: &WeakEntity
 /// One line on a project: what needs you, what its agents do, else idle.
 fn line(status: &ProjectStatus) -> String {
     if let Some(agent) = status.agents.iter().find(|agent| agent.state == AgentState::NeedsYou) {
-        let ask = agent
-            .approval
-            .as_ref()
-            .map(|approval| approval.title.clone())
-            .unwrap_or_else(|| agent.activity.to_string());
+        let ask = agent.approval.as_ref().map(|approval| approval.title.clone()).unwrap_or_else(|| agent.activity.to_string());
         return format!("{} · {ask}", agent.info.name);
     }
     if let Some(agent) = status.agents.iter().find(|agent| agent.state == AgentState::Working) {
@@ -1065,14 +946,5 @@ pub(super) fn progress_bar(fraction: f32, color: Hsla, width: f32, t: &Tokens) -
         .h(px(4.))
         .rounded(px(2.))
         .bg(t.border)
-        .child(
-            div()
-                .absolute()
-                .left_0()
-                .top_0()
-                .h_full()
-                .w(px(width * fraction.clamp(0., 1.)))
-                .rounded(px(2.))
-                .bg(color),
-        )
+        .child(div().absolute().left_0().top_0().h_full().w(px(width * fraction.clamp(0., 1.))).rounded(px(2.)).bg(color))
 }

@@ -24,18 +24,18 @@
 //! `dove.db`) and reopens them when dove starts again, as soon as the agent
 //! can start.
 
-pub mod list;
 mod chat;
 pub(crate) mod first_chat;
 pub(crate) mod flow_pick;
+pub mod list;
 pub(crate) mod model_menu;
 mod new_task;
 mod no_model;
 mod plan;
 mod queued;
 mod steps;
-mod task_panel;
 mod symbol_picker;
+mod task_panel;
 mod task_view;
 
 use std::{path::PathBuf, sync::Arc};
@@ -44,19 +44,20 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon,
     dock::{BasePanel, Panel, PanelControl, PanelEvent, PanelState},
-    h_flex, v_flex,
+    h_flex,
     tooltip::ManagedTooltipExt as _,
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
+pub(crate) use self::task_view::{held_card, pretty_model};
 pub use self::{
     new_task::{NewTask, NewTaskEvent},
     task_panel::task_panel,
     task_view::{Host, TaskView, TaskViewEvent},
 };
-pub(crate) use self::task_view::{held_card, pretty_model};
 use crate::{
     agents::{AgentSession, AgentStore, AgentStoreEvent},
     kit::{Btn, Control as _, role_icon},
@@ -108,11 +109,7 @@ fn current(cx: &App) -> Option<Entity<AgentsPanel>> {
 fn with_panel(window: &mut Window, cx: &mut App, then: impl FnOnce(&mut AgentsPanel, &mut Window, &mut Context<AgentsPanel>) + 'static) {
     let Some(workspace) = cx.try_global::<PaneDeps>().map(|deps| deps.workspace.clone()) else { return };
     window.defer(cx, move |window, cx| {
-        let panel = workspace
-            .update(cx, |workspace, cx| workspace.reveal_agents_panel(window, cx))
-            .ok()
-            .flatten()
-            .or_else(|| current(cx));
+        let panel = workspace.update(cx, |workspace, cx| workspace.reveal_agents_panel(window, cx)).ok().flatten().or_else(|| current(cx));
         if let Some(panel) = panel {
             panel.update(cx, |panel, cx| then(panel, window, cx));
         }
@@ -502,10 +499,7 @@ impl AgentsPanel {
             saved.tasks.push(id.to_string());
             saved.chats.insert(id.to_string(), SavedChat { folder: Some(s.cwd().to_path_buf()) });
         }
-        saved.shown = self
-            .task
-            .as_ref()
-            .and_then(|view| view.read(cx).session().read(cx).session_id().map(|id| id.to_string()));
+        saved.shown = self.task.as_ref().and_then(|view| view.read(cx).session().read(cx).session_id().map(|id| id.to_string()));
         saved
     }
 
@@ -610,13 +604,7 @@ impl AgentsPanel {
 
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
-        let header = h_flex()
-            .flex_none()
-            .w_full()
-            .h(px(44.))
-            .gap(px(8.))
-            .border_b_1()
-            .border_color(t.veil(0x0f));
+        let header = h_flex().flex_none().w_full().h(px(44.)).gap(px(8.)).border_b_1().border_color(t.veil(0x0f));
         // Sliding over a narrow window's editor: New task is its + alone,
         // and the pin keeps the panel docked (`crate::narrow`).
         let pin = crate::narrow::agents_pin(&t, cx);
@@ -663,7 +651,11 @@ impl AgentsPanel {
                 // waits with nothing at work (cut off when dove closed).
                 let running = tasks::tasks_of(Some(self.deps.project.read(cx).root()), cx)
                     .iter()
-                    .filter(|task| matches!(task.column, tasks::Column::Working | tasks::Column::NeedsYou) && !task.agents.is_empty() && !list::waits_idle(task))
+                    .filter(|task| {
+                        matches!(task.column, tasks::Column::Working | tasks::Column::NeedsYou)
+                            && !task.agents.is_empty()
+                            && !list::waits_idle(task)
+                    })
                     .count();
                 (running, self.deps.project.read(cx).name())
             };
@@ -745,15 +737,7 @@ impl AgentsPanel {
                     .min_w_0()
                     .gap(px(6.))
                     .children(role.map(|role| role_icon(role, 13., &t)))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.text)
-                            .child(title),
-                    ),
+                    .child(div().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title)),
             )
             .when(role.is_some(), |this| this.child(div().flex_1()))
             .child(new_task)
@@ -811,10 +795,7 @@ impl Render for AgentsPanel {
             .relative()
             .size_full()
             .bg(t.chrome_bg)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_, _: &MouseDownEvent, _, cx| cx.set_global(Current(cx.weak_entity()))),
-            );
+            .on_mouse_down(MouseButton::Left, cx.listener(|_, _: &MouseDownEvent, _, cx| cx.set_global(Current(cx.weak_entity()))));
         // First run: nothing to run a task on yet.
         if self.task.is_none()
             && let Some(local) = tasks::no_model(cx)

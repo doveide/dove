@@ -261,7 +261,7 @@ impl Merged {
             ),
             Merged::Unmerged { patch: Some(patch) } => {
                 format!("Isolated: it didn't finish, so nothing was merged. Its changes are saved as {}.", patch.display())
-            },
+            }
             Merged::Unmerged { patch: None } => "Isolated: it didn't finish and changed no files.".to_owned(),
             Merged::Held { root, files, patch } => format!(
                 "Isolated: its changes to {} wait for the user's review and are not in your tree yet (the patch is {}).",
@@ -289,11 +289,11 @@ impl Isolation {
             Some(root) => {
                 let base = create_worktree(&root, &copy)?;
                 (root, Kind::Git { base })
-            },
+            }
             None => {
                 let base = create_copy(&cwd, &copy)?;
                 (cwd.clone(), Kind::Copy { base })
-            },
+            }
         };
         let inside = cwd.strip_prefix(&main).map(Path::to_path_buf).unwrap_or_default();
         let mut given_main = given;
@@ -330,8 +330,8 @@ impl Isolation {
                     isolation.record();
                     let _ = fs::remove_file(patch.with_extension("json"));
                     return Ok(isolation);
-                },
-                Ok(_) => {},
+                }
+                Ok(_) => {}
                 Err(error) => log::warn!("{} is unreadable: {error}", sidecar.display()),
             }
         }
@@ -359,7 +359,7 @@ impl Isolation {
         match self.kind {
             Kind::Git { .. } => {
                 git(&self.map.copy, &["apply", "--binary", "--whitespace=nowarn", &self.patch_path.to_string_lossy()]).map(|_| ())
-            },
+            }
             // Its patch is against the lead's tree as it was read then, for
             // a person: nothing applies it.
             Kind::Copy { .. } => Err("outside a git repository a saved change isn't applied again".to_owned()),
@@ -458,12 +458,12 @@ impl Isolation {
                 if let Err(error) = self.keep() {
                     log::warn!("can't describe the kept copy of {}: {error}", self.name);
                 }
-            },
-            Merged::Failed(_) => {},
+            }
+            Merged::Failed(_) => {}
             _ => {
                 let _ = fs::remove_file(&self.patch_path);
                 self.remove();
-            },
+            }
         }
         merged
     }
@@ -528,7 +528,7 @@ impl Isolation {
                     })
                     .collect();
                 Ok((changes, patch))
-            },
+            }
             Kind::Copy { base } => {
                 let now = hash_tree(copy)?;
                 let paths: BTreeSet<&String> = base.keys().chain(now.keys()).collect();
@@ -544,7 +544,7 @@ impl Isolation {
                     changes.push(Change { rel: rel.clone(), base: None, base_hash: base.get(rel).copied(), theirs });
                 }
                 Ok((changes, patch.into_bytes()))
-            },
+            }
         }
     }
 
@@ -563,14 +563,14 @@ impl Isolation {
         for change in changes {
             let ours = fs::read(root.join(&change.rel)).ok();
             match self.resolve(change, ours) {
-                Resolution::Keep => {},
+                Resolution::Keep => {}
                 Resolution::Take(content) => writes.push((change.rel.clone(), content)),
                 Resolution::Conflict(marked) => {
                     conflicts.push(change.rel.clone());
                     if let Some(marked) = marked {
                         writes.push((change.rel.clone(), Some(marked)));
                     }
-                },
+                }
             }
         }
         Plan { apply_patch: false, writes, conflicts }
@@ -717,14 +717,14 @@ pub fn held_merges(agent_dir: &Path, session: &str) -> Vec<HeldMerge> {
             Err(error) => {
                 log::warn!("{error}");
                 continue;
-            },
+            }
         };
         let (changes, patch) = match isolation.changes() {
             Ok(found) => found,
             Err(error) => {
                 log::warn!("reading {worker}'s held change: {error}");
                 continue;
-            },
+            }
         };
         if changes.is_empty() {
             continue;
@@ -733,9 +733,7 @@ pub fn held_merges(agent_dir: &Path, session: &str) -> Vec<HeldMerge> {
             log::warn!("can't refresh {worker}'s patch: {error}");
         }
         let text = String::from_utf8_lossy(&patch);
-        let count = |sign: char, header: &str| {
-            text.lines().filter(|line| line.starts_with(sign) && !line.starts_with(header)).count()
-        };
+        let count = |sign: char, header: &str| text.lines().filter(|line| line.starts_with(sign) && !line.starts_with(header)).count();
         held.push(HeldMerge {
             clean: isolation.plan(&changes).conflicts.is_empty(),
             added: count('+', "+++"),
@@ -768,12 +766,12 @@ pub fn merge_held(agent_dir: &Path, session: &str, worker: &str) -> Result<Vec<S
             let _ = fs::remove_file(&isolation.patch_path);
             isolation.remove();
             Ok(files)
-        },
+        }
         Merged::Nothing => {
             let _ = fs::remove_file(&isolation.patch_path);
             isolation.remove();
             Ok(Vec::new())
-        },
+        }
         Merged::Conflict { files, patch, .. } => Err(format!(
             "{worker}'s change conflicts with the tree in {}; nothing was merged (the patch is {}).",
             files.join(", "),
@@ -813,7 +811,9 @@ pub fn saved_changes(agent_dir: &Path, session: &str) -> Vec<SavedChange> {
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|extension| extension == "patch"))
-        .filter(|patch| !patch.with_extension("").exists() && !patch.with_extension("json").exists() && !patch.with_extension("live").exists())
+        .filter(|patch| {
+            !patch.with_extension("").exists() && !patch.with_extension("json").exists() && !patch.with_extension("live").exists()
+        })
         .collect();
     patches.sort();
     patches

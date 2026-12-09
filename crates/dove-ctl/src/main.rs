@@ -48,7 +48,7 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("dove-ctl: {error}");
             ExitCode::from(2)
-        },
+        }
     }
 }
 
@@ -59,14 +59,14 @@ fn run() -> Result<bool, String> {
         None | Some("-h" | "--help") => {
             println!("{USAGE}");
             return Ok(true);
-        },
+        }
         Some("list") => {
             for pid in servers()? {
                 println!("{pid}");
             }
             return Ok(true);
-        },
-        _ => {},
+        }
+        _ => {}
     }
     let target = match args.first() {
         Some(first) if first == "auto" || first.parse::<u32>().is_ok() => args.remove(0),
@@ -76,7 +76,7 @@ fn run() -> Result<bool, String> {
         Some(index) => {
             let path = args.get(index + 1).ok_or("--script needs a file")?;
             script_lines(path)?
-        },
+        }
         None => args,
     };
     if requests.is_empty() {
@@ -94,18 +94,14 @@ fn run() -> Result<bool, String> {
         let mut writer = &pipe;
         writeln!(writer, "{value}").map_err(|error| format!("can't send to dove {pid}: {error}"))?;
         let mut response = String::new();
-        let read = reader
-            .read_line(&mut response)
-            .map_err(|error| format!("can't read from dove {pid}: {error}"))?;
+        let read = reader.read_line(&mut response).map_err(|error| format!("can't read from dove {pid}: {error}"))?;
         if read == 0 {
             return Err(format!("dove {pid} closed the connection"));
         }
         let response = response.trim_end();
         println!("{response}");
-        let ok = serde_json::from_str::<Value>(response)
-            .ok()
-            .and_then(|response| response.get("ok").and_then(Value::as_bool))
-            .unwrap_or(false);
+        let ok =
+            serde_json::from_str::<Value>(response).ok().and_then(|response| response.get("ok").and_then(Value::as_bool)).unwrap_or(false);
         all_ok &= ok;
     }
     Ok(all_ok)
@@ -118,12 +114,7 @@ fn script_lines(path: &str) -> Result<Vec<String>, String> {
     } else {
         std::fs::read_to_string(path).map_err(|error| format!("can't read {path}: {error}"))?
     };
-    Ok(text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(str::to_owned)
-        .collect())
+    Ok(text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')).map(str::to_owned).collect())
 }
 
 /// The pids of the dove processes serving automation.
@@ -144,7 +135,5 @@ fn only_server() -> Result<u32, String> {
 
 fn connect(pid: u32) -> Result<Stream, String> {
     let endpoint = Endpoint::for_name(&format!("{PIPE_PREFIX}{pid}"));
-    endpoint
-        .connect(BUSY_WAIT)
-        .map_err(|error| format!("can't connect to {}: {error}", endpoint.path().display()))
+    endpoint.connect(BUSY_WAIT).map_err(|error| format!("can't connect to {}: {error}", endpoint.path().display()))
 }

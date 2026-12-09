@@ -25,8 +25,8 @@ use regex::Regex;
 use serde::Deserialize;
 
 use crate::{
-    Command, DebugTarget, Discovery, Failure, Kind, Location, OutputParser, Outcome, Progress, Project, RunPlan, Selection,
-    TestCase, TestEvent, TestResult, TestRunner,
+    Command, DebugTarget, Discovery, Failure, Kind, Location, Outcome, OutputParser, Progress, Project, RunPlan, Selection, TestCase,
+    TestEvent, TestResult, TestRunner,
 };
 
 pub struct CargoRunner;
@@ -102,10 +102,7 @@ impl TestRunner for CargoRunner {
         let mut sources = Sources::default();
         let mut cases = Vec::new();
         if nextest(project) {
-            let list = Command::new(&project.program, root)
-                .args(["nextest", "list"])
-                .args(scope(root))
-                .args(["--message-format", "json"]);
+            let list = Command::new(&project.program, root).args(["nextest", "list"]).args(scope(root)).args(["--message-format", "json"]);
             let listed = crate::output(&list)?;
             if !listed.success && built.diagnostics.is_empty() {
                 return Err(tail(&listed.stderr));
@@ -136,10 +133,8 @@ impl TestRunner for CargoRunner {
             }
         }
         if build.success && built.artifacts.has_doctests {
-            let doc = Command::new(&project.program, root)
-                .arg("test")
-                .args(scope(root))
-                .args(["--doc", "--", "--list", "--format", "terse"]);
+            let doc =
+                Command::new(&project.program, root).arg("test").args(scope(root)).args(["--doc", "--", "--list", "--format", "terse"]);
             if let Ok(listed) = crate::output(&doc) {
                 for path in parse_list(&listed.stdout) {
                     if let Some(target) = built.artifacts.doc_target(path, &workspace) {
@@ -149,11 +144,7 @@ impl TestRunner for CargoRunner {
             }
         }
         let untested = untested(&built.binaries, &cases);
-        Ok(Discovery {
-            cases,
-            diagnostics: built.diagnostics,
-            untested,
-        })
+        Ok(Discovery { cases, diagnostics: built.diagnostics, untested })
     }
 
     fn plan(&self, project: &Project, selection: Selection<'_>) -> Result<RunPlan, String> {
@@ -182,8 +173,7 @@ impl TestRunner for CargoRunner {
             Selection::Cases(cases) => {
                 let mut groups: Vec<(&str, &str, Vec<&str>)> = Vec::new();
                 for case in cases {
-                    let (package, key, path) =
-                        split_id(&case.id).ok_or_else(|| format!("{} is not a cargo test id", case.id))?;
+                    let (package, key, path) = split_id(&case.id).ok_or_else(|| format!("{} is not a cargo test id", case.id))?;
                     match groups.iter_mut().find(|(p, k, _)| *p == package && *k == key) {
                         Some((_, _, paths)) => paths.push(path),
                         None => groups.push((package, key, vec![path])),
@@ -197,10 +187,12 @@ impl TestRunner for CargoRunner {
                         filters.extend(paths.iter().map(|path| format!("binary_id(={binary}) & test(={path})")));
                         continue;
                     }
-                    let base = cargo_test(project)
-                        .args(["-p", package])
-                        .args(target_flags(key))
-                        .args(["--no-fail-fast", MESSAGE_FORMAT, "--", "--exact"]);
+                    let base = cargo_test(project).args(["-p", package]).args(target_flags(key)).args([
+                        "--no-fail-fast",
+                        MESSAGE_FORMAT,
+                        "--",
+                        "--exact",
+                    ]);
                     for chunk in chunks(paths, base.args.iter().map(String::len).sum()) {
                         libtest.push(base.clone().args(chunk));
                     }
@@ -219,20 +211,14 @@ impl TestRunner for CargoRunner {
                 steps.extend(libtest);
             }
         }
-        Ok(RunPlan {
-            steps,
-            parser: Box::new(CargoParser::new(root, modes)),
-        })
+        Ok(RunPlan { steps, parser: Box::new(CargoParser::new(root, modes)) })
     }
 
     fn plan_package(&self, project: &Project, package: &str) -> Result<RunPlan, String> {
         // libtest for one package, doc tests included: its output reads the
         // same whether or not nextest is installed.
         let step = cargo_test(project).args(["-p", package, "--no-fail-fast", MESSAGE_FORMAT]);
-        Ok(RunPlan {
-            steps: vec![step],
-            parser: Box::new(CargoParser::new(&project.root, vec![Mode::Libtest])),
-        })
+        Ok(RunPlan { steps: vec![step], parser: Box::new(CargoParser::new(&project.root, vec![Mode::Libtest])) })
     }
 
     fn package_of(&self, project: &Project, file: &Path) -> Option<String> {
@@ -271,32 +257,12 @@ fn test_binary<'a>(project: &Project, case: &'a TestCase) -> Result<(Binary, &'a
     }
     let build = crate::output(&build_command(project, Some((package, key))))?;
     let built = parse_build(&build.stdout, &project.root);
-    let Some((target, exe)) = built
-        .binaries
-        .into_iter()
-        .find(|(target, _)| target.package == package && target.key == key)
-    else {
-        let reason = built
-            .diagnostics
-            .first()
-            .map_or_else(|| tail(&build.stderr), |diagnostic| diagnostic.message.clone());
+    let Some((target, exe)) = built.binaries.into_iter().find(|(target, _)| target.package == package && target.key == key) else {
+        let reason = built.diagnostics.first().map_or_else(|| tail(&build.stderr), |diagnostic| diagnostic.message.clone());
         return Err(format!("could not build the test binary for {package} ({key}): {reason}"));
     };
-    let (crate_name, version) = built
-        .artifacts
-        .crates
-        .get(&format!("{package}{SEP}{key}"))
-        .cloned()
-        .unwrap_or_default();
-    Ok((
-        Binary {
-            target,
-            exe,
-            crate_name,
-            version,
-        },
-        path,
-    ))
+    let (crate_name, version) = built.artifacts.crates.get(&format!("{package}{SEP}{key}")).cloned().unwrap_or_default();
+    Ok((Binary { target, exe, crate_name, version }, path))
 }
 
 /// The test at `path` of `binary` for a debug adapter, with the variables
@@ -388,20 +354,17 @@ fn status_line<'a>(line: &'a str, workspace: &Path) -> &'a str {
 }
 
 fn nextest_command(project: &Project) -> Command {
-    Command::new(&project.program, &project.root)
-        .args(["nextest", "run"])
-        .args(scope(&project.root))
-        .args([
-            "--no-fail-fast",
-            "--color",
-            "never",
-            "--status-level",
-            "skip",
-            "--final-status-level",
-            "none",
-            "--failure-output",
-            "immediate",
-        ])
+    Command::new(&project.program, &project.root).args(["nextest", "run"]).args(scope(&project.root)).args([
+        "--no-fail-fast",
+        "--color",
+        "never",
+        "--status-level",
+        "skip",
+        "--final-status-level",
+        "none",
+        "--failure-output",
+        "immediate",
+    ])
 }
 
 /// `--workspace` when `root` is a workspace's root, so every member's tests
@@ -440,9 +403,9 @@ fn has_library(root: &Path) -> bool {
             })
             .unwrap_or_default()
     };
-    children(root).iter().any(|dir| {
-        dir.join("src").join("lib.rs").is_file() || children(dir).iter().any(|dir| dir.join("src").join("lib.rs").is_file())
-    })
+    children(root)
+        .iter()
+        .any(|dir| dir.join("src").join("lib.rs").is_file() || children(dir).iter().any(|dir| dir.join("src").join("lib.rs").is_file()))
 }
 
 /// `[package] name` in a manifest.
@@ -452,9 +415,7 @@ fn package_name_in(manifest: &str) -> Option<&str> {
         let line = line.trim();
         if line.starts_with('[') {
             in_package = line == "[package]";
-        } else if in_package
-            && let Some(value) = line.strip_prefix("name").map(str::trim_start).and_then(|rest| rest.strip_prefix('='))
-        {
+        } else if in_package && let Some(value) = line.strip_prefix("name").map(str::trim_start).and_then(|rest| rest.strip_prefix('=')) {
             return Some(value.trim().trim_matches(['"', '\'']));
         }
     }
@@ -581,13 +542,7 @@ impl Target {
 fn case(target: &Target, path: &str, workspace: &Path, sources: &mut Sources) -> TestCase {
     if target.key == "doc" {
         let (name, location) = doc_test(path, workspace);
-        return TestCase {
-            id: target.id(path),
-            package: target.package.clone(),
-            module: "doc".into(),
-            name: name.to_owned(),
-            location,
-        };
+        return TestCase { id: target.id(path), package: target.package.clone(), module: "doc".into(), name: name.to_owned(), location };
     }
     TestCase {
         id: target.id(path),
@@ -605,11 +560,7 @@ fn doc_test<'a>(path: &'a str, workspace: &Path) -> (&'a str, Option<Location>) 
     let Some((file, name)) = path.split_once(" - ") else {
         return (path, None);
     };
-    let line = name
-        .rsplit_once("(line ")
-        .and_then(|(_, rest)| rest.split(')').next())
-        .and_then(|line| line.parse().ok())
-        .unwrap_or(0);
+    let line = name.rsplit_once("(line ").and_then(|(_, rest)| rest.split(')').next()).and_then(|line| line.parse().ok()).unwrap_or(0);
     (name, Some(Location::new(crate::resolve(workspace, file), line, 0)))
 }
 
@@ -621,10 +572,7 @@ struct Sources {
 
 impl Sources {
     fn text(&mut self, path: &Path) -> Option<&str> {
-        self.files
-            .entry(path.to_path_buf())
-            .or_insert_with(|| std::fs::read_to_string(path).ok())
-            .as_deref()
+        self.files.entry(path.to_path_buf()).or_insert_with(|| std::fs::read_to_string(path).ok()).as_deref()
     }
 
     /// Where `fn <last segment>` of the test at `path` is, following its
@@ -766,21 +714,12 @@ impl Artifacts {
             _ => "lib".to_owned(),
         };
         let package = package_name(&message.package_id).to_owned();
-        let dir = message
-            .manifest_path
-            .as_deref()
-            .and_then(Path::parent)
-            .map_or_else(|| target.src_path.clone(), Path::to_path_buf);
+        let dir = message.manifest_path.as_deref().and_then(Path::parent).map_or_else(|| target.src_path.clone(), Path::to_path_buf);
         if key == "lib" {
             self.has_doctests |= target.doctest;
             self.libraries.insert(target.name.clone(), (package.clone(), dir.clone()));
         }
-        let entry = Target {
-            package,
-            dir,
-            key,
-            src: Some(target.src_path),
-        };
+        let entry = Target { package, dir, key, src: Some(target.src_path) };
         let id = format!("{}{SEP}{}", entry.package, entry.key);
         let version = package_version(&message.package_id).to_owned();
         self.crates.insert(id.clone(), (target.name, version));
@@ -808,12 +747,7 @@ impl Artifacts {
 }
 
 fn doc_target(package: &str, dir: &Path) -> Target {
-    Target {
-        package: package.to_owned(),
-        dir: dir.to_path_buf(),
-        key: "doc".into(),
-        src: None,
-    }
+    Target { package: package.to_owned(), dir: dir.to_path_buf(), key: "doc".into(), src: None }
 }
 
 /// What `cargo test --no-run` built.
@@ -851,11 +785,7 @@ fn parse_build(stdout: &str, root: &Path) -> Built {
             diagnostics.push(diagnostic);
         }
     }
-    Built {
-        artifacts,
-        binaries,
-        diagnostics,
-    }
+    Built { artifacts, binaries, diagnostics }
 }
 
 /// `cargo nextest list --message-format json`.
@@ -878,8 +808,7 @@ struct NextestSuite {
 /// The tests nextest listed, with their targets (from `artifacts` when
 /// cargo said where the crate root is).
 fn parse_nextest_list(json: &str, artifacts: &Artifacts) -> Result<Vec<(Target, String)>, String> {
-    let list: NextestList =
-        serde_json::from_str(json).map_err(|err| format!("could not read `cargo nextest list`: {err}"))?;
+    let list: NextestList = serde_json::from_str(json).map_err(|err| format!("could not read `cargo nextest list`: {err}"))?;
     let mut tests = Vec::new();
     for suite in list.suites.into_values() {
         let (package, key) = split_binary_id(&suite.binary_id);
@@ -913,14 +842,12 @@ enum Mode {
 /// A nextest status line: `PASS [   0.004s] ( 1/10) kestrel grid::x` (the
 /// counter since 0.9.108), `SKIP [         ] kestrel grid::y`.
 static NEXTEST_STATUS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*([A-Z][A-Z0-9 +/-]*?)\s+\[\s*>?([0-9.]+)?s?\s*\]\s+(?:\([^)]*\)\s+)?(\S+)\s+(.+?)\s*$")
-        .expect("valid regex")
+    Regex::new(r"^\s*([A-Z][A-Z0-9 +/-]*?)\s+\[\s*>?([0-9.]+)?s?\s*\]\s+(?:\([^)]*\)\s+)?(\S+)\s+(.+?)\s*$").expect("valid regex")
 });
 
 /// Older nextest's `START             kestrel grid::x`, without brackets.
-static NEXTEST_START: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*START\s+(?:\([^)]*\)\s+)?(\S+)\s+(.+?)\s*$").expect("valid regex")
-});
+static NEXTEST_START: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*START\s+(?:\([^)]*\)\s+)?(\S+)\s+(.+?)\s*$").expect("valid regex"));
 
 /// A failed test still collecting its failure and output.
 struct Pending {
@@ -1066,12 +993,7 @@ impl CargoParser {
         }
         if let Some(name) = trimmed.strip_prefix("Doc-tests ") {
             self.flush(out);
-            let (package, dir) = self
-                .artifacts
-                .libraries
-                .get(name)
-                .cloned()
-                .unwrap_or_else(|| (name.replace('_', "-"), self.root.clone()));
+            let (package, dir) = self.artifacts.libraries.get(name).cloned().unwrap_or_else(|| (name.replace('_', "-"), self.root.clone()));
             self.current = Some(doc_target(&package, &dir));
             return;
         }
@@ -1123,10 +1045,7 @@ impl CargoParser {
             let target = self.current.clone().unwrap_or_else(|| self.step_target());
             let result = TestResult::new(target.id(path), outcome);
             if outcome == Outcome::Failed {
-                self.failed.push(Pending {
-                    path: path.to_owned(),
-                    result,
-                });
+                self.failed.push(Pending { path: path.to_owned(), result });
             } else {
                 self.finished(&target, path, result, out);
             }
@@ -1156,22 +1075,12 @@ impl CargoParser {
         } else {
             format!("bin/{stem}")
         };
-        Target {
-            package: stem.to_owned(),
-            dir: self.root.clone(),
-            key,
-            src: None,
-        }
+        Target { package: stem.to_owned(), dir: self.root.clone(), key, src: None }
     }
 
     /// The target a step was planned for, when libtest's output didn't say.
     fn step_target(&self) -> Target {
-        Target {
-            package: String::new(),
-            dir: self.root.clone(),
-            key: "lib".into(),
-            src: None,
-        }
+        Target { package: String::new(), dir: self.root.clone(), key: "lib".into(), src: None }
     }
 
     fn nextest(&mut self, line: &str, out: &mut Vec<TestEvent>) {
@@ -1186,10 +1095,8 @@ impl CargoParser {
             self.flush(out);
             return;
         }
-        if let Some(count) = trimmed
-            .strip_prefix("Starting ")
-            .and_then(|rest| rest.split_whitespace().next())
-            .and_then(|count| count.parse().ok())
+        if let Some(count) =
+            trimmed.strip_prefix("Starting ").and_then(|rest| rest.split_whitespace().next()).and_then(|count| count.parse().ok())
         {
             out.push(TestEvent::Plan { count });
             return;
@@ -1200,11 +1107,7 @@ impl CargoParser {
         let status = NEXTEST_STATUS
             .captures(&plain)
             .map(|found| (text(found.get(1)), found.get(2).map(|m| m.as_str()), text(found.get(3)), text(found.get(4))))
-            .or_else(|| {
-                NEXTEST_START
-                    .captures(&plain)
-                    .map(|found| ("START", None, text(found.get(1)), text(found.get(2))))
-            });
+            .or_else(|| NEXTEST_START.captures(&plain).map(|found| ("START", None, text(found.get(1)), text(found.get(2)))));
         if let Some((word, seconds, binary, path)) = status {
             if self.summary || word.starts_with("SETUP") {
                 return;
@@ -1237,10 +1140,7 @@ impl CargoParser {
             };
             let mut result = TestResult::new(id, outcome);
             result.duration = seconds.and_then(|seconds| seconds.parse().ok()).map(Duration::from_secs_f64);
-            let pending = Pending {
-                path: path.to_owned(),
-                result,
-            };
+            let pending = Pending { path: path.to_owned(), result };
             if outcome == Outcome::Failed {
                 self.block = Some((pending, Vec::new()));
             } else {
@@ -1405,10 +1305,7 @@ fn locate(location: &str, bases: &[&Path]) -> Option<Location> {
     let line = parts.next()?.parse().ok()?;
     let file = parts.next()?;
     let candidates = bases.iter().map(|base| crate::resolve(base, file));
-    let path = candidates
-        .clone()
-        .find(|path| path.is_file())
-        .or_else(|| candidates.into_iter().next())?;
+    let path = candidates.clone().find(|path| path.is_file()).or_else(|| candidates.into_iter().next())?;
     Some(Location::new(path, line, col))
 }
 
@@ -1481,10 +1378,7 @@ mod tests {
     }
 
     fn result<'a>(events: &'a [TestEvent], id: &str) -> &'a TestResult {
-        results(events)
-            .into_iter()
-            .find(|result| result.id == id)
-            .unwrap_or_else(|| panic!("no result for {id:?}"))
+        results(events).into_iter().find(|result| result.id == id).unwrap_or_else(|| panic!("no result for {id:?}"))
     }
 
     fn id(package: &str, key: &str, path: &str) -> String {
@@ -1494,8 +1388,7 @@ mod tests {
     #[test]
     fn build_messages_name_the_test_binaries() {
         let built = parse_build(include_str!("../../fixtures/cargo/no_run.jsonl"), &workspace());
-        let targets: Vec<(&str, &str)> =
-            built.binaries.iter().map(|(target, _)| (target.package.as_str(), target.key.as_str())).collect();
+        let targets: Vec<(&str, &str)> = built.binaries.iter().map(|(target, _)| (target.package.as_str(), target.key.as_str())).collect();
         assert_eq!(targets, [("kestrel", "bin/tool"), ("kestrel", "lib"), ("falcon", "lib"), ("kestrel", "test/api")]);
         let (lib, exe) = &built.binaries[1];
         // The package folder is the parent of cargo's `C:\…\Cargo.toml`,
@@ -1543,12 +1436,7 @@ mod tests {
 
     #[test]
     fn modules_for_other_targets() {
-        let target = |key: &str| Target {
-            package: "kestrel".into(),
-            dir: workspace(),
-            key: key.into(),
-            src: None,
-        };
+        let target = |key: &str| Target { package: "kestrel".into(), dir: workspace(), key: key.into(), src: None };
         assert_eq!(target("test/api").module("adds_through_api"), "api");
         assert_eq!(target("test/api").module("helpers::adds"), "api::helpers");
         assert_eq!(target("bin/tool").module("tests::tool_works"), "tool (bin)::tests");
@@ -1699,11 +1587,9 @@ mod tests {
     #[test]
     fn nextest_list_becomes_cases() {
         let built = parse_build(include_str!("../../fixtures/cargo/no_run.jsonl"), &workspace());
-        let tests = parse_nextest_list(include_str!("../../fixtures/cargo/nextest_list.json"), &built.artifacts)
-            .expect("list parses");
+        let tests = parse_nextest_list(include_str!("../../fixtures/cargo/nextest_list.json"), &built.artifacts).expect("list parses");
         let mut sources = Sources::default();
-        let cases: Vec<TestCase> =
-            tests.iter().map(|(target, path)| case(target, path, &workspace(), &mut sources)).collect();
+        let cases: Vec<TestCase> = tests.iter().map(|(target, path)| case(target, path, &workspace(), &mut sources)).collect();
         assert_eq!(cases.len(), 11);
         let ids: Vec<&str> = cases.iter().map(|case| case.id.as_str()).collect();
         assert!(ids.contains(&id("kestrel", "test/api", "api_fails").as_str()));
@@ -1711,22 +1597,14 @@ mod tests {
         let api = cases.iter().find(|case| case.id == id("kestrel", "test/api", "api_fails")).expect("api_fails");
         assert_eq!(api.module, "api");
         // The crate root comes from cargo's artifacts, so the test's file is known.
-        assert_eq!(
-            api.location.as_ref().map(|l| l.path.clone()),
-            Some(PathBuf::from(format!(r"{WORKSPACE}\kestrel\tests\api.rs")))
-        );
+        assert_eq!(api.location.as_ref().map(|l| l.path.clone()), Some(PathBuf::from(format!(r"{WORKSPACE}\kestrel\tests\api.rs"))));
     }
 
     #[test]
     fn nextest_run_current_format() {
         let mut parser = CargoParser::new(&workspace(), vec![Mode::Build, Mode::Nextest]);
-        let events = parse(
-            &mut parser,
-            &[
-                include_str!("../../fixtures/cargo/no_run.jsonl"),
-                include_str!("../../fixtures/cargo/nextest_run.txt"),
-            ],
-        );
+        let events =
+            parse(&mut parser, &[include_str!("../../fixtures/cargo/no_run.jsonl"), include_str!("../../fixtures/cargo/nextest_run.txt")]);
         assert!(matches!(events.iter().find(|e| matches!(e, TestEvent::Plan { .. })), Some(TestEvent::Plan { count: 10 })));
         assert_eq!(results(&events).len(), 11);
         let grows = result(&events, &id("kestrel", "lib", "grid::tests::resize_grows"));
@@ -1778,13 +1656,7 @@ mod tests {
 
     fn cases(ids: &[String]) -> Vec<TestCase> {
         ids.iter()
-            .map(|id| TestCase {
-                id: id.clone(),
-                package: String::new(),
-                module: String::new(),
-                name: String::new(),
-                location: None,
-            })
+            .map(|id| TestCase { id: id.clone(), package: String::new(), module: String::new(), name: String::new(), location: None })
             .collect()
     }
 
@@ -1813,12 +1685,8 @@ mod tests {
 
     #[test]
     fn packages_without_tests_are_named_once() {
-        let target = |package: &str, key: &str| {
-            (
-                Target { package: package.into(), dir: workspace(), key: key.into(), src: None },
-                PathBuf::new(),
-            )
-        };
+        let target =
+            |package: &str, key: &str| (Target { package: package.into(), dir: workspace(), key: key.into(), src: None }, PathBuf::new());
         let binaries = [target("dove", "bin/dove"), target("dove-git", "lib"), target("dove-ui", "lib"), target("dove-ui", "test/tree")];
         let mut listed = cases(&[id("dove-git", "lib", "gutter::works")]);
         listed[0].package = "dove-git".into();
@@ -1870,12 +1738,8 @@ mod tests {
         assert!(plan.steps[0].args.contains(&"--no-run".to_owned()));
         let run = &plan.steps[1].args;
         assert_eq!(&run[..2], ["nextest", "run"]);
-        let filters: Vec<&str> = run
-            .iter()
-            .zip(run.iter().skip(1))
-            .filter(|(flag, _)| *flag == "-E")
-            .map(|(_, filter)| filter.as_str())
-            .collect();
+        let filters: Vec<&str> =
+            run.iter().zip(run.iter().skip(1)).filter(|(flag, _)| *flag == "-E").map(|(_, filter)| filter.as_str()).collect();
         assert_eq!(
             filters,
             [
@@ -1899,21 +1763,11 @@ mod tests {
     #[test]
     fn debug_target_runs_the_test_binary() {
         let built = parse_build(include_str!("../../fixtures/cargo/no_run.jsonl"), &workspace());
-        let (target, exe) = built
-            .binaries
-            .into_iter()
-            .find(|(target, _)| target.key == "test/api")
-            .expect("the api test binary");
+        let (target, exe) = built.binaries.into_iter().find(|(target, _)| target.key == "test/api").expect("the api test binary");
         let dir = target.dir.clone();
         let (crate_name, version) = built.artifacts.crates[&format!("kestrel{SEP}test/api")].clone();
-        let binary = Binary {
-            target,
-            exe,
-            crate_name,
-            version,
-        };
-        let DebugTarget::Native { program, args, cwd, env } = native_target(&binary, "api_fails", Path::new("cargo"))
-        else {
+        let binary = Binary { target, exe, crate_name, version };
+        let DebugTarget::Native { program, args, cwd, env } = native_target(&binary, "api_fails", Path::new("cargo")) else {
             panic!("a native target");
         };
         assert_eq!(program, PathBuf::from(format!(r"{WORKSPACE}\target\debug\deps\api-0a1931bb78aab433.exe")));

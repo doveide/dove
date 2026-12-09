@@ -8,8 +8,7 @@ use std::{
 
 use anyhow::Result;
 use dove_agent::team::wire::{
-    ChangeKind, FileChange, FileText, MAX_FILES, MAX_TEXT_BYTES, MAX_TOTAL_BYTES, RepoIdentity, WorkState,
-    normalize_remote,
+    ChangeKind, FileChange, FileText, MAX_FILES, MAX_TEXT_BYTES, MAX_TOTAL_BYTES, RepoIdentity, WorkState, normalize_remote,
 };
 use dove_git::workstate::{self, Blob, Caps, ChangedFile, FileKind, WorkFiles};
 use serde::Serialize;

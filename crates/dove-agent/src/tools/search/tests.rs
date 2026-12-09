@@ -78,10 +78,7 @@ fn include_and_exclude_take_project_globs() {
     assert_eq!(files_of(&ok(&h, json!({ "query": "needle", "include": ["*.rs"] }))), ["src/a.rs", "src/gen/b.rs", "top.rs"]);
     assert_eq!(files_of(&ok(&h, json!({ "query": "needle", "include": "src/" }))), ["src/a.rs", "src/gen/b.rs"]);
     assert_eq!(files_of(&ok(&h, json!({ "query": "needle", "exclude": ["gen/"] }))), ["docs/c.md", "src/a.rs", "top.rs"]);
-    assert_eq!(
-        files_of(&ok(&h, json!({ "query": "needle", "include": ["*.rs"], "exclude": ["src/gen/**"] }))),
-        ["src/a.rs", "top.rs"]
-    );
+    assert_eq!(files_of(&ok(&h, json!({ "query": "needle", "include": ["*.rs"], "exclude": ["src/gen/**"] }))), ["src/a.rs", "top.rs"]);
     // `/` in a pattern anchors it at the project root.
     assert_eq!(files_of(&ok(&h, json!({ "query": "needle", "include": ["gen/*.rs"] }))), Vec::<&str>::new());
     assert_eq!(files_of(&ok(&h, json!({ "query": "needle", "paths": ["src"], "exclude": ["b.rs"] }))), ["src/a.rs"]);

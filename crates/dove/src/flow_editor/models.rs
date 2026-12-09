@@ -96,10 +96,7 @@ impl Catalog {
             let resolved = self.roles.get(role)?;
             return self.models.iter().find(|model| &model.selector == resolved);
         }
-        self.models
-            .iter()
-            .find(|model| model.selector == selector)
-            .or_else(|| self.models.iter().find(|model| model.id == selector))
+        self.models.iter().find(|model| model.selector == selector).or_else(|| self.models.iter().find(|model| model.id == selector))
     }
 
     /// Another provider with the same model, connected ("The same model is
@@ -154,7 +151,10 @@ pub fn label(selector: &str) -> (String, Option<&'static str>) {
         None => {
             let selector = selector.trim();
             let provider = selector.split_once('/').map_or("", |(provider, _)| provider);
-            (super::geometry::model_label(selector), if provider == "openrouter" { None } else { crate::chrome::provider_logo::logo(selector, None) })
+            (
+                super::geometry::model_label(selector),
+                if provider == "openrouter" { None } else { crate::chrome::provider_logo::logo(selector, None) },
+            )
         }
     }
 }
@@ -261,7 +261,10 @@ mod tests {
     #[test]
     fn selectors_find_models_by_id_role_and_effort() {
         let catalog = Catalog {
-            models: vec![model("anthropic", "claude-opus-5-5", "Claude Opus 5.5", true), model("deepseek", "deepseek-v4", "DeepSeek V4", false)],
+            models: vec![
+                model("anthropic", "claude-opus-5-5", "Claude Opus 5.5", true),
+                model("deepseek", "deepseek-v4", "DeepSeek V4", false),
+            ],
             roles: BTreeMap::from([("worker".to_owned(), "deepseek/deepseek-v4".to_owned())]),
         };
         assert_eq!(catalog.find("anthropic/claude-opus-5-5:high").map(|m| m.name.as_str()), Some("Claude Opus 5.5"));
@@ -274,7 +277,10 @@ mod tests {
     #[test]
     fn the_same_model_is_found_on_another_connected_provider() {
         let catalog = Catalog {
-            models: vec![model("deepseek", "deepseek-v4", "DeepSeek V4", false), model("openrouter", "deepseek/deepseek-v4", "DeepSeek V4", true)],
+            models: vec![
+                model("deepseek", "deepseek-v4", "DeepSeek V4", false),
+                model("openrouter", "deepseek/deepseek-v4", "DeepSeek V4", true),
+            ],
             roles: BTreeMap::new(),
         };
         let direct = catalog.find("deepseek/deepseek-v4").unwrap();

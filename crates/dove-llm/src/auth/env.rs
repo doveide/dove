@@ -101,9 +101,7 @@ mod tests {
 
     #[test]
     fn parses_dotenv_lines() {
-        let vars = parse(
-            "# comment\nexport A=1\nB = \"two words\" \nC='x#y'\nD=plain # trailing\nbad line\n-E=1\nF=\n",
-        );
+        let vars = parse("# comment\nexport A=1\nB = \"two words\" \nC='x#y'\nD=plain # trailing\nbad line\n-E=1\nF=\n");
         assert_eq!(vars["A"], "1");
         assert_eq!(vars["B"], "two words");
         assert_eq!(vars["C"], "x#y");

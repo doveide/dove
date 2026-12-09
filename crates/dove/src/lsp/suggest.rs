@@ -48,11 +48,7 @@ pub(super) fn prompt(text: &str, offset: usize, language: &str) -> Option<String
     }
     let before_start = nth_line_start_back(text, line_start, LINES_BEFORE);
     let after_end = nth_line_end_forward(text, line_end, LINES_AFTER);
-    Some(format!(
-        "Language: {language}\n\n{}{CURSOR}{}",
-        &text[before_start..offset],
-        &text[offset..after_end]
-    ))
+    Some(format!("Language: {language}\n\n{}{CURSOR}{}", &text[before_start..offset], &text[offset..after_end]))
 }
 
 /// The start of the line `count` lines above the one starting at `start`.
@@ -146,7 +142,11 @@ pub fn off_in(path: &std::path::Path, language: &str, entries: &[String]) -> boo
 /// file, the file not in "Never send these files", and no agent changing
 /// the line.
 fn wanted(path: &std::path::Path, row: usize, cx: &mut App) -> bool {
-    if !crate::settings::store::get::<bool>("editor.ai_suggestions", None) || paused(cx) || crate::tasks::budget::pausing(cx) || crate::ai::never_send(None, path) {
+    if !crate::settings::store::get::<bool>("editor.ai_suggestions", None)
+        || paused(cx)
+        || crate::tasks::budget::pausing(cx)
+        || crate::ai::never_send(None, path)
+    {
         return false;
     }
     let entries = crate::settings::store::get::<Vec<String>>(OFF_IN, None);
@@ -203,7 +203,13 @@ fn model_label() -> Option<String> {
 /// file suggestions are off in, a pause, and lines an agent is changing.
 /// The editor drops the task on the next keystroke, which stops the
 /// request.
-pub(super) fn suggest(text: &Rope, offset: usize, language: &'static str, path: &std::path::Path, cx: &mut App) -> Task<anyhow::Result<lsp::InlineCompletionResponse>> {
+pub(super) fn suggest(
+    text: &Rope,
+    offset: usize,
+    language: &'static str,
+    path: &std::path::Path,
+    cx: &mut App,
+) -> Task<anyhow::Result<lsp::InlineCompletionResponse>> {
     let none = || lsp::InlineCompletionResponse::Array(Vec::new());
     if !wanted(path, text.offset_to_point(offset.min(text.len())).row, cx) {
         return Task::ready(Ok(none()));

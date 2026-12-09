@@ -67,10 +67,7 @@ pub(crate) fn roster_agent(index: usize, agent: Option<&str>, roster: &[String])
 
 /// A definition whose tool list has no way to change files.
 pub(crate) fn is_read_only(agent: &AgentDef) -> bool {
-    agent
-        .tools
-        .as_ref()
-        .is_some_and(|tools| !tools.iter().any(|tool| tool == "edit" || tool == "write"))
+    agent.tools.as_ref().is_some_and(|tools| !tools.iter().any(|tool| tool == "edit" || tool == "write"))
 }
 
 /// `flow`: the agents of a user's Flock flow (the built-in lists every
@@ -151,10 +148,7 @@ pub(crate) fn fit_report(text: &str, artifact_id: &str, artifacts_dir: &Path) ->
         return text.to_owned();
     };
     let head = paragraph_head(&text[..limit]);
-    let id: String = artifact_id
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
-        .collect();
+    let id: String = artifact_id.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect();
     let size = util::format_bytes(text.len());
     match util::write_file(&artifact_path(artifacts_dir, &id), text) {
         Ok(()) => format!(
@@ -176,11 +170,7 @@ fn paragraph_head(window: &str) -> &str {
         window
             .char_indices()
             .rev()
-            .find(|&(at, c)| {
-                matches!(c, '.' | '!' | '?')
-                    && window[at + c.len_utf8()..].starts_with([' ', '\n'])
-                    && in_tail(&at, 4)
-            })
+            .find(|&(at, c)| matches!(c, '.' | '!' | '?') && window[at + c.len_utf8()..].starts_with([' ', '\n']) && in_tail(&at, 4))
             .map(|(at, c)| at + c.len_utf8())
     };
     let line = || window.rfind('\n').filter(|at| in_tail(at, 4));
@@ -211,8 +201,8 @@ fn defang(text: &str) -> String {
         out.push_str(&rest[..at]);
         rest = &rest[at + 1..];
         let tag = rest.strip_prefix('/').unwrap_or(rest);
-        let reserved = tag.get(..7).is_some_and(|head| head.eq_ignore_ascii_case("system-"))
-            || names.iter().any(|name| opens_tag(tag, name));
+        let reserved =
+            tag.get(..7).is_some_and(|head| head.eq_ignore_ascii_case("system-")) || names.iter().any(|name| opens_tag(tag, name));
         out.push_str(if reserved { "&lt;" } else { "<" });
     }
     out.push_str(rest);
@@ -291,41 +281,26 @@ fn parse_tasks(args: &Json) -> Result<(String, Vec<(TaskSpec, bool)>), String> {
     if tasks.is_empty() {
         return Err(EMPTY_TASKS.into());
     }
-    let specs = tasks
-        .into_iter()
-        .enumerate()
-        .map(|(index, task)| parse_item(index, task, all_blocking))
-        .collect::<Result<_, _>>()?;
+    let specs = tasks.into_iter().enumerate().map(|(index, task)| parse_item(index, task, all_blocking)).collect::<Result<_, _>>()?;
     Ok((context, specs))
 }
 
 /// `tasks[index]`, and whether it blocks the call (`all_blocking`: the
 /// call's own `blocking`).
 fn parse_item(index: usize, task: &Json, all_blocking: bool) -> Result<(TaskSpec, bool), String> {
-    let text = |key: &str| {
-        task.get(key)
-            .and_then(Json::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-    };
+    let text = |key: &str| task.get(key).and_then(Json::as_str).map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned);
     let body = text("task").ok_or_else(|| format!("tasks[{index}].task is required"))?;
     let name = text("name");
     if let Some(name) = &name
         && name.chars().count() > MAX_NAME_CHARS
     {
-        return Err(format!(
-            "tasks[{index}].name must be at most {MAX_NAME_CHARS} characters"
-        ));
+        return Err(format!("tasks[{index}].name must be at most {MAX_NAME_CHARS} characters"));
     }
     let agent = text("agent");
     let resume = text("resume").map(|name| name.trim_start_matches('@').to_owned());
     // A revived agent keeps its name; others are named by position in
     // the whole call, whichever group runs them.
-    let name = resume
-        .clone()
-        .or(name)
-        .unwrap_or_else(|| default_name(agent.as_deref().unwrap_or(DEFAULT_AGENT), index));
+    let name = resume.clone().or(name).unwrap_or_else(|| default_name(agent.as_deref().unwrap_or(DEFAULT_AGENT), index));
     let blocking = all_blocking || task.get("blocking").and_then(Json::as_bool).unwrap_or(false);
     Ok((
         TaskSpec {
@@ -336,18 +311,20 @@ fn parse_item(index: usize, task: &Json, all_blocking: bool) -> Result<(TaskSpec
             model: text("model"),
             effort: match text("effort") {
                 None => None,
-                Some(name) => Some(crate::runtime::parse_effort(&name).ok_or_else(|| {
-                    format!("tasks[{index}].effort `{name}` isn't an effort; use low, medium, high, xhigh or max")
-                })?),
+                Some(name) => Some(
+                    crate::runtime::parse_effort(&name)
+                        .ok_or_else(|| format!("tasks[{index}].effort `{name}` isn't an effort; use low, medium, high, xhigh or max"))?,
+                ),
             },
             output_schema: task.get("outputSchema").filter(|schema| !schema.is_null()).cloned(),
             resume,
             isolated: task.get("isolated").and_then(Json::as_bool).unwrap_or(false),
             merge: match text("merge").as_deref() {
                 None => None,
-                Some(name) => Some(MergeMode::parse(name).ok_or_else(|| {
-                    format!("tasks[{index}].merge `{name}` isn't a merge mode; use patch, markers or review")
-                })?),
+                Some(name) => Some(
+                    MergeMode::parse(name)
+                        .ok_or_else(|| format!("tasks[{index}].merge `{name}` isn't a merge mode; use patch, markers or review"))?,
+                ),
             },
         },
         blocking,
@@ -416,14 +393,14 @@ impl TaskStream {
                     self.value_begins(at);
                     self.in_string = true;
                     self.string_start = at;
-                },
+                }
                 b'{' | b'[' => {
                     self.value_begins(at);
                     if self.depth == 2 && byte == b'{' && self.key.as_deref() == Some("tasks") {
                         self.item_start = at;
                     }
                     self.depth += 1;
-                },
+                }
                 b'}' | b']' => {
                     if self.depth == 1 {
                         self.value_ends(at);
@@ -435,10 +412,10 @@ impl TaskStream {
                     } else if self.depth == 1 {
                         self.value_ends(at + 1);
                     }
-                },
+                }
                 b',' if self.depth == 1 => self.value_ends(at),
-                b':' | b',' => {},
-                byte if byte.is_ascii_whitespace() => {},
+                b':' | b',' => {}
+                byte if byte.is_ascii_whitespace() => {}
                 _ => self.value_begins(at),
             }
         }
@@ -458,7 +435,7 @@ impl TaskStream {
         match key.as_str() {
             "context" => self.context = value().and_then(|value| value.as_str().map(str::to_owned)),
             "blocking" => self.blocking = value().and_then(|value| value.as_bool()).unwrap_or(false),
-            _ => {},
+            _ => {}
         }
     }
 }
@@ -531,10 +508,7 @@ impl Tool for TaskTool {
     fn tier(&self, _args: &Json) -> ToolTier {
         // Spawning is orchestration: the agents' own edits and commands ask
         // for themselves. Only an explicit `approvals.tools.task: ask` asks.
-        ToolTier {
-            tier: Tier::Read,
-            override_reason: None,
-        }
+        ToolTier { tier: Tier::Read, override_reason: None }
     }
 
     fn run(&self, args: Json, cx: &ToolCx) -> ToolOutput {
@@ -570,7 +544,7 @@ impl Tool for TaskTool {
         let (mut background, mut blocking) = (Vec::new(), Vec::new());
         for (index, (spec, blocks)) in specs.into_iter().zip(blocks).enumerate() {
             match (&started[index], blocks) {
-                (Some(_), _) => {},
+                (Some(_), _) => {}
                 (None, true) => blocking.push(spec),
                 (None, false) => background.push((index, spec)),
             }
@@ -711,10 +685,7 @@ mod tests {
         );
         let text = harness.text(&output);
         assert!(!output.is_error);
-        assert!(
-            text.starts_with("Started in the background: Worker1 (worker, fake/m1).\nThey work while you do."),
-            "{text}"
-        );
+        assert!(text.starts_with("Started in the background: Worker1 (worker, fake/m1).\nThey work while you do."), "{text}");
         assert!(text.contains("Worker3 didn't start: Unknown agent `x`."), "{text}");
         assert!(text.ends_with("<output>\nblocking result\n</output>\n</agent-report>"), "{text}");
         let spawned = spawner.spawned.lock().unwrap();
@@ -867,9 +838,7 @@ mod tests {
         );
         let text = harness.text(&output);
         assert!(
-            text.starts_with(
-                "Started in the background: Worker1 (worker, fake/m1).\nThey work while you do. Each result reaches you"
-            ),
+            text.starts_with("Started in the background: Worker1 (worker, fake/m1).\nThey work while you do. Each result reaches you"),
             "{text}"
         );
         assert!(text.contains("\nWorker1 had started before `blocking` arrived, so they run in the background"), "{text}");
@@ -954,7 +923,8 @@ mod tests {
         // One child: `agent` may be left out; a revival names its own.
         let one = TaskTool::for_flow(&children[..1], false);
         assert!(one.spec().description.contains("- `agent`: which agent runs it (below); omit for `ida_agent`.\n"));
-        let output = harness.run_with_spawner(&one, &spawner, json!({"context": "", "tasks": [{"task": "a"}, {"task": "b", "resume": "Old1"}]}));
+        let output =
+            harness.run_with_spawner(&one, &spawner, json!({"context": "", "tasks": [{"task": "a"}, {"task": "b", "resume": "Old1"}]}));
         assert!(!output.is_error, "{}", harness.text(&output));
         assert_eq!(roster_agent(0, None, &["ida_agent".to_owned()]), Ok("ida_agent".to_owned()));
     }

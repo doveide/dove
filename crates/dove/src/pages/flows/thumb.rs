@@ -73,7 +73,9 @@ pub enum LineStyle {
     /// The work going on to a row below that starts further left: out of
     /// one's right side, down between the rows, into the other's left. A
     /// check's yes is drawn green.
-    Wrap { yes: bool },
+    Wrap {
+        yes: bool,
+    },
 }
 
 /// How far a node with copies draws its stack above its box.
@@ -144,8 +146,12 @@ fn sub(node: &Node, models: &Models) -> String {
     match &node.kind {
         NodeKind::Agent(agent) | NodeKind::TeamLead(agent) => models.name(&agent.model),
         NodeKind::Branch { condition: dove_flow::Condition::Judge { model, .. } } => {
-            if model.is_empty() { String::new() } else { models.name(model) }
-        },
+            if model.is_empty() {
+                String::new()
+            } else {
+                models.name(model)
+            }
+        }
         NodeKind::RunCommand { command, .. } => command.split_whitespace().next().unwrap_or_default().to_owned(),
         NodeKind::RunTests { .. } | NodeKind::Build { .. } => "cargo".into(),
         NodeKind::Commit { .. } => "git".into(),
@@ -178,7 +184,13 @@ fn helpers(flow: &Flow) -> Vec<Option<usize>> {
                 return None;
             }
             let mut hubs = flow.graph.wires.iter().filter_map(|wire| {
-                let other = if wire.from.node == node.id { &wire.to.node } else if wire.to.node == node.id { &wire.from.node } else { return None };
+                let other = if wire.from.node == node.id {
+                    &wire.to.node
+                } else if wire.to.node == node.id {
+                    &wire.from.node
+                } else {
+                    return None;
+                };
                 index.get(other).copied().filter(|&other| !candidate[other])
             });
             let hub = hubs.next().filter(|&hub| matches!(nodes[hub].kind, NodeKind::TeamLead(_)))?;
@@ -197,7 +209,10 @@ const COLUMN_GAP: f32 = 8.;
 /// out, their wires joined straight through (with the nodes after a wait),
 /// and without `report`, Report to you left out too (the templates).
 fn drawn(flow: &Flow, report: bool) -> (Cow<'_, Flow>, BTreeSet<NodeId>) {
-    let skip = |node: &Node| matches!(node.kind, NodeKind::Parallel { .. } | NodeKind::WaitForAll { .. }) || (!report && matches!(node.kind, NodeKind::ReportToYou(_)));
+    let skip = |node: &Node| {
+        matches!(node.kind, NodeKind::Parallel { .. } | NodeKind::WaitForAll { .. })
+            || (!report && matches!(node.kind, NodeKind::ReportToYou(_)))
+    };
     if !flow.graph.nodes.iter().any(skip) {
         return (Cow::Borrowed(flow), BTreeSet::new());
     }
@@ -205,14 +220,17 @@ fn drawn(flow: &Flow, report: bool) -> (Cow<'_, Flow>, BTreeSet<NodeId>) {
     let mut waits = BTreeSet::new();
     while let Some(ix) = out.graph.nodes.iter().position(skip) {
         let gone = out.graph.nodes.remove(ix);
-        let (touching, kept): (Vec<Wire>, Vec<Wire>) = out.graph.wires.drain(..).partition(|wire| wire.from.node == gone.id || wire.to.node == gone.id);
+        let (touching, kept): (Vec<Wire>, Vec<Wire>) =
+            out.graph.wires.drain(..).partition(|wire| wire.from.node == gone.id || wire.to.node == gone.id);
         out.graph.wires = kept;
         if matches!(gone.kind, NodeKind::ReportToYou(_)) {
             continue;
         }
         let wait = matches!(gone.kind, NodeKind::WaitForAll { .. });
         for into in touching.iter().filter(|wire| wire.to.node == gone.id && wire.from.node != gone.id) {
-            for from in touching.iter().filter(|wire| wire.from.node == gone.id && wire.to.node != gone.id && wire.to.node != into.from.node) {
+            for from in
+                touching.iter().filter(|wire| wire.from.node == gone.id && wire.to.node != gone.id && wire.to.node != into.from.node)
+            {
                 if wait {
                     waits.insert(from.to.node.clone());
                 }
@@ -327,7 +345,10 @@ pub fn layout(flow: &Flow, w: f32, h: f32, models: &Models, marks: &BTreeMap<Nod
         // A trigger handing over the task goes the way its "then" draws; a
         // result into a node something runs goes the way the work does.
         let ordered = |node: &NodeId| flow.graph.wires.iter().any(|other| other.kind == WireKind::RunsNext && other.to.node == *node);
-        if from == to || (wire.kind == WireKind::HandsWorkTo && nodes[from].kind.is_trigger()) || (wire.kind == WireKind::Results && ordered(&wire.to.node)) {
+        if from == to
+            || (wire.kind == WireKind::HandsWorkTo && nodes[from].kind.is_trigger())
+            || (wire.kind == WireKind::Results && ordered(&wire.to.node))
+        {
             continue;
         }
         let (a, b) = (&placed[from], &placed[to]);
@@ -335,7 +356,7 @@ pub fn layout(flow: &Flow, w: f32, h: f32, models: &Models, marks: &BTreeMap<Nod
             WireKind::CanTalk | WireKind::HandsWorkTo => LineStyle::Dashed,
             _ if wire.retry.is_none() && b.at[0] < a.at[0] && b.at[1] - lifts[to] > a.at[1] + NODE_H => {
                 LineStyle::Wrap { yes: matches!(wire.from.port.as_str(), "yes" | "approved" | "passed") }
-            },
+            }
             _ if wire.retry.is_some() || b.at[0] < a.at[0] => LineStyle::Back,
             _ => LineStyle::Solid,
         };
@@ -355,7 +376,11 @@ pub fn layout(flow: &Flow, w: f32, h: f32, models: &Models, marks: &BTreeMap<Nod
                 let (left, right) = if a.at[0] < b.at[0] { (a, b) } else { (b, a) };
                 Line { from: [left.at[0] + left.width, mid(left)], to: [right.at[0], mid(right)], style }
             } else {
-                Line { from: [upper.at[0] + upper.width / 2., upper.at[1] + NODE_H], to: [lower.at[0] + lower.width / 2., lower.at[1]], style }
+                Line {
+                    from: [upper.at[0] + upper.width / 2., upper.at[1] + NODE_H],
+                    to: [lower.at[0] + lower.width / 2., lower.at[1]],
+                    style,
+                }
             }
         } else if b.at[0] > a.at[0] + 1. {
             Line { from: [a.at[0] + a.width, mid(a)], to: [b.at[0], mid(b)], style }
@@ -383,7 +408,9 @@ pub fn layout(flow: &Flow, w: f32, h: f32, models: &Models, marks: &BTreeMap<Nod
         let node_under = placed.iter().enumerate().any(|(ix, p)| {
             ix != from && ix != to && p.at[0] < right && p.at[0] + p.width > left && p.at[1] - lifts[ix] < low && p.at[1] + NODE_H > upper
         });
-        let ask_under = lines.iter().any(|other| other.style == LineStyle::Under && other.from[0].min(other.to[0]) < right && other.from[0].max(other.to[0]) > left);
+        let ask_under = lines.iter().any(|other| {
+            other.style == LineStyle::Under && other.from[0].min(other.to[0]) < right && other.from[0].max(other.to[0]) > left
+        });
         let top_of = |p: &Placed, ix: usize| [p.at[0] + p.width / 2., p.at[1] - lifts[ix]];
         let (from_top, to_top) = (top_of(a, from), top_of(b, to));
         if (node_under || ask_under) && from_top[1].min(to_top[1]) >= OVER_RISE + 2. {
@@ -451,7 +478,11 @@ pub fn thumbnail(flow: &Flow, w: f32, h: f32, models: &Models, marks: &BTreeMap<
                 if matches!(line.style, LineStyle::Back | LineStyle::Over) {
                     // Down from one's bottom, along under both, up into the
                     // other's; or up from one's top, along over both, down.
-                    let level = if line.style == LineStyle::Back { line.from[1].max(line.to[1]) + SAG } else { line.from[1].min(line.to[1]) - OVER_RISE };
+                    let level = if line.style == LineStyle::Back {
+                        line.from[1].max(line.to[1]) + SAG
+                    } else {
+                        line.from[1].min(line.to[1]) - OVER_RISE
+                    };
                     path.line_to(at([line.from[0], level]));
                     path.line_to(at([line.to[0], level]));
                     path.line_to(at(line.to));
@@ -535,18 +566,28 @@ fn node_box(node: &Placed, t: &Tokens) -> AnyElement {
                     .h(px(14.))
                     .px(px(5.))
                     .bg(with_alpha(node.hue.color(t), 0x4d))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(9.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(node.title.clone()))
-                    .when(node.waits, |this| this.child(div().flex_none().ml(px(3.)).text_size(px(8.5)).text_color(t.text_secondary).child("waits")))
-                    .when(node.copies > 1, |this| this.child(div().flex_none().ml(px(3.)).text_size(px(8.5)).text_color(t.text_secondary).child(format!("×{}", node.copies)))),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(9.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text)
+                            .child(node.title.clone()),
+                    )
+                    .when(node.waits, |this| {
+                        this.child(div().flex_none().ml(px(3.)).text_size(px(8.5)).text_color(t.text_secondary).child("waits"))
+                    })
+                    .when(node.copies > 1, |this| {
+                        this.child(
+                            div().flex_none().ml(px(3.)).text_size(px(8.5)).text_color(t.text_secondary).child(format!("×{}", node.copies)),
+                        )
+                    }),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .h(px(16.))
-                    .px(px(5.))
-                    .child(div().truncate().text_size(px(8.5)).text_color(if node.blocked { t.red } else { t.text_muted }).child(node.sub.clone())),
-            ),
+            .child(div().flex().items_center().h(px(16.)).px(px(5.)).child(
+                div().truncate().text_size(px(8.5)).text_color(if node.blocked { t.red } else { t.text_muted }).child(node.sub.clone()),
+            )),
     )
     .into_any_element()
 }
@@ -593,7 +634,13 @@ mod tests {
     #[test]
     fn fan_out_and_in_are_drawn_straight_through() {
         let flow = dove_flow::gallery::gallery("second-opinion").unwrap();
-        let titles = |report| layout(&flow, 418., 108., &Models::default(), &BTreeMap::new(), report).0.into_iter().map(|node| (node.title, node.waits)).collect::<Vec<_>>();
+        let titles = |report| {
+            layout(&flow, 418., 108., &Models::default(), &BTreeMap::new(), report)
+                .0
+                .into_iter()
+                .map(|node| (node.title, node.waits))
+                .collect::<Vec<_>>()
+        };
         let template = titles(false);
         assert_eq!(template.iter().map(|(title, _)| title.as_str()).collect::<Vec<_>>(), ["On task", "Answer A", "Answer B", "Judge"]);
         assert_eq!(template.iter().filter(|(_, waits)| *waits).map(|(title, _)| title.as_str()).collect::<Vec<_>>(), ["Judge"]);
@@ -612,7 +659,8 @@ mod tests {
         let flow = dove_flow::gallery::gallery("second-opinion").unwrap();
         let (placed, _) = layout(&flow, 330., 88., &Models::default(), &BTreeMap::new(), false);
         assert!(placed.iter().all(|node| node.at[1] >= 0. && node.at[1] + NODE_H <= 88.), "{placed:?}");
-        let (a, b) = (placed.iter().find(|node| node.title == "Answer A").unwrap(), placed.iter().find(|node| node.title == "Answer B").unwrap());
+        let (a, b) =
+            (placed.iter().find(|node| node.title == "Answer A").unwrap(), placed.iter().find(|node| node.title == "Answer B").unwrap());
         assert!(b.at[1] - a.at[1] >= NODE_H, "{placed:?}");
     }
 

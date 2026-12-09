@@ -77,7 +77,9 @@ impl Rule {
 
     /// Whether it applies in the project at `cwd` (`None`: no project).
     pub fn applies_in(&self, cwd: Option<&Path>) -> bool {
-        self.project.as_deref().is_none_or(|folder| cwd.is_some_and(|cwd| dove_os::paths::path_key(Path::new(folder)) == dove_os::paths::path_key(cwd)))
+        self.project
+            .as_deref()
+            .is_none_or(|folder| cwd.is_some_and(|cwd| dove_os::paths::path_key(Path::new(folder)) == dove_os::paths::path_key(cwd)))
     }
 
     /// Whether it matches the simple command `segment`.
@@ -103,7 +105,7 @@ fn clean(target: Target, pattern: &str) -> String {
                 return pattern;
             }
             host(&pattern).unwrap_or(pattern)
-        },
+        }
     }
 }
 
@@ -213,12 +215,18 @@ pub fn save(path: &Path, rules: &[Rule]) -> io::Result<()> {
 /// already there isn't added twice.
 pub fn add(path: &Path, rule: Rule) -> io::Result<()> {
     let mut rules = editable(path)?;
-    for other in rules.iter_mut().filter(|other| other.target == rule.target && other.effect != rule.effect && other.project == rule.project) {
+    for other in
+        rules.iter_mut().filter(|other| other.target == rule.target && other.effect != rule.effect && other.project == rule.project)
+    {
         other.patterns.retain(|pattern| !rule.patterns.contains(pattern));
     }
     rules.retain(|other| !other.patterns.is_empty());
     let known = rules.iter().any(|other| {
-        other.target == rule.target && other.effect == rule.effect && other.patterns == rule.patterns && other.once == rule.once && other.project == rule.project
+        other.target == rule.target
+            && other.effect == rule.effect
+            && other.patterns == rule.patterns
+            && other.once == rule.once
+            && other.project == rule.project
     });
     if !known {
         rules.push(rule);
@@ -288,7 +296,8 @@ impl Added {
             let never: Vec<Rule> = rules.iter().filter(|rule| rule.effect == Effect::Deny).cloned().collect();
             (!never.is_empty()).then(|| (path, Arc::new(never)))
         });
-        let unreadable = cwd.map(project_file).into_iter().chain(agent_dir.map(user_file)).filter(|path| unreadable(path).is_some()).collect();
+        let unreadable =
+            cwd.map(project_file).into_iter().chain(agent_dir.map(user_file)).filter(|path| unreadable(path).is_some()).collect();
         let user = agent_dir.map(user_file).and_then(read).and_then(|(path, rules)| {
             if rules.iter().all(|rule| rule.applies_in(cwd)) {
                 return Some((path, rules));
@@ -430,14 +439,29 @@ pub(super) fn only_reads(words: &[String]) -> bool {
     while let Some(arg) = args.next() {
         let sends = matches!(
             arg.as_str(),
-            "-d" | "--data" | "--data-raw" | "--data-binary" | "--data-urlencode" | "--json" | "-f" | "--form" | "-t" | "--upload-file"
-                | "--post-data" | "--post-file" | "--body-data" | "--body-file" | "-body" | "-infile"
+            "-d" | "--data"
+                | "--data-raw"
+                | "--data-binary"
+                | "--data-urlencode"
+                | "--json"
+                | "-f"
+                | "--form"
+                | "-t"
+                | "--upload-file"
+                | "--post-data"
+                | "--post-file"
+                | "--body-data"
+                | "--body-file"
+                | "-body"
+                | "-infile"
         ) || arg.starts_with("--data")
             || arg.starts_with("-d") && arg.len() > 2 && !arg.starts_with("--");
         if sends {
             return false;
         }
-        if matches!(arg.as_str(), "-x" | "--request" | "--method" | "-method") && args.next().is_some_and(|method| method != "get" && method != "head") {
+        if matches!(arg.as_str(), "-x" | "--request" | "--method" | "-method")
+            && args.next().is_some_and(|method| method != "get" && method != "head")
+        {
             return false;
         }
     }
@@ -528,10 +552,7 @@ static USAGE: Mutex<()> = Mutex::new(());
 
 /// What ran without asking, as `agent_dir` keeps it.
 pub fn usage(agent_dir: &Path) -> Usage {
-    std::fs::read_to_string(usage_file(agent_dir))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    std::fs::read_to_string(usage_file(agent_dir)).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
 }
 
 /// Note that `ran` ran without asking (counting its pattern), and drop
@@ -691,7 +712,9 @@ mod tests {
         add(&user_file(user.path()), rule(Target::Command, Effect::Deny, &["rm -rf *"])).unwrap();
         add(&user_file(user.path()), rule(Target::Site, Effect::Allow, &["docs.rs"])).unwrap();
         let added = Added::load(Some(user.path()), None);
-        for line in ["sudo rm -rf x", "timeout 5 rm -rf x", "sudo -u bob rm -rf x", "echo $(rm -rf x)", "bash -c 'rm -rf x'", "eval rm -rf x"] {
+        for line in
+            ["sudo rm -rf x", "timeout 5 rm -rf x", "sudo -u bob rm -rf x", "echo $(rm -rf x)", "bash -c 'rm -rf x'", "eval rm -rf x"]
+        {
             assert!(added.denied_command(line).is_some(), "{line}");
         }
         assert!(added.denied_command("rm -r x").is_none());

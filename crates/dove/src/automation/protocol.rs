@@ -12,9 +12,9 @@
 
 use std::path::PathBuf;
 
+use gpui_kit::{Keystroke, Modifiers, OperatingSystem};
 #[cfg(automation)]
 use gpui_kit::{MouseButton, NavigationDirection};
-use gpui_kit::{Keystroke, Modifiers, OperatingSystem};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -50,9 +50,13 @@ pub enum Target {
 #[serde(tag = "cmd", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     /// Keystrokes in GPUI syntax, sequences separated by spaces: `"ctrl-k ctrl-s"`.
-    Key { keys: String },
+    Key {
+        keys: String,
+    },
     /// Text typed one character at a time (key down, then the input handler).
-    Type { text: String },
+    Type {
+        text: String,
+    },
     Click {
         x: f32,
         y: f32,
@@ -113,9 +117,15 @@ pub enum Command {
     },
     /// Files dropped at (`x`, `y`), as from the file manager: dragged over
     /// the window to there, then released.
-    Drop { x: f32, y: f32, paths: Vec<PathBuf> },
+    Drop {
+        x: f32,
+        y: f32,
+        paths: Vec<PathBuf>,
+    },
     /// The window as a PNG at `path` (relative paths: dove's working directory).
-    Screenshot { path: PathBuf },
+    Screenshot {
+        path: PathBuf,
+    },
     /// Sample the window `fps` times a second for `seconds` (or until
     /// `record_stop`) into `dir` as `frame-NNNNN.png`, a frame that didn't
     /// change written once, and `frames.json`: when each sample was taken
@@ -146,8 +156,12 @@ pub enum Command {
     /// Tell the main window it is (or isn't) the active window, as the
     /// platform would, without taking the foreground: a parked test window
     /// can then show and blink its caret.
-    Active { active: bool },
-    Wait { ms: u64 },
+    Active {
+        active: bool,
+    },
+    Wait {
+        ms: u64,
+    },
     /// Panic on the UI thread, in a GPUI task, as a bug would: tests the
     /// crash log (src/crash.rs). dove closes.
     Panic,
@@ -223,7 +237,11 @@ pub fn parse_request(line: &str) -> Result<Request, String> {
             "drive_bar" => Target::DriveBar,
             "drive_outline" => Target::DriveOutline,
             "drive_steps" => Target::DriveSteps,
-            _ => return Err(format!("unknown window \"{name}\": main, dock, heads_up, drive_bar, drive_outline, drive_steps or a project window's number")),
+            _ => {
+                return Err(format!(
+                    "unknown window \"{name}\": main, dock, heads_up, drive_bar, drive_outline, drive_steps or a project window's number"
+                ));
+            }
         },
         Some(Value::Number(number)) => match number.as_u64().and_then(|n| usize::try_from(n).ok()) {
             Some(n) => Target::Project(n),
@@ -245,18 +263,18 @@ pub fn response(id: Option<&Value>, result: Result<Value, String>) -> String {
         Ok(Value::Object(fields)) => {
             object.insert("ok".into(), Value::Bool(true));
             object.extend(fields);
-        },
+        }
         Ok(Value::Null) => {
             object.insert("ok".into(), Value::Bool(true));
-        },
+        }
         Ok(value) => {
             object.insert("ok".into(), Value::Bool(true));
             object.insert("result".into(), value);
-        },
+        }
         Err(error) => {
             object.insert("ok".into(), Value::Bool(false));
             object.insert("error".into(), Value::String(error));
-        },
+        }
     }
     Value::Object(object).to_string()
 }
@@ -301,15 +319,8 @@ pub fn char_keystroke(c: char) -> Option<Keystroke> {
         c if c.is_ascii_uppercase() => (c.to_ascii_lowercase().to_string(), true, Some(c.to_string())),
         c => (c.to_string(), false, Some(c.to_string())),
     };
-    let modifiers = Modifiers {
-        shift,
-        ..Modifiers::none()
-    };
-    Some(Keystroke {
-        modifiers,
-        key,
-        key_char,
-    })
+    let modifiers = Modifiers { shift, ..Modifiers::none() };
+    Some(Keystroke { modifiers, key, key_char })
 }
 
 #[cfg(test)]
@@ -327,32 +338,13 @@ mod tests {
         assert_eq!(parse(r#"{"cmd":"type","text":"hi"}"#), Command::Type { text: "hi".into() });
         assert_eq!(
             parse(r#"{"cmd":"click","x":10,"y":20.5}"#),
-            Command::Click {
-                x: 10.,
-                y: 20.5,
-                button: Button::Left,
-                count: 1,
-                modifiers: String::new()
-            }
+            Command::Click { x: 10., y: 20.5, button: Button::Left, count: 1, modifiers: String::new() }
         );
         assert_eq!(
             parse(r#"{"cmd":"click","x":1,"y":2,"button":"right","count":2,"modifiers":"ctrl"}"#),
-            Command::Click {
-                x: 1.,
-                y: 2.,
-                button: Button::Right,
-                count: 2,
-                modifiers: "ctrl".into()
-            }
+            Command::Click { x: 1., y: 2., button: Button::Right, count: 2, modifiers: "ctrl".into() }
         );
-        assert_eq!(
-            parse(r#"{"cmd":"move","x":3,"y":4}"#),
-            Command::Move {
-                x: 3.,
-                y: 4.,
-                modifiers: String::new()
-            }
-        );
+        assert_eq!(parse(r#"{"cmd":"move","x":3,"y":4}"#), Command::Move { x: 3., y: 4., modifiers: String::new() });
         assert_eq!(
             parse(r#"{"cmd":"drag","from":{"x":1,"y":2},"to":[3,4]}"#),
             Command::Drag {
@@ -366,25 +358,13 @@ mod tests {
         );
         assert_eq!(
             parse(r#"{"cmd":"scroll","x":5,"y":6,"dy":3}"#),
-            Command::Scroll {
-                x: 5.,
-                y: 6.,
-                dx: 0.,
-                dy: 3.,
-                modifiers: String::new()
-            }
+            Command::Scroll { x: 5., y: 6., dx: 0., dy: 3., modifiers: String::new() }
         );
         assert_eq!(
             parse(r#"{"cmd":"action","name":"dove::OpenSettings"}"#),
-            Command::Action {
-                name: "dove::OpenSettings".into(),
-                data: None
-            }
+            Command::Action { name: "dove::OpenSettings".into(), data: None }
         );
-        assert_eq!(
-            parse(r#"{"cmd":"screenshot","path":"C:/tmp/a.png"}"#),
-            Command::Screenshot { path: "C:/tmp/a.png".into() }
-        );
+        assert_eq!(parse(r#"{"cmd":"screenshot","path":"C:/tmp/a.png"}"#), Command::Screenshot { path: "C:/tmp/a.png".into() });
         assert_eq!(
             parse(r#"{"cmd":"record","dir":"C:/tmp/frames","seconds":8}"#),
             Command::Record { dir: "C:/tmp/frames".into(), fps: 30., seconds: 8., others: false }

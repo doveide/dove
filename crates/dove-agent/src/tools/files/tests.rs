@@ -24,10 +24,7 @@ fn matches_are_a_sorted_tree_with_folders_ending_in_a_slash() {
     for path in ["b.rs", "a/z.rs", "a/b/c.rs", "a.rs", "src/main.rs", "readme.md"] {
         h.write_file(path, "");
     }
-    assert_eq!(
-        ok(&h, json!({ "patterns": ["*"] })),
-        "a/\n  b/\n    c.rs\n  z.rs\na.rs\nb.rs\nreadme.md\nsrc/\n  main.rs\n\n6 files"
-    );
+    assert_eq!(ok(&h, json!({ "patterns": ["*"] })), "a/\n  b/\n    c.rs\n  z.rs\na.rs\nb.rs\nreadme.md\nsrc/\n  main.rs\n\n6 files");
     assert_eq!(ok(&h, json!({ "patterns": ["*.md"] })), "readme.md\n\n1 file");
 }
 
@@ -41,10 +38,7 @@ fn patterns_follow_gitignore_rules() {
     assert_eq!(ok(&h, json!({ "patterns": ["src/*.rs"] })), "src/\n  a.rs\n\n1 file");
     assert_eq!(ok(&h, json!({ "patterns": ["src/**/*.rs"] })), "src/\n  a.rs\n  x/\n    b.rs\n\n2 files");
     // A folder pattern takes everything in it; `!` takes a match back.
-    assert_eq!(
-        ok(&h, json!({ "patterns": ["docs/", "!docs/private.md"] })),
-        "docs/\n  guide.md\n  img/\n    logo.png\n\n2 files"
-    );
+    assert_eq!(ok(&h, json!({ "patterns": ["docs/", "!docs/private.md"] })), "docs/\n  guide.md\n  img/\n    logo.png\n\n2 files");
     // Patterns stay project-relative when `paths` narrows the walk.
     assert_eq!(ok(&h, json!({ "patterns": ["*.rs"], "paths": ["src/x"] })), "src/\n  x/\n    b.rs\n\n1 file");
     assert_eq!(ok(&h, json!({ "patterns": "*.toml" })), "No files match *.toml in the project.");
@@ -77,10 +71,7 @@ fn hidden_and_ignored_files_only_when_asked() {
         h.write_file(path, "");
     }
     assert_eq!(ok(&h, json!({ "patterns": ["*"] })), "src/\n  a.rs\n\n1 file");
-    assert_eq!(
-        ok(&h, json!({ "patterns": ["*"], "hidden": true })),
-        ".config/\n  a.rs\n.envrc\n.gitignore\nsrc/\n  a.rs\n\n4 files"
-    );
+    assert_eq!(ok(&h, json!({ "patterns": ["*"], "hidden": true })), ".config/\n  a.rs\n.envrc\n.gitignore\nsrc/\n  a.rs\n\n4 files");
     assert_eq!(ok(&h, json!({ "patterns": ["*"], "ignored": true })), "app.log\nsrc/\n  a.rs\ntarget/\n  x.rs\n\n3 files");
 }
 

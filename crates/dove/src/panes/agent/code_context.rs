@@ -23,10 +23,16 @@ pub(crate) enum Part {
     Text(String),
     /// The language server's declaration of the symbol asked about
     /// (clangd's `// In main` scope line kept).
-    Declaration { language: String, code: String },
+    Declaration {
+        language: String,
+        code: String,
+    },
     Lines(Excerpt),
     /// Any other fenced block.
-    Code { language: String, code: String },
+    Code {
+        language: String,
+        code: String,
+    },
 }
 
 /// Lines `first..=last` (1-based) of the file at `path`.
@@ -96,15 +102,7 @@ impl Part {
                 out.push_str(&format!("{DECLARATION_LABEL}{fence}{language}\n{code}\n{fence}\n"));
             }
             Part::Lines(excerpt) => {
-                let Excerpt {
-                    path,
-                    first,
-                    last,
-                    language,
-                    code,
-                    labelled,
-                    ..
-                } = excerpt;
+                let Excerpt { path, first, last, language, code, labelled, .. } = excerpt;
                 let fence = fence(code);
                 if *labelled {
                     out.push_str(&format!("\nLines {first}-{last} of `{path}`:\n\n"));
@@ -417,29 +415,13 @@ fn classify(before: &str, language: String, code: String, closed: bool) -> (&str
         if let Some((kept, path, first, last)) = lines_label(before)
             && last + 1 == first + count
         {
-            let excerpt = Excerpt {
-                path: path.to_owned(),
-                first,
-                last,
-                language,
-                code,
-                marked: None,
-                labelled: true,
-            };
+            let excerpt = Excerpt { path: path.to_owned(), first, last, language, code, marked: None, labelled: true };
             return (kept, Part::Lines(excerpt));
         }
         if let Some(file) = named_before(before) {
             let last = file.last.unwrap_or(file.line);
             if file.col == 0 && last + 1 == file.line + count {
-                let excerpt = Excerpt {
-                    path: file.path,
-                    first: file.line,
-                    last,
-                    language,
-                    code,
-                    marked: None,
-                    labelled: false,
-                };
+                let excerpt = Excerpt { path: file.path, first: file.line, last, language, code, marked: None, labelled: false };
                 return (before, Part::Lines(excerpt));
             }
         }
@@ -456,8 +438,7 @@ fn lines_label(before: &str) -> Option<(&str, &str, usize, usize)> {
     let (range, path) = label.split_once(" of `")?;
     let (first, last) = range.split_once('-')?;
     let (first, last) = (first.parse().ok()?, last.parse().ok()?);
-    (!path.is_empty() && !path.contains(['`', '\n']) && first >= 1 && last >= first)
-        .then_some((&before[..start], path, first, last))
+    (!path.is_empty() && !path.contains(['`', '\n']) && first >= 1 && last >= first).then_some((&before[..start], path, first, last))
 }
 
 /// The file range `before` names right before a block: "… `path:4-9`:\n\n".
@@ -538,10 +519,7 @@ mod tests {
     fn hover_parts() -> Vec<Part> {
         marked(vec![
             Part::Text("Explain `queue` (local), used at `tests/queue_test.cpp:6`.\n".into()),
-            Part::Declaration {
-                language: "cpp".into(),
-                code: "// In main\nrender::Queue queue".into(),
-            },
+            Part::Declaration { language: "cpp".into(), code: "// In main\nrender::Queue queue".into() },
             Part::lines("tests/queue_test.cpp", 1, QUEUE_TEST.map(String::from).to_vec(), "cpp"),
         ])
     }
@@ -563,8 +541,16 @@ mod tests {
     #[test]
     fn a_problem_its_documentation_and_a_selection_read_back_the_same() {
         let problem = marked(vec![
-            Part::Text("Explain this error E0308 from rustc at `src/main.rs:3:9` and how to fix it:\n\n> mismatched types\n> expected `u32`\n".into()),
-            Part::lines("src/main.rs", 0, ["fn main() {", "    let a = 1;", "    let b: u32 = \"x\";", "}", ""].map(String::from).to_vec(), "rust"),
+            Part::Text(
+                "Explain this error E0308 from rustc at `src/main.rs:3:9` and how to fix it:\n\n> mismatched types\n> expected `u32`\n"
+                    .into(),
+            ),
+            Part::lines(
+                "src/main.rs",
+                0,
+                ["fn main() {", "    let a = 1;", "    let b: u32 = \"x\";", "}", ""].map(String::from).to_vec(),
+                "rust",
+            ),
         ]);
         assert!(matches!(&problem[1], Part::Lines(excerpt) if excerpt.marked == Some(3)));
         assert_eq!(parse(&text(&problem)), problem);
@@ -627,10 +613,7 @@ mod tests {
     fn an_unterminated_fence_runs_to_the_end() {
         assert_eq!(
             parse("Look:\n```cpp\nint a;\nint b;\n"),
-            [
-                Part::Text("Look:\n".into()),
-                Part::Code { language: "cpp".into(), code: "int a;\nint b;".into() },
-            ]
+            [Part::Text("Look:\n".into()), Part::Code { language: "cpp".into(), code: "int a;\nint b;".into() },]
         );
         // Its label alone doesn't make it a declaration or lines of a file.
         let cut = "x\n\nLines 1-2 of `a.rs`:\n\n```rust\nfn a() {}";
@@ -672,7 +655,10 @@ mod tests {
         assert_eq!((quote.excerpt.first, quote.excerpt.last), (1, 3));
         assert_eq!(quote.excerpt.code, "fn area(w: u32, h: u32) -> u32 {\n    w * h\n}");
         let sent = with_quotes("Why not checked_mul?".into(), std::slice::from_ref(&quote));
-        assert_eq!(sent, "Why not checked_mul?\n\nLines 1-3 of `src/area.rs`:\n\n```rust\nfn area(w: u32, h: u32) -> u32 {\n    w * h\n}\n```\n");
+        assert_eq!(
+            sent,
+            "Why not checked_mul?\n\nLines 1-3 of `src/area.rs`:\n\n```rust\nfn area(w: u32, h: u32) -> u32 {\n    w * h\n}\n```\n"
+        );
         // The chat folds them back into a chip under the question.
         assert_eq!(parse(&sent), [Part::Text("Why not checked_mul?\n".into()), Part::Lines(quote.excerpt.clone())]);
         // One line, the last one, and lines the text does not have.
@@ -701,7 +687,15 @@ mod tests {
         let output = Quote::text("cargo check", "error[E0308]\n  --> src/a.rs:3\n", Source::Output);
         let problems = Quote::text("Problems", "src/a.rs:3 error mismatched types", Source::Problems);
         let symbol = Quote {
-            excerpt: Excerpt { path: "src/area.rs".into(), first: 1, last: 3, language: "rust".into(), code: "fn area(w: u32, h: u32) -> u32 {\n    w * h\n}".into(), marked: None, labelled: false },
+            excerpt: Excerpt {
+                path: "src/area.rs".into(),
+                first: 1,
+                last: 3,
+                language: "rust".into(),
+                code: "fn area(w: u32, h: u32) -> u32 {\n    w * h\n}".into(),
+                marked: None,
+                labelled: false,
+            },
             before: false,
             source: Source::Symbol("area".into()),
         };

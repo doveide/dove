@@ -35,12 +35,7 @@ pub struct Command {
 
 impl Command {
     pub fn new(program: impl Into<PathBuf>, cwd: impl Into<PathBuf>) -> Self {
-        Self {
-            program: program.into(),
-            args: Vec::new(),
-            cwd: cwd.into(),
-            env: Vec::new(),
-        }
+        Self { program: program.into(), args: Vec::new(), cwd: cwd.into(), env: Vec::new() }
     }
 
     pub fn arg(mut self, arg: impl Into<String>) -> Self {
@@ -61,10 +56,7 @@ impl Command {
     /// The command as a user would type it (program by file stem, arguments
     /// quoted when they hold spaces).
     pub fn display(&self) -> String {
-        let program = self
-            .program
-            .file_stem()
-            .map_or_else(|| self.program.to_string_lossy(), |stem| stem.to_string_lossy());
+        let program = self.program.file_stem().map_or_else(|| self.program.to_string_lossy(), |stem| stem.to_string_lossy());
         let mut text = program.into_owned();
         for arg in &self.args {
             text.push(' ');
@@ -169,31 +161,16 @@ pub trait TestRunner: Sync {
 pub enum DebugTarget {
     /// A native test executable (lldb-dap): a cargo test binary with the
     /// test's filter, a CTest test's command.
-    Native {
-        program: PathBuf,
-        args: Vec<String>,
-        cwd: PathBuf,
-        env: Vec<(String, String)>,
-    },
+    Native { program: PathBuf, args: Vec<String>, cwd: PathBuf, env: Vec<(String, String)> },
     /// `go test` of a package folder under Delve (`mode: test`), with
     /// `-test.run` arguments.
     GoTest { package_dir: PathBuf, args: Vec<String> },
     /// A Python module (`pytest`) run by `python` under debugpy.
-    PythonModule {
-        python: PathBuf,
-        module: String,
-        args: Vec<String>,
-        cwd: PathBuf,
-    },
+    PythonModule { python: PathBuf, module: String, args: Vec<String>, cwd: PathBuf },
     /// A Node script (the test runner's entry, or a `node --test` file)
     /// under js-debug; `runtime_args` go to node itself, before the script
     /// (`--test-name-pattern=…`).
-    Node {
-        program: PathBuf,
-        runtime_args: Vec<String>,
-        args: Vec<String>,
-        cwd: PathBuf,
-    },
+    Node { program: PathBuf, runtime_args: Vec<String>, args: Vec<String>, cwd: PathBuf },
     /// `dotnet test` started with `VSTEST_HOST_DEBUG=1` (in `command`): its
     /// test host prints `Process Id: N` and waits for netcoredbg to attach.
     DotnetHost { command: Command },
@@ -214,26 +191,11 @@ pub fn all() -> [&'static dyn TestRunner; 7] {
 
 /// The runner for projects of `kind`.
 pub fn runner(kind: Kind) -> &'static dyn TestRunner {
-    all()
-        .into_iter()
-        .find(|runner| runner.kinds().contains(&kind))
-        .expect("every kind has a runner")
+    all().into_iter().find(|runner| runner.kinds().contains(&kind)).expect("every kind has a runner")
 }
 
 /// Folders that are never projects of their own.
-const SKIPPED_DIRS: &[&str] = &[
-    "node_modules",
-    "target",
-    "vendor",
-    "dist",
-    "build",
-    "out",
-    "bin",
-    "obj",
-    "__pycache__",
-    "venv",
-    "env",
-];
+const SKIPPED_DIRS: &[&str] = &["node_modules", "target", "vendor", "dist", "build", "out", "bin", "obj", "__pycache__", "venv", "env"];
 
 /// The folders runners look for projects in: `root`, and the folders up to
 /// two levels below it, skipping hidden, dependency and output folders.
@@ -276,9 +238,7 @@ pub fn detect(root: &Path, custom: Option<&crate::CustomConfig>) -> Vec<Project>
     projects.sort_by(|a, b| a.root.cmp(&b.root).then(a.kind.cmp(&b.kind)));
     let mut kept: Vec<Project> = Vec::with_capacity(projects.len());
     for project in projects {
-        let nested = kept
-            .iter()
-            .any(|outer| outer.kind == project.kind && project.root.starts_with(&outer.root));
+        let nested = kept.iter().any(|outer| outer.kind == project.kind && project.root.starts_with(&outer.root));
         if !nested {
             kept.push(project);
         }
@@ -298,17 +258,8 @@ mod tests {
 
     #[test]
     fn every_kind_has_a_runner() {
-        for kind in [
-            Kind::Cargo,
-            Kind::Go,
-            Kind::CTest,
-            Kind::Pytest,
-            Kind::Vitest,
-            Kind::Jest,
-            Kind::NodeTest,
-            Kind::Dotnet,
-            Kind::Custom,
-        ] {
+        for kind in [Kind::Cargo, Kind::Go, Kind::CTest, Kind::Pytest, Kind::Vitest, Kind::Jest, Kind::NodeTest, Kind::Dotnet, Kind::Custom]
+        {
             assert!(runner(kind).kinds().contains(&kind));
         }
     }

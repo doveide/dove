@@ -82,11 +82,7 @@ fn runs_dir(root: &Path) -> PathBuf {
     // FNV-1a: the same folder every run.
     let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3));
     let name = root.file_name().map_or_else(|| "project".into(), |name| name.to_string_lossy().into_owned());
-    dove_home::data_local_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("dove")
-        .join("pr-runs")
-        .join(format!("{name}-{:08x}", hash as u32))
+    dove_home::data_local_dir().unwrap_or_else(std::env::temp_dir).join("dove").join("pr-runs").join(format!("{name}-{:08x}", hash as u32))
 }
 
 pub struct ReviewRun {
@@ -142,7 +138,11 @@ impl ReviewRun {
 
     /// The run for pull request `number`, and its session.
     pub fn for_pr(number: u64, cx: &App) -> Option<(Entity<AgentSession>, Entity<Self>)> {
-        cx.try_global::<ReviewRuns>()?.0.values().filter(|run| run.read(cx).pr.number == number).find_map(|run| Some((run.read(cx).session.upgrade()?, run.clone())))
+        cx.try_global::<ReviewRuns>()?
+            .0
+            .values()
+            .filter(|run| run.read(cx).pr.number == number)
+            .find_map(|run| Some((run.read(cx).session.upgrade()?, run.clone())))
     }
 
     /// Whether finished jobs wait for you to let them push.
@@ -250,7 +250,8 @@ impl ReviewRun {
         }
         let summary = result.unwrap_or_default();
         let alone = jobs::alone(&self.jobs, ix);
-        let mut remote = GitRemote { tree: self.tree.clone(), root: self.root.clone(), remote: self.remote.clone(), head: self.pr.head.clone() };
+        let mut remote =
+            GitRemote { tree: self.tree.clone(), root: self.root.clone(), remote: self.remote.clone(), head: self.pr.head.clone() };
         let work = cx.background_executor().spawn(async move { jobs::finish(&mut remote, &job, &edited, alone, &summary) });
         self.finishing = Some(cx.spawn(async move |this, cx| {
             let state = work.await;

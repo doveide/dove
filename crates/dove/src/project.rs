@@ -208,9 +208,7 @@ impl Project {
             }
             return;
         };
-        let read = cx
-            .background_executor()
-            .spawn(async move { dove_git::read_state(&root) });
+        let read = cx.background_executor().spawn(async move { dove_git::read_state(&root) });
         self.git_task = Some(cx.spawn(async move |this, cx| {
             let result = read.await;
             let _ = this.update(cx, |this, cx| {
@@ -245,9 +243,7 @@ impl Project {
         self.indexing = true;
         let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         self.read_so_far = read.clone();
-        let walk = cx
-            .background_executor()
-            .spawn(async move { index_files(&root, &read) });
+        let walk = cx.background_executor().spawn(async move { index_files(&root, &read) });
         self.index_task = Some(cx.spawn(async move |this, cx| {
             let files = walk.await;
             let _ = this.update(cx, |this, cx| {
@@ -283,10 +279,7 @@ impl Project {
 
     /// Record a notice for the bell menu.
     pub fn push_notice(&mut self, level: NoticeLevel, text: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.notices.push(Notice {
-            level,
-            text: text.into(),
-        });
+        self.notices.push(Notice { level, text: text.into() });
         if self.notices.len() > 100 {
             self.notices.remove(0);
         }

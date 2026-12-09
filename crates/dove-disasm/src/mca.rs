@@ -34,11 +34,7 @@ pub struct Report {
 
 impl Report {
     pub fn cycles_per_iteration(&self) -> f32 {
-        if self.iterations == 0 {
-            0.
-        } else {
-            self.total_cycles as f32 / self.iterations as f32
-        }
+        if self.iterations == 0 { 0. } else { self.total_cycles as f32 / self.iterations as f32 }
     }
 }
 
@@ -156,9 +152,7 @@ pub fn run(mca: &Path, arch: Arch, cpu: &str, asm: &str, iterations: u32, cancel
 pub fn parse(text: &str) -> Report {
     let mut report = Report::default();
     let lines: Vec<&str> = text.lines().collect();
-    let number = |line: &str| -> Option<f32> {
-        line.split(':').nth(1)?.split_whitespace().next()?.parse().ok()
-    };
+    let number = |line: &str| -> Option<f32> { line.split(':').nth(1)?.split_whitespace().next()?.parse().ok() };
     let percent = |line: &str| -> Option<f32> {
         let open = line.find('[')?;
         let close = line[open..].find(']')? + open;
@@ -197,10 +191,7 @@ pub fn parse(text: &str) -> Report {
 /// The "Instruction Info" table, read by its header's column positions
 /// (newer versions add columns).
 fn instruction_info(lines: &[&str]) -> Vec<InsnInfo> {
-    let Some(header_ix) = lines
-        .iter()
-        .position(|line| line.trim_start().starts_with("[1]") && line.contains("Instructions:"))
-    else {
+    let Some(header_ix) = lines.iter().position(|line| line.trim_start().starts_with("[1]") && line.contains("Instructions:")) else {
         return Vec::new();
     };
     // Legend: "[4]: MayLoad".
@@ -208,9 +199,7 @@ fn instruction_info(lines: &[&str]) -> Vec<InsnInfo> {
         lines.iter().find_map(|line| {
             let line = line.trim();
             let (column, label) = line.split_once(':')?;
-            (label.trim() == name)
-                .then(|| column.trim_matches(|c| c == '[' || c == ']').parse::<usize>().ok())
-                .flatten()
+            (label.trim() == name).then(|| column.trim_matches(|c| c == '[' || c == ']').parse::<usize>().ok()).flatten()
         })
     };
     let header = lines[header_ix];

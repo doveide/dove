@@ -8,8 +8,8 @@
 use std::collections::BTreeMap;
 
 use crate::model::{
-    AgentLimits, AgentNode, Ask, Builtin, Condition, Flow, FlowId, FlowLimits, Graph, McpGrant, McpGrants, Node, NodeId, NodeKind, PortId, PortRef,
-    Schedule, ToolGrants, Wire, WireId, WireKind,
+    AgentLimits, AgentNode, Ask, Builtin, Condition, Flow, FlowId, FlowLimits, Graph, McpGrant, McpGrants, Node, NodeId, NodeKind, PortId,
+    PortRef, Schedule, ToolGrants, Wire, WireId, WireKind,
 };
 
 /// One template as the gallery shows it.
@@ -195,11 +195,19 @@ fn review_a_pull_request() -> Flow {
     let mut g = Builder::new();
     g.node("trigger", 0., NodeKind::OnPullRequest { branch: None });
     g.agent("reviewer", 1., agent("Reviewer", "@reviewer", "Reads the pull request and writes what should change.", &[Builtin::Terminal]));
-    g.node("safe", 2., NodeKind::Branch {
-        condition: Condition::Judge { question: "Is this change free of unsafe code?".into(), model: "@runner".into() },
-    });
+    g.node(
+        "safe",
+        2.,
+        NodeKind::Branch {
+            condition: Condition::Judge { question: "Is this change free of unsafe code?".into(), model: "@runner".into() },
+        },
+    );
     g.name("safe", "Safe?");
-    g.node("comment", 3., NodeKind::RunCommand { title: "Comment".into(), command: "gh pr comment {pr} --body \"{input}\"".into(), timeout_secs: None });
+    g.node(
+        "comment",
+        3.,
+        NodeKind::RunCommand { title: "Comment".into(), command: "gh pr comment {pr} --body \"{input}\"".into(), timeout_secs: None },
+    );
     g.starts("trigger", "reviewer");
     g.next("reviewer.then", "safe.check");
     g.data("reviewer.result", "safe.value");
@@ -213,7 +221,11 @@ fn port_a_file() -> Flow {
     let mut g = Builder::new();
     g.node("trigger", 0., NodeKind::OnPrompt);
     g.agent("reader", 1., agent("Reader", "@runner", "Reads the file and its tests and says what it does.", &[]));
-    g.agent("porter", 2., agent("Porter", "@worker", "Writes the file in the other language, its tests too.", &[Builtin::EditFiles, Builtin::Terminal]));
+    g.agent(
+        "porter",
+        2.,
+        agent("Porter", "@worker", "Writes the file in the other language, its tests too.", &[Builtin::EditFiles, Builtin::Terminal]),
+    );
     g.node("tests", 3., NodeKind::RunTests { title: "Run tests".into(), filter: None });
     g.node("report", 4., g.report());
     g.starts("trigger", "reader");
@@ -229,7 +241,16 @@ fn port_a_file() -> Flow {
 fn nightly_updates() -> Flow {
     let mut g = Builder::new();
     g.node("trigger", 0., NodeKind::OnSchedule { schedule: Schedule::Daily { at: "02:00".into() } });
-    g.agent("updater", 1., agent("Updater", "@runner", "Bumps the dependencies to their newest compatible versions.", &[Builtin::EditFiles, Builtin::Terminal]));
+    g.agent(
+        "updater",
+        1.,
+        agent(
+            "Updater",
+            "@runner",
+            "Bumps the dependencies to their newest compatible versions.",
+            &[Builtin::EditFiles, Builtin::Terminal],
+        ),
+    );
     g.node("build", 2., NodeKind::Build { title: "Build".into(), check_only: false });
     g.node("pr", 3., NodeKind::OpenPullRequest { title: "Update dependencies".into(), draft: false });
     g.node("report", 4., g.report());
@@ -245,11 +266,19 @@ fn nightly_updates() -> Flow {
 fn explain_a_codebase() -> Flow {
     let mut g = Builder::new();
     g.node("trigger", 0., NodeKind::OnPrompt);
-    g.agent("reader", 1., AgentNode {
-        limits: AgentLimits { copies: 4, ..AgentLimits::default() },
-        ..agent("Reader", "@runner", "Reads one folder and notes what it does.", &[])
-    });
-    g.lead("writer", 2., agent("Writer", "@lead", "Splits the project into folders, then sums the Readers' notes up into one explanation.", &[]));
+    g.agent(
+        "reader",
+        1.,
+        AgentNode {
+            limits: AgentLimits { copies: 4, ..AgentLimits::default() },
+            ..agent("Reader", "@runner", "Reads one folder and notes what it does.", &[])
+        },
+    );
+    g.lead(
+        "writer",
+        2.,
+        agent("Writer", "@lead", "Splits the project into folders, then sums the Readers' notes up into one explanation.", &[]),
+    );
     g.node("report", 3., g.report());
     g.starts("trigger", "writer");
     g.wire(WireKind::HandsWorkTo, "writer.hands", "reader.task");
@@ -284,12 +313,24 @@ fn reverse_a_function() -> Flow {
     let mut g = Builder::new();
     g.node("trigger", 0., NodeKind::OnPrompt);
     let ida = McpGrants::Some(BTreeMap::from([("ida".to_owned(), McpGrant::All)]));
-    g.agent("analyst", 1., AgentNode {
-        tools: ToolGrants { builtin: Default::default(), mcp: ida },
-        ..agent("Analyst", "deepseek/deepseek-v4", "Pulls the function out with IDA and decompiles it.", &[])
-    });
-    g.agent("reverser", 2., agent("Reverser", "anthropic/claude-opus-5-5", "Explains what the function does, from the decompiled code alone.", &[]));
-    g.agent("coder", 3., agent("Coder", "deepseek/deepseek-v4", "Rewrites the function as readable code.", &[Builtin::EditFiles, Builtin::Terminal]));
+    g.agent(
+        "analyst",
+        1.,
+        AgentNode {
+            tools: ToolGrants { builtin: Default::default(), mcp: ida },
+            ..agent("Analyst", "deepseek/deepseek-v4", "Pulls the function out with IDA and decompiles it.", &[])
+        },
+    );
+    g.agent(
+        "reverser",
+        2.,
+        agent("Reverser", "anthropic/claude-opus-5-5", "Explains what the function does, from the decompiled code alone.", &[]),
+    );
+    g.agent(
+        "coder",
+        3.,
+        agent("Coder", "deepseek/deepseek-v4", "Rewrites the function as readable code.", &[Builtin::EditFiles, Builtin::Terminal]),
+    );
     g.node("report", 4., g.report());
     g.starts("trigger", "analyst");
     g.next("analyst.then", "reverser.start");
@@ -306,7 +347,11 @@ fn reverse_a_function() -> Flow {
 fn write_docs_for_changes() -> Flow {
     let mut g = Builder::new();
     g.node("trigger", 0., NodeKind::OnMerge { branch: None });
-    g.agent("writer", 1., agent("Writer", "@worker", "Writes or updates the docs for what the merge changed.", &[Builtin::EditFiles, Builtin::Terminal]));
+    g.agent(
+        "writer",
+        1.,
+        agent("Writer", "@worker", "Writes or updates the docs for what the merge changed.", &[Builtin::EditFiles, Builtin::Terminal]),
+    );
     g.node("ask", 2., NodeKind::ask_me_first("Open a pull request with these docs?"));
     g.node("pr", 3., NodeKind::OpenPullRequest { title: "Update the docs".into(), draft: false });
     g.starts("trigger", "writer");
@@ -319,12 +364,20 @@ fn write_docs_for_changes() -> Flow {
 fn triage_new_issues() -> Flow {
     let mut g = Builder::new();
     g.node("trigger", 0., NodeKind::OnIssue { label: None });
-    g.agent("reader", 1., AgentNode {
-        instructions: "Answer with one label name only, one the repository already has.".into(),
-        ..agent("Reader", "@runner", "Reads the issue and picks a label for it.", &[Builtin::Terminal])
-    });
+    g.agent(
+        "reader",
+        1.,
+        AgentNode {
+            instructions: "Answer with one label name only, one the repository already has.".into(),
+            ..agent("Reader", "@runner", "Reads the issue and picks a label for it.", &[Builtin::Terminal])
+        },
+    );
     g.agent("finder", 2., agent("Finder", "@worker", "Finds the code the issue is likely about and suggests a fix.", &[]));
-    g.node("label", 3., NodeKind::RunCommand { title: "Label".into(), command: "gh issue edit {issue} --add-label \"{input}\"".into(), timeout_secs: None });
+    g.node(
+        "label",
+        3.,
+        NodeKind::RunCommand { title: "Label".into(), command: "gh issue edit {issue} --add-label \"{input}\"".into(), timeout_secs: None },
+    );
     g.node("report", 4., g.report());
     g.starts("trigger", "reader");
     g.next("reader.then", "finder.start");
@@ -445,7 +498,12 @@ mod tests {
             let errors: Vec<_> = validate(&flow).into_iter().filter(|problem| problem.severity == Severity::Error).collect();
             assert!(errors.is_empty(), "{}: {errors:#?}", entry.id);
             for wire in &flow.graph.wires {
-                assert_eq!(crate::ports::connect(&Graph { wires: Vec::new(), ..flow.graph.clone() }, &flow.swarms, &wire.from, &wire.to), Ok(wire.kind), "{}: {wire:?}", entry.id);
+                assert_eq!(
+                    crate::ports::connect(&Graph { wires: Vec::new(), ..flow.graph.clone() }, &flow.swarms, &wire.from, &wire.to),
+                    Ok(wire.kind),
+                    "{}: {wire:?}",
+                    entry.id
+                );
             }
             assert!(CATEGORIES.contains(&entry.category), "{}", entry.id);
             assert_eq!(flow.template.as_deref(), Some(entry.id));

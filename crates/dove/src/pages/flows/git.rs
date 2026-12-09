@@ -79,7 +79,9 @@ pub fn me(root: &Path) -> Me {
 
 /// The current branch (`None` when detached).
 pub fn branch(root: &Path) -> Option<String> {
-    git(root, &["rev-parse", "--abbrev-ref", "HEAD"]).map(|text| text.trim().to_owned()).filter(|branch| !branch.is_empty() && branch != "HEAD")
+    git(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|text| text.trim().to_owned())
+        .filter(|branch| !branch.is_empty() && branch != "HEAD")
 }
 
 /// `origin`'s page on GitHub: `https://github.com/owner/repo`.

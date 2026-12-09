@@ -93,9 +93,9 @@ struct Row {
 
 /// `provider` and the login's identity, hashed: one row per identity.
 fn identity_key(provider: &str, credentials: &OAuthCredentials) -> Option<String> {
-    credentials.identity().map(|identity| {
-        Sha256::digest(format!("{provider}\n{identity}").as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
-    })
+    credentials
+        .identity()
+        .map(|identity| Sha256::digest(format!("{provider}\n{identity}").as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 /// The provider id `provider`'s credentials are stored under (`store_as`).
@@ -140,10 +140,7 @@ impl AuthStore {
 
     /// [`Self::open`] where the OS keyring doesn't keep the key
     /// ([`dove_os::secrets::KEYRING_KEEPS`]): it is in `auth.key`.
-    fn open_with_key_file(
-        agent_dir: &Path,
-        legacy_key: impl FnOnce() -> anyhow::Result<Option<[u8; 32]>>,
-    ) -> anyhow::Result<Self> {
+    fn open_with_key_file(agent_dir: &Path, legacy_key: impl FnOnce() -> anyhow::Result<Option<[u8; 32]>>) -> anyhow::Result<Self> {
         let mut db = open_database(agent_dir)?;
         let (key, notice) = key_file_master_key(agent_dir, &mut db, legacy_key)?;
         Self::from_db(agent_dir, db, &key, notice)
@@ -153,20 +150,13 @@ impl AuthStore {
         Self::from_db(agent_dir, open_database(agent_dir)?, key, None)
     }
 
-    fn from_db(
-        agent_dir: &Path,
-        mut db: Connection,
-        key: &[u8; 32],
-        recovery_notice: Option<&'static str>,
-    ) -> anyhow::Result<Self> {
+    fn from_db(agent_dir: &Path, mut db: Connection, key: &[u8; 32], recovery_notice: Option<&'static str>) -> anyhow::Result<Self> {
         let path = agent_dir.join("auth.db");
         db.pragma_update(None, "journal_mode", "WAL")?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute_batch(SCHEMA).with_context(|| format!("creating the schema of {}", path.display()))?;
         for column in ["source", "source_key"] {
-            let present = tx
-                .prepare("SELECT 1 FROM pragma_table_info('auth_credentials') WHERE name = ?1")?
-                .exists([column])?;
+            let present = tx.prepare("SELECT 1 FROM pragma_table_info('auth_credentials') WHERE name = ?1")?.exists([column])?;
             if !present {
                 tx.execute_batch(&format!("ALTER TABLE auth_credentials ADD COLUMN {column} TEXT DEFAULT NULL"))
                     .with_context(|| format!("adding {column} to {}", path.display()))?;
@@ -276,10 +266,7 @@ impl AuthStore {
         for id in previous {
             tx.execute("DELETE FROM auth_credentials WHERE id = ?1", [id])?;
         }
-        tx.execute(
-            "INSERT INTO auth_credentials (provider, credential_type, data) VALUES (?1, 'api_key', ?2)",
-            params![provider, sealed],
-        )?;
+        tx.execute("INSERT INTO auth_credentials (provider, credential_type, data) VALUES (?1, 'api_key', ?2)", params![provider, sealed])?;
         tx.commit()?;
         Ok(())
     }
@@ -364,9 +351,7 @@ impl AuthStore {
         match engine::login(&LoginContext { provider: spec, ui, env: &env }, method)? {
             LoginOutcome::ApiKey(key) => self.save_login_key(spec, &key),
             // A sign-in that yields a key (OpenRouter) keeps only the key.
-            LoginOutcome::OAuth(credentials) if spec.result.as_deref() == Some("api-key") => {
-                self.save_login_key(spec, &credentials.access)
-            }
+            LoginOutcome::OAuth(credentials) if spec.result.as_deref() == Some("api-key") => self.save_login_key(spec, &credentials.access),
             LoginOutcome::OAuth(credentials) => self.save_oauth(target, &credentials).map(drop),
         }
     }
@@ -504,9 +489,9 @@ impl AuthStore {
     /// The catalog entry whose refresh rule refreshes logins stored under
     /// `provider`: its own, else one that stores its logins there.
     fn refresh_spec(&self, provider: &str) -> Option<&ProviderSpec> {
-        self.spec(provider).filter(refreshes).or_else(|| {
-            spec::providers().providers.iter().filter(|spec| spec.credential_provider() == provider).find(refreshes)
-        })
+        self.spec(provider)
+            .filter(refreshes)
+            .or_else(|| spec::providers().providers.iter().filter(|spec| spec.credential_provider() == provider).find(refreshes))
     }
 
     fn lock_db(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -553,13 +538,7 @@ impl AuthStore {
         )?;
         let raw = statement
             .query_map(params![provider, kind.map(CredentialType::as_str), active], |row| {
-                Ok(RawRow {
-                    id: row.get(0)?,
-                    provider: row.get(1)?,
-                    kind: row.get(2)?,
-                    sealed: row.get(3)?,
-                    updated_at: row.get(4)?,
-                })
+                Ok(RawRow { id: row.get(0)?, provider: row.get(1)?, kind: row.get(2)?, sealed: row.get(3)?, updated_at: row.get(4)? })
             })?
             .collect::<Result<Vec<RawRow>, _>>()?;
         drop(statement);
@@ -570,13 +549,7 @@ impl AuthStore {
     fn open_row(&self, raw: RawRow) -> Option<Row> {
         let kind = CredentialType::parse(&raw.kind)?;
         match Self::unseal(&self.cipher, &raw.provider, kind, &raw.sealed) {
-            Some(data) => Some(Row {
-                id: raw.id,
-                provider: raw.provider,
-                kind,
-                data,
-                updated_at: raw.updated_at,
-            }),
+            Some(data) => Some(Row { id: raw.id, provider: raw.provider, kind, data, updated_at: raw.updated_at }),
             None => {
                 log::warn!("auth.db: credential {} ({}) can't be decrypted with the current master key", raw.id, raw.provider);
                 None
@@ -592,15 +565,7 @@ impl AuthStore {
                 "SELECT provider, credential_type, data, updated_at
                  FROM auth_credentials WHERE id = ?1 AND disabled_cause IS NULL",
                 [id],
-                |row| {
-                    Ok(RawRow {
-                        id,
-                        provider: row.get(0)?,
-                        kind: row.get(1)?,
-                        sealed: row.get(2)?,
-                        updated_at: row.get(3)?,
-                    })
-                },
+                |row| Ok(RawRow { id, provider: row.get(0)?, kind: row.get(1)?, sealed: row.get(2)?, updated_at: row.get(3)? }),
             )
             .optional()?;
         Ok(found.and_then(|raw| self.open_row(raw)))
@@ -881,9 +846,7 @@ fn random_key() -> [u8; 32] {
 fn legacy_master_key(service: &str, user: &str) -> anyhow::Result<Option<[u8; 32]>> {
     let entry = keyring::Entry::new(service, user).context("opening the legacy keyutils entry")?;
     match entry.get_secret() {
-        Ok(secret) => <[u8; 32]>::try_from(secret.as_slice())
-            .map(Some)
-            .map_err(|_| anyhow!("the legacy auth master key is not 32 bytes")),
+        Ok(secret) => <[u8; 32]>::try_from(secret.as_slice()).map(Some).map_err(|_| anyhow!("the legacy auth master key is not 32 bytes")),
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(err) => Err(err).context("reading the legacy keyutils entry"),
     }
@@ -1002,9 +965,7 @@ fn open_database(agent_dir: &Path) -> anyhow::Result<Connection> {
 }
 
 fn database_has_credentials(db: &Connection) -> anyhow::Result<bool> {
-    let table = db
-        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'auth_credentials'")?
-        .exists([])?;
+    let table = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'auth_credentials'")?.exists([])?;
     Ok(table && db.prepare("SELECT 1 FROM auth_credentials LIMIT 1")?.exists([])?)
 }
 
@@ -1235,11 +1196,7 @@ mod tests {
             assert_eq!(get("code_challenge_method"), "S256");
             assert_eq!(get("code"), "true");
             if let Some(query) = self.browser {
-                let target = format!(
-                    "{}?{query}&state={}",
-                    authorize.redirect_uri.replace("localhost", "127.0.0.1"),
-                    authorize.state
-                );
+                let target = format!("{}?{query}&state={}", authorize.redirect_uri.replace("localhost", "127.0.0.1"), authorize.state);
                 thread::spawn(move || {
                     let _ = ureq::get(&target).call();
                 });
@@ -1535,9 +1492,7 @@ mod tests {
             {
                 let db = store.lock_db();
                 let table: String = db
-                    .query_row("SELECT name FROM sqlite_master WHERE name GLOB 'auth_credentials_unreadable_*'", [], |row| {
-                        row.get(0)
-                    })
+                    .query_row("SELECT name FROM sqlite_master WHERE name GLOB 'auth_credentials_unreadable_*'", [], |row| row.get(0))
                     .unwrap();
                 assert_eq!(sealed(&db, &table), original);
             }
@@ -1745,7 +1700,10 @@ mod tests {
     fn a_request_through_the_anthropic_api_sends_its_key_as_x_api_key() {
         use crate::{
             catalog::bundled,
-            providers::{anthropic::AnthropicProvider, test_support::{collect, serve, sse, text_of, user}},
+            providers::{
+                anthropic::AnthropicProvider,
+                test_support::{collect, serve, sse, text_of, user},
+            },
             types::{Context, StreamOptions},
         };
         const PONG: &str = concat!(
@@ -1846,8 +1804,7 @@ mod tests {
         {
             let db = store.lock_db();
             db.execute("UPDATE auth_credentials SET source = 'dove' WHERE id = ?1", [own]).unwrap();
-            db.execute("UPDATE auth_credentials SET source = 'elsewhere', source_key = 'anthropic' WHERE id = ?1", [copied])
-                .unwrap();
+            db.execute("UPDATE auth_credentials SET source = 'elsewhere', source_key = 'anthropic' WHERE id = ?1", [copied]).unwrap();
         }
         drop(store);
 

@@ -106,7 +106,7 @@ pub(crate) fn find(patterns: &[String], source: &str, lang: Lang, errors: &mut V
             Err(error) => {
                 errors.push(format!("ast pattern `{text}` doesn't parse as {lang:?}: {error}"));
                 continue;
-            },
+            }
         };
         if let Some(found) = root.root().find(&pattern) {
             return Some((index, found.range()));

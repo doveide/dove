@@ -148,11 +148,7 @@ pub fn background(cx: &mut App) -> Entity<Background> {
         let subscription = cx.subscribe(&tabs, |this: &mut Background, _, started: &crate::tool_watch::ServiceStarted, cx| {
             this.add_service(started.0.clone(), started.1, cx);
         });
-        Background {
-            next_key: 1,
-            _services: Some(subscription),
-            ..Background::default()
-        }
+        Background { next_key: 1, _services: Some(subscription), ..Background::default() }
     });
     cx.set_global(BackgroundGlobal(background.clone()));
     background
@@ -200,7 +196,8 @@ impl Background {
 
     fn add_service(&mut self, feed: ServiceFeed, task: EntityId, cx: &mut Context<Self>) {
         // A restarted service replaces its old row.
-        self.processes.retain(|process| !matches!(&process.origin, Origin::Agent(old) if old.name() == feed.name() && old.cwd() == feed.cwd()));
+        self.processes
+            .retain(|process| !matches!(&process.origin, Origin::Agent(old) if old.name() == feed.name() && old.cwd() == feed.cwd()));
         let key = self.next_key();
         let (replay, events) = feed.subscribe();
         let (sender, received) = smol::channel::bounded::<Event>(super::program::BACKLOG);
@@ -552,12 +549,8 @@ pub fn taken_port<'a>(lines: impl Iterator<Item = &'a str>, known: Option<u16>) 
                 .and_then(|word| word.parse::<u16>().ok())
         });
         // `:::5173` (Node's "address already in use :::5173").
-        let colons = || {
-            lower
-                .rsplit(':')
-                .next()
-                .and_then(|tail| tail.trim().trim_end_matches(|c: char| !c.is_ascii_digit()).parse::<u16>().ok())
-        };
+        let colons =
+            || lower.rsplit(':').next().and_then(|tail| tail.trim().trim_end_matches(|c: char| !c.is_ascii_digit()).parse::<u16>().ok());
         return named.or_else(colons).or(known);
     }
     None

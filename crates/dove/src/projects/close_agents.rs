@@ -152,9 +152,13 @@ pub fn lead(closing: Closing, projects: &[Working]) -> String {
     match (closing, one) {
         (Closing::Quit, Some(one)) => format!("Quitting dove stops {them}. {their} work so far stays {}.", one.place()),
         (Closing::Quit, None) => format!("Quitting dove stops {them}. {their} work so far stays where it is:"),
-        (Closing::Window, Some(one)) => format!("Closing {}'s window doesn't have to stop {them}. {their} work stays {} either way.", one.name, one.place()),
+        (Closing::Window, Some(one)) => {
+            format!("Closing {}'s window doesn't have to stop {them}. {their} work stays {} either way.", one.name, one.place())
+        }
         (Closing::Window, None) => format!("Closing this window doesn't have to stop {them}. {their} work stays where it is either way:"),
-        (Closing::Project, Some(one)) => format!("Closing {} doesn't have to stop {them}. {their} work stays {} either way.", one.name, one.place()),
+        (Closing::Project, Some(one)) => {
+            format!("Closing {} doesn't have to stop {them}. {their} work stays {} either way.", one.name, one.place())
+        }
         (Closing::Project, None) => format!("Closing it doesn't have to stop {them}. {their} work stays where it is either way:"),
     }
 }
@@ -334,7 +338,9 @@ impl CloseAgentsDialog {
         let choices: Vec<Value> = self
             .choices()
             .into_iter()
-            .map(|choice| at(choice_id(choice), json!({ "label": choice.label(), "detail": self.detail(choice), "picked": choice == self.choice })))
+            .map(|choice| {
+                at(choice_id(choice), json!({ "label": choice.label(), "detail": self.detail(choice), "picked": choice == self.choice }))
+            })
             .collect();
         json!({
             "title": title(&self.projects),
@@ -361,41 +367,63 @@ impl Render for CloseAgentsDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let this = cx.entity().downgrade();
-        let group = div().id("close-agents-choices").role(accesskit::Role::RadioGroup).aria_label("What happens to the agents").flex().flex_col().gap(px(6.));
+        let group = div()
+            .id("close-agents-choices")
+            .role(accesskit::Role::RadioGroup)
+            .aria_label("What happens to the agents")
+            .flex()
+            .flex_col()
+            .gap(px(6.));
         let options = self.choices().into_iter().fold(group, |column, choice| {
             let on = self.choice == choice;
-            let option = div()
-                .id(choice_id(choice))
-                // Focus stays on the card, where Tab and the arrows move the
-                // choice: the picked one is what a screen reader says is
-                // focused.
-                .role(accesskit::Role::RadioButton)
-                .aria_label(choice.label())
-                .aria_description(self.detail(choice))
-                .aria_toggled(accesskit::Toggled::from(on))
-                .when(on, |this| this.aria_active_descendant())
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .py(px(9.))
-                .px(px(11.))
-                .rounded(px(8.))
-                .cursor_pointer()
-                .map(|this| if on { this.bg(with_alpha(t.blue, 0x14)).border(px(1.5)).border_color(t.blue) } else { this.border_1().border_color(t.veil(0x1a)).hover(|this| this.bg(t.veil(0x08))) })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.choice = choice;
-                    cx.notify();
-                }))
-                .child(div().flex_none().size(px(16.)).rounded_full().map(|this| if on { this.border(px(4.5)).border_color(t.blue) } else { this.border_1().border_color(t.veil(0x4d)) }))
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .child(div().text_size(px(12.5)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(choice.label()))
-                        .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(self.detail(choice))),
-                );
+            let option =
+                div()
+                    .id(choice_id(choice))
+                    // Focus stays on the card, where Tab and the arrows move the
+                    // choice: the picked one is what a screen reader says is
+                    // focused.
+                    .role(accesskit::Role::RadioButton)
+                    .aria_label(choice.label())
+                    .aria_description(self.detail(choice))
+                    .aria_toggled(accesskit::Toggled::from(on))
+                    .when(on, |this| this.aria_active_descendant())
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .py(px(9.))
+                    .px(px(11.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .map(|this| {
+                        if on {
+                            this.bg(with_alpha(t.blue, 0x14)).border(px(1.5)).border_color(t.blue)
+                        } else {
+                            this.border_1().border_color(t.veil(0x1a)).hover(|this| this.bg(t.veil(0x08)))
+                        }
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.choice = choice;
+                        cx.notify();
+                    }))
+                    .child(div().flex_none().size(px(16.)).rounded_full().map(|this| {
+                        if on { this.border(px(4.5)).border_color(t.blue) } else { this.border_1().border_color(t.veil(0x4d)) }
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .line_height(px(15.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.text)
+                                    .child(choice.label()),
+                            )
+                            .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(self.detail(choice))),
+                    );
             column.child(self.measured(choice_id(choice), option))
         });
         let rows = rows(&self.projects);
@@ -423,57 +451,69 @@ impl Render for CloseAgentsDialog {
             .child(
                 ui::body()
                     .child(line(lead(self.closing, &self.projects)))
-                    .when(!rows.is_empty(), |body| body.child(rows.into_iter().fold(div().flex().flex_col().pl(px(10.)), |list, row| list.child(line(format!("· {row}"))))))
+                    .when(!rows.is_empty(), |body| {
+                        body.child(
+                            rows.into_iter().fold(div().flex().flex_col().pl(px(10.)), |list, row| list.child(line(format!("· {row}")))),
+                        )
+                    })
                     .when_some(waiting_line(&self.waiting, self.resumes), |body, waiting| body.child(line(waiting)))
                     .child(options),
             )
             .child(
                 ui::foot(&t)
-                    .child(self.measured(
-                        "close-agents-remember",
-                        div()
-                            .id("close-agents-remember")
-                            .role(accesskit::Role::CheckBox)
-                            .aria_label("Don't ask again")
-                            .aria_toggled(accesskit::Toggled::from(remember))
-                            .flex()
-                            .items_center()
-                            .gap(px(7.))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.remember = !remember;
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(14.))
-                                    .rounded(px(4.))
-                                    .map(|this| if remember { this.bg(t.blue) } else { this.border_1().border_color(t.veil(0x4d)) })
-                                    .when(remember, |this| this.child(Icon::new(IconName::Check).size(px(10.)).text_color(gpui_kit::white()))),
-                            )
-                            .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_secondary).child("Don't ask again")),
-                    ))
+                    .child(
+                        self.measured(
+                            "close-agents-remember",
+                            div()
+                                .id("close-agents-remember")
+                                .role(accesskit::Role::CheckBox)
+                                .aria_label("Don't ask again")
+                                .aria_toggled(accesskit::Toggled::from(remember))
+                                .flex()
+                                .items_center()
+                                .gap(px(7.))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remember = !remember;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(14.))
+                                        .rounded(px(4.))
+                                        .map(|this| if remember { this.bg(t.blue) } else { this.border_1().border_color(t.veil(0x4d)) })
+                                        .when(remember, |this| {
+                                            this.child(Icon::new(IconName::Check).size(px(10.)).text_color(gpui_kit::white()))
+                                        }),
+                                )
+                                .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_secondary).child("Don't ask again")),
+                        ),
+                    )
                     .child(div().flex_1())
-                    .child(self.measured(
-                        "close-agents-cancel",
-                        ui::outline_btn("close-agents-cancel", "Cancel", None, &t)
-                            .role(accesskit::Role::Button)
-                            .aria_label("Cancel")
-                            .aria_keyshortcuts("Escape")
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(CloseAgentsEvent::Cancel))),
-                    ))
-                    .child(self.measured(
-                        "close-agents-close",
-                        ui::light_btn("close-agents-close", close.clone(), None, &t)
-                            .role(accesskit::Role::Button)
-                            .aria_label(close)
-                            .aria_keyshortcuts("Enter")
-                            .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
-                    )),
+                    .child(
+                        self.measured(
+                            "close-agents-cancel",
+                            ui::outline_btn("close-agents-cancel", "Cancel", None, &t)
+                                .role(accesskit::Role::Button)
+                                .aria_label("Cancel")
+                                .aria_keyshortcuts("Escape")
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(CloseAgentsEvent::Cancel))),
+                        ),
+                    )
+                    .child(
+                        self.measured(
+                            "close-agents-close",
+                            ui::light_btn("close-agents-close", close.clone(), None, &t)
+                                .role(accesskit::Role::Button)
+                                .aria_label(close)
+                                .aria_keyshortcuts("Enter")
+                                .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                        ),
+                    ),
             )
     }
 }
@@ -533,7 +573,10 @@ mod tests {
     #[test]
     fn closing_a_window_or_project_says_close() {
         let one = [project("dove", &[(2, false)])];
-        assert_eq!(lead(Closing::Window, &one), "Closing dove's window doesn't have to stop them. Their work stays in the project folder either way.");
+        assert_eq!(
+            lead(Closing::Window, &one),
+            "Closing dove's window doesn't have to stop them. Their work stays in the project folder either way."
+        );
         assert_eq!(button(Closing::Window, &one), "Close dove");
         assert_eq!(button(Closing::Project, &one), "Close dove");
         assert_eq!(detail(OnClose::Pause, Closing::Window, &one, false), "They pick up where they left off when you open dove");
@@ -544,7 +587,9 @@ mod tests {
 
     #[test]
     fn a_quit_says_the_tasks_waiting_for_a_slot_will_wait_again_by_project() {
-        let named = |waiting: &[(&str, usize)]| waiting_line(&waiting.iter().map(|(name, count)| (name.to_string(), *count)).collect::<Vec<_>>(), true);
+        let named = |waiting: &[(&str, usize)]| {
+            waiting_line(&waiting.iter().map(|(name, count)| (name.to_string(), *count)).collect::<Vec<_>>(), true)
+        };
         assert_eq!(named(&[]), None);
         assert_eq!(named(&[("markov-gen", 1)]).as_deref(), Some("1 task waiting for a slot will wait again when you open markov-gen."));
         assert_eq!(named(&[("markov-gen", 2)]).as_deref(), Some("2 tasks waiting for a slot will wait again when you open markov-gen."));
@@ -552,7 +597,10 @@ mod tests {
             named(&[("budget-web", 1), ("markov-gen", 2), ("todo-api", 2)]).as_deref(),
             Some("5 tasks waiting for a slot will wait again when you open budget-web (1), markov-gen (2) and todo-api (2).")
         );
-        assert_eq!(named(&[("budget-web", 1), ("todo-api", 1)]).as_deref(), Some("2 tasks waiting for a slot will wait again when you open budget-web (1) and todo-api (1)."));
+        assert_eq!(
+            named(&[("budget-web", 1), ("todo-api", 1)]).as_deref(),
+            Some("2 tasks waiting for a slot will wait again when you open budget-web (1) and todo-api (1).")
+        );
         // Resume interrupted tasks off: they come back waiting for you.
         assert_eq!(
             waiting_line(&[("markov-gen".to_string(), 2)], false).as_deref(),
@@ -576,7 +624,14 @@ mod key_tests {
             crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
             confirm::init(cx);
             cx.open_window(WindowOptions::default(), |window, cx| {
-                let view = cx.new(|cx| CloseAgentsDialog::new(vec![Working { name: "dove".into(), in_folder: 1, ..Working::default() }], Closing::Quit, false, cx));
+                let view = cx.new(|cx| {
+                    CloseAgentsDialog::new(
+                        vec![Working { name: "dove".into(), in_folder: 1, ..Working::default() }],
+                        Closing::Quit,
+                        false,
+                        cx,
+                    )
+                });
                 view.read(cx).focus.clone().focus(window, cx);
                 dialog = Some(view.clone());
                 view

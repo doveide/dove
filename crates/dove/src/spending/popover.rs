@@ -47,7 +47,13 @@ pub fn render_today(popups: WeakEntity<ShellPopups>, cx: &mut App) -> AnyElement
     let limit = super::daily_limit(cx);
     let share = limit.map_or(0., |limit| (spent / limit).min(1.)) as f32;
     let warn = f64::from(crate::settings::store::get::<i32>(super::ids::WARN, None)) / 100.;
-    let fill = if f64::from(share) >= 1. { t.red } else if f64::from(share) >= warn { t.yellow } else { t.blue };
+    let fill = if f64::from(share) >= 1. {
+        t.red
+    } else if f64::from(share) >= warn {
+        t.yellow
+    } else {
+        t.blue
+    };
     let line = |id: (&'static str, usize), icon: Option<(IconName, Hsla)>, name: String, cost: f64, muted: bool| {
         div()
             .id(id)
@@ -56,7 +62,9 @@ pub fn render_today(popups: WeakEntity<ShellPopups>, cx: &mut App) -> AnyElement
             .gap(px(8.))
             .py(px(5.))
             .children(icon.map(|(icon, hue)| Icon::new(icon).size(px(15.)).text_color(hue)))
-            .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(if muted { t.text_muted } else { t.text }).child(name))
+            .child(
+                div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(if muted { t.text_muted } else { t.text }).child(name),
+            )
             .child(div().flex_none().text_size(px(12.5)).text_color(if muted { t.text_muted } else { t.text }).child(super::usd(cost)))
     };
     let mut rows: Vec<AnyElement> = tasks
@@ -71,7 +79,10 @@ pub fn render_today(popups: WeakEntity<ShellPopups>, cx: &mut App) -> AnyElement
     if tasks.len() > NAMED {
         let rest: f64 = tasks.iter().skip(NAMED).map(|(.., cost)| cost).sum();
         let more = tasks.len() - NAMED;
-        rows.push(line(("spend-today-more", 0), None, format!("{more} more task{}", if more == 1 { "" } else { "s" }), rest, true).into_any_element());
+        rows.push(
+            line(("spend-today-more", 0), None, format!("{more} more task{}", if more == 1 { "" } else { "s" }), rest, true)
+                .into_any_element(),
+        );
     }
     let settings_popups = popups.clone();
     div()
@@ -97,12 +108,28 @@ pub fn render_today(popups: WeakEntity<ShellPopups>, cx: &mut App) -> AnyElement
                     div()
                         .flex()
                         .items_center()
-                        .child(div().text_size(px(15.)).line_height(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(format!("{} today", super::usd(spent))))
+                        .child(
+                            div()
+                                .text_size(px(15.))
+                                .line_height(px(18.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text)
+                                .child(format!("{} today", super::usd(spent))),
+                        )
                         .child(div().flex_1())
-                        .children(limit.map(|limit| div().text_size(px(12.)).text_color(t.text_muted).child(format!("of {}", super::usd_short(limit))))),
+                        .children(limit.map(|limit| {
+                            div().text_size(px(12.)).text_color(t.text_muted).child(format!("of {}", super::usd_short(limit)))
+                        })),
                 )
                 .when(limit.is_some(), |this| {
-                    this.child(div().w_full().h(px(4.)).rounded(px(2.)).bg(t.veil(0x1a)).child(div().h_full().w(relative(share)).rounded(px(2.)).bg(fill)))
+                    this.child(
+                        div()
+                            .w_full()
+                            .h(px(4.))
+                            .rounded(px(2.))
+                            .bg(t.veil(0x1a))
+                            .child(div().h_full().w(relative(share)).rounded(px(2.)).bg(fill)),
+                    )
                 })
                 .when(unpriced > 0, |this| {
                     let price_popups = popups.clone();
@@ -146,8 +173,17 @@ pub fn render_today(popups: WeakEntity<ShellPopups>, cx: &mut App) -> AnyElement
                 .px(px(14.))
                 .border_b_1()
                 .border_color(t.veil(0x0f))
-                .child(div().text_size(px(11.5)).line_height(px(14.)).font_weight(FontWeight::MEDIUM).text_color(t.text_secondary).child("Most today"))
-                .when(rows.is_empty(), |this| this.child(div().py(px(5.)).text_size(px(12.5)).text_color(t.text_muted).child("Nothing yet")))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(14.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_secondary)
+                        .child("Most today"),
+                )
+                .when(rows.is_empty(), |this| {
+                    this.child(div().py(px(5.)).text_size(px(12.5)).text_color(t.text_muted).child("Nothing yet"))
+                })
                 .children(rows),
         )
         .child(
@@ -192,7 +228,12 @@ pub fn by_agent(session: &AgentSession, cx: &App) -> Vec<(Option<Role>, String, 
     let mut lines: Vec<(Option<Role>, String, String, f64)> = agents
         .iter()
         .map(|agent| {
-            (Some(crate::tasks::agent_role(agent)), agent.name.clone(), model_name(agent.model.as_deref()), agent.usage.cost_usd.unwrap_or(0.))
+            (
+                Some(crate::tasks::agent_role(agent)),
+                agent.name.clone(),
+                model_name(agent.model.as_deref()),
+                agent.usage.cost_usd.unwrap_or(0.),
+            )
         })
         .collect();
     lines.insert(0, (None, "Lead".into(), model_name(session.models().0.as_deref()), lead));
@@ -203,7 +244,13 @@ pub fn by_agent(session: &AgentSession, cx: &App) -> Vec<(Option<Role>, String, 
 /// the card it opens. The card goes in the plan's head (made `relative`):
 /// it hangs under it, as wide as the plan, 6 px down (sheet 156515 "What a
 /// task cost").
-pub fn task_cost_chip(session: &Entity<AgentSession>, text: String, t: &Tokens, window: &mut Window, cx: &mut App) -> (AnyElement, Option<AnyElement>) {
+pub fn task_cost_chip(
+    session: &Entity<AgentSession>,
+    text: String,
+    t: &Tokens,
+    window: &mut Window,
+    cx: &mut App,
+) -> (AnyElement, Option<AnyElement>) {
     let key = SharedString::from(format!("task-cost-{}", session.entity_id()));
     let open = window.use_keyed_state(key.clone(), cx, |_, _| false);
     let shown = *open.read(cx);
@@ -300,7 +347,14 @@ fn task_cost_card(session: &AgentSession, limit: Option<f64>, t: &Tokens, cx: &A
                 .flex_col()
                 .py(px(10.))
                 .px(px(14.))
-                .child(div().text_size(px(11.5)).line_height(px(14.)).font_weight(FontWeight::MEDIUM).text_color(t.text_secondary).child(format!("{title} so far")))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(14.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_secondary)
+                        .child(format!("{title} so far")),
+                )
                 .children(rows),
         )
         .child(
@@ -320,9 +374,12 @@ fn task_cost_card(session: &AgentSession, limit: Option<f64>, t: &Tokens, cx: &A
                 .child(div().flex_1())
                 .when(limit.is_some(), |this| {
                     this.child(
-                        div().w(px(120.)).h(px(4.)).rounded(px(2.)).bg(t.veil(0x1a)).child(
-                            div().h_full().w(relative(share)).rounded(px(2.)).bg(if share >= 1. { t.red } else { t.blue }),
-                        ),
+                        div()
+                            .w(px(120.))
+                            .h(px(4.))
+                            .rounded(px(2.))
+                            .bg(t.veil(0x1a))
+                            .child(div().h_full().w(relative(share)).rounded(px(2.)).bg(if share >= 1. { t.red } else { t.blue })),
                     )
                 }),
         )

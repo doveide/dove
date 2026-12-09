@@ -188,7 +188,17 @@ impl McpHub {
                     McpStatus::Connecting
                 };
                 let settled = status != McpStatus::Connecting;
-                Server { config, status, settled, attempts: 0, tools: Vec::new(), instructions: None, live: None, commands: None, log: None }
+                Server {
+                    config,
+                    status,
+                    settled,
+                    attempts: 0,
+                    tools: Vec::new(),
+                    instructions: None,
+                    live: None,
+                    commands: None,
+                    log: None,
+                }
             })
             .collect();
         let any_enabled = servers.iter().any(|server| server.config.enabled);
@@ -430,7 +440,7 @@ impl Inner {
                     Err(error) => {
                         let _ = handle_tx.send(Err(error.to_string()));
                         return;
-                    },
+                    }
                 };
                 let _ = handle_tx.send(Ok(runtime.handle().clone()));
                 runtime.block_on(async {
@@ -495,7 +505,7 @@ impl Inner {
         match worker.done.recv_timeout(max + Duration::from_millis(500)) {
             Ok(()) => {
                 let _ = worker.thread.join();
-            },
+            }
             Err(_) => log::warn!("MCP servers didn't close within {} ms; left to finish on their own", max.as_millis()),
         }
     }
@@ -616,17 +626,17 @@ impl Inner {
                     let live = usable.cloned().expect("checked");
                     let handle = state.runtime.clone().ok_or_else(|| SHUT_DOWN.to_owned())?;
                     return Ok((live, handle, entry.config.timeout));
-                },
-                McpStatus::Connected | McpStatus::Connecting => {},
+                }
+                McpStatus::Connected | McpStatus::Connecting => {}
                 McpStatus::Disconnected(why) => match woke {
                     Some(asked) if entry.attempts > asked => return Err(format!("dove couldn't reconnect: {why}")),
-                    Some(_) => {},
+                    Some(_) => {}
                     None => {
                         woke = Some(entry.attempts);
                         if let Some(commands) = &entry.commands {
                             let _ = commands.send(Command::Wake);
                         }
-                    },
+                    }
                 },
                 McpStatus::NeedsSignIn => return Err("the server needs sign-in (Settings › MCP)".to_owned()),
                 McpStatus::NeedsApproval => return Err("the server waits for your approval (Settings › MCP)".to_owned()),
@@ -657,10 +667,10 @@ impl Inner {
                 End::NotSent if after.is_none() => {
                     // The connection was already closed: wait for the next one.
                     after = Some(live.generation);
-                },
+                }
                 End::NotSent => {
                     return tool::failure(server, tool_name, "the connection closed before the call could be sent");
-                },
+                }
                 End::Dropped => {
                     return tool::failure(
                         server,
@@ -670,7 +680,7 @@ impl Inner {
                              on the server. dove will reconnect on the next call."
                         ),
                     );
-                },
+                }
                 End::SignIn => {
                     if let Some(index) = self.index(server) {
                         self.send(index, Command::Reconnect);
@@ -680,7 +690,7 @@ impl Inner {
                         tool_name,
                         "the server refused dove's login (it needs sign-in, or the login expired); dove is reconnecting it, and Settings › MCP can sign in again",
                     );
-                },
+                }
                 End::TimedOut => {
                     return tool::failure(
                         server,
@@ -690,12 +700,12 @@ impl Inner {
                             _ => format!("timed out after {} ms; the server was told to cancel it", limit.as_millis()),
                         },
                     );
-                },
+                }
                 End::Aborted => return tool::failure(server, tool_name, "aborted; the server was told to cancel the call"),
                 End::Error(why) => return tool::failure(server, tool_name, &why),
                 End::Unsupported(what) => {
                     return tool::failure(server, tool_name, &format!("the server {what}, which dove doesn't support"));
-                },
+                }
                 End::Gone => return tool::failure(server, tool_name, SHUT_DOWN),
             }
         }
@@ -713,7 +723,8 @@ impl Caller {
     /// Whether `server` is a remote server dove has a login for.
     pub(crate) fn signed_in(&self, server: &str) -> bool {
         let Some(inner) = self.0.upgrade() else { return false };
-        let url = inner.lock().servers.iter().find(|known| known.config.name == server).and_then(|known| known.config.url().map(str::to_owned));
+        let url =
+            inner.lock().servers.iter().find(|known| known.config.name == server).and_then(|known| known.config.url().map(str::to_owned));
         url.zip(inner.cx.auth.as_ref()).is_some_and(|(url, auth)| auth.signed_in(&url))
     }
 }
@@ -750,18 +761,16 @@ fn run_call(live: &Live, handle: &tokio::runtime::Handle, tool_name: &str, args:
             Err(ServiceError::TransportClosed) => {
                 let _ = done_tx.send(End::NotSent);
                 return;
-            },
+            }
             Err(error) => {
                 let _ = done_tx.send(classify_error(error));
                 return;
-            },
+            }
         };
         let id = pending.id.clone();
         let token = token_key(&pending.progress_token);
         routes.register(token.clone(), progress_tx);
-        let deadline = async {
-            if limit.is_zero() { std::future::pending::<()>().await } else { tokio::time::sleep(limit).await }
-        };
+        let deadline = async { if limit.is_zero() { std::future::pending::<()>().await } else { tokio::time::sleep(limit).await } };
         let end = tokio::select! {
             response = pending.await_response() => match response {
                 Ok(ServerResult::CallToolResult(result)) => match serde_json::to_value(&result) {
@@ -798,7 +807,7 @@ fn run_call(live: &Live, handle: &tokio::runtime::Handle, tool_name: &str, args:
                     (cx.progress)(&format!("{line}\n"));
                 }
                 return end;
-            },
+            }
             Err(std_mpsc::RecvTimeoutError::Disconnected) => return End::Gone,
             Err(std_mpsc::RecvTimeoutError::Timeout) => {
                 if cx.abort.is_aborted()
@@ -810,7 +819,7 @@ fn run_call(live: &Live, handle: &tokio::runtime::Handle, tool_name: &str, args:
                 if abort_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                     return End::Aborted;
                 }
-            },
+            }
         }
     }
 }
@@ -831,7 +840,7 @@ fn classify_error(error: ServiceError) -> End {
             } else {
                 End::Error(human_error(&chain))
             }
-        },
+        }
         other => End::Error(human_error(&other.to_string())),
     }
 }
@@ -938,7 +947,7 @@ async fn supervise(
                     backoff = Backoff::default();
                     quick = QuickExits::default();
                     Mode::Connect
-                },
+                }
                 Some(Command::Wake) if matches!(inner.status(index), McpStatus::Disconnected(_)) => Mode::Connect,
                 Some(_) => Mode::Idle,
             },
@@ -949,12 +958,12 @@ async fn supervise(
                         Some(Mode::Stop) => {
                             mode = Mode::Stop;
                             continue;
-                        },
+                        }
                         Some(_) => {
                             backoff = Backoff::default();
                             quick = QuickExits::default();
-                        },
-                        None => {},
+                        }
+                        None => {}
                     }
                 }
                 let config = inner.config(index);
@@ -974,7 +983,7 @@ async fn supervise(
                                 backoff = Backoff::default();
                                 quick = QuickExits::default();
                                 Mode::Connect
-                            },
+                            }
                             Served::Dropped { why, up } => {
                                 if up >= STABLE_AFTER {
                                     backoff = Backoff::default();
@@ -988,13 +997,13 @@ async fn supervise(
                                     inner.set_status(index, McpStatus::Disconnected(why));
                                 }
                                 Mode::Idle
-                            },
+                            }
                         }
-                    },
+                    }
                     Err(Failure::SignIn) => {
                         inner.settle(index, McpStatus::NeedsSignIn);
                         Mode::Idle
-                    },
+                    }
                     Err(failure) => {
                         backoff.failures += 1;
                         let exited = !matches!(failure, Failure::TimedOut(_));
@@ -1005,9 +1014,9 @@ async fn supervise(
                             inner.settle(index, McpStatus::Disconnected(why));
                         }
                         Mode::Idle
-                    },
+                    }
                 }
-            },
+            }
         };
     }
 }
@@ -1030,11 +1039,11 @@ async fn connect_server(
                     );
                     *legacy_sse = true;
                     Ok(connection)
-                },
+                }
                 Err(Failure::SignIn) => Err(Failure::SignIn),
                 Err(_) => Err(Failure::Other(why)),
             }
-        },
+        }
         result => result,
     }
 }
@@ -1042,7 +1051,10 @@ async fn connect_server(
 /// How serving a connection ended.
 enum Served {
     /// It dropped after being up for `up`.
-    Dropped { why: String, up: Duration },
+    Dropped {
+        why: String,
+        up: Duration,
+    },
     /// A sign-in, the user's Retry or a changed config asked for a new one.
     Reconnect,
     Stop,
@@ -1182,7 +1194,7 @@ pub(crate) fn human_error(message: &str) -> String {
             let joined = parts.join(": ");
             let joined = joined.strip_prefix("Send message error ").unwrap_or(&joined).trim_end_matches(':').trim().to_owned();
             if joined.is_empty() { "unknown error".to_owned() } else { joined }
-        },
+        }
     };
     if connecting {
         out.push_str(" (while connecting)");

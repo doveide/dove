@@ -62,9 +62,7 @@ impl ProviderCatalog {
     /// The providers the sign-in sheet lists, in order: those with a login,
     /// not hidden, not disabled.
     pub fn login_roster(&self) -> impl Iterator<Item = &ProviderSpec> {
-        self.providers
-            .iter()
-            .filter(|provider| provider.show_in_login_list && provider.disabled.is_none() && !provider.auth.is_empty())
+        self.providers.iter().filter(|provider| provider.show_in_login_list && provider.disabled.is_none() && !provider.auth.is_empty())
     }
 }
 
@@ -366,8 +364,7 @@ impl ModelSpec {
             (ThinkingMode::AnthropicAdaptive, _) => ThinkingMode::Effort,
             _ => mode,
         };
-        let mut efforts: Vec<Effort> =
-            row.efforts.iter().filter_map(|effort| super::bundled::parse_effort(effort)).collect();
+        let mut efforts: Vec<Effort> = row.efforts.iter().filter_map(|effort| super::bundled::parse_effort(effort)).collect();
         efforts.sort();
         efforts.dedup();
         if efforts.is_empty() {
@@ -382,8 +379,8 @@ impl ModelSpec {
 // The shared rule shapes (values, token requests, credential maps,
 // refresh) live with the engine code that reads them.
 pub use crate::auth::common::{
-    AuthValue, CredentialExpiry, CredentialField, CredentialMap, OAuthRequest, Refresh, RequestBody, RequestRefresh,
-    Userinfo, ValueEncoding,
+    AuthValue, CredentialExpiry, CredentialField, CredentialMap, OAuthRequest, Refresh, RequestBody, RequestRefresh, Userinfo,
+    ValueEncoding,
 };
 
 /// One way to sign in (`CompiledLogin`).
@@ -656,8 +653,7 @@ mod tests {
         assert_eq!(anthropic.name, "Claude (Pro/Max)");
         let [Login::OauthCode(login)] = &anthropic.auth[..] else { panic!("the Claude subscription only signs in") };
         let env = |_: &str| None;
-        let client_id =
-            crate::auth::common::resolve_value(login.client_id.as_ref().unwrap(), &env, &|_| anyhow::bail!("no hook"));
+        let client_id = crate::auth::common::resolve_value(login.client_id.as_ref().unwrap(), &env, &|_| anyhow::bail!("no hook"));
         assert_eq!(client_id.unwrap(), "9d1c250a-e61b-44d9-88ed-5944d1962f5e");
         assert!(matches!(anthropic.refresh, Some(Refresh::Request(_))));
         assert_eq!(anthropic.env_hook.as_deref(), Some("anthropic-foundry"));
@@ -667,9 +663,14 @@ mod tests {
         assert_eq!(api.name, "Anthropic API");
         let [Login::ApiKey(key)] = &api.auth[..] else { panic!("anthropic-api takes a key") };
         assert_eq!(key.placeholder.as_deref(), Some("sk-ant-..."));
-        assert!(matches!(&key.validate, Some(Validation::ModelsEndpoint { url, .. }) if url.starts_with("https://api.anthropic.com/v1/models")));
+        assert!(
+            matches!(&key.validate, Some(Validation::ModelsEndpoint { url, .. }) if url.starts_with("https://api.anthropic.com/v1/models"))
+        );
         assert_eq!((api.api.as_deref(), api.base_url.as_deref()), (anthropic.api.as_deref(), anthropic.base_url.as_deref()));
-        assert_eq!((api.env.as_slice(), api.refresh.is_none(), api.env_hook.is_none()), (&["ANTHROPIC_API_KEY".to_owned()][..], true, true));
+        assert_eq!(
+            (api.env.as_slice(), api.refresh.is_none(), api.env_hook.is_none()),
+            (&["ANTHROPIC_API_KEY".to_owned()][..], true, true)
+        );
 
         let kimi = provider("kimi-code").unwrap();
         let Login::DeviceCode(device) = &kimi.auth[0] else { panic!("kimi-code is a device-code login") };
@@ -704,15 +705,72 @@ mod tests {
 
     /// The providers that sign in with an API key and talk a wire dove has.
     const KEY_PROVIDERS: &[&str] = &[
-        "anthropic-api", "openai", "google", "openrouter", "zai", "xai", "aiand", "abliteration", "zhipu-coding-plan",
-        "umans", "qwen-portal", "sakana", "sambanova", "minimax-code", "minimax-code-cn", "xiaomi-token-plan-sgp",
-        "xiaomi-token-plan-ams", "xiaomi-token-plan-cn", "firepass", "cline-pass", "commandcode", "charm-hyper",
-        "deepseek", "stepfun", "meta", "moonshot", "inception", "cerebras", "baseten", "helmcode", "fireworks",
-        "together", "nvidia", "novita", "deepinfra", "huggingface", "qianfan", "venice", "siliconflow",
-        "siliconflow-cn", "synthetic", "nanogpt", "wafer-serverless", "coreweave", "vercel-ai-gateway", "litellm",
-        "zenmux", "opencode-zen", "opencode-go", "yolo-auto", "ollama", "ollama-cloud", "lm-studio", "llama.cpp",
-        "vllm", "gmi-cloud", "singularityapi-dev", "singularityapi-tech", "coralbricks", "modular", "mistral",
-        "scaleway", "otari", "groq", "minimax", "aimlapi",
+        "anthropic-api",
+        "openai",
+        "google",
+        "openrouter",
+        "zai",
+        "xai",
+        "aiand",
+        "abliteration",
+        "zhipu-coding-plan",
+        "umans",
+        "qwen-portal",
+        "sakana",
+        "sambanova",
+        "minimax-code",
+        "minimax-code-cn",
+        "xiaomi-token-plan-sgp",
+        "xiaomi-token-plan-ams",
+        "xiaomi-token-plan-cn",
+        "firepass",
+        "cline-pass",
+        "commandcode",
+        "charm-hyper",
+        "deepseek",
+        "stepfun",
+        "meta",
+        "moonshot",
+        "inception",
+        "cerebras",
+        "baseten",
+        "helmcode",
+        "fireworks",
+        "together",
+        "nvidia",
+        "novita",
+        "deepinfra",
+        "huggingface",
+        "qianfan",
+        "venice",
+        "siliconflow",
+        "siliconflow-cn",
+        "synthetic",
+        "nanogpt",
+        "wafer-serverless",
+        "coreweave",
+        "vercel-ai-gateway",
+        "litellm",
+        "zenmux",
+        "opencode-zen",
+        "opencode-go",
+        "yolo-auto",
+        "ollama",
+        "ollama-cloud",
+        "lm-studio",
+        "llama.cpp",
+        "vllm",
+        "gmi-cloud",
+        "singularityapi-dev",
+        "singularityapi-tech",
+        "coralbricks",
+        "modular",
+        "mistral",
+        "scaleway",
+        "otari",
+        "groq",
+        "minimax",
+        "aimlapi",
     ];
 
     /// One SSE reply saying `pong`, per wire.
@@ -754,7 +812,10 @@ mod tests {
     #[test]
     fn key_providers_sign_in_and_stream_on_their_wire() {
         use crate::{
-            providers::{Providers, test_support::{api_key, collect, serve, sse, text_of, user}},
+            providers::{
+                Providers,
+                test_support::{api_key, collect, serve, sse, text_of, user},
+            },
             types::{Context, StreamOptions},
         };
         let providers = Providers::builtin();

@@ -75,11 +75,7 @@ pub struct Listing {
 impl Listing {
     /// Disassemble `binary`'s function `index` with llvm-objdump.
     pub fn load(binary: &Binary, index: usize, objdump: &Path, cancel: &process::Cancel) -> Result<Listing, String> {
-        let function = binary
-            .functions
-            .get(index)
-            .cloned()
-            .ok_or("No such function")?;
+        let function = binary.functions.get(index).cloned().ok_or("No such function")?;
         let insns = objdump::disassemble(objdump, &binary.path, binary.arch, function.range(), cancel)?;
         let line_map = binary.lines(function.range());
         Ok(Self::assemble(function, binary.arch, insns, |addr| line_map.at(addr), line_map.files.clone()))
@@ -117,23 +113,9 @@ impl Listing {
     ) -> Listing {
         let end = trim_padding(arch, &mut insns).unwrap_or(function.range().end);
         let cfg = cfg::Cfg::build(arch, &insns);
-        let labels = cfg
-            .blocks
-            .iter()
-            .enumerate()
-            .map(|(ix, block)| block.is_target.then(|| format!(".LBB0_{ix}")))
-            .collect();
+        let labels = cfg.blocks.iter().enumerate().map(|(ix, block)| block.is_target.then(|| format!(".LBB0_{ix}"))).collect();
         let lines = insns.iter().map(|insn| line_at(insn.addr)).collect();
-        Listing {
-            function,
-            arch,
-            insns,
-            cfg,
-            lines,
-            files,
-            labels,
-            end,
-        }
+        Listing { function, arch, insns, cfg, lines, files, labels, end }
     }
 
     /// Bytes of code shown.
@@ -159,18 +141,14 @@ impl Listing {
         };
         let mut body = self.cfg.loop_insns(lp);
         body.sort_unstable();
-        let falls = body
-            .iter()
-            .map(|&ix| self.cfg.block_of.get(ix + 1).is_some_and(|block| lp.contains(*block)))
-            .collect();
+        let falls = body.iter().map(|&ix| self.cfg.block_of.get(ix + 1).is_some_and(|block| lp.contains(*block))).collect();
         (body, falls)
     }
 
     /// The innermost loop around instruction `insn`, else the first
     /// innermost loop of the function.
     pub fn loop_for(&self, insn: Option<usize>) -> Option<usize> {
-        insn.and_then(|insn| self.cfg.innermost_loop(insn))
-            .or_else(|| self.cfg.innermost_loops().into_iter().next())
+        insn.and_then(|insn| self.cfg.innermost_loop(insn)).or_else(|| self.cfg.innermost_loops().into_iter().next())
     }
 }
 

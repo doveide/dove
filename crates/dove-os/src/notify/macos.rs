@@ -25,10 +25,10 @@ use objc2::{
 };
 use objc2_foundation::{NSArray, NSBundle, NSError, NSSet, NSString};
 use objc2_user_notifications::{
-    UNAuthorizationOptions, UNAuthorizationStatus, UNMutableNotificationContent, UNNotification, UNNotificationAction, UNNotificationActionOptions, UNNotificationCategory,
-    UNNotificationCategoryOptions, UNNotificationDefaultActionIdentifier, UNNotificationDismissActionIdentifier, UNNotificationPresentationOptions,
-    UNNotificationRequest, UNNotificationSettings,
-    UNNotificationResponse, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
+    UNAuthorizationOptions, UNAuthorizationStatus, UNMutableNotificationContent, UNNotification, UNNotificationAction,
+    UNNotificationActionOptions, UNNotificationCategory, UNNotificationCategoryOptions, UNNotificationDefaultActionIdentifier,
+    UNNotificationDismissActionIdentifier, UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse,
+    UNNotificationSettings, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
 };
 
 use super::{Activation, App, Notification};
@@ -71,14 +71,20 @@ define_class!(
         }
 
         #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
-        fn did_receive(&self, _center: &UNUserNotificationCenter, response: &UNNotificationResponse, completion: &block2::DynBlock<dyn Fn()>) {
+        fn did_receive(
+            &self,
+            _center: &UNUserNotificationCenter,
+            response: &UNNotificationResponse,
+            completion: &block2::DynBlock<dyn Fn()>,
+        ) {
             let identifier = response.notification().request().identifier().to_string();
             let action = response.actionIdentifier();
             // SAFETY: constant strings the framework exports.
             let (default, dismiss) = unsafe { (UNNotificationDefaultActionIdentifier, UNNotificationDismissActionIdentifier) };
             // Only what this launch shows: an earlier run's numbers are this
             // run's other notices.
-            let id = this_launch(&identifier, launch()).filter(|id| self.ivars().launches.lock().unwrap_or_else(PoisonError::into_inner).contains_key(*id));
+            let id = this_launch(&identifier, launch())
+                .filter(|id| self.ivars().launches.lock().unwrap_or_else(PoisonError::into_inner).contains_key(*id));
             let argument = id.and_then(|id| {
                 if &*action == default {
                     self.ivars().launches.lock().unwrap_or_else(PoisonError::into_inner).get(id).cloned()

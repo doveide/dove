@@ -171,7 +171,8 @@ impl FilePanel {
         }
         let by = self.changed_by(cx);
         let since = Instant::now();
-        self.disk.conflict = Some(Conflict { disk: text, line_ending, since, by, comparing: false, merging: false, counted: Default::default() });
+        self.disk.conflict =
+            Some(Conflict { disk: text, line_ending, since, by, comparing: false, merging: false, counted: Default::default() });
         self.show_comparison(cx);
         cx.notify();
     }
@@ -332,12 +333,7 @@ impl FilePanel {
                 let height = line_height * lines.len() as f32;
                 LineGap::new(block.old.start, height, move |_, cx| {
                     let t = tokens(cx);
-                    div()
-                        .flex()
-                        .flex_col()
-                        .w_full()
-                        .children(lines.iter().map(|line| disk_line(line, line_height, &t)))
-                        .into_any_element()
+                    div().flex().flex_col().w_full().children(lines.iter().map(|line| disk_line(line, line_height, &t))).into_any_element()
                 })
             })
             .collect()
@@ -371,7 +367,8 @@ impl FilePanel {
                         let before = context(&parts, ix, true);
                         let after = context(&parts, ix, false);
                         let prompt = ai::combine_prompt(&place, &before, mine.trim_end(), &theirs_name, theirs.trim_end(), &after);
-                        let answer = dove_agents::native::complete(ai::ROLE, ai::COMBINE_SYSTEM, &prompt).map_err(|error| format!("{error:#}"))?;
+                        let answer =
+                            dove_agents::native::complete(ai::ROLE, ai::COMBINE_SYSTEM, &prompt).map_err(|error| format!("{error:#}"))?;
                         let (_, lines) = ai::combined(&answer).ok_or_else(|| "the model's answer had no merged lines".to_string())?;
                         for line in lines {
                             text.push_str(&line);
@@ -464,16 +461,15 @@ impl FilePanel {
                         .items_center()
                         .gap(px(6.))
                         .pl(px(21.))
-                        .child(action("disk-compare", if comparing { "Hide compare" } else { "Compare" }, |this, _, cx| this.toggle_compare(cx)))
+                        .child(action("disk-compare", if comparing { "Hide compare" } else { "Compare" }, |this, _, cx| {
+                            this.toggle_compare(cx)
+                        }))
                         .child(action("disk-keep", "Keep mine", |this, _, cx| this.keep_mine(cx)))
                         .child(action("disk-load", "Load from disk", |this, window, cx| this.load_from_disk(window, cx)))
                         .child(div().flex_1())
-                        .child(
-                            ai_button("disk-merge", if merging { "Merging…" } else { "Merge both" }, &t)
-                                .when(!merging, |this| {
-                                    this.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.merge_both(window, cx)))
-                                }),
-                        ),
+                        .child(ai_button("disk-merge", if merging { "Merging…" } else { "Merge both" }, &t).when(!merging, |this| {
+                            this.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.merge_both(window, cx)))
+                        })),
                 )
                 .into_any_element(),
         )
@@ -617,13 +613,8 @@ fn block_edits(old: &str, new: &str) -> Vec<(Range<usize>, String)> {
 /// unless the change is before it.
 fn narrow_edit(before: &str, start: usize, after: String) -> (Range<usize>, String) {
     let head: usize = before.chars().zip(after.chars()).take_while(|(a, b)| a == b).map(|(c, _)| c.len_utf8()).sum();
-    let tail: usize = before[head..]
-        .chars()
-        .rev()
-        .zip(after[head..].chars().rev())
-        .take_while(|(a, b)| a == b)
-        .map(|(c, _)| c.len_utf8())
-        .sum();
+    let tail: usize =
+        before[head..].chars().rev().zip(after[head..].chars().rev()).take_while(|(a, b)| a == b).map(|(c, _)| c.len_utf8()).sum();
     let range = start + head..start + before.len() - tail;
     (range, after[head..after.len() - tail].to_string())
 }
@@ -890,7 +881,15 @@ mod tests {
 
     #[test]
     fn the_banner_counts_the_edits_again_only_when_a_text_changed() {
-        let conflict = Conflict { disk: String::new(), line_ending: LineEnding::Lf, since: Instant::now(), by: None, comparing: false, merging: false, counted: Default::default() };
+        let conflict = Conflict {
+            disk: String::new(),
+            line_ending: LineEnding::Lf,
+            since: Instant::now(),
+            by: None,
+            comparing: false,
+            merging: false,
+            counted: Default::default(),
+        };
         let saved = "a\nb\nc\n".repeat(1_000);
         let mut buffer = gpui_kit::component::input::Rope::from(format!("x\n{saved}").as_str());
         assert_eq!(conflict.edits(&saved, &buffer), 1);

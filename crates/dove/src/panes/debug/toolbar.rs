@@ -3,7 +3,10 @@
 //! and Continue (or Pause), Step over, Step into, Step out, Restart, Stop.
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, h_flex, tooltip::{ManagedTooltipExt as _, Tooltip}};
+use gpui_kit::component::{
+    Icon, h_flex,
+    tooltip::{ManagedTooltipExt as _, Tooltip},
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -27,26 +30,13 @@ pub fn for_file_pane(path: &std::path::Path, pane: EntityId, workspace: &WeakEnt
     let store = super::store::read(cx)?;
     let hosts = match store.toolbar_path() {
         Some(host) => super::model::path_key(host) == super::model::path_key(path),
-        None => workspace
-            .upgrade()
-            .and_then(|workspace| workspace.read(cx).active_file())
-            .is_some_and(|file| file.entity_id() == pane),
+        None => workspace.upgrade().and_then(|workspace| workspace.read(cx).active_file()).is_some_and(|file| file.entity_id() == pane),
     };
     if !hosts {
         return None;
     }
     let bar = toolbar(store, &tokens(cx), cx)?;
-    Some(
-        div()
-            .absolute()
-            .top(px(TOP))
-            .left_0()
-            .right_0()
-            .flex()
-            .justify_center()
-            .child(bar)
-            .into_any_element(),
-    )
+    Some(div().absolute().top(px(TOP)).left_0().right_0().flex().justify_center().child(bar).into_any_element())
 }
 
 /// The toolbar's buttons: an icon, a word and its key (the design's
@@ -93,39 +83,22 @@ pub fn toolbar(store: &DebugStore, t: &Tokens, cx: &App) -> Option<AnyElement> {
             .pr(px(8.))
             .rounded(px(6.))
             .when(enabled, |this| {
-                this.cursor_pointer()
-                    .hover(|style| style.bg(t.veil(0x14)))
-                    .active(|style| style.opacity(0.8))
-                    .on_click(move |_, window, cx| {
+                this.cursor_pointer().hover(|style| style.bg(t.veil(0x14))).active(|style| style.opacity(0.8)).on_click(
+                    move |_, window, cx| {
                         cx.stop_propagation();
                         window.dispatch_action(action.boxed_clone(), cx)
-                    })
+                    },
+                )
             })
             .when(!enabled, |this| this.opacity(0.4))
             .managed_tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
             .child(Icon::new(icon).size(px(icon_size)).text_color(color))
             .child(div().text_size(px(12.)).text_color(color).child(word))
-            .children(key.map(|key| {
-                div()
-                    .font_family(t.mono_font.clone())
-                    .text_size(px(10.5))
-                    .text_color(t.text_faint)
-                    .child(key)
-            }))
+            .children(key.map(|key| div().font_family(t.mono_font.clone()).text_size(px(10.5)).text_color(t.text_faint).child(key)))
     };
     let continue_or_pause = if paused || !live {
-        button(
-            "dbg-continue",
-            IconName::Play,
-            15.,
-            "Continue",
-            Some("F5"),
-            t.text,
-            "Continue (F5)",
-            paused,
-            Box::new(StartDebugging),
-        )
-        .when(paused, |this| this.bg(t.veil(0x1a)))
+        button("dbg-continue", IconName::Play, 15., "Continue", Some("F5"), t.text, "Continue (F5)", paused, Box::new(StartDebugging))
+            .when(paused, |this| this.bg(t.veil(0x1a)))
     } else {
         button("dbg-pause", IconName::Pause, 14., "Pause", Some("F6"), t.text, "Pause (F6)", true, Box::new(PauseDebugging))
     };
@@ -180,9 +153,8 @@ pub fn toolbar(store: &DebugStore, t: &Tokens, cx: &App) -> Option<AnyElement> {
             ))
             .child(button("dbg-stop", IconName::Square, BUTTON_ICON, "Stop", None, t.red, "Stop (Shift+F5)", true, Box::new(StopDebugging)))
             .when(!yours, |this| {
-                this.child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.veil(0x1f))).child(
-                    Btn::new("dbg-take-over", "Take over").small().on_click(|_, _, cx| super::driver::set_taken(true, cx)),
-                )
+                this.child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.veil(0x1f)))
+                    .child(Btn::new("dbg-take-over", "Take over").small().on_click(|_, _, cx| super::driver::set_taken(true, cx)))
             })
             .into_any_element(),
     )

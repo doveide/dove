@@ -63,10 +63,7 @@ fn the_flock_template_is_the_builtin_flow_as_your_own() {
 fn solo_reviewer_retries_on_the_reviewers_verdict() {
     let flow = template("solo-reviewer").unwrap();
     let branch = flow.graph.node(&NodeId::new("n4")).unwrap();
-    assert_eq!(
-        branch.kind,
-        NodeKind::Branch { condition: Condition::Field { path: "verdict".into(), equals: Json::from("approve") } }
-    );
+    assert_eq!(branch.kind, NodeKind::Branch { condition: Condition::Field { path: "verdict".into(), equals: Json::from("approve") } });
     let back = flow.graph.wires.iter().find(|wire| wire.retry.is_some()).unwrap();
     assert_eq!((back.from.node.as_str(), back.from.port.as_str(), back.to.node.as_str(), back.retry), ("n4", "no", "n2", Some(2)));
 }

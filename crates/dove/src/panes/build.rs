@@ -248,10 +248,7 @@ fn highlight(span: &LogSpan, t: &Tokens) -> HighlightStyle {
         color: color.map(|color| if span.dim { color.opacity(0.6) } else { color }),
         font_weight: span.bold.then_some(FontWeight::BOLD),
         font_style: span.italic.then_some(FontStyle::Italic),
-        underline: span.underline.then(|| UnderlineStyle {
-            thickness: px(1.),
-            ..Default::default()
-        }),
+        underline: span.underline.then(|| UnderlineStyle { thickness: px(1.), ..Default::default() }),
         ..Default::default()
     }
 }
@@ -481,10 +478,7 @@ impl Targets {
     /// The selected configuration (and, `with_target`, the selected target)
     /// to build.
     fn scope(&self, with_target: bool) -> Scope {
-        self.options
-            .as_ref()
-            .map(|options| options.scope(&self.selection, with_target))
-            .unwrap_or_default()
+        self.options.as_ref().map(|options| options.scope(&self.selection, with_target)).unwrap_or_default()
     }
 }
 
@@ -558,14 +552,7 @@ pub fn start_task(plan: dove_build::Plan, root: PathBuf, cx: &mut App) {
 /// processes) stream into the pane and its diagnostics into Problems, like
 /// a run of the pane's; Stop sets `stop`, which the tool kills the run on.
 /// Stops any run in progress.
-pub fn mirror(
-    job: Job,
-    root: PathBuf,
-    command: String,
-    events: smol::channel::Receiver<BuildEvent>,
-    stop: Arc<AtomicBool>,
-    cx: &mut App,
-) {
+pub fn mirror(job: Job, root: PathBuf, command: String, events: smol::channel::Receiver<BuildEvent>, stop: Arc<AtomicBool>, cx: &mut App) {
     builds(cx).update(cx, |builds, cx| builds.mirror(job, root, command, events, stop, cx));
 }
 
@@ -680,17 +667,13 @@ pub fn run_labels(cx: &App) -> Option<Rc<RunLabels>> {
 
 /// Whether the folder has a build system (so Test can run).
 pub fn has_build_system(cx: &App) -> bool {
-    read_builds(cx)
-        .and_then(|builds| builds.targets.as_ref())
-        .is_some_and(|targets| targets.project.is_some())
+    read_builds(cx).and_then(|builds| builds.targets.as_ref()).is_some_and(|targets| targets.project.is_some())
 }
 
 /// Whether what the folder builds and runs has been read (so "nothing to
 /// run" means it, not "still reading").
 pub fn targets_read(cx: &App) -> bool {
-    read_builds(cx)
-        .and_then(|builds| builds.targets.as_ref())
-        .is_some_and(|targets| targets.options.is_some())
+    read_builds(cx).and_then(|builds| builds.targets.as_ref()).is_some_and(|targets| targets.options.is_some())
 }
 
 /// Counts changes to what [`run_labels`] and [`has_build_system`] say, so
@@ -709,11 +692,7 @@ pub fn select_run(selection: Selection, cx: &mut App) {
 /// configuration: the run's id, or why there is nothing to run.
 pub fn build_for_run(root: PathBuf, cx: &mut App) -> Result<u64, String> {
     builds(cx).update(cx, |builds, cx| {
-        let targets = builds
-            .targets
-            .as_ref()
-            .filter(|targets| targets.root == root)
-            .ok_or("Still reading what the project builds")?;
+        let targets = builds.targets.as_ref().filter(|targets| targets.root == root).ok_or("Still reading what the project builds")?;
         let options = targets.options.as_ref().ok_or("Still reading what the project builds")?;
         if targets.project.is_none() {
             return Err(format!("No build system found in {}", root.display()));
@@ -743,11 +722,7 @@ pub fn unconfigured(root: &Path, cx: &App) -> bool {
 /// build system (nothing to build first), or why it can't now.
 pub fn build_project(root: PathBuf, cx: &mut App) -> Result<Option<u64>, String> {
     builds(cx).update(cx, |builds, cx| {
-        let targets = builds
-            .targets
-            .as_ref()
-            .filter(|targets| targets.root == root)
-            .ok_or("Still reading what the project builds")?;
+        let targets = builds.targets.as_ref().filter(|targets| targets.root == root).ok_or("Still reading what the project builds")?;
         if targets.project.is_none() {
             return Ok(None);
         }
@@ -759,9 +734,7 @@ pub fn build_project(root: PathBuf, cx: &mut App) -> Result<Option<u64>, String>
 
 /// How to start the selected run target once it is built.
 pub fn run_command(cx: &App) -> Result<RunCommand, String> {
-    let targets = read_builds(cx)
-        .and_then(|builds| builds.targets.as_ref())
-        .ok_or("Still reading what the project builds")?;
+    let targets = read_builds(cx).and_then(|builds| builds.targets.as_ref()).ok_or("Still reading what the project builds")?;
     let project = targets.project.as_ref().ok_or("No build system found")?;
     let options = targets.options.as_ref().ok_or("Still reading what the project builds")?;
     options.run_command(project, &targets.selection)
@@ -823,11 +796,7 @@ impl Builds {
     /// The selected configuration (and target) for the project in `root`;
     /// the build system's defaults before the targets are read.
     fn selected_scope(&self, root: &Path, with_target: bool) -> Scope {
-        self.targets
-            .as_ref()
-            .filter(|targets| targets.root == root)
-            .map(|targets| targets.scope(with_target))
-            .unwrap_or_default()
+        self.targets.as_ref().filter(|targets| targets.root == root).map(|targets| targets.scope(with_target)).unwrap_or_default()
     }
 
     fn rerun(&mut self, root: PathBuf, cx: &mut Context<Self>) {
@@ -919,11 +888,7 @@ impl Builds {
     }
 
     /// The plan is ready: start it, or show why there is none.
-    fn begin(
-        &mut self,
-        plan: Result<dove_build::Plan, String>,
-        cx: &mut Context<Self>,
-    ) -> Option<smol::channel::Receiver<BuildEvent>> {
+    fn begin(&mut self, plan: Result<dove_build::Plan, String>, cx: &mut Context<Self>) -> Option<smol::channel::Receiver<BuildEvent>> {
         let run = self.run.as_mut()?;
         if run.stopped {
             return None;
@@ -939,10 +904,7 @@ impl Builds {
             }
             Err(message) => {
                 run.push_line(&format!("error: {message}"));
-                run.finished = Some(Finish {
-                    success: false,
-                    duration: run.started.elapsed(),
-                });
+                run.finished = Some(Finish { success: false, duration: run.started.elapsed() });
                 cx.notify();
                 None
             }
@@ -978,13 +940,8 @@ impl Builds {
                 None => self.durations.insert(run.job, finish.duration),
             };
         }
-        let event = finished
-            .filter(|_| !run.stopped)
-            .map(|success| BuildsEvent::Finished {
-                run: run.id,
-                success,
-                diagnostics: run.diagnostics,
-            });
+        let event =
+            finished.filter(|_| !run.stopped).map(|success| BuildsEvent::Finished { run: run.id, success, diagnostics: run.diagnostics });
         let root = run.root.clone();
         if !diagnostics.is_empty() {
             problems::store(cx).update(cx, |problems, cx| problems.extend(BUILD_ORIGIN, diagnostics, &root, cx));
@@ -1015,10 +972,7 @@ impl Builds {
             // Still working out the plan.
             (None, None) => {
                 self.task = None;
-                run.finished = Some(Finish {
-                    success: false,
-                    duration: run.started.elapsed(),
-                });
+                run.finished = Some(Finish { success: false, duration: run.started.elapsed() });
             }
         }
         cx.notify();
@@ -1040,17 +994,8 @@ impl Builds {
 
     fn load_targets(&mut self, root: PathBuf, cx: &mut Context<Self>) {
         if self.targets.as_ref().is_none_or(|targets| targets.root != root) {
-            let selection = Settings::load()
-                .run_configs
-                .remove(&settings::project_key(&root))
-                .unwrap_or_default();
-            self.targets = Some(Targets {
-                root: root.clone(),
-                project: None,
-                options: None,
-                selection,
-                labels: None,
-            });
+            let selection = Settings::load().run_configs.remove(&settings::project_key(&root)).unwrap_or_default();
+            self.targets = Some(Targets { root: root.clone(), project: None, options: None, selection, labels: None });
             self.run_generation += 1;
             cx.notify();
         }
@@ -1102,9 +1047,7 @@ impl Builds {
         }
         self.detected = Some((root.to_path_buf(), None));
         let root = root.to_path_buf();
-        let detect = cx
-            .background_executor()
-            .spawn(async move { dove_build::detect(&root).map(|project| project.label()) });
+        let detect = cx.background_executor().spawn(async move { dove_build::detect(&root).map(|project| project.label()) });
         self.detect_task = Some(cx.spawn(async move |this, cx| {
             let label = detect.await;
             let _ = this.update(cx, |this, cx| {
@@ -1195,15 +1138,10 @@ impl BuildPanel {
                 .text_color(t.text_muted)
                 .cursor_pointer()
                 .hover(|style| style.text_color(t.text_secondary))
-                .child(
-                    Icon::new(IconName::ChevronRight)
-                        .size(px(12.))
-                        .rotate(radians(if unfolded { FRAC_PI_2 } else { 0. })),
-                )
+                .child(Icon::new(IconName::ChevronRight).size(px(12.)).rotate(radians(if unfolded { FRAC_PI_2 } else { 0. })))
                 .child("command")
                 .tooltip(move |window, cx| {
-                    Tooltip::new(if unfolded { "Hide the command" } else { "Show the command that failed" })
-                        .build(window, cx)
+                    Tooltip::new(if unfolded { "Hide the command" } else { "Show the command that failed" }).build(window, cx)
                 })
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_command(ix, cx)))
         });
@@ -1218,12 +1156,9 @@ impl BuildPanel {
             .items_center()
             .overflow_hidden()
             .whitespace_nowrap()
-            .when(line.failure, |this| {
-                this.child(div().absolute().left_0().top_0().bottom_0().w(px(4.)).bg(t.danger))
-            })
+            .when(line.failure, |this| this.child(div().absolute().left_0().top_0().bottom_0().w(px(4.)).bg(t.danger)))
             .child(
-                StyledText::new(line.text.clone())
-                    .with_highlights(line.spans.iter().map(|span| (span.range.clone(), highlight(span, &t)))),
+                StyledText::new(line.text.clone()).with_highlights(line.spans.iter().map(|span| (span.range.clone(), highlight(span, &t)))),
             )
             .children(command)
             .into_any_element()
@@ -1258,47 +1193,20 @@ impl BuildPanel {
     fn render_progress(&self, run_progress: Option<(u32, Option<u32>)>, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let t = tokens(cx);
         let id = cx.entity_id().as_u64();
-        let bar = div()
-            .relative()
-            .flex_none()
-            .w(px(BAR_WIDTH))
-            .h(px(6.))
-            .rounded(px(3.))
-            .bg(t.border)
-            .overflow_hidden();
+        let bar = div().relative().flex_none().w(px(BAR_WIDTH)).h(px(6.)).rounded(px(3.)).bg(t.border).overflow_hidden();
         match run_progress {
             Some((done, Some(total))) if total > 0 => {
                 let fraction = (done as f32 / total as f32).clamp(0., 1.);
                 let width = ease(ease_id("build-progress", id), fraction, SELECT_EASE, window, cx);
-                bar.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .h_full()
-                        .w(px(BAR_WIDTH * width))
-                        .rounded(px(3.))
-                        .bg(t.accent),
-                )
+                bar.child(div().absolute().left_0().top_0().h_full().w(px(BAR_WIDTH * width)).rounded(px(3.)).bg(t.accent))
             }
             // No total (cargo): a sweep, or a still bar without motion.
             _ if cx.reduce_motion() => bar.child(div().absolute().inset_0().bg(t.accent.opacity(0.35))),
-            _ => bar.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .h_full()
-                    .w(px(SWEEP_WIDTH))
-                    .rounded(px(3.))
-                    .bg(t.accent)
-                    .with_animation(
-                        ElementId::NamedInteger("build-progress-sweep".into(), id),
-                        Animation::new(motion::duration(SWEEP_PERIOD, cx).max(SWEEP_PERIOD / 2))
-                            .repeat()
-                            .with_easing(ease_in_out),
-                        |sweep, p| sweep.left(px(-SWEEP_WIDTH + (BAR_WIDTH + SWEEP_WIDTH) * p)),
-                    ),
-            ),
+            _ => bar.child(div().absolute().top_0().h_full().w(px(SWEEP_WIDTH)).rounded(px(3.)).bg(t.accent).with_animation(
+                ElementId::NamedInteger("build-progress-sweep".into(), id),
+                Animation::new(motion::duration(SWEEP_PERIOD, cx).max(SWEEP_PERIOD / 2)).repeat().with_easing(ease_in_out),
+                |sweep, p| sweep.left(px(-SWEEP_WIDTH + (BAR_WIDTH + SWEEP_WIDTH) * p)),
+            )),
         }
     }
 
@@ -1322,9 +1230,7 @@ impl BuildPanel {
                 .py(px(5.))
                 .rounded(px(8.))
                 .when(primary, |this| this.bg(t.accent_tint).text_color(t.accent))
-                .when(!primary, |this| {
-                    this.border_1().border_color(t.border_strong).text_color(t.text_secondary)
-                })
+                .when(!primary, |this| this.border_1().border_color(t.border_strong).text_color(t.text_secondary))
                 .text_size(px(12.))
                 .cursor_pointer()
                 .hover(|style| style.bg(t.hover_bg).text_color(t.text))
@@ -1338,12 +1244,7 @@ impl BuildPanel {
             .gap(px(8.))
             .p(px(16.))
             .child(tile(IconName::Hammer, t.accent))
-            .child(
-                div()
-                    .text_size(t.row_size)
-                    .text_color(t.text_secondary)
-                    .child(format!("Build, check or test {name}")),
-            )
+            .child(div().text_size(t.row_size).text_color(t.text_secondary).child(format!("Build, check or test {name}")))
             .child(div().text_size(px(12.)).text_color(t.text_muted).child(detected))
             .child(
                 h_flex()
@@ -1399,17 +1300,10 @@ impl Panel for BuildPanel {
         };
         // -1 failed, 0 running or idle, 1 passed; eased between.
         let state = ease(ease_id("build-state", cx.entity_id().as_u64()), state, SELECT_EASE, window, cx);
-        let color = if state < 0. {
-            mix(t.accent, t.danger, -state)
-        } else {
-            mix(t.accent, t.status_done, state)
-        };
-        h_flex()
-            .gap(px(8.))
-            .min_w_0()
-            .child(tile(IconName::Hammer, color))
-            .child(div().flex_none().child(label))
-            .when_some(command, |this, command| {
+        let color = if state < 0. { mix(t.accent, t.danger, -state) } else { mix(t.accent, t.status_done, state) };
+        h_flex().gap(px(8.)).min_w_0().child(tile(IconName::Hammer, color)).child(div().flex_none().child(label)).when_some(
+            command,
+            |this, command| {
                 this.child(
                     div()
                         .min_w_0()
@@ -1422,34 +1316,29 @@ impl Panel for BuildPanel {
                         .text_color(t.text_muted)
                         .child(command),
                 )
-            })
+            },
+        )
     }
 
     /// Progress, duration, Stop (or Rerun) and Build on save.
     fn title_suffix(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let t = tokens(cx);
-        let (running, progress, progress_label, duration, outcome, build_on_save) =
-            self.builds.update(cx, |builds, _| {
-                let build_on_save = builds.build_on_save;
-                match builds.run.as_mut() {
-                    Some(run) => (
-                        run.finished.is_none(),
-                        run.progress,
-                        run.progress_label(),
-                        Some(run.duration_label()),
-                        run.finished.map(|finish| (finish.success, run.stopped)),
-                        build_on_save,
-                    ),
-                    None => (false, None, None, None, None, build_on_save),
-                }
-            });
+        let (running, progress, progress_label, duration, outcome, build_on_save) = self.builds.update(cx, |builds, _| {
+            let build_on_save = builds.build_on_save;
+            match builds.run.as_mut() {
+                Some(run) => (
+                    run.finished.is_none(),
+                    run.progress,
+                    run.progress_label(),
+                    Some(run.duration_label()),
+                    run.finished.map(|finish| (finish.success, run.stopped)),
+                    build_on_save,
+                ),
+                None => (false, None, None, None, None, build_on_save),
+            }
+        });
         let mono = |text: SharedString, color: Hsla| {
-            div()
-                .flex_none()
-                .font_family(t.mono_font.clone())
-                .text_size(px(12.))
-                .text_color(color)
-                .child(text)
+            div().flex_none().font_family(t.mono_font.clone()).text_size(px(12.)).text_color(color).child(text)
         };
         let outcome_badge = outcome.map(|(success, stopped)| {
             let (icon, label, color) = match (success, stopped) {
@@ -1470,21 +1359,11 @@ impl Panel for BuildPanel {
         let action = if running {
             Self::header_button("build-stop", IconName::Square, "Stop", &t, |_, _, cx| stop(cx))
         } else if outcome.is_some() {
-            Self::header_button("build-rerun", IconName::RotateCw, "Rerun", &t, move |_, _, cx| {
-                rerun(root.clone(), cx)
-            })
+            Self::header_button("build-rerun", IconName::RotateCw, "Rerun", &t, move |_, _, cx| rerun(root.clone(), cx))
         } else {
-            Self::header_button("build-run", IconName::Play, "Build", &t, move |_, _, cx| {
-                start(Job::Build, root.clone(), cx)
-            })
+            Self::header_button("build-run", IconName::Play, "Build", &t, move |_, _, cx| start(Job::Build, root.clone(), cx))
         };
-        let on = ease(
-            ease_id("build-on-save", cx.entity_id().as_u64()),
-            if build_on_save { 1. } else { 0. },
-            SELECT_EASE,
-            window,
-            cx,
-        );
+        let on = ease(ease_id("build-on-save", cx.entity_id().as_u64()), if build_on_save { 1. } else { 0. }, SELECT_EASE, window, cx);
         let builds = self.builds.clone();
         let save_toggle = h_flex()
             .id("build-on-save")
@@ -1581,19 +1460,13 @@ impl Render for BuildPanel {
                         uniform_list(
                             "build-log",
                             count,
-                            cx.processor(|this, range: Range<usize>, _, cx| {
-                                range.map(|ix| this.render_line(ix, cx)).collect::<Vec<_>>()
-                            }),
+                            cx.processor(|this, range: Range<usize>, _, cx| range.map(|ix| this.render_line(ix, cx)).collect::<Vec<_>>()),
                         )
                         .size_full()
                         .py(px(8.))
                         .track_scroll(&self.scroll),
                     )
-                    .child(
-                        canvas(move |bounds, _, _| log_width.set(bounds.size.width), |_, _, _, _| {})
-                            .absolute()
-                            .size_full(),
-                    ),
+                    .child(canvas(move |bounds, _, _| log_width.set(bounds.size.width), |_, _, _, _| {}).absolute().size_full()),
                 None => this.font_family(t.ui_font.clone()).child(self.render_empty(cx)),
             })
     }

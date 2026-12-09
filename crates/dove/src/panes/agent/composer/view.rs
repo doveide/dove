@@ -17,8 +17,8 @@ use gpui_kit::*;
 
 use super::{COMPOSER_CONTEXT, Chip, Composer, SteerBox, keys, voice};
 use crate::{
-    motion,
     kit::Control as _,
+    motion,
     panes::file_icon,
     theme::{Tokens, tokens},
 };
@@ -73,16 +73,8 @@ impl Composer {
                 .child(Textarea::new(&self.input).appearance(false).xsmall().text_size(px(13. * k)))
                 .into_any_element()
         };
-        let button = |id: &'static str| {
-            div()
-                .id(id)
-                .size(px(26. * k))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(8. * k))
-        };
+        let button =
+            |id: &'static str| div().id(id).size(px(26. * k)).flex_none().flex().items_center().justify_center().rounded(px(8. * k));
         let quiet = t.pill_bg.opacity(0.8);
         let hover = t.hover_bg;
         let paperclip = dictating.is_none().then(|| {
@@ -96,7 +88,11 @@ impl Composer {
         });
         let danger = t.danger;
         let listening = dictating.is_some();
-        let mic = button("composer-mic").cursor_pointer().control(gpui_kit::accesskit::Role::Button, if listening { "Stop dictating" } else { "Dictate" }, t);
+        let mic = button("composer-mic").cursor_pointer().control(
+            gpui_kit::accesskit::Role::Button,
+            if listening { "Stop dictating" } else { "Dictate" },
+            t,
+        );
         let mic = if listening {
             mic.bg(danger.opacity(0.15))
                 .border_1()
@@ -104,8 +100,7 @@ impl Composer {
                 .hover(move |this| this.bg(danger.opacity(0.22)))
                 .child(Icon::new(IconName::Mic).size(px(14. * k)).text_color(danger))
         } else {
-            mic.hover(move |this| this.bg(hover))
-                .child(Icon::new(IconName::Mic).size(px(14. * k)).text_color(t.text_secondary))
+            mic.hover(move |this| this.bg(hover)).child(Icon::new(IconName::Mic).size(px(14. * k)).text_color(t.text_secondary))
         }
         .managed_tooltip(move |window, cx| {
             Tooltip::new(if listening { "Stop dictating" } else { "Dictate · or hold" })
@@ -123,15 +118,13 @@ impl Composer {
             .child(Icon::new(IconName::ArrowUp).size(px(14. * k)).text_color(t.on_primary))
             .when(!self.can_send, |send| send.opacity(0.45))
             .when(can_send, |send| {
-                send.cursor_pointer()
-                    .hover(|this| this.opacity(0.9))
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        if this.dictation.is_some() {
-                            this.finish_dictation(true, cx);
-                        } else {
-                            this.submit(this.busy, window, cx);
-                        }
-                    }))
+                send.cursor_pointer().hover(|this| this.opacity(0.9)).on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    if this.dictation.is_some() {
+                        this.finish_dictation(true, cx);
+                    } else {
+                        this.submit(this.busy, window, cx);
+                    }
+                }))
             })
             .managed_tooltip(move |window, cx| {
                 Tooltip::new(if steers { "Steer" } else { "Send" }).key_binding(enter.clone().map(Kbd::new)).build(window, cx)
@@ -149,15 +142,7 @@ impl Composer {
                     .pr(px(2. * k))
                     .child(Icon::new(icon).size(px(14. * k)).text_color(color(t)))
             }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h(px(26. * k))
-                    .flex()
-                    .items_center()
-                    .child(prompt),
-            )
+            .child(div().flex_1().min_w_0().min_h(px(26. * k)).flex().items_center().child(prompt))
             .children(paperclip)
             .child(mic)
             .child(send);
@@ -227,9 +212,7 @@ impl Composer {
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
                 .child(SharedString::from(format!("@{name}")))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.complete_mention(picked.clone(), window, cx)
-                }))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.complete_mention(picked.clone(), window, cx)))
         });
         Some(h_flex().w_full().gap(px(6.)).flex_wrap().children(pills).into_any_element())
     }
@@ -251,12 +234,7 @@ impl Composer {
                 .text_size(px(11.5))
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
-                .child(
-                    div()
-                        .font_family(t.mono_font.clone())
-                        .text_color(t.text_secondary)
-                        .child(SharedString::from(format!("/{name}"))),
-                )
+                .child(div().font_family(t.mono_font.clone()).text_color(t.text_secondary).child(SharedString::from(format!("/{name}"))))
                 .child(div().text_color(t.text_muted).child(*about))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.complete_slash(picked, window, cx)))
         });
@@ -268,12 +246,7 @@ impl Composer {
         if self.chips.is_empty() {
             return None;
         }
-        let chips: Vec<AnyElement> = self
-            .chips
-            .iter()
-            .enumerate()
-            .map(|(ix, chip)| self.render_chip(ix, chip, t, cx))
-            .collect();
+        let chips: Vec<AnyElement> = self.chips.iter().enumerate().map(|(ix, chip)| self.render_chip(ix, chip, t, cx)).collect();
         let hover = t.pill_bg;
         let add = div()
             .id("composer-chip-add")
@@ -290,15 +263,7 @@ impl Composer {
             .child(Icon::new(IconName::Plus).size(px(12.)).text_color(t.text_muted))
             .managed_tooltip(|window, cx| Tooltip::new("Attach files").build(window, cx))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_files(cx)));
-        Some(
-            h_flex()
-                .w_full()
-                .flex_wrap()
-                .gap(px(6.))
-                .children(chips)
-                .child(add)
-                .into_any_element(),
-        )
+        Some(h_flex().w_full().flex_wrap().gap(px(6.)).children(chips).child(add).into_any_element())
     }
 
     fn render_chip(&self, ix: usize, chip: &Chip, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
@@ -327,12 +292,7 @@ impl Composer {
                 this.remove_chip(source, cx)
             }));
         let glyph = match &chip.image {
-            Some(path) => img(path.clone())
-                .flex_none()
-                .size(px(18.))
-                .rounded(px(4.))
-                .object_fit(ObjectFit::Cover)
-                .into_any_element(),
+            Some(path) => img(path.clone()).flex_none().size(px(18.)).rounded(px(4.)).object_fit(ObjectFit::Cover).into_any_element(),
             None => file_icon(&chip.path, t.text_muted, t).size(px(12.)).into_any_element(),
         };
         let name = match &chip.lines {
@@ -357,15 +317,8 @@ impl Composer {
             .rounded(px(6.))
             .bg(t.pill_bg)
             .child(glyph)
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(t.text_secondary)
-                    .child(chip.name.clone()),
-            )
-            .when_some(chip.lines.clone(), |this, lines| {
-                this.child(div().text_size(px(11.5)).text_color(t.text_muted).child(lines))
-            })
+            .child(div().text_size(px(11.5)).text_color(t.text_secondary).child(chip.name.clone()))
+            .when_some(chip.lines.clone(), |this, lines| this.child(div().text_size(px(11.5)).text_color(t.text_muted).child(lines)))
             .child(remove)
             .managed_tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
             .into_any_element()
@@ -378,34 +331,26 @@ impl Composer {
             return div().into_any_element();
         };
         let danger = t.danger;
-        let dot = div()
-            .flex_none()
-            .size(px(9.))
-            .rounded_full()
-            .bg(danger)
-            .shadow(vec![BoxShadow {
-                color: danger.opacity(0.667),
-                offset: point(px(0.), px(0.)),
-                blur_radius: px(6.),
-                spread_radius: px(0.),
-                inset: false,
-            }]);
+        let dot = div().flex_none().size(px(9.)).rounded_full().bg(danger).shadow(vec![BoxShadow {
+            color: danger.opacity(0.667),
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(6.),
+            spread_radius: px(0.),
+            inset: false,
+        }]);
         let pulse = motion::duration(PULSE, cx);
         let dot = if pulse.is_zero() || dictation.finishing {
             dot.into_any_element()
         } else {
-            dot.with_animation("composer-rec", Animation::new(pulse).repeat(), |dot, t| {
-                dot.opacity(0.55 + 0.45 * (t * PI).cos().abs())
-            })
-            .into_any_element()
+            dot.with_animation("composer-rec", Animation::new(pulse).repeat(), |dot, t| dot.opacity(0.55 + 0.45 * (t * PI).cos().abs()))
+                .into_any_element()
         };
         let bars = dictation.wave.bars().map(|level| {
-            div()
-                .flex_none()
-                .w(px(3.))
-                .h(px(voice::bar_height(level)))
-                .rounded(px(1.5))
-                .bg(if level >= voice::SPEAKING { t.accent } else { t.line_number })
+            div().flex_none().w(px(3.)).h(px(voice::bar_height(level))).rounded(px(1.5)).bg(if level >= voice::SPEAKING {
+                t.accent
+            } else {
+                t.line_number
+            })
         });
         let right: SharedString = match dictation.download {
             Some((done, total)) => voice::download_label(done, total),
@@ -415,14 +360,11 @@ impl Composer {
             .w_full()
             .gap(px(10.))
             .child(dot)
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.text)
-                    .child(if dictation.finishing { "Transcribing" } else { "Listening" }),
-            )
+            .child(div().flex_none().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(if dictation.finishing {
+                "Transcribing"
+            } else {
+                "Listening"
+            }))
             .child(
                 div()
                     .flex_none()
@@ -431,22 +373,8 @@ impl Composer {
                     .text_color(t.text_muted)
                     .child(voice::clock(dictation.started.elapsed())),
             )
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(28.))
-                    .gap(px(3.))
-                    .overflow_hidden()
-                    .children(bars),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(px(11.))
-                    .text_color(t.line_number)
-                    .child(right),
-            )
+            .child(h_flex().flex_1().min_w_0().h(px(28.)).gap(px(3.)).overflow_hidden().children(bars))
+            .child(div().flex_none().text_size(px(11.)).text_color(t.line_number).child(right))
             .into_any_element()
     }
 
@@ -456,10 +384,8 @@ impl Composer {
         let partial = self.dictation.as_ref().map_or("", |dictation| dictation.partial.trim());
         let joined = voice::join(&typed, partial);
         let muted_from = typed.len().min(joined.len());
-        let text = StyledText::new(SharedString::from(joined.clone())).with_highlights([(
-            muted_from..joined.len(),
-            HighlightStyle { color: Some(t.text_muted), ..HighlightStyle::default() },
-        )]);
+        let text = StyledText::new(SharedString::from(joined.clone()))
+            .with_highlights([(muted_from..joined.len(), HighlightStyle { color: Some(t.text_muted), ..HighlightStyle::default() })]);
         h_flex()
             .w_full()
             .items_end()

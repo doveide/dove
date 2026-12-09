@@ -62,7 +62,7 @@ fn write_object(value: &Json, depth: usize, swarms: bool, out: &mut String) {
                 out.push('\n');
                 out.push_str(&pad);
                 out.push(']');
-            },
+            }
             _ => out.push_str(&item.to_string()),
         }
         if index + 1 < map.len() {
@@ -106,22 +106,25 @@ impl Known {
                 out.push_str(&format!("- {}: {} ({})\n", model.selector, model.name, model.provider));
             }
             for (role, selector) in &self.roles {
-                let name = self.models.iter().find(|model| &model.selector == selector).map_or(selector.as_str(), |model| model.name.as_str());
+                let name =
+                    self.models.iter().find(|model| &model.selector == selector).map_or(selector.as_str(), |model| model.name.as_str());
                 out.push_str(&format!("- @{role}: whatever runs as {role} (now {name})\n"));
             }
         }
         match &self.servers {
             Some(servers) if !servers.is_empty() => {
-                out.push_str("MCP servers set up (an agent's \"tools\".\"mcp\": {\"<server>\": \"all\"} or {\"<server>\": [\"<tool>\", …]}):\n");
+                out.push_str(
+                    "MCP servers set up (an agent's \"tools\".\"mcp\": {\"<server>\": \"all\"} or {\"<server>\": [\"<tool>\", …]}):\n",
+                );
                 for (server, tools) in servers {
                     match tools.is_empty() {
                         true => out.push_str(&format!("- {server}\n")),
                         false => out.push_str(&format!("- {server}: {}\n", tools.join(", "))),
                     }
                 }
-            },
+            }
             Some(_) => out.push_str("No MCP servers are set up: give agents none.\n"),
-            None => {},
+            None => {}
         }
         out
     }
@@ -206,7 +209,7 @@ pub fn read(answer: &str, cut_off: bool, before: &Flow, known: &Known) -> Answer
         Err(error) => {
             let error = error.to_string();
             return failed(vec![Fault::new("It isn't valid JSON.", format!("The flow isn't valid JSON: {error}."))]);
-        },
+        }
     };
     if let Some(fault) = normalize(&mut value, before) {
         return failed(vec![fault]);
@@ -221,7 +224,7 @@ pub fn read(answer: &str, cut_off: bool, before: &Flow, known: &Known) -> Answer
             let error = error.to_string();
             let says = format!("The flow {}.", plain(error.trim_start_matches("The flow file is damaged: ")));
             return failed(vec![Fault::new(says, error)]);
-        },
+        }
     };
     infer_kinds(&mut flow);
     let mut faults = check_models(&mut flow, before, known);
@@ -243,7 +246,12 @@ fn cut() -> Fault {
 /// `ask` gets the conversation so far (what is asked, what was answered,
 /// …, what is asked) and gives the answer's text and whether it was cut
 /// off. The last answer with a flow stands, faults and all.
-pub fn build<E>(request: String, before: &Flow, known: &Known, mut ask: impl FnMut(&[String]) -> Result<(String, bool), E>) -> Result<Answer, E> {
+pub fn build<E>(
+    request: String,
+    before: &Flow,
+    known: &Known,
+    mut ask: impl FnMut(&[String]) -> Result<(String, bool), E>,
+) -> Result<Answer, E> {
     let mut turns = vec![request];
     let mut best: Option<Answer> = None;
     for tried in 1..=TRIES {
@@ -279,7 +287,7 @@ pub fn failure(faults: &[Fault]) -> String {
         [fault, rest @ ..] => {
             let more = if rest.len() == 1 { "one more problem".to_owned() } else { format!("{} more problems", rest.len()) };
             format!("Its flow didn't read: {} (and {more}). Nothing changed.", lower(fault.says.trim_end_matches('.')))
-        },
+        }
     }
 }
 
@@ -287,7 +295,9 @@ pub fn failure(faults: &[Fault]) -> String {
 fn lower(text: &str) -> String {
     let mut chars = text.chars();
     match (chars.next(), chars.next()) {
-        (Some(first), Some(second)) if first.is_uppercase() && second.is_lowercase() => first.to_lowercase().chain(text.chars().skip(1)).collect(),
+        (Some(first), Some(second)) if first.is_uppercase() && second.is_lowercase() => {
+            first.to_lowercase().chain(text.chars().skip(1)).collect()
+        }
         _ => text.to_owned(),
     }
 }
@@ -324,7 +334,8 @@ fn locate(answer: &str) -> Option<(usize, usize)> {
 /// The first JSON value in `text` (what follows it, the closing fence and
 /// any words, is left), strictly, else without comments and trailing commas.
 fn json(text: &str) -> Result<Json, serde_json::Error> {
-    let first = |text: &str| serde_json::Deserializer::from_str(text).into_iter::<Json>().next().unwrap_or_else(|| serde_json::from_str(""));
+    let first =
+        |text: &str| serde_json::Deserializer::from_str(text).into_iter::<Json>().next().unwrap_or_else(|| serde_json::from_str(""));
     first(text).or_else(|_| first(&loosen(text)))
 }
 
@@ -340,7 +351,7 @@ fn loosen(text: &str) -> String {
             match c {
                 '\\' => out.extend(chars.next()),
                 '"' => string = false,
-                _ => {},
+                _ => {}
             }
             continue;
         }
@@ -348,7 +359,7 @@ fn loosen(text: &str) -> String {
             '"' => {
                 string = true;
                 out.push(c);
-            },
+            }
             '/' if chars.peek() == Some(&'/') => {
                 for c in chars.by_ref() {
                     if c == '\n' {
@@ -356,7 +367,7 @@ fn loosen(text: &str) -> String {
                         break;
                     }
                 }
-            },
+            }
             '/' if chars.peek() == Some(&'*') => {
                 chars.next();
                 let mut last = ' ';
@@ -366,13 +377,13 @@ fn loosen(text: &str) -> String {
                     }
                     last = c;
                 }
-            },
+            }
             ',' => {
                 let rest: String = chars.clone().take_while(|c| c.is_whitespace() || *c == '}' || *c == ']').collect();
                 if !rest.trim_start().starts_with(['}', ']']) {
                     out.push(c);
                 }
-            },
+            }
             _ => out.push(c),
         }
     }
@@ -400,8 +411,8 @@ fn normalize(value: &mut Json, before: &Flow) -> Option<Fault> {
     match root.get("format").and_then(Json::as_str) {
         None => {
             root.insert("format".to_owned(), Json::from(FORMAT));
-        },
-        Some(FORMAT) => {},
+        }
+        Some(FORMAT) => {}
         Some(_) => return Some(Fault::new("It isn't a dove flow.", format!("\"format\" must be \"{FORMAT}\"."))),
     }
     if root.get("version").and_then(Json::as_u64).is_none_or(|version| version > u64::from(VERSION)) {
@@ -426,7 +437,7 @@ fn graphs_mut(root: &mut Map<String, Json>) -> Vec<&mut Map<String, Json>> {
         match key.as_str() {
             "graph" => top = item.as_object_mut(),
             "swarms" => swarms = item.as_object_mut(),
-            _ => {},
+            _ => {}
         }
     }
     graphs.extend(top);
@@ -477,19 +488,22 @@ fn normalize_graph(graph: &mut Map<String, Json>) {
                 }
                 match fields.get("at") {
                     Some(Json::Object(at)) => {
-                        let at = Json::Array(vec![at.get("x").cloned().unwrap_or(Json::from(0)), at.get("y").cloned().unwrap_or(Json::from(0))]);
+                        let at =
+                            Json::Array(vec![at.get("x").cloned().unwrap_or(Json::from(0)), at.get("y").cloned().unwrap_or(Json::from(0))]);
                         fields.insert("at".to_owned(), at);
-                    },
-                    Some(Json::Array(_)) => {},
+                    }
+                    Some(Json::Array(_)) => {}
                     _ => {
                         let x = right.map_or(0., |x| x + 280.);
                         right = Some(x);
                         fields.insert("at".to_owned(), Json::from(vec![x, 0.]));
-                    },
+                    }
                 }
                 // `"mcp": ["ida"]`: every tool of each.
                 let grants: Option<Map<String, Json>> = match fields.get("tools").and_then(|tools| tools.get("mcp")) {
-                    Some(Json::Array(servers)) => Some(servers.iter().filter_map(Json::as_str).map(|server| (server.to_owned(), Json::from("all"))).collect()),
+                    Some(Json::Array(servers)) => {
+                        Some(servers.iter().filter_map(Json::as_str).map(|server| (server.to_owned(), Json::from("all"))).collect())
+                    }
                     _ => None,
                 };
                 if let Some(grants) = grants
@@ -506,7 +520,11 @@ fn normalize_graph(graph: &mut Map<String, Json>) {
         for wire in wires.iter_mut().filter_map(Json::as_object_mut) {
             for end in ["from", "to"] {
                 // `"from": "n1.then"`.
-                let split = wire.get(end).and_then(Json::as_str).and_then(|text| text.split_once('.')).map(|(node, port)| serde_json::json!({ "node": node, "port": port }));
+                let split = wire
+                    .get(end)
+                    .and_then(Json::as_str)
+                    .and_then(|text| text.split_once('.'))
+                    .map(|(node, port)| serde_json::json!({ "node": node, "port": port }));
                 if let Some(split) = split {
                     wire.insert(end.to_owned(), split);
                 }
@@ -528,7 +546,10 @@ fn element_faults(root: &Json) -> Vec<Fault> {
             if let Err(error) = serde_json::from_value::<Node>(node.clone()) {
                 let error = without_place(&error.to_string());
                 let id = node.get("id").and_then(Json::as_str).unwrap_or("(no id)");
-                faults.push(Fault::new(format!("{} {}.", capital(&who(node)), plain(&error)), format!("Node {id} ({}): {error}.", who(node))));
+                faults.push(Fault::new(
+                    format!("{} {}.", capital(&who(node)), plain(&error)),
+                    format!("Node {id} ({}): {error}.", who(node)),
+                ));
             }
         }
         let wires = graph.get("wires").and_then(Json::as_array).map_or(&[][..], Vec::as_slice);
@@ -538,7 +559,10 @@ fn element_faults(root: &Json) -> Vec<Fault> {
                 let id = wire.get("id").and_then(Json::as_str).unwrap_or("(no id)");
                 let end = |end: &str| {
                     let node = wire.get(end).and_then(|end| end.get("node")).and_then(Json::as_str);
-                    nodes.iter().find(|found| found.get("id").and_then(Json::as_str) == node).map_or_else(|| "a node that isn't there".to_owned(), who)
+                    nodes
+                        .iter()
+                        .find(|found| found.get("id").and_then(Json::as_str) == node)
+                        .map_or_else(|| "a node that isn't there".to_owned(), who)
                 };
                 let says = format!("The wire from {} to {} {}.", end("from"), end("to"), plain(&error));
                 faults.push(Fault::new(says, format!("Wire {id}: {error}.")));
@@ -707,7 +731,7 @@ fn check_servers(flow: &mut Flow, before: &Flow, known: &Known) -> Vec<Fault> {
                 match found {
                     Some((known, _)) => {
                         grants.insert(known.clone(), grant);
-                    },
+                    }
                     None => {
                         let set_up = if list.is_empty() { "none are set up".to_owned() } else { format!("the servers set up are {list}") };
                         faults.push(Fault::new(
@@ -715,7 +739,7 @@ fn check_servers(flow: &mut Flow, before: &Flow, known: &Known) -> Vec<Fault> {
                             format!("Node {id} (‘{name}’) gets the MCP server \"{server}\", which isn't set up: {set_up}."),
                         ));
                         grants.insert(server, grant);
-                    },
+                    }
                 }
             }
         }
@@ -725,7 +749,11 @@ fn check_servers(flow: &mut Flow, before: &Flow, known: &Known) -> Vec<Fault> {
 
 /// The errors `after` has that `before` didn't.
 fn new_problems(before: &Flow, after: &Flow) -> Vec<Fault> {
-    let had: HashSet<String> = validate::validate(before).into_iter().filter(|problem| problem.severity == Severity::Error).map(|problem| problem.message).collect();
+    let had: HashSet<String> = validate::validate(before)
+        .into_iter()
+        .filter(|problem| problem.severity == Severity::Error)
+        .map(|problem| problem.message)
+        .collect();
     validate::validate(after)
         .into_iter()
         .filter(|problem| problem.severity == Severity::Error && !had.contains(&problem.message))

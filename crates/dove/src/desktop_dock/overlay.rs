@@ -45,9 +45,7 @@ const ANCHOR_LIT: f32 = 14.;
 
 impl SnapOverlay {
     pub fn new() -> Self {
-        Self {
-            state: OverlayState::default(),
-        }
+        Self { state: OverlayState::default() }
     }
 
     pub fn set_state(&mut self, state: OverlayState, cx: &mut Context<Self>) {
@@ -72,7 +70,8 @@ impl Render for SnapOverlay {
         // The glow along the edges the landing spot touches.
         if let Some(point) = state.point.filter(|_| state.snap) {
             let (fx, fy) = point.fractions();
-            let band = |angle: f32| linear_gradient(angle, linear_color_stop(lit.opacity(0.), 0.), linear_color_stop(lit.opacity(0.18), 1.));
+            let band =
+                |angle: f32| linear_gradient(angle, linear_color_stop(lit.opacity(0.), 0.), linear_color_stop(lit.opacity(0.18), 1.));
             if fx == 1. {
                 root = root.child(div().absolute().top_0().bottom_0().right_0().w(px(ZONE)).bg(band(90.)));
             } else if fx == 0. {
@@ -167,22 +166,12 @@ impl Render for SnapOverlay {
                         .child(format!("x {}  y {}", state.at.0, state.at.1)),
                 )
                 .child(Icon::new(IconName::ArrowRight).size(px(12.)).text_color(t.text_muted))
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(lit)
-                        .whitespace_nowrap()
-                        .child(state.label),
-                ),
+                .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(lit).whitespace_nowrap().child(state.label)),
         );
 
         // The legend of the rules, bottom left.
         let item = |marker: AnyElement, text: &'static str| {
-            h_flex()
-                .gap(px(6.))
-                .child(marker)
-                .child(div().text_size(px(12.)).text_color(t.text).whitespace_nowrap().child(text))
+            h_flex().gap(px(6.)).child(marker).child(div().text_size(px(12.)).text_color(t.text).whitespace_nowrap().child(text))
         };
         let swatch = |color: Hsla| div().size(px(8.)).rounded_full().bg(color).into_any_element();
         let icon = |name: IconName| Icon::new(name).size(px(13.)).text_color(t.text_secondary).into_any_element();

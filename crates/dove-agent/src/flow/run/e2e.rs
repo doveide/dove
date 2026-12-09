@@ -17,18 +17,21 @@ use std::{
 };
 
 use dove_agent_model::{
-    Command, Deferred, Event, FlowChoice, FlowEvent, Item, NodeState, NoticeLevel, Pulse, RunOutcome, Session,
-    StartOptions, Status, TriggerPayload,
+    Command, Deferred, Event, FlowChoice, FlowEvent, Item, NodeState, NoticeLevel, Pulse, RunOutcome, Session, StartOptions, Status,
+    TriggerPayload,
 };
 use dove_llm::{
-    Api, AssistantMessage, AuthKind, Catalog, Compat, Content, Context, CredentialSource, ErrorClass, Json, Message,
-    Model, Pricing, Provider, Providers, ResolvedAuth, StopReason, StreamEvent, StreamOptions, ToolSpec, Usage,
+    Api, AssistantMessage, AuthKind, Catalog, Compat, Content, Context, CredentialSource, ErrorClass, Json, Message, Model, Pricing,
+    Provider, Providers, ResolvedAuth, StopReason, StreamEvent, StreamOptions, ToolSpec, Usage,
 };
 use serde_json::json;
 
 use crate::{
     agent_loop::text_of,
-    mcp::{McpHub, tests::{HttpServer, named_remote}},
+    mcp::{
+        McpHub,
+        tests::{HttpServer, named_remote},
+    },
     runtime::{Hooks, Overrides, RuntimeDeps, start_with},
     session::{SessionStore, title::TITLE_PROMPT},
     tools::{Tier, Tool, ToolCx, ToolOutput, ToolTier, task::TaskTool, util},
@@ -119,7 +122,12 @@ struct FakeTool {
 
 impl Tool for FakeTool {
     fn spec(&self) -> ToolSpec {
-        ToolSpec { name: self.name.into(), description: format!("Fake {}", self.name), parameters: json!({ "type": "object" }), strict: false }
+        ToolSpec {
+            name: self.name.into(),
+            description: format!("Fake {}", self.name),
+            parameters: json!({ "type": "object" }),
+            strict: false,
+        }
     }
 
     fn tier(&self, _args: &Json) -> ToolTier {
@@ -383,7 +391,11 @@ fn has_tool(ctx: &Context, name: &str) -> bool {
 /// The agent's own name on the bus (`You are @Name`).
 fn me(ctx: &Context) -> String {
     let system = system(ctx);
-    system.split("You are @").nth(1).map(|rest| rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-').collect()).unwrap_or_default()
+    system
+        .split("You are @")
+        .nth(1)
+        .map(|rest| rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-').collect())
+        .unwrap_or_default()
 }
 
 fn user_texts(ctx: &Context) -> Vec<String> {
@@ -441,7 +453,7 @@ fn reverse_engineering_runs_its_retry_loop_and_reports_once() {
                         .map(|k| json!({ "name": format!("Sum{k}"), "agent": "summarizer", "task": format!("SUM: function {k}") }))
                         .collect();
                     tool("task", json!({ "context": "", "blocking": true, "tasks": tasks }))
-                },
+                }
                 true => tool("yield", json!({ "result": "Named 12 functions of the header parser." })),
             };
         }
@@ -475,7 +487,9 @@ fn reverse_engineering_runs_its_retry_loop_and_reports_once() {
     assert_eq!(after_load, 1);
     assert!(flow[..started].iter().all(|event| matches!(event, FlowEvent::Loaded { .. })), "{flow:#?}");
     assert_eq!(finished, flow.len() - 1, "RunFinished is last: {flow:#?}");
-    assert!(matches!(&flow[started], FlowEvent::RunStarted { trigger, budget_usd: Some(budget), .. } if &**trigger == "n1" && *budget == 10.0));
+    assert!(
+        matches!(&flow[started], FlowEvent::RunStarted { trigger, budget_usd: Some(budget), .. } if &**trigger == "n1" && *budget == 10.0)
+    );
 
     // Copies bound to their nodes: one IDA agent, twelve Summarizers, one C++ agent.
     let copies = |node: &str| -> Vec<String> {
@@ -507,7 +521,13 @@ fn reverse_engineering_runs_its_retry_loop_and_reports_once() {
             _ => None,
         })
         .collect();
-    assert!(matches!(tests.as_slice(), [NodeState::Running, NodeState::Failed(_), NodeState::Running, NodeState::Failed(_), NodeState::Running, NodeState::Done]), "{tests:?}");
+    assert!(
+        matches!(
+            tests.as_slice(),
+            [NodeState::Running, NodeState::Failed(_), NodeState::Running, NodeState::Failed(_), NodeState::Running, NodeState::Done]
+        ),
+        "{tests:?}"
+    );
     let pulses = |wire: &str| flow.iter().filter(|event| matches!(event, FlowEvent::Wire { wire: at, .. } if &**at == wire)).count();
     assert_eq!(pulses("w7"), 2, "two retries");
     assert_eq!(pulses("w8"), 1, "one yes to Report");
@@ -532,7 +552,10 @@ fn reverse_engineering_runs_its_retry_loop_and_reports_once() {
     let (_, task_result) = results(&lead).into_iter().find(|(tool, _)| tool == "task").unwrap();
     assert_eq!(task_result.matches("CPP fix").count(), 1, "{task_result}");
     assert!(task_result.contains("CPP fix, round 2"), "{task_result}");
-    assert!(task_result.contains("Tests pass?: no — retry 1 of 3") && task_result.contains("Tests pass?: no — retry 2 of 3"), "{task_result}");
+    assert!(
+        task_result.contains("Tests pass?: no — retry 1 of 3") && task_result.contains("Tests pass?: no — retry 2 of 3"),
+        "{task_result}"
+    );
 
     // Report ran once: Slack got the Orchestrator's answer.
     let reported: Vec<&FlowEvent> = flow.iter().filter(|event| matches!(event, FlowEvent::Reported { .. })).collect();
@@ -542,7 +565,10 @@ fn reverse_engineering_runs_its_retry_loop_and_reports_once() {
     );
     assert_eq!(
         h.posts(),
-        [("post_message".to_owned(), json!({ "channel": "#eng-builds", "text": "The parser's functions are named and the header fix passes its tests." }))]
+        [(
+            "post_message".to_owned(),
+            json!({ "channel": "#eng-builds", "text": "The parser's functions are named and the header fix passes its tests." })
+        )]
     );
     assert!(h.notices().iter().any(|notice| notice.starts_with("Report · Reverse engineering — succeeded")), "{:?}", h.notices());
     assert!(matches!(flow.last(), Some(FlowEvent::RunFinished { outcome: RunOutcome::Success, cost_usd, .. }) if *cost_usd > 0.0));
@@ -569,7 +595,11 @@ fn research_build_runs_two_swarms_into_wait_for_all() {
             if !done("message") {
                 let agents: Vec<String> = results(ctx).into_iter().filter(|(called, _)| called == "agents").map(|(_, text)| text).collect();
                 let roster = format!("{}\n{}", system(ctx), agents.join("\n"));
-                let build = roster.split('@').skip(1).map(|rest| rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-').collect::<String>()).find(|peer| peer.to_lowercase().starts_with("build"));
+                let build = roster
+                    .split('@')
+                    .skip(1)
+                    .map(|rest| rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-').collect::<String>())
+                    .find(|peer| peer.to_lowercase().starts_with("build"));
                 seen.lock().unwrap().push(build.clone().unwrap_or_default());
                 return match build {
                     Some(build) => tool("message", json!({ "to": format!("@{build}"), "body": "zstd 1.5 has the streaming API we need" })),
@@ -577,23 +607,32 @@ fn research_build_runs_two_swarms_into_wait_for_all() {
                 };
             }
             return match done("task") {
-                false => tool("task", json!({ "context": "", "blocking": true, "tasks": [
-                    { "name": "Res1", "agent": "researcher", "task": "RES: where are assets decompressed?" },
-                    { "name": "Res2", "agent": "researcher", "task": "RES: which formats are supported?" },
-                    { "name": "Docs1", "agent": "docs_reader", "task": "DOCS: zstd streaming API" },
-                ]})),
+                false => tool(
+                    "task",
+                    json!({ "context": "", "blocking": true, "tasks": [
+                        { "name": "Res1", "agent": "researcher", "task": "RES: where are assets decompressed?" },
+                        { "name": "Res2", "agent": "researcher", "task": "RES: which formats are supported?" },
+                        { "name": "Docs1", "agent": "docs_reader", "task": "DOCS: zstd streaming API" },
+                    ]}),
+                ),
                 true => tool("yield", json!({ "result": "Research: decompress in loader.cpp with zstd 1.5." })),
             };
         }
         if children.contains("`tests_agent`") {
             // The build lead stays until the research lead's message is in,
             // so it is there to be found.
-            let heard = user_texts(ctx).into_iter().chain(results(ctx).into_iter().map(|(_, text)| text)).any(|text| text.contains("zstd 1.5 has the streaming API"));
+            let heard = user_texts(ctx)
+                .into_iter()
+                .chain(results(ctx).into_iter().map(|(_, text)| text))
+                .any(|text| text.contains("zstd 1.5 has the streaming API"));
             return match (done("task"), heard) {
-                (false, _) => tool("task", json!({ "context": "", "blocking": true, "tasks": [
-                    { "name": "Coder1", "agent": "cpp_coder", "task": "CODE: add zstd to the loader" },
-                    { "name": "Tests1", "agent": "tests_agent", "task": "TEST: cover zstd assets" },
-                ]})),
+                (false, _) => tool(
+                    "task",
+                    json!({ "context": "", "blocking": true, "tasks": [
+                        { "name": "Coder1", "agent": "cpp_coder", "task": "CODE: add zstd to the loader" },
+                        { "name": "Tests1", "agent": "tests_agent", "task": "TEST: cover zstd assets" },
+                    ]}),
+                ),
                 (true, false) => tool("inbox", json!({ "wait_seconds": 30 })),
                 (true, true) => tool("yield", json!({ "result": "Build: the loader decompresses zstd assets." })),
             };
@@ -622,18 +661,29 @@ fn research_build_runs_two_swarms_into_wait_for_all() {
     // RunStarted … Parallel … both swarms' copies … Wait for all … Synthesizer … Report … RunFinished.
     let started = at("RunStarted", &|event| matches!(event, FlowEvent::RunStarted { trigger, .. } if &**trigger == "n1"));
     let parallel = at("Parallel done", &|event| matches!(event, FlowEvent::Node { node, state: NodeState::Done, .. } if &**node == "n2"));
-    let research = at("research lead copy", &|event| matches!(event, FlowEvent::Copy { node, state: NodeState::Running, .. } if &**node == "n3/s2"));
-    let build = at("build lead copy", &|event| matches!(event, FlowEvent::Copy { node, state: NodeState::Running, .. } if &**node == "n4/b2"));
-    let waiting = at("one of two arrived", &|event| {
-        matches!(event, FlowEvent::Node { node, state: NodeState::Waiting, detail: Some(detail), .. } if &**node == "n5" && detail == "1 of 2 arrived")
-    });
-    let joined = at("both arrived", &|event| {
-        matches!(event, FlowEvent::Node { node, state: NodeState::Done, detail: Some(detail), .. } if &**node == "n5" && detail == "2 of 2 arrived")
-    });
-    let findings = at("findings", &|event| matches!(event, FlowEvent::Wire { wire, pulse: Pulse::Result, label, .. } if &**wire == "w5" && label == "findings · 3 results"));
+    let research =
+        at("research lead copy", &|event| matches!(event, FlowEvent::Copy { node, state: NodeState::Running, .. } if &**node == "n3/s2"));
+    let build =
+        at("build lead copy", &|event| matches!(event, FlowEvent::Copy { node, state: NodeState::Running, .. } if &**node == "n4/b2"));
+    let waiting = at(
+        "one of two arrived",
+        &|event| matches!(event, FlowEvent::Node { node, state: NodeState::Waiting, detail: Some(detail), .. } if &**node == "n5" && detail == "1 of 2 arrived"),
+    );
+    let joined = at(
+        "both arrived",
+        &|event| matches!(event, FlowEvent::Node { node, state: NodeState::Done, detail: Some(detail), .. } if &**node == "n5" && detail == "2 of 2 arrived"),
+    );
+    let findings = at(
+        "findings",
+        &|event| matches!(event, FlowEvent::Wire { wire, pulse: Pulse::Result, label, .. } if &**wire == "w5" && label == "findings · 3 results"),
+    );
     let built = at("build result", &|event| matches!(event, FlowEvent::Wire { wire, pulse: Pulse::Result, .. } if &**wire == "w6"));
-    let synth = at("synthesizer copy", &|event| matches!(event, FlowEvent::Copy { node, state: NodeState::Running, .. } if &**node == "n6"));
-    let reported = at("Slack", &|event| matches!(event, FlowEvent::Reported { destination, ok: true, preview: false, .. } if destination == "Slack #eng"));
+    let synth =
+        at("synthesizer copy", &|event| matches!(event, FlowEvent::Copy { node, state: NodeState::Running, .. } if &**node == "n6"));
+    let reported = at(
+        "Slack",
+        &|event| matches!(event, FlowEvent::Reported { destination, ok: true, preview: false, .. } if destination == "Slack #eng"),
+    );
     let finished = at("RunFinished", &|event| matches!(event, FlowEvent::RunFinished { outcome: RunOutcome::Success, .. }));
     assert!(started < parallel && parallel < research && parallel < build, "{flow:#?}");
     assert!(research < waiting && build < waiting && waiting < joined, "{flow:#?}");
@@ -642,7 +692,9 @@ fn research_build_runs_two_swarms_into_wait_for_all() {
 
     // Inside the swarms: the leads' workers, and the swarms' progress.
     let workers = |prefix: &str| {
-        flow.iter().filter(|event| matches!(event, FlowEvent::Copy { node, state: NodeState::Running, .. } if node.starts_with(prefix))).count()
+        flow.iter()
+            .filter(|event| matches!(event, FlowEvent::Copy { node, state: NodeState::Running, .. } if node.starts_with(prefix)))
+            .count()
     };
     assert_eq!(workers("n3/"), 4, "research lead + 3 researchers/docs readers");
     assert_eq!(workers("n4/"), 3, "build lead + coder + tests agent");
@@ -654,11 +706,16 @@ fn research_build_runs_two_swarms_into_wait_for_all() {
     };
     assert_eq!(progress("n3"), Some((4, 4)), "research swarm: 4 of 4 done");
     assert_eq!(progress("n4"), Some((3, 3)), "build swarm: 3 of 3 done");
-    let swarm_done = |node: &str| flow.iter().any(|event| matches!(event, FlowEvent::Node { node: at, state: NodeState::Done, .. } if &**at == node));
+    let swarm_done =
+        |node: &str| flow.iter().any(|event| matches!(event, FlowEvent::Node { node: at, state: NodeState::Done, .. } if &**at == node));
     assert!(swarm_done("n3") && swarm_done("n4"));
 
     // The two swarm leads could talk (w11).
-    assert!(talked.lock().unwrap().iter().any(|peer| !peer.is_empty()), "the research lead saw the build lead: {:?}", talked.lock().unwrap());
+    assert!(
+        talked.lock().unwrap().iter().any(|peer| !peer.is_empty()),
+        "the research lead saw the build lead: {:?}",
+        talked.lock().unwrap()
+    );
     let sent: Vec<String> = h
         .requests()
         .iter()
@@ -680,13 +737,24 @@ fn research_build_runs_two_swarms_into_wait_for_all() {
         .and_then(|ctx| user_texts(ctx).first().cloned())
         .unwrap();
     assert!(synth_task.starts_with("Your assignment:\n\nAdd zstd support to the asset loader."), "{synth_task}");
-    for expected in ["# Inputs", "## Wait for all", "## Research swarm", "assets decompress in loader.cpp", "ZSTD_decompressStream", "## Build swarm", "Build: the loader decompresses zstd assets."] {
+    for expected in [
+        "# Inputs",
+        "## Wait for all",
+        "## Research swarm",
+        "assets decompress in loader.cpp",
+        "ZSTD_decompressStream",
+        "## Build swarm",
+        "Build: the loader decompresses zstd assets.",
+    ] {
         assert!(synth_task.contains(expected), "{expected} missing from {synth_task}");
     }
 
     // The conductor's answer is the summary; Slack got it, Linear (off) nothing.
     assert!(h.seen.iter().any(|event| matches!(event, Event::ItemAdded(Item::Assistant { text, .. }) if text == "Summary: zstd loading is built and the research backs it.")));
-    assert_eq!(h.posts(), [("post_message".to_owned(), json!({ "channel": "#eng", "text": "Summary: zstd loading is built and the research backs it." }))]);
+    assert_eq!(
+        h.posts(),
+        [("post_message".to_owned(), json!({ "channel": "#eng", "text": "Summary: zstd loading is built and the research backs it." }))]
+    );
 }
 
 // ===== Small flows: control and tool nodes, reports =====
@@ -788,7 +856,9 @@ fn ask_me_first_takes_approved_and_declined() {
     let mut h = Harness::start(Setup::new(FlowChoice::File(write_flow(&dir, &flow)), no_model));
     for (n, option) in [(1, "approve"), (2, "decline")] {
         h.prompt("v2");
-        let Event::ApprovalRequested(approval) = h.until("Ask me first", |event| matches!(event, Event::ApprovalRequested(_))) else { unreachable!() };
+        let Event::ApprovalRequested(approval) = h.until("Ask me first", |event| matches!(event, Event::ApprovalRequested(_))) else {
+            unreachable!()
+        };
         assert_eq!(approval.title, "Deploy to staging?");
         assert_eq!(approval.options.iter().map(|option| &*option.id).collect::<Vec<_>>(), ["approve", "change", "decline"]);
         assert!(h.flow().iter().any(|event| matches!(event, FlowEvent::Node { node, state: NodeState::NeedsYou, .. } if &**node == "a")));
@@ -860,9 +930,7 @@ fn one_then_into_two_agents_runs_both_and_the_judge_waits_for_both() {
         };
         tool("yield", json!({ "result": result }))
     };
-    let agent = |id: &str, role: &str, returns: &str| {
-        json!({ "id": id, "at": [0, 0], "kind": "agent", "role": role, "model": "anthropic/claude-opus-5-5", "returns": { "ty": "text", "name": returns } })
-    };
+    let agent = |id: &str, role: &str, returns: &str| json!({ "id": id, "at": [0, 0], "kind": "agent", "role": role, "model": "anthropic/claude-opus-5-5", "returns": { "ty": "text", "name": returns } });
     let flow = small_flow(
         "Two answers",
         json!([{ "id": "p", "at": [0, 0], "kind": "onPrompt" }, agent("a", "Alpha", "answer"), agent("b", "Beta", "answer"), agent("j", "Judge", "pick")]),
@@ -877,7 +945,11 @@ fn one_then_into_two_agents_runs_both_and_the_judge_waits_for_both() {
             wire("w8", "results", ("b", "result"), ("j", "inputs")),
         ]),
     );
-    assert!(dove_flow::validate(&flow).iter().all(|problem| problem.severity != dove_flow::Severity::Error), "{:#?}", dove_flow::validate(&flow));
+    assert!(
+        dove_flow::validate(&flow).iter().all(|problem| problem.severity != dove_flow::Severity::Error),
+        "{:#?}",
+        dove_flow::validate(&flow)
+    );
     let dir = flows_dir();
     let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
     setup.mcp = false;
@@ -890,14 +962,17 @@ fn one_then_into_two_agents_runs_both_and_the_judge_waits_for_both() {
     };
     assert_eq!((running("a"), running("b"), running("j")), (1, 1, 1), "both ran, the Judge once: {flow_events:#?}");
     let at = |what: &str, matches: &dyn Fn(&FlowEvent) -> bool| h.at(what, matches);
-    let done = |id: &'static str| move |event: &FlowEvent| matches!(event, FlowEvent::Node { node, state: NodeState::Done, .. } if &**node == id);
-    let waited = at("one of two arrived", &|event| {
-        matches!(event, FlowEvent::Node { node, state: NodeState::Waiting, detail: Some(detail), .. } if &**node == "j" && detail == "1 of 2 arrived")
-    });
+    let done =
+        |id: &'static str| move |event: &FlowEvent| matches!(event, FlowEvent::Node { node, state: NodeState::Done, .. } if &**node == id);
+    let waited = at(
+        "one of two arrived",
+        &|event| matches!(event, FlowEvent::Node { node, state: NodeState::Waiting, detail: Some(detail), .. } if &**node == "j" && detail == "1 of 2 arrived"),
+    );
     let judged = at("Judge running", &|event| matches!(event, FlowEvent::Copy { node, state: NodeState::Running, .. } if &**node == "j"));
     assert!(at("Alpha done", &done("a")) < judged && at("Beta done", &done("b")) < judged && waited < judged, "{flow_events:#?}");
     // The Judge's task holds both answers.
-    let judge = h.requests().into_iter().find(|ctx| me(ctx).starts_with("Judge")).and_then(|ctx| user_texts(&ctx).first().cloned()).unwrap();
+    let judge =
+        h.requests().into_iter().find(|ctx| me(ctx).starts_with("Judge")).and_then(|ctx| user_texts(&ctx).first().cloned()).unwrap();
     assert!(judge.contains("ALPHA: use a ring buffer") && judge.contains("BETA: use a linked list"), "{judge}");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1002,7 +1077,11 @@ fn reports_follow_when_and_test_runs_preview() {
     assert_eq!(h.until_finished(1), RunOutcome::Success);
     assert!(h.posts().is_empty());
     assert!(h.notices().iter().any(|notice| notice == "Would post to Slack #ok: Ship test succeeded: Shipped."), "{:?}", h.notices());
-    assert!(h.flow().iter().any(|event| matches!(event, FlowEvent::Reported { preview: true, ok: true, destination, .. } if destination == "Slack #ok")));
+    assert!(
+        h.flow()
+            .iter()
+            .any(|event| matches!(event, FlowEvent::Reported { preview: true, ok: true, destination, .. } if destination == "Slack #ok"))
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1035,7 +1114,10 @@ fn a_follow_up_starts_a_new_run_with_the_last_report() {
     let commands: Vec<String> = h.bash.lock().unwrap().iter().map(|(args, _)| args["command"].as_str().unwrap().to_owned()).collect();
     assert_eq!(commands.len(), 2);
     assert_eq!(commands[0], format!("echo {q}first{q}", q = shell_quote()));
-    assert!(commands[1].starts_with("echo ") && commands[1].contains("second\n\n# Last run's report\nSummary of: ran echo "), "{commands:?}");
+    assert!(
+        commands[1].starts_with("echo ") && commands[1].contains("second\n\n# Last run's report\nSummary of: ran echo "),
+        "{commands:?}"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1114,7 +1196,10 @@ fn fire_runs_a_trigger_and_queues_behind_a_run() {
     );
     let dir = flows_dir();
     let mut h = Harness::start(Setup::new(FlowChoice::File(write_flow(&dir, &flow)), no_model));
-    let fire = |text: &str| Command::Fire { trigger: "s".into(), payload: TriggerPayload { text: text.into(), files: vec!["src/a.rs".into()], data: None } };
+    let fire = |text: &str| Command::Fire {
+        trigger: "s".into(),
+        payload: TriggerPayload { text: text.into(), files: vec!["src/a.rs".into()], data: None },
+    };
     h.send(fire("a.rs"));
     h.send(fire("b.rs"));
     h.until_finished(2);
@@ -1193,10 +1278,14 @@ fn a_running_run_keeps_what_it_spent() {
 fn builds_alone(files: Vec<(String, usize)>) -> impl Fn(&Context) -> (Vec<Content>, StopReason) + Send + Sync + 'static {
     move |ctx: &Context| {
         if has_tool(ctx, "yield") {
-            return tool("yield", json!({ "result": { "verdict": "changes", "summary": "REVIEWED: an off-by-one in part0.c", "issues": [] } }));
+            return tool(
+                "yield",
+                json!({ "result": { "verdict": "changes", "summary": "REVIEWED: an off-by-one in part0.c", "issues": [] } }),
+            );
         }
         if has_tool(ctx, "write") && !results(ctx).iter().any(|(called, _)| called == "write") {
-            let files: Vec<Json> = files.iter().map(|(path, lines)| json!({ "path": path, "content": "x = 1;\n".repeat(*lines) })).collect();
+            let files: Vec<Json> =
+                files.iter().map(|(path, lines)| json!({ "path": path, "content": "x = 1;\n".repeat(*lines) })).collect();
             return tool("write", json!({ "files": files }));
         }
         answer("Built it.")
@@ -1226,7 +1315,11 @@ fn a_large_change_the_lead_made_alone_is_reviewed() {
     assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
     assert!(skipped(&h, "reviewer").is_none(), "the reviewer ran: {:#?}", h.flow());
     assert!(h.notices().iter().any(|notice| notice.contains("The lead changed 9 files, 551 lines without a review")), "{:?}", h.notices());
-    let reviewed = h.requests().into_iter().filter(|ctx| !has_tool(ctx, "yield") && has_tool(ctx, "write")).any(|ctx| user_texts(&ctx).iter().any(|text| text.contains("REVIEWED: an off-by-one")));
+    let reviewed = h
+        .requests()
+        .into_iter()
+        .filter(|ctx| !has_tool(ctx, "yield") && has_tool(ctx, "write"))
+        .any(|ctx| user_texts(&ctx).iter().any(|text| text.contains("REVIEWED: an off-by-one")));
     assert!(reviewed, "the lead got the reviewer's findings");
     let reviewers = h.requests().into_iter().filter(|ctx| has_tool(ctx, "yield")).count();
     assert_eq!(reviewers, 1, "one review a run");
@@ -1243,7 +1336,10 @@ fn a_small_change_the_lead_made_alone_says_why_nothing_reviewed_it() {
     h.prompt("Write a hello world.");
     assert_eq!(h.until_finished(1), RunOutcome::Success);
     let reviewer = skipped(&h, "reviewer").expect("the reviewer is skipped");
-    assert!(reviewer.contains("(1 file, 10 lines) is below Default team's review bar") && reviewer.contains("Unless you ask for a review"), "{reviewer}");
+    assert!(
+        reviewer.contains("(1 file, 10 lines) is below Default team's review bar") && reviewer.contains("Unless you ask for a review"),
+        "{reviewer}"
+    );
     let said: Vec<String> = h.notices().into_iter().filter(|notice| notice.starts_with("Not reviewed")).collect();
     assert_eq!(said, ["Not reviewed: 1 file, 10 lines is below the team's review bar."]);
     let worker = skipped(&h, "worker").expect("the worker is skipped");
@@ -1285,11 +1381,14 @@ fn a_team_starts_no_member_past_its_limit() {
         }
         if task_tool(ctx).contains("`researcher`") {
             if !results(ctx).iter().any(|(called, _)| called == "task") {
-                return tool("task", json!({ "context": "", "blocking": true, "tasks": [
-                    { "name": "Res1", "agent": "researcher", "task": "RES: one" },
-                    { "name": "Res2", "agent": "researcher", "task": "RES: two" },
-                    { "name": "Res3", "agent": "researcher", "task": "RES: three" },
-                ]}));
+                return tool(
+                    "task",
+                    json!({ "context": "", "blocking": true, "tasks": [
+                        { "name": "Res1", "agent": "researcher", "task": "RES: one" },
+                        { "name": "Res2", "agent": "researcher", "task": "RES: two" },
+                        { "name": "Res3", "agent": "researcher", "task": "RES: three" },
+                    ]}),
+                );
             }
             return tool("yield", json!({ "result": "Lead: done." }));
         }
@@ -1326,14 +1425,22 @@ fn a_team_starts_no_member_past_its_limit() {
         } } },
     });
     let flow = dove_flow::parse(&file.to_string()).unwrap();
-    assert!(dove_flow::validate(&flow).iter().all(|problem| problem.severity != dove_flow::Severity::Error), "{:#?}", dove_flow::validate(&flow));
+    assert!(
+        dove_flow::validate(&flow).iter().all(|problem| problem.severity != dove_flow::Severity::Error),
+        "{:#?}",
+        dove_flow::validate(&flow)
+    );
     let dir = flows_dir();
     let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
     setup.mcp = false;
     let mut h = Harness::start(setup);
     h.prompt("Find it.");
     assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
-    let started = h.flow().iter().filter(|event| matches!(event, FlowEvent::Copy { node, state: NodeState::Running, .. } if &**node == "t/s3")).count();
+    let started = h
+        .flow()
+        .iter()
+        .filter(|event| matches!(event, FlowEvent::Copy { node, state: NodeState::Running, .. } if &**node == "t/s3"))
+        .count();
     assert_eq!(started, 2, "the third member never starts: {:#?}", h.flow());
     let lead = h.requests().into_iter().rfind(|ctx| task_tool(ctx).contains("`researcher`")).unwrap();
     let told = results(&lead).into_iter().filter(|(called, _)| called == "task").map(|(_, text)| text).collect::<Vec<_>>().join("\n");
@@ -1404,7 +1511,9 @@ fn change_sends_the_note_to_the_chats_agent() {
     let mut h = Harness::start(setup);
     h.prompt("Write the README.");
     for reply in ["change\nMention the license.", "approve"] {
-        let Event::ApprovalRequested(approval) = h.until("Ship it?", |event| matches!(event, Event::ApprovalRequested(_))) else { unreachable!() };
+        let Event::ApprovalRequested(approval) = h.until("Ship it?", |event| matches!(event, Event::ApprovalRequested(_))) else {
+            unreachable!()
+        };
         assert_eq!(approval.title, "Ship it?");
         h.send(Command::Respond { approval: approval.id.clone(), option: reply.into() });
     }

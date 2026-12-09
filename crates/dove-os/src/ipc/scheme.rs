@@ -23,13 +23,7 @@
 //!
 //! Wherever none of this works, the login takes the pasted redirect URL.
 
-use std::{
-    ffi::OsString,
-    fmt::Display,
-    fs,
-    io::Write as _,
-    path::Path,
-};
+use std::{ffi::OsString, fmt::Display, fs, io::Write as _, path::Path};
 
 use crate::{Error, Result};
 

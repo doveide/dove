@@ -97,12 +97,7 @@ pub(crate) fn unary_body(payload: &[u8]) -> &[u8] {
     let mut offset = 0;
     while offset + HEADER_BYTES <= payload.len() {
         let flags = payload[offset];
-        let length = u32::from_be_bytes([
-            payload[offset + 1],
-            payload[offset + 2],
-            payload[offset + 3],
-            payload[offset + 4],
-        ]) as usize;
+        let length = u32::from_be_bytes([payload[offset + 1], payload[offset + 2], payload[offset + 3], payload[offset + 4]]) as usize;
         let end = offset + HEADER_BYTES + length;
         if end > payload.len() || flags & COMPRESSED_FLAG != 0 {
             return payload;
@@ -223,12 +218,7 @@ impl CursorError {
 /// The error an end-stream trailer carries; `None` for a clean end.
 pub(crate) fn end_stream_error(payload: &[u8]) -> Option<CursorError> {
     let Ok(trailer) = serde_json::from_slice::<Json>(payload) else {
-        return Some(CursorError {
-            status: None,
-            code: None,
-            aborted: false,
-            message: "Failed to parse Connect end stream".to_owned(),
-        });
+        return Some(CursorError { status: None, code: None, aborted: false, message: "Failed to parse Connect end stream".to_owned() });
     };
     let error = trailer.get("error").filter(|error| error.is_object())?;
     Some(classify_connect_error(error))
@@ -280,8 +270,7 @@ fn structured_error(error: &Json) -> Option<CursorError> {
         let Some(encoded) = entry.get("value").and_then(Json::as_str).filter(|value| !value.is_empty()) else {
             continue;
         };
-        let Ok(bytes) = STANDARD.decode(encoded).or_else(|_| STANDARD_NO_PAD.decode(encoded.trim_end_matches('=')))
-        else {
+        let Ok(bytes) = STANDARD.decode(encoded).or_else(|_| STANDARD_NO_PAD.decode(encoded.trim_end_matches('='))) else {
             continue;
         };
         let Ok(detail) = Msg::decode(&bytes) else { continue };

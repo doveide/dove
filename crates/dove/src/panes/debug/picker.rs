@@ -67,13 +67,8 @@ impl ProcessPicker {
                         .into_iter()
                         .map(|process| {
                             let runtime = process::language_of(&process).label().into();
-                            let haystack =
-                                format!("{} {} {}", process.name, process.pid, process.command).to_lowercase();
-                            Row {
-                                process,
-                                runtime,
-                                haystack,
-                            }
+                            let haystack = format!("{} {} {}", process.name, process.pid, process.command).to_lowercase();
+                            Row { process, runtime, haystack }
                         })
                         .collect::<Vec<_>>()
                 })
@@ -146,20 +141,10 @@ impl Render for ProcessPicker {
         let t = tokens(cx);
         let rows = self.rows.as_ref();
         let body: AnyElement = match rows {
-            None => div()
-                .px(px(10.))
-                .py(px(8.))
-                .text_size(px(12.))
-                .text_color(t.text_muted)
-                .child("Listing processes…")
-                .into_any_element(),
-            Some(_) if self.shown.is_empty() => div()
-                .px(px(10.))
-                .py(px(8.))
-                .text_size(px(12.))
-                .text_color(t.text_muted)
-                .child("No process matches")
-                .into_any_element(),
+            None => div().px(px(10.)).py(px(8.)).text_size(px(12.)).text_color(t.text_muted).child("Listing processes…").into_any_element(),
+            Some(_) if self.shown.is_empty() => {
+                div().px(px(10.)).py(px(8.)).text_size(px(12.)).text_color(t.text_muted).child("No process matches").into_any_element()
+            }
             Some(rows) => v_flex()
                 .id("attach-rows")
                 .max_h(px(ROW * MAX_ROWS as f32))
@@ -178,14 +163,7 @@ impl Render for ProcessPicker {
                         .cursor_pointer()
                         .when(highlighted, |this| this.bg(t.accent_tint))
                         .hover(|style| style.bg(t.hover_bg))
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(px(52.))
-                                .text_size(px(11.))
-                                .text_color(t.text_muted)
-                                .child(row.runtime.clone()),
-                        )
+                        .child(div().flex_none().w(px(52.)).text_size(px(11.)).text_color(t.text_muted).child(row.runtime.clone()))
                         .child(
                             div()
                                 .flex_none()
@@ -244,15 +222,7 @@ impl Render for ProcessPicker {
                     .border_1()
                     .border_color(t.border)
                     .child(Icon::new(IconName::Unplug).small().text_color(t.text_muted))
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.filter)
-                                .small()
-                                .appearance(false)
-                                .px_0()
-                                .text_size(t.row_size),
-                        ),
-                    ),
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.filter).small().appearance(false).px_0().text_size(t.row_size))),
             )
             .child(body)
     }

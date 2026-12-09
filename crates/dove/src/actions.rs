@@ -553,7 +553,8 @@ pub fn binding_chips(keymap: &Keymap, action: &dyn Action) -> Vec<SharedString> 
 pub fn binding_chips_in(keymap: &Keymap, action: &dyn Action, contexts: &[&str]) -> Vec<SharedString> {
     let stack: Vec<KeyContext> = contexts.iter().filter_map(|context| KeyContext::parse(context).ok()).collect();
     // As the keymap matches: a context at any depth of the stack.
-    let holds = |binding: &&KeyBinding| binding.predicate().is_none_or(|predicate| (1..=stack.len()).any(|depth| predicate.eval(&stack[..depth])));
+    let holds =
+        |binding: &&KeyBinding| binding.predicate().is_none_or(|predicate| (1..=stack.len()).any(|depth| predicate.eval(&stack[..depth])));
     let Some(binding) = keymap.bindings_for_action(action).rfind(holds) else {
         return Vec::new();
     };
@@ -623,13 +624,7 @@ impl Clone for CommandSpec {
     }
 }
 
-fn spec(
-    group: CommandGroup,
-    label: &str,
-    detail: Option<&str>,
-    icon: IconName,
-    action: impl Action,
-) -> CommandSpec {
+fn spec(group: CommandGroup, label: &str, detail: Option<&str>, icon: IconName, action: impl Action) -> CommandSpec {
     CommandSpec {
         group,
         label: SharedString::from(label.to_string()),
@@ -694,49 +689,13 @@ pub fn works_without_project(action: &dyn Action) -> bool {
 pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -> Vec<CommandSpec> {
     use CommandGroup::*;
     let mut commands = vec![
-        spec(
-            Blocks,
-            "New terminal",
-            Some(shell),
-            IconName::SquareTerminal,
-            NewTerminal,
-        ),
-        spec(
-            Blocks,
-            "Terminal: split right",
-            Some("beside the focused pane"),
-            IconName::Columns2,
-            SplitRight,
-        ),
-        spec(
-            Blocks,
-            "Terminal: split down",
-            Some("below the focused pane"),
-            IconName::Rows2,
-            SplitDown,
-        ),
-        spec(
-            Blocks,
-            "Open markdown preview",
-            Some("rendered view of the active markdown file"),
-            IconName::BookOpen,
-            OpenMarkdownPreview,
-        ),
+        spec(Blocks, "New terminal", Some(shell), IconName::SquareTerminal, NewTerminal),
+        spec(Blocks, "Terminal: split right", Some("beside the focused pane"), IconName::Columns2, SplitRight),
+        spec(Blocks, "Terminal: split down", Some("below the focused pane"), IconName::Rows2, SplitDown),
+        spec(Blocks, "Open markdown preview", Some("rendered view of the active markdown file"), IconName::BookOpen, OpenMarkdownPreview),
         spec(Agents, "New task", None, IconName::Plus, NewTask),
-        spec(
-            Agents,
-            "New agent",
-            Some("Flock, in a new block"),
-            IconName::Sparkles,
-            NewAgent,
-        ),
-        spec(
-            Agents,
-            "Chat history",
-            Some("this project's earlier chats, to reopen"),
-            IconName::MessagesSquare,
-            ShowChatHistory,
-        ),
+        spec(Agents, "New agent", Some("Flock, in a new block"), IconName::Sparkles, NewAgent),
+        spec(Agents, "Chat history", Some("this project's earlier chats, to reopen"), IconName::MessagesSquare, ShowChatHistory),
         spec(
             Agents,
             "Edit Flock flow…",
@@ -744,36 +703,12 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
             IconName::Workflow,
             EditFlockFlow,
         ),
-        spec(
-            Agents,
-            "Keep the agent's change here",
-            Some("the change at the cursor"),
-            IconName::Check,
-            KeepChanges,
-        ),
+        spec(Agents, "Keep the agent's change here", Some("the change at the cursor"), IconName::Check, KeepChanges),
     ];
     commands.extend([
-        spec(
-            Agents,
-            "Running agents",
-            Some("every session and what it is doing"),
-            IconName::Bot,
-            ShowAgents,
-        ),
-        spec(
-            Agents,
-            "Agents manager",
-            Some("every session, its workers and what they cost"),
-            IconName::LayoutDashboard,
-            OpenAgentsManager,
-        ),
-        spec(
-            Agents,
-            "Orchestration view",
-            Some("the run's lead, its workers and what needs you"),
-            IconName::Workflow,
-            OrchestrationView,
-        ),
+        spec(Agents, "Running agents", Some("every session and what it is doing"), IconName::Bot, ShowAgents),
+        spec(Agents, "Agents manager", Some("every session, its workers and what they cost"), IconName::LayoutDashboard, OpenAgentsManager),
+        spec(Agents, "Orchestration view", Some("the run's lead, its workers and what needs you"), IconName::Workflow, OrchestrationView),
         spec(
             Agents,
             "Start Live Share",
@@ -782,13 +717,7 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
             StartLiveShare,
         ),
         spec(Agents, "Join Live Share…", Some("paste a teammate's link"), IconName::Link, JoinLiveShare),
-        spec(
-            Agents,
-            "Team",
-            Some("who's in the Live Share session, their work and predicted conflicts"),
-            IconName::Users,
-            ShowTeam,
-        ),
+        spec(Agents, "Team", Some("who's in the Live Share session, their work and predicted conflicts"), IconName::Users, ShowTeam),
         spec(Agents, "Copy Live Share link", None, IconName::Copy, CopyLiveShareLink),
         spec(Agents, "Stop Live Share", Some("end the session you host, or leave"), IconName::LogOut, StopLiveShare),
         spec(
@@ -800,13 +729,7 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
         ),
         spec(File, "Open file…", None, IconName::FileSearch, FileFinder),
         spec(File, "Open folder…", Some("as a project of this window"), IconName::FolderOpen, OpenFolder),
-        spec(
-            File,
-            "New window",
-            Some("a window of its own, no project open"),
-            IconName::AppWindow,
-            crate::projects::NewWindow,
-        ),
+        spec(File, "New window", Some("a window of its own, no project open"), IconName::AppWindow, crate::projects::NewWindow),
         spec(
             File,
             "Projects…",
@@ -821,20 +744,8 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
             IconName::LayoutDashboard,
             crate::projects::AllProjects,
         ),
-        spec(
-            File,
-            "Close project",
-            Some("its blocks; its agents keep running"),
-            IconName::FolderX,
-            crate::projects::CloseProject,
-        ),
-        spec(
-            File,
-            "Switch host…",
-            Some("this PC, SSH hosts and WSL, with their sessions"),
-            IconName::Server,
-            crate::remote::SwitchHost,
-        ),
+        spec(File, "Close project", Some("its blocks; its agents keep running"), IconName::FolderX, crate::projects::CloseProject),
+        spec(File, "Switch host…", Some("this PC, SSH hosts and WSL, with their sessions"), IconName::Server, crate::remote::SwitchHost),
         spec(File, "Save file", None, IconName::Save, SaveFile),
         spec(File, "Save all", Some("every open file with unsaved changes"), IconName::Save, SaveAll),
         spec(File, "Revert file", Some("drop the unsaved changes; Undo brings them back"), IconName::Undo2, RevertFile),
@@ -858,20 +769,8 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
         spec(File, "Go to implementation", Some("of the symbol at the cursor"), IconName::Shapes, GoToImplementation),
         spec(File, "Rename symbol", Some("everywhere it is used"), IconName::PencilLine, RenameSymbol),
         spec(File, "Format document", Some("with the file's language server"), IconName::WandSparkles, FormatDocument),
-        spec(
-            View,
-            "Settings",
-            Some("theme, material, navigation, toolchains"),
-            IconName::Settings,
-            OpenSettings,
-        ),
-        spec(
-            View,
-            "Guards",
-            Some("what watches the agents: packs, guard files, stats"),
-            IconName::ShieldCheck,
-            OpenGuardsSettings,
-        ),
+        spec(View, "Settings", Some("theme, material, navigation, toolchains"), IconName::Settings, OpenSettings),
+        spec(View, "Guards", Some("what watches the agents: packs, guard files, stats"), IconName::ShieldCheck, OpenGuardsSettings),
         spec(
             View,
             "Toolchains",
@@ -879,22 +778,10 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
             IconName::Wrench,
             OpenToolchainsSettings,
         ),
-        spec(
-            View,
-            "Show welcome / first run",
-            Some("agents, languages, theme, pace and keys"),
-            IconName::Sparkles,
-            ShowFirstRun,
-        ),
+        spec(View, "Show welcome / first run", Some("agents, languages, theme, pace and keys"), IconName::Sparkles, ShowFirstRun),
     ]);
     if nest {
-        commands.push(spec(
-            View,
-            "All panes",
-            Some("every open pane as a card"),
-            IconName::LayoutGrid,
-            NestOverview,
-        ));
+        commands.push(spec(View, "All panes", Some("every open pane as a card"), IconName::LayoutGrid, NestOverview));
     }
     commands.extend([
         spec(View, "Toggle explorer", None, IconName::PanelLeft, ToggleExplorer),
@@ -914,51 +801,21 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
             IconName::FileCode,
             ShowCodeView,
         ),
-        spec(
-            Git,
-            "Flow board",
-            Some("issues, TODO.md, branches and PRs by workflow stage"),
-            IconName::Workflow,
-            OpenFlowBoard,
-        ),
+        spec(Git, "Flow board", Some("issues, TODO.md, branches and PRs by workflow stage"), IconName::Workflow, OpenFlowBoard),
         spec(Git, "Switch branch…", Some("the branch menu: switch, stash and switch, agents' branches"), IconName::GitBranch, ShowBranches),
         spec(Git, "New branch…", Some("from here, taking your changes along"), IconName::GitBranch, NewBranch),
         spec(Git, "Blame", Some("who last changed each line of this file"), IconName::RotateCcwClock, ToggleBlame),
         spec(Git, "File history", Some("every commit that changed this file"), IconName::RotateCcwClock, ShowFileHistory),
-        spec(
-            Git,
-            "Pull requests",
-            Some("waiting for your review, yours, recently merged"),
-            IconName::GitPullRequest,
-            OpenPullRequests,
-        ),
-        spec(
-            View,
-            "Toggle terminal dock",
-            None,
-            IconName::PanelBottom,
-            ToggleTerminalDock,
-        ),
+        spec(Git, "Pull requests", Some("waiting for your review, yours, recently merged"), IconName::GitPullRequest, OpenPullRequests),
+        spec(View, "Toggle terminal dock", None, IconName::PanelBottom, ToggleTerminalDock),
         spec(View, "Maximize pane", None, IconName::Maximize2, ToggleZoom),
         spec(View, "Close pane", Some("the focused block's shown pane"), IconName::X, ClosePanel),
         spec(View, "Close window", None, IconName::X, CloseWindow),
-        spec(
-            View,
-            "Reset layout",
-            Some("restore the default panes"),
-            IconName::LayoutDashboard,
-            ResetLayout,
-        ),
+        spec(View, "Reset layout", Some("restore the default panes"), IconName::LayoutDashboard, ResetLayout),
         spec(View, "Larger text", Some("the whole window"), IconName::AArrowUp, IncreaseTextSize),
         spec(View, "Smaller text", Some("the whole window"), IconName::AArrowDown, DecreaseTextSize),
         spec(View, "Reset text size", None, IconName::Type, ResetTextSize),
-        spec(
-            Git,
-            "Commit staged changes",
-            None,
-            IconName::GitCommitHorizontal,
-            CommitStaged,
-        ),
+        spec(Git, "Commit staged changes", None, IconName::GitCommitHorizontal, CommitStaged),
         spec(
             Git,
             "Open pull request\u{2026}",
@@ -966,34 +823,10 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
             IconName::GitPullRequest,
             crate::github::NewPullRequest,
         ),
-        spec(
-            Build,
-            "Build",
-            Some("cargo, CMake, ninja, make, go or npm, as the folder uses"),
-            IconName::Hammer,
-            BuildProject,
-        ),
-        spec(
-            Build,
-            "Check",
-            Some("cargo check, go vet or a lint script"),
-            IconName::ListChecks,
-            CheckProject,
-        ),
-        spec(
-            Build,
-            "Run tests",
-            Some("every test, in the test explorer"),
-            IconName::Play,
-            TestProject,
-        ),
-        spec(
-            Build,
-            "Rerun failed tests",
-            Some("the tests that failed last time"),
-            IconName::RotateCcw,
-            RerunFailedTests,
-        ),
+        spec(Build, "Build", Some("cargo, CMake, ninja, make, go or npm, as the folder uses"), IconName::Hammer, BuildProject),
+        spec(Build, "Check", Some("cargo check, go vet or a lint script"), IconName::ListChecks, CheckProject),
+        spec(Build, "Run tests", Some("every test, in the test explorer"), IconName::Play, TestProject),
+        spec(Build, "Rerun failed tests", Some("the tests that failed last time"), IconName::RotateCcw, RerunFailedTests),
         spec(
             Build,
             "Test explorer",
@@ -1001,13 +834,7 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
             IconName::FlaskConical,
             ShowTests,
         ),
-        spec(
-            Build,
-            "Run without debugging",
-            Some("build the selected target, then run it in a terminal"),
-            IconName::Play,
-            RunProject,
-        ),
+        spec(Build, "Run without debugging", Some("build the selected target, then run it in a terminal"), IconName::Play, RunProject),
         spec(
             Build,
             "Start debugging",
@@ -1025,37 +852,13 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
         spec(Build, "Stop debugging", None, IconName::Square, crate::panes::debug::StopDebugging),
         spec(Build, "Restart debugging", None, IconName::RotateCcw, crate::panes::debug::RestartDebugging),
         spec(Build, "Show debugger", None, IconName::Bug, crate::panes::debug::ShowDebug),
-        spec(
-            Build,
-            "Remove all breakpoints",
-            None,
-            IconName::Eraser,
-            crate::panes::debug::RemoveAllBreakpoints,
-        ),
+        spec(Build, "Remove all breakpoints", None, IconName::Eraser, crate::panes::debug::RemoveAllBreakpoints),
         spec(Build, "Stop build", None, IconName::Square, StopBuild),
-        spec(
-            Build,
-            "Show problems",
-            Some("build errors and warnings by file"),
-            IconName::CircleAlert,
-            ShowProblems,
-        ),
+        spec(Build, "Show problems", Some("build errors and warnings by file"), IconName::CircleAlert, ShowProblems),
         spec(Build, "Next problem", None, IconName::ArrowDown, NextProblem),
         spec(Build, "Previous problem", None, IconName::ArrowUp, PreviousProblem),
-        spec(
-            Build,
-            "Profile",
-            Some("build the selected target, then record a CPU profile of it"),
-            IconName::Flame,
-            ProfileProject,
-        ),
-        spec(
-            Build,
-            "Profile tests",
-            Some("record a CPU profile of the tests"),
-            IconName::Flame,
-            ProfileTests,
-        ),
+        spec(Build, "Profile", Some("build the selected target, then record a CPU profile of it"), IconName::Flame, ProfileProject),
+        spec(Build, "Profile tests", Some("record a CPU profile of the tests"), IconName::Flame, ProfileTests),
         spec(
             Build,
             "Profile: attach to process…",
@@ -1063,21 +866,9 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
             IconName::Plug,
             AttachProfiler,
         ),
-        spec(
-            Build,
-            "Profile: open file…",
-            Some("samply, pprof or speedscope (py-spy, dotnet-trace)"),
-            IconName::FolderOpen,
-            OpenProfile,
-        ),
+        spec(Build, "Profile: open file…", Some("samply, pprof or speedscope (py-spy, dotnet-trace)"), IconName::FolderOpen, OpenProfile),
         spec(View, "Show profiler", None, IconName::Flame, ShowProfiler),
-        spec(
-            Build,
-            "Show disassembly",
-            Some("the function at the cursor: assembly, loops, llvm-mca"),
-            IconName::Binary,
-            ShowDisassembly,
-        ),
+        spec(Build, "Show disassembly", Some("the function at the cursor: assembly, loops, llvm-mca"), IconName::Binary, ShowDisassembly),
     ]);
     for theme in ThemeId::ALL {
         let (icon, description) = match theme {
@@ -1195,7 +986,8 @@ mod tests {
         bindings.extend(crate::panes::terminal::key_bindings());
         let keymap = Keymap::new(bindings);
         let stack: Vec<KeyContext> = terminal.iter().map(|context| KeyContext::parse(context).unwrap()).collect();
-        let action = |keys| keymap.bindings_for_input(&[Keystroke::parse(keys).unwrap()], &stack).0.first().map(|binding| binding.action().name());
+        let action =
+            |keys| keymap.bindings_for_input(&[Keystroke::parse(keys).unwrap()], &stack).0.first().map(|binding| binding.action().name());
         assert_eq!(action("ctrl-l"), None);
         assert_eq!(action(secondary!("shift-l")), Some(crate::panes::terminal::AddToChat.name()));
     }
@@ -1260,4 +1052,3 @@ mod tests {
         }
     }
 }
-

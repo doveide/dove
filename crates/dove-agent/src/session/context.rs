@@ -134,9 +134,7 @@ fn replayable(messages: Vec<Message>) -> Vec<Message> {
         match &mut message {
             Message::Assistant(reply) => {
                 let before = reply.content.len();
-                reply.content.retain(
-                    |block| !matches!(block, Content::ToolCall { id, .. } if !answered.contains(id.as_str())),
-                );
+                reply.content.retain(|block| !matches!(block, Content::ToolCall { id, .. } if !answered.contains(id.as_str())));
                 if reply.content.len() != before {
                     unsign(reply);
                 }

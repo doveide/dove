@@ -173,12 +173,10 @@ pub fn reopen_cut_off(root: PathBuf, cx: &mut App) {
         return;
     }
     let read = cx.background_spawn(async move { cut_off(&*dove_agents::native::sessions()?, crate::tasks::in_project(&root)) });
-    cx.spawn(async move |cx| {
-        match read.await {
-            Ok(found) if !found.is_empty() => cx.update(|cx| reopen_once_startable(found, cx)),
-            Ok(_) => {},
-            Err(error) => log::warn!("reading the project's interrupted tasks failed: {error:#}"),
-        }
+    cx.spawn(async move |cx| match read.await {
+        Ok(found) if !found.is_empty() => cx.update(|cx| reopen_once_startable(found, cx)),
+        Ok(_) => {}
+        Err(error) => log::warn!("reading the project's interrupted tasks failed: {error:#}"),
     })
     .detach();
 }

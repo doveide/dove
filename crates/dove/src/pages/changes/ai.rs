@@ -68,7 +68,9 @@ fn file_held(file: &str, held: &impl Fn(&str) -> bool) -> bool {
         paths.extend([a, b]);
     }
     for line in lines.take_while(|line| !line.starts_with("@@")) {
-        let path = ["--- a/", "+++ b/", "rename from ", "rename to ", "copy from ", "copy to "].iter().find_map(|prefix| line.strip_prefix(prefix));
+        let path = ["--- a/", "+++ b/", "rename from ", "rename to ", "copy from ", "copy to "]
+            .iter()
+            .find_map(|prefix| line.strip_prefix(prefix));
         paths.extend(path.map(|path| path.trim_end_matches('\t')));
     }
     paths.iter().any(|path| held(path))
@@ -187,7 +189,10 @@ mod tests {
 
     #[test]
     fn a_commit_message_comes_out_clean() {
-        assert_eq!(commit_message("```\nMake the gutter debounce configurable\n\nAdds a setting.\n```\n"), "Make the gutter debounce configurable\n\nAdds a setting.");
+        assert_eq!(
+            commit_message("```\nMake the gutter debounce configurable\n\nAdds a setting.\n```\n"),
+            "Make the gutter debounce configurable\n\nAdds a setting."
+        );
         assert_eq!(commit_message("\"Fix the build\""), "Fix the build");
     }
 
@@ -197,7 +202,12 @@ mod tests {
         assert_eq!(
             findings(answer),
             [
-                Finding { kind: FindingKind::Risk, title: "Posts without a date are dropped".into(), path: "src/index.ts".into(), line: 44 },
+                Finding {
+                    kind: FindingKind::Risk,
+                    title: "Posts without a date are dropped".into(),
+                    path: "src/index.ts".into(),
+                    line: 44
+                },
                 Finding { kind: FindingKind::Idea, title: "formatDate repeats lib/date.ts".into(), path: "src/format.ts".into(), line: 12 },
                 Finding { kind: FindingKind::Nit, title: "2 unused imports".into(), path: "src/feed.ts".into(), line: 1 },
             ]
@@ -227,7 +237,9 @@ mod tests {
                     diff --git a/old.txt b/secrets/new.txt\nsimilarity index 90%\nrename from old.txt\nrename to secrets/new.txt\n@@ -1 +1 @@\n-x\n+TOKEN\n";
         let defaults: Vec<String> = dove_agent::privacy::DEFAULT_NEVER_SEND.iter().map(|pattern| (*pattern).to_owned()).collect();
         let kept = without(diff, |path| dove_agent::privacy::matches(&defaults, path, false));
-        assert!(kept.starts_with("commit abc\n\ndiff --git a/src/main.rs b/src/main.rs\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1 +1 @@\n-a\n+b\n"));
+        assert!(kept.starts_with(
+            "commit abc\n\ndiff --git a/src/main.rs b/src/main.rs\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1 +1 @@\n-a\n+b\n"
+        ));
         assert!(kept.contains(&format!("diff --git a/.env b/.env\n{}\n", crate::ai::LEFT_OUT)));
         assert!(kept.contains(&format!("diff --git a/old.txt b/secrets/new.txt\n{}\n", crate::ai::LEFT_OUT)));
         assert!(!kept.contains("hunter2") && !kept.contains("TOKEN"));

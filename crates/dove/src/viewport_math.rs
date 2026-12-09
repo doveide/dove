@@ -86,9 +86,7 @@ mod tests {
     #[test]
     fn zooming_keeps_the_point_under_the_pointer() {
         // The content point under the anchor, before and after.
-        let under = |pan: Point<f32>, anchor: Point<f32>, scale: f32| {
-            point((anchor.x - pan.x) / scale, (anchor.y - pan.y) / scale)
-        };
+        let under = |pan: Point<f32>, anchor: Point<f32>, scale: f32| point((anchor.x - pan.x) / scale, (anchor.y - pan.y) / scale);
         let (pan, anchor) = (point(30., -12.), point(-100., 80.));
         let after = pan_for_zoom(pan, anchor, 0.5, 2.);
         let (a, b) = (under(pan, anchor, 0.5), under(after, anchor, 2.));

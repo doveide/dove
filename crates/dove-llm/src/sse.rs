@@ -135,13 +135,7 @@ pub struct SseReader<R> {
 
 impl<R: Read> SseReader<R> {
     pub fn new(reader: R) -> Self {
-        Self {
-            reader,
-            parser: SseParser::new(),
-            ready: VecDeque::new(),
-            buf: vec![0; 16 * 1024].into_boxed_slice(),
-            done: false,
-        }
+        Self { reader, parser: SseParser::new(), ready: VecDeque::new(), buf: vec![0; 16 * 1024].into_boxed_slice(), done: false }
     }
 
     /// The next event; `Ok(None)` at a clean end of stream.

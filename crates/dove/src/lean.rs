@@ -56,10 +56,7 @@ impl Lean {
 
 /// At launch, before any window. `allowed` is `Settings::lean_look`.
 pub fn init(allowed: bool, cx: &mut App) {
-    cx.set_global(Lean {
-        allowed,
-        ..Default::default()
-    });
+    cx.set_global(Lean { allowed, ..Default::default() });
 }
 
 /// The adapter dove draws on; `None` before the first window opened.
@@ -82,25 +79,14 @@ pub fn detect(window: &mut Window, cx: &mut App) {
     let Some(specs) = window.gpu_specs() else {
         return;
     };
-    let graphics = Graphics {
-        adapter: specs.device_name.into(),
-        software: specs.is_software_emulated,
-    };
-    log::info!(
-        "drawing on {}{}",
-        graphics.adapter,
-        if graphics.software { " (a software adapter)" } else { "" }
-    );
+    let graphics = Graphics { adapter: specs.device_name.into(), software: specs.is_software_emulated };
+    log::info!("drawing on {}{}", graphics.adapter, if graphics.software { " (a software adapter)" } else { "" });
     if !cx.default_global::<Lean>().adopt(graphics) {
         return;
     }
     log::info!("no graphics card: the lean look is on");
     cx.set_reduce_motion(true);
-    cx.set_global(InputMotion {
-        smooth_caret: false,
-        smooth_scroll: false,
-        typing_animation: false,
-    });
+    cx.set_global(InputMotion { smooth_caret: false, smooth_scroll: false, typing_animation: false });
     cx.set_global(ScrollMotion { smooth: false });
     Theme::update(cx, |theme| theme.cursor_blink = CursorBlink::steady());
 }
@@ -112,14 +98,8 @@ mod tests {
     use super::*;
 
     fn lean(allowed: bool, software: bool) -> Lean {
-        let mut lean = Lean {
-            allowed,
-            ..Default::default()
-        };
-        lean.adopt(Graphics {
-            adapter: "Microsoft Basic Render Driver".into(),
-            software,
-        });
+        let mut lean = Lean { allowed, ..Default::default() };
+        lean.adopt(Graphics { adapter: "Microsoft Basic Render Driver".into(), software });
         lean
     }
 

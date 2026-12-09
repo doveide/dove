@@ -51,14 +51,8 @@ pub fn output(spec: &Command) -> Result<Output, String> {
 /// [`output`], handing each line of stdout to `on_line` and each line of
 /// stderr to `on_error_line` as they are printed (discovery counts what
 /// cargo built, and shows cargo's status lines, while it builds).
-pub fn output_lines(
-    spec: &Command,
-    on_line: &mut dyn FnMut(&str),
-    on_error_line: &(dyn Fn(&str) + Sync),
-) -> Result<Output, String> {
-    let mut child = command(spec)
-        .spawn()
-        .map_err(|err| format!("could not start {}: {err}", spec.display()))?;
+pub fn output_lines(spec: &Command, on_line: &mut dyn FnMut(&str), on_error_line: &(dyn Fn(&str) + Sync)) -> Result<Output, String> {
+    let mut child = command(spec).spawn().map_err(|err| format!("could not start {}: {err}", spec.display()))?;
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let (stdout, stderr) = thread::scope(|scope| {
@@ -68,11 +62,7 @@ pub fn output_lines(
         (stdout, stderr.and_then(|reader| reader.join().ok()).unwrap_or_default())
     });
     let success = child.wait().is_ok_and(|status| status.success());
-    Ok(Output {
-        stdout: String::from_utf8_lossy(&stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr).into_owned(),
-        success,
-    })
+    Ok(Output { stdout: String::from_utf8_lossy(&stdout).into_owned(), stderr: String::from_utf8_lossy(&stderr).into_owned(), success })
 }
 
 /// Everything `pipe` gives until it closes, each line handed to `on_line`
@@ -147,10 +137,7 @@ pub fn spawn(plan: RunPlan) -> RunHandle {
     let (sender, events) = smol::channel::unbounded();
     let control = Arc::new(Control::default());
     let thread_control = control.clone();
-    thread::Builder::new()
-        .name("dove-tests".into())
-        .spawn(move || run(plan, &sender, &thread_control))
-        .expect("spawning the test thread");
+    thread::Builder::new().name("dove-tests".into()).spawn(move || run(plan, &sender, &thread_control)).expect("spawning the test thread");
     RunHandle { events, control }
 }
 
@@ -178,18 +165,11 @@ fn run(plan: RunPlan, sender: &Sender<TestEvent>, control: &Control) {
     }
     parser.finish(&mut events);
     forward(&mut events, sender);
-    let _ = sender.send_blocking(TestEvent::Done {
-        success: success && !control.stopped.load(Ordering::SeqCst),
-        duration: started.elapsed(),
-    });
+    let _ =
+        sender.send_blocking(TestEvent::Done { success: success && !control.stopped.load(Ordering::SeqCst), duration: started.elapsed() });
 }
 
-fn run_step(
-    step: &Command,
-    parser: &mut dyn OutputParser,
-    sender: &Sender<TestEvent>,
-    control: &Control,
-) -> std::io::Result<bool> {
+fn run_step(step: &Command, parser: &mut dyn OutputParser, sender: &Sender<TestEvent>, control: &Control) -> std::io::Result<bool> {
     let mut child = command(step).spawn()?;
     *control.pid.lock().unwrap_or_else(|err| err.into_inner()) = Some(child.id());
     if control.stopped.load(Ordering::SeqCst) {

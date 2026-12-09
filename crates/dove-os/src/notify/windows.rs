@@ -6,7 +6,9 @@ use windows::{
     Data::Xml::Dom::XmlDocument,
     Foundation::TypedEventHandler,
     UI::Notifications::{ToastActivatedEventArgs, ToastNotification, ToastNotificationManager, ToastNotifier},
-    Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegSetValueExW},
+    Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegSetValueExW,
+    },
     core::{HSTRING, IInspectable, Interface as _, PCWSTR, Ref},
 };
 
@@ -61,19 +63,21 @@ impl Centre {
         let on_activate = self.on_activate.clone();
         let (id, launch) = (notification.id.clone(), notification.launch.clone());
         toast
-            .Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(move |_: Ref<ToastNotification>, args: Ref<IInspectable>| {
-                // A button's arguments; a click on the body has none of its
-                // own and hands back the launch.
-                let argument = args
-                    .as_ref()
-                    .and_then(|args| args.cast::<ToastActivatedEventArgs>().ok())
-                    .and_then(|args| args.Arguments().ok())
-                    .map(|argument| argument.to_string())
-                    .filter(|argument| !argument.is_empty())
-                    .unwrap_or_else(|| launch.clone());
-                on_activate(Activation { id: id.clone(), argument });
-                Ok(())
-            }))
+            .Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
+                move |_: Ref<ToastNotification>, args: Ref<IInspectable>| {
+                    // A button's arguments; a click on the body has none of its
+                    // own and hands back the launch.
+                    let argument = args
+                        .as_ref()
+                        .and_then(|args| args.cast::<ToastActivatedEventArgs>().ok())
+                        .and_then(|args| args.Arguments().ok())
+                        .map(|argument| argument.to_string())
+                        .filter(|argument| !argument.is_empty())
+                        .unwrap_or_else(|| launch.clone());
+                    on_activate(Activation { id: id.clone(), argument });
+                    Ok(())
+                },
+            ))
             .map_err(os)?;
         self.notifier.Show(&toast).map_err(os)?;
         self.shown.borrow_mut().insert(notification.id.clone(), toast);
@@ -84,8 +88,8 @@ impl Centre {
         if self.shown.borrow_mut().remove(id).is_none() {
             return;
         }
-        let removed =
-            ToastNotificationManager::History().and_then(|history| history.RemoveGroupedTagWithId(&HSTRING::from(id), &HSTRING::from(GROUP), &self.app_id));
+        let removed = ToastNotificationManager::History()
+            .and_then(|history| history.RemoveGroupedTagWithId(&HSTRING::from(id), &HSTRING::from(GROUP), &self.app_id));
         if let Err(error) = removed {
             log::debug!("taking a Windows notification away: {error}");
         }
@@ -109,9 +113,19 @@ fn register(app: &App) -> Result<()> {
     let mut key = HKEY::default();
     // SAFETY: plain registry calls on a key this function opens and closes.
     unsafe {
-        RegCreateKeyExW(HKEY_CURRENT_USER, PCWSTR(path.as_ptr()), None, PCWSTR::null(), REG_OPTION_NON_VOLATILE, KEY_WRITE, None, &mut key, None)
-            .ok()
-            .map_err(os)?;
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(path.as_ptr()),
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut key,
+            None,
+        )
+        .ok()
+        .map_err(os)?;
         let set = |name: &str, value: &str| {
             let name = HSTRING::from(name);
             let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();

@@ -77,11 +77,7 @@ pub(super) fn open(source: Entity<FilePanel>, size: Size<Pixels>, cx: &mut App) 
         let file = cx.new(|cx| FilePanel::new_view_of(&source, window, cx));
         let focus = file.focus_handle(cx);
         window.defer(cx, move |window, cx| focus.focus(window, cx));
-        cx.new(|cx| FileWindow {
-            _subscription: cx.observe(&file, |_, _, cx| cx.notify()),
-            file,
-            project,
-        })
+        cx.new(|cx| FileWindow { _subscription: cx.observe(&file, |_, _, cx| cx.notify()), file, project })
     });
     if let Err(err) = opened {
         log::error!("could not open a window: {err:#}");

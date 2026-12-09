@@ -53,13 +53,9 @@ const REF_FORMAT: &str = "--format=%(refname:short)%00%(upstream:short)%00%(upst
 pub fn load(root: &Path) -> Result<Branches> {
     let refs = git(root, &["for-each-ref", "--sort=-committerdate", REF_FORMAT, "refs/heads"])?;
     let mut rows = parse_refs(&refs);
-    let current = git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
-        .ok()
-        .map(|name| name.trim().to_string())
-        .filter(|name| !name.is_empty());
-    let worktrees = git(root, &["worktree", "list", "--porcelain"])
-        .map(|out| parse_worktrees(&out))
-        .unwrap_or_default();
+    let current =
+        git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok().map(|name| name.trim().to_string()).filter(|name| !name.is_empty());
+    let worktrees = git(root, &["worktree", "list", "--porcelain"]).map(|out| parse_worktrees(&out)).unwrap_or_default();
     let names: Vec<String> = rows.iter().map(|(branch, _)| branch.name.clone()).collect();
     let origin_head = git(root, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]).ok();
     let default = crate::panes::flow::git::pick_default(origin_head.as_deref(), None, &names, current.as_deref());
@@ -186,7 +182,8 @@ pub fn is_blocked_by_changes(error: &str) -> bool {
 /// names in `error` (its tab-indented lines): which of your files are in
 /// the way, and how to get through.
 pub fn blocked_message(error: &str, branch: &str) -> String {
-    let files: Vec<&str> = error.lines().filter_map(|line| line.strip_prefix('\t')).map(str::trim).filter(|file| !file.is_empty()).collect();
+    let files: Vec<&str> =
+        error.lines().filter_map(|line| line.strip_prefix('\t')).map(str::trim).filter(|file| !file.is_empty()).collect();
     let yours = match files.as_slice() {
         [] => "Your changes".to_owned(),
         [one] => format!("Your changes to {one}"),
@@ -318,7 +315,8 @@ impl TaskBranch {
 pub fn task_branch(tree: &Path) -> Result<Option<TaskBranch>> {
     let Some((branch, base, comparison)) = task_comparison(tree)? else { return Ok(None) };
     let caches = task_start::not_caches();
-    let uncommitted = git(tree, &task_start::with_work_paths(&["status", "--porcelain"], &caches))?.lines().filter(|line| !line.is_empty()).count();
+    let uncommitted =
+        git(tree, &task_start::with_work_paths(&["status", "--porcelain"], &caches))?.lines().filter(|line| !line.is_empty()).count();
     let (added, removed) = (comparison.added(), comparison.removed());
     let left_out = left_out_of(tree, &branch);
     Ok(Some(TaskBranch { branch, base, commits: comparison.ahead, uncommitted, files: comparison.files.len(), added, removed, left_out }))
@@ -336,10 +334,11 @@ pub fn task_changes(tree: &Path) -> Result<dove_git::branchwork::Comparison> {
 fn task_comparison(tree: &Path) -> Result<Option<(String, String, dove_git::branchwork::Comparison)>> {
     use dove_git::branchwork::{Comparison, FileDiff};
     let Some(branch) = current_branch(tree) else { return Ok(None) };
-    let base = match git(tree, &["config", "--get", &base_key(&branch)]).ok().map(|base| base.trim().to_owned()).filter(|base| !base.is_empty()) {
-        Some(base) => Some(base),
-        None => worktrees(tree)?.into_iter().next().and_then(|(_, branch)| branch),
-    };
+    let base =
+        match git(tree, &["config", "--get", &base_key(&branch)]).ok().map(|base| base.trim().to_owned()).filter(|base| !base.is_empty()) {
+            Some(base) => Some(base),
+            None => worktrees(tree)?.into_iter().next().and_then(|(_, branch)| branch),
+        };
     let Some(base) = base.filter(|base| *base != branch && dove_git::branchwork::exists(tree, base)) else { return Ok(None) };
     let counts = git(tree, &["rev-list", "--left-right", "--count", &format!("{base}...{branch}")])?;
     let mut counts = counts.split_whitespace().map(|count| count.parse::<usize>().unwrap_or(0));
@@ -368,8 +367,14 @@ fn task_comparison(tree: &Path) -> Result<Option<(String, String, dove_git::bran
     let start = git(tree, &["merge-base", &base, &branch])?.trim().to_owned();
     let mut files = numstat(git(&top, &task_start::with_work_paths(&["diff", "--numstat", "--no-renames", &start], &caches))?);
     // Untracked files are all new lines (none for a binary one).
-    for path in git(&top, &task_start::with_work_paths(&["ls-files", "--others", "--exclude-standard", "-z"], &caches))?.split('\0').filter(|path| !path.is_empty()) {
-        let added = std::fs::read(top.join(path)).ok().filter(|bytes| !bytes.contains(&0)).map_or(0, |bytes| String::from_utf8_lossy(&bytes).lines().count());
+    for path in git(&top, &task_start::with_work_paths(&["ls-files", "--others", "--exclude-standard", "-z"], &caches))?
+        .split('\0')
+        .filter(|path| !path.is_empty())
+    {
+        let added = std::fs::read(top.join(path))
+            .ok()
+            .filter(|bytes| !bytes.contains(&0))
+            .map_or(0, |bytes| String::from_utf8_lossy(&bytes).lines().count());
         files.push(FileDiff { path: path.to_owned(), added, removed: 0 });
     }
     Ok(Some((branch, base, Comparison { ahead, behind, files })))
@@ -449,11 +454,17 @@ pub fn merge_task_branch(tree: &Path, message: &str, keep_mine: bool) -> Result<
                 return Err(task_start::ChangedSince { base: base.clone(), files: changed, recorded: start.is_some() }.into());
             }
             let mut aside = task_start::Aside::new(checkout, task_start::backup_dir());
-            let set = same.iter().map(|path| (path, false)).chain(changed.iter().map(|path| (path, true))).try_for_each(|(path, keep)| aside.set_aside(path, keep));
+            let set = same
+                .iter()
+                .map(|path| (path, false))
+                .chain(changed.iter().map(|path| (path, true)))
+                .try_for_each(|(path, keep)| aside.set_aside(path, keep));
             let merged = set.and_then(|()| git_checked(checkout, &["merge", "--no-edit", branch]).map(drop));
             if let Err(err) = merged {
                 // Read before the abort clears them: the files both changed.
-                let files: Vec<String> = git(checkout, &["diff", "--name-only", "--diff-filter=U"]).map(|out| out.lines().map(str::to_owned).collect()).unwrap_or_default();
+                let files: Vec<String> = git(checkout, &["diff", "--name-only", "--diff-filter=U"])
+                    .map(|out| out.lines().map(str::to_owned).collect())
+                    .unwrap_or_default();
                 let _ = git(checkout, &["merge", "--abort"]);
                 let restored = aside.restore();
                 let err = if files.is_empty() {
@@ -584,15 +595,13 @@ impl Remote {
 /// with no upstream is pushed to `origin` and tracks it from then on.
 pub fn remote(root: &Path, branch: &str, has_upstream: bool, op: Remote, mode: dove_git::sync::PullMode) -> Result<()> {
     let pull = || match dove_git::sync::pull(root, mode)? {
-        dove_git::sync::Pulled::Conflicts(files) => Err(anyhow!("The pull stopped on conflicts in {}: finish it in Changes.", dove_git::branchwork::stash_name(&files))),
+        dove_git::sync::Pulled::Conflicts(files) => {
+            Err(anyhow!("The pull stopped on conflicts in {}: finish it in Changes.", dove_git::branchwork::stash_name(&files)))
+        }
         dove_git::sync::Pulled::UpToDate | dove_git::sync::Pulled::Merged => Ok(()),
     };
     let push = || {
-        if has_upstream {
-            git_checked(root, &["push"]).map(drop)
-        } else {
-            git_checked(root, &["push", "-u", "origin", branch]).map(drop)
-        }
+        if has_upstream { git_checked(root, &["push"]).map(drop) } else { git_checked(root, &["push", "-u", "origin", branch]).map(drop) }
     };
     match op {
         Remote::Pull => {
@@ -674,24 +683,25 @@ mod tests {
 
     #[test]
     fn a_switch_refused_for_local_changes_can_be_stashed_through() {
-        assert!(is_blocked_by_changes(
-            "error: Your local changes to the following files would be overwritten by checkout:"
-        ));
+        assert!(is_blocked_by_changes("error: Your local changes to the following files would be overwritten by checkout:"));
         assert!(is_blocked_by_changes("Please commit your changes or stash them before you switch branches."));
         assert!(!is_blocked_by_changes("fatal: invalid reference: nope"));
         let refused = "error: Your local changes to the following files would be overwritten by checkout:\n\tsrc/main.rs\n\tsrc/lib.rs\nPlease commit your changes or stash them before you switch branches.\nAborting";
-        assert_eq!(blocked_message(refused, "feature"), "Your changes to src/main.rs and src/lib.rs would be overwritten by feature. Stash them to switch.");
-        assert_eq!(blocked_message("Please commit your changes or stash them", "x"), "Your changes would be overwritten by x. Stash them to switch.");
+        assert_eq!(
+            blocked_message(refused, "feature"),
+            "Your changes to src/main.rs and src/lib.rs would be overwritten by feature. Stash them to switch."
+        );
+        assert_eq!(
+            blocked_message("Please commit your changes or stash them", "x"),
+            "Your changes would be overwritten by x. Stash them to switch."
+        );
     }
 
     #[test]
     fn the_summary_says_what_is_not_pushed_and_when_it_was_fetched() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
         let branch = Branch { name: "b".into(), ahead: 2, upstream: Some("origin/b".into()), ..Branch::default() };
-        assert_eq!(
-            summary(&branch, Some(now - Duration::from_secs(4 * 60 + 10)), now),
-            "2 commits not pushed · fetched 4 min ago"
-        );
+        assert_eq!(summary(&branch, Some(now - Duration::from_secs(4 * 60 + 10)), now), "2 commits not pushed · fetched 4 min ago");
         let new = Branch { name: "n".into(), ..Branch::default() };
         assert_eq!(summary(&new, None, now), "not pushed yet");
         let behind = Branch { behind: 3, upstream: Some("o/b".into()), ..Branch::default() };
@@ -734,7 +744,8 @@ mod tests {
 
     #[test]
     fn the_popup_pulls_as_settings_say_and_asks_when_both_sides_moved() {
-        let current = |ahead, behind| Branch { name: "main".into(), ahead, behind, upstream: Some("origin/main".into()), ..Branch::default() };
+        let current =
+            |ahead, behind| Branch { name: "main".into(), ahead, behind, upstream: Some("origin/main".into()), ..Branch::default() };
         assert!(asks_first(Remote::Pull, &current(1, 1), true));
         assert!(asks_first(Remote::Sync, &current(1, 1), true));
         assert!(!asks_first(Remote::Push, &current(1, 1), true));
@@ -797,7 +808,13 @@ mod tests {
         let (repo, trees) = (base.join("repo"), base.join("trees"));
         std::fs::create_dir_all(&repo).unwrap();
         git_checked(&repo, &["init", "-q", "-b", "main"]).unwrap();
-        for (key, value) in [("user.name", "t"), ("user.email", "t@t"), ("core.autocrlf", "false"), ("maintenance.autoDetach", "false"), ("gc.autoDetach", "false")] {
+        for (key, value) in [
+            ("user.name", "t"),
+            ("user.email", "t@t"),
+            ("core.autocrlf", "false"),
+            ("maintenance.autoDetach", "false"),
+            ("gc.autoDetach", "false"),
+        ] {
             git_checked(&repo, &["config", key, value]).unwrap();
         }
         commit(&repo, "a.txt", "a\n");
@@ -825,7 +842,19 @@ mod tests {
         commit(&tree, "lib.rs", "fn tiny() {}\n");
         commit(&tree, "main.rs", "fn main() {}\n");
         let read = task_branch(&tree).unwrap().unwrap();
-        assert_eq!(read, TaskBranch { branch: "task/tiny".into(), base: "main".into(), commits: 2, uncommitted: 0, files: 2, added: 2, removed: 0, left_out: None });
+        assert_eq!(
+            read,
+            TaskBranch {
+                branch: "task/tiny".into(),
+                base: "main".into(),
+                commits: 2,
+                uncommitted: 0,
+                files: 2,
+                added: 2,
+                removed: 0,
+                left_out: None
+            }
+        );
         assert!(read.unmerged());
         assert!(!repo.join("lib.rs").exists(), "the project folder doesn't have it yet");
         std::fs::write(tree.join("notes.txt"), "left uncommitted\n").unwrap();
@@ -856,7 +885,8 @@ mod tests {
         let read = task_branch(&tree).unwrap().unwrap();
         assert_eq!((read.commits, read.uncommitted, read.files, read.added, read.removed), (0, 3, 3, 5, 0));
         assert!(read.unmerged(), "uncommitted work is not in main either");
-        let mut changed: Vec<(String, usize)> = task_changes(&tree).unwrap().files.into_iter().map(|file| (file.path, file.added)).collect();
+        let mut changed: Vec<(String, usize)> =
+            task_changes(&tree).unwrap().files.into_iter().map(|file| (file.path, file.added)).collect();
         changed.sort();
         assert_eq!(changed, [("a.txt".to_owned(), 1), ("main.go".to_owned(), 3), ("testdata/hello.bf".to_owned(), 1)]);
 
@@ -1083,7 +1113,10 @@ mod tests {
         merge_task_branch(&tree, "Two words", false).unwrap();
         let committed = git(&repo, &["ls-files"]).unwrap();
         assert!(committed.lines().any(|path| path == "word_freq.py"), "{committed}");
-        assert!(!committed.contains("__pycache__") && !committed.contains(".pytest_cache") && !committed.contains("node_modules"), "{committed}");
+        assert!(
+            !committed.contains("__pycache__") && !committed.contains(".pytest_cache") && !committed.contains("node_modules"),
+            "{committed}"
+        );
         assert_eq!(std::fs::read_to_string(repo.join("word_freq.py")).unwrap(), "one\ntwo\n");
         let _ = std::fs::remove_dir_all(&base);
     }

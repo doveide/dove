@@ -91,9 +91,8 @@ fn an_edit_over_a_teammates_change_waits_until_the_agent_asked_them() {
             reply(sink, vec![call("e1", "edit", script.clone())], StopReason::ToolUse);
         }
     });
-    setup.tools = Some(Box::new(move || {
-        vec![Arc::new(EditTool::default()) as Arc<dyn Tool>, Arc::new(MessageTool { sent: messages.clone() })]
-    }));
+    setup.tools =
+        Some(Box::new(move || vec![Arc::new(EditTool::default()) as Arc<dyn Tool>, Arc::new(MessageTool { sent: messages.clone() })]));
     let mut h = Harness::start_with_files(setup, &[("src/lib.rs", &base)]);
 
     // Alice, in the same repository, changed line 10 (11 counting from one).

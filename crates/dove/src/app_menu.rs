@@ -8,13 +8,13 @@
 //! menu has them as submenus ([`mark_menu`]), after the places visited most.
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::input::{AddCursorAbove, AddCursorBelow};
 use gpui_kit::component::{
     GlobalState,
     dock::ToggleZoom,
     input::{Copy, Cut, GoToDefinition, Paste, Redo, Replace, Search, SelectAll, Undo},
     menu::PopupMenu,
 };
-use gpui_kit::base::input::{AddCursorAbove, AddCursorBelow};
 use gpui_kit::*;
 
 use crate::{
@@ -74,11 +74,7 @@ fn menus() -> Vec<Menu> {
             Item::separator(),
             Item::action("Exit", Quit),
         ]);
-        help.extend([
-            Item::separator(),
-            Item::action("Install \"dove\" Command…", InstallCommand),
-            Item::action("About dove", About),
-        ]);
+        help.extend([Item::separator(), Item::action("Install \"dove\" Command…", InstallCommand), Item::action("About dove", About)]);
     }
     let mut menus = vec![
         Menu::new("File").items(file),
@@ -236,7 +232,7 @@ fn add_items(
             OwnedMenuItem::Submenu(submenu) => {
                 let (items, from) = (submenu.items.clone(), from.clone());
                 menu.submenu(submenu.name.clone(), window, cx, move |menu, window, cx| add_items(menu, &items, &from, window, cx))
-            },
+            }
             // The system's own menus (Services) are macOS's, in its menu bar.
             OwnedMenuItem::SystemMenu(_) => menu,
         };

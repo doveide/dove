@@ -7,9 +7,8 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value as Json, json};
 
 use crate::model::{
-    AgentLimits, AgentNode, Builtin, Condition, Destination, Effort, Flow, FlowId, FlowLimits, Graph, McpGrant, McpGrants, MergeMode,
-    Node, NodeId, NodeKind, PortId, PortRef, ReportContent, ReportNode, ReportWhen, Swarm, SwarmId, TalkMode, ToolGrants, Wire,
-    WireId, WireKind,
+    AgentLimits, AgentNode, Builtin, Condition, Destination, Effort, Flow, FlowId, FlowLimits, Graph, McpGrant, McpGrants, MergeMode, Node,
+    NodeId, NodeKind, PortId, PortRef, ReportContent, ReportNode, ReportWhen, Swarm, SwarmId, TalkMode, ToolGrants, Wire, WireId, WireKind,
 };
 
 /// A template as the picker shows it.
@@ -36,11 +35,7 @@ pub const TEMPLATES: &[Template] = &[
         blurb: "IDA agent with a bulk summarizer, C++ agent with a test loop.",
     },
     Template { id: "web-app-team", name: "Web app team", blurb: "Server, web and tests agents, browser checks before review." },
-    Template {
-        id: "solo-reviewer",
-        name: "Solo + reviewer",
-        blurb: "One agent does the work, a second model reviews every change.",
-    },
+    Template { id: "solo-reviewer", name: "Solo + reviewer", blurb: "One agent does the work, a second model reviews every change." },
     Template { id: "blank", name: "Blank", blurb: "Just the Orchestrator. Build it your way." },
 ];
 
@@ -79,11 +74,7 @@ fn reverse_engineering() -> Flow {
             NodeKind::TeamLead(AgentNode {
                 effort: Some(Effort::High),
                 tools: tools(&[Builtin::Terminal, Builtin::Web], McpGrants::default()),
-                ..agent(
-                    "Orchestrator",
-                    "anthropic/claude-opus-5-5",
-                    "Plans the work and hands it to the agents that can do it.",
-                )
+                ..agent("Orchestrator", "anthropic/claude-opus-5-5", "Plans the work and hands it to the agents that can do it.")
             }),
         ),
         node(
@@ -433,10 +424,7 @@ fn solo_reviewer() -> Flow {
             "n2",
             [216.0, 90.0],
             NodeKind::Agent(AgentNode {
-                tools: tools(
-                    &[Builtin::Terminal, Builtin::EditFiles, Builtin::Browser, Builtin::Computer, Builtin::Web],
-                    McpGrants::All,
-                ),
+                tools: tools(&[Builtin::Terminal, Builtin::EditFiles, Builtin::Browser, Builtin::Computer, Builtin::Web], McpGrants::All),
                 ..agent("Solo", "@lead", "Does the whole task: reads, plans, edits, builds and tests.")
             }),
         ),

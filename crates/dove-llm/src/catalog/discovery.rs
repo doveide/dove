@@ -91,9 +91,9 @@ fn api_root(base_url: &str) -> String {
 
 fn is_loopback(url: &str) -> bool {
     let host = url.split("://").nth(1).unwrap_or(url);
-    ["localhost", "127.0.0.1", "[::1]"].iter().any(|loopback| {
-        host.strip_prefix(loopback).is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/']))
-    })
+    ["localhost", "127.0.0.1", "[::1]"]
+        .iter()
+        .any(|loopback| host.strip_prefix(loopback).is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/'])))
 }
 
 /// The servers to probe: `models.yml` `discovery` providers, plus Ollama and
@@ -122,23 +122,17 @@ pub fn servers(config: &ModelsConfig, env: &dyn Fn(&str) -> Option<String>) -> V
             log::warn!("models.yml: provider {id}: discovery needs a baseUrl");
             continue;
         };
-        let api = provider
-            .api
-            .as_deref()
-            .and_then(|api| super::models_yml::parse_api(api, id))
-            .unwrap_or(match kind {
-                Kind::Ollama | Kind::LlamaCpp => Api::OpenAiResponses,
-                Kind::LmStudio | Kind::ModelsList | Kind::Custom => Api::OpenAiChat,
-                Kind::AnthropicModels => Api::AnthropicMessages,
-                Kind::GoogleModels => Api::GoogleGenerativeAi,
-            });
+        let api = provider.api.as_deref().and_then(|api| super::models_yml::parse_api(api, id)).unwrap_or(match kind {
+            Kind::Ollama | Kind::LlamaCpp => Api::OpenAiResponses,
+            Kind::LmStudio | Kind::ModelsList | Kind::Custom => Api::OpenAiChat,
+            Kind::AnthropicModels => Api::AnthropicMessages,
+            Kind::GoogleModels => Api::GoogleGenerativeAi,
+        });
         let timeout = discovery.timeout_ms.filter(|ms| *ms > 0).map(Duration::from_millis);
         let key = config.resolve_api_key(id, |name| env(name));
         servers.push(Server::new(id, kind, base_url, api, key, timeout));
     }
-    let implicit = |id: &str| {
-        config.providers.get(id).is_none_or(|provider| provider.discovery.is_none() && provider.models.is_empty())
-    };
+    let implicit = |id: &str| config.providers.get(id).is_none_or(|provider| provider.discovery.is_none() && provider.models.is_empty());
     let configured_base = |id: &str| config.providers.get(id).and_then(|provider| provider.base_url.clone());
     if implicit(OLLAMA) {
         let base = configured_base(OLLAMA)
@@ -149,9 +143,8 @@ pub fn servers(config: &ModelsConfig, env: &dyn Fn(&str) -> Option<String>) -> V
         servers.push(Server::new(OLLAMA, Kind::Ollama, &base, Api::OpenAiResponses, key, None));
     }
     if implicit(LM_STUDIO) {
-        let base = configured_base(LM_STUDIO)
-            .or_else(|| env("LM_STUDIO_BASE_URL"))
-            .unwrap_or_else(|| "http://127.0.0.1:1234/v1".to_owned());
+        let base =
+            configured_base(LM_STUDIO).or_else(|| env("LM_STUDIO_BASE_URL")).unwrap_or_else(|| "http://127.0.0.1:1234/v1".to_owned());
         let key = env("LM_STUDIO_API_KEY");
         servers.push(Server::new(LM_STUDIO, Kind::LmStudio, &base, Api::OpenAiChat, key, None));
     }
@@ -403,15 +396,12 @@ impl Found {
     }
 
     fn from_lm_studio(entry: &Json) -> Self {
-        let loaded = (entry.get("state").and_then(Json::as_str) == Some("loaded"))
-            .then(|| positive(entry.get("loaded_context_length")))
-            .flatten();
-        let context_window = loaded
-            .or_else(|| positive(entry.get("max_context_length")))
-            .or_else(|| positive(entry.get("context_length")));
+        let loaded =
+            (entry.get("state").and_then(Json::as_str) == Some("loaded")).then(|| positive(entry.get("loaded_context_length"))).flatten();
+        let context_window = loaded.or_else(|| positive(entry.get("max_context_length"))).or_else(|| positive(entry.get("context_length")));
         let capabilities = strings(entry.get("capabilities"));
-        let images = entry.get("type").and_then(Json::as_str) == Some("vlm")
-            || capabilities.iter().any(|cap| cap == "vision" || cap == "image");
+        let images =
+            entry.get("type").and_then(Json::as_str) == Some("vlm") || capabilities.iter().any(|cap| cap == "vision" || cap == "image");
         Self { context_window, max_tokens: None, images, reasoning: capabilities.iter().any(|cap| cap == "reasoning"), pricing: None }
     }
 
@@ -643,11 +633,8 @@ pub(super) mod tests {
 
         // Listed ids join the bundled rows; bundled metadata wins.
         let base = serve(vec![("GET /v1/models", r#"{"data":[{"id":"deepseek-v4-pro"},{"id":"deepseek-v9"}]}"#.to_owned())]);
-        let server = Server {
-            models_url: Some(format!("{base}/v1/models")),
-            api_root: "https://api.deepseek.com".into(),
-            ..deepseek.clone()
-        };
+        let server =
+            Server { models_url: Some(format!("{base}/v1/models")), api_root: "https://api.deepseek.com".into(), ..deepseek.clone() };
         let models = discover(&server, &|_| None).unwrap();
         let bundled = spec::provider("deepseek").unwrap().models.len();
         assert_eq!(models.len(), bundled + 1);
@@ -673,7 +660,11 @@ pub(super) mod tests {
         let server = Server::new("scratch-list", Kind::ModelsList, &base, Api::OpenAiChat, None, None);
         let models = discover(&server, &|_| None).unwrap();
         let price = |id: &str| models.iter().find(|model| model.id.as_ref() == id).unwrap().pricing.clone();
-        assert_eq!(price("flash"), Pricing { input: 0.19, output: 0.6, cache_read: 0.008, cache_write: 0.19 }, "no cache write: written tokens pay the input price");
+        assert_eq!(
+            price("flash"),
+            Pricing { input: 0.19, output: 0.6, cache_read: 0.008, cache_write: 0.19 },
+            "no cache write: written tokens pay the input price"
+        );
         assert_eq!(price("numbers"), Pricing { input: 1., output: 2., cache_read: 1., cache_write: 1.25 });
         for unpriced in ["per-token", "euros", "bare"] {
             assert_eq!(price(unpriced), Pricing::default(), "{unpriced}");

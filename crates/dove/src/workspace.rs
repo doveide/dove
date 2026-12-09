@@ -21,8 +21,8 @@ use dove_os::paths::same_path;
 use gpui_kit::component::{
     Placement, TitleBar, WindowExt as _,
     dock::{
-        BasePanelView, DockArea, DockArrangement, DockAreaState, DockEvent, DockLayout, DockPlacement, DockSkin,
-        InsertTarget, NodeId, PaneRef, PanelHandle, PanelId, panel_handle,
+        BasePanelView, DockArea, DockAreaState, DockArrangement, DockEvent, DockLayout, DockPlacement, DockSkin, InsertTarget, NodeId,
+        PaneRef, PanelHandle, PanelId, panel_handle,
     },
     notification::{Notification, NotificationType},
     v_flex,
@@ -30,7 +30,6 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use dove_flow::{model::FlowId, store::FlowStore};
 use crate::{
     actions::*,
     agents::{AgentSession, AgentStore, AgentStoreEvent},
@@ -39,35 +38,36 @@ use crate::{
         nest::{NestCard, NestEvent, NestKind, NestView},
         top_strip,
     },
-    pages::{agents::AgentsPage, run::RunPage},
+    flow_editor::{FlowEditor, FlowEditorEvent},
     history::History,
     motion,
+    pages::{agents::AgentsPage, run::RunPage},
     palette::{Palette, PaletteEvent, PaletteMode},
     panes::{
         PaneDeps,
-        skin,
         build::{self, BuildPanel, BuildsEvent},
         changes_view::{ChangesView, OpenChanges},
-        sidebar::{SidebarPanel, SidebarTab},
         file::FilePanel,
         flow::{FlowCardPanel, FlowPanel, FlowState},
         git::GitPanel,
         home_relative,
         problems::{self, ProblemsPanel},
         pull_requests::PullRequestsPanel,
+        sidebar::{SidebarPanel, SidebarTab},
+        skin,
         terminal::TerminalPanel,
-        tool_output::{self, ToolOutputPanel},
         tests::{self as test_panes, detail::TestDetailPanel, explorer::TestsPanel, store::Request as TestRequest},
+        tool_output::{self, ToolOutputPanel},
         welcome::WelcomePanel,
     },
     project::{NoticeLevel, Project, ProjectEvent},
     settings::{self, NestMode, Settings},
     shell::{Popup, ShellPopups, StatusBar, StatusInfo, TopBar, TopBarInfo, ViewTab},
     tasks,
-    flow_editor::{FlowEditor, FlowEditorEvent},
     theme::{self, ThemeId, tokens},
     views::{self, Emptied, ViewKind, Views},
 };
+use dove_flow::{model::FlowId, store::FlowStore};
 
 mod code_layout;
 mod keyboard;
@@ -109,12 +109,7 @@ const FRAME_WIDTH: Pixels = px(1440.);
 /// The docks sized against the window.
 const DOCKS: [DockPlacement; 3] = [DockPlacement::Left, DockPlacement::Right, DockPlacement::Bottom];
 /// Regions in the order their blocks appear in the flight bar.
-const BAR_ORDER: [DockPlacement; 4] = [
-    DockPlacement::Left,
-    DockPlacement::Center,
-    DockPlacement::Right,
-    DockPlacement::Bottom,
-];
+const BAR_ORDER: [DockPlacement; 4] = [DockPlacement::Left, DockPlacement::Center, DockPlacement::Right, DockPlacement::Bottom];
 
 /// Whether a split may add a block in `placement`: the editor area and the
 /// bottom panel, never a side panel (its column keeps the sidebar's width,
@@ -206,11 +201,7 @@ struct DockFit {
 /// block (given as its tabs and displayed tab) that holds `panel`, when
 /// that is another one.
 fn shown_instead<'a>(blocks: impl IntoIterator<Item = (&'a [PanelId], PanelId)>, panel: PanelId) -> Option<PanelId> {
-    blocks
-        .into_iter()
-        .find(|(panels, _)| panels.contains(&panel))
-        .map(|(_, active)| active)
-        .filter(|active| *active != panel)
+    blocks.into_iter().find(|(panels, _)| panels.contains(&panel)).map(|(_, active)| active).filter(|active| *active != panel)
 }
 
 /// Every pane of `dock`, region by region in bar order.
@@ -264,16 +255,8 @@ fn remove_empty_docks(dock: &mut DockArea, window: &mut Window, cx: &mut Context
 /// Load the saved code layout `json` into `dock` exactly as it was saved:
 /// an empty layout stays empty, nothing is put in it. `None` for a layout
 /// that does not parse or is of another version.
-fn load_layout(
-    dock: &mut DockArea,
-    json: &str,
-    window: &mut Window,
-    cx: &mut Context<DockArea>,
-) -> anyhow::Result<Option<DockAreaState>> {
-    let Some(state) = serde_json::from_str::<DockAreaState>(json)
-        .ok()
-        .filter(|state| state.version == Some(LAYOUT_VERSION))
-    else {
+fn load_layout(dock: &mut DockArea, json: &str, window: &mut Window, cx: &mut Context<DockArea>) -> anyhow::Result<Option<DockAreaState>> {
+    let Some(state) = serde_json::from_str::<DockAreaState>(json).ok().filter(|state| state.version == Some(LAYOUT_VERSION)) else {
         return Ok(None);
     };
     dock.load(state.clone(), window, cx)?;
@@ -345,39 +328,17 @@ struct PanelSummary {
 
 fn summarize(panel: &Arc<dyn BasePanelView>, cx: &App) -> PanelSummary {
     let view = panel.view();
-    let simple = |kind: NestKind, label: &'static str| PanelSummary {
-        kind,
-        label: SharedString::new_static(label),
-        dirty: false,
-    };
+    let simple = |kind: NestKind, label: &'static str| PanelSummary { kind, label: SharedString::new_static(label), dirty: false };
     if let Ok(file) = view.clone().downcast::<FilePanel>() {
         let file = file.read(cx);
         let path = file.path().to_path_buf();
-        let label = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default()
-            .into();
-        let kind = if file.is_markdown() {
-            NestKind::Markdown(path.clone())
-        } else {
-            NestKind::File(path.clone())
-        };
-        return PanelSummary {
-            kind,
-            label,
-            dirty: file.is_dirty(),
-        };
+        let label = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default().into();
+        let kind = if file.is_markdown() { NestKind::Markdown(path.clone()) } else { NestKind::File(path.clone()) };
+        return PanelSummary { kind, label, dirty: file.is_dirty() };
     }
     if let Ok(terminal) = view.clone().downcast::<TerminalPanel>() {
-        let label = terminal
-            .read(cx)
-            .shell_name(cx)
-            .unwrap_or_else(|| SharedString::new_static("Terminal"));
-        return PanelSummary {
-            label,
-            ..simple(NestKind::Terminal, "")
-        };
+        let label = terminal.read(cx).shell_name(cx).unwrap_or_else(|| SharedString::new_static("Terminal"));
+        return PanelSummary { label, ..simple(NestKind::Terminal, "") };
     }
     if view.clone().downcast::<GitPanel>().is_ok() {
         return simple(NestKind::Git, "Git");
@@ -405,10 +366,7 @@ fn summarize(panel: &Arc<dyn BasePanelView>, cx: &App) -> PanelSummary {
     }
     if let Ok(source) = view.clone().downcast::<crate::panes::profiler::source::HotSourcePanel>() {
         let label = gpui_kit::component::dock::Panel::tab_name(source.read(cx), cx).unwrap_or_else(|| SharedString::new_static("Source"));
-        return PanelSummary {
-            label,
-            ..simple(NestKind::Build, "")
-        };
+        return PanelSummary { label, ..simple(NestKind::Build, "") };
     }
     // The frame's chips: "asm", and the loop analysis's gauge.
     if view.clone().downcast::<crate::panes::disasm::asm::AsmPanel>().is_ok() {
@@ -420,10 +378,7 @@ fn summarize(panel: &Arc<dyn BasePanelView>, cx: &App) -> PanelSummary {
     // The debugger's chip says what the program does ("paused", "running").
     if view.clone().downcast::<crate::panes::debug::panel::DebugPanel>().is_ok() {
         let label = crate::panes::debug::activity(cx).unwrap_or_else(|| SharedString::new_static("Debug"));
-        return PanelSummary {
-            label,
-            ..simple(NestKind::Terminal, "")
-        };
+        return PanelSummary { label, ..simple(NestKind::Terminal, "") };
     }
     if view.clone().downcast::<crate::panes::debug::console::ConsolePanel>().is_ok() {
         return simple(NestKind::Terminal, "Debug console");
@@ -434,10 +389,7 @@ fn summarize(panel: &Arc<dyn BasePanelView>, cx: &App) -> PanelSummary {
             Some((done, planned)) if planned > 0 => format!("{done}/{planned}").into(),
             _ => SharedString::new_static("Tests"),
         };
-        return PanelSummary {
-            label,
-            ..simple(NestKind::Tests, "")
-        };
+        return PanelSummary { label, ..simple(NestKind::Tests, "") };
     }
     if view.clone().downcast::<TestDetailPanel>().is_ok() {
         return simple(NestKind::Tests, "Test result");
@@ -450,19 +402,13 @@ fn summarize(panel: &Arc<dyn BasePanelView>, cx: &App) -> PanelSummary {
             Some((done, None)) if done > 0 => format!("{done} done").into(),
             _ => SharedString::new_static("Build"),
         };
-        return PanelSummary {
-            label,
-            ..simple(NestKind::Build, "")
-        };
+        return PanelSummary { label, ..simple(NestKind::Build, "") };
     }
     if view.clone().downcast::<ChangesView>().is_ok() {
         return simple(NestKind::Welcome, "Changes");
     }
     if let Ok(output) = view.clone().downcast::<ToolOutputPanel>() {
-        return PanelSummary {
-            label: output.read(cx).label(),
-            ..simple(NestKind::Terminal, "")
-        };
+        return PanelSummary { label: output.read(cx).label(), ..simple(NestKind::Terminal, "") };
     }
     // The orchestration view's chips, as frame 16520's flight bar names them.
     if view.clone().downcast::<crate::panes::orchestration::lead::LeadPanel>().is_ok() {
@@ -482,10 +428,7 @@ fn summarize(panel: &Arc<dyn BasePanelView>, cx: &App) -> PanelSummary {
     }
     if let Ok(card) = view.clone().downcast::<FlowCardPanel>() {
         let label = card.read(cx).label(cx);
-        return PanelSummary {
-            label,
-            ..simple(NestKind::Git, "")
-        };
+        return PanelSummary { label, ..simple(NestKind::Git, "") };
     }
     // The agents panel, the Output tab and the views' pages, by name.
     match panel.panel_name(cx) {
@@ -591,10 +534,7 @@ impl Workspace {
 
     fn with_project(project: Entity<Project>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let blank = project.read(cx).is_none();
-        cx.set_global(PaneDeps {
-            project: project.clone(),
-            workspace: cx.weak_entity(),
-        });
+        cx.set_global(PaneDeps { project: project.clone(), workspace: cx.weak_entity() });
 
         let code = Self::view_slot(ViewKind::Code, window, cx);
         let dock_area = code.dock.clone();
@@ -646,16 +586,12 @@ impl Workspace {
                     this.focus_panel(PanelId::from(*id), window, cx);
                 }
             }),
-            cx.subscribe_in(
-                &agents_manager,
-                window,
-                |this, _, event: &AgentsManagerEvent, window, cx| match event {
-                    AgentsManagerEvent::OpenSession(session) => this.open_session(session.clone(), window, cx),
-                    AgentsManagerEvent::OpenAgent(session, agent) => this.open_agent_chat(session.clone(), agent.clone(), window, cx),
-                    AgentsManagerEvent::NewAgent => this.new_agent(window, cx),
-                    AgentsManagerEvent::Dismissed => cx.notify(),
-                },
-            ),
+            cx.subscribe_in(&agents_manager, window, |this, _, event: &AgentsManagerEvent, window, cx| match event {
+                AgentsManagerEvent::OpenSession(session) => this.open_session(session.clone(), window, cx),
+                AgentsManagerEvent::OpenAgent(session, agent) => this.open_agent_chat(session.clone(), agent.clone(), window, cx),
+                AgentsManagerEvent::NewAgent => this.new_agent(window, cx),
+                AgentsManagerEvent::Dismissed => cx.notify(),
+            }),
             cx.subscribe_in(&flow_editor, window, |this, _, event: &FlowEditorEvent, window, cx| match event {
                 FlowEditorEvent::Closed { back_to_settings } => {
                     if *back_to_settings {
@@ -673,9 +609,7 @@ impl Workspace {
             cx.observe(&builds, |this, _, cx| this.refresh_bar_signals(cx)),
             cx.observe(&problem_store, |this, _, cx| this.refresh_bar_signals(cx)),
             cx.observe(&test_store, |this, _, cx| this.refresh_bar_signals(cx)),
-            cx.subscribe_in(&builds, window, |this, _, event: &BuildsEvent, window, cx| {
-                this.build_finished(*event, window, cx)
-            }),
+            cx.subscribe_in(&builds, window, |this, _, event: &BuildsEvent, window, cx| this.build_finished(*event, window, cx)),
             // An agent's service shows in a terminal tab of the folder it runs in.
             cx.subscribe_in(&service_tabs, window, |this, _, event: &crate::tool_watch::ServiceStarted, window, cx| {
                 this.open_service(event.0.clone(), window, cx)
@@ -754,10 +688,7 @@ impl Workspace {
     }
 
     fn deps(&self) -> PaneDeps {
-        PaneDeps {
-            project: self.project.clone(),
-            workspace: self.weak.clone(),
-        }
+        PaneDeps { project: self.project.clone(), workspace: self.weak.clone() }
     }
 
     /// The project this workspace shows.
@@ -818,20 +749,13 @@ impl Workspace {
     /// A new view's slot: its dock area, followed for layout changes, whose
     /// panes close through [`Self::close_panel`].
     fn view_slot(kind: ViewKind, window: &mut Window, cx: &mut Context<Self>) -> ViewSlot {
-        let (dock, skin) =
-            crate::panes::skin::dock_area(kind.dock_id(), Some(LAYOUT_VERSION), cx.weak_entity(), window, cx);
+        let (dock, skin) = crate::panes::skin::dock_area(kind.dock_id(), Some(LAYOUT_VERSION), cx.weak_entity(), window, cx);
         let subscription = cx.subscribe_in(&dock, window, |this, dock, event: &DockEvent, window, cx| {
             if matches!(event, DockEvent::LayoutChanged) {
                 this.dock_changed(dock, window, cx);
             }
         });
-        ViewSlot {
-            dock,
-            focused_block: None,
-            session: None,
-            _skin: skin,
-            _subscription: subscription,
-        }
+        ViewSlot { dock, focused_block: None, session: None, _skin: skin, _subscription: subscription }
     }
 
     /// A view's dock changed shape, tabs or active tabs: the chrome follows
@@ -987,11 +911,7 @@ impl Workspace {
         let previous = std::mem::replace(&mut self.dock_area, shown.dock.clone());
         self.focused_block = shown.focused_block;
         let duration = motion::duration(VIEW_FADE, cx);
-        self.view_fade = (!duration.is_zero()).then(|| ViewFade {
-            from: Some(previous),
-            started: Instant::now(),
-            duration,
-        });
+        self.view_fade = (!duration.is_zero()).then(|| ViewFade { from: Some(previous), started: Instant::now(), duration });
         self.layout_changed(window, cx);
         if self.blocks.is_empty() {
             self.focus_handle.focus(window, cx);
@@ -1088,11 +1008,7 @@ impl Workspace {
         self.close_view(kind, window, cx);
         let mut slot = Self::view_slot(kind, window, cx);
         slot.dock.update(cx, |dock, cx| dock.set_center(layout, window, cx));
-        slot.focused_block = slot
-            .dock
-            .read(cx)
-            .layout(DockPlacement::Center)
-            .and_then(|tree| tree.find_panel_node(primary));
+        slot.focused_block = slot.dock.read(cx).layout(DockPlacement::Center).and_then(|tree| tree.find_panel_node(primary));
         slot.session = session;
         self.views.open(kind, slot);
     }
@@ -1116,12 +1032,7 @@ impl Workspace {
     /// kept), or the shown tool view built again in its frame's arrangement.
     fn reset_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let kind = self.views.current();
-        let session = self
-            .views
-            .shown()
-            .session
-            .as_ref()
-            .and_then(WeakEntity::upgrade);
+        let session = self.views.shown().session.as_ref().and_then(WeakEntity::upgrade);
         match kind {
             ViewKind::Code => self.reset_code_arrangement(window, cx),
             ViewKind::Agents | ViewKind::Run | ViewKind::Changes | ViewKind::Settings => {
@@ -1350,21 +1261,14 @@ impl Workspace {
             {
                 self.set_active_file(&front, cx);
             }
-            let terminal_id = self
-                .active_terminal
-                .as_ref()
-                .and_then(WeakEntity::upgrade)
-                .map(|terminal| terminal.entity_id());
+            let terminal_id = self.active_terminal.as_ref().and_then(WeakEntity::upgrade).map(|terminal| terminal.entity_id());
             if !self.in_dock(terminal_id, cx) {
                 self.active_terminal = self.panels_of::<TerminalPanel>(cx).first().map(Entity::downgrade);
             }
         }
         self.last_focus = window.focused(cx);
         self.note_focus(window, cx);
-        if self
-            .focused_block
-            .is_some_and(|node| !self.blocks.iter().any(|block| block.node == node))
-        {
+        if self.focused_block.is_some_and(|node| !self.blocks.iter().any(|block| block.node == node)) {
             self.focused_block = None;
         }
         cx.notify();
@@ -1381,22 +1285,10 @@ impl Workspace {
                 let PaneRef::Tabs { panels, active_ix } = node.kind() else {
                     return;
                 };
-                let live: Vec<PanelId> = panels
-                    .iter()
-                    .copied()
-                    .filter(|panel| dock.panel(*panel).is_some())
-                    .collect();
-                let active = panels
-                    .get(active_ix)
-                    .copied()
-                    .filter(|panel| live.contains(panel))
-                    .or_else(|| live.first().copied());
+                let live: Vec<PanelId> = panels.iter().copied().filter(|panel| dock.panel(*panel).is_some()).collect();
+                let active = panels.get(active_ix).copied().filter(|panel| live.contains(panel)).or_else(|| live.first().copied());
                 if let Some(active) = active {
-                    blocks.push(Block {
-                        node: node.id(),
-                        panels: live,
-                        active,
-                    });
+                    blocks.push(Block { node: node.id(), panels: live, active });
                 }
             });
         }
@@ -1426,10 +1318,7 @@ impl Workspace {
             let dock = self.dock_area.read(cx);
             self.blocks.iter().find_map(|block| {
                 let panel = dock.panel(block.active)?;
-                panel
-                    .focus_handle(cx)
-                    .contains_focused(window, cx)
-                    .then(|| (block.node, block.active, panel.view()))
+                panel.focus_handle(cx).contains_focused(window, cx).then(|| (block.node, block.active, panel.view()))
             })
         };
         let Some((node, _, view)) = hit else {
@@ -1454,11 +1343,7 @@ impl Workspace {
     }
 
     fn set_active_file(&mut self, file: &Entity<FilePanel>, cx: &mut Context<Self>) {
-        if self
-            .active_file
-            .as_ref()
-            .is_some_and(|active| active.entity_id() == file.entity_id())
-        {
+        if self.active_file.as_ref().is_some_and(|active| active.entity_id() == file.entity_id()) {
             return;
         }
         self.active_file = Some(file.downgrade());
@@ -1519,8 +1404,7 @@ impl Workspace {
     fn focus_block(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let panel = {
             let dock = self.dock_area.read(cx);
-            let in_centre =
-                |node: NodeId| dock.layout(DockPlacement::Center).is_some_and(|tree| tree.find_node(node).is_some());
+            let in_centre = |node: NodeId| dock.layout(DockPlacement::Center).is_some_and(|tree| tree.find_node(node).is_some());
             self.focused_block
                 .filter(|node| in_centre(*node))
                 .and_then(|node| self.blocks.iter().find(|block| block.node == node))
@@ -1692,7 +1576,9 @@ impl Workspace {
             Ok(flow) => {
                 self.close_overlays(window, cx);
                 let cwd = (!self.blank).then(|| self.root(cx));
-                self.flow_editor.update(cx, |editor, cx| editor.open_at(flow, Some(crate::flow_editor::doc::Place::Project(path)), None, cwd, window, cx));
+                self.flow_editor.update(cx, |editor, cx| {
+                    editor.open_at(flow, Some(crate::flow_editor::doc::Place::Project(path)), None, cwd, window, cx)
+                });
             }
             Err(err) => notify(window, cx, NoticeLevel::Error, format!("The flow can't open: {err}")),
         }
@@ -1782,10 +1668,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.enter_code(window, cx);
-        let existing = self
-            .panels_of::<ToolOutputPanel>(cx)
-            .into_iter()
-            .find(|panel| panel.read(cx).shows(&session, &call));
+        let existing = self.panels_of::<ToolOutputPanel>(cx).into_iter().find(|panel| panel.read(cx).shows(&session, &call));
         if let Some(existing) = existing {
             self.focus_panel(PanelId::from(existing.entity_id()), window, cx);
             return;
@@ -1802,24 +1685,14 @@ impl Workspace {
             .focused_block
             .and_then(|node| self.blocks.iter().find(|block| block.node == node))
             .map(|block| block.active)
-            .or_else(|| {
-                self.active_file
-                    .as_ref()
-                    .and_then(WeakEntity::upgrade)
-                    .map(|file| PanelId::from(file.entity_id()))
-            })
+            .or_else(|| self.active_file.as_ref().and_then(WeakEntity::upgrade).map(|file| PanelId::from(file.entity_id())))
             .and_then(|panel| self.locate(panel, cx))
             .filter(|(placement, _)| *placement == DockPlacement::Center)
-            .map(|(_, node)| InsertTarget::Tabs {
-                node,
-                ix: None,
-                activate: true,
-            });
+            .map(|(_, node)| InsertTarget::Tabs { node, ix: None, activate: true });
         self.add_panel(panel, DockPlacement::Center, target, window, cx);
         for welcome in self.panels_of::<WelcomePanel>(cx) {
             if PanelId::from(welcome.entity_id()) != id {
-                self.dock_area
-                    .update(cx, |dock, cx| dock.remove_panel(welcome, window, cx));
+                self.dock_area.update(cx, |dock, cx| dock.remove_panel(welcome, window, cx));
             }
         }
     }
@@ -1830,15 +1703,12 @@ impl Workspace {
     /// with the flow's live run in the centre (Lead in a tab beside it) and
     /// Needs you on the right. One already open is focused instead.
     pub fn open_orchestration(&mut self, session: Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) {
-        use crate::panes::orchestration::{
-            Orchestration, lead::LeadPanel, needs::NeedsPanel, workers::WorkersPanel,
-        };
+        use crate::panes::orchestration::{Orchestration, lead::LeadPanel, needs::NeedsPanel, workers::WorkersPanel};
         self.close_transient(window, cx);
-        let open = self.views.get(ViewKind::Orchestration).is_some_and(|slot| {
-            slot.session
-                .as_ref()
-                .is_some_and(|open| open.entity_id() == session.entity_id())
-        });
+        let open = self
+            .views
+            .get(ViewKind::Orchestration)
+            .is_some_and(|slot| slot.session.as_ref().is_some_and(|open| open.entity_id() == session.entity_id()));
         if open {
             self.show_view(ViewKind::Orchestration, window, cx);
             return;
@@ -1854,10 +1724,7 @@ impl Workspace {
             let run = cx.new(|cx| crate::flow_editor::run_view::FlowRunPanel::new(deps, Some(orchestration), window, cx));
             DockLayout::h_split()
                 .child(
-                    DockLayout::tabs()
-                        .panel_view(panel_handle(run), cx)
-                        .panel_view(panel_handle(lead.clone()), cx)
-                        .active_index(0),
+                    DockLayout::tabs().panel_view(panel_handle(run), cx).panel_view(panel_handle(lead.clone()), cx).active_index(0),
                     None,
                 )
                 .child(
@@ -1867,20 +1734,11 @@ impl Workspace {
         } else {
             let workers = cx.new(|cx| WorkersPanel::new(deps, Some(orchestration), cx));
             DockLayout::h_split()
-                .child(
-                    DockLayout::tabs().panel_view(panel_handle(lead.clone()), cx),
-                    Some(ORCHESTRATION_LEAD_WIDTH + gap),
-                )
+                .child(DockLayout::tabs().panel_view(panel_handle(lead.clone()), cx), Some(ORCHESTRATION_LEAD_WIDTH + gap))
                 .child(
                     DockLayout::v_split()
-                        .child(
-                            DockLayout::tabs().panel_view(panel_handle(workers), cx),
-                            Some(ORCHESTRATION_WORKERS_HEIGHT + gap),
-                        )
-                        .child(
-                            DockLayout::tabs().panel_view(panel_handle(needs), cx),
-                            Some(ORCHESTRATION_NEEDS_HEIGHT + gap),
-                        ),
+                        .child(DockLayout::tabs().panel_view(panel_handle(workers), cx), Some(ORCHESTRATION_WORKERS_HEIGHT + gap))
+                        .child(DockLayout::tabs().panel_view(panel_handle(needs), cx), Some(ORCHESTRATION_NEEDS_HEIGHT + gap)),
                     Some(ORCHESTRATION_SIDE_WIDTH + gap),
                 )
         };
@@ -2029,10 +1887,9 @@ impl Workspace {
                     ),
                     NestKind::Explorer => (project.name(), None),
                     NestKind::Terminal | NestKind::Welcome => (home_relative(project.root()), None),
-                    NestKind::Build => (
-                        home_relative(project.root()),
-                        build::is_running(cx).then(|| (SharedString::new_static("building"), t.accent)),
-                    ),
+                    NestKind::Build => {
+                        (home_relative(project.root()), build::is_running(cx).then(|| (SharedString::new_static("building"), t.accent)))
+                    }
                     NestKind::Problems => {
                         let (errors, warnings) = problems::counts(cx);
                         (
@@ -2080,7 +1937,8 @@ impl Workspace {
             return;
         }
         let visible = self.nest.read(cx).is_visible();
-        let held = settings::store::get::<NestMode>("appearance.panes_overview_opens", None) == NestMode::Hold && window.modifiers().control;
+        let held =
+            settings::store::get::<NestMode>("appearance.panes_overview_opens", None) == NestMode::Hold && window.modifiers().control;
         if held {
             self.nest_held = true;
             if !visible {
@@ -2131,10 +1989,7 @@ impl Workspace {
     }
 
     fn panels_of<T: 'static>(&self, cx: &App) -> Vec<Entity<T>> {
-        self.all_panels(cx)
-            .into_iter()
-            .filter_map(|panel| panel.view().downcast::<T>().ok())
-            .collect()
+        self.all_panels(cx).into_iter().filter_map(|panel| panel.view().downcast::<T>().ok()).collect()
     }
 
     /// This project's Run page, once the Run view was opened.
@@ -2143,9 +1998,7 @@ impl Workspace {
     }
 
     fn focused_panel(&self, window: &Window, cx: &App) -> Option<Arc<dyn BasePanelView>> {
-        self.all_panels(cx)
-            .into_iter()
-            .find(|panel| panel.focus_handle(cx).contains_focused(window, cx))
+        self.all_panels(cx).into_iter().find(|panel| panel.focus_handle(cx).contains_focused(window, cx))
     }
 
     /// Whether the panel entity `id` is still somewhere in the dock.
@@ -2156,11 +2009,9 @@ impl Workspace {
     /// Where a panel lives: its region and its tab group.
     fn locate(&self, panel: PanelId, cx: &App) -> Option<(DockPlacement, NodeId)> {
         let dock = self.dock_area.read(cx);
-        BAR_ORDER.into_iter().find_map(|placement| {
-            dock.layout(placement)
-                .and_then(|tree| tree.find_panel_node(panel))
-                .map(|node| (placement, node))
-        })
+        BAR_ORDER
+            .into_iter()
+            .find_map(|placement| dock.layout(placement).and_then(|tree| tree.find_panel_node(panel)).map(|node| (placement, node)))
     }
 
     fn add_panel(
@@ -2218,12 +2069,7 @@ impl Workspace {
 
     /// Take `panel` out of the view holding it. A tool view left without
     /// panes closes; the code view may be left empty.
-    pub fn remove_panel<P: gpui_kit::component::dock::Panel>(
-        &mut self,
-        panel: Entity<P>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn remove_panel<P: gpui_kit::component::dock::Panel>(&mut self, panel: Entity<P>, window: &mut Window, cx: &mut Context<Self>) {
         self.remove_panel_id(PanelId::from(panel.entity_id()), window, cx);
     }
 
@@ -2232,10 +2078,7 @@ impl Workspace {
     /// alone it was there. Nothing takes its place; the keys it had go to
     /// the tab shown in its place, or the first pane left.
     pub(crate) fn remove_panel_id(&mut self, panel: PanelId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(kind) = self
-            .views
-            .find(|slot| slot.dock.read(cx).panel(panel).is_some())
-        else {
+        let Some(kind) = self.views.find(|slot| slot.dock.read(cx).panel(panel).is_some()) else {
             return;
         };
         let Some(dock) = self.views.get(kind).map(|slot| slot.dock.clone()) else {
@@ -2349,11 +2192,7 @@ impl Workspace {
             .and_then(WeakEntity::upgrade)
             .and_then(|file| self.locate(PanelId::from(file.entity_id()), cx))
             .filter(|(placement, _)| *placement == DockPlacement::Center)
-            .map(|(_, node)| InsertTarget::Tabs {
-                node,
-                ix: None,
-                activate: true,
-            });
+            .map(|(_, node)| InsertTarget::Tabs { node, ix: None, activate: true });
         self.open_new_file(path, target, window, cx);
     }
 
@@ -2372,21 +2211,11 @@ impl Workspace {
             .and_then(WeakEntity::upgrade)
             .and_then(|file| self.locate(PanelId::from(file.entity_id()), cx))
             .filter(|(placement, _)| *placement == DockPlacement::Center)
-            .map(|(_, node)| InsertTarget::Split {
-                node,
-                placement: Placement::Right,
-                size: None,
-            });
+            .map(|(_, node)| InsertTarget::Split { node, placement: Placement::Right, size: None });
         self.open_new_file(path, target, window, cx);
     }
 
-    fn open_new_file(
-        &mut self,
-        path: PathBuf,
-        target: Option<InsertTarget>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_new_file(&mut self, path: PathBuf, target: Option<InsertTarget>, window: &mut Window, cx: &mut Context<Self>) {
         let panel = cx.new(|cx| FilePanel::new(self.deps(), path.clone(), false, window, cx));
         let id = PanelId::from(panel.entity_id());
         self.add_panel(panel_handle(panel.clone()), DockPlacement::Center, target, window, cx);
@@ -2395,8 +2224,7 @@ impl Workspace {
         // The welcome screen gives way to the first file.
         for welcome in self.panels_of::<WelcomePanel>(cx) {
             if PanelId::from(welcome.entity_id()) != id {
-                self.dock_area
-                    .update(cx, |dock, cx| dock.remove_panel(welcome, window, cx));
+                self.dock_area.update(cx, |dock, cx| dock.remove_panel(welcome, window, cx));
             }
         }
         self.reveal_in_explorer(&path, cx);
@@ -2431,11 +2259,7 @@ impl Workspace {
     /// Where a new terminal starts (Settings › Terminal › Start in): the
     /// project folder, the open file's folder, or home.
     pub(crate) fn terminal_cwd(&self, cx: &App) -> PathBuf {
-        let open_file = self
-            .active_file
-            .as_ref()
-            .and_then(WeakEntity::upgrade)
-            .map(|file| file.read(cx).path().to_path_buf());
+        let open_file = self.active_file.as_ref().and_then(WeakEntity::upgrade).map(|file| file.read(cx).path().to_path_buf());
         crate::panes::terminal::prefs::start_in(&self.root(cx), open_file.as_deref())
     }
 
@@ -2447,12 +2271,7 @@ impl Workspace {
 
     /// Open a terminal tab in `cwd`, in the code view's bottom dock: a file
     /// pane's Open in terminal here, Run's terminal, a Flow card's command.
-    pub fn new_terminal_in(
-        &mut self,
-        cwd: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<TerminalPanel> {
+    pub fn new_terminal_in(&mut self, cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Entity<TerminalPanel> {
         self.enter_code(window, cx);
         let terminal = cx.new(|cx| TerminalPanel::new(self.deps(), cwd, window, cx));
         let target = self.new_terminal_target(cx);
@@ -2485,12 +2304,7 @@ impl Workspace {
     /// service, when the service runs in this workspace's folder. It goes
     /// to the Code view whichever view shows (a task is often started from
     /// Agents), and the shown view and focus stay.
-    fn open_service(
-        &mut self,
-        feed: dove_agent::tools::service::ServiceFeed,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_service(&mut self, feed: dove_agent::tools::service::ServiceFeed, window: &mut Window, cx: &mut Context<Self>) {
         // Settings › Terminal › Show agents' terminals: "Only under Run"
         // leaves them to Run › Background.
         if self.blank || !crate::panes::terminal::prefs::agents_as_tabs() {
@@ -2566,22 +2380,15 @@ impl Workspace {
     /// terminal opens as an editor tab.
     pub(crate) fn split_beside(&mut self, anchor: Option<PanelId>, side: Placement, window: &mut Window, cx: &mut Context<Self>) {
         let file = self.active_file.as_ref().and_then(WeakEntity::upgrade).map(|file| PanelId::from(file.entity_id()));
-        let located = [anchor, file]
-            .into_iter()
-            .flatten()
-            .filter_map(|panel| self.locate(panel, cx))
-            .find(|(placement, _)| splits_in(*placement));
+        let located =
+            [anchor, file].into_iter().flatten().filter_map(|panel| self.locate(panel, cx)).find(|(placement, _)| splits_in(*placement));
         let terminal = self.new_terminal_panel(window, cx);
         self.active_terminal = Some(terminal.downgrade());
         match located {
             Some((placement, node)) => self.add_panel(
                 panel_handle(terminal),
                 placement,
-                Some(InsertTarget::Split {
-                    node,
-                    placement: side,
-                    size: None,
-                }),
+                Some(InsertTarget::Split { node, placement: side, size: None }),
                 window,
                 cx,
             ),
@@ -2656,11 +2463,7 @@ impl Workspace {
             };
             let card = cx.new(|cx| FlowCardPanel::new(this.deps(), None, window, cx));
             let focus = window.focused(cx);
-            let target = InsertTarget::Split {
-                node,
-                placement: Placement::Right,
-                size: Some(width),
-            };
+            let target = InsertTarget::Split { node, placement: Placement::Right, size: Some(width) };
             this.add_panel(panel_handle(card), placement, Some(target), window, cx);
             // The board keeps focus; the card pane only shows.
             if let Some(focus) = focus {
@@ -2680,20 +2483,11 @@ impl Workspace {
             let source = cx.new(|cx| HotSourcePanel::new(self.deps(), window, cx));
             let primary = PanelId::from(profile.entity_id());
             let layout = DockLayout::v_split()
-                .child(
-                    DockLayout::tabs().panel_view(panel_handle(profile), cx),
-                    Some(PROFILER_PROFILE_HEIGHT + gap),
-                )
+                .child(DockLayout::tabs().panel_view(panel_handle(profile), cx), Some(PROFILER_PROFILE_HEIGHT + gap))
                 .child(
                     DockLayout::h_split()
-                        .child(
-                            DockLayout::tabs().panel_view(panel_handle(top), cx),
-                            Some(PROFILER_TOP_WIDTH + gap),
-                        )
-                        .child(
-                            DockLayout::tabs().panel_view(panel_handle(source), cx),
-                            Some(PROFILER_SOURCE_WIDTH + gap),
-                        ),
+                        .child(DockLayout::tabs().panel_view(panel_handle(top), cx), Some(PROFILER_TOP_WIDTH + gap))
+                        .child(DockLayout::tabs().panel_view(panel_handle(source), cx), Some(PROFILER_SOURCE_WIDTH + gap)),
                     Some(PROFILER_ROW_HEIGHT + gap),
                 );
             self.build_view(ViewKind::Profiler, layout, primary, None, window, cx);
@@ -2730,8 +2524,7 @@ impl Workspace {
                     && placement != DockPlacement::Center
                     && !self.dock_area.read(cx).is_dock_open(placement)
                 {
-                    self.dock_area
-                        .update(cx, |dock, cx| dock.toggle_dock(placement, window, cx));
+                    self.dock_area.update(cx, |dock, cx| dock.toggle_dock(placement, window, cx));
                 }
             }
             None => {
@@ -2802,11 +2595,7 @@ impl Workspace {
         let target = beside
             .and_then(|id| self.locate(PanelId::from(id), cx))
             .filter(|(placement, _)| *placement == DockPlacement::Center)
-            .map(|(_, node)| InsertTarget::Split {
-                node,
-                placement: Placement::Right,
-                size: None,
-            });
+            .map(|(_, node)| InsertTarget::Split { node, placement: Placement::Right, size: None });
         let deps = self.deps();
         let pane = cx.new(|cx| make(deps, window, cx));
         self.add_panel(panel_handle(pane.clone()), DockPlacement::Center, target, window, cx);
@@ -2874,14 +2663,21 @@ impl Workspace {
             DockPlacement::Center,
             |deps, window, cx| {
                 let (session, who) = pending.take().expect("the pane is built once");
-                if whole { ChangesView::session(deps, session, window, cx) } else { ChangesView::agent(deps, session, who, span, window, cx) }
+                if whole {
+                    ChangesView::session(deps, session, window, cx)
+                } else {
+                    ChangesView::agent(deps, session, who, span, window, cx)
+                }
             },
             window,
             cx,
         );
         // A pane that was there already shows the agent's change.
         if let Some((session, who)) = pending {
-            pane.update(cx, |pane, cx| if whole { pane.show_session(session, window, cx) } else { pane.show_agent(session, who, span, window, cx) });
+            pane.update(
+                cx,
+                |pane, cx| if whole { pane.show_session(session, window, cx) } else { pane.show_agent(session, who, span, window, cx) },
+            );
         }
         self.focus_panel(PanelId::from(pane.entity_id()), window, cx);
     }
@@ -2996,12 +2792,7 @@ impl Workspace {
 
     /// Run one test under a debugger in a new terminal tab (or say why it
     /// can't be).
-    pub fn debug_test(
-        &mut self,
-        command: Result<dove_tests::Command, String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn debug_test(&mut self, command: Result<dove_tests::Command, String>, window: &mut Window, cx: &mut Context<Self>) {
         let command = match command {
             Ok(command) => command,
             Err(message) => return notify(window, cx, NoticeLevel::Info, message),
@@ -3012,11 +2803,7 @@ impl Workspace {
         };
         let view = view.read(cx);
         let shell = view.shell_name();
-        let run = RunCommand {
-            program: command.program,
-            args: command.args,
-            cwd: command.cwd.clone(),
-        };
+        let run = RunCommand { program: command.program, args: command.args, cwd: command.cwd.clone() };
         let cwd = view.working_directory().cloned().unwrap_or(command.cwd);
         let mut line = env_prefix(&shell, &command.env);
         line.push_str(&shell_line(&shell, &run, &cwd));
@@ -3035,11 +2822,7 @@ impl Workspace {
         if !build::run_status(cx).is_some_and(|run| same_path(&run.root, &self.root(cx))) {
             return;
         }
-        let BuildsEvent::Finished {
-            run,
-            success,
-            diagnostics,
-        } = event;
+        let BuildsEvent::Finished { run, success, diagnostics } = event;
         if success
             || diagnostics == 0
             || !settings::store::get::<bool>("editor.open_problems_on_failure", None)
@@ -3065,9 +2848,7 @@ impl Workspace {
             let file = file.read(cx);
             (file.path().to_path_buf(), file.cursor(cx))
         });
-        let target = problems::store(cx)
-            .read(cx)
-            .next(from.as_ref().map(|(path, (line, col))| (path.as_path(), *line, *col)), forward);
+        let target = problems::store(cx).read(cx).next(from.as_ref().map(|(path, (line, col))| (path.as_path(), *line, *col)), forward);
         if let Some((path, line, col)) = target {
             self.open_file_at(path, line, col, window, cx);
         }
@@ -3095,34 +2876,20 @@ impl Workspace {
 
     fn open_markdown_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.enter_code(window, cx);
-        let file = self
-            .active_file
-            .as_ref()
-            .and_then(WeakEntity::upgrade)
-            .filter(|file| file.read(cx).is_markdown());
+        let file = self.active_file.as_ref().and_then(WeakEntity::upgrade).filter(|file| file.read(cx).is_markdown());
         match file {
             Some(file) => {
                 let id = PanelId::from(file.entity_id());
-                self.dock_area
-                    .update(cx, |dock, cx| dock.select_panel(id, window, cx));
+                self.dock_area.update(cx, |dock, cx| dock.select_panel(id, window, cx));
                 file.update(cx, |file, cx| file.show_rendered(window, cx));
             }
-            None => notify(
-                window,
-                cx,
-                NoticeLevel::Info,
-                "Open a markdown file to preview it",
-            ),
+            None => notify(window, cx, NoticeLevel::Info, "Open a markdown file to preview it"),
         }
     }
 
     fn open_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Open folder".into()),
-        });
+        let paths =
+            cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Open folder".into()) });
         cx.spawn_in(window, async move |_, cx| {
             let Ok(Ok(Some(paths))) = paths.await else {
                 return;
@@ -3318,9 +3085,7 @@ impl Workspace {
             return StatusInfo::empty(self.shell_popups.downgrade(), anchors, open);
         }
         let project = self.project.read(cx);
-        let branch = project
-            .git()
-            .map(|git| (SharedString::from(git.branch.name.clone()), git.branch.ahead, git.branch.behind));
+        let branch = project.git().map(|git| (SharedString::from(git.branch.name.clone()), git.branch.ahead, git.branch.behind));
         let (working, needs_you) = tasks::counts_of(Some(project.root()), cx);
         // The file's items show in the views with an editor (the Code and
         // Changes views, as the design has it), not over Settings or Flows.
@@ -3414,7 +3179,11 @@ impl Workspace {
     }
 
     /// Show the Changes view and its page (built the first time).
-    pub(crate) fn show_changes_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<crate::pages::changes::ChangesPage>> {
+    pub(crate) fn show_changes_page(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<crate::pages::changes::ChangesPage>> {
         self.open_page_view(ViewKind::Changes, window, cx);
         self.panels_of::<crate::pages::changes::ChangesPage>(cx).into_iter().next()
     }
@@ -3428,10 +3197,7 @@ pub fn window_options(size: Size<Pixels>, cx: &App) -> WindowOptions {
         window_min_size: Some(gpui_kit::size(px(720.), px(480.))),
         app_id: Some("dove".into()),
         window_background: WindowBackgroundAppearance::Opaque,
-        titlebar: Some(TitlebarOptions {
-            traffic_light_position: Some(top_strip::TRAFFIC_LIGHTS),
-            ..TitleBar::title_bar_options()
-        }),
+        titlebar: Some(TitlebarOptions { traffic_light_position: Some(top_strip::TRAFFIC_LIGHTS), ..TitleBar::title_bar_options() }),
         ..TitleBar::window_options()
     }
 }
@@ -3453,10 +3219,8 @@ fn shell_line(shell: &str, command: &RunCommand, cwd: &Path) -> String {
     // sh and its kin (Git Bash, MSYS) take `/` on Windows too.
     let program = if posix { program.replace('\\', "/") } else { program };
     let quote = |text: &str| -> String {
-        let plain = !text.is_empty()
-            && text
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-_./:=+,@%".contains(c) || (c == '\\' && !posix));
+        let plain =
+            !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:=+,@%".contains(c) || (c == '\\' && !posix));
         if plain {
             text.to_owned()
         } else if powershell {
@@ -3555,10 +3319,7 @@ impl Render for Workspace {
         let view_layers = div()
             .relative()
             .size_full()
-            .children(
-                fade.as_ref()
-                    .and_then(|(progress, from)| Some(view_layer(from.clone()?, 1. - progress))),
-            )
+            .children(fade.as_ref().and_then(|(progress, from)| Some(view_layer(from.clone()?, 1. - progress))))
             .child(view_layer(self.dock_area.clone(), fade.as_ref().map_or(1., |(progress, _)| *progress)));
         // The first launch, or with no project open the start screen
         // (crate::projects), in the views' place; Settings opened from the
@@ -3599,21 +3360,11 @@ impl Render for Workspace {
                     });
                 }
             }))
-            .on_action(cx.listener(|this, _: &CommandPalette, window, cx| {
-                this.open_palette(PaletteMode::All, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &CommandList, window, cx| {
-                this.open_palette(PaletteMode::Commands, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &FileFinder, window, cx| {
-                this.open_palette(PaletteMode::Files, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &GoToSymbol, window, cx| {
-                this.open_palette(PaletteMode::Symbols, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &GoToProjectSymbol, window, cx| {
-                this.open_palette(PaletteMode::ProjectSymbols, window, cx)
-            }))
+            .on_action(cx.listener(|this, _: &CommandPalette, window, cx| this.open_palette(PaletteMode::All, window, cx)))
+            .on_action(cx.listener(|this, _: &CommandList, window, cx| this.open_palette(PaletteMode::Commands, window, cx)))
+            .on_action(cx.listener(|this, _: &FileFinder, window, cx| this.open_palette(PaletteMode::Files, window, cx)))
+            .on_action(cx.listener(|this, _: &GoToSymbol, window, cx| this.open_palette(PaletteMode::Symbols, window, cx)))
+            .on_action(cx.listener(|this, _: &GoToProjectSymbol, window, cx| this.open_palette(PaletteMode::ProjectSymbols, window, cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_settings_page(crate::settings::registry::Page::General, window, cx)
             }))
@@ -3649,187 +3400,174 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, action: &SelectTheme, _, cx| this.select_theme(&action.0, cx)))
             // Everything else works in a project: with none open these
             // aren't handled (the palette lists them disabled).
-            .when(!self.blank, |el| el
-            .on_action(cx.listener(|this, _: &NestOverview, window, cx| this.nest_overview(window, cx)))
-            .on_action(cx.listener(|this, _: &FocusBlock1, window, cx| this.focus_block(0, window, cx)))
-            .on_action(cx.listener(|this, _: &FocusBlock2, window, cx| this.focus_block(1, window, cx)))
-            .on_action(cx.listener(|this, _: &FocusBlock3, window, cx| this.focus_block(2, window, cx)))
-            .on_action(cx.listener(|this, _: &FocusBlock4, window, cx| this.focus_block(3, window, cx)))
-            .on_action(cx.listener(|this, _: &FocusBlock5, window, cx| this.focus_block(4, window, cx)))
-            .on_action(cx.listener(|this, _: &FocusBlock6, window, cx| this.focus_block(5, window, cx)))
-            .on_action(cx.listener(|this, _: &FocusBlock7, window, cx| this.focus_block(6, window, cx)))
-            .on_action(cx.listener(|this, _: &FocusBlock8, window, cx| this.focus_block(7, window, cx)))
-            .on_action(cx.listener(|this, _: &FocusBlock9, window, cx| this.focus_block(8, window, cx)))
-            .on_action(cx.listener(|this, _: &NewTerminal, window, cx| this.new_terminal(window, cx)))
-            .on_action(cx.listener(|this, _: &SplitRight, window, cx| {
-                this.split(Placement::Right, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &SplitDown, window, cx| {
-                this.split(Placement::Bottom, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &ToggleExplorer, window, cx| this.toggle_explorer(window, cx)))
-            .on_action(cx.listener(|this, _: &ToggleGitPanel, window, cx| this.toggle_git_panel(window, cx)))
-            .on_action(cx.listener(|this, _: &ToggleLeftDock, window, cx| this.toggle_side(DockPlacement::Left, window, cx)))
-            .on_action(cx.listener(|this, _: &ToggleRightDock, window, cx| this.toggle_side(DockPlacement::Right, window, cx)))
-            .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go(true, window, cx)))
-            .on_action(cx.listener(|this, _: &GoForward, window, cx| this.go(false, window, cx)))
-            .on_action(cx.listener(|this, _: &OpenFlowBoard, window, cx| this.toggle_view(ViewKind::Flow, window, cx)))
-            .on_action(cx.listener(|this, open: &OpenChanges, window, cx| this.open_changes(open.clone(), window, cx)))
-            .on_action(cx.listener(|this, _: &OpenPullRequests, window, cx| this.show_pull_requests(window, cx)))
-            .on_action(cx.listener(|this, open: &crate::github::OpenPullRequest, window, cx| this.open_pull_request(open.number, open.review, window, cx)))
-            .on_action(cx.listener(|this, _: &ShowCodeView, window, cx| this.show_tab(ViewTab::Code, window, cx)))
-            .on_action(cx.listener(|this, _: &ShowAgentsView, window, cx| this.show_tab(ViewTab::Agents, window, cx)))
-            .on_action(cx.listener(|this, _: &ShowChangesView, window, cx| this.show_tab(ViewTab::Changes, window, cx)))
-            .on_action(cx.listener(|this, _: &ShowRunView, window, cx| this.show_tab(ViewTab::Run, window, cx)))
-            .on_action(cx.listener(|this, _: &JumpToNeedsYou, window, cx| this.jump_to_needs_you(window, cx)))
-            .on_action(cx.listener(|this, _: &crate::actions::FindInFiles, window, cx| this.search_files_for("", window, cx)))
-            .on_action(cx.listener(|this, _: &AllowRequest, _, cx| this.answer_request(tasks::Answer::Allow, cx)))
-            .on_action(cx.listener(|this, _: &DenyRequest, _, cx| this.answer_request(tasks::Answer::Deny, cx)))
-            .on_action(cx.listener(|this, _: &AlwaysAllowRequest, window, cx| this.always_allow_request(window, cx)))
-            .on_action(cx.listener(|this, _: &ShowBranches, window, cx| {
-                let popups = this.shell_popups.clone();
-                window.defer(cx, move |window, cx| popups.update(cx, |popups, cx| popups.toggle(Popup::Branches, window, cx)));
-            }))
-            .on_action(cx.listener(|this, _: &NewBranch, window, cx| {
-                let popups = this.shell_popups.clone();
-                window.defer(cx, move |window, cx| popups.update(cx, |popups, cx| popups.new_branch(window, cx)));
-            }))
-            .on_action(|_: &NewTask, window, cx| crate::panes::agents_panel::new_task_with(Vec::new(), window, cx))
-            .on_action(cx.listener(|this, _: &GoToLine, window, cx| {
-                let popups = this.shell_popups.clone();
-                window.defer(cx, move |window, cx| popups.update(cx, |popups, cx| popups.toggle(Popup::GoToLine, window, cx)));
-            }))
-            .on_action(cx.listener(|this, _: &ToggleTerminalDock, window, cx| {
-                this.toggle_terminal_dock(window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &OpenMarkdownPreview, window, cx| {
-                this.open_markdown_preview(window, cx)
-            }))
-            .on_action(|_: &crate::remote::SwitchHost, window, cx| crate::remote::toggle_switcher(window, cx))
-            .on_action(cx.listener(|this, _: &crate::browser_live::ShowBrowser, window, cx| {
-                let root = this.root(cx);
-                crate::browser_live::show_all(&root, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &ResetLayout, window, cx| this.reset_view(window, cx)))
-            .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)))
-            .on_action(cx.listener(|this, _: &ToggleBottomPanel, window, cx| this.toggle_bottom_panel(window, cx)))
-            .on_action(cx.listener(|this, _: &ToggleAgentsPanel, window, cx| this.toggle_agents_panel(window, cx)))
-            .on_action(cx.listener(|this, _: &ToggleStatusBar, _, cx| this.toggle_status_bar(cx)))
-            .on_action(cx.listener(|this, _: &BottomPanelBelow, window, cx| this.set_bottom_right(false, window, cx)))
-            .on_action(cx.listener(|this, _: &BottomPanelRight, window, cx| this.set_bottom_right(true, window, cx)))
-            .on_action(cx.listener(|this, _: &AgentsPanelRight, window, cx| this.set_agents_left(false, window, cx)))
-            .on_action(cx.listener(|this, _: &AgentsPanelLeft, window, cx| this.set_agents_left(true, window, cx)))
-            .on_action(cx.listener(|this, _: &MaximizeBottomPanel, window, cx| this.toggle_bottom_maximized(window, cx)))
-            .on_action(cx.listener(|this, _: &CommitStaged, window, cx| this.commit_staged(window, cx)))
-            .on_action(cx.listener(|this, _: &NewAgent, window, cx| this.new_agent(window, cx)))
-            .on_action(cx.listener(|this, _: &ShowChatHistory, window, cx| this.show_chat_history(window, cx)))
-            .on_action(cx.listener(|this, _: &ShowAgents, window, cx| {
-                let popups = this.shell_popups.clone();
-                window.defer(cx, move |window, cx| popups.update(cx, |popups, cx| popups.toggle(Popup::Agents, window, cx)));
-            }))
-            .on_action(cx.listener(|this, _: &OrchestrationView, window, cx| {
-                this.toggle_view(ViewKind::Orchestration, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &OpenAgentsManager, window, cx| {
-                this.show_agents_manager(window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &EditFlockFlow, window, cx| this.edit_flock_flow(window, cx)))
-            .on_action(cx.listener(|this, _: &crate::github::NewPullRequest, window, cx| this.new_pull_request(window, cx)))
-            .on_action(cx.listener(|this, action: &crate::github::AskFlock, window, cx| {
-                this.address_review(action.number, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &SaveFile, window, cx| {
-                // Reached only when no file pane has focus: save the last active one.
-                if let Some(file) = this.active_file.as_ref().and_then(WeakEntity::upgrade) {
-                    file.update(cx, |file, cx| file.save(window, cx));
-                }
-            }))
-            .on_action(cx.listener(|this, _: &SaveAll, window, cx| {
-                let dirty: Vec<Entity<FilePanel>> = panels_in(this.views.code().dock.read(cx))
-                    .into_iter()
-                    .filter_map(|panel| panel.view().downcast::<FilePanel>().ok())
-                    .filter(|file| file.read(cx).is_dirty())
-                    .collect();
-                for file in dirty {
-                    file.update(cx, |file, cx| file.save(window, cx));
-                }
-            }))
-            .on_action(cx.listener(|this, _: &RevertFile, window, cx| {
-                if let Some(file) = this.active_file.as_ref().and_then(WeakEntity::upgrade) {
-                    file.update(cx, |file, cx| file.revert(window, cx));
-                }
-            }))
-            .on_action(cx.listener(|this, _: &ReloadFromDisk, window, cx| {
-                if let Some(file) = this.active_file.as_ref().and_then(WeakEntity::upgrade) {
-                    file.update(cx, |file, cx| file.reload_from_disk(window, cx));
-                }
-            }))
-            .on_action(cx.listener(|this, _: &CloseFile, window, cx| {
-                if let Some(file) = this.active_file.as_ref().and_then(WeakEntity::upgrade) {
-                    file.update(cx, |file, cx| file.close(window, cx));
-                }
-            }))
-            .on_action(cx.listener(|this, _: &BuildProject, window, cx| this.run_job(Job::Build, window, cx)))
-            .on_action(cx.listener(|this, _: &CheckProject, window, cx| this.run_job(Job::Check, window, cx)))
-            .on_action(cx.listener(|this, _: &TestProject, window, cx| this.run_tests(TestRequest::All, window, cx)))
-            .on_action(cx.listener(|this, _: &RerunFailedTests, window, cx| {
-                this.run_tests(TestRequest::Failed, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &ShowTests, window, cx| this.show_tests(false, window, cx)))
-            .on_action(cx.listener(|this, _: &RunProject, window, cx| this.run_project(window, cx)))
-            .on_action(cx.listener(|this, _: &ShowProfiler, window, cx| {
-                this.toggle_view(ViewKind::Profiler, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &ShowDisassembly, window, cx| {
-                // Its frames show it in the code layout.
-                this.enter_code(window, cx);
-                match this.active_file() {
-                    Some(file) => crate::panes::disasm::show_for_file(&file, window, cx),
-                    None => crate::panes::disasm::open_panes(this, None, window, cx),
-                }
-            }))
-            .on_action(cx.listener(|this, _: &ProfileProject, window, cx| {
-                this.open_profiler(window, cx);
-                crate::panes::profiler::profile_run(this.root(cx), cx);
-            }))
-            .on_action(cx.listener(|this, _: &ProfileTests, window, cx| {
-                this.open_profiler(window, cx);
-                // Go profiles a package: the active file's, else the root's.
-                let root = this.root(cx);
-                let dir = this
-                    .active_file
-                    .as_ref()
-                    .and_then(WeakEntity::upgrade)
-                    .and_then(|file| file.read(cx).path().parent().map(Path::to_path_buf))
-                    .filter(|dir| dir.starts_with(&root))
-                    .unwrap_or_else(|| root.clone());
-                crate::panes::profiler::profile_tests(root, dir, cx);
-            }))
-            .on_action(cx.listener(|this, _: &AttachProfiler, window, cx| {
-                this.open_profiler(window, cx);
-                crate::panes::profiler::pick_process(this.root(cx), cx);
-            }))
-            .on_action(cx.listener(|this, _: &OpenProfile, window, cx| {
-                this.open_profiler(window, cx);
-                let picked = cx.prompt_for_paths(PathPromptOptions {
-                    files: true,
-                    directories: false,
-                    multiple: false,
-                    prompt: Some("Open profile".into()),
-                });
-                cx.spawn(async move |_, cx| {
-                    if let Ok(Ok(Some(paths))) = picked.await
-                        && let Some(path) = paths.into_iter().next()
-                    {
-                        cx.update(|cx| crate::panes::profiler::open_profile(path, cx));
-                    }
-                })
-                .detach();
-            }))
-            .on_action(cx.listener(|_, _: &StopBuild, _, cx| build::stop(cx)))
-            .on_action(cx.listener(|this, _: &ShowProblems, window, cx| this.show_problems(window, cx)))
-            .on_action(cx.listener(|this, _: &NextProblem, window, cx| this.next_problem(true, window, cx)))
-            .on_action(cx.listener(|this, _: &PreviousProblem, window, cx| this.next_problem(false, window, cx))))
+            .when(!self.blank, |el| {
+                el.on_action(cx.listener(|this, _: &NestOverview, window, cx| this.nest_overview(window, cx)))
+                    .on_action(cx.listener(|this, _: &FocusBlock1, window, cx| this.focus_block(0, window, cx)))
+                    .on_action(cx.listener(|this, _: &FocusBlock2, window, cx| this.focus_block(1, window, cx)))
+                    .on_action(cx.listener(|this, _: &FocusBlock3, window, cx| this.focus_block(2, window, cx)))
+                    .on_action(cx.listener(|this, _: &FocusBlock4, window, cx| this.focus_block(3, window, cx)))
+                    .on_action(cx.listener(|this, _: &FocusBlock5, window, cx| this.focus_block(4, window, cx)))
+                    .on_action(cx.listener(|this, _: &FocusBlock6, window, cx| this.focus_block(5, window, cx)))
+                    .on_action(cx.listener(|this, _: &FocusBlock7, window, cx| this.focus_block(6, window, cx)))
+                    .on_action(cx.listener(|this, _: &FocusBlock8, window, cx| this.focus_block(7, window, cx)))
+                    .on_action(cx.listener(|this, _: &FocusBlock9, window, cx| this.focus_block(8, window, cx)))
+                    .on_action(cx.listener(|this, _: &NewTerminal, window, cx| this.new_terminal(window, cx)))
+                    .on_action(cx.listener(|this, _: &SplitRight, window, cx| this.split(Placement::Right, window, cx)))
+                    .on_action(cx.listener(|this, _: &SplitDown, window, cx| this.split(Placement::Bottom, window, cx)))
+                    .on_action(cx.listener(|this, _: &ToggleExplorer, window, cx| this.toggle_explorer(window, cx)))
+                    .on_action(cx.listener(|this, _: &ToggleGitPanel, window, cx| this.toggle_git_panel(window, cx)))
+                    .on_action(cx.listener(|this, _: &ToggleLeftDock, window, cx| this.toggle_side(DockPlacement::Left, window, cx)))
+                    .on_action(cx.listener(|this, _: &ToggleRightDock, window, cx| this.toggle_side(DockPlacement::Right, window, cx)))
+                    .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go(true, window, cx)))
+                    .on_action(cx.listener(|this, _: &GoForward, window, cx| this.go(false, window, cx)))
+                    .on_action(cx.listener(|this, _: &OpenFlowBoard, window, cx| this.toggle_view(ViewKind::Flow, window, cx)))
+                    .on_action(cx.listener(|this, open: &OpenChanges, window, cx| this.open_changes(open.clone(), window, cx)))
+                    .on_action(cx.listener(|this, _: &OpenPullRequests, window, cx| this.show_pull_requests(window, cx)))
+                    .on_action(cx.listener(|this, open: &crate::github::OpenPullRequest, window, cx| {
+                        this.open_pull_request(open.number, open.review, window, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &ShowCodeView, window, cx| this.show_tab(ViewTab::Code, window, cx)))
+                    .on_action(cx.listener(|this, _: &ShowAgentsView, window, cx| this.show_tab(ViewTab::Agents, window, cx)))
+                    .on_action(cx.listener(|this, _: &ShowChangesView, window, cx| this.show_tab(ViewTab::Changes, window, cx)))
+                    .on_action(cx.listener(|this, _: &ShowRunView, window, cx| this.show_tab(ViewTab::Run, window, cx)))
+                    .on_action(cx.listener(|this, _: &JumpToNeedsYou, window, cx| this.jump_to_needs_you(window, cx)))
+                    .on_action(cx.listener(|this, _: &crate::actions::FindInFiles, window, cx| this.search_files_for("", window, cx)))
+                    .on_action(cx.listener(|this, _: &AllowRequest, _, cx| this.answer_request(tasks::Answer::Allow, cx)))
+                    .on_action(cx.listener(|this, _: &DenyRequest, _, cx| this.answer_request(tasks::Answer::Deny, cx)))
+                    .on_action(cx.listener(|this, _: &AlwaysAllowRequest, window, cx| this.always_allow_request(window, cx)))
+                    .on_action(cx.listener(|this, _: &ShowBranches, window, cx| {
+                        let popups = this.shell_popups.clone();
+                        window.defer(cx, move |window, cx| popups.update(cx, |popups, cx| popups.toggle(Popup::Branches, window, cx)));
+                    }))
+                    .on_action(cx.listener(|this, _: &NewBranch, window, cx| {
+                        let popups = this.shell_popups.clone();
+                        window.defer(cx, move |window, cx| popups.update(cx, |popups, cx| popups.new_branch(window, cx)));
+                    }))
+                    .on_action(|_: &NewTask, window, cx| crate::panes::agents_panel::new_task_with(Vec::new(), window, cx))
+                    .on_action(cx.listener(|this, _: &GoToLine, window, cx| {
+                        let popups = this.shell_popups.clone();
+                        window.defer(cx, move |window, cx| popups.update(cx, |popups, cx| popups.toggle(Popup::GoToLine, window, cx)));
+                    }))
+                    .on_action(cx.listener(|this, _: &ToggleTerminalDock, window, cx| this.toggle_terminal_dock(window, cx)))
+                    .on_action(cx.listener(|this, _: &OpenMarkdownPreview, window, cx| this.open_markdown_preview(window, cx)))
+                    .on_action(|_: &crate::remote::SwitchHost, window, cx| crate::remote::toggle_switcher(window, cx))
+                    .on_action(cx.listener(|this, _: &crate::browser_live::ShowBrowser, window, cx| {
+                        let root = this.root(cx);
+                        crate::browser_live::show_all(&root, window, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &ResetLayout, window, cx| this.reset_view(window, cx)))
+                    .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)))
+                    .on_action(cx.listener(|this, _: &ToggleBottomPanel, window, cx| this.toggle_bottom_panel(window, cx)))
+                    .on_action(cx.listener(|this, _: &ToggleAgentsPanel, window, cx| this.toggle_agents_panel(window, cx)))
+                    .on_action(cx.listener(|this, _: &ToggleStatusBar, _, cx| this.toggle_status_bar(cx)))
+                    .on_action(cx.listener(|this, _: &BottomPanelBelow, window, cx| this.set_bottom_right(false, window, cx)))
+                    .on_action(cx.listener(|this, _: &BottomPanelRight, window, cx| this.set_bottom_right(true, window, cx)))
+                    .on_action(cx.listener(|this, _: &AgentsPanelRight, window, cx| this.set_agents_left(false, window, cx)))
+                    .on_action(cx.listener(|this, _: &AgentsPanelLeft, window, cx| this.set_agents_left(true, window, cx)))
+                    .on_action(cx.listener(|this, _: &MaximizeBottomPanel, window, cx| this.toggle_bottom_maximized(window, cx)))
+                    .on_action(cx.listener(|this, _: &CommitStaged, window, cx| this.commit_staged(window, cx)))
+                    .on_action(cx.listener(|this, _: &NewAgent, window, cx| this.new_agent(window, cx)))
+                    .on_action(cx.listener(|this, _: &ShowChatHistory, window, cx| this.show_chat_history(window, cx)))
+                    .on_action(cx.listener(|this, _: &ShowAgents, window, cx| {
+                        let popups = this.shell_popups.clone();
+                        window.defer(cx, move |window, cx| popups.update(cx, |popups, cx| popups.toggle(Popup::Agents, window, cx)));
+                    }))
+                    .on_action(cx.listener(|this, _: &OrchestrationView, window, cx| this.toggle_view(ViewKind::Orchestration, window, cx)))
+                    .on_action(cx.listener(|this, _: &OpenAgentsManager, window, cx| this.show_agents_manager(window, cx)))
+                    .on_action(cx.listener(|this, _: &EditFlockFlow, window, cx| this.edit_flock_flow(window, cx)))
+                    .on_action(cx.listener(|this, _: &crate::github::NewPullRequest, window, cx| this.new_pull_request(window, cx)))
+                    .on_action(
+                        cx.listener(|this, action: &crate::github::AskFlock, window, cx| this.address_review(action.number, window, cx)),
+                    )
+                    .on_action(cx.listener(|this, _: &SaveFile, window, cx| {
+                        // Reached only when no file pane has focus: save the last active one.
+                        if let Some(file) = this.active_file.as_ref().and_then(WeakEntity::upgrade) {
+                            file.update(cx, |file, cx| file.save(window, cx));
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &SaveAll, window, cx| {
+                        let dirty: Vec<Entity<FilePanel>> = panels_in(this.views.code().dock.read(cx))
+                            .into_iter()
+                            .filter_map(|panel| panel.view().downcast::<FilePanel>().ok())
+                            .filter(|file| file.read(cx).is_dirty())
+                            .collect();
+                        for file in dirty {
+                            file.update(cx, |file, cx| file.save(window, cx));
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &RevertFile, window, cx| {
+                        if let Some(file) = this.active_file.as_ref().and_then(WeakEntity::upgrade) {
+                            file.update(cx, |file, cx| file.revert(window, cx));
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &ReloadFromDisk, window, cx| {
+                        if let Some(file) = this.active_file.as_ref().and_then(WeakEntity::upgrade) {
+                            file.update(cx, |file, cx| file.reload_from_disk(window, cx));
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &CloseFile, window, cx| {
+                        if let Some(file) = this.active_file.as_ref().and_then(WeakEntity::upgrade) {
+                            file.update(cx, |file, cx| file.close(window, cx));
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &BuildProject, window, cx| this.run_job(Job::Build, window, cx)))
+                    .on_action(cx.listener(|this, _: &CheckProject, window, cx| this.run_job(Job::Check, window, cx)))
+                    .on_action(cx.listener(|this, _: &TestProject, window, cx| this.run_tests(TestRequest::All, window, cx)))
+                    .on_action(cx.listener(|this, _: &RerunFailedTests, window, cx| this.run_tests(TestRequest::Failed, window, cx)))
+                    .on_action(cx.listener(|this, _: &ShowTests, window, cx| this.show_tests(false, window, cx)))
+                    .on_action(cx.listener(|this, _: &RunProject, window, cx| this.run_project(window, cx)))
+                    .on_action(cx.listener(|this, _: &ShowProfiler, window, cx| this.toggle_view(ViewKind::Profiler, window, cx)))
+                    .on_action(cx.listener(|this, _: &ShowDisassembly, window, cx| {
+                        // Its frames show it in the code layout.
+                        this.enter_code(window, cx);
+                        match this.active_file() {
+                            Some(file) => crate::panes::disasm::show_for_file(&file, window, cx),
+                            None => crate::panes::disasm::open_panes(this, None, window, cx),
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &ProfileProject, window, cx| {
+                        this.open_profiler(window, cx);
+                        crate::panes::profiler::profile_run(this.root(cx), cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &ProfileTests, window, cx| {
+                        this.open_profiler(window, cx);
+                        // Go profiles a package: the active file's, else the root's.
+                        let root = this.root(cx);
+                        let dir = this
+                            .active_file
+                            .as_ref()
+                            .and_then(WeakEntity::upgrade)
+                            .and_then(|file| file.read(cx).path().parent().map(Path::to_path_buf))
+                            .filter(|dir| dir.starts_with(&root))
+                            .unwrap_or_else(|| root.clone());
+                        crate::panes::profiler::profile_tests(root, dir, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &AttachProfiler, window, cx| {
+                        this.open_profiler(window, cx);
+                        crate::panes::profiler::pick_process(this.root(cx), cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &OpenProfile, window, cx| {
+                        this.open_profiler(window, cx);
+                        let picked = cx.prompt_for_paths(PathPromptOptions {
+                            files: true,
+                            directories: false,
+                            multiple: false,
+                            prompt: Some("Open profile".into()),
+                        });
+                        cx.spawn(async move |_, cx| {
+                            if let Ok(Ok(Some(paths))) = picked.await
+                                && let Some(path) = paths.into_iter().next()
+                            {
+                                cx.update(|cx| crate::panes::profiler::open_profile(path, cx));
+                            }
+                        })
+                        .detach();
+                    }))
+                    .on_action(cx.listener(|_, _: &StopBuild, _, cx| build::stop(cx)))
+                    .on_action(cx.listener(|this, _: &ShowProblems, window, cx| this.show_problems(window, cx)))
+                    .on_action(cx.listener(|this, _: &NextProblem, window, cx| this.next_problem(true, window, cx)))
+                    .on_action(cx.listener(|this, _: &PreviousProblem, window, cx| this.next_problem(false, window, cx)))
+            })
             .child(
                 v_flex()
                     .size_full()
@@ -3863,7 +3601,9 @@ impl Render for Workspace {
             .children(crate::pages::agents::needs_you_notice(
                 &self.root(cx),
                 self.views.current() != ViewKind::Agents
-                    && !(self.views.current() == ViewKind::Code && self.agents_panel_in_sight() && crate::panes::agents_panel::lists_tasks(cx)),
+                    && !(self.views.current() == ViewKind::Code
+                        && self.agents_panel_in_sight()
+                        && crate::panes::agents_panel::lists_tasks(cx)),
                 (self.views.current() == ViewKind::Code && self.agents_panel_in_sight())
                     .then(|| crate::panes::agents_panel::shown_task(cx))
                     .flatten()
@@ -3965,23 +3705,13 @@ mod tests {
 
     #[test]
     fn a_program_is_typed_as_its_shell_runs_it() {
-        let gh = |program: &str| RunCommand {
-            program: program.into(),
-            args: vec!["auth".into(), "login".into()],
-            cwd: "/work/app".into(),
-        };
+        let gh = |program: &str| RunCommand { program: program.into(), args: vec!["auth".into(), "login".into()], cwd: "/work/app".into() };
         let line = |shell: &str, program: &str| shell_line(shell, &gh(program), Path::new("/work/app"));
         // `&` is PowerShell's call operator: zsh and bash would start a job with it.
         assert_eq!(line("zsh", "/opt/homebrew/bin/gh"), "/opt/homebrew/bin/gh auth login\r");
         assert_eq!(line("bash", "/Apps/GitHub CLI/gh"), "'/Apps/GitHub CLI/gh' auth login\r");
-        assert_eq!(
-            line("pwsh", r"C:\Program Files\GitHub CLI\gh.exe"),
-            "& 'C:\\Program Files\\GitHub CLI\\gh.exe' auth login\r"
-        );
-        assert_eq!(
-            line("cmd.exe", r"C:\Program Files\GitHub CLI\gh.exe"),
-            "\"C:\\Program Files\\GitHub CLI\\gh.exe\" auth login\r"
-        );
+        assert_eq!(line("pwsh", r"C:\Program Files\GitHub CLI\gh.exe"), "& 'C:\\Program Files\\GitHub CLI\\gh.exe' auth login\r");
+        assert_eq!(line("cmd.exe", r"C:\Program Files\GitHub CLI\gh.exe"), "\"C:\\Program Files\\GitHub CLI\\gh.exe\" auth login\r");
     }
 
     #[test]
@@ -4037,10 +3767,7 @@ mod tests {
     }
 
     fn pane(asks: bool, cx: &mut App) -> (PanelId, Arc<dyn BasePanelView>) {
-        let pane = cx.new(|cx| Pane {
-            focus: cx.focus_handle(),
-            asks,
-        });
+        let pane = cx.new(|cx| Pane { focus: cx.focus_handle(), asks });
         (PanelId::from(pane.entity_id()), panel_handle(pane))
     }
 
@@ -4091,13 +3818,9 @@ mod tests {
             dock_window(cx)
                 .update(cx, |dock, window, cx| {
                     let mut panes = Vec::new();
-                    for placement in [
-                        DockPlacement::Center,
-                        DockPlacement::Center,
-                        DockPlacement::Left,
-                        DockPlacement::Right,
-                        DockPlacement::Bottom,
-                    ] {
+                    for placement in
+                        [DockPlacement::Center, DockPlacement::Center, DockPlacement::Left, DockPlacement::Right, DockPlacement::Bottom]
+                    {
                         let (id, view) = pane(false, cx);
                         dock.add_panel_view(view, placement, None, window, cx);
                         panes.push(id);
@@ -4189,19 +3912,12 @@ mod tests {
         let pane_impl = concat!("impl ", "BasePanel for ");
         let mut panes = Vec::new();
         for (path, text) in &files {
-            let here: Vec<&str> = text
-                .lines()
-                .filter_map(|line| line.trim_start().strip_prefix(pane_impl))
-                .map(|rest| rest.trim_end_matches(" {"))
-                .collect();
+            let here: Vec<&str> =
+                text.lines().filter_map(|line| line.trim_start().strip_prefix(pane_impl)).map(|rest| rest.trim_end_matches(" {")).collect();
             if here.is_empty() {
                 continue;
             }
-            assert!(
-                !text.contains(concat!("fn ", "closable(")),
-                "{} overrides `closable`: every pane must close",
-                path.display()
-            );
+            assert!(!text.contains(concat!("fn ", "closable(")), "{} overrides `closable`: every pane must close", path.display());
             panes.extend(here);
         }
         // The panes of the code view and of the tool views.
@@ -4255,10 +3971,7 @@ mod tests {
                     {"panel_name": "dove.file", "children": [], "info": {"panel": {"path": "/code/shop/src/main.rs"}}}]}]},
             "bottom_dock": {"panel": {"panel_name": "dove.terminal", "children": [], "info": {"panel": {"cwd": "/code/shop"}}},
                 "placement": "bottom", "size": 240.0, "open": true}}"#;
-        assert_eq!(
-            older_layout(old),
-            Some((1, vec![PathBuf::from("/code/shop/src/main.rs"), PathBuf::from("/code/shop/README.md")]))
-        );
+        assert_eq!(older_layout(old), Some((1, vec![PathBuf::from("/code/shop/src/main.rs"), PathBuf::from("/code/shop/README.md")])));
         let current = old.replacen("\"version\": 1", &format!("\"version\": {LAYOUT_VERSION}"), 1);
         assert_eq!(older_layout(&current), None, "this version's layout loads as it is");
         assert_eq!(older_layout("{\"version\": 1"), None);

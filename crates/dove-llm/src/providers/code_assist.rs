@@ -202,7 +202,9 @@ fn stream_endpoint(
         // A thought-only STOP is a complete answer; replaying it would burn
         // another reasoning pass.
         if thought_only {
-            return Err(Attempt::Ended(Ending::Error("Cloud Code Assist API returned a thought-only response without final output".into())));
+            return Err(Attempt::Ended(Ending::Error(
+                "Cloud Code Assist API returned a thought-only response without final output".into(),
+            )));
         }
         if empty_retries >= MAX_EMPTY_RETRIES {
             return Err(Attempt::Ended(Ending::Error("Cloud Code Assist API returned an empty response".into())));
@@ -271,7 +273,8 @@ impl Credentials {
             return Ok(Self { token: auth.token.clone(), project: project.to_owned(), email: None });
         }
         let parsed: Option<Value> = auth.token.trim_start().starts_with('{').then(|| serde_json::from_str(&auth.token).ok()).flatten();
-        let field = |value: &Value, keys: &[&str]| keys.iter().find_map(|key| value[*key].as_str().filter(|s| !s.is_empty()).map(str::to_owned));
+        let field =
+            |value: &Value, keys: &[&str]| keys.iter().find_map(|key| value[*key].as_str().filter(|s| !s.is_empty()).map(str::to_owned));
         match parsed {
             Some(value) => match (field(&value, &["token"]), field(&value, &["projectId", "project_id"])) {
                 (Some(token), Some(project)) => Ok(Self { token, project, email: field(&value, &["email"]) }),
@@ -497,7 +500,12 @@ struct AntigravityEnvelope {
 /// trajectory's turns and never moves backwards; labels repeat the ids in
 /// alphabetical key order. Without session state the ids are ephemeral and
 /// the session id is derived from the first user text.
-fn antigravity_envelope(model: &Model, ctx: &Context, model_enum: Option<&str>, session: Option<&mut AntigravitySession>) -> AntigravityEnvelope {
+fn antigravity_envelope(
+    model: &Model,
+    ctx: &Context,
+    model_enum: Option<&str>,
+    session: Option<&mut AntigravitySession>,
+) -> AntigravityEnvelope {
     let context_steps = ctx.messages.len().max(1);
     let (agent_id, trajectory_id, session_id, step, request_index, last_execution) = match session {
         Some(state) => {
@@ -577,12 +585,51 @@ fn random_session_id() -> String {
 
 /// Keywords Google's schema type has no field for.
 const UNSUPPORTED_SCHEMA_FIELDS: &[&str] = &[
-    "$schema", "$id", "$anchor", "$ref", "$defs", "$dynamicRef", "$dynamicAnchor", "examples", "prefixItems",
-    "unevaluatedProperties", "unevaluatedItems", "patternProperties", "additionalProperties", "propertyNames", "minItems",
-    "maxItems", "uniqueItems", "contains", "minContains", "maxContains", "additionalItems", "minLength", "maxLength", "minimum",
-    "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "pattern", "format", "contentEncoding", "contentMediaType",
-    "contentSchema", "dependencies", "dependentSchemas", "dependentRequired", "x-mcp-header", "deprecated", "readOnly",
-    "writeOnly", "$comment", "definitions", "nullable", "default", "title",
+    "$schema",
+    "$id",
+    "$anchor",
+    "$ref",
+    "$defs",
+    "$dynamicRef",
+    "$dynamicAnchor",
+    "examples",
+    "prefixItems",
+    "unevaluatedProperties",
+    "unevaluatedItems",
+    "patternProperties",
+    "additionalProperties",
+    "propertyNames",
+    "minItems",
+    "maxItems",
+    "uniqueItems",
+    "contains",
+    "minContains",
+    "maxContains",
+    "additionalItems",
+    "minLength",
+    "maxLength",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+    "pattern",
+    "format",
+    "contentEncoding",
+    "contentMediaType",
+    "contentSchema",
+    "dependencies",
+    "dependentSchemas",
+    "dependentRequired",
+    "x-mcp-header",
+    "deprecated",
+    "readOnly",
+    "writeOnly",
+    "$comment",
+    "definitions",
+    "nullable",
+    "default",
+    "title",
 ];
 
 /// A tool schema reduced to what Cloud Code Assist's `parameters` accepts
@@ -611,12 +658,8 @@ pub(crate) fn cca_schema(schema: &Value) -> Value {
                 out.insert("type".into(), scalar);
             }
             "properties" => {
-                let properties: Map<String, Value> = value
-                    .as_object()
-                    .into_iter()
-                    .flatten()
-                    .map(|(name, property)| (name.clone(), cca_schema(property)))
-                    .collect();
+                let properties: Map<String, Value> =
+                    value.as_object().into_iter().flatten().map(|(name, property)| (name.clone(), cca_schema(property))).collect();
                 out.insert("properties".into(), Value::Object(properties));
             }
             "items" => {
@@ -627,13 +670,8 @@ pub(crate) fn cca_schema(schema: &Value) -> Value {
                 out.insert("items".into(), items);
             }
             "anyOf" | "oneOf" => {
-                let branches: Vec<Value> = value
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|branch| branch["type"] != "null")
-                    .map(cca_schema)
-                    .collect();
+                let branches: Vec<Value> =
+                    value.as_array().into_iter().flatten().filter(|branch| branch["type"] != "null").map(cca_schema).collect();
                 match branches.len() {
                     0 => {}
                     1 => merge_into(&mut out, &branches[0]),
@@ -715,7 +753,13 @@ mod tests {
     use crate::types::{AssistantMessage, Effort, ThinkingMode, ThinkingSpec, ToolResultMessage, ToolSpec};
 
     fn oauth(token: &str, project: &str) -> ResolvedAuth {
-        ResolvedAuth { kind: AuthKind::OAuth, token: token.into(), project_id: Some(project.into()), credential_id: Some(7), ..Default::default() }
+        ResolvedAuth {
+            kind: AuthKind::OAuth,
+            token: token.into(),
+            project_id: Some(project.into()),
+            credential_id: Some(7),
+            ..Default::default()
+        }
     }
 
     fn cca_model(provider: &str, id: &str, base: &str) -> Model {
@@ -789,7 +833,8 @@ mod tests {
     #[test]
     fn antigravity_envelope_session_state_tools_and_failover() {
         // The first host is down; the second answers.
-        let (down, _down_requests) = serve(vec![(503, "application/json", br#"{"error":{"code":503,"message":"unavailable"}}"#.to_vec()); 2]);
+        let (down, _down_requests) =
+            serve(vec![(503, "application/json", br#"{"error":{"code":503,"message":"unavailable"}}"#.to_vec()); 2]);
         let (up, requests) = serve(vec![sse(STREAM), sse(STREAM)]);
         let provider = CodeAssistProvider::default();
         // Endpoint failover is exercised directly; a custom base URL pins one host.
@@ -942,10 +987,13 @@ mod tests {
 
         let mut no_project = oauth("t", "p");
         no_project.project_id = None;
-        let (_, message) = collect(&CodeAssistProvider::default(), &model("http://127.0.0.1:9"), &ctx, &StreamOptions::default(), &no_project);
+        let (_, message) =
+            collect(&CodeAssistProvider::default(), &model("http://127.0.0.1:9"), &ctx, &StreamOptions::default(), &no_project);
         assert!(message.error_message.unwrap().contains("Missing projectId"));
         // A structured key carries the project itself.
-        let (base, requests) = serve(vec![sse("data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}}\n\n")]);
+        let (base, requests) = serve(vec![sse(
+            "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}}\n\n",
+        )]);
         let structured = ResolvedAuth { kind: AuthKind::ApiKey, token: r#"{"token":"tk","projectId":"pj"}"#.into(), ..Default::default() };
         let (_, message) = collect(&CodeAssistProvider::default(), &model(&base), &ctx, &StreamOptions::default(), &structured);
         assert_eq!(message.stop_reason, StopReason::Stop);

@@ -3,10 +3,7 @@
 //! locals, and what the agent did in it (breakpoints hit, steps,
 //! evaluations).
 
-use std::{
-    path::Path,
-    time::Instant,
-};
+use std::{path::Path, time::Instant};
 
 use dove_agent_model::{DebugCard, DebugState, Frame, Local, Place, SourceLine};
 use dove_dap::{Session, protocol::StackFrame};
@@ -85,9 +82,9 @@ impl Tracker {
 /// the configuration.
 fn program_name(target: &Target) -> String {
     match target {
-        Target::Program { program, .. } => program
-            .file_name()
-            .map_or_else(|| program.display().to_string(), |name| name.to_string_lossy().into_owned()),
+        Target::Program { program, .. } => {
+            program.file_name().map_or_else(|| program.display().to_string(), |name| name.to_string_lossy().into_owned())
+        }
         Target::Attach(pid) => format!("pid {pid}"),
         Target::Config(name) => name.clone(),
         Target::Default => "the Run target".to_owned(),

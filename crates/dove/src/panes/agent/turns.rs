@@ -110,11 +110,7 @@ pub(crate) fn turns(shapes: &[Shape]) -> Vec<Turn> {
     let mut turns: Vec<Turn> = Vec::new();
     for (ix, shape) in shapes.iter().enumerate() {
         if *shape == Shape::User || turns.is_empty() {
-            turns.push(Turn {
-                user: (*shape == Shape::User).then_some(ix),
-                range: ix..ix,
-                parts: Vec::new(),
-            });
+            turns.push(Turn { user: (*shape == Shape::User).then_some(ix), range: ix..ix, parts: Vec::new() });
         }
         let turn = turns.last_mut().expect("pushed above");
         turn.range.end = ix + 1;
@@ -148,18 +144,8 @@ mod tests {
 
     #[test]
     fn items_split_into_turns_and_parts() {
-        let shapes = [
-            Notice,
-            User,
-            Thinking,
-            Tool(ToolKind::Read),
-            Tool(ToolKind::Read),
-            Assistant,
-            Tool(ToolKind::Edit),
-            Image,
-            User,
-            Assistant,
-        ];
+        let shapes =
+            [Notice, User, Thinking, Tool(ToolKind::Read), Tool(ToolKind::Read), Assistant, Tool(ToolKind::Edit), Image, User, Assistant];
         let turns = turns(&shapes);
         assert_eq!(
             turns,
@@ -183,18 +169,11 @@ mod tests {
     }
 
     fn user(text: &str) -> Item {
-        Item::User {
-            id: "u".into(),
-            text: text.into(),
-            attachments: Vec::new(),
-        }
+        Item::User { id: "u".into(), text: text.into(), attachments: Vec::new() }
     }
 
     fn assistant(text: &str) -> Item {
-        Item::Assistant {
-            id: "a".into(),
-            text: text.into(),
-        }
+        Item::Assistant { id: "a".into(), text: text.into() }
     }
 
     fn tool(kind: ToolKind) -> Item {
@@ -225,20 +204,14 @@ mod tests {
         let shapes: Vec<Shape> = items.iter().map(shape).collect();
         let turns = turns(&shapes);
         assert_eq!(turns.len(), 1);
-        assert_eq!(
-            turns[0].parts,
-            vec![Part::User(0), Part::Prose(1), Part::Work(2..4), Part::Prose(4)]
-        );
+        assert_eq!(turns[0].parts, vec![Part::User(0), Part::Prose(1), Part::Work(2..4), Part::Prose(4)]);
     }
 
     #[test]
     fn briefings_and_blank_answers_stay_inside_the_turns_work() {
         let items = [
             user("make it configurable"),
-            Item::Thinking {
-                id: "th".into(),
-                text: "plan".into(),
-            },
+            Item::Thinking { id: "th".into(), text: "plan".into() },
             assistant("The diagram:\n```mermaid\ngraph TD\n```\n"),
             tool(ToolKind::Task),
             assistant("\n\n"),
@@ -251,10 +224,7 @@ mod tests {
         assert_eq!(shapes[5], Injected);
         let turns = turns(&shapes);
         assert_eq!(turns.len(), 1, "a briefing is no new turn");
-        assert_eq!(
-            turns[0].parts,
-            vec![Part::User(0), Part::Work(1..2), Part::Prose(2), Part::Work(3..7), Part::Prose(7)]
-        );
+        assert_eq!(turns[0].parts, vec![Part::User(0), Part::Work(1..2), Part::Prose(2), Part::Work(3..7), Part::Prose(7)]);
     }
 
     #[test]
@@ -282,9 +252,6 @@ mod tests {
         ];
         let shapes = shapes(&items);
         assert_eq!(shapes[2..], [Card, Covered, Tool(ToolKind::Read), Tool(ToolKind::Edit)]);
-        assert_eq!(
-            turns(&shapes)[0].parts,
-            vec![Part::User(0), Part::Work(1..2), Part::Card(2), Part::Work(4..6)]
-        );
+        assert_eq!(turns(&shapes)[0].parts, vec![Part::User(0), Part::Work(1..2), Part::Card(2), Part::Work(4..6)]);
     }
 }

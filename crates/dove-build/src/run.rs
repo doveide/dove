@@ -68,10 +68,7 @@ pub fn spawn(plan: Plan) -> BuildHandle {
     let (sender, events) = smol::channel::unbounded();
     let control = Arc::new(Control::default());
     let thread_control = control.clone();
-    thread::Builder::new()
-        .name("dove-build".into())
-        .spawn(move || run(plan, &sender, &thread_control))
-        .expect("spawning the build thread");
+    thread::Builder::new().name("dove-build".into()).spawn(move || run(plan, &sender, &thread_control)).expect("spawning the build thread");
     BuildHandle { events, control }
 }
 
@@ -80,9 +77,7 @@ fn run(plan: Plan, sender: &Sender<BuildEvent>, control: &Control) {
     let send = |event| {
         let _ = sender.send_blocking(event);
     };
-    send(BuildEvent::Started {
-        command: plan.command.clone(),
-    });
+    send(BuildEvent::Started { command: plan.command.clone() });
     let several = plan.steps.len() > 1;
     let mut success = true;
     for step in &plan.steps {
@@ -106,10 +101,7 @@ fn run(plan: Plan, sender: &Sender<BuildEvent>, control: &Control) {
             }
         }
     }
-    send(BuildEvent::Finished {
-        success: success && !control.stopped.load(Ordering::SeqCst),
-        duration: started.elapsed(),
-    });
+    send(BuildEvent::Finished { success: success && !control.stopped.load(Ordering::SeqCst), duration: started.elapsed() });
 }
 
 /// Run one step to the end; whether it succeeded.
@@ -132,10 +124,8 @@ fn run_step(step: &Step, sender: &Sender<BuildEvent>, control: &Control) -> std:
     }
 
     let (lines, received) = mpsc::channel::<String>();
-    let readers = [
-        child.stdout.take().map(|out| read_lines(out, lines.clone())),
-        child.stderr.take().map(|err| read_lines(err, lines.clone())),
-    ];
+    let readers =
+        [child.stdout.take().map(|out| read_lines(out, lines.clone())), child.stderr.take().map(|err| read_lines(err, lines.clone()))];
     drop(lines);
 
     let mut parser = Parser::new(step.tool, &step.cwd);
@@ -200,11 +190,7 @@ pub fn read_lines(pipe: impl Read + Send + 'static, lines: mpsc::Sender<String>)
                 buffer.pop();
             }
             let start = buffer.iter().rposition(|&b| b == b'\r').map_or(0, |at| at + 1);
-            let bar = buffer[..start]
-                .split(|&b| b == b'\r')
-                .rev()
-                .map(String::from_utf8_lossy)
-                .find(|segment| is_cargo_progress(segment));
+            let bar = buffer[..start].split(|&b| b == b'\r').rev().map(String::from_utf8_lossy).find(|segment| is_cargo_progress(segment));
             if let Some(bar) = bar
                 && lines.send(bar.trim_end().to_owned()).is_err()
             {
@@ -285,11 +271,7 @@ mod tests {
 
     #[test]
     fn a_failing_step_stops_the_plan() {
-        let handle = spawn(Plan {
-            job: Job::Build,
-            steps: vec![shell("exit 3"), shell("echo never")],
-            command: "build".into(),
-        });
+        let handle = spawn(Plan { job: Job::Build, steps: vec![shell("exit 3"), shell("echo never")], command: "build".into() });
         let events = collect(&handle);
         assert!(!events.iter().any(|e| matches!(e, BuildEvent::Line(line) if line == "never")));
         assert!(matches!(events.last(), Some(BuildEvent::Finished { success: false, .. })));
@@ -298,11 +280,7 @@ mod tests {
     #[test]
     fn stop_kills_the_step() {
         let script = if cfg!(windows) { "ping -n 30 127.0.0.1" } else { "sleep 30" };
-        let handle = spawn(Plan {
-            job: Job::Build,
-            steps: vec![shell(script)],
-            command: "build".into(),
-        });
+        let handle = spawn(Plan { job: Job::Build, steps: vec![shell(script)], command: "build".into() });
         thread::sleep(Duration::from_millis(300));
         handle.stop();
         let started = Instant::now();
@@ -315,11 +293,7 @@ mod tests {
     fn a_missing_program_is_reported() {
         let mut step = shell("");
         step.program = "dove-build-no-such-program".into();
-        let handle = spawn(Plan {
-            job: Job::Build,
-            steps: vec![step],
-            command: "x".into(),
-        });
+        let handle = spawn(Plan { job: Job::Build, steps: vec![step], command: "x".into() });
         let events = collect(&handle);
         assert!(events.iter().any(|e| matches!(e, BuildEvent::Line(line) if line.starts_with("error: could not start"))));
         assert!(matches!(events.last(), Some(BuildEvent::Finished { success: false, .. })));

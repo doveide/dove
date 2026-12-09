@@ -142,7 +142,12 @@ pub(super) fn agent_sources(root: &Path, cx: &mut App) -> Vec<AgentSource> {
         };
         // Comments on everyone's change keep it in the menu.
         let team = handed_out || !workers.is_empty() || review::has_threads(&review::agent_store(&session, &Who::Everyone, cx), cx);
-        sources.extend(offered(&lead, lead_edits, &workers, team).into_iter().map(|(who, label, edits)| AgentSource { session: session.clone(), who, label: label.into(), edits }));
+        sources.extend(offered(&lead, lead_edits, &workers, team).into_iter().map(|(who, label, edits)| AgentSource {
+            session: session.clone(),
+            who,
+            label: label.into(),
+            edits,
+        }));
     }
     sources
 }
@@ -183,9 +188,15 @@ mod tests {
     fn a_session_with_workers_offers_everyones_and_each_ones() {
         let worker: Arc<str> = "Server".into();
         let workers = [(worker.clone(), 2)];
-        assert_eq!(names(&offered("Flock", 3, &workers, true)), [(&Who::Everyone, "Flock and its workers", 5), (&Who::Lead, "Flock", 3), (&Who::Worker(worker.clone()), "Server", 2)]);
+        assert_eq!(
+            names(&offered("Flock", 3, &workers, true)),
+            [(&Who::Everyone, "Flock and its workers", 5), (&Who::Lead, "Flock", 3), (&Who::Worker(worker.clone()), "Server", 2)]
+        );
         // A lead that edited nothing has no change of its own.
-        assert_eq!(names(&offered("Flock", 0, &workers, true)), [(&Who::Everyone, "Flock and its workers", 2), (&Who::Worker(worker), "Server", 2)]);
+        assert_eq!(
+            names(&offered("Flock", 0, &workers, true)),
+            [(&Who::Everyone, "Flock and its workers", 2), (&Who::Worker(worker), "Server", 2)]
+        );
     }
 
     /// What is offered does not wait for a worker's first edit, and is the

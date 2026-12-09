@@ -11,14 +11,19 @@ pub enum System {
     Cargo,
     /// A CMake project, with the build folder it was configured into (none
     /// yet: it is configured into `build/` first).
-    CMake { build_dir: Option<PathBuf> },
+    CMake {
+        build_dir: Option<PathBuf>,
+    },
     /// A hand-written `build.ninja`.
     Ninja,
     Make,
     Go,
     /// A `package.json` with scripts, run with the package manager whose
     /// lockfile is there.
-    Node { manager: &'static str, scripts: Vec<String> },
+    Node {
+        manager: &'static str,
+        scripts: Vec<String>,
+    },
 }
 
 /// What to do.
@@ -80,9 +85,7 @@ pub fn detect(root: &Path) -> Option<Project> {
     let system = if has("Cargo.toml") {
         System::Cargo
     } else if has("CMakeLists.txt") {
-        System::CMake {
-            build_dir: cmake_build_dir(root),
-        }
+        System::CMake { build_dir: cmake_build_dir(root) }
     } else if has("build.ninja") {
         System::Ninja
     } else if has("Makefile") || has("makefile") || has("GNUmakefile") {
@@ -94,17 +97,11 @@ pub fn detect(root: &Path) -> Option<Project> {
         if scripts.is_empty() {
             return None;
         }
-        System::Node {
-            manager: node_manager(root),
-            scripts,
-        }
+        System::Node { manager: node_manager(root), scripts }
     } else {
         return None;
     };
-    Some(Project {
-        root: root.to_path_buf(),
-        system,
-    })
+    Some(Project { root: root.to_path_buf(), system })
 }
 
 /// A folder CMake already configured: `build/`, `build/<config>/`,
@@ -127,11 +124,7 @@ pub(crate) fn cmake_build_dirs(root: &Path) -> Vec<PathBuf> {
         let Ok(entries) = std::fs::read_dir(root.join(parent)) else {
             continue;
         };
-        let mut dirs: Vec<PathBuf> = entries
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|dir| configured(dir))
-            .collect();
+        let mut dirs: Vec<PathBuf> = entries.filter_map(Result::ok).map(|entry| entry.path()).filter(|dir| configured(dir)).collect();
         // `debug` before `release`, then by name, so the choice is stable.
         dirs.sort_by_key(|dir| {
             let name = dir.file_name().map(|name| name.to_string_lossy().to_ascii_lowercase());
@@ -153,9 +146,8 @@ pub(crate) fn cmake_cache_value<'a>(cache: &'a str, name: &str) -> Option<&'a st
 /// Whether a `CMakeCache.txt` is of a multi-config generator (Visual
 /// Studio, Xcode, Ninja Multi-Config), which needs `--config`.
 pub(crate) fn cmake_multi_config(cache: &str) -> bool {
-    cmake_cache_value(cache, "CMAKE_GENERATOR").is_some_and(|generator| {
-        generator.starts_with("Visual Studio") || generator == "Xcode" || generator == "Ninja Multi-Config"
-    })
+    cmake_cache_value(cache, "CMAKE_GENERATOR")
+        .is_some_and(|generator| generator.starts_with("Visual Studio") || generator == "Xcode" || generator == "Ninja Multi-Config")
 }
 
 fn package_scripts(manifest: &Path) -> Vec<String> {
@@ -165,11 +157,7 @@ fn package_scripts(manifest: &Path) -> Vec<String> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
         return Vec::new();
     };
-    value
-        .get("scripts")
-        .and_then(|scripts| scripts.as_object())
-        .map(|scripts| scripts.keys().cloned().collect())
-        .unwrap_or_default()
+    value.get("scripts").and_then(|scripts| scripts.as_object()).map(|scripts| scripts.keys().cloned().collect()).unwrap_or_default()
 }
 
 fn node_manager(root: &Path) -> &'static str {
@@ -194,8 +182,7 @@ fn has_target(file: &Path, target: &str) -> bool {
         // make: `test:` or `test: deps`; ninja: `build test: phony …`.
         let line = line.trim_end();
         let line = line.strip_prefix("build ").unwrap_or(line);
-        line.strip_prefix(target)
-            .is_some_and(|rest| rest.starts_with(':') && !rest.starts_with(":="))
+        line.strip_prefix(target).is_some_and(|rest| rest.starts_with(':') && !rest.starts_with(":="))
     })
 }
 
@@ -208,18 +195,12 @@ fn makefile(root: &Path) -> PathBuf {
 }
 
 fn jobs() -> String {
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .to_string()
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).to_string()
 }
 
 /// The first of `names` found, or why none was.
 fn find_program(names: &[&str]) -> Result<PathBuf, String> {
-    names
-        .iter()
-        .find_map(|name| dove_os::paths::find_program(name))
-        .ok_or_else(|| format!("{} was not found on PATH", names[0]))
+    names.iter().find_map(|name| dove_os::paths::find_program(name)).ok_or_else(|| format!("{} was not found on PATH", names[0]))
 }
 
 fn step(program: PathBuf, display_program: &str, args: &[&str], cwd: &Path, tool: Tool) -> Step {
@@ -227,10 +208,7 @@ fn step(program: PathBuf, display_program: &str, args: &[&str], cwd: &Path, tool
         program,
         args: args.iter().map(|arg| (*arg).to_owned()).collect(),
         cwd: cwd.to_path_buf(),
-        display: std::iter::once(display_program)
-            .chain(args.iter().copied())
-            .collect::<Vec<_>>()
-            .join(" "),
+        display: std::iter::once(display_program).chain(args.iter().copied()).collect::<Vec<_>>().join(" "),
         tool,
         env: Vec::new(),
     }
@@ -248,10 +226,7 @@ fn cargo_progress(step: &mut Step) {
 
 /// A path relative to `root` for a command line, with `/` separators.
 pub(crate) fn relative(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
+    path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/")
 }
 
 impl Project {
@@ -320,9 +295,7 @@ impl Project {
                 let dir = relative(root, &build_dir);
                 let jobs = jobs();
                 let multi_config = multi_config(&build_dir);
-                let config_name = config
-                    .filter(|config| config.multi_config)
-                    .map_or("Debug", |config| config.name.as_str());
+                let config_name = config.filter(|config| config.multi_config).map_or("Debug", |config| config.name.as_str());
                 let mut args = vec!["--build", dir.as_str(), "-j", jobs.as_str()];
                 if multi_config {
                     args.extend(["--config", config_name]);
@@ -432,9 +405,9 @@ impl Project {
                 let check = ["typecheck", "check", "lint", "tsc"].into_iter().find(|name| scripts.iter().any(|script| script == name));
                 // npm runs `prebuild`/`postbuild` around `build` itself.
                 let hook = |script: &str| {
-                    ["pre", "post"].into_iter().any(|prefix| {
-                        script.strip_prefix(prefix).is_some_and(|rest| scripts.iter().any(|other| other == rest))
-                    })
+                    ["pre", "post"]
+                        .into_iter()
+                        .any(|prefix| script.strip_prefix(prefix).is_some_and(|rest| scripts.iter().any(|other| other == rest)))
                 };
                 for script in scripts {
                     let taken = script == "build" || script == "test" || Some(script.as_str()) == check;
@@ -529,20 +502,12 @@ mod tests {
             "cmake",
             &[("CMakeLists.txt", "project(k)\n"), ("build/debug/CMakeCache.txt", "CMAKE_GENERATOR:INTERNAL=Ninja\n")],
         );
-        assert_eq!(
-            detect(&root).map(|p| p.system),
-            Some(System::CMake {
-                build_dir: Some(root.join("build").join("debug"))
-            })
-        );
+        assert_eq!(detect(&root).map(|p| p.system), Some(System::CMake { build_dir: Some(root.join("build").join("debug")) }));
 
         let root = temp_project("go", &[("go.mod", "module example.com/k\n")]);
         assert_eq!(detect(&root).map(|p| p.system), Some(System::Go));
 
-        let root = temp_project(
-            "node",
-            &[("package.json", r#"{"scripts":{"build":"tsc","test":"vitest"}}"#), ("pnpm-lock.yaml", "")],
-        );
+        let root = temp_project("node", &[("package.json", r#"{"scripts":{"build":"tsc","test":"vitest"}}"#), ("pnpm-lock.yaml", "")]);
         match detect(&root).map(|p| p.system) {
             Some(System::Node { manager, scripts }) => {
                 assert_eq!(manager, "pnpm");
@@ -571,10 +536,16 @@ mod tests {
     fn more_tasks_are_what_the_project_has() {
         let root = temp_project(
             "bench",
-            &[("Cargo.toml", "[workspace]\n"), ("crates/a/Cargo.toml", "[package]\nname = \"a\"\n"), ("crates/a/benches/tree.rs", ""), ("crates/a/benches/notes.md", "")],
+            &[
+                ("Cargo.toml", "[workspace]\n"),
+                ("crates/a/Cargo.toml", "[package]\nname = \"a\"\n"),
+                ("crates/a/benches/tree.rs", ""),
+                ("crates/a/benches/notes.md", ""),
+            ],
         );
         assert_eq!(benchmarks(&root), [Some("tree".to_owned())]);
-        let root = temp_project("declared-bench", &[("Cargo.toml", "[package]\nname = \"x\"\n\n[[bench]]\nname = \"b\"\npath = \"perf/b.rs\"\n")]);
+        let root =
+            temp_project("declared-bench", &[("Cargo.toml", "[package]\nname = \"x\"\n\n[[bench]]\nname = \"b\"\npath = \"perf/b.rs\"\n")]);
         assert_eq!(benchmarks(&root), [None]);
         let root = temp_project("no-bench", &[("Cargo.toml", "[package]\nname = \"x\"\n")]);
         assert!(benchmarks(&root).is_empty());

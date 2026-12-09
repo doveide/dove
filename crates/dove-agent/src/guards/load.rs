@@ -198,11 +198,7 @@ pub fn catalog(cwd: &Path, agent_dir: &Path) -> Catalog {
             name: pack.name.into(),
             description: pack.description.into(),
             enabled: settings.pack_on(pack.id),
-            guards: guards
-                .iter()
-                .filter(|guard| guard.source.pack.as_deref() == Some(pack.id))
-                .map(|guard| guard.id.clone())
-                .collect(),
+            guards: guards.iter().filter(|guard| guard.source.pack.as_deref() == Some(pack.id)).map(|guard| guard.id.clone()).collect(),
         })
         .collect();
     Catalog { enabled: settings.enabled, learn: settings.learn, guards, packs, problems }
@@ -213,8 +209,7 @@ fn discover(cwd: &Path, agent_dir: &Path) -> (Vec<Guard>, Vec<GuardProblem>) {
     let mut guards = builtin_guards();
     let mut problems = Vec::new();
     let mut seen: HashMap<GuardId, Option<PathBuf>> = guards.iter().map(|guard| (guard.id.clone(), None)).collect();
-    let mut dirs: Vec<(PathBuf, GuardOrigin)> =
-        project_dirs(cwd).into_iter().map(|dir| (dir, GuardOrigin::Project)).collect();
+    let mut dirs: Vec<(PathBuf, GuardOrigin)> = project_dirs(cwd).into_iter().map(|dir| (dir, GuardOrigin::Project)).collect();
     dirs.push((personal_dir(agent_dir), GuardOrigin::Personal));
     for (dir, origin) in dirs {
         let Ok(entries) = fs::read_dir(&dir) else { continue };
@@ -231,7 +226,7 @@ fn discover(cwd: &Path, agent_dir: &Path) -> (Vec<Guard>, Vec<GuardProblem>) {
                 Err(error) => {
                     problems.push(problem(Some(path.clone()), Some(&id), format!("can't read it: {error}")));
                     continue;
-                },
+                }
             };
             let source = GuardSource { origin, pack: None, path: Some(path.clone()) };
             match parse_guard(&id, &text, source) {
@@ -247,7 +242,7 @@ fn discover(cwd: &Path, agent_dir: &Path) -> (Vec<Guard>, Vec<GuardProblem>) {
                     }
                     seen.insert(guard.id.clone(), Some(path));
                     guards.push(guard);
-                },
+                }
                 Err(error) => problems.push(problem(Some(path), Some(&id), error)),
             }
         }
@@ -308,7 +303,7 @@ pub fn flow_guards(refs: &[GuardRef], catalog: &Catalog) -> (Vec<Guard>, Vec<Gua
                     Ok(guard) => guards.push(guard),
                     Err(error) => problems.push(problem(None, Some(name), error)),
                 }
-            },
+            }
         }
     }
     (guards, problems)
@@ -387,9 +382,7 @@ fn update_guards(agent_dir: &Path, change: impl FnOnce(&mut Map<String, Value>))
 /// Write guard `id` to `dir/<id>.md` (a project or personal guards folder)
 /// once `text` parses and its conditions compile; returns the path.
 pub fn save_guard(dir: &Path, id: &str, text: &str) -> anyhow::Result<PathBuf> {
-    let valid = !id.is_empty()
-        && id.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
-        && !id.starts_with('.');
+    let valid = !id.is_empty() && id.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.')) && !id.starts_with('.');
     if !valid {
         bail!("a guard id is letters, digits, `-`, `_` and `.`: `{id}` isn't");
     }

@@ -35,20 +35,22 @@ use dove_llm::{AbortSignal, Effort, Json, Model, Usage};
 use super::{
     AgentDef, DEFAULT_AGENT, Started, SubagentSpawner, TaskResult, TaskSpec,
     bus::{End, Member, Revive, SavedAgent},
-    isolation::{Isolation, Merged, MergeMode, PathMap},
+    isolation::{Isolation, MergeMode, Merged, PathMap},
     policy,
     watch::Watch,
 };
 use crate::{
-    agent_loop::{
-        Agent, ChildOutcome, ChildSetup, Emit, Inbox, auto_effort::AutoEffort, clamp_effort, effort_name, model_id, resuming,
-    },
+    agent_loop::{Agent, ChildOutcome, ChildSetup, Emit, Inbox, auto_effort::AutoEffort, clamp_effort, effort_name, model_id, resuming},
     approval::ApprovalPolicy,
     flow::{Compiled, FlowRun, McpAllow, NodePath, run::CopyRun},
     roles::split_effort,
     runtime::Shared,
     session::Entry,
-    tools::{EditStore, Hosted, Scratch, Tool, task::{is_read_only, result_envelope, roster_agent}, yield_::YieldTool},
+    tools::{
+        EditStore, Hosted, Scratch, Tool,
+        task::{is_read_only, result_envelope, roster_agent},
+        yield_::YieldTool,
+    },
 };
 
 /// How many agents of one `task` call run at once outside a flow run (a
@@ -173,9 +175,7 @@ impl Registry {
     /// `reason` being its result. False when no such agent runs.
     pub fn stop_turn(&self, id: &str, reason: String) -> bool {
         let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        running
-            .get(id)
-            .is_some_and(|inbox| inbox.send(Inbox::Ui(Command::StopWorker { name: id.into(), reason })).is_ok())
+        running.get(id).is_some_and(|inbox| inbox.send(Inbox::Ui(Command::StopWorker { name: id.into(), reason })).is_ok())
     }
 
     /// A resumed session's earlier agents, as the bus saved them, listed
@@ -214,7 +214,16 @@ impl Registry {
 
     /// Register `name` (made unique), running definition `agent` (a copy of
     /// flow node `node`), under `parent`, and publish.
-    fn add(&self, name: &str, agent: &str, task: &str, role: Option<&str>, model: Option<&Model>, parent: Option<&Arc<str>>, node: Option<&NodePath>) -> Arc<str> {
+    fn add(
+        &self,
+        name: &str,
+        agent: &str,
+        task: &str,
+        role: Option<&str>,
+        model: Option<&Model>,
+        parent: Option<&Arc<str>>,
+        node: Option<&NodePath>,
+    ) -> Arc<str> {
         let mut list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
         let mut id = name.to_owned();
         let mut n = 2;
@@ -244,7 +253,16 @@ impl Registry {
 
     /// An earlier agent of the session (finished or stopped) comes back
     /// under its name (listed again if this session hadn't listed it yet).
-    fn revive(&self, name: &str, agent: &str, task: &str, role: Option<&str>, model: Option<&Model>, parent: Option<&Arc<str>>, node: Option<&NodePath>) -> Arc<str> {
+    fn revive(
+        &self,
+        name: &str,
+        agent: &str,
+        task: &str,
+        role: Option<&str>,
+        model: Option<&Model>,
+        parent: Option<&Arc<str>>,
+        node: Option<&NodePath>,
+    ) -> Arc<str> {
         let mut list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(known) = list.iter_mut().find(|known| *known.id == *name) else {
             drop(list);
@@ -559,9 +577,8 @@ impl SubagentSpawner for Spawner {
             let mut calls = self.calls.lock();
             let Some(entry) = calls.get_mut(call) else { return adopted };
             let early = std::mem::take(&mut entry.early);
-            let (kept, dropped): (Vec<Early>, Vec<Early>) = early
-                .into_iter()
-                .partition(|early| entry.context == context && tasks.get(early.index) == Some(&early.spec));
+            let (kept, dropped): (Vec<Early>, Vec<Early>) =
+                early.into_iter().partition(|early| entry.context == context && tasks.get(early.index) == Some(&early.spec));
             let mut seats = Vec::new();
             for early in kept {
                 entry.editing += usize::from(early.edits);
@@ -674,11 +691,7 @@ impl Spawner {
             }
             agent.abort.abort();
         }
-        let used: Vec<Usage> = agents
-            .into_iter()
-            .filter_map(|agent| agent.thread?.join().ok())
-            .map(|result| result.usage)
-            .collect();
+        let used: Vec<Usage> = agents.into_iter().filter_map(|agent| agent.thread?.join().ok()).map(|result| result.usage).collect();
         self.calls.dropped.lock().unwrap_or_else(PoisonError::into_inner).extend(used);
     }
 
@@ -727,7 +740,7 @@ impl Spawner {
                             match saved.spec.as_deref().map(serde_json::from_str::<StartedAs>) {
                                 Some(Ok(how)) => how.fill(&mut spec),
                                 Some(Err(error)) => log::warn!("flock: how @{name} was started is unreadable: {error}"),
-                                None => {},
+                                None => {}
                             }
                             peers = saved.peers;
                             revival = Some(Revival {
@@ -737,7 +750,7 @@ impl Spawner {
                                 cut_off,
                                 by_user: false,
                             });
-                        },
+                        }
                         Some(Err(error)) => failure = Some(error),
                         None => failure = Some("Resuming an agent needs the Flock bus.".to_owned()),
                     }
@@ -745,7 +758,7 @@ impl Spawner {
                 let resolved = match fixed {
                     Some(node) => {
                         flow.agent(node).map(|agent| agent.def.name.clone()).ok_or_else(|| format!("No agent node `{node}` in this flow."))
-                    },
+                    }
                     None => self.agent_name(&flow, index, &spec),
                 };
                 let agent = match &resolved {
@@ -797,7 +810,7 @@ impl Spawner {
                             seat.reclaim();
                         }
                         Some(seat)
-                    },
+                    }
                     _ => None,
                 };
                 Job { id, spec, plan, seat, revival, answers: None }
@@ -909,7 +922,15 @@ impl Spawner {
     /// Run `jobs` to completion, each once it has a seat (its run's, else
     /// a slot of its call); results in job order. `editing`: the call's
     /// agents already running that edit the lead's tree.
-    fn run_jobs(&self, jobs: &[Job], context: &str, slots: &Arc<Slots>, editing: usize, abort: &AbortSignal, quiet: bool) -> Vec<TaskResult> {
+    fn run_jobs(
+        &self,
+        jobs: &[Job],
+        context: &str,
+        slots: &Arc<Slots>,
+        editing: usize,
+        abort: &AbortSignal,
+        quiet: bool,
+    ) -> Vec<TaskResult> {
         // Two or more of them editing the lead's tree at once: each is told.
         let shared_tree = editing + jobs.iter().filter(|job| edits_lead_tree(job)).count() >= 2;
         let results: Vec<Mutex<Option<TaskResult>>> = jobs.iter().map(|_| Mutex::new(None)).collect();
@@ -928,10 +949,7 @@ impl Spawner {
                 });
             }
         });
-        results
-            .into_iter()
-            .map(|result| result.into_inner().unwrap_or_else(PoisonError::into_inner).expect("every task ran"))
-            .collect()
+        results.into_iter().map(|result| result.into_inner().unwrap_or_else(PoisonError::into_inner).expect("every task ran")).collect()
     }
 
     /// Run `job` once it has a seat: its run's (copies at once of its node,
@@ -947,7 +965,7 @@ impl Spawner {
             _ => {
                 let _slot = slots.take(abort);
                 self.run_one(job, context, shared_tree, abort, quiet)
-            },
+            }
         }
     }
 
@@ -1069,7 +1087,7 @@ impl Spawner {
                     usage: Usage::default(),
                     duration: started.elapsed(),
                 };
-            },
+            }
         };
         let copy_ended = |result: &TaskResult| {
             if let Some(run) = &self.run {
@@ -1113,7 +1131,7 @@ impl Spawner {
                     seat.record_preamble(&role);
                 }
                 role
-            },
+            }
         };
         let isolation = if spec.isolated || def.isolated {
             let dir = self.shared.agent_dir.join("worktrees").join(&self.session);
@@ -1151,7 +1169,7 @@ impl Spawner {
                         seat.finish(&result_envelope(&result), quiet, End::Failed);
                     }
                     return result;
-                },
+                }
             }
         } else {
             None
@@ -1212,7 +1230,7 @@ impl Spawner {
                         let files: Vec<String> = match (call.status, call.kind) {
                             (ToolStatus::Done, ToolKind::Edit | ToolKind::Delete | ToolKind::Move) => {
                                 call.locations.iter().map(|path| path.to_string_lossy().replace('\\', "/")).collect()
-                            },
+                            }
                             _ => Vec::new(),
                         };
                         seat.record_activity(&call.title, &files);
@@ -1223,12 +1241,12 @@ impl Spawner {
                         registry.forward(Event::WorkerTool { agent: child_id.clone(), call: call.clone(), held });
                     }
                     registry.update(&child_id, |subagent| subagent.activity = Some(call.title))
-                },
+                }
                 // Waiting for an approval, and back to work.
                 Event::Status(status @ (Status::NeedsYou | Status::Working)) => {
                     registry.update(&child_id, |subagent| subagent.status = status)
-                },
-                _ => {},
+                }
+                _ => {}
             }
             if let Some(event) = watched {
                 watcher.event(event);
@@ -1296,12 +1314,10 @@ impl Spawner {
                 let (own, _) = resuming::split(below.clone(), Some(&**id));
                 let names: Vec<String> = own.into_iter().map(|(agent, _)| agent.name).collect();
                 resuming::agent_prompt(&spec.task, &names)
-            },
+            }
             // Its saved preamble has the context of its first batch; this
             // batch's comes with the instruction.
-            (Some(revival), None) => {
-                revive_prompt(revival.finished, &spec.task, if revival.preamble.is_some() { context } else { "" })
-            },
+            (Some(revival), None) => revive_prompt(revival.finished, &spec.task, if revival.preamble.is_some() { context } else { "" }),
             (None, _) => user_prompt(&spec.task),
         };
         let result_of = |outcome: &ChildOutcome| TaskResult {
@@ -1567,10 +1583,7 @@ fn role_block(def: &AgentDef, context: &str, sharing: bool, schema: Option<&Json
     let mut out = role_text(&def.system_prompt);
     out.push_str("\n\n");
     if !context.trim().is_empty() {
-        out.push_str(&format!(
-            "# Batch context\nYour parent wrote this for every agent it started with you:\n\n{}\n\n",
-            context.trim()
-        ));
+        out.push_str(&format!("# Batch context\nYour parent wrote this for every agent it started with you:\n\n{}\n\n", context.trim()));
     }
     if sharing {
         out.push_str(
@@ -1604,14 +1617,14 @@ fn role_block(def: &AgentDef, context: &str, sharing: bool, schema: Option<&Json
         Some(_) => {
             "Your result must match the schema of `result`. Put the object itself in `result`: not a JSON string, \
              and nothing beside `result`. `yield` checks it and tells you what to fix.\n"
-        },
+        }
         None => {
             "Put your result in `result` (text or any JSON):\n\
              - Without `part` the call is final. Leave out `result` and your last reply's text becomes the result, \
              so you can write the report as a reply and then yield.\n\
              - `part: [\"section\"]` (a list) hands in one part of a long result and keeps you running; the parts \
              are kept in order until your final `yield`.\n"
-        },
+        }
     });
     out.push_str(
         "If you can't do the assignment, `yield` with `failed` instead of `result`: say what stands in the way and \
@@ -1718,7 +1731,10 @@ mod tests {
             "Your lead read your result and has more for you. Your work so far is above.\n\nfix the test"
         );
         let stopped = revive_prompt(false, "fix the test", "The build is green.\n");
-        assert!(stopped.starts_with("You were stopped before you finished (dove restarted, or your lead or the user stopped you)."), "{stopped}");
+        assert!(
+            stopped.starts_with("You were stopped before you finished (dove restarted, or your lead or the user stopped you)."),
+            "{stopped}"
+        );
         assert!(
             stopped.ends_with("Continue with this:\n\nfix the test\n\nEvery agent in this batch got this context:\n\nThe build is green."),
             "{stopped}"

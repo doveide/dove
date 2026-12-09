@@ -122,9 +122,8 @@ pub fn stats(agent_dir: &Path) -> Vec<GuardStats> {
         })?;
         let mut all: Vec<GuardStats> = rows.collect::<Result<_, _>>()?;
         let mut statement = db.prepare("SELECT guard, SUM(helpful), SUM(NOT helpful) FROM backtest_marks GROUP BY guard")?;
-        let marks = statement.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64, row.get::<_, i64>(2)? as u64))
-        })?;
+        let marks =
+            statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64, row.get::<_, i64>(2)? as u64)))?;
         for mark in marks {
             let (guard, helpful, wrong) = mark?;
             let at = match all.iter().position(|stats| *stats.guard == *guard) {
@@ -132,7 +131,7 @@ pub fn stats(agent_dir: &Path) -> Vec<GuardStats> {
                 None => {
                     all.push(GuardStats { guard: guard.into(), ..GuardStats::default() });
                     all.len() - 1
-                },
+                }
             };
             all[at].backtest_helpful = helpful;
             all[at].backtest_false_alarms = wrong;
@@ -183,9 +182,7 @@ pub fn mark_false_alarm(agent_dir: &Path, firing: &str, wrong: bool) -> anyhow::
 pub fn is_false_alarm(agent_dir: &Path, firing: &str) -> bool {
     open(agent_dir)
         .and_then(|db| {
-            Ok(db
-                .query_row("SELECT false_alarm FROM firings WHERE id = ?1", [firing], |row| row.get::<_, i64>(0))
-                .optional()?)
+            Ok(db.query_row("SELECT false_alarm FROM firings WHERE id = ?1", [firing], |row| row.get::<_, i64>(0)).optional()?)
         })
         .ok()
         .flatten()

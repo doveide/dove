@@ -7,8 +7,7 @@ use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Sizable as _,
-    Icon,
+    Icon, Sizable as _,
     input::{Editor, EditorState, GutterDecorationCollection, LineBackground, LineBackgroundCollection, RopeExt as _},
 };
 use gpui_kit::*;
@@ -62,12 +61,7 @@ pub(crate) fn excerpt(text: &str, line: u32) -> (String, Vec<u32>) {
             break;
         }
     }
-    let indent = lines
-        .iter()
-        .filter(|code| !code.trim().is_empty())
-        .map(|code| code.len() - code.trim_start().len())
-        .min()
-        .unwrap_or(0);
+    let indent = lines.iter().filter(|code| !code.trim().is_empty()).map(|code| code.len() - code.trim_start().len()).min().unwrap_or(0);
     let lines: Vec<&str> = lines.iter().map(|code| code.get(indent..).unwrap_or("")).collect();
     (lines.join("\n"), numbers)
 }
@@ -227,18 +221,12 @@ impl FilePanel {
                         .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(peek.name.clone()))
                         .child(div().text_size(px(11.5)).text_color(t.text_muted).child(peek.detail.clone()))
                         .child(div().flex_1())
-                        .child(
-                            div()
-                                .id("peek-open")
-                                .cursor_pointer()
-                                .text_size(px(11.5))
-                                .text_color(t.blue)
-                                .child("Open file")
-                                .on_click(move |_, window, cx| {
-                                    let target = target.clone();
-                                    let _ = workspace.update(cx, |workspace, cx| workspace.open_file_at(target, line, col, window, cx));
-                                }),
-                        )
+                        .child(div().id("peek-open").cursor_pointer().text_size(px(11.5)).text_color(t.blue).child("Open file").on_click(
+                            move |_, window, cx| {
+                                let target = target.clone();
+                                let _ = workspace.update(cx, |workspace, cx| workspace.open_file_at(target, line, col, window, cx));
+                            },
+                        ))
                         .child(
                             div()
                                 .id("peek-close")

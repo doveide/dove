@@ -75,13 +75,21 @@ pub struct AgainFrom {
 pub enum StartedBy {
     Task,
     TryIt,
-    PrComment { pr: Option<u64> },
+    PrComment {
+        pr: Option<u64>,
+    },
     /// A pull request opened (On PR).
-    PullRequest { pr: Option<u64> },
+    PullRequest {
+        pr: Option<u64>,
+    },
     /// A pull request merged (On merge).
-    Merge { pr: Option<u64> },
+    Merge {
+        pr: Option<u64>,
+    },
     /// A new issue (On issue).
-    Issue { issue: Option<u64> },
+    Issue {
+        issue: Option<u64>,
+    },
     Schedule,
     FileSave,
 }
@@ -161,7 +169,10 @@ pub enum Ev {
         detail: Option<String>,
     },
     /// A copy of an agent node: binds the agent's name to its node.
-    Copy { node: String, agent: String },
+    Copy {
+        node: String,
+        agent: String,
+    },
     /// Something went through a wire (`scope/wire`): a token, or a result
     /// with what it carried.
     Wire {
@@ -174,7 +185,12 @@ pub enum Ev {
         files: Vec<String>,
     },
     /// Agents talking (by agent name).
-    Said { from: String, to: String, said: Said, body: String },
+    Said {
+        from: String,
+        to: String,
+        said: Said,
+        body: String,
+    },
     /// A node's spend so far (`None`: the run's own, a judge).
     Spend {
         #[serde(default)]
@@ -182,7 +198,11 @@ pub enum Ev {
         usd: f64,
     },
     /// A node's tokens so far.
-    Tokens { node: String, input: u64, output: u64 },
+    Tokens {
+        node: String,
+        input: u64,
+        output: u64,
+    },
     /// The run asked you (an Ask me node): what it showed, who can redo
     /// their work, and what starts when you approve.
     AskedYou {
@@ -220,10 +240,18 @@ pub enum Ev {
         detail: String,
     },
     /// It went on: how ("You switched Reverser to Opus 5.5 via OpenRouter").
-    Resumed { node: String, how: String },
-    End { outcome: Outcome, cost: f64 },
+    Resumed {
+        node: String,
+        how: String,
+    },
+    End {
+        outcome: Outcome,
+        cost: f64,
+    },
     /// The run is kept with this task (agent session) from now on.
-    Session { id: String },
+    Session {
+        id: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -609,7 +637,7 @@ impl RunRecord {
                 } else {
                     Status::Running
                 }
-            },
+            }
         }
     }
 
@@ -619,7 +647,9 @@ impl RunRecord {
         let marks = self.marks();
         for wanted in [Mark::Paused, Mark::NeedsYou, Mark::Failed, Mark::Running] {
             let last = self.events.iter().rev().find_map(|stamped| match &stamped.ev {
-                Ev::Node { node, mark, .. } if *mark == wanted && marks.get(node).is_some_and(|(now, _)| *now == wanted) => Some(node.clone()),
+                Ev::Node { node, mark, .. } if *mark == wanted && marks.get(node).is_some_and(|(now, _)| *now == wanted) => {
+                    Some(node.clone())
+                }
                 _ => None,
             });
             if last.is_some() {
@@ -652,7 +682,7 @@ impl RunRecord {
                     _ => None,
                 });
                 (join(at_text("Paused"), why), Tone::Bad)
-            },
+            }
             Status::Stopped if !self.ended() => (at_text("Stopped when dove closed"), Tone::Plain),
             Status::Stopped => (at_text("Stopped by you"), Tone::Plain),
             Status::Failed => {
@@ -665,11 +695,11 @@ impl RunRecord {
                     _ => None,
                 });
                 (join(at_text("Failed"), why), Tone::Bad)
-            },
+            }
             Status::Finished => {
                 let note = self.finished_note(&names);
                 (join("Finished".to_owned(), note), Tone::Plain)
-            },
+            }
         }
     }
 
@@ -684,7 +714,7 @@ impl RunRecord {
                 }) =>
             {
                 Some(detail.clone())
-            },
+            }
             _ => None,
         });
         if check.is_some() {
@@ -706,9 +736,14 @@ impl RunRecord {
             match found {
                 Some(NodeKind::Agent(_) | NodeKind::TeamLead(_) | NodeKind::Swarm { .. }) => StepKind::Agent,
                 Some(NodeKind::Branch { .. } | NodeKind::LoopUntil { .. }) => StepKind::Check,
-                Some(NodeKind::RunCommand { .. } | NodeKind::RunTests { .. } | NodeKind::Build { .. } | NodeKind::Commit { .. } | NodeKind::OpenPullRequest { .. } | NodeKind::McpTool { .. }) => {
-                    StepKind::Tool
-                },
+                Some(
+                    NodeKind::RunCommand { .. }
+                    | NodeKind::RunTests { .. }
+                    | NodeKind::Build { .. }
+                    | NodeKind::Commit { .. }
+                    | NodeKind::OpenPullRequest { .. }
+                    | NodeKind::McpTool { .. },
+                ) => StepKind::Tool,
                 Some(NodeKind::AskMeFirst { .. }) => StepKind::Ask,
                 Some(NodeKind::ReportToYou(_)) => StepKind::Report,
                 Some(_) => StepKind::Other,
@@ -717,7 +752,11 @@ impl RunRecord {
         };
         let skip = |node: &str| {
             flow.as_ref().and_then(|flow| find_node(flow, node)).is_some_and(|kind| {
-                kind.is_trigger() || matches!(kind, NodeKind::SwarmInput | NodeKind::SwarmOutput { .. } | NodeKind::Parallel { .. } | NodeKind::WaitForAll { .. })
+                kind.is_trigger()
+                    || matches!(
+                        kind,
+                        NodeKind::SwarmInput | NodeKind::SwarmOutput { .. } | NodeKind::Parallel { .. } | NodeKind::WaitForAll { .. }
+                    )
             })
         };
         let agents = self.agents();
@@ -747,7 +786,11 @@ impl RunRecord {
                 }
             });
             // A check or a tool that ran is done the moment it says so.
-            let starts = *mark == Mark::Running || (step.mark != Mark::Running && matches!(step.kind, StepKind::Check | StepKind::Tool | StepKind::Ask) && *mark == Mark::Done && step.runs == 0);
+            let starts = *mark == Mark::Running
+                || (step.mark != Mark::Running
+                    && matches!(step.kind, StepKind::Check | StepKind::Tool | StepKind::Ask)
+                    && *mark == Mark::Done
+                    && step.runs == 0);
             if starts {
                 step.runs += 1;
             }
@@ -771,13 +814,13 @@ impl RunRecord {
                     if let (Some(from), Some(to)) = (agents.get(from), agents.get(to.as_str())) {
                         *asked.entry(from.clone()).or_default().entry(to.clone()).or_default() += 1;
                     }
-                },
+                }
                 Ev::Tokens { node, input, output } => {
                     if let Some(step) = steps.get_mut(node) {
                         step.tokens = Some((*input, *output));
                     }
-                },
-                _ => {},
+                }
+                _ => {}
             }
         }
         let decisions = self.decisions();
@@ -796,7 +839,8 @@ impl RunRecord {
                     let questions = asked.get(&step.node).map(|to| to.values().sum::<u32>()).unwrap_or(0);
                     step.questions = questions;
                     step.note = if questions > 0 {
-                        let top = asked[&step.node].iter().max_by_key(|(_, n)| **n).map(|(to, _)| self.name(&names, to)).unwrap_or_default();
+                        let top =
+                            asked[&step.node].iter().max_by_key(|(_, n)| **n).map(|(to, _)| self.name(&names, to)).unwrap_or_default();
                         if questions == 1 { format!("asked {top} once") } else { format!("asked {top} {questions}×") }
                     } else if step.runs > 1 {
                         format!("ran {}", times(step.runs))
@@ -807,12 +851,12 @@ impl RunRecord {
                             n => format!("{n} files"),
                         }
                     };
-                },
+                }
                 StepKind::Check => {
                     if let Some(said) = decisions.get(&step.node) {
                         step.note = said.join(", then ");
                     }
-                },
+                }
                 StepKind::Ask => {
                     if let Some(answer) = self.events.iter().rev().find_map(|stamped| match &stamped.ev {
                         Ev::Answered { node, answer, .. } if *node == step.node => Some(answer.clone()),
@@ -820,8 +864,8 @@ impl RunRecord {
                     }) {
                         step.note = answer;
                     }
-                },
-                _ => {},
+                }
+                _ => {}
             }
         }
         order.into_iter().filter_map(|node| steps.remove(&node)).collect()
@@ -856,7 +900,9 @@ impl RunRecord {
     fn result_line(&self, node: &str) -> String {
         let Some(flow) = self.flow() else { return String::new() };
         let text = self.events.iter().rev().find_map(|stamped| match &stamped.ev {
-            Ev::Wire { wire, text, .. } if !text.trim().is_empty() && wire_from(&flow, wire).as_deref() == Some(node) => Some(text.as_str()),
+            Ev::Wire { wire, text, .. } if !text.trim().is_empty() && wire_from(&flow, wire).as_deref() == Some(node) => {
+                Some(text.as_str())
+            }
             _ => None,
         });
         let line = text.and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty())).unwrap_or("").trim_end_matches('.');
@@ -894,9 +940,11 @@ impl RunRecord {
                 continue;
             }
             let reason = self.events.iter().find_map(|stamped| match &stamped.ev {
-                Ev::Node { node: at, mark: Mark::Done, detail: Some(detail) } if *at == node && !detail.is_empty() && detail != "no" && detail != "yes" => {
+                Ev::Node { node: at, mark: Mark::Done, detail: Some(detail) }
+                    if *at == node && !detail.is_empty() && detail != "no" && detail != "yes" =>
+                {
                     Some(detail.trim_start_matches("no: ").to_owned())
-                },
+                }
                 _ => None,
             });
             let name = self.name(&names, &node);
@@ -913,10 +961,12 @@ impl RunRecord {
                         Some(note) => format!("You sent it back at {name}: “{note}”."),
                         None => format!("You sent it back at {name}."),
                     });
-                },
-                Ev::Paused { node, reason, .. } => parts.push(format!("{} paused: {}.", self.name(&names, node), reason.trim_end_matches('.'))),
+                }
+                Ev::Paused { node, reason, .. } => {
+                    parts.push(format!("{} paused: {}.", self.name(&names, node), reason.trim_end_matches('.')))
+                }
                 Ev::Resumed { how, .. } => parts.push(format!("{}.", how.trim_end_matches('.'))),
-                _ => {},
+                _ => {}
             }
         }
         if let Some((Outcome::Failure { why }, _)) = self.end() {
@@ -932,7 +982,7 @@ impl RunRecord {
             match self.status(false) {
                 Status::Finished => parts.push("Every step ran once and the run finished.".to_owned()),
                 Status::Stopped if self.ended() => parts.push("You stopped the run; what was done is kept.".to_owned()),
-                _ => {},
+                _ => {}
             }
         }
         parts.join(" ")
@@ -978,7 +1028,7 @@ impl RunRecord {
                         used.1 += 1;
                     }
                     last_wire = Some((wire.clone(), if text.is_empty() { label.clone() } else { text.clone() }));
-                },
+                }
                 Ev::Node { node, mark: Mark::Running, .. } => {
                     let count = runs.entry(node.clone()).or_default();
                     *count += 1;
@@ -987,17 +1037,26 @@ impl RunRecord {
                         continue;
                     }
                     if *count > 1 {
-                        let limit = back_wires.values().find(|(_, used)| *used > 0).map(|(retry, used)| format!("{used} of at most {retry}"));
+                        let limit =
+                            back_wires.values().find(|(_, used)| *used > 0).map(|(retry, used)| format!("{used} of at most {retry}"));
                         out.push(moment(MomentKind::Back, Some(node), format!("Back to {}", name(node)), limit, Tone::Plain));
                     } else {
-                        let got = last_wire.as_ref().filter(|(_, text)| !text.is_empty()).map(|(_, text)| format!("got {}", excerpt(text, 40)));
+                        let got =
+                            last_wire.as_ref().filter(|(_, text)| !text.is_empty()).map(|(_, text)| format!("got {}", excerpt(text, 40)));
                         out.push(moment(MomentKind::StepStarted, Some(node), format!("{} started", name(node)), got, Tone::Plain));
                     }
-                },
+                }
                 Ev::Node { node, mark: Mark::Done, detail } => {
                     let kind = flow.as_ref().and_then(|flow| find_node(flow, node));
                     let plumbing = |kind: &NodeKind| {
-                        kind.is_trigger() || matches!(kind, NodeKind::SwarmInput | NodeKind::SwarmOutput { .. } | NodeKind::Parallel { .. } | NodeKind::WaitForAll { .. })
+                        kind.is_trigger()
+                            || matches!(
+                                kind,
+                                NodeKind::SwarmInput
+                                    | NodeKind::SwarmOutput { .. }
+                                    | NodeKind::Parallel { .. }
+                                    | NodeKind::WaitForAll { .. }
+                            )
                     };
                     if kind.is_some_and(plumbing) {
                         continue;
@@ -1011,18 +1070,25 @@ impl RunRecord {
                             };
                             let tone = if answer == "no" { Tone::Bad } else { Tone::Good };
                             out.push(moment(MomentKind::Decided, Some(node), format!("{} said {answer}", name(node)), reason, tone));
-                        },
+                        }
                         Some(NodeKind::ReportToYou(_)) => {
                             out.push(moment(MomentKind::Reported, Some(node), "Reported to you".into(), None, Tone::Plain));
-                        },
-                        Some(NodeKind::RunCommand { .. } | NodeKind::RunTests { .. } | NodeKind::Build { .. } | NodeKind::Commit { .. } | NodeKind::OpenPullRequest { .. } | NodeKind::McpTool { .. }) => {
+                        }
+                        Some(
+                            NodeKind::RunCommand { .. }
+                            | NodeKind::RunTests { .. }
+                            | NodeKind::Build { .. }
+                            | NodeKind::Commit { .. }
+                            | NodeKind::OpenPullRequest { .. }
+                            | NodeKind::McpTool { .. },
+                        ) => {
                             let title = match detail {
                                 Some(detail) => format!("{}: {detail}", name(node)),
                                 None => format!("{} passed", name(node)),
                             };
                             out.push(moment(MomentKind::StepDone, Some(node), title, None, Tone::Good));
-                        },
-                        Some(NodeKind::AskMeFirst { .. }) => {},
+                        }
+                        Some(NodeKind::AskMeFirst { .. }) => {}
                         _ => {
                             let result = last_result(self, ix, node, flow.as_ref());
                             let title = match result.as_ref().map(|text| first_words(text, 32)) {
@@ -1037,20 +1103,38 @@ impl RunRecord {
                             if usd > 0. {
                                 sub.push(money(usd));
                             }
-                            out.push(moment(MomentKind::StepDone, Some(node), title, (!sub.is_empty()).then(|| sub.join(" · ")), Tone::Plain));
-                        },
+                            out.push(moment(
+                                MomentKind::StepDone,
+                                Some(node),
+                                title,
+                                (!sub.is_empty()).then(|| sub.join(" · ")),
+                                Tone::Plain,
+                            ));
+                        }
                     }
-                },
+                }
                 Ev::Node { node, mark: Mark::Failed, detail } => {
                     let title = format!("{}: {}", name(node), detail.clone().unwrap_or_else(|| "failed".into()));
                     out.push(moment(MomentKind::Failed, Some(node), title, None, Tone::Bad));
-                },
+                }
                 Ev::Said { from, to, said: Said::Question, body } => {
-                    out.push(moment(MomentKind::Asked, agents.get(from).map(String::as_str), format!("{} asked {}", agent_name(from), agent_name(to)), Some(excerpt(body, 40)), Tone::Plain));
-                },
+                    out.push(moment(
+                        MomentKind::Asked,
+                        agents.get(from).map(String::as_str),
+                        format!("{} asked {}", agent_name(from), agent_name(to)),
+                        Some(excerpt(body, 40)),
+                        Tone::Plain,
+                    ));
+                }
                 Ev::AskedYou { node, question, .. } => {
-                    out.push(moment(MomentKind::AskedYou, Some(node), format!("{} asked you", name(node)), Some(excerpt(question, 40)), Tone::Needs));
-                },
+                    out.push(moment(
+                        MomentKind::AskedYou,
+                        Some(node),
+                        format!("{} asked you", name(node)),
+                        Some(excerpt(question, 40)),
+                        Tone::Needs,
+                    ));
+                }
                 Ev::Answered { node, answer, note } => {
                     let title = match answer.as_str() {
                         "approved" => "You approved".to_owned(),
@@ -1059,17 +1143,17 @@ impl RunRecord {
                         other => format!("You answered: {}", excerpt(other, 30)),
                     };
                     out.push(moment(MomentKind::Answered, Some(node), title, note.as_ref().map(|note| excerpt(note, 40)), Tone::Plain));
-                },
+                }
                 Ev::Paused { node, reason, .. } => {
                     out.push(moment(MomentKind::Paused, Some(node), format!("Paused at {}", name(node)), Some(reason.clone()), Tone::Bad));
-                },
+                }
                 Ev::Resumed { node, how } => {
                     out.push(moment(MomentKind::Resumed, Some(node), format!("Resumed {}", name(node)), Some(how.clone()), Tone::Good));
-                },
+                }
                 Ev::End { outcome: Outcome::Stopped, .. } => {
                     out.push(moment(MomentKind::Ended, None, "Stopped by you".into(), None, Tone::Plain));
-                },
-                _ => {},
+                }
+                _ => {}
             }
         }
         out
@@ -1093,10 +1177,10 @@ impl RunRecord {
                     {
                         back = None;
                     }
-                },
+                }
                 Ev::Spend { node, usd } => {
                     frame.spend.insert(node.clone().unwrap_or_default(), *usd);
-                },
+                }
                 Ev::Wire { wire, label, .. } => {
                     lit.insert(wire.clone(), (stamped.t, label.clone()));
                     if let Some(flow) = &flow
@@ -1108,12 +1192,13 @@ impl RunRecord {
                             .unwrap_or_else(|| label.clone());
                         back = Some((wire.clone(), reason));
                     }
-                },
-                _ => {},
+                }
+                _ => {}
             }
         }
         frame.total = frame.spend.values().sum();
-        frame.lit = lit.into_iter().filter(|(_, (at, _))| t.saturating_sub(*at) <= LIT_MS).map(|(wire, (_, label))| (wire, label)).collect();
+        frame.lit =
+            lit.into_iter().filter(|(_, (at, _))| t.saturating_sub(*at) <= LIT_MS).map(|(wire, (_, label))| (wire, label)).collect();
         frame.back = back;
         frame
     }
@@ -1133,7 +1218,9 @@ impl RunRecord {
         let Some(Stamped { ev: Ev::Said { from, to, body, .. }, t }) = self.events.get(event) else { return Vec::new() };
         let mut out = vec![(*t, from.clone(), body.clone())];
         if let Some(answer) = self.events[event + 1..].iter().find_map(|stamped| match &stamped.ev {
-            Ev::Said { from: by, to: back, said: Said::Answer, body } if by == to && back.split(", ").any(|name| name == from) => Some((stamped.t, by.clone(), body.clone())),
+            Ev::Said { from: by, to: back, said: Said::Answer, body } if by == to && back.split(", ").any(|name| name == from) => {
+                Some((stamped.t, by.clone(), body.clone()))
+            }
             _ => None,
         }) {
             out.push(answer);
@@ -1210,7 +1297,12 @@ impl RunRecord {
         let (ended, _) = self.ended_text(false);
         let mut text = format!("Run #{} of {}: {}\n", self.head.number, self.head.flow_name, ended);
         text.push_str(&format!("Asked: {}\n", self.head.asked.trim()));
-        text.push_str(&format!("Started {when} by {} · took {} · {}\n", self.head.by.label(), took(self.took_ms(), false), money(self.cost())));
+        text.push_str(&format!(
+            "Started {when} by {} · took {} · {}\n",
+            self.head.by.label(),
+            took(self.took_ms(), false),
+            money(self.cost())
+        ));
         for step in self.steps() {
             let note = if step.note.is_empty() { String::new() } else { format!(" ({})", step.note) };
             text.push_str(&format!("- {}{note} · {}\n", step.name, money(step.cost)));
@@ -1296,7 +1388,7 @@ fn first_words(text: &str, max: usize) -> String {
     match chars.next() {
         Some(first) if first.is_uppercase() && chars.clone().next().is_some_and(char::is_lowercase) => {
             first.to_lowercase().chain(chars).collect()
-        },
+        }
         Some(_) => sentence.to_owned(),
         None => String::new(),
     }
@@ -1498,16 +1590,18 @@ pub fn stats(runs: &[RunRecord], live: &dyn Fn(&RunRecord) -> bool) -> Stats {
             Status::Finished => {
                 stats.finished += 1;
                 finished.push((run.cost(), run.took_ms()));
-            },
+            }
             Status::Failed => stats.failed += 1,
             Status::Stopped => stats.stopped += 1,
-            _ => {},
+            _ => {}
         }
         let names = run.names();
         let flow = run.flow();
         for (node, usd) in run.spend_at(u64::MAX) {
             let name = run.name(&names, &node);
-            if let Some(model) = flow.as_ref().and_then(|flow| find_node(flow, &node)).and_then(NodeKind::agent).map(|agent| agent.model.clone()) {
+            if let Some(model) =
+                flow.as_ref().and_then(|flow| find_node(flow, &node)).and_then(NodeKind::agent).map(|agent| agent.model.clone())
+            {
                 models.insert(name.clone(), model);
             }
             *by_step.entry(name).or_default() += usd;
@@ -1574,7 +1668,7 @@ pub fn compare(a: &RunRecord, b: &RunRecord) -> Vec<CompareRow> {
                     (true, false) => String::new(),
                 };
                 (text, if step.mark == Mark::Failed { Tone::Bad } else { Tone::Plain })
-            },
+            }
         }
     };
     names
@@ -1591,7 +1685,8 @@ pub fn compare(a: &RunRecord, b: &RunRecord) -> Vec<CompareRow> {
 /// Compare's last line: what the extra work in `a` came from.
 pub fn compare_note(a: &RunRecord, b: &RunRecord) -> String {
     let (sa, sb) = (a.steps(), b.steps());
-    let loops = |steps: &[Step]| steps.iter().filter(|step| step.kind == StepKind::Agent).map(|step| step.runs.saturating_sub(1)).sum::<u32>();
+    let loops =
+        |steps: &[Step]| steps.iter().filter(|step| step.kind == StepKind::Agent).map(|step| step.runs.saturating_sub(1)).sum::<u32>();
     let questions = |steps: &[Step]| steps.iter().map(|step| step.questions).sum::<u32>();
     let (more_loops, more_questions) = (loops(&sa) as i64 - loops(&sb) as i64, questions(&sa) as i64 - questions(&sb) as i64);
     let story = a.story();
@@ -1607,7 +1702,9 @@ pub fn compare_note(a: &RunRecord, b: &RunRecord) -> String {
     match (why, cost.is_empty()) {
         (Some(why), false) => format!("#{}: {why}; that cost {}.", a.head.number, cost.join(" and ")),
         (None, false) => format!("#{} took {} more than #{}.", a.head.number, cost.join(" and "), b.head.number),
-        _ if delta.abs() >= 0.01 => format!("#{} cost {} {} than #{}.", a.head.number, money(delta.abs()), if delta > 0. { "more" } else { "less" }, b.head.number),
+        _ if delta.abs() >= 0.01 => {
+            format!("#{} cost {} {} than #{}.", a.head.number, money(delta.abs()), if delta > 0. { "more" } else { "less" }, b.head.number)
+        }
         _ => format!("#{} and #{} went the same way.", a.head.number, b.head.number),
     }
 }
@@ -1623,7 +1720,10 @@ pub fn kept_before(run: &RunRecord, node: &str) -> Vec<Step> {
     let sent_later = |from: &str| {
         run.events.iter().any(|stamped| stamped.t > start && matches!(&stamped.ev, Ev::Wire { wire, .. } if flow.as_ref().and_then(|flow| wire_from(flow, wire)).as_deref() == Some(from)))
     };
-    steps.into_iter().filter(|step| step.node != node && step.mark == Mark::Done && (step.to <= start || (step.from < start && !sent_later(&step.node)))).collect()
+    steps
+        .into_iter()
+        .filter(|step| step.node != node && step.mark == Mark::Done && (step.to <= start || (step.from < start && !sent_later(&step.node))))
+        .collect()
 }
 
 #[cfg(test)]

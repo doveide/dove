@@ -59,7 +59,11 @@ impl Kind for Asks {
 /// What you answered, from an `ask`'s output ("store: SQLite"); several
 /// questions' answers joined.
 fn answer(output: &str) -> Option<String> {
-    let answers: Vec<&str> = output.lines().filter_map(|line| line.split_once(": ").map(|(_, answer)| answer.trim())).filter(|answer| !answer.is_empty()).collect();
+    let answers: Vec<&str> = output
+        .lines()
+        .filter_map(|line| line.split_once(": ").map(|(_, answer)| answer.trim()))
+        .filter(|answer| !answer.is_empty())
+        .collect();
     (!answers.is_empty()).then(|| answers.join(" · "))
 }
 
@@ -154,7 +158,16 @@ fn notice(hue: Hsla, icon: IconName, icon_size: f32, title: String, line: Option
                 .items_start()
                 .gap(px(7.))
                 .child(div().flex_none().h(px(16.)).flex().items_center().child(Icon::new(icon).size(px(icon_size)).text_color(hue)))
-                .child(div().flex_1().min_w_0().text_size(px(12.)).line_height(px(16.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(title)),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text)
+                        .child(title),
+                ),
         )
         .children(line.map(|line| div().w_full().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_secondary).child(line)))
         .when(!buttons.is_empty(), |this| this.child(h_flex().pt(px(2.)).gap(px(6.)).children(buttons)))
@@ -167,7 +180,14 @@ impl TaskView {
     /// a stopped run (`run`) it says what the whole turn left in the project
     /// (Review, Undo them), where each stopped agent's unfinished change is
     /// saved (Apply it), and Resume.
-    pub(in crate::panes::agents_panel) fn stopped_card(&mut self, from: From, range: Range<usize>, run: bool, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(in crate::panes::agents_panel) fn stopped_card(
+        &mut self,
+        from: From,
+        range: Range<usize>,
+        run: bool,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         if from != From::Shown {
             return None;
         }
@@ -203,24 +223,31 @@ impl TaskView {
             );
         }
         if !undone && !files.is_empty() {
-            buttons.push(Btn::new(SharedString::from(format!("chat-stopped-undo-{}", range.start)), "Undo them").on_click(cx.listener(move |_, _, window, cx| {
-                let view = cx.entity().downgrade();
-                undo_files(&files, window, cx, move |_, all, _, cx| {
-                    if all {
-                        cx.default_global::<Undone>().0.insert(key);
-                    }
-                    let _ = view.update(cx, |_, cx| cx.notify());
-                });
-            })));
+            buttons.push(Btn::new(SharedString::from(format!("chat-stopped-undo-{}", range.start)), "Undo them").on_click(cx.listener(
+                move |_, _, window, cx| {
+                    let view = cx.entity().downgrade();
+                    undo_files(&files, window, cx, move |_, all, _, cx| {
+                        if all {
+                            cx.default_global::<Undone>().0.insert(key);
+                        }
+                        let _ = view.update(cx, |_, cx| cx.notify());
+                    });
+                },
+            )));
         }
         for change in saved {
             let id = SharedString::from(format!("chat-stopped-apply-{}-{}", range.start, change.worker));
             let label = format!("Apply {}'s change", change.worker);
-            buttons.push(Btn::new(id, label).on_click(cx.listener(move |this, _, window, cx| this.apply_saved(key, &change.worker, window, cx))));
+            buttons.push(
+                Btn::new(id, label).on_click(cx.listener(move |this, _, window, cx| this.apply_saved(key, &change.worker, window, cx))),
+            );
         }
         // In an agent's own chat the agent goes on, not the task.
         let go_on = if run { "Resume" } else { "Continue" };
-        buttons.push(Btn::new(SharedString::from(format!("chat-stopped-continue-{}", range.start)), go_on).on_click(cx.listener(|this, _, _, cx| this.go_on(cx))));
+        buttons.push(
+            Btn::new(SharedString::from(format!("chat-stopped-continue-{}", range.start)), go_on)
+                .on_click(cx.listener(|this, _, _, cx| this.go_on(cx))),
+        );
         let line = (!lines.is_empty()).then(|| lines.join("\n"));
         Some(notice(t.text_secondary, IconName::CircleStop, 15., "Stopped by you".into(), line, buttons, t))
     }
@@ -280,7 +307,11 @@ impl TaskView {
         let delay = retry_delay(text).unwrap_or_default();
         let since = session.times().get(item).and_then(|at| at.elapsed().ok()).unwrap_or_default();
         let left = delay.saturating_sub(since);
-        let wait = if left.is_zero() { "Retrying now".to_string() } else { format!("Retrying in {}", super::clock(left + Duration::from_millis(999))) };
+        let wait = if left.is_zero() {
+            "Retrying now".to_string()
+        } else {
+            format!("Retrying in {}", super::clock(left + Duration::from_millis(999)))
+        };
         let title = match retry_of(text) {
             Some(retry) => format!("{} {wait} (attempt {} of {}).", trouble(&retry.error, provider), retry.attempt, retry.of),
             None => format!("{} {wait}.", trouble(text, provider)),
@@ -333,16 +364,25 @@ impl TaskView {
         let mut buttons = Vec::new();
         let shown = self.shown().clone();
         match paused {
-            Some(true) if self.agent.is_none() => buttons.push(Btn::new(SharedString::from(format!("chat-try-again-{item}")), "Try again").on_click(move |_, _, cx| shown.update(cx, |session, cx| session.retry_now(cx)))),
+            Some(true) if self.agent.is_none() => buttons.push(
+                Btn::new(SharedString::from(format!("chat-try-again-{item}")), "Try again")
+                    .on_click(move |_, _, cx| shown.update(cx, |session, cx| session.retry_now(cx))),
+            ),
             Some(_) => {}
             None if !turn_runs(session) && !items[item + 1..].iter().any(|later| matches!(later, Item::User { .. })) => {
-                buttons.push(Btn::new(SharedString::from(format!("chat-try-again-{item}")), "Try again").on_click(cx.listener(|this, _, _, cx| this.go_on(cx))));
+                buttons.push(
+                    Btn::new(SharedString::from(format!("chat-try-again-{item}")), "Try again")
+                        .on_click(cx.listener(|this, _, _, cx| this.go_on(cx))),
+                );
             }
             None => {}
         }
         // The model is the task's to switch, not an agent's.
         if !buttons.is_empty() && self.agent.is_none() {
-            buttons.push(Btn::new(SharedString::from(format!("chat-failed-switch-{item}")), "Switch model").on_click(cx.listener(|this, _, window, cx| this.open_model_menu(window, cx))));
+            buttons.push(
+                Btn::new(SharedString::from(format!("chat-failed-switch-{item}")), "Switch model")
+                    .on_click(cx.listener(|this, _, window, cx| this.open_model_menu(window, cx))),
+            );
         }
         Some(notice(t.red, IconName::CircleX, 15., title, Some("Your work is saved. Nothing was lost.".into()), buttons, t))
     }
@@ -355,7 +395,12 @@ fn turn_start(items: &[Item], ix: usize) -> usize {
 
 /// "SearchOrdering's unfinished change (2 files) is saved as …/SearchOrdering.patch."
 fn saved_line(change: &SavedChange) -> String {
-    format!("{}'s unfinished change ({}) is saved as {}.", change.worker, count(change.files.len(), "file", "files"), change.patch.display())
+    format!(
+        "{}'s unfinished change ({}) is saved as {}.",
+        change.worker,
+        count(change.files.len(), "file", "files"),
+        change.patch.display()
+    )
 }
 
 #[cfg(test)]
@@ -369,7 +414,15 @@ mod tests {
     use super::*;
 
     fn changes(path: &str, before: Option<&str>, added: usize, removed: usize) -> FileChanges {
-        FileChanges { path: PathBuf::from(path), before: before.map(str::to_owned), restorable: true, after: Some(String::new()), added, removed, agents: Vec::new() }
+        FileChanges {
+            path: PathBuf::from(path),
+            before: before.map(str::to_owned),
+            restorable: true,
+            after: Some(String::new()),
+            added,
+            removed,
+            agents: Vec::new(),
+        }
     }
 
     #[test]
@@ -379,7 +432,10 @@ mod tests {
         assert_eq!(kept(&[changes("/p/a.rs", Some("x"), 1, 0)]).as_deref(), Some("a.rs keeps its new line."));
         assert_eq!(kept(&[changes("/p/a.rs", Some("x"), 0, 3)]).as_deref(), Some("a.rs keeps its changes."));
         assert_eq!(kept(&[changes("/p/new.rs", None, 9, 0)]).as_deref(), Some("new.rs stays, as it wrote it."));
-        assert_eq!(kept(&[changes("/p/a.rs", Some("x"), 1, 0), changes("/p/b.rs", Some("y"), 2, 0)]).as_deref(), Some("2 files keep their changes."));
+        assert_eq!(
+            kept(&[changes("/p/a.rs", Some("x"), 1, 0), changes("/p/b.rs", Some("y"), 2, 0)]).as_deref(),
+            Some("2 files keep their changes.")
+        );
     }
 
     #[test]
@@ -393,7 +449,10 @@ mod tests {
         assert_eq!(trouble("error sending request: connection refused (os error 10061): connect", "Anthropic"), "Can't reach Anthropic.");
         assert_eq!(trouble("stream ended early", "Anthropic"), "Anthropic didn't answer.");
         assert_eq!(
-            trouble("OpenAI-compatible stream error: server_error: stream failed: the response ended before it completed; retry the request", "Venice"),
+            trouble(
+                "OpenAI-compatible stream error: server_error: stream failed: the response ended before it completed; retry the request",
+                "Venice"
+            ),
             "The answer from Venice broke off."
         );
     }
@@ -402,11 +461,21 @@ mod tests {
     fn a_pause_the_retries_gave_up_into_says_what_every_try_ran_into() {
         let retry = |error: &str| Retry { error: error.into(), attempt: 10, of: 10 };
         let kept = |reason: &str| format!("Paused: {reason}. Its work so far is kept.");
-        let cut = retry("OpenAI-compatible stream error: server_error: stream failed: the response ended before it completed; retry the request");
-        assert_eq!(gave_up(&kept("can't reach Fake"), &retry("network error: host not found")).as_deref(), Some("Couldn't reach Fake after 10 tries"));
+        let cut =
+            retry("OpenAI-compatible stream error: server_error: stream failed: the response ended before it completed; retry the request");
+        assert_eq!(
+            gave_up(&kept("can't reach Fake"), &retry("network error: host not found")).as_deref(),
+            Some("Couldn't reach Fake after 10 tries")
+        );
         assert_eq!(gave_up(&kept("the answer from Venice broke off"), &cut).as_deref(), Some("The answer from Venice broke off 10 times"));
-        assert_eq!(gave_up(&kept("rate limited by Venice"), &retry("HTTP 429: rate_limit_error: Slow down")).as_deref(), Some("Rate limited by Venice, 10 tries"));
-        assert_eq!(gave_up(&kept("Venice answered HTTP 503"), &retry("HTTP 503: service unavailable")).as_deref(), Some("Venice answered HTTP 503, 10 tries"));
+        assert_eq!(
+            gave_up(&kept("rate limited by Venice"), &retry("HTTP 429: rate_limit_error: Slow down")).as_deref(),
+            Some("Rate limited by Venice, 10 tries")
+        );
+        assert_eq!(
+            gave_up(&kept("Venice answered HTTP 503"), &retry("HTTP 503: service unavailable")).as_deref(),
+            Some("Venice answered HTTP 503, 10 tries")
+        );
         // Another pause, or one whose reason isn't what the retries ran into.
         assert_eq!(gave_up(&kept("offline"), &retry("network error: host not found")), None);
         assert_eq!(gave_up(&kept("Venice key not valid"), &cut), None);

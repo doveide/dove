@@ -16,11 +16,7 @@ const MAX_NAME: usize = 255;
 pub(crate) fn target_folder(clicked: Option<(&Path, bool)>, root: &Path) -> PathBuf {
     match clicked {
         Some((path, true)) => path.to_path_buf(),
-        Some((path, false)) => path
-            .parent()
-            .filter(|parent| parent.starts_with(root))
-            .unwrap_or(root)
-            .to_path_buf(),
+        Some((path, false)) => path.parent().filter(|parent| parent.starts_with(root)).unwrap_or(root).to_path_buf(),
         None => root.to_path_buf(),
     }
 }
@@ -83,10 +79,7 @@ fn check_part(part: &str) -> Result<(), String> {
 
 /// `path` as typed below `parent`, with `/`.
 fn shown(parent: &Path, path: &Path) -> String {
-    path.strip_prefix(parent)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
+    path.strip_prefix(parent).unwrap_or(path).to_string_lossy().replace('\\', "/")
 }
 
 /// Create the file (empty) or folder at `path`, and the folders missing
@@ -95,11 +88,7 @@ pub(crate) fn create(path: &Path, folder: bool) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    if folder {
-        fs::create_dir(path)
-    } else {
-        fs::OpenOptions::new().write(true).create_new(true).open(path).map(drop)
-    }
+    if folder { fs::create_dir(path) } else { fs::OpenOptions::new().write(true).create_new(true).open(path).map(drop) }
 }
 
 /// Where a copy of `path` goes, beside it: `name copy.ext`, then
@@ -143,11 +132,7 @@ pub(crate) fn copy_recursive(from: &Path, to: &Path) -> io::Result<()> {
 /// under it. `None` when `path` is neither `from` nor inside it.
 pub(crate) fn moved(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
     let rest = path.strip_prefix(from).ok()?;
-    Some(if rest.as_os_str().is_empty() {
-        to.to_path_buf()
-    } else {
-        to.join(rest)
-    })
+    Some(if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) })
 }
 
 /// How many bytes of `name` a rename selects first: up to the extension of
@@ -194,11 +179,7 @@ pub(crate) fn move_plan(paths: &[PathBuf], folder: &Path, exists: impl Fn(&Path)
 /// the item's own folder makes `name copy`); or why it can't be copied: a
 /// folder into itself or one of its own folders. `exists` says which paths
 /// are taken.
-pub(crate) fn copy_plan(
-    paths: &[PathBuf],
-    folder: &Path,
-    exists: impl Fn(&Path) -> bool,
-) -> Vec<(PathBuf, Result<PathBuf, String>)> {
+pub(crate) fn copy_plan(paths: &[PathBuf], folder: &Path, exists: impl Fn(&Path) -> bool) -> Vec<(PathBuf, Result<PathBuf, String>)> {
     let mut taken: Vec<PathBuf> = Vec::new();
     paths
         .iter()

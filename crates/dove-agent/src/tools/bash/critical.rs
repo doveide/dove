@@ -136,9 +136,7 @@ fn parse(source: &str) -> Option<Tree> {
 /// as written.
 fn value(node: Node, source: &str) -> String {
     let text = node.utf8_text(source.as_bytes()).unwrap_or_default();
-    let inner = |open: &str, close: &str| {
-        text.strip_prefix(open).and_then(|rest| rest.strip_suffix(close)).unwrap_or(text).to_owned()
-    };
+    let inner = |open: &str, close: &str| text.strip_prefix(open).and_then(|rest| rest.strip_suffix(close)).unwrap_or(text).to_owned();
     match node.kind() {
         "command_name" => node.named_child(0).map_or_else(|| text.to_owned(), |word| value(word, source)),
         "raw_string" => inner("'", "'"),
@@ -206,9 +204,8 @@ impl<'t> Cmd<'t> {
                 }
                 let what = if name == "chmod" { "the permissions" } else { "the owner" };
                 args.iter().filter(|arg| !arg.starts_with('-')).find_map(|arg| {
-                    destructive_place(arg, dirs).map(|hit| {
-                        asks(Risk::Access, format!("changes {what} of {} recursively ({})", shown(arg), hit.phrase()))
-                    })
+                    destructive_place(arg, dirs)
+                        .map(|hit| asks(Risk::Access, format!("changes {what} of {} recursively ({})", shown(arg), hit.phrase())))
                 })
             }
             "dd" => args
@@ -252,9 +249,10 @@ impl<'t> Cmd<'t> {
             }
             "vssadmin" => (has("delete") && has("shadows")).then(shadow_copies),
             "wmic" => (has("shadowcopy") && has("delete")).then(shadow_copies),
-            "cipher" => lower.iter().any(|arg| arg.starts_with("/w")).then(|| {
-                asks(Risk::DataLoss, "cipher /w overwrites the free space on a drive, so deleted files can never be recovered")
-            }),
+            "cipher" => lower
+                .iter()
+                .any(|arg| arg.starts_with("/w"))
+                .then(|| asks(Risk::DataLoss, "cipher /w overwrites the free space on a drive, so deleted files can never be recovered")),
             "reg" => {
                 let machine_wide = lower.first().is_some_and(|op| op == "delete")
                     && lower.get(1).is_some_and(|key| key.starts_with("hklm") || key.starts_with("hkey_local_machine"));
@@ -326,8 +324,7 @@ impl<'t> Cmd<'t> {
             return None;
         }
         targets.iter().find_map(|target| {
-            destructive_place(target, dirs)
-                .map(|hit| asks(Risk::DataLoss, format!("removes {} ({})", shown(target), hit.phrase())))
+            destructive_place(target, dirs).map(|hit| asks(Risk::DataLoss, format!("removes {} ({})", shown(target), hit.phrase())))
         })
     }
 
@@ -350,9 +347,7 @@ fn shown(path: &str) -> &str {
 /// Options and assignments a wrapper takes before the command
 /// (`env -i X=1`, `nice -n 10`, `timeout 5s`).
 fn is_wrapper_option(word: &str) -> bool {
-    word.starts_with('-')
-        || word.contains('=')
-        || word.trim_end_matches(['s', 'm', 'h', 'd']).parse::<f64>().is_ok()
+    word.starts_with('-') || word.contains('=') || word.trim_end_matches(['s', 'm', 'h', 'd']).parse::<f64>().is_ok()
 }
 
 /// Where the command of `words` starts: past leading assignments (`X=1`)
@@ -382,14 +377,49 @@ pub(crate) fn command_start(words: &[&str]) -> usize {
 /// A wrapper's options that take the next word as their value.
 fn wrapper_value_options(wrapper: &str) -> &'static [&'static str] {
     match wrapper {
-        "sudo" => &["-u", "-g", "-h", "-p", "-C", "-D", "-r", "-t", "-U", "-T", "--user", "--group", "--host", "--prompt", "--chdir", "--role", "--type", "--other-user"],
+        "sudo" => &[
+            "-u",
+            "-g",
+            "-h",
+            "-p",
+            "-C",
+            "-D",
+            "-r",
+            "-t",
+            "-U",
+            "-T",
+            "--user",
+            "--group",
+            "--host",
+            "--prompt",
+            "--chdir",
+            "--role",
+            "--type",
+            "--other-user",
+        ],
         "doas" => &["-u", "-C"],
         "env" => &["-u", "-C", "--unset", "--chdir"],
         "nice" => &["-n", "--adjustment"],
         "ionice" => &["-c", "-n", "-p", "-P", "-u", "--class", "--classdata", "--pid", "--pgid", "--uid"],
         "timeout" => &["-s", "-k", "--signal", "--kill-after"],
         "stdbuf" => &["-i", "-o", "-e", "--input", "--output", "--error"],
-        "xargs" => &["-I", "-n", "-P", "-L", "-s", "-d", "-E", "-a", "--max-args", "--max-procs", "--max-lines", "--max-chars", "--delimiter", "--eof", "--arg-file"],
+        "xargs" => &[
+            "-I",
+            "-n",
+            "-P",
+            "-L",
+            "-s",
+            "-d",
+            "-E",
+            "-a",
+            "--max-args",
+            "--max-procs",
+            "--max-lines",
+            "--max-chars",
+            "--delimiter",
+            "--eof",
+            "--arg-file",
+        ],
         _ => &[],
     }
 }
@@ -684,8 +714,28 @@ fn is_drive_path(path: &str) -> bool {
 
 /// Folders whose loss is a disaster, at any depth up to two below them.
 const SYSTEM_DIRS: [&str; 22] = [
-    "bin", "boot", "dev", "etc", "lib", "lib32", "lib64", "opt", "proc", "root", "sbin", "srv", "sys", "usr", "var",
-    "system", "library", "applications", "private", "windows", "program files", "program files (x86)",
+    "bin",
+    "boot",
+    "dev",
+    "etc",
+    "lib",
+    "lib32",
+    "lib64",
+    "opt",
+    "proc",
+    "root",
+    "sbin",
+    "srv",
+    "sys",
+    "usr",
+    "var",
+    "system",
+    "library",
+    "applications",
+    "private",
+    "windows",
+    "program files",
+    "program files (x86)",
 ];
 
 /// The kind of folder a recursive command would wipe.
@@ -696,8 +746,12 @@ enum Place {
     TopLevel,
     /// `yours`: the user's own home, rather than any folder under `/home`
     /// or `/Users`.
-    Home { yours: bool },
-    InHome { yours: bool },
+    Home {
+        yours: bool,
+    },
+    InHome {
+        yours: bool,
+    },
     System,
     Project,
     ProjectParent,
@@ -801,7 +855,18 @@ fn spelled_place(path: &str) -> Option<Place> {
             };
         }
     }
-    for root in ["$env:systemdrive", "%systemdrive%", "$env:homedrive", "%homedrive%", "$env:systemroot", "%systemroot%", "$env:windir", "%windir%", "$env:programfiles", "%programfiles%"] {
+    for root in [
+        "$env:systemdrive",
+        "%systemdrive%",
+        "$env:homedrive",
+        "%homedrive%",
+        "$env:systemroot",
+        "%systemroot%",
+        "$env:windir",
+        "%windir%",
+        "$env:programfiles",
+        "%programfiles%",
+    ] {
         if let Some(rest) = text.strip_prefix(root)
             && (rest.is_empty() || rest.starts_with('/'))
         {
@@ -819,8 +884,7 @@ fn spelled_place(path: &str) -> Option<Place> {
     let root = if drive { Place::DriveRoot } else { Place::FsRoot };
     let Some(parts) = normal_parts(rest) else { return Some(root) };
     let home = home_parts().unwrap_or_default();
-    let in_home =
-        !home.is_empty() && parts.len() >= home.len() && parts.iter().zip(&home).all(|(part, home)| *part == home.as_str());
+    let in_home = !home.is_empty() && parts.len() >= home.len() && parts.iter().zip(&home).all(|(part, home)| *part == home.as_str());
     if in_home && parts.len() == home.len() {
         return Some(Place::Home { yours: true });
     }
@@ -844,7 +908,11 @@ fn spelled_place(path: &str) -> Option<Place> {
 /// drive.
 fn absolute_rest(text: &str) -> Option<(&str, bool)> {
     let bytes = text.as_bytes();
-    let msys_drive = bytes.len() >= 2 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes.get(2).is_none_or(|&b| b == b'/') && dove_os::shells::MSYS;
+    let msys_drive = bytes.len() >= 2
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes.get(2).is_none_or(|&b| b == b'/')
+        && dove_os::shells::MSYS;
     if is_drive_path(text) || msys_drive {
         Some((&text[2..], true))
     } else if text.starts_with('/') {

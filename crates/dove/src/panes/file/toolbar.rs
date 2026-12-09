@@ -77,15 +77,7 @@ impl FilePanel {
             .filter_map(|row| {
                 let start = rope.line_start_offset(row);
                 let line = editor.range_to_bounds(&(start..start))?;
-                Some(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top(line.top() - pane.top())
-                        .w(super::gutter::WIDTH)
-                        .h(line.size.height)
-                        .bg(color),
-                )
+                Some(div().absolute().left_0().top(line.top() - pane.top()).w(super::gutter::WIDTH).h(line.size.height).bg(color))
             })
             .collect();
         (!rows.is_empty()).then(|| div().absolute().top_0().left_0().size_full().children(rows).into_any_element())
@@ -94,14 +86,24 @@ impl FilePanel {
     /// The toolbar over a selection made in the focused editor, while no
     /// menu or popover covers it.
     pub(super) fn render_selection_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.menu.is_some() || self.peek.is_some() || self.quick_fix.is_some() || self.rename.is_some() || self.load_error.is_some() || self.rendered {
+        if self.menu.is_some()
+            || self.peek.is_some()
+            || self.quick_fix.is_some()
+            || self.rename.is_some()
+            || self.load_error.is_some()
+            || self.rendered
+        {
             return None;
         }
         let editor = self.editor.read(cx);
         let range = editor.selected_range();
         // Explain's answer under the selection takes the toolbar's place
         // (162146 "Explain the selection").
-        if range.is_empty() || !editor.focus_handle(cx).is_focused(window) || self.is_next_edit_selection(&range) || self.ai.explain.is_some() {
+        if range.is_empty()
+            || !editor.focus_handle(cx).is_focused(window)
+            || self.is_next_edit_selection(&range)
+            || self.ai.explain.is_some()
+        {
             return None;
         }
         let rope = editor.text();

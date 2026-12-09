@@ -89,7 +89,8 @@ impl Stuck {
         let checks = || results.iter().filter(|result| result.tool_name != write::NAME && result.tool_name != edit::NAME);
         // The check that failed now passes: what it tried worked.
         if self.check.is_some()
-            && checks().any(|result| !result.is_error && !text_of(&result.content).contains("FAILED") && check_of(calls, result) == self.check)
+            && checks()
+                .any(|result| !result.is_error && !text_of(&result.content).contains("FAILED") && check_of(calls, result) == self.check)
         {
             *self = Self::default();
         }
@@ -175,14 +176,23 @@ impl Agent {
         let said = format!("{server} · {tool} timed out after {after}");
         let title = crate::mcp::server_title(server);
         let reason = format!("{title} isn't responding");
-        let card = facts(&[("kind", "tool".into()), ("who", who.unwrap_or_default()), ("server", server.into()), ("tool", tool.into()), ("since", now_ms().to_string())]);
+        let card = facts(&[
+            ("kind", "tool".into()),
+            ("who", who.unwrap_or_default()),
+            ("server", server.into()),
+            ("tool", tool.into()),
+            ("since", now_ms().to_string()),
+        ]);
         let option = |id: &str, label: String, kind| ApprovalOption { id: id.into(), label, kind };
         let approval = Approval {
             id,
             title: format!("{whose}, the {title} server, stopped answering"),
             detail: Some(format!("{reason}\n{said}\n{card}")),
             tool: None,
-            options: vec![option("restart", format!("Restart {title} server"), ApprovalKind::AllowOnce), option("skip", "Skip the tool".into(), ApprovalKind::Choice)],
+            options: vec![
+                option("restart", format!("Restart {title} server"), ApprovalKind::AllowOnce),
+                option("skip", "Skip the tool".into(), ApprovalKind::Choice),
+            ],
             request: None,
         };
         if let (Some(run), Some(node)) = (&self.flow_run, &self.node) {
@@ -197,7 +207,9 @@ impl Agent {
             }
             (
                 format!("You restarted {title}"),
-                format!("<system-reminder>The user restarted the `{server}` MCP server after `{tool}` timed out: call it again.</system-reminder>"),
+                format!(
+                    "<system-reminder>The user restarted the `{server}` MCP server after `{tool}` timed out: call it again.</system-reminder>"
+                ),
             )
         } else {
             (
@@ -220,7 +232,8 @@ impl Agent {
         let name = file.rsplit(['/', '\\']).next().unwrap_or(file);
         let what = if line.to_lowercase().contains("test") { "test" } else { "check" };
         let whose = who.clone().unwrap_or_else(|| "The agent".to_owned());
-        let card = facts(&[("kind", "stuck".into()), ("who", who.unwrap_or_default()), ("file", name.to_owned()), ("edits", edits.to_string())]);
+        let card =
+            facts(&[("kind", "stuck".into()), ("who", who.unwrap_or_default()), ("file", name.to_owned()), ("edits", edits.to_string())]);
         let option = |id: &str, label: String, kind| ApprovalOption { id: id.into(), label, kind };
         let approval = Approval {
             id,
@@ -242,15 +255,15 @@ impl Agent {
                 self.stuck.more();
                 self.steering.push_back(UserInput { text: hint.trim().to_owned(), attachments: Vec::new() });
                 false
-            },
+            }
             (Some("more"), _) => {
                 self.stuck.more();
                 false
-            },
+            }
             _ => {
                 self.notice(NoticeLevel::Info, "Stopped: it looked stuck. Its work so far is kept.".into());
                 true
-            },
+            }
         }
     }
 }
@@ -260,7 +273,13 @@ mod tests {
     use super::*;
 
     fn result(name: &str, text: &str, is_error: bool) -> ToolResultMessage {
-        ToolResultMessage { tool_call_id: format!("{name}-id"), tool_name: name.into(), content: vec![Content::Text { text: text.into(), text_signature: None }], is_error, timestamp: 0 }
+        ToolResultMessage {
+            tool_call_id: format!("{name}-id"),
+            tool_name: name.into(),
+            content: vec![Content::Text { text: text.into(), text_signature: None }],
+            is_error,
+            timestamp: 0,
+        }
     }
 
     #[test]
@@ -298,7 +317,12 @@ mod tests {
         let mut stuck = Stuck::default();
         let edit = vec![("e".to_owned(), edit::NAME.to_owned(), serde_json::json!({ "path": "src/x.ts", "edits": [] }))];
         let run = vec![("t".to_owned(), "bash".to_owned(), serde_json::json!({ "command": "npx jest" }))];
-        let jest = |test: &str| [ToolResultMessage { tool_call_id: "t".into(), ..result("bash", &format!("FAIL src/x.test.ts\n  \u{25cf} sums \u{203a} {test}\n"), true) }];
+        let jest = |test: &str| {
+            [ToolResultMessage {
+                tool_call_id: "t".into(),
+                ..result("bash", &format!("FAIL src/x.test.ts\n  \u{25cf} sums \u{203a} {test}\n"), true)
+            }]
+        };
         for _ in 0..3 {
             stuck.observe(&edit, &[]);
             stuck.observe(&run, &jest("adds"));

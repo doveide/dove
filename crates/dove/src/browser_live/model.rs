@@ -336,10 +336,7 @@ mod tests {
         model.apply(LiveEvent::Queued { burst: 3, ops: 2 }, now);
         model.apply(step("c1", "click", "Clicking e5", 3, 1), now);
         model.apply(LiveEvent::Aim { call_id: "c1".into(), caption: "Clicking “Bump”".into(), target: target() }, now);
-        assert_eq!(
-            model.caption().unwrap(),
-            Caption { text: "Clicking “Bump”".into(), detail: Some("step 1 of 2".into()) }
-        );
+        assert_eq!(model.caption().unwrap(), Caption { text: "Clicking “Bump”".into(), detail: Some("step 1 of 2".into()) });
         assert_eq!(model.dots(), [Dot::Done, Dot::Done, Dot::Running, Dot::Queued]);
         model.apply(done("c1", None), now);
         model.apply(step("c2", "click", "Clicking e5", 3, 2), now);

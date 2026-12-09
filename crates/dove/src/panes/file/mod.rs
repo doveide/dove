@@ -27,26 +27,27 @@ use gpui_kit::*;
 
 use crate::{
     actions::{
-        AskAgentAboutSelection, CloseFile, CopyPath, CopyRelativePath, FILE_CONTEXT, FindReferences, FormatDocument, KeepChanges,
-        GoToImplementation, GoToTypeDefinition, OpenMarkdownPreview, OpenTerminalHere, QuickFix, RenameSymbol,
-        RevealInFiles, SaveFile, ShowDisassembly, ToggleMarkdownMode,
+        AskAgentAboutSelection, CloseFile, CopyPath, CopyRelativePath, FILE_CONTEXT, FindReferences, FormatDocument, GoToImplementation,
+        GoToTypeDefinition, KeepChanges, OpenMarkdownPreview, OpenTerminalHere, QuickFix, RenameSymbol, RevealInFiles, SaveFile,
+        ShowDisassembly, ToggleMarkdownMode,
     },
     chrome::{
         confirm::Confirm,
         hover_card::{HoverAsk, HoverCard, HoverCardEvent, HoverCardRequest},
-        server_bar,
         quick_fix::{self, QuickFix as QuickFixPopover, QuickFixEvent, QuickFixRequest},
         references::{self, ReferencesEvent, ReferencesPopover, ReferencesRequest},
         rename::{self, RenameEvent, RenamePopover, RenameRequest},
+        server_bar,
         signature_help::SignatureHelp,
     },
     lsp::{self, Goto, LspDocument, Reference, RenameTarget},
     panes::{
-        FileState, PaneDeps, SELECT_EASE, build, ease, ease_id, file_icon, language_for, language_label,
-        mix, panel_state,
-        image_view::{self, ImageView, Kind as ImageKind},
-        problems::{self, EditorProblems},
+        FileState, PaneDeps, SELECT_EASE, build,
         debug::{self as debugger, editor::EditorDebug},
+        ease, ease_id, file_icon,
+        image_view::{self, ImageView, Kind as ImageKind},
+        language_for, language_label, mix, panel_state,
+        problems::{self, EditorProblems},
     },
     project::{NoticeLevel, Project, ProjectEvent},
     theme::tokens,
@@ -54,30 +55,30 @@ use crate::{
 };
 
 mod agent_changes;
-mod disk;
-mod states;
-mod ask;
-mod menus;
-mod peek;
-mod gutter;
-mod toolbar;
 mod ai_change;
-mod explain;
-mod typing;
-mod inline_edit;
-mod views;
-mod lightbulb;
-mod find;
-mod caret;
-mod editorconfig;
-pub(crate) mod prefs;
-mod minimap;
+mod ask;
 mod blame;
+mod caret;
+mod disk;
+mod editorconfig;
+mod explain;
+mod find;
+mod gutter;
+mod inline_edit;
+mod lightbulb;
+mod menus;
+mod minimap;
+mod peek;
+pub(crate) mod prefs;
+mod states;
+mod toolbar;
+mod typing;
+mod views;
 
+use agent_changes::AgentChanges;
+pub(crate) use agent_changes::agent_editing_line;
 pub(crate) use ask::Ask;
 pub(crate) use explain::{cost_text, model_and_cost};
-pub(crate) use agent_changes::agent_editing_line;
-use agent_changes::AgentChanges;
 
 actions!(
     dove,
@@ -303,13 +304,7 @@ pub struct FilePanel {
 }
 
 impl FilePanel {
-    pub fn new(
-        deps: PaneDeps,
-        path: PathBuf,
-        rendered: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(deps: PaneDeps, path: PathBuf, rendered: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let language = language_for(&path);
         // A picture opens in the image view, not read as text here; an SVG
         // is text too, for its Source mode.
@@ -328,8 +323,7 @@ impl FilePanel {
         let image_kind = named_image.or_else(|| load_error.as_ref().and_then(|_| image_view::sniff_file(&path)));
         let image = image_kind.map(|kind| cx.new(|cx| ImageView::new(path.clone(), kind, &deps.project, cx)));
         // Else it says it isn't text, and how big it is.
-        let binary = (image.is_none() && load_error.as_deref() == Some(states::NOT_TEXT))
-            .then(|| states::file_size(&path).unwrap_or(0));
+        let binary = (image.is_none() && load_error.as_deref() == Some(states::NOT_TEXT)).then(|| states::file_size(&path).unwrap_or(0));
         let line_number_size = tokens(cx).line_number_size;
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
@@ -340,10 +334,7 @@ impl FilePanel {
                 // Ctrl F goes to the pane's find bar (find.rs), not the
                 // editor's own search panel.
                 .searchable(false)
-                .tab_size(TabSize {
-                    tab_size: 4,
-                    hard_tabs: false,
-                })
+                .tab_size(TabSize { tab_size: 4, hard_tabs: false })
                 .soft_wrap(false)
                 .default_value(text.clone())
         });
@@ -380,19 +371,9 @@ impl FilePanel {
         let hint = suggestion_hint(cx);
         editor.update(cx, |editor, _| editor.set_inline_completion_hint(Some(hint)));
         let hover_card = cx.new(|cx| {
-            let place = deps
-                .project
-                .read(cx)
-                .relative(&path)
-                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            let place = deps.project.read(cx).relative(&path).unwrap_or_else(|| path.to_string_lossy().into_owned());
             HoverCard::new(
-                HoverCardRequest {
-                    editor: editor.clone(),
-                    place,
-                    language,
-                    doc: lsp.clone(),
-                    workspace: deps.workspace.clone(),
-                },
+                HoverCardRequest { editor: editor.clone(), place, language, doc: lsp.clone(), workspace: deps.workspace.clone() },
                 window,
                 cx,
             )
@@ -486,11 +467,7 @@ impl FilePanel {
         if lsp.is_some() {
             subscriptions.extend(Self::observe_lsp(cx));
         }
-        let name: SharedString = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default()
-            .into();
+        let name: SharedString = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default().into();
         let crumbs = crumbs_for(deps.project.read(cx), &path);
 
         let mut this = Self {
@@ -659,12 +636,7 @@ impl FilePanel {
         }
         let old = std::mem::replace(&mut self.path, path);
         views::register(cx.weak_entity(), Some(&old), &self.path, cx);
-        self.name = self
-            .path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default()
-            .into();
+        self.name = self.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default().into();
         self.crumbs = crumbs_for(self.deps.project.read(cx), &self.path);
         let language = language_for(&self.path);
         self.editor.update(cx, |editor, cx| editor.set_highlighter(language, cx));
@@ -840,10 +812,7 @@ impl FilePanel {
     /// Recompute the gutter against the git index after `delay`.
     fn schedule_diff(&mut self, delay: Duration, cx: &mut Context<Self>) {
         let project = self.deps.project.read(cx);
-        let (Some(root), Some(relative)) = (
-            project.git_root().map(Path::to_path_buf),
-            project.git_relative(&self.path),
-        ) else {
+        let (Some(root), Some(relative)) = (project.git_root().map(Path::to_path_buf), project.git_relative(&self.path)) else {
             self.set_hunks(Vec::new(), false, cx);
             self.refresh_blame(cx);
             return;
@@ -853,10 +822,7 @@ impl FilePanel {
             if !delay.is_zero() {
                 cx.background_executor().timer(delay).await;
             }
-            let result = cx
-                .background_executor()
-                .spawn(async move { dove_git::diff_against_index(&root, &relative, &text) })
-                .await;
+            let result = cx.background_executor().spawn(async move { dove_git::diff_against_index(&root, &relative, &text) }).await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok(Some(hunks)) => this.set_hunks(hunks, true, cx),
                 Ok(None) => this.set_hunks(Vec::new(), false, cx),
@@ -894,28 +860,16 @@ impl FilePanel {
                         // An empty line still needs a non-empty range to mark it.
                         end = (end + 1).min(total);
                     }
-                    let color = if hunk.kind == HunkKind::Added {
-                        t.git_added
-                    } else {
-                        t.git_modified
-                    };
+                    let color = if hunk.kind == HunkKind::Added { t.git_added } else { t.git_modified };
                     (start..end, color)
                 }
                 HunkKind::Deleted => {
-                    let offset = if hunk.start >= lines {
-                        total
-                    } else {
-                        rope.line_start_offset(hunk.start)
-                    };
+                    let offset = if hunk.start >= lines { total } else { rope.line_start_offset(hunk.start) };
                     (offset..offset, t.git_deleted)
                 }
             };
             marks.push(GutterDecoration::new(range.clone()).with_color(color));
-            ruler.push(
-                OverviewRulerDecoration::new(range)
-                    .with_lane(OverviewRulerLane::Left)
-                    .with_color(color),
-            );
+            ruler.push(OverviewRulerDecoration::new(range).with_lane(OverviewRulerLane::Left).with_color(color));
         }
         // Settings › Editor › Show changes next to line numbers: off, no
         // marks in the gutter or on the scrollbar.
@@ -948,10 +902,7 @@ impl FilePanel {
             return;
         }
         let format_on_save = prefs::EditorPrefs::read(Some(&self.project_root(cx))).format_on_save;
-        let formatter = self
-            .lsp
-            .clone()
-            .filter(|lsp| format_on_save && lsp.has_formatting(cx));
+        let formatter = self.lsp.clone().filter(|lsp| format_on_save && lsp.has_formatting(cx));
         let Some(formatter) = formatter else {
             self.write(window, cx);
             if close && !self.dirty {
@@ -1049,8 +1000,7 @@ impl FilePanel {
             LineEnding::Crlf => text.replace('\n', "\r\n"),
         };
         // Files on SSH hosts are written over SFTP.
-        let written = crate::remote::fs::write(&self.path, on_disk.as_bytes())
-            .unwrap_or_else(|| std::fs::write(&self.path, &on_disk));
+        let written = crate::remote::fs::write(&self.path, on_disk.as_bytes()).unwrap_or_else(|| std::fs::write(&self.path, &on_disk));
         match written {
             Ok(()) => {
                 self.saved = text;
@@ -1079,12 +1029,7 @@ impl FilePanel {
                 cx.emit(PanelEvent::LayoutChanged);
                 cx.notify();
             }
-            Err(err) => notify(
-                window,
-                cx,
-                NoticeLevel::Error,
-                format!("Could not save {}: {err}", self.path.display()),
-            ),
+            Err(err) => notify(window, cx, NoticeLevel::Error, format!("Could not save {}: {err}", self.path.display())),
         }
     }
 
@@ -1223,12 +1168,7 @@ impl FilePanel {
         let request = QuickFixRequest {
             editor: self.editor.clone(),
             path: self.path.clone(),
-            place: self
-                .deps
-                .project
-                .read(cx)
-                .relative(&self.path)
-                .unwrap_or_else(|| self.path.to_string_lossy().into_owned()),
+            place: self.deps.project.read(cx).relative(&self.path).unwrap_or_else(|| self.path.to_string_lossy().into_owned()),
             language: language_for(&self.path),
             doc: self.lsp.clone(),
         };
@@ -1353,9 +1293,7 @@ impl FilePanel {
                     let workspace = this.deps.workspace.clone();
                     // After this pane's update: the workspace reads its panes.
                     window.defer(cx, move |window, cx| {
-                        let _ = workspace.update(cx, |workspace, cx| {
-                            workspace.open_file_at(place.path, place.line, place.col, window, cx)
-                        });
+                        let _ = workspace.update(cx, |workspace, cx| workspace.open_file_at(place.path, place.line, place.col, window, cx));
                     });
                 }
                 Ok(places) => this.open_places(title, empty, Task::ready(Ok(places)), offset, window, cx),
@@ -1384,22 +1322,13 @@ impl FilePanel {
                 match prepared {
                     Ok(Some(target)) => this.open_rename(doc, rope, target, window, cx),
                     Ok(None) => notify(window, cx, NoticeLevel::Info, "Nothing to rename here"),
-                    Err(err) => {
-                        notify(window, cx, NoticeLevel::Error, format!("Can't rename: {}", lsp::error_text(&err)))
-                    }
+                    Err(err) => notify(window, cx, NoticeLevel::Error, format!("Can't rename: {}", lsp::error_text(&err))),
                 }
             });
         });
     }
 
-    fn open_rename(
-        &mut self,
-        doc: Rc<LspDocument>,
-        rope: input::Rope,
-        target: RenameTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_rename(&mut self, doc: Rc<LspDocument>, rope: input::Rope, target: RenameTarget, window: &mut Window, cx: &mut Context<Self>) {
         let request = RenameRequest { editor: self.editor.clone(), doc, rope, target };
         let popover = cx.new(|cx| RenamePopover::new(request, window, cx));
         let subscription = cx.subscribe_in(&popover, window, |this, _, event: &RenameEvent, window, cx| match event {
@@ -1506,15 +1435,9 @@ impl FilePanel {
                     .gap(px(6.))
                     .flex_none()
                     .when(ix > 0 || led, |this| this.child(chevron()))
-                    .child(
-                        div()
-                            .when(ix == last, |this| this.text_color(t.text_secondary))
-                            .child(part.clone()),
-                    )
+                    .child(div().when(ix == last, |this| this.text_color(t.text_secondary)).child(part.clone()))
             }))
-            .when_some(symbol, |this, symbol| {
-                this.child(chevron()).child(div().min_w_0().truncate().text_color(t.text).child(symbol))
-            })
+            .when_some(symbol, |this, symbol| this.child(chevron()).child(div().min_w_0().truncate().text_color(t.text).child(symbol)))
             .child(div().flex_1())
             .when(self.load_error.is_none(), |this| {
                 this.child(
@@ -1541,12 +1464,8 @@ impl FilePanel {
 
 /// The breadcrumb for `path`: the folder's name, then each path component.
 pub(crate) fn crumbs_for(project: &Project, path: &Path) -> Vec<SharedString> {
-    let relative = project
-        .relative(path)
-        .unwrap_or_else(|| path.to_string_lossy().into_owned());
-    std::iter::once(project.name())
-        .chain(relative.split('/').map(|part| SharedString::from(part.to_owned())))
-        .collect()
+    let relative = project.relative(path).unwrap_or_else(|| path.to_string_lossy().into_owned());
+    std::iter::once(project.name()).chain(relative.split('/').map(|part| SharedString::from(part.to_owned()))).collect()
 }
 
 /// Read `path` as UTF-8, normalising line endings to `\n`.
@@ -1565,13 +1484,8 @@ pub(crate) fn read_text(path: &Path) -> Result<(String, LineEnding), SharedStrin
             std::fs::read(path).map_err(|err| SharedString::from(err.to_string()))?
         }
     };
-    let text = String::from_utf8(bytes)
-        .map_err(|_| SharedString::from(states::NOT_TEXT))?;
-    if text.contains("\r\n") {
-        Ok((text.replace("\r\n", "\n"), LineEnding::Crlf))
-    } else {
-        Ok((text, LineEnding::Lf))
-    }
+    let text = String::from_utf8(bytes).map_err(|_| SharedString::from(states::NOT_TEXT))?;
+    if text.contains("\r\n") { Ok((text.replace("\r\n", "\n"), LineEnding::Crlf)) } else { Ok((text, LineEnding::Lf)) }
 }
 
 impl EventEmitter<PanelEvent> for FilePanel {}
@@ -1596,13 +1510,7 @@ impl BasePanel for FilePanel {
     }
 
     fn dump(&self, _: &App) -> PanelState {
-        panel_state(
-            PANEL_NAME,
-            &FileState {
-                path: self.path.clone(),
-                rendered: self.rendered,
-            },
-        )
+        panel_state(PANEL_NAME, &FileState { path: self.path.clone(), rendered: self.rendered })
     }
 }
 
@@ -1618,9 +1526,7 @@ impl Panel for FilePanel {
             .gap(px(7.))
             .child(self.loading_icon(&t).unwrap_or_else(|| file_icon(&self.path, t.text_secondary, &t).size(px(14.)).into_any_element()))
             .child(div().min_w_0().truncate().child(self.name.clone()))
-            .when(self.dirty, |this| {
-                this.child(div().size(px(6.)).flex_none().rounded_full().bg(t.accent))
-            })
+            .when(self.dirty, |this| this.child(div().size(px(6.)).flex_none().rounded_full().bg(t.accent)))
     }
 
     /// The header meta, as the design orders it: the markdown mode switch,
@@ -1632,13 +1538,7 @@ impl Panel for FilePanel {
         let rendered = self.rendered;
         let this = cx.weak_entity();
         let segments = (markdown || self.is_svg()).then(|| {
-            let shown = ease(
-                ease_id("file-md-mode", cx.entity_id().as_u64()),
-                if rendered { 0. } else { 1. },
-                SELECT_EASE,
-                window,
-                cx,
-            );
+            let shown = ease(ease_id("file-md-mode", cx.entity_id().as_u64()), if rendered { 0. } else { 1. }, SELECT_EASE, window, cx);
             let segment = |id: &'static str, label: &'static str, on: f32, value: bool| {
                 let this = this.clone();
                 div()
@@ -1779,13 +1679,7 @@ impl Render for FilePanel {
                 .id("file-rendered")
                 .track_focus(&self.focus_handle)
                 .size_full()
-                .child(
-                    TextView::new(view)
-                        .px(px(20.))
-                        .py(px(16.))
-                        .scrollable(true)
-                        .selectable(true),
-                )
+                .child(TextView::new(view).px(px(20.)).py(px(16.)).scrollable(true).selectable(true))
                 .into_any_element()
         } else {
             // The gutter, the code and the scrollbar are laid out by
@@ -1840,13 +1734,7 @@ impl Render for FilePanel {
             .key_context(FILE_CONTEXT)
             .size_full()
             .relative()
-            .child(
-                canvas(move |pane, _, _| bounds.set(pane), |_, _, _, _| {})
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full(),
-            )
+            .child(canvas(move |pane, _, _| bounds.set(pane), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
             // Keeps the gutter's square fill off the pane's rounded bottom
             // corner.
             .pb(px(4.))
@@ -1861,9 +1749,7 @@ impl Render for FilePanel {
             .on_action(cx.listener(|this, _: &CopyRelativePath, _, cx| this.copy_path(true, cx)))
             .on_action(cx.listener(|this, _: &RevealInFiles, window, cx| this.reveal_in_files(window, cx)))
             .on_action(cx.listener(|this, _: &OpenTerminalHere, window, cx| this.open_terminal_here(window, cx)))
-            .on_action(cx.listener(|this, _: &AskAgentAboutSelection, window, cx| {
-                this.send_to_agents(Ask::AboutCode, window, cx)
-            }))
+            .on_action(cx.listener(|this, _: &AskAgentAboutSelection, window, cx| this.send_to_agents(Ask::AboutCode, window, cx)))
             .on_action(cx.listener(|this, _: &FormatDocument, window, cx| this.format(window, cx)))
             .on_action(cx.listener(|this, _: &FormatSelection, window, cx| this.format_selection(window, cx)))
             .on_action(cx.listener(|this, _: &KeepChanges, window, cx| this.keep_change_at_cursor(window, cx)))
@@ -1872,12 +1758,8 @@ impl Render for FilePanel {
                 let offset = this.editor.read(cx).cursor();
                 this.open_references(offset, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &GoToTypeDefinition, window, cx| {
-                this.go_to(Goto::TypeDefinition, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &GoToImplementation, window, cx| {
-                this.go_to(Goto::Implementation, window, cx)
-            }))
+            .on_action(cx.listener(|this, _: &GoToTypeDefinition, window, cx| this.go_to(Goto::TypeDefinition, window, cx)))
+            .on_action(cx.listener(|this, _: &GoToImplementation, window, cx| this.go_to(Goto::Implementation, window, cx)))
             .on_action(cx.listener(|this, _: &RenameSymbol, window, cx| this.start_rename(window, cx)))
             .on_action(cx.listener(|this, _: &input::Search, window, cx| this.open_find(false, window, cx)))
             .on_action(cx.listener(|this, _: &input::Replace, window, cx| this.open_find(true, window, cx)))
@@ -1908,9 +1790,7 @@ impl Render for FilePanel {
             .on_action(cx.listener(|this, _: &AddToChat, window, cx| this.send_to_agents(Ask::AddToChat, window, cx)))
             .on_action(cx.listener(|this, _: &PeekDefinition, window, cx| this.peek(peek::Peek::Definition, window, cx)))
             .on_action(cx.listener(|this, _: &PeekReferences, window, cx| this.peek(peek::Peek::References, window, cx)))
-            .on_action(cx.listener(|this, _: &PeekImplementations, window, cx| {
-                this.peek(peek::Peek::Implementations, window, cx)
-            }))
+            .on_action(cx.listener(|this, _: &PeekImplementations, window, cx| this.peek(peek::Peek::Implementations, window, cx)))
             .on_action(cx.listener(|this, _: &ChangeAllOccurrences, _, cx| this.select_all_occurrences(cx)))
             .on_action(cx.listener(|this, _: &AddNextOccurrence, _, cx| this.add_next_occurrence(cx)))
             .on_action(cx.listener(|this, _: &ToggleLineComment, window, cx| this.toggle_line_comments(window, cx)))
@@ -1943,9 +1823,7 @@ impl Render for FilePanel {
             }))
             // A file that is loading, isn't text or can't be read shows no
             // breadcrumb.
-            .when(!self.is_loading() && (self.load_error.is_none() || self.image.is_some()), |this| {
-                this.child(self.render_breadcrumb(cx))
-            })
+            .when(!self.is_loading() && (self.load_error.is_none() || self.image.is_some()), |this| this.child(self.render_breadcrumb(cx)))
             .children(self.render_blame_bar(cx))
             .children(self.render_disk_banner(cx))
             .children(crate::pages::settings::json::banner(&self.path, cx))
@@ -1978,12 +1856,7 @@ impl Render for FilePanel {
             })
             .when(!self.rendered && self.load_error.is_none(), |this| {
                 this.relative()
-                    .children(debugger::toolbar::for_file_pane(
-                        &self.path,
-                        cx.entity_id(),
-                        &self.deps.workspace,
-                        cx,
-                    ))
+                    .children(debugger::toolbar::for_file_pane(&self.path, cx.entity_id(), &self.deps.workspace, cx))
                     .children(self.debug.overlay(cx))
             })
     }

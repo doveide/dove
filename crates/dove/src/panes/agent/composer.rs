@@ -784,10 +784,7 @@ impl Composer {
             .enumerate()
             .map(|(ix, attachment)| (ChipSource::Attached(ix), &attachment.path, None, attachment.is_image()));
         for (n, (source, path, lines, image)) in pinned.chain(attached).enumerate() {
-            let name = path
-                .file_name()
-                .map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy())
-                .into_owned();
+            let name = path.file_name().map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy()).into_owned();
             chips.push(Chip {
                 source,
                 name: name.into(),
@@ -882,12 +879,8 @@ impl Composer {
     fn save_pasted(&mut self, images: Vec<Image>, window: &mut Window, cx: &mut Context<Self>) {
         let dir = attach::paste_dir();
         let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-        let saving = cx.background_spawn(async move {
-            images
-                .iter()
-                .map(|image| attach::save_image(image, &dir, &stamp))
-                .collect::<Vec<_>>()
-        });
+        let saving =
+            cx.background_spawn(async move { images.iter().map(|image| attach::save_image(image, &dir, &stamp)).collect::<Vec<_>>() });
         cx.spawn_in(window, async move |this, cx| {
             let saved = saving.await;
             this.update_in(cx, |this, window, cx| {
@@ -907,12 +900,8 @@ impl Composer {
 
     /// The paperclip: pick files to attach.
     fn pick_files(&mut self, cx: &mut Context<Self>) {
-        let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("Attach".into()),
-        });
+        let picked =
+            cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Attach".into()) });
         cx.spawn(async move |this, cx| match picked.await {
             Ok(Ok(Some(paths))) => {
                 this.update(cx, |this, cx| this.add_paths(paths, cx)).ok();
@@ -939,10 +928,7 @@ impl Composer {
         let events = stream.events();
         let task = cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = events.recv().await {
-                if this
-                    .update_in(cx, |this, window, cx| this.voice_event(event, window, cx))
-                    .is_err()
-                {
+                if this.update_in(cx, |this, window, cx| this.voice_event(event, window, cx)).is_err() {
                     return;
                 }
             }
@@ -1039,7 +1025,11 @@ fn relative(cwd: &Path, path: &Path) -> String {
 /// `text` as a markdown quote: every line led by "> " (blank lines a bare
 /// ">"), so the passage a reply answers reaches the model marked as such.
 pub(crate) fn quote_block(text: &str) -> String {
-    text.trim().lines().map(|line| if line.trim().is_empty() { ">".to_string() } else { format!("> {line}") }).collect::<Vec<_>>().join("\n")
+    text.trim()
+        .lines()
+        .map(|line| if line.trim().is_empty() { ">".to_string() } else { format!("> {line}") })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// A quote's chip: its name, what follows the name, its icon (a file's
@@ -1055,13 +1045,21 @@ pub(crate) fn quote_chip(quote: &Quote) -> (String, String, Option<IconName>, St
             let label = if count == 1 { "· 1 line".to_string() } else { format!("· {count} lines") };
             (excerpt.path.clone(), label, Some(IconName::Terminal), format!("The last output of {}", excerpt.path))
         }
-        code_context::Source::Problems => {
-            (excerpt.path.clone(), format!("· {}", excerpt.last), Some(IconName::TriangleAlert), "The problems the editor reports".to_string())
+        code_context::Source::Problems => (
+            excerpt.path.clone(),
+            format!("· {}", excerpt.last),
+            Some(IconName::TriangleAlert),
+            "The problems the editor reports".to_string(),
+        ),
+        code_context::Source::Symbol(symbol) => {
+            (symbol.clone(), lines_label(lines).to_string(), Some(IconName::Braces), quote_tooltip(&excerpt.path, lines, false))
         }
-        code_context::Source::Symbol(symbol) => (symbol.clone(), lines_label(lines).to_string(), Some(IconName::Braces), quote_tooltip(&excerpt.path, lines, false)),
-        code_context::Source::Declaration => (excerpt.path.clone(), String::new(), Some(IconName::Braces), "The language server's declaration".to_string()),
+        code_context::Source::Declaration => {
+            (excerpt.path.clone(), String::new(), Some(IconName::Braces), "The language server's declaration".to_string())
+        }
         code_context::Source::File => {
-            let name = Path::new(&excerpt.path).file_name().map_or_else(|| excerpt.path.clone(), |name| name.to_string_lossy().into_owned());
+            let name =
+                Path::new(&excerpt.path).file_name().map_or_else(|| excerpt.path.clone(), |name| name.to_string_lossy().into_owned());
             (name, lines_label(lines).to_string(), None, quote_tooltip(&excerpt.path, lines, *before))
         }
     }
@@ -1082,11 +1080,7 @@ fn quote_tooltip(path: &str, (first, last): (u32, u32), before: bool) -> String 
 
 /// How a pinned selection is named in the sent text: "`src/gutter.rs:36-46`".
 fn selection_mention(path: &str, (first, last): (u32, u32)) -> String {
-    if first == last {
-        format!("`{path}:{first}`")
-    } else {
-        format!("`{path}:{first}-{last}`")
-    }
+    if first == last { format!("`{path}:{first}`") } else { format!("`{path}:{first}-{last}`") }
 }
 
 #[cfg(test)]

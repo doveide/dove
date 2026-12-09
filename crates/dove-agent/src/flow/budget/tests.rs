@@ -69,7 +69,10 @@ fn eighty_percent_warns_once_and_the_limit_pauses_until_the_user_continues() {
     assert_eq!(fx.states(), [BudgetState::Warning], "one warning");
     let (warnings, reminder) = budget.warning();
     assert_eq!(warnings, 1);
-    assert_eq!(reminder.unwrap(), "<system-reminder>\nThe run has used 90 % of its $10 budget; finish what you're doing and report.\n</system-reminder>");
+    assert_eq!(
+        reminder.unwrap(),
+        "<system-reminder>\nThe run has used 90 % of its $10 budget; finish what you're doing and report.\n</system-reminder>"
+    );
     assert!(budget.wait(&AbortSignal::default()).is_ok(), "a warning doesn't hold anyone");
 
     assert_eq!(budget.charge(Some(&"n2".into()), 1.25), BudgetState::Paused);
@@ -164,7 +167,8 @@ fn a_copy_over_its_task_budget_asks_alone_and_a_raise_covers_its_siblings() {
 
 #[test]
 fn gates_hold_copies_per_node_and_agents_per_run() {
-    let defs = crate::subagent::discover_agents(&std::env::temp_dir().join("dove-gates-none"), &std::env::temp_dir().join("dove-gates-none"));
+    let defs =
+        crate::subagent::discover_agents(&std::env::temp_dir().join("dove-gates-none"), &std::env::temp_dir().join("dove-gates-none"));
     let mut compiled = super::super::compile::builtin(&defs, crate::roles::Routing::Inherit);
     compiled.agents.get_mut("worker").unwrap().copies = 2;
     compiled.limits.max_agents = 3;

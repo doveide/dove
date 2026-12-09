@@ -103,8 +103,7 @@ pub enum NameRole {
 /// The role of a kind chip's label.
 pub fn role_of(kind: &str) -> NameRole {
     match kind {
-        "class" | "struct" | "union" | "enum" | "type" | "interface" | "trait" | "concept" | "template param"
-        | "alias" => NameRole::Type,
+        "class" | "struct" | "union" | "enum" | "type" | "interface" | "trait" | "concept" | "template param" | "alias" => NameRole::Type,
         "function" | "method" | "constructor" | "destructor" => NameRole::Function,
         "const" | "constant" | "enumerator" | "macro" | "static" => NameRole::Constant,
         "namespace" | "module" | "package" | "crate" => NameRole::Module,
@@ -179,10 +178,7 @@ pub fn parse_hover(hover: &lsp::Hover) -> HoverInfo {
     let (text, plain) = hover_markdown(hover);
     if plain {
         let text = text.trim();
-        return HoverInfo {
-            fallback: (!text.is_empty()).then(|| text.to_owned()),
-            ..Default::default()
-        };
+        return HoverInfo { fallback: (!text.is_empty()).then(|| text.to_owned()), ..Default::default() };
     }
     parse(&text)
 }
@@ -199,10 +195,7 @@ pub fn parse(markdown: &str) -> HoverInfo {
         Some(info) if !info.is_empty() => info,
         _ => {
             let text = markdown.trim();
-            HoverInfo {
-                fallback: (!text.is_empty()).then(|| text.to_owned()),
-                ..Default::default()
-            }
+            HoverInfo { fallback: (!text.is_empty()).then(|| text.to_owned()), ..Default::default() }
         }
     }
 }
@@ -282,8 +275,7 @@ fn fence_open(line: &str) -> Option<(char, usize, &str)> {
 
 fn is_rule(line: &str) -> bool {
     let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-    compact.len() >= 3
-        && (compact.chars().all(|c| c == '-') || compact.chars().all(|c| c == '*') || compact.chars().all(|c| c == '_'))
+    compact.len() >= 3 && (compact.chars().all(|c| c == '-') || compact.chars().all(|c| c == '*') || compact.chars().all(|c| c == '_'))
 }
 
 fn heading(line: &str) -> Option<&str> {
@@ -332,11 +324,7 @@ fn backticked(text: &str) -> Option<&str> {
 
 /// Every backticked span of `text`, in order.
 fn code_spans(text: &str) -> Vec<String> {
-    inline_spans(text)
-        .into_iter()
-        .filter(|span| span.code)
-        .map(|span| span.text)
-        .collect()
+    inline_spans(text).into_iter().filter(|span| span.code).map(|span| span.text).collect()
 }
 
 fn push_doc(doc: &mut Vec<DocBlock>, text: String) {
@@ -436,10 +424,7 @@ fn parse_clangd(blocks: &[Block]) -> Option<HoverInfo> {
         .then(|| info.signature.take().map(|code| code.text.trim().to_owned()))
         .flatten();
     if let Some(path) = include_path {
-        info.include = Some(IncludeInfo {
-            name: name.clone(),
-            path: Some(path),
-        });
+        info.include = Some(IncludeInfo { name: name.clone(), path: Some(path) });
         info.name = name;
         return Some(info);
     }
@@ -488,10 +473,7 @@ fn parse_signature_first(first: &CodeBlock, rest: &[Block]) -> Option<HoverInfo>
             Some(parse_typescript(first, rest))
         }
         _ => {
-            let mut info = HoverInfo {
-                signature: Some(first.clone()),
-                ..Default::default()
-            };
+            let mut info = HoverInfo { signature: Some(first.clone()), ..Default::default() };
             collect_doc(rest, &mut info.doc, |_| false);
             Some(info)
         }
@@ -518,10 +500,7 @@ fn collect_doc(blocks: &[Block], doc: &mut Vec<DocBlock>, skip: impl Fn(&str) ->
 
 /// The identifier at the start of `text` (letters, digits, `_`, `$`).
 fn ident(text: &str) -> &str {
-    let end = text
-        .char_indices()
-        .find(|(_, c)| !(c.is_alphanumeric() || *c == '_' || *c == '$'))
-        .map_or(text.len(), |(ix, _)| ix);
+    let end = text.char_indices().find(|(_, c)| !(c.is_alphanumeric() || *c == '_' || *c == '$')).map_or(text.len(), |(ix, _)| ix);
     &text[..end]
 }
 
@@ -545,18 +524,9 @@ fn annotated_type(after_name: &str) -> Option<String> {
 /// glue and dyn compatibility.
 fn rust_layout(text: &str) -> bool {
     let text = text.trim_start();
-    [
-        "size = ",
-        "align = ",
-        "offset = ",
-        "niches = ",
-        "needs Drop",
-        "no Drop",
-        "Is dyn-compatible",
-        "Is not dyn-compatible",
-    ]
-    .iter()
-    .any(|prefix| text.starts_with(prefix))
+    ["size = ", "align = ", "offset = ", "niches = ", "needs Drop", "no Drop", "Is dyn-compatible", "Is not dyn-compatible"]
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
 }
 
 fn parse_rust(first: &CodeBlock, rest: &[Block]) -> HoverInfo {
@@ -624,9 +594,7 @@ fn parse_rust(first: &CodeBlock, rest: &[Block]) -> HoverInfo {
             if label == "function" {
                 let params = after.split_once('(').map_or("", |(_, params)| params).trim_start();
                 let params = params.strip_prefix('&').unwrap_or(params).trim_start();
-                let params = params.strip_prefix('\'').map_or(params, |rest| {
-                    rest.split_once(' ').map_or(rest, |(_, rest)| rest)
-                });
+                let params = params.strip_prefix('\'').map_or(params, |rest| rest.split_once(' ').map_or(rest, |(_, rest)| rest));
                 let params = params.strip_prefix("mut ").unwrap_or(params);
                 if params.starts_with("self") {
                     label = "method";
@@ -679,10 +647,7 @@ fn pkg_go_dev(text: &str) -> Option<String> {
 }
 
 fn parse_go(first: &CodeBlock, rest: &[Block]) -> HoverInfo {
-    let mut info = HoverInfo {
-        signature: Some(first.clone()),
-        ..Default::default()
-    };
+    let mut info = HoverInfo { signature: Some(first.clone()), ..Default::default() };
     let mut link = None;
     for block in rest {
         if let Block::Para(lines) = block
@@ -705,9 +670,7 @@ fn parse_go(first: &CodeBlock, rest: &[Block]) -> HoverInfo {
     } else if let Some(rest) = decl.strip_prefix("type ") {
         let name = ident(rest);
         let after = rest[name.len()..].trim_start();
-        let after = after.strip_prefix('[').map_or(after, |generic| {
-            generic.split_once(']').map_or(generic, |(_, rest)| rest).trim_start()
-        });
+        let after = after.strip_prefix('[').map_or(after, |generic| generic.split_once(']').map_or(generic, |(_, rest)| rest).trim_start());
         let kind = if after.starts_with("struct") {
             "struct"
         } else if after.starts_with("interface") {
@@ -716,10 +679,9 @@ fn parse_go(first: &CodeBlock, rest: &[Block]) -> HoverInfo {
             "type"
         };
         (kind, name.to_owned())
-    } else if let Some((keyword, label)) =
-        [("var ", "variable"), ("const ", "const"), ("field ", "field"), ("package ", "package")]
-            .into_iter()
-            .find(|(keyword, _)| decl.starts_with(keyword))
+    } else if let Some((keyword, label)) = [("var ", "variable"), ("const ", "const"), ("field ", "field"), ("package ", "package")]
+        .into_iter()
+        .find(|(keyword, _)| decl.starts_with(keyword))
     {
         let rest = &decl[keyword.len()..];
         let name = ident(rest);
@@ -740,10 +702,7 @@ fn parse_go(first: &CodeBlock, rest: &[Block]) -> HoverInfo {
     info.kind = (!kind.is_empty()).then(|| kind.to_owned());
     info.name = link.unwrap_or(name);
     if info.kind.as_deref() == Some("package") {
-        info.include = Some(IncludeInfo {
-            name: info.name.clone(),
-            path: None,
-        });
+        info.include = Some(IncludeInfo { name: info.name.clone(), path: None });
     }
     info
 }
@@ -793,20 +752,14 @@ fn parse_python(first: &CodeBlock, rest: &[Block]) -> HoverInfo {
         info.type_ = annotated_type(&text[name.len()..]);
     }
     // `self: Self@Queue` names the class a method is in.
-    let class = text
-        .split_once("Self@")
-        .map(|(_, rest)| ident(rest).to_owned())
-        .filter(|class| !class.is_empty() && kind == "method");
+    let class = text.split_once("Self@").map(|(_, rest)| ident(rest).to_owned()).filter(|class| !class.is_empty() && kind == "method");
     info.name = match class {
         Some(class) if !name.contains('.') => format!("{class}.{name}"),
         _ => name,
     };
     info.kind = (!kind.is_empty()).then(|| kind.to_owned());
     if kind == "module" {
-        info.include = Some(IncludeInfo {
-            name: info.name.clone(),
-            path: None,
-        });
+        info.include = Some(IncludeInfo { name: info.name.clone(), path: None });
     }
     info.signature = Some(signature);
     info
@@ -876,10 +829,7 @@ fn parse_typescript(first: &CodeBlock, rest: &[Block]) -> HoverInfo {
     info.name = name;
     info.kind = (!kind.is_empty()).then(|| kind.to_owned());
     if let Some(path) = module_path {
-        info.include = Some(IncludeInfo {
-            name: path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned(),
-            path: Some(path),
-        });
+        info.include = Some(IncludeInfo { name: path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned(), path: Some(path) });
     }
     info.signature = Some(signature);
     info
@@ -904,10 +854,7 @@ pub fn inline_spans(text: &str) -> Vec<Span> {
         }
         match spans.last_mut() {
             Some(last) if last.code == code && !code => last.text.push_str(text),
-            _ => spans.push(Span {
-                text: text.to_owned(),
-                code,
-            }),
+            _ => spans.push(Span { text: text.to_owned(), code }),
         }
     };
     let chars: Vec<char> = text.chars().collect();
@@ -959,9 +906,7 @@ pub fn inline_spans(text: &str) -> Vec<Span> {
                 // Emphasis markers.
                 ix += chars[ix..].iter().take_while(|c| **c == '*').count();
             }
-            '_' if (ix == 0 || !chars[ix - 1].is_alphanumeric())
-                != (ix + 1 >= chars.len() || !chars[ix + 1].is_alphanumeric()) =>
-            {
+            '_' if (ix == 0 || !chars[ix - 1].is_alphanumeric()) != (ix + 1 >= chars.len() || !chars[ix + 1].is_alphanumeric()) => {
                 // `_emphasis_` at a word's edge; snake_case keeps its `_`.
                 ix += 1;
             }
@@ -1003,7 +948,12 @@ pub fn inline_spans(text: &str) -> Vec<Span> {
 /// (13675, 16802: "No function on_save on GutterWatcher"); any other
 /// message as it is.
 pub fn problem_title(message: &str) -> String {
-    let kinds = [("no associated function or constant named `", "function"), ("no function or associated item named `", "function"), ("no method named `", "method"), ("no field `", "field")];
+    let kinds = [
+        ("no associated function or constant named `", "function"),
+        ("no function or associated item named `", "function"),
+        ("no method named `", "method"),
+        ("no field `", "field"),
+    ];
     for (lead, what) in kinds {
         let Some(rest) = message.strip_prefix(lead) else { continue };
         let Some((name, rest)) = rest.split_once('`') else { continue };
@@ -1020,13 +970,14 @@ pub fn problem_title(message: &str) -> String {
 /// where the name is not called.
 pub fn missing_call_detail(message: &str, line: &str, name: std::ops::Range<usize>) -> Option<String> {
     let first = message.lines().next()?.trim();
-    let what = if first.starts_with("no associated function or constant named `") || first.starts_with("no function or associated item named `") {
-        "function"
-    } else if first.starts_with("no method named `") {
-        "method"
-    } else {
-        return None;
-    };
+    let what =
+        if first.starts_with("no associated function or constant named `") || first.starts_with("no function or associated item named `") {
+            "function"
+        } else if first.starts_with("no method named `") {
+            "method"
+        } else {
+            return None;
+        };
     let bytes = line.as_bytes();
     let end = name.end.min(bytes.len());
     let mut start = name.start.min(end);
@@ -1084,10 +1035,7 @@ mod tests {
 
     fn markup(value: &str) -> lsp::Hover {
         lsp::Hover {
-            contents: lsp::HoverContents::Markup(lsp::MarkupContent {
-                kind: lsp::MarkupKind::Markdown,
-                value: value.to_owned(),
-            }),
+            contents: lsp::HoverContents::Markup(lsp::MarkupContent { kind: lsp::MarkupKind::Markdown, value: value.to_owned() }),
             range: None,
         }
     }
@@ -1176,9 +1124,8 @@ mod tests {
 
     #[test]
     fn clangd_include_real() {
-        let info = parse(
-            "### `queue.h`\n\n---\n```\nC:/Users/dev/code/_scratch/kestrel-dbg/src/render/queue.h\n```\n\n---\nprovides `Queue`",
-        );
+        let info =
+            parse("### `queue.h`\n\n---\n```\nC:/Users/dev/code/_scratch/kestrel-dbg/src/render/queue.h\n```\n\n---\nprovides `Queue`");
         let include = info.include.clone().unwrap();
         assert_eq!(include.name, "queue.h");
         assert_eq!(include.path.as_deref(), Some("C:/Users/dev/code/_scratch/kestrel-dbg/src/render/queue.h"));
@@ -1195,10 +1142,7 @@ mod tests {
             "### instance-method `flush_locked`  \n\n---\n→ `void`  \nParameters:  \n- `bool force`\n\nSubmits everything pending to the device and clears the batch.  \nCall with the queue's mutex held.  \n\n---\n```cpp\n// In Queue\npublic: void flush_locked(bool force)\n```",
         );
         assert_eq!(info.name, "Queue::flush_locked");
-        assert_eq!(
-            text_doc(&info),
-            ["Submits everything pending to the device and clears the batch.\nCall with the queue's mutex held."]
-        );
+        assert_eq!(text_doc(&info), ["Submits everything pending to the device and clears the batch.\nCall with the queue's mutex held."]);
         let local = parse(
             "### variable `unused_budget`  \n\n---\nType: `int`  \nValue = `16 (0x10)`  \n\n---\n```cpp\n// In end_frame\nint unused_budget = 16\n```",
         );
@@ -1240,7 +1184,8 @@ mod tests {
 
     #[test]
     fn clangd_macro_keeps_expansion() {
-        let info = parse("### macro `KESTREL_ASSERT`  \n\n---\n```cpp\n#define KESTREL_ASSERT(x) assert(x)\n\n// Expands to\nassert(x)\n```");
+        let info =
+            parse("### macro `KESTREL_ASSERT`  \n\n---\n```cpp\n#define KESTREL_ASSERT(x) assert(x)\n\n// Expands to\nassert(x)\n```");
         assert_eq!(info.kind.as_deref(), Some("macro"));
         assert_eq!(info.kind.as_deref().map(role_of), Some(NameRole::Constant));
         assert!(info.signature.unwrap().text.contains("// Expands to"));
@@ -1287,7 +1232,9 @@ mod tests {
         assert_eq!(constant.kind.as_deref(), Some("const"));
         assert_eq!(constant.type_.as_deref(), Some("usize"));
         assert_eq!(constant.value.as_deref(), Some("16 (0x10)"));
-        let field = parse("```rust\nkestrel::render::Queue\n```\n\n```rust\npending: Vec<CommandBuffer>\n```\n___\nsize = 24 (0x18), align = 8, offset = 0, needs Drop");
+        let field = parse(
+            "```rust\nkestrel::render::Queue\n```\n\n```rust\npending: Vec<CommandBuffer>\n```\n___\nsize = 24 (0x18), align = 8, offset = 0, needs Drop",
+        );
         assert_eq!(field.kind.as_deref(), Some("field"));
         assert_eq!(field.name, "kestrel::render::Queue::pending");
         assert_eq!(field.type_.as_deref(), Some("Vec<CommandBuffer>"));
@@ -1400,10 +1347,7 @@ mod tests {
         let info = parse("Some **text** a server wrote.");
         assert_eq!(info.fallback.as_deref(), Some("Some **text** a server wrote."));
         let plain = parse_hover(&lsp::Hover {
-            contents: lsp::HoverContents::Markup(lsp::MarkupContent {
-                kind: lsp::MarkupKind::PlainText,
-                value: "int x".to_owned(),
-            }),
+            contents: lsp::HoverContents::Markup(lsp::MarkupContent { kind: lsp::MarkupKind::PlainText, value: "int x".to_owned() }),
             range: None,
         });
         assert_eq!(plain.fallback.as_deref(), Some("int x"));
@@ -1414,7 +1358,8 @@ mod tests {
 
     #[test]
     fn inline_code_escapes_emphasis_and_links() {
-        let spans = inline_spans("Call `flush_locked()` with the **queue's** mutex\\_held, see [`Queue`](file:///q.hpp#L14) and snake_case.");
+        let spans =
+            inline_spans("Call `flush_locked()` with the **queue's** mutex\\_held, see [`Queue`](file:///q.hpp#L14) and snake_case.");
         assert_eq!(
             spans,
             [

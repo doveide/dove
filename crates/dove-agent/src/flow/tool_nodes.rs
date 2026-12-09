@@ -39,7 +39,14 @@ impl ToolUi for NoUi {
 
 /// Run the tool node `path` of `kind` on `token` in `cwd`; the outputs that
 /// fire: `yes`/`no` (Run tests, Build) or `then`/`failed`, and `output`.
-pub(super) fn run(run: &FlowRun, path: &NodePath, kind: &NodeKind, token: &Payload, cwd: &Path, abort: &AbortSignal) -> Vec<(String, Payload)> {
+pub(super) fn run(
+    run: &FlowRun,
+    path: &NodePath,
+    kind: &NodeKind,
+    token: &Payload,
+    cwd: &Path,
+    abort: &AbortSignal,
+) -> Vec<(String, Payload)> {
     let input = run.latest(path, "input").unwrap_or_else(|| token.clone());
     let title = run.title(path);
     run.set_node(path, NodeState::Running, None);
@@ -52,26 +59,26 @@ pub(super) fn run(run: &FlowRun, path: &NodePath, kind: &NodeKind, token: &Paylo
                         args["timeout"] = json!(timeout);
                     }
                     call(run, &title, "bash", args, cwd, abort)
-                },
+                }
                 Err(error) => (false, error, None),
             }
-        },
+        }
         NodeKind::RunTests { filter, .. } => {
             let mut args = json!({ "op": "test" });
             if let Some(filter) = filter.as_deref().filter(|filter| !filter.trim().is_empty()) {
                 args["filter"] = json!(filter);
             }
             call(run, &title, "build", args, cwd, abort)
-        },
+        }
         NodeKind::Build { check_only, .. } => {
             call(run, &title, "build", json!({ "op": if *check_only { "check" } else { "build" } }), cwd, abort)
-        },
+        }
         NodeKind::Commit { message, push } => commit(run, &title, message, *push, &input, cwd, abort),
         NodeKind::McpTool { server, tool, args, .. } => mcp(run, &title, server, tool, args, &input, cwd, abort),
         NodeKind::OpenPullRequest { title: pr_title, draft } => {
             let changes = run.latest(path, "changes").unwrap_or_else(|| input.clone());
             open_pull_request(run, &title, pr_title, *draft, &changes, cwd, abort)
-        },
+        }
         _ => (false, format!("{title} isn't a tool node"), None),
     };
     let detail = outcome_line(&text, ok);
@@ -157,12 +164,18 @@ fn open_pull_request(
         return (false, error, None);
     };
     let tier = ToolTier { tier: Tier::Exec, override_reason: None };
-    if let Err(error) = approve(run, "bash", &json!({ "command": PR_COMMAND }), &tier, title, Some(PR_COMMAND.to_owned()), &item.call.id, abort) {
+    if let Err(error) =
+        approve(run, "bash", &json!({ "command": PR_COMMAND }), &tier, title, Some(PR_COMMAND.to_owned()), &item.call.id, abort)
+    {
         item.finish(run, false, &error, None);
         return (false, error, None);
     }
     let exec = |program: &Path, args: &[&str]| -> Result<String, String> {
-        let output = Process::new(program).args(args).current_dir(cwd).output().map_err(|error| format!("can't run {}: {error}", program.display()))?;
+        let output = Process::new(program)
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .map_err(|error| format!("can't run {}: {error}", program.display()))?;
         let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         if output.status.success() { Ok(text) } else { Err(text.trim().to_owned()) }
     };
@@ -208,11 +221,11 @@ fn open_pull_request(
         Ok(url) => {
             item.finish(run, true, &url, None);
             (true, url.clone(), Some(json!({ "url": url })))
-        },
+        }
         Err(error) => {
             item.finish(run, false, &error, None);
             (false, error, None)
-        },
+        }
     }
 }
 
@@ -266,7 +279,7 @@ fn run_tool(run: &FlowRun, tool: &dyn Tool, args: Json, title: &str, item: &Item
         None => {
             fallback_store = EditStore::new();
             &fallback_store
-        },
+        }
     };
     let artifacts = spawner.map_or_else(|| run.cx.shared.agent_dir.join("artifacts"), |spawner| spawner.artifacts_dir.clone());
     let progress = |text: &str| item.progress(run, text);
@@ -342,11 +355,11 @@ fn commit(
             item.finish(run, true, &head, None);
             let (hash, subject) = head.split_once(' ').unwrap_or((&head, ""));
             (true, head.clone(), Some(json!({ "commit": hash, "subject": subject })))
-        },
+        }
         Err(error) => {
             item.finish(run, false, &error, None);
             (false, error, None)
-        },
+        }
     }
 }
 
@@ -382,7 +395,16 @@ fn mcp(
     let name = mcp_tool_name(server, tool);
     let item = Item::new(run, title, ToolKind::Other);
     let tier = ToolTier { tier: Tier::Write, override_reason: None };
-    if let Err(error) = approve(run, &name, &Json::Object(args.clone()), &tier, title, Some(serde_json::to_string_pretty(&args).unwrap_or_default()), &item.call.id, abort) {
+    if let Err(error) = approve(
+        run,
+        &name,
+        &Json::Object(args.clone()),
+        &tier,
+        title,
+        Some(serde_json::to_string_pretty(&args).unwrap_or_default()),
+        &item.call.id,
+        abort,
+    ) {
         item.finish(run, false, &error, None);
         return (false, error, None);
     }
@@ -436,17 +458,24 @@ pub(super) fn approve(
         Decision::Deny(reason) => Err(reason),
         Decision::Prompt { reason } => {
             let id = format!("flow-tool-{}-{}", run.id, uuid::Uuid::now_v7());
-            let approval = approval_request(&id, tool, &format!("{} wants to run {title}", run.compiled.flow.name), detail, reason.as_deref(), Some(item.clone()));
+            let approval = approval_request(
+                &id,
+                tool,
+                &format!("{} wants to run {title}", run.compiled.flow.name),
+                detail,
+                reason.as_deref(),
+                Some(item.clone()),
+            );
             match control::ask(run, approval, abort).as_deref() {
                 Some(ALLOW_ONCE) => Ok(()),
                 Some(ALLOW_ALWAYS) => {
                     policy.grant(tool);
                     Ok(())
-                },
+                }
                 Some(_) => Err(format!("Denied: you declined {title}.")),
                 None => Err("Stopped before it was approved.".to_owned()),
             }
-        },
+        }
     }
 }
 

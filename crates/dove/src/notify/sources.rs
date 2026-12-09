@@ -146,7 +146,8 @@ fn project(task: &TaskSummary, cx: &App) -> Option<SharedString> {
 /// task; Deny and Allow, a pause's own answers, or Open.
 fn needs_you(task: &TaskSummary, request: &tasks::Request, key: String, cx: &App) -> Notice {
     let parts = tasks::request_parts(&request.title, request.detail.as_deref());
-    let who = parts.agent.clone().unwrap_or_else(|| task.agents.first().map_or_else(|| "An agent".to_string(), |agent| agent.name.to_string()));
+    let who =
+        parts.agent.clone().unwrap_or_else(|| task.agents.first().map_or_else(|| "An agent".to_string(), |agent| agent.name.to_string()));
     let what = parts.command.as_deref().map(tasks::command_shown).or(parts.subject.clone()).unwrap_or_default();
     let title = match request.paused() {
         Some(paused) => parts.agent.as_ref().map_or_else(|| paused.clone(), |agent| format!("{agent}: {paused}")),
@@ -166,7 +167,8 @@ fn needs_you(task: &TaskSummary, request: &tasks::Request, key: String, cx: &App
     }
     // Windows says what kind of request it is, and its command or file
     // (sheet 149755 "While you're in another app").
-    let approval = crate::approvals::needs(cx).into_iter().find(|(session, approval)| *session == task.session && approval.id == request.id);
+    let approval =
+        crate::approvals::needs(cx).into_iter().find(|(session, approval)| *session == task.session && approval.id == request.id);
     if let Some(permission) = approval.and_then(|(_, approval)| approval.request) {
         let kind = crate::approvals::title(&permission);
         let mut kind_chars = kind.chars();
@@ -179,18 +181,22 @@ fn needs_you(task: &TaskSummary, request: &tasks::Request, key: String, cx: &App
     // only beside a command the notice names whole; else Open.
     let fits = tasks::fits_a_line(request);
     let mut opens = false;
-    for offer in request.offers.iter().filter(|offer| offer.answer != Some(tasks::Answer::AlwaysAllow) && (fits || offer.answer != Some(tasks::Answer::Allow))) {
+    for offer in request
+        .offers
+        .iter()
+        .filter(|offer| offer.answer != Some(tasks::Answer::AlwaysAllow) && (fits || offer.answer != Some(tasks::Answer::Allow)))
+    {
         let run: Box<dyn Fn(&mut Window, &mut App)> = match &offer.does {
             tasks::Does::Open => {
                 opens = true;
                 Box::new(open.clone())
-            },
+            }
             tasks::Does::Send(_) => {
                 let (session, approval, offer) = (session.clone(), request.id.clone(), offer.clone());
                 Box::new(move |_: &mut Window, cx: &mut App| {
                     tasks::offers::send(&session, &approval, &offer, cx);
                 })
-            },
+            }
         };
         notice = if offer.primary { notice.primary(offer.label.clone(), run) } else { notice.action(offer.label.clone(), run) };
     }

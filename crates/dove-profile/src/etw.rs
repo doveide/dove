@@ -88,11 +88,7 @@ pub fn own_xperf_dir() -> PathBuf {
 
 /// The xperf.exe inside [`own_xperf_dir`].
 pub fn own_xperf() -> PathBuf {
-    own_xperf_dir()
-        .join("Windows Kits")
-        .join("10")
-        .join("Windows Performance Toolkit")
-        .join("xperf.exe")
+    own_xperf_dir().join("Windows Kits").join("10").join("Windows Performance Toolkit").join("xperf.exe")
 }
 
 /// The xperf to record with: the Windows 10 kit's, dove's own, or one on
@@ -194,10 +190,7 @@ pub fn stop_args(user: bool) -> Vec<String> {
 /// `--coreclr` asks for): loader at informational level, JIT and NGen
 /// method names at verbose level.
 pub fn coreclr_providers() -> Vec<String> {
-    vec![
-        "Microsoft-Windows-DotNETRuntime:0x8:4".into(),
-        "Microsoft-Windows-DotNETRuntime:0x30:5".into(),
-    ]
+    vec!["Microsoft-Windows-DotNETRuntime:0x8:4".into(), "Microsoft-Windows-DotNETRuntime:0x30:5".into()]
 }
 
 /// What xperf's output says went wrong.
@@ -327,7 +320,8 @@ pub(crate) fn record(
 ) -> Result<PathBuf, Failure> {
     let kernel = trace_path(output, "kernel");
     let user_trace = trace_path(output, "user");
-    let dotnet = matches!(target, Target::Launch { program, .. } if program.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("dotnet")));
+    let dotnet =
+        matches!(target, Target::Launch { program, .. } if program.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("dotnet")));
     let providers = if dotnet { coreclr_providers() } else { Vec::new() };
     let user = (!providers.is_empty()).then_some((user_trace.as_path(), providers.as_slice()));
     let traces = [kernel.clone(), user_trace.clone()];
@@ -347,11 +341,7 @@ pub(crate) fn record(
     } else {
         None
     };
-    let mut session = Session {
-        xperf,
-        user: user.is_some(),
-        running: failure != Some(Failure::KernelLoggerBusy),
-    };
+    let mut session = Session { xperf, user: user.is_some(), running: failure != Some(Failure::KernelLoggerBusy) };
     if let Some(failure) = failure {
         // Quietly: when nothing started, xperf's complaint is only noise.
         drop(session);
@@ -365,12 +355,7 @@ pub(crate) fn record(
     let (pid, name) = match target {
         Target::Launch { program, args, cwd } => {
             let mut command = Command::new(program);
-            command
-                .args(args)
-                .current_dir(cwd)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+            command.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
             dove_os::spawn::quiet(&mut command);
             let _ = sender.send(Event::Line(quoted(program, args)));
             let mut child = match command.spawn() {
@@ -400,9 +385,7 @@ pub(crate) fn record(
                     break;
                 }
                 // Stop sent the program Ctrl+C; one that ignores it is ended.
-                if control.stopping.load(Ordering::SeqCst)
-                    && stopped_at.get_or_insert_with(Instant::now).elapsed() > STOP_GRACE
-                {
+                if control.stopping.load(Ordering::SeqCst) && stopped_at.get_or_insert_with(Instant::now).elapsed() > STOP_GRACE {
                     dove_os::process::kill_tree(pid);
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -474,10 +457,7 @@ pub(crate) fn record(
     if output.metadata().is_ok_and(|meta| meta.len() > 0) && status.is_some_and(|status| status.success()) {
         Ok(output.to_path_buf())
     } else {
-        Err(Failure::Exited {
-            code: status.and_then(|status| status.code()),
-            tail,
-        })
+        Err(Failure::Exited { code: status.and_then(|status| status.code()), tail })
     }
 }
 
@@ -493,10 +473,7 @@ mod tests {
         let new = "Microsoft (R) Windows (R) Performance Analyzer Version 10.0.26100\nCopyright (c) 2024";
         assert_eq!(parse_version(new), Some((10, 0, 26100)));
         assert_eq!(parse_version("xperf: error: -on: Invalid argument"), None);
-        let xperf = |version| Xperf {
-            path: PathBuf::from("xperf.exe"),
-            version,
-        };
+        let xperf = |version| Xperf { path: PathBuf::from("xperf.exe"), version };
         assert!(!xperf(Some((6, 3, 9600))).is_current());
         assert!(xperf(Some((10, 0, 26100))).is_current());
         assert!(!xperf(None).is_current());
@@ -505,10 +482,7 @@ mod tests {
     #[test]
     fn traces_sit_beside_the_profile() {
         let output = Path::new(r"C:\p\.dove\profiles\kestrel-exe-1794398299.json.gz");
-        assert_eq!(
-            trace_path(output, "kernel"),
-            Path::new(r"C:\p\.dove\profiles\kestrel-exe-1794398299.kernel.etl")
-        );
+        assert_eq!(trace_path(output, "kernel"), Path::new(r"C:\p\.dove\profiles\kestrel-exe-1794398299.kernel.etl"));
         assert_eq!(trace_path(output, "user"), Path::new(r"C:\p\.dove\profiles\kestrel-exe-1794398299.user.etl"));
     }
 
@@ -526,10 +500,7 @@ mod tests {
         let args = start_args(Path::new("k.etl"), Some((Path::new("u.etl"), &providers)));
         let start = args.iter().position(|arg| arg == "-start").unwrap();
         assert_eq!(args[start + 1], USER_SESSION);
-        assert_eq!(
-            args[start + 3],
-            "Microsoft-Windows-DotNETRuntime:0x8:4+Microsoft-Windows-DotNETRuntime:0x30:5"
-        );
+        assert_eq!(args[start + 3], "Microsoft-Windows-DotNETRuntime:0x8:4+Microsoft-Windows-DotNETRuntime:0x30:5");
         assert_eq!(stop_args(true), ["-stop", "-stop", USER_SESSION]);
     }
 
@@ -546,10 +517,7 @@ mod tests {
 
     #[test]
     fn classifies_what_xperf_says() {
-        assert_eq!(
-            xperf_failure("xperf: error: NT Kernel Logger: Access is denied. (0x5)."),
-            Failure::NeedsElevation
-        );
+        assert_eq!(xperf_failure("xperf: error: NT Kernel Logger: Access is denied. (0x5)."), Failure::NeedsElevation);
         // Unelevated, xperf can't take the profiling privilege.
         assert_eq!(xperf_failure("./xperf: error: -SetProfInt: Unknown (0xd0000061)."), Failure::NeedsElevation);
         assert_eq!(
@@ -574,17 +542,17 @@ mod tests {
 #[cfg(all(test, windows))]
 mod end_to_end {
     use super::*;
-    use crate::{record::Control, tools::{self, Tool}};
+    use crate::{
+        record::Control,
+        tools::{self, Tool},
+    };
     use core::prelude::v1::test;
     use std::sync::atomic::AtomicBool;
 
     #[test]
     #[ignore = "installs samply and xperf, and needs administrator rights to record"]
     fn etw_end_to_end() {
-        let install = |tool: Tool| {
-            tool.find()
-                .unwrap_or_else(|| tools::install(tool, &|_| {}, &AtomicBool::new(false)).expect("installs"))
-        };
+        let install = |tool: Tool| tool.find().unwrap_or_else(|| tools::install(tool, &|_| {}, &AtomicBool::new(false)).expect("installs"));
         let (samply, xperf) = (install(Tool::Samply), install(Tool::Xperf));
         let found = find_xperf().expect("an xperf");
         assert!(found.is_current(), "{found:?}");
@@ -617,10 +585,7 @@ mod end_to_end {
         } else {
             let failure = result.expect_err("recording needs administrator rights");
             eprintln!("{failure:?}\n{}", lines.join("\n"));
-            assert!(
-                matches!(failure, Failure::NeedsElevation | Failure::XperfFailed(_)),
-                "{failure:?}"
-            );
+            assert!(matches!(failure, Failure::NeedsElevation | Failure::XperfFailed(_)), "{failure:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

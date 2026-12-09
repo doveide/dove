@@ -130,11 +130,8 @@ fn line_runs(chars: impl IntoIterator<Item = char>, start: usize, styles: &[(Ran
             while styles.get(style).is_some_and(|(range, _)| range.end <= offset) {
                 style += 1;
             }
-            let color = styles
-                .get(style)
-                .filter(|(range, _)| range.start <= offset)
-                .and_then(|(_, highlight)| highlight.color)
-                .unwrap_or(ink);
+            let color =
+                styles.get(style).filter(|(range, _)| range.start <= offset).and_then(|(_, highlight)| highlight.color).unwrap_or(ink);
             let color = Hsla { a: color.a * INK, ..color };
             match runs.last_mut() {
                 Some(run) if run.color == color && usize::from(run.column + run.length) == column => run.length += 1,
@@ -268,11 +265,8 @@ impl Minimap {
                             let fit = (f32::from(area.size.height) / PITCH).floor() as usize;
                             let (top, lit) = window(total, fit, first, visible);
                             let rows = top..total.min(top + fit);
-                            let key = Key {
-                                syntax: state.syntax_revision(),
-                                theme: Arc::as_ptr(&cx.theme().highlight_theme) as usize,
-                                ink,
-                            };
+                            let key =
+                                Key { syntax: state.syntax_revision(), theme: Arc::as_ptr(&cx.theme().highlight_theme) as usize, ink };
                             lines.borrow_mut().fill(state, rows.clone(), key);
                             let band = Bounds::new(
                                 point(area.origin.x, area.origin.y + px(lit * PITCH)),

@@ -47,9 +47,7 @@ fn command_for(key: &HostKey, cwd: &Path) -> (String, Vec<String>, Option<PathBu
         }
         HostKey::Ssh(alias) => {
             // `dove-ssh:<alias>` alone is the host itself: the login folder.
-            let dir = (cwd.components().count() > 1)
-                .then(|| host::split_ssh_path(cwd).map(|(_, posix)| posix))
-                .flatten();
+            let dir = (cwd.components().count() > 1).then(|| host::split_ssh_path(cwd).map(|(_, posix)| posix)).flatten();
             let (program, args) = host::ssh_terminal_command(alias, dir.as_deref());
             (program, args, None)
         }
@@ -65,11 +63,7 @@ fn command_for(key: &HostKey, cwd: &Path) -> (String, Vec<String>, Option<PathBu
 /// the host ("build-box", "Ubuntu").
 fn terminal_name(key: &HostKey, program: &str) -> SharedString {
     short_label(key).unwrap_or_else(|| {
-        Path::new(program)
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_else(|| program.to_string())
-            .into()
+        Path::new(program).file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_else(|| program.to_string()).into()
     })
 }
 
@@ -138,15 +132,13 @@ pub(crate) fn open(
     };
     match self::daemon::create(&spec) {
         Some(Ok((build, id))) => match self::daemon::attach(Some(&build), id, cols, rows) {
-            Some(Ok(attachment)) => {
-                match attached(attachment, Some(build.clone()), false, (cols, rows), name, cwd, style.clone(), cx) {
-                    Ok(opened) => return Ok(opened),
-                    Err(err) => {
-                        log::warn!("showing new block {id} failed: {err:#}");
-                        let _ = self::daemon::kill(Some(&build), id);
-                    }
+            Some(Ok(attachment)) => match attached(attachment, Some(build.clone()), false, (cols, rows), name, cwd, style.clone(), cx) {
+                Ok(opened) => return Ok(opened),
+                Err(err) => {
+                    log::warn!("showing new block {id} failed: {err:#}");
+                    let _ = self::daemon::kill(Some(&build), id);
                 }
-            }
+            },
             Some(Err(err)) => {
                 log::warn!("attaching new block {id} failed: {err}");
                 let _ = self::daemon::kill(Some(&build), id);
@@ -208,15 +200,7 @@ fn attached(
         AttachEvent::Exited(code) => Some(StreamEvent::Exited(code)),
         AttachEvent::Closed => None,
     });
-    let view = TerminalView::attach_stream(
-        Arc::new(DaemonLink(link)),
-        events,
-        size,
-        name,
-        Some(cwd.to_path_buf()),
-        style,
-        cx,
-    )?;
+    let view = TerminalView::attach_stream(Arc::new(DaemonLink(link)), events, size, name, Some(cwd.to_path_buf()), style, cx)?;
     if let Some(hosts) = hosts(cx) {
         let owner = build.clone().unwrap_or_default();
         hosts.update(cx, |hosts, _| hosts.own(&owner, info.id));
@@ -261,10 +245,7 @@ mod tests {
 
     #[test]
     fn commands_follow_the_folder_host() {
-        let (program, args, cwd) = command_for(
-            &HostKey::Ssh("build-box".into()),
-            &host::ssh_path("build-box", "/home/can/kestrel"),
-        );
+        let (program, args, cwd) = command_for(&HostKey::Ssh("build-box".into()), &host::ssh_path("build-box", "/home/can/kestrel"));
         assert_eq!(program, "ssh");
         assert_eq!(args[..2], ["-tt", "build-box"]);
         assert!(args[2].starts_with("cd /home/can/kestrel "));
@@ -274,8 +255,7 @@ mod tests {
         let (_, args, _) = command_for(&HostKey::Ssh("b".into()), &host::ssh_path("b", "/"));
         assert_eq!(args, ["-tt", "b"]);
 
-        let (program, args, _) =
-            command_for(&HostKey::Wsl("Ubuntu".into()), Path::new(r"\\wsl.localhost\Ubuntu\home\can"));
+        let (program, args, _) = command_for(&HostKey::Wsl("Ubuntu".into()), Path::new(r"\\wsl.localhost\Ubuntu\home\can"));
         assert_eq!(program, "wsl.exe");
         assert_eq!(args, ["-d", "Ubuntu", "--cd", "/home/can"]);
     }

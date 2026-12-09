@@ -106,15 +106,7 @@ pub struct DriveOverlay {
 
 impl DriveOverlay {
     pub fn new(mode: Mode, frame: (f32, f32)) -> Self {
-        Self {
-            mode,
-            frame,
-            label: SharedString::default(),
-            label_inside: false,
-            name: "Flock".into(),
-            glide: None,
-            flash: None,
-        }
+        Self { mode, frame, label: SharedString::default(), label_inside: false, name: "Flock".into(), glide: None, flash: None }
     }
 
     /// The agent points at `at` (logical pixels of the driven window's
@@ -129,7 +121,7 @@ impl DriveOverlay {
             Some(glide) => {
                 let (from, _) = glide_at(&glide, now, length);
                 Glide { from, to: at, started: now, clicks, ripple: (clicks > glide.clicks).then_some(now + length) }
-            },
+            }
             // The first point: the cursor appears there.
             None => Glide { from: at, to: at, started: now, clicks, ripple: (clicks > 0).then_some(now) },
         };
@@ -199,21 +191,14 @@ impl Render for DriveOverlay {
                     moving = true;
                     flash_opacity(elapsed, length)
                 }
-            },
+            }
             None => 1.,
         };
 
         let (w, h) = (self.frame.0 + 2. * OUTSET, self.frame.1 + 2. * OUTSET);
         let (left, top) = (PAD_SIDE - OUTSET, PAD_TOP - OUTSET);
-        let outline = div()
-            .absolute()
-            .left(px(left))
-            .top(px(top))
-            .w(px(w))
-            .h(px(h))
-            .rounded(px(RADIUS))
-            .opacity(opacity)
-            .map(|outline| match self.mode {
+        let outline = div().absolute().left(px(left)).top(px(top)).w(px(w)).h(px(h)).rounded(px(RADIUS)).opacity(opacity).map(|outline| {
+            match self.mode {
                 Mode::HeadsUp => outline.border(px(1.5)).border_dashed().border_color(t.accent),
                 // The glow only where a drop shadow stays outside its element
                 // (DirectX): Metal and wgpu would fill the driven window
@@ -227,7 +212,8 @@ impl Render for DriveOverlay {
                         inset: false,
                     }])
                 }),
-            });
+            }
+        });
 
         let label_top = if self.label_inside { top + 8. } else { top - LABEL_GAP - LABEL_HEIGHT };
         let label_left = if self.label_inside { left + 8. } else { left };

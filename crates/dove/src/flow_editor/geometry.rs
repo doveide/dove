@@ -15,8 +15,8 @@
 use std::collections::BTreeMap;
 
 use dove_flow::model::{
-    Builtin, CommitMessage, Condition, Effort, Flow, Graph, McpGrants, Node, NodeColor, NodeId, NodeKind, PinType, PortId,
-    PortRef, PrCommentFilter, Schedule, Swarm, SwarmId, Wire, WireId, WireKind,
+    Builtin, CommitMessage, Condition, Effort, Flow, Graph, McpGrants, Node, NodeColor, NodeId, NodeKind, PinType, PortId, PortRef,
+    PrCommentFilter, Schedule, Swarm, SwarmId, Wire, WireId, WireKind,
 };
 use dove_flow::ports::{self, Port, PortDir, PortType};
 
@@ -156,12 +156,8 @@ impl Viewport {
     /// (canvas-local screen px) where it is.
     pub fn zoom_about(&self, zoom: f32, anchor: Pos) -> Viewport {
         let zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
-        let pan = viewport_math::pan_for_zoom(
-            gpui_kit::point(self.pan[0], self.pan[1]),
-            gpui_kit::point(anchor[0], anchor[1]),
-            self.zoom,
-            zoom,
-        );
+        let pan =
+            viewport_math::pan_for_zoom(gpui_kit::point(self.pan[0], self.pan[1]), gpui_kit::point(anchor[0], anchor[1]), self.zoom, zoom);
         Viewport { pan: [pan.x, pan.y], zoom }
     }
 
@@ -513,7 +509,10 @@ pub fn is_ask(wire: &Wire) -> bool {
 /// as the asker's "can ask Analyst" chip instead of a wire (141904).
 pub fn member_ask(graph: &Graph, wire: &Wire) -> bool {
     let lead = |id: &NodeId| graph.node(id).is_some_and(|node| matches!(node.kind, NodeKind::TeamLead(_)));
-    is_ask(wire) && graph.nodes.iter().any(|node| matches!(node.kind, NodeKind::TeamLead(_))) && !lead(&wire.from.node) && !lead(&wire.to.node)
+    is_ask(wire)
+        && graph.nodes.iter().any(|node| matches!(node.kind, NodeKind::TeamLead(_)))
+        && !lead(&wire.from.node)
+        && !lead(&wire.to.node)
 }
 
 /// What `wire` in `graph` looks like.
@@ -705,7 +704,9 @@ impl Card {
                 return Some(slot);
             }
         }
-        self.ports.iter().find(|slot| &slot.port.id == end && slot.wire.is_none() && slot.side != Side::Helper)
+        self.ports
+            .iter()
+            .find(|slot| &slot.port.id == end && slot.wire.is_none() && slot.side != Side::Helper)
             .or_else(|| self.ports.iter().find(|slot| &slot.port.id == end))
     }
 
@@ -829,7 +830,8 @@ pub fn card(cx: &CardCx, node: &Node) -> Card {
     let wires_in: Vec<&Wire> = graph.wires.iter().filter(live).filter(|wire| wire.to.node == node.id).collect();
     let wires_out: Vec<&Wire> = graph.wires.iter().filter(live).filter(|wire| wire.from.node == node.id).collect();
     let wired = |port: &PortId| {
-        wires_in.iter().any(|wire| &wire.to.port == port && !is_ask(wire)) || wires_out.iter().any(|wire| &wire.from.port == port && !is_ask(wire))
+        wires_in.iter().any(|wire| &wire.to.port == port && !is_ask(wire))
+            || wires_out.iter().any(|wire| &wire.from.port == port && !is_ask(wire))
     };
 
     let mut lefts: Vec<PortSlot> = Vec::new();
@@ -882,10 +884,11 @@ pub fn card(cx: &CardCx, node: &Node) -> Card {
     // A member's asks of another member show as chips, not the footer.
     let wire_ask = |wire: &Wire| is_ask(wire) && !(cx.in_team && member_ask(graph, wire));
     let asks = wires_out.iter().any(|wire| wire_ask(wire));
-    let led = wires_in.iter().any(|wire| {
-        is_ask(wire) && graph.node(&wire.from.node).is_some_and(|from| matches!(from.kind, NodeKind::TeamLead(_)))
-    });
-    let asked = wires_in.iter().any(|wire| wire_ask(wire)) || wires_out.iter().any(|wire| wire_ask(wire) && wire.ask.as_ref().is_some_and(|ask| ask.both_ways));
+    let led = wires_in
+        .iter()
+        .any(|wire| is_ask(wire) && graph.node(&wire.from.node).is_some_and(|from| matches!(from.kind, NodeKind::TeamLead(_))));
+    let asked = wires_in.iter().any(|wire| wire_ask(wire))
+        || wires_out.iter().any(|wire| wire_ask(wire) && wire.ask.as_ref().is_some_and(|ask| ask.both_ways));
     let helper = if led {
         Some(Helper { label: "the Lead can ask".to_owned(), top: true })
     } else if asks {
@@ -1186,7 +1189,11 @@ pub fn instead(kind: &NodeKind, tools: &[(String, Vec<String>)]) -> Option<(Stri
                     tools
                         .iter()
                         .filter(|(name, _)| name != missing && !grants.contains_key(name))
-                        .find(|(_, list)| list.iter().map(|tool| word(tool)).any(|first| first.len() > 3 && words.iter().any(|said| said.starts_with(&first))))?
+                        .find(|(_, list)| {
+                            list.iter()
+                                .map(|tool| word(tool))
+                                .any(|first| first.len() > 3 && words.iter().any(|said| said.starts_with(&first)))
+                        })?
                         .0
                         .clone()
                 }
@@ -1279,10 +1286,7 @@ fn line(a: Pos, b: Pos) -> Cubic {
 pub fn eval(c: &Cubic, t: f32) -> Pos {
     let u = 1. - t;
     let (a, b, cc, d) = (u * u * u, 3. * u * u * t, 3. * u * t * t, t * t * t);
-    [
-        a * c[0][0] + b * c[1][0] + cc * c[2][0] + d * c[3][0],
-        a * c[0][1] + b * c[1][1] + cc * c[2][1] + d * c[3][1],
-    ]
+    [a * c[0][0] + b * c[1][0] + cc * c[2][0] + d * c[3][0], a * c[0][1] + b * c[1][1] + cc * c[2][1] + d * c[3][1]]
 }
 
 /// A horizontal S-curve from an output to an input.

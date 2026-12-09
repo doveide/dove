@@ -58,12 +58,7 @@ impl FilePanel {
         let Some(waiting) = self.waiting.take() else { return };
         let left = problem_lines(&self.path, cx).iter().any(|(line, _)| *line == waiting.line);
         if left {
-            let text = format!(
-                "{} stopped, and line {} still has: {}",
-                waiting.agent.role.label(),
-                waiting.line + 1,
-                waiting.message
-            );
+            let text = format!("{} stopped, and line {} still has: {}", waiting.agent.role.label(), waiting.line + 1, waiting.message);
             notify(window, cx, NoticeLevel::Info, text);
         }
         cx.notify();

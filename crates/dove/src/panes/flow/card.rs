@@ -83,11 +83,7 @@ struct Next {
 }
 
 fn button(action: Action, label: impl Into<SharedString>, icon: IconName) -> Option<Button> {
-    Some(Button {
-        action,
-        label: label.into(),
-        icon,
-    })
+    Some(Button { action, label: label.into(), icon })
 }
 
 /// The next step for `card`, from where it is and how its checks stand.
@@ -113,9 +109,7 @@ fn next_step(card: &Card, board: &Board, checks: &[Check]) -> Next {
             }
         }
         Column::InProgress if card.origin == Origin::WorkingTree => Next {
-            text: format!(
-                "These changes are on {base}. Move them to a branch of their own to start the workflow; the changes come along."
-            ),
+            text: format!("These changes are on {base}. Move them to a branch of their own to start the workflow; the changes come along."),
             primary: button(Action::BranchHere, "Create branch", IconName::GitBranch),
             secondary: None,
         },
@@ -152,10 +146,9 @@ fn next_step(card: &Card, board: &Board, checks: &[Check]) -> Next {
                     };
                     Next {
                         text: match merge {
-                            Ok(plan) => format!(
-                                "{connect} to open a pull request, or merge it locally: Dove {}.",
-                                lower_first(&plan.detail)
-                            ),
+                            Ok(plan) => {
+                                format!("{connect} to open a pull request, or merge it locally: Dove {}.", lower_first(&plan.detail))
+                            }
                             Err(reason) => format!("{connect} to open a pull request. {reason}."),
                         },
                         primary: button(
@@ -174,17 +167,17 @@ fn next_step(card: &Card, board: &Board, checks: &[Check]) -> Next {
         }
         Column::Review => {
             let Some(pr) = &card.pr else {
-                return Next {
-                    text: "It has no pull request.".into(),
-                    primary: None,
-                    secondary: None,
-                };
+                return Next { text: "It has no pull request.".into(), primary: None, secondary: None };
             };
             let open = button(Action::OpenUrl(pr.url.clone()), "Open on GitHub", IconName::ExternalLink);
             if !failing.is_empty() {
                 let names = failing.iter().map(|check| check.name.as_str()).collect::<Vec<_>>().join(", ");
                 return Next {
-                    text: format!("{names} {} on #{}: fix, push, and CI runs again.", if failing.len() == 1 { "fails" } else { "fail" }, pr.number),
+                    text: format!(
+                        "{names} {} on #{}: fix, push, and CI runs again.",
+                        if failing.len() == 1 { "fails" } else { "fail" },
+                        pr.number
+                    ),
                     primary: button(Action::FixWithAgent, "Fix with agent", IconName::WandSparkles),
                     secondary: open,
                 };
@@ -224,22 +217,10 @@ fn next_step(card: &Card, board: &Board, checks: &[Check]) -> Next {
                 (_, true, Some(when)) => format!("Done {when} ago."),
                 _ => "Done.".into(),
             };
-            let leftover = card
-                .branch
-                .as_ref()
-                .filter(|branch| current != Some(branch.name.as_str()))
-                .is_some();
+            let leftover = card.branch.as_ref().filter(|branch| current != Some(branch.name.as_str())).is_some();
             Next {
-                text: if leftover {
-                    format!("{text} Its local branch is still here.")
-                } else {
-                    text
-                },
-                primary: if leftover {
-                    button(Action::DeleteBranch, "Delete branch", IconName::Trash)
-                } else {
-                    None
-                },
+                text: if leftover { format!("{text} Its local branch is still here.") } else { text },
+                primary: if leftover { button(Action::DeleteBranch, "Delete branch", IconName::Trash) } else { None },
                 secondary: card
                     .url
                     .clone()
@@ -263,10 +244,7 @@ fn agent_prompt(card: &Card, checks: &[Check], fix: bool) -> String {
     let branch = card.branch_name.as_deref().unwrap_or("the current branch");
     let mut prompt = String::new();
     if fix {
-        prompt.push_str(&format!(
-            "On branch `{branch}` ({} {}), these checks fail:\n",
-            card.id, card.title
-        ));
+        prompt.push_str(&format!("On branch `{branch}` ({} {}), these checks fail:\n", card.id, card.title));
         for check in checks.iter().filter(|check| check.state == CheckState::Fail) {
             match &check.detail {
                 Some(detail) => prompt.push_str(&format!("- {}: {detail}\n", check.name)),
@@ -327,10 +305,7 @@ impl FlowCardPanel {
             run: Box::new(move |window, cx| {
                 let card = link.read(cx).selected_card();
                 let text = card.and_then(|card| {
-                    card.url
-                        .clone()
-                        .or_else(|| card.pr.as_ref().map(|pr| pr.url.clone()))
-                        .or_else(|| card.branch_name.clone())
+                    card.url.clone().or_else(|| card.pr.as_ref().map(|pr| pr.url.clone())).or_else(|| card.branch_name.clone())
                 });
                 if let Some(text) = text {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
@@ -356,10 +331,7 @@ impl FlowCardPanel {
 
     /// The card's id ("#142"), for the tab and the flight bar's chip.
     pub fn label(&self, cx: &App) -> SharedString {
-        self.store
-            .read(cx)
-            .selected_card()
-            .map_or_else(|| SharedString::new_static("Card"), |card| card.id.clone().into())
+        self.store.read(cx).selected_card().map_or_else(|| SharedString::new_static("Card"), |card| card.id.clone().into())
     }
 
     fn card(&self, cx: &App) -> Option<(Card, Arc<Board>)> {
@@ -397,8 +369,7 @@ impl FlowCardPanel {
                     let then: store::Then = Box::new(move |window, cx| {
                         let _ = workspace.update(cx, |workspace, cx| workspace.ask_agent(prompt, window, cx));
                     });
-                    self.store
-                        .update(cx, |store, cx| store.perform_then(&card, plan, then, window, cx));
+                    self.store.update(cx, |store, cx| store.perform_then(&card, plan, then, window, cx));
                 }
                 Err(reason) => notify(window, cx, NoticeLevel::Info, reason),
             },
@@ -421,9 +392,9 @@ impl FlowCardPanel {
             Action::OpenUrl(url) => cx.open_url(&url),
             Action::BranchHere => self.open_input(InputKind::BranchName, window, cx),
             Action::RunCheck => build::start(Job::Check, board.root.clone(), cx),
-            Action::Switch(branch) => self.store.update(cx, |store, cx| {
-                store.run_step(&card.key, "Switch branch", Step::SwitchBranch { branch }, None, window, cx)
-            }),
+            Action::Switch(branch) => self
+                .store
+                .update(cx, |store, cx| store.run_step(&card.key, "Switch branch", Step::SwitchBranch { branch }, None, window, cx)),
             Action::DeleteBranch => {
                 if let Some(branch) = &card.branch {
                     let force = branch.ahead > 0 && !branch.merged && card.pr.as_ref().is_none_or(|pr| pr.state != PrState::Merged);
@@ -432,10 +403,7 @@ impl FlowCardPanel {
                         store.run_step(
                             &card.key,
                             "Delete branch",
-                            Step::DeleteBranch {
-                                branch: name.clone(),
-                                force: true,
-                            },
+                            Step::DeleteBranch { branch: name.clone(), force: true },
                             Some(if force {
                                 format!("Deletes {name} and commits that are only on it")
                             } else {
@@ -494,10 +462,7 @@ impl FlowCardPanel {
                     store.run_step(
                         &card.key,
                         "Request review",
-                        Step::RequestReview {
-                            number,
-                            reviewers: reviewers.clone(),
-                        },
+                        Step::RequestReview { number, reviewers: reviewers.clone() },
                         Some(format!("Asks {reviewers} to review #{number} on GitHub")),
                         window,
                         cx,
@@ -509,9 +474,8 @@ impl FlowCardPanel {
                     notify(window, cx, NoticeLevel::Error, format!("“{value}” isn't a valid branch name"));
                     return;
                 }
-                self.store.update(cx, |store, cx| {
-                    store.run_step(&card.key, "Create branch", Step::BranchHere { name: value }, None, window, cx)
-                });
+                self.store
+                    .update(cx, |store, cx| store.run_step(&card.key, "Create branch", Step::BranchHere { name: value }, None, window, cx));
             }
         }
     }
@@ -524,13 +488,7 @@ impl FlowCardPanel {
             .gap(px(6.))
             .pt(px(6.))
             .pb(px(2.))
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.text_muted)
-                    .child(label),
-            )
+            .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_muted).child(label))
             .child(div().flex_1())
             .when_some(right, |this, (text, color, mono)| {
                 this.child(
@@ -547,13 +505,7 @@ impl FlowCardPanel {
 
     fn render_commits(&self, card: &Card, board: &Board, commits: Option<Arc<Vec<Commit>>>, t: &Tokens) -> Vec<AnyElement> {
         let Some(commits) = commits else {
-            return vec![
-                div()
-                    .text_size(px(12.))
-                    .text_color(t.text_muted)
-                    .child("Reading commits…")
-                    .into_any_element(),
-            ];
+            return vec![div().text_size(px(12.)).text_color(t.text_muted).child("Reading commits…").into_any_element()];
         };
         let limit = if card.branch.is_some() { 6 } else { 3 };
         if commits.is_empty() {
@@ -595,12 +547,7 @@ impl FlowCardPanel {
                             ),
                     )
                     .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(12.5))
-                            .text_color(t.text)
-                            .child(SharedString::from(commit.subject.clone())),
+                        div().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).child(SharedString::from(commit.subject.clone())),
                     )
                     .child(div().flex_1())
                     .child(
@@ -617,16 +564,7 @@ impl FlowCardPanel {
     }
 
     fn render_checks(&self, card: &Card, board: &Board, checks: &[Check], t: &Tokens, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let row = |id: SharedString| {
-            h_flex()
-                .id(id)
-                .w_full()
-                .h(px(30.))
-                .px(px(10.))
-                .gap(px(8.))
-                .rounded(px(8.))
-                .bg(t.raised_bg)
-        };
+        let row = |id: SharedString| h_flex().id(id).w_full().h(px(30.)).px(px(10.)).gap(px(8.)).rounded(px(8.)).bg(t.raised_bg);
         if checks.is_empty() {
             let on_branch = card.branch_name.as_deref() == board.local.current.as_deref();
             let detail: SharedString = if on_branch {
@@ -679,12 +617,7 @@ impl FlowCardPanel {
                             .child(SharedString::from(check.name.clone())),
                     )
                     .children(check.detail.clone().map(|detail| {
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(11.5))
-                            .text_color(t.text_muted)
-                            .child(SharedString::from(detail))
+                        div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(SharedString::from(detail))
                     }))
                     .child(div().flex_1())
                     .when_some(action, |this, (label, url)| {
@@ -723,13 +656,7 @@ impl FlowCardPanel {
                 .bg(t.accent)
                 .hover(|style| style.bg(t.accent.opacity(0.88)))
                 .child(Icon::new(button.icon).size(px(13.)).text_color(t.on_primary))
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.on_primary)
-                        .child(button.label),
-                )
+                .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.on_primary).child(button.label))
                 .on_click(cx.listener(move |this, _, window, cx| this.act(action.clone(), window, cx)))
         });
         let secondary = next.secondary.map(|button| {
@@ -762,32 +689,12 @@ impl FlowCardPanel {
                 h_flex()
                     .gap(px(7.))
                     .child(Icon::new(IconName::Sparkles).size(px(14.)).text_color(t.accent))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.accent)
-                            .child("Next in this workflow"),
-                    ),
+                    .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.accent).child("Next in this workflow")),
             )
-            .child(
-                div()
-                    .w_full()
-                    .text_size(px(12.5))
-                    .line_height(px(19.))
-                    .text_color(t.text)
-                    .child(SharedString::from(next.text)),
-            )
+            .child(div().w_full().text_size(px(12.5)).line_height(px(19.)).text_color(t.text).child(SharedString::from(next.text)))
             .map(|this| match busy {
-                Some(busy) => this.child(
-                    div()
-                        .text_size(px(12.5))
-                        .text_color(t.accent)
-                        .child(SharedString::from(format!("{busy}…"))),
-                ),
-                None if primary.is_some() || secondary.is_some() => {
-                    this.child(h_flex().gap(px(8.)).children(primary).children(secondary))
-                }
+                Some(busy) => this.child(div().text_size(px(12.5)).text_color(t.accent).child(SharedString::from(format!("{busy}…")))),
+                None if primary.is_some() || secondary.is_some() => this.child(h_flex().gap(px(8.)).children(primary).children(secondary)),
                 None => this,
             })
     }
@@ -821,39 +728,31 @@ impl Panel for FlowCardPanel {
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let card = self.store.read(cx).selected_card().cloned();
-        h_flex()
-            .gap(px(8.))
-            .map(|this| match card {
-                Some(card) => {
-                    let color = stage_color(card.column, &t);
-                    this.child(
-                        div()
-                            .font_family(t.mono_font.clone())
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::NORMAL)
-                            .text_color(t.text_muted)
-                            .child(SharedString::from(card.id.clone())),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_none()
-                            .gap(px(5.))
-                            .px(px(8.))
-                            .py(px(2.))
-                            .rounded(px(20.))
-                            .bg(color.opacity(0.133))
-                            .child(dot(6., color))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::NORMAL)
-                                    .text_color(color)
-                                    .child(card.column.label()),
-                            ),
-                    )
-                }
-                None => this.child("Card"),
-            })
+        h_flex().gap(px(8.)).map(|this| match card {
+            Some(card) => {
+                let color = stage_color(card.column, &t);
+                this.child(
+                    div()
+                        .font_family(t.mono_font.clone())
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(t.text_muted)
+                        .child(SharedString::from(card.id.clone())),
+                )
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .gap(px(5.))
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded(px(20.))
+                        .bg(color.opacity(0.133))
+                        .child(dot(6., color))
+                        .child(div().text_size(px(11.5)).font_weight(FontWeight::NORMAL).text_color(color).child(card.column.label())),
+                )
+            }
+            None => this.child("Card"),
+        })
     }
 
     fn dropdown_menu(&mut self, mut menu: PopupMenu, _: &mut Window, cx: &mut Context<Self>) -> PopupMenu {
@@ -867,22 +766,16 @@ impl Panel for FlowCardPanel {
         };
         let current = board.local.current.as_deref();
         if let Some(branch) = card.branch.as_ref().filter(|branch| current != Some(branch.name.as_str())) {
-            menu = menu.item(item(
-                format!("Switch to {}", branch.name).into(),
-                IconName::GitBranch,
-                Action::Switch(branch.name.clone()),
-            ));
+            menu = menu.item(item(format!("Switch to {}", branch.name).into(), IconName::GitBranch, Action::Switch(branch.name.clone())));
         }
         if let Some(pr) = card.pr.as_ref().filter(|pr| pr.state == PrState::Open) {
             if pr.draft {
                 menu = menu.item(item("Mark ready for review".into(), IconName::GitPullRequest, Action::Ready));
             }
             let weak = weak.clone();
-            menu = menu.item(PopupMenuItem::new("Request review…").icon(IconName::UserPlus).on_click(
-                move |_, window, cx| {
-                    let _ = weak.update(cx, |this, cx| this.open_input(InputKind::Reviewers, window, cx));
-                },
-            ));
+            menu = menu.item(PopupMenuItem::new("Request review…").icon(IconName::UserPlus).on_click(move |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| this.open_input(InputKind::Reviewers, window, cx));
+            }));
         }
         if let Some(url) = card.url.clone().or_else(|| card.pr.as_ref().map(|pr| pr.url.clone())) {
             menu = menu.item(item("Open on GitHub".into(), IconName::ExternalLink, Action::OpenUrl(url)));
@@ -926,12 +819,11 @@ impl Render for FlowCardPanel {
                 .justify_center()
                 .gap(px(8.))
                 .child(Icon::new(IconName::Workflow).size(px(22.)).text_color(t.text_muted))
-                .child(
-                    div()
-                        .text_size(t.row_size)
-                        .text_color(t.text_secondary)
-                        .child(if loading { "Reading the board…" } else { "Pick a card on the Flow board" }),
-                )
+                .child(div().text_size(t.row_size).text_color(t.text_secondary).child(if loading {
+                    "Reading the board…"
+                } else {
+                    "Pick a card on the Flow board"
+                }))
                 .into_any_element();
         };
         let now = chrono::Utc::now();
@@ -959,27 +851,22 @@ impl Render for FlowCardPanel {
             .flex_wrap()
             .when_some(person, |this, person| {
                 let name: SharedString = if person.you { "you".into() } else { person.name.clone().into() };
-                this.child(avatar(&person, 20., &t))
-                    .child(div().text_size(px(12.5)).text_color(t.text_secondary).child(name))
+                this.child(avatar(&person, 20., &t)).child(div().text_size(px(12.5)).text_color(t.text_secondary).child(name))
             })
             .children(card.labels.iter().map(|label| label_chip(label, &t)))
-            .children(model::age(card.updated, now).map(|age| {
-                div().text_size(px(12.)).text_color(t.text_muted).child(SharedString::from(age))
-            }))
-            .children(card.milestone.clone().map(|milestone| {
-                div().text_size(px(12.)).text_color(t.text_muted).child(SharedString::from(milestone))
-            }));
+            .children(
+                model::age(card.updated, now).map(|age| div().text_size(px(12.)).text_color(t.text_muted).child(SharedString::from(age))),
+            )
+            .children(
+                card.milestone
+                    .clone()
+                    .map(|milestone| div().text_size(px(12.)).text_color(t.text_muted).child(SharedString::from(milestone))),
+            );
 
         // The checklist.
         let mut tasks: Vec<AnyElement> = Vec::with_capacity(card.subtasks.len());
         for (ix, subtask) in card.subtasks.iter().enumerate() {
-            let hover = ease(
-                ease_id("flow-task-hover", ix as u64),
-                if self.hovered == Some(ix) { 1. } else { 0. },
-                HOVER_EASE,
-                window,
-                cx,
-            );
+            let hover = ease(ease_id("flow-task-hover", ix as u64), if self.hovered == Some(ix) { 1. } else { 0. }, HOVER_EASE, window, cx);
             let done = subtask.done;
             let box_color = if done { t.accent } else { mix(t.line_number, t.accent, hover) };
             tasks.push(
@@ -998,10 +885,7 @@ impl Render for FlowCardPanel {
                             .rounded(px(4.))
                             .border(px(1.3))
                             .border_color(box_color)
-                            .when(done, |this| {
-                                this.bg(t.accent)
-                                    .child(Icon::new(IconName::Check).size(px(11.)).text_color(t.on_primary))
-                            }),
+                            .when(done, |this| this.bg(t.accent).child(Icon::new(IconName::Check).size(px(11.)).text_color(t.on_primary))),
                     )
                     .child(
                         div()
@@ -1039,14 +923,12 @@ impl Render for FlowCardPanel {
                 text.push_str(&format!(" vs {}", board.local.default_branch));
                 Some(text)
             }
-            (None, Some(name)) if card.origin == Origin::WorkingTree => {
-                Some(format!("{name} · {} uncommitted", card.dirty))
-            }
+            (None, Some(name)) if card.origin == Origin::WorkingTree => Some(format!("{name} · {} uncommitted", card.dirty)),
             (None, Some(name)) => Some(format!("{name} · not checked out here")),
             (None, None) => None,
         };
-        let commit_rows = (card.branch.is_some() || card.origin == Origin::WorkingTree)
-            .then(|| self.render_commits(&card, &board, commits, &t));
+        let commit_rows =
+            (card.branch.is_some() || card.origin == Origin::WorkingTree).then(|| self.render_commits(&card, &board, commits, &t));
 
         // Checks.
         let failing = checks.iter().filter(|check| check.state == CheckState::Fail).count();
@@ -1084,23 +966,10 @@ impl Render for FlowCardPanel {
                     .bg(t.raised_bg)
                     .hover(|style| style.bg(t.hover_bg))
                     .child(agent_logo(state.info(), px(16.), &t))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(12.5))
-                            .text_color(t.text)
-                            .child(state.title()),
-                    )
+                    .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).child(state.title()))
                     .child(div().flex_1())
                     .child(dot(7., if running { color } else { t.line_number }))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(11.5))
-                            .text_color(t.text_muted)
-                            .child(if running { "working" } else { "idle" }),
-                    )
+                    .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(if running { "working" } else { "idle" }))
                     .on_click(move |_, window, cx| {
                         let session = session.clone();
                         let workspace = workspace.clone();
@@ -1168,9 +1037,7 @@ impl Render for FlowCardPanel {
                     )
                 })
                 .children(tasks)
-                .when_some(branch_line, |this, line| {
-                    this.child(Self::section("Branch", Some((line.into(), t.text_secondary, true)), &t))
-                })
+                .when_some(branch_line, |this, line| this.child(Self::section("Branch", Some((line.into(), t.text_secondary, true)), &t)))
                 .children(commit_rows.into_iter().flatten())
                 .when(show_checks, |this| this.child(Self::section("Checks", check_summary, &t)))
                 .children(check_rows.into_iter().flatten())
@@ -1194,13 +1061,13 @@ impl Render for FlowCardPanel {
 mod tests {
     use super::*;
     // gpui_kit's glob exports a `test` macro; this keeps the built-in one.
-    use core::prelude::v1::test;
-    use std::path::PathBuf;
     use crate::panes::flow::{
         gh::{Pr, Repo},
         git::{LocalBranch, LocalRepo},
         model::Workflow,
     };
+    use core::prelude::v1::test;
+    use std::path::PathBuf;
 
     fn board(gh: GhStatus) -> Board {
         Board {
@@ -1225,11 +1092,7 @@ mod tests {
     fn ready() -> GhStatus {
         GhStatus::Ready {
             login: "wren".into(),
-            repo: Some(Repo {
-                name_with_owner: "o/r".into(),
-                url: String::new(),
-                default_branch: Some("main".into()),
-            }),
+            repo: Some(Repo { name_with_owner: "o/r".into(), url: String::new(), default_branch: Some("main".into()) }),
         }
     }
 
@@ -1271,12 +1134,7 @@ mod tests {
     }
 
     fn failing() -> Vec<Check> {
-        vec![Check {
-            name: "cmake build".into(),
-            state: CheckState::Fail,
-            detail: Some("queue.cpp:13".into()),
-            url: None,
-        }]
+        vec![Check { name: "cmake build".into(), state: CheckState::Fail, detail: Some("queue.cpp:13".into()), url: None }]
     }
 
     #[test]

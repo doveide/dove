@@ -88,11 +88,7 @@ pub fn discover_skills(cwd: &Path, home: &Path, agent_dir: &Path) -> FoundSkills
             continue;
         }
         let Ok(entries) = std::fs::read_dir(&root) else { continue };
-        let mut files: Vec<PathBuf> = entries
-            .flatten()
-            .map(|entry| entry.path().join(SKILL_FILE))
-            .filter(|file| file.is_file())
-            .collect();
+        let mut files: Vec<PathBuf> = entries.flatten().map(|entry| entry.path().join(SKILL_FILE)).filter(|file| file.is_file()).collect();
         files.sort();
         for file in files {
             let Ok(text) = std::fs::read_to_string(&file) else {
@@ -104,7 +100,7 @@ pub fn discover_skills(cwd: &Path, home: &Path, agent_dir: &Path) -> FoundSkills
                     if names.insert(skill.name.clone()) {
                         found.skills.push(skill);
                     }
-                },
+                }
                 Err(why) => found.warnings.push(format!("Skill {} was left out: {why}", file.display())),
             }
         }
@@ -167,13 +163,13 @@ fn frontmatter(text: &str) -> Option<Vec<(String, String)>> {
                     .or_else(|| value.strip_prefix('\'').and_then(|rest| rest.strip_suffix('\'')))
                     .unwrap_or(value);
                 fields.push((key.trim().to_owned(), unquoted.to_owned()));
-            },
+            }
             _ => {
                 if let Some((_, value)) = fields.last_mut() {
                     value.push(' ');
                     value.push_str(line.trim());
                 }
-            },
+            }
         }
     }
     Some(fields)
@@ -223,7 +219,8 @@ mod tests {
                 .skills
                 .into_iter()
                 .map(|skill| {
-                    let path = skill.path.strip_prefix(&self.home).or_else(|_| skill.path.strip_prefix(self.agent.parent().unwrap())).unwrap();
+                    let path =
+                        skill.path.strip_prefix(&self.home).or_else(|_| skill.path.strip_prefix(self.agent.parent().unwrap())).unwrap();
                     (skill.name, skill.description, path.to_string_lossy().replace('\\', "/"))
                 })
                 .collect()
@@ -252,15 +249,18 @@ mod tests {
         write(&w.repo, ".dove/skills/group/inner/SKILL.md", &skill("inner", "no"));
         let listed = w.listed(&sub);
         let names: Vec<(&str, &str)> = listed.iter().map(|(name, _, path)| (name.as_str(), path.as_str())).collect();
-        assert_eq!(names, [
-            ("bench", "code/repo/crates/app/.dove/skills/bench/SKILL.md"),
-            ("deploy", "code/repo/.dove/skills/deploy/SKILL.md"),
-            ("review", "code/repo/.agents/skills/review/SKILL.md"),
-            ("notes", "agent/skills/notes/SKILL.md"),
-            ("triage", "code/repo/.agent/skills/triage/SKILL.md"),
-            ("lint", ".agents/skills/lint/SKILL.md"),
-            ("fmt", ".agent/skills/fmt/SKILL.md"),
-        ]);
+        assert_eq!(
+            names,
+            [
+                ("bench", "code/repo/crates/app/.dove/skills/bench/SKILL.md"),
+                ("deploy", "code/repo/.dove/skills/deploy/SKILL.md"),
+                ("review", "code/repo/.agents/skills/review/SKILL.md"),
+                ("notes", "agent/skills/notes/SKILL.md"),
+                ("triage", "code/repo/.agent/skills/triage/SKILL.md"),
+                ("lint", ".agents/skills/lint/SKILL.md"),
+                ("fmt", ".agent/skills/fmt/SKILL.md"),
+            ]
+        );
         assert!(w.found(&sub).warnings.is_empty());
     }
 

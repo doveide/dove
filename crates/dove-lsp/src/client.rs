@@ -15,18 +15,15 @@ use std::{
 };
 
 use lsp_types::{
-    ApplyWorkspaceEditParams, ApplyWorkspaceEditResponse, CodeAction, CodeActionContext, CodeActionKind,
-    CodeActionParams, CodeActionResponse, CompletionContext, CompletionItem, CompletionParams, CompletionResponse, Diagnostic,
-    DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
-    DocumentFormattingParams, DocumentRangeFormattingParams, DocumentSymbolParams, DocumentSymbolResponse,
-    ExecuteCommandParams, FormattingOptions,
-    GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverParams, Location, PartialResultParams, Position,
-    PrepareRenameResponse, PublishDiagnosticsParams, Range, ReferenceContext, ReferenceParams, RenameParams,
-    ServerCapabilities, SignatureHelp, SignatureHelpContext, SignatureHelpParams, TextDocumentContentChangeEvent,
-    TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams, TextDocumentSyncCapability,
-    TextDocumentSyncKind, TextDocumentSyncSaveOptions, TextEdit, Uri, VersionedTextDocumentIdentifier,
-    WorkDoneProgressParams, WorkspaceEdit, WorkspaceSymbolParams, WorkspaceSymbolResponse,
-    FileOperationFilter, FileRename, RenameFilesParams,
+    ApplyWorkspaceEditParams, ApplyWorkspaceEditResponse, CodeAction, CodeActionContext, CodeActionKind, CodeActionParams,
+    CodeActionResponse, CompletionContext, CompletionItem, CompletionParams, CompletionResponse, Diagnostic, DidChangeTextDocumentParams,
+    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams, DocumentFormattingParams,
+    DocumentRangeFormattingParams, DocumentSymbolParams, DocumentSymbolResponse, ExecuteCommandParams, FileOperationFilter, FileRename,
+    FormattingOptions, GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverParams, Location, PartialResultParams, Position,
+    PrepareRenameResponse, PublishDiagnosticsParams, Range, ReferenceContext, ReferenceParams, RenameFilesParams, RenameParams,
+    ServerCapabilities, SignatureHelp, SignatureHelpContext, SignatureHelpParams, TextDocumentContentChangeEvent, TextDocumentIdentifier,
+    TextDocumentItem, TextDocumentPositionParams, TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncSaveOptions, TextEdit,
+    Uri, VersionedTextDocumentIdentifier, WorkDoneProgressParams, WorkspaceEdit, WorkspaceSymbolParams, WorkspaceSymbolResponse,
     notification::{self, Notification},
     request::{self, Request},
 };
@@ -162,11 +159,7 @@ impl ServerInfo {
 
     /// The characters that open signature help (`(`, `,`).
     pub fn signature_triggers(&self) -> &[String] {
-        self.capabilities
-            .signature_help_provider
-            .as_ref()
-            .and_then(|signature| signature.trigger_characters.as_deref())
-            .unwrap_or_default()
+        self.capabilities.signature_help_provider.as_ref().and_then(|signature| signature.trigger_characters.as_deref()).unwrap_or_default()
     }
 
     /// The characters that ask again while signature help shows, besides
@@ -200,28 +193,18 @@ impl ServerInfo {
 
     /// The characters that open completion by themselves (`.`, `->`'s `>`, `::`'s `:`).
     pub fn completion_triggers(&self) -> &[String] {
-        self.capabilities
-            .completion_provider
-            .as_ref()
-            .and_then(|completion| completion.trigger_characters.as_deref())
-            .unwrap_or_default()
+        self.capabilities.completion_provider.as_ref().and_then(|completion| completion.trigger_characters.as_deref()).unwrap_or_default()
     }
 
     /// The commit characters of every completion item that names none
     /// (`allCommitCharacters`).
     pub fn completion_commit_characters(&self) -> Option<&[String]> {
-        self.capabilities
-            .completion_provider
-            .as_ref()
-            .and_then(|completion| completion.all_commit_characters.as_deref())
+        self.capabilities.completion_provider.as_ref().and_then(|completion| completion.all_commit_characters.as_deref())
     }
 
     /// Whether `completionItem/resolve` fills in completion items.
     pub fn resolves_completions(&self) -> bool {
-        self.capabilities
-            .completion_provider
-            .as_ref()
-            .is_some_and(|completion| completion.resolve_provider == Some(true))
+        self.capabilities.completion_provider.as_ref().is_some_and(|completion| completion.resolve_provider == Some(true))
     }
 
     /// Which renamed files and folders the server wants to hear about before
@@ -317,9 +300,7 @@ impl Client {
         }
 
         let reader_inner = inner.clone();
-        let spawned = thread::Builder::new()
-            .name(format!("lsp-{name}-read"))
-            .spawn(move || reader_inner.read_loop(reader, events));
+        let spawned = thread::Builder::new().name(format!("lsp-{name}-read")).spawn(move || reader_inner.read_loop(reader, events));
         if let Err(err) = spawned {
             log::warn!("{name}: could not start the reader thread: {err}");
             inner.close();
@@ -371,21 +352,13 @@ impl Client {
         let mut closed = self.inner.closed.lock().unwrap_or_else(|poison| poison.into_inner());
         while !*closed {
             closed = match deadline {
-                None => self
-                    .inner
-                    .closed_changed
-                    .wait(closed)
-                    .unwrap_or_else(|poison| poison.into_inner()),
+                None => self.inner.closed_changed.wait(closed).unwrap_or_else(|poison| poison.into_inner()),
                 Some(deadline) => {
                     let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {
                         return false;
                     }
-                    self.inner
-                        .closed_changed
-                        .wait_timeout(closed, left)
-                        .unwrap_or_else(|poison| poison.into_inner())
-                        .0
+                    self.inner.closed_changed.wait_timeout(closed, left).unwrap_or_else(|poison| poison.into_inner()).0
                 }
             };
         }
@@ -406,11 +379,7 @@ impl Client {
     }
 
     /// Send request `method` and resolve with the raw answer.
-    fn request_value(
-        &self,
-        method: &'static str,
-        params: Result<Value>,
-    ) -> impl Future<Output = Result<Value>> + Send + 'static + use<> {
+    fn request_value(&self, method: &'static str, params: Result<Value>) -> impl Future<Output = Result<Value>> + Send + 'static + use<> {
         let sent = params.and_then(|params| self.inner.send_request(method, params));
         async move {
             let (reply, mut guard) = sent?;
@@ -451,10 +420,8 @@ impl Client {
         initialization_options: Option<Value>,
     ) -> impl Future<Output = Result<Arc<ServerInfo>>> + Send + 'static + use<> {
         let root_uri = path_to_uri(root);
-        let folder_name = root
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| root.to_string_lossy().into_owned());
+        let folder_name =
+            root.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| root.to_string_lossy().into_owned());
         let _ = self.inner.root.set(root_uri.clone());
         let params = initialize_params(&root_uri, &folder_name, &root.to_string_lossy(), initialization_options);
         let sent = self.inner.send_request(request::Initialize::METHOD, params);
@@ -492,16 +459,10 @@ impl Client {
     }
 
     pub fn did_close(&self, uri: Uri) -> Result<()> {
-        self.notify::<notification::DidCloseTextDocument>(DidCloseTextDocumentParams {
-            text_document: TextDocumentIdentifier::new(uri),
-        })
+        self.notify::<notification::DidCloseTextDocument>(DidCloseTextDocumentParams { text_document: TextDocumentIdentifier::new(uri) })
     }
 
-    pub fn hover(
-        &self,
-        uri: Uri,
-        position: Position,
-    ) -> impl Future<Output = Result<Option<Hover>>> + Send + 'static + use<> {
+    pub fn hover(&self, uri: Uri, position: Position) -> impl Future<Output = Result<Option<Hover>>> + Send + 'static + use<> {
         self.request::<request::HoverRequest>(HoverParams {
             text_document_position_params: TextDocumentPositionParams::new(TextDocumentIdentifier::new(uri), position),
             work_done_progress_params: WorkDoneProgressParams::default(),
@@ -551,10 +512,7 @@ impl Client {
         uri: Uri,
         position: Position,
     ) -> impl Future<Output = Result<Option<PrepareRenameResponse>>> + Send + 'static + use<> {
-        self.request::<request::PrepareRenameRequest>(TextDocumentPositionParams::new(
-            TextDocumentIdentifier::new(uri),
-            position,
-        ))
+        self.request::<request::PrepareRenameRequest>(TextDocumentPositionParams::new(TextDocumentIdentifier::new(uri), position))
     }
 
     /// `textDocument/rename`: the edit that renames the symbol at
@@ -584,10 +542,7 @@ impl Client {
 
     /// `textDocument/documentSymbol`: a tree of `DocumentSymbol`s, or a
     /// flat list of `SymbolInformation` from servers that send those.
-    pub fn document_symbols(
-        &self,
-        uri: Uri,
-    ) -> impl Future<Output = Result<Option<DocumentSymbolResponse>>> + Send + 'static + use<> {
+    pub fn document_symbols(&self, uri: Uri) -> impl Future<Output = Result<Option<DocumentSymbolResponse>>> + Send + 'static + use<> {
         self.request::<request::DocumentSymbolRequest>(DocumentSymbolParams {
             text_document: TextDocumentIdentifier::new(uri),
             work_done_progress_params: WorkDoneProgressParams::default(),
@@ -653,18 +608,12 @@ impl Client {
     }
 
     /// `textDocument/references`, the declaration included.
-    pub fn references(
-        &self,
-        uri: Uri,
-        position: Position,
-    ) -> impl Future<Output = Result<Option<Vec<Location>>>> + Send + 'static + use<> {
+    pub fn references(&self, uri: Uri, position: Position) -> impl Future<Output = Result<Option<Vec<Location>>>> + Send + 'static + use<> {
         self.request::<request::References>(ReferenceParams {
             text_document_position: TextDocumentPositionParams::new(TextDocumentIdentifier::new(uri), position),
             work_done_progress_params: WorkDoneProgressParams::default(),
             partial_result_params: PartialResultParams::default(),
-            context: ReferenceContext {
-                include_declaration: true,
-            },
+            context: ReferenceContext { include_declaration: true },
         })
     }
 
@@ -694,10 +643,7 @@ impl Client {
 
     /// `completionItem/resolve`: fill in an item's documentation, detail
     /// and additional edits.
-    pub fn completion_resolve(
-        &self,
-        item: CompletionItem,
-    ) -> impl Future<Output = Result<CompletionItem>> + Send + 'static + use<> {
+    pub fn completion_resolve(&self, item: CompletionItem) -> impl Future<Output = Result<CompletionItem>> + Send + 'static + use<> {
         self.request::<request::ResolveCompletionItem>(item)
     }
 
@@ -712,21 +658,14 @@ impl Client {
         self.request::<request::CodeActionRequest>(CodeActionParams {
             text_document: TextDocumentIdentifier::new(uri),
             range,
-            context: CodeActionContext {
-                diagnostics,
-                only,
-                trigger_kind: None,
-            },
+            context: CodeActionContext { diagnostics, only, trigger_kind: None },
             work_done_progress_params: WorkDoneProgressParams::default(),
             partial_result_params: PartialResultParams::default(),
         })
     }
 
     /// `codeAction/resolve`: fill in an action's edit.
-    pub fn resolve_code_action(
-        &self,
-        action: CodeAction,
-    ) -> impl Future<Output = Result<CodeAction>> + Send + 'static + use<> {
+    pub fn resolve_code_action(&self, action: CodeAction) -> impl Future<Output = Result<CodeAction>> + Send + 'static + use<> {
         self.request::<request::CodeActionResolveRequest>(action)
     }
 
@@ -799,21 +738,13 @@ impl Inner {
         self.outgoing.send(body).map_err(|_| Error::Closed)
     }
 
-    fn send_request(
-        self: &Arc<Self>,
-        method: &'static str,
-        params: Value,
-    ) -> Result<(smol::channel::Receiver<Reply>, CancelGuard)> {
+    fn send_request(self: &Arc<Self>, method: &'static str, params: Value) -> Result<(smol::channel::Receiver<Reply>, CancelGuard)> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (reply, answer) = smol::channel::bounded(1);
         // Registered before sending, so an answer that comes back at once
         // finds its request.
         self.lock_pending().insert(id, reply);
-        let guard = CancelGuard {
-            inner: Arc::downgrade(self),
-            id,
-            armed: true,
-        };
+        let guard = CancelGuard { inner: Arc::downgrade(self), id, armed: true };
         if let Err(err) = self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })) {
             self.lock_pending().remove(&id);
             return Err(err);
@@ -876,11 +807,7 @@ impl Inner {
         let answer = match message.get_mut("error") {
             Some(error) => Err(Error::Server {
                 code: error.get("code").and_then(Value::as_i64).unwrap_or_default(),
-                message: error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown error")
-                    .to_owned(),
+                message: error.get("message").and_then(Value::as_str).unwrap_or("unknown error").to_owned(),
             }),
             None => Ok(message.get_mut("result").map(Value::take).unwrap_or(Value::Null)),
         };
@@ -898,18 +825,12 @@ impl Inner {
                     let request = ApplyEditRequest {
                         label: params.label,
                         edit: params.edit,
-                        responder: Some(Responder {
-                            id,
-                            outgoing: self.outgoing.clone(),
-                        }),
+                        responder: Some(Responder { id, outgoing: self.outgoing.clone() }),
                     };
                     // A closed channel drops the request, which answers "not applied".
                     let _ = events.try_send(Event::ApplyEdit(request));
                 }
-                Err(err) => self.respond(
-                    id,
-                    json!({ "applied": false, "failureReason": format!("bad workspace/applyEdit: {err}") }),
-                ),
+                Err(err) => self.respond(id, json!({ "applied": false, "failureReason": format!("bad workspace/applyEdit: {err}") })),
             },
             request::WorkspaceConfiguration::METHOD => {
                 let settings = self.settings.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -975,8 +896,7 @@ impl Inner {
                 *self.quiescent.lock().unwrap_or_else(|poison| poison.into_inner()) = quiescent;
                 let healthy = params.get("health").and_then(Value::as_str).is_none_or(|health| health == "ok");
                 let message = params.get("message").and_then(Value::as_str).map(str::trim).filter(|message| !message.is_empty());
-                *self.trouble.lock().unwrap_or_else(|poison| poison.into_inner()) =
-                    message.filter(|_| !healthy).map(str::to_owned);
+                *self.trouble.lock().unwrap_or_else(|poison| poison.into_inner()) = message.filter(|_| !healthy).map(str::to_owned);
             }
             // Telemetry and server extensions (clangd's file status).
             _ => {}
@@ -1041,10 +961,7 @@ pub struct ApplyEditRequest {
 
 impl std::fmt::Debug for ApplyEditRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ApplyEditRequest")
-            .field("label", &self.label)
-            .field("edit", &self.edit)
-            .finish_non_exhaustive()
+        f.debug_struct("ApplyEditRequest").field("label", &self.label).field("edit", &self.edit).finish_non_exhaustive()
     }
 }
 
@@ -1058,11 +975,7 @@ impl ApplyEditRequest {
         let Some(responder) = self.responder.take() else {
             return;
         };
-        let result = ApplyWorkspaceEditResponse {
-            applied,
-            failure_reason,
-            failed_change: None,
-        };
+        let result = ApplyWorkspaceEditResponse { applied, failure_reason, failed_change: None };
         let message = json!({ "jsonrpc": "2.0", "id": responder.id, "result": result });
         if let Ok(body) = serde_json::to_vec(&message) {
             let _ = responder.outgoing.send(body);
@@ -1213,35 +1126,17 @@ fn initialize_params(root_uri: &Uri, folder_name: &str, root_path: &str, options
 }
 
 fn server_info(configured_name: &str, mut result: Value) -> Result<ServerInfo> {
-    let capabilities: ServerCapabilities = serde_json::from_value(
-        result.get_mut("capabilities").map(Value::take).unwrap_or_else(|| json!({})),
-    )
-    .map_err(|err| Error::Protocol(format!("initialize: {err}")))?;
+    let capabilities: ServerCapabilities =
+        serde_json::from_value(result.get_mut("capabilities").map(Value::take).unwrap_or_else(|| json!({})))
+            .map_err(|err| Error::Protocol(format!("initialize: {err}")))?;
     let announced = capabilities
         .position_encoding
         .clone()
-        .or_else(|| {
-            result
-                .get("offsetEncoding")
-                .and_then(Value::as_str)
-                .map(|kind| kind.to_owned().into())
-        });
+        .or_else(|| result.get("offsetEncoding").and_then(Value::as_str).map(|kind| kind.to_owned().into()));
     let server = result.get("serverInfo");
-    let name = server
-        .and_then(|server| server.get("name"))
-        .and_then(Value::as_str)
-        .unwrap_or(configured_name)
-        .to_owned();
-    let version = server
-        .and_then(|server| server.get("version"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    Ok(ServerInfo {
-        name,
-        version,
-        capabilities,
-        encoding: PositionEncoding::from_kind(announced.as_ref()),
-    })
+    let name = server.and_then(|server| server.get("name")).and_then(Value::as_str).unwrap_or(configured_name).to_owned();
+    let version = server.and_then(|server| server.get("version")).and_then(Value::as_str).map(str::to_owned);
+    Ok(ServerInfo { name, version, capabilities, encoding: PositionEncoding::from_kind(announced.as_ref()) })
 }
 
 /// Copy a completion list's LSP 3.17 `itemDefaults` (which lsp-types does
@@ -1313,10 +1208,7 @@ mod tests {
         assert_eq!(params["initializationOptions"]["fallbackFlags"][0], "-std=c++20");
         assert_eq!(params["capabilities"]["general"]["positionEncodings"][0], "utf-8");
         assert_eq!(params["capabilities"]["workspace"]["applyEdit"], true);
-        assert_eq!(
-            params["capabilities"]["textDocument"]["codeAction"]["resolveSupport"]["properties"][0],
-            "edit"
-        );
+        assert_eq!(params["capabilities"]["textDocument"]["codeAction"]["resolveSupport"]["properties"][0], "edit");
         assert_eq!(params["capabilities"]["experimental"]["serverStatusNotification"], true);
         server.respond(
             &request,
@@ -1450,9 +1342,15 @@ mod tests {
         };
         assert_eq!(client.quiescent(), None);
         server.notify("experimental/serverStatus", json!({ "health": "ok", "quiescent": false }));
-        server.notify("$/progress", json!({ "token": "rustAnalyzer/Indexing", "value": { "kind": "begin", "title": "Indexing", "percentage": 0 } }));
+        server.notify(
+            "$/progress",
+            json!({ "token": "rustAnalyzer/Indexing", "value": { "kind": "begin", "title": "Indexing", "percentage": 0 } }),
+        );
         server.notify("$/progress", json!({ "token": 7, "value": { "kind": "begin", "title": "cargo check" } }));
-        server.notify("$/progress", json!({ "token": "rustAnalyzer/Indexing", "value": { "kind": "report", "message": "3/9 (core)", "percentage": 33 } }));
+        server.notify(
+            "$/progress",
+            json!({ "token": "rustAnalyzer/Indexing", "value": { "kind": "report", "message": "3/9 (core)", "percentage": 33 } }),
+        );
         flush(&mut server);
         assert_eq!(client.quiescent(), Some(false));
         assert_eq!(client.progress(), ["Indexing: 3/9 (core) 33%", "cargo check"]);
@@ -1492,13 +1390,7 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
         let hover = block_on(hover).unwrap().unwrap();
-        assert_eq!(
-            hover.contents,
-            HoverContents::Markup(MarkupContent {
-                kind: MarkupKind::Markdown,
-                value: "`int x`".into(),
-            })
-        );
+        assert_eq!(hover.contents, HoverContents::Markup(MarkupContent { kind: MarkupKind::Markdown, value: "`int x`".into() }));
     }
 
     #[test]
@@ -1554,9 +1446,8 @@ mod tests {
 
     #[test]
     fn completion_expands_item_defaults_and_resolves() {
-        let (client, mut server, _events) = initialized(
-            json!({ "completionProvider": { "resolveProvider": true, "allCommitCharacters": [".", "("] } }),
-        );
+        let (client, mut server, _events) =
+            initialized(json!({ "completionProvider": { "resolveProvider": true, "allCommitCharacters": [".", "("] } }));
         assert!(client.info().unwrap().resolves_completions());
         assert_eq!(client.info().unwrap().completion_commit_characters(), Some(&[".".to_owned(), "(".to_owned()][..]));
         let uri = path_to_uri(Path::new(env!("CARGO_MANIFEST_DIR")).join("main.rs").as_path());
@@ -1648,13 +1539,7 @@ mod tests {
             "id": request["id"],
             "error": { "code": -32802, "message": "content modified" },
         }));
-        assert_eq!(
-            block_on(hover).unwrap_err(),
-            Error::Server {
-                code: -32802,
-                message: "content modified".into()
-            }
-        );
+        assert_eq!(block_on(hover).unwrap_err(), Error::Server { code: -32802, message: "content modified".into() });
         // A result of the wrong shape.
         let hover = client.hover(path_to_uri(Path::new("/x.go")), Position::new(0, 0));
         let request = server.recv();
@@ -1736,10 +1621,7 @@ mod tests {
             "jsonrpc": "2.0", "id": 1, "method": "workspace/configuration",
             "params": { "items": [{ "section": "json" }, { "section": "html.format" }, { "section": "css" }, {}] },
         }));
-        assert_eq!(
-            server.recv()["result"],
-            json!([{ "validate": { "enable": true } }, { "wrapLineLength": 0 }, null, settings])
-        );
+        assert_eq!(server.recv()["result"], json!([{ "validate": { "enable": true } }, { "wrapLineLength": 0 }, null, settings]));
     }
 
     #[test]
@@ -1769,10 +1651,7 @@ mod tests {
         assert!(client.wait_closed(Some(Duration::from_secs(5))));
         assert!(client.is_closed());
         assert_eq!(client.did_close(path_to_uri(Path::new("/a.ts"))), Err(Error::Closed));
-        assert_eq!(
-            block_on(client.hover(path_to_uri(Path::new("/a.ts")), Position::new(0, 0))).unwrap_err(),
-            Error::Closed
-        );
+        assert_eq!(block_on(client.hover(path_to_uri(Path::new("/a.ts")), Position::new(0, 0))).unwrap_err(), Error::Closed);
     }
 
     #[test]
@@ -1897,10 +1776,7 @@ mod tests {
             ask(json!({ "range": range, "placeholder": "total" })),
             Some(PrepareRenameResponse::RangeWithPlaceholder { range: expected, placeholder: "total".into() })
         );
-        assert_eq!(
-            ask(json!({ "defaultBehavior": true })),
-            Some(PrepareRenameResponse::DefaultBehavior { default_behavior: true })
-        );
+        assert_eq!(ask(json!({ "defaultBehavior": true })), Some(PrepareRenameResponse::DefaultBehavior { default_behavior: true }));
         assert_eq!(ask(Value::Null), None);
     }
 
@@ -1942,10 +1818,7 @@ mod tests {
             "id": request["id"],
             "error": { "code": -32602, "message": "Invalid name `fn`: not an identifier" },
         }));
-        assert_eq!(
-            block_on(refused).unwrap_err(),
-            Error::Server { code: -32602, message: "Invalid name `fn`: not an identifier".into() }
-        );
+        assert_eq!(block_on(refused).unwrap_err(), Error::Server { code: -32602, message: "Invalid name `fn`: not an identifier".into() });
     }
 
     #[test]
@@ -2000,10 +1873,7 @@ mod tests {
         assert_eq!(request["method"], "workspace/symbol");
         assert_eq!(request["params"]["query"], "que");
         let range = json!({ "start": { "line": 1, "character": 11 }, "end": { "line": 1, "character": 16 } });
-        server.respond(
-            &request,
-            json!([{ "name": "Queue", "kind": 23, "location": { "uri": uri, "range": range } }]),
-        );
+        server.respond(&request, json!([{ "name": "Queue", "kind": 23, "location": { "uri": uri, "range": range } }]));
         let Some(WorkspaceSymbolResponse::Flat(list)) = block_on(symbols).unwrap() else {
             panic!("expected symbol information");
         };
@@ -2100,8 +1970,7 @@ mod tests {
 
     #[test]
     fn type_definition_and_implementation() {
-        let (client, mut server, _events) =
-            initialized(json!({ "typeDefinitionProvider": true, "implementationProvider": true }));
+        let (client, mut server, _events) = initialized(json!({ "typeDefinitionProvider": true, "implementationProvider": true }));
         let uri = file_uri("main.rs");
         let target = file_uri("shape.rs");
         let range = json!({ "start": { "line": 3, "character": 11 }, "end": { "line": 3, "character": 16 } });

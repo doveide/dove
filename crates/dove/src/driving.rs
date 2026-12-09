@@ -117,12 +117,7 @@ fn op_key(op: &Driving) -> String {
 /// The cards' surface: the panel, opaque (they float over other apps), a
 /// hairline, round corners.
 pub(crate) fn card(t: &Tokens) -> Div {
-    v_flex()
-        .bg(Hsla { a: 1., ..t.panel_bg })
-        .border_1()
-        .border_color(t.border_strong)
-        .rounded(px(16.))
-        .overflow_hidden()
+    v_flex().bg(Hsla { a: 1., ..t.panel_bg }).border_1().border_color(t.border_strong).rounded(px(16.)).overflow_hidden()
 }
 
 /// What an op does, as the outline's label says it: `typing`.
@@ -550,9 +545,7 @@ impl DrivingIndicator {
             return;
         }
         let rows = self.log.rows(live);
-        let app = newest
-            .and_then(|op| op.target.as_ref())
-            .map_or_else(|| "the clipboard".to_owned(), |target| app_name(&target.process));
+        let app = newest.and_then(|op| op.target.as_ref()).map_or_else(|| "the clipboard".to_owned(), |target| app_name(&target.process));
         let Some(screen) = place::screen(&platform::monitors()) else {
             return;
         };
@@ -573,14 +566,10 @@ impl DrivingIndicator {
                     toast.app = app;
                     cx.notify();
                 });
-            },
+            }
             None => {
-                self.steps = open_popup(rect, screen.scale, "Dove: Flock's steps", false, cx, |_, _| StepsToast {
-                    rows,
-                    who,
-                    app,
-                });
-            },
+                self.steps = open_popup(rect, screen.scale, "Dove: Flock's steps", false, cx, |_, _| StepsToast { rows, who, app });
+            }
         }
     }
 
@@ -648,7 +637,7 @@ impl DrivingIndicator {
                 Stop::Turn => session.cancel(cx),
                 Stop::Worker(name) => {
                     session.command(Command::StopWorker { name, reason: driving::WORKER_STOPPED.to_owned() }, cx);
-                },
+                }
             });
         }
         self.close(cx);
@@ -752,7 +741,7 @@ fn open_popup<V: Render>(
         Err(err) => {
             log::warn!("driving: could not open {title:?}: {err:#}");
             return None;
-        },
+        }
     };
     // The component layer paints the theme's window colour (the panel's,
     // 88% opaque) under the content: over the driven window that was a
@@ -821,19 +810,14 @@ impl Render for DrivingBar {
             .child(div().absolute().top(px(1.)).left(px(1.)).size(px(6.)).rounded_full().bg(t.accent))
             .when(self.live && !pulse.is_zero(), |dot| {
                 let ring = t.accent;
-                dot.child(
-                    div().absolute().inset_0().rounded_full().border_1().border_color(ring).with_animation(
-                        "driving-pulse",
-                        Animation::new(pulse).repeat(),
-                        move |halo, p| {
-                            let grow = 6. * p;
-                            halo.top(px(-grow - 2.))
-                                .left(px(-grow - 2.))
-                                .size(px(12. + 2. * grow))
-                                .border_color(ring.opacity(0.6 * (1. - p)))
-                        },
-                    ),
-                )
+                dot.child(div().absolute().inset_0().rounded_full().border_1().border_color(ring).with_animation(
+                    "driving-pulse",
+                    Animation::new(pulse).repeat(),
+                    move |halo, p| {
+                        let grow = 6. * p;
+                        halo.top(px(-grow - 2.)).left(px(-grow - 2.)).size(px(12. + 2. * grow)).border_color(ring.opacity(0.6 * (1. - p)))
+                    },
+                ))
             });
         let (phrase, window) = caption(&self.driving, self.live);
         let text = h_flex()
@@ -844,13 +828,7 @@ impl Render for DrivingBar {
             .whitespace_nowrap()
             .child(div().flex_none().text_color(t.text_secondary).child(phrase))
             .children(window.map(|window| {
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.text)
-                    .child(window)
+                div().min_w_0().overflow_hidden().text_ellipsis().font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(window)
             }));
         let hint = h_flex()
             .flex_none()
@@ -932,10 +910,10 @@ mod tests {
             [(1, Stop::Worker("A".into())), (1, Stop::Worker("B".into())), (2, Stop::Worker("A".into()))]
         );
         // The lead's turn stops its workers too: it takes their place.
-        assert_eq!(stops([(1, worker("A")), (2, worker("B")), (1, None), (1, worker("C"))]), [
-            (2, Stop::Worker("B".into())),
-            (1, Stop::Turn)
-        ]);
+        assert_eq!(
+            stops([(1, worker("A")), (2, worker("B")), (1, None), (1, worker("C"))]),
+            [(2, Stop::Worker("B".into())), (1, Stop::Turn)]
+        );
         assert_eq!(stops(Vec::<(u8, Option<Arc<str>>)>::new()), []);
     }
 
@@ -962,8 +940,7 @@ mod tests {
 
     /// A bar window to hand the indicator, as `open_bar` would.
     fn open_bar(indicator: &Entity<DrivingIndicator>, cx: &mut App) -> WindowHandle<DrivingBar> {
-        let handle =
-            cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| DrivingBar { driving: Vec::new(), live: true }));
+        let handle = cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| DrivingBar { driving: Vec::new(), live: true }));
         let handle = handle.expect("the test platform opens windows");
         let bar = handle.entity(cx).expect("the bar's view");
         indicator.update(cx, |indicator, _| indicator.bar = Some((handle.into(), bar)));

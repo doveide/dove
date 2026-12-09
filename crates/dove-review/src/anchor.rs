@@ -65,7 +65,15 @@ impl Review {
 
     /// [`Review::remap`], leaving out the thread whose own application or
     /// undo is the edit: that thread's anchor is set by the caller.
-    pub(crate) fn remap_except(&mut self, path: &str, diff: &Diff, new_text: &str, edit: u32, names: &[ThreadId], except: Option<ThreadId>) -> Vec<Remapped> {
+    pub(crate) fn remap_except(
+        &mut self,
+        path: &str,
+        diff: &Diff,
+        new_text: &str,
+        edit: u32,
+        names: &[ThreadId],
+        except: Option<ThreadId>,
+    ) -> Vec<Remapped> {
         let new_lines = diff.new_lines();
         let old_length = diff.old_lines().len();
         let mut remapped = Vec::new();
@@ -200,7 +208,8 @@ pub(crate) fn best_match(stored: &str, text: &str, lines: &LineIndex, sits: usiz
     for start in first..=last {
         let same = wanted.iter().enumerate().filter(|&(offset, line)| lines.line(text, start + offset).trim() == *line).count();
         let distance = start.abs_diff(sits);
-        if same * 2 >= wanted.len() && same > 0 && best.is_none_or(|(most, nearest, _)| same > most || (same == most && distance < nearest)) {
+        if same * 2 >= wanted.len() && same > 0 && best.is_none_or(|(most, nearest, _)| same > most || (same == most && distance < nearest))
+        {
             best = Some((same, distance, start));
         }
     }

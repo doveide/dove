@@ -109,11 +109,7 @@ fn refs_of(repo: &Repository) -> Result<RefMap> {
             }
             let kind = if branch_type == BranchType::Local { RefKind::Branch } else { RefKind::Remote };
             let head = kind == RefKind::Branch && map.head_branch.as_deref() == Some(name);
-            map.by_commit.entry(commit.id().to_string()).or_default().push(RefLabel {
-                name: name.to_owned(),
-                kind,
-                head,
-            });
+            map.by_commit.entry(commit.id().to_string()).or_default().push(RefLabel { name: name.to_owned(), kind, head });
         }
     }
     repo.tag_foreach(|oid, name| {
@@ -122,11 +118,7 @@ fn refs_of(repo: &Repository) -> Result<RefMap> {
         if let Ok(object) = repo.find_object(oid, None)
             && let Ok(commit) = object.peel_to_commit()
         {
-            map.by_commit.entry(commit.id().to_string()).or_default().push(RefLabel {
-                name: short,
-                kind: RefKind::Tag,
-                head: false,
-            });
+            map.by_commit.entry(commit.id().to_string()).or_default().push(RefLabel { name: short, kind: RefKind::Tag, head: false });
         }
         true
     })?;
@@ -199,12 +191,7 @@ pub fn read_log(root: &Path, scope: &LogScope, limit: usize) -> Result<Log> {
         });
     }
     let me = repo.config().ok().and_then(|config| config.get_string("user.email").ok());
-    Ok(Log {
-        commits,
-        refs,
-        truncated,
-        me,
-    })
+    Ok(Log { commits, refs, truncated, me })
 }
 
 /// The ids along `revision`'s first-parent line, newest first, up to `limit`.

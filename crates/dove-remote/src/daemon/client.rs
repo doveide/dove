@@ -11,8 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::protocol::{
-    ClientMsg, Frame, PROTOCOL_VERSION, ServerMsg, SessionInfo, SpawnSpec, parse_control, read_frame, write_control,
-    write_data,
+    ClientMsg, Frame, PROTOCOL_VERSION, ServerMsg, SessionInfo, SpawnSpec, parse_control, read_frame, write_control, write_data,
 };
 use super::{IO_TIMEOUT, build_of, lock, read_state, same_rights, state_path};
 
@@ -44,10 +43,7 @@ impl Endpoint {
     fn load(state_dir: &Path) -> io::Result<Endpoint> {
         let state = read_state(state_dir).map_err(|err| {
             if err.kind() == io::ErrorKind::NotFound {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("no dove daemon running ({} is missing)", state_path(state_dir).display()),
-                )
+                io::Error::new(io::ErrorKind::NotFound, format!("no dove daemon running ({} is missing)", state_path(state_dir).display()))
             } else {
                 err
             }
@@ -76,10 +72,7 @@ impl Endpoint {
         if !same_rights(state.elevated, dove_os::process::is_elevated(), cfg!(windows)) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!(
-                    "the dove daemon in {} doesn't run with this dove's rights (as administrator or not)",
-                    state_dir.display()
-                ),
+                format!("the dove daemon in {} doesn't run with this dove's rights (as administrator or not)", state_dir.display()),
             ));
         }
         Ok(Endpoint { port: state.port, token: state.token, build: build_of(state_dir) })
@@ -163,10 +156,7 @@ impl Client {
                 return Err(io::Error::other(format!("the dove daemon exited during startup ({status})")));
             }
             if Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("the dove daemon didn't start within {SPAWN_WAIT:?}: {err}"),
-                ));
+                return Err(io::Error::new(io::ErrorKind::TimedOut, format!("the dove daemon didn't start within {SPAWN_WAIT:?}: {err}")));
             }
             thread::sleep(SPAWN_POLL);
         }
@@ -311,12 +301,7 @@ impl AttachLink {
 /// that dir is for.
 fn daemon_command(exe: &Path, state_dir: &Path) -> Command {
     let mut cmd = Command::new(exe);
-    cmd.arg("--daemon")
-        .arg("--daemon-dir")
-        .arg(state_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    cmd.arg("--daemon").arg("--daemon-dir").arg(state_dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     // Sessions without a cwd start here, and on Windows a process's cwd
     // can't be deleted; dove's own cwd is neither stable nor neutral.
     if let Some(home) = dove_home::home_dir() {

@@ -82,11 +82,7 @@ mod tests {
     fn columns() {
         // 'a' 1 byte, 'é' 2 bytes, '😀' 4 bytes / 2 UTF-16 units, 'b'.
         let line = "aé😀b";
-        for (encoding, columns) in [
-            (Utf8, [0u32, 1, 3, 7, 8]),
-            (Utf16, [0, 1, 2, 4, 5]),
-            (Utf32, [0, 1, 2, 3, 4]),
-        ] {
+        for (encoding, columns) in [(Utf8, [0u32, 1, 3, 7, 8]), (Utf16, [0, 1, 2, 4, 5]), (Utf32, [0, 1, 2, 3, 4])] {
             for (byte, column) in [0usize, 1, 3, 7, 8].into_iter().zip(columns) {
                 assert_eq!(encoding.byte_of_column(line, column), byte, "{encoding:?} {column}");
                 assert_eq!(encoding.column_of_byte(line, byte), column, "{encoding:?} {byte}");

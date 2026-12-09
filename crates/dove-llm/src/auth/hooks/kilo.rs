@@ -101,7 +101,9 @@ mod tests {
     fn polls_until_approved() {
         let polls = AtomicUsize::new(0);
         let (base, seen) = serve(move |request| match (request.method.as_str(), request.path.as_str()) {
-            ("POST", "/codes") => Reply::json(200, json!({"code": "AB-12", "verificationUrl": "https://kilo.example/device", "expiresIn": 60})),
+            ("POST", "/codes") => {
+                Reply::json(200, json!({"code": "AB-12", "verificationUrl": "https://kilo.example/device", "expiresIn": 60}))
+            }
             ("GET", "/codes/AB-12") => match polls.fetch_add(1, Ordering::SeqCst) {
                 0 => Reply::status(202),
                 1 => Reply::json(200, json!({"status": "pending"})),

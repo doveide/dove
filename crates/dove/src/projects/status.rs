@@ -169,9 +169,8 @@ pub fn collect(sources: &[Source], cx: &App) -> Vec<ProjectStatus> {
         agents[ix].push(row);
     }
     let run = build::run_status(cx);
-    let tests = test_panes::store::read_store(cx)
-        .and_then(|store| store.root().map(Path::to_path_buf))
-        .map(|root| (root, test_panes::signals(cx)));
+    let tests =
+        test_panes::store::read_store(cx).and_then(|store| store.root().map(Path::to_path_buf)).map(|root| (root, test_panes::signals(cx)));
 
     sources
         .iter()
@@ -198,11 +197,7 @@ pub fn collect(sources: &[Source], cx: &App) -> Vec<ProjectStatus> {
                 .sum::<usize>()
                 + super::unopened::count(source.root, cx);
             let running = rows.iter().filter(|row| row.state.is_running()).count();
-            let known: Vec<f32> = rows
-                .iter()
-                .filter(|row| row.state.is_running())
-                .filter_map(|row| row.progress)
-                .collect();
+            let known: Vec<f32> = rows.iter().filter(|row| row.state.is_running()).filter_map(|row| row.progress).collect();
             let progress = (!known.is_empty()).then(|| known.iter().sum::<f32>() / known.len() as f32);
             let mut project_events = std::mem::take(&mut events[ix]);
             project_events.sort_by_key(|event| std::cmp::Reverse(event.time));
@@ -222,10 +217,7 @@ pub fn collect(sources: &[Source], cx: &App) -> Vec<ProjectStatus> {
                 cost_today: today[ix],
                 progress,
                 build: run.as_ref().filter(|run| dove_os::paths::same_path(&run.root, source.root)).cloned(),
-                tests: tests
-                    .as_ref()
-                    .filter(|(root, _)| dove_os::paths::same_path(root, source.root))
-                    .map(|(_, signals)| *signals),
+                tests: tests.as_ref().filter(|(root, _)| dove_os::paths::same_path(root, source.root)).map(|(_, signals)| *signals),
                 events: project_events,
                 has_layout: settings::layout_path(source.root).is_file(),
                 last_change: last_change(source.root),
@@ -255,11 +247,7 @@ fn agent_row(entity: &Entity<AgentSession>, session: &AgentSession) -> AgentRow 
     AgentRow {
         session: entity.clone(),
         info: session.info().clone(),
-        name: if session.has_title() {
-            session.title()
-        } else {
-            SharedString::from(session.info().name.clone())
-        },
+        name: if session.has_title() { session.title() } else { SharedString::from(session.info().name.clone()) },
         activity: activity_line(session),
         state,
         progress: match state {
@@ -286,11 +274,7 @@ fn plan_progress(items: &[Item]) -> Option<f32> {
 
 /// The share of a Flock run's board that is done.
 fn board_progress(session: &AgentSession) -> Option<f32> {
-    let tasks: Vec<_> = session
-        .board()
-        .iter()
-        .filter(|task| task.status != TaskState::Dropped)
-        .collect();
+    let tasks: Vec<_> = session.board().iter().filter(|task| task.status != TaskState::Dropped).collect();
     if tasks.is_empty() {
         return None;
     }
@@ -316,9 +300,7 @@ fn local_midnight() -> SystemTime {
 
 /// Now, in Unix seconds.
 pub fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs() as i64)
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs() as i64)
 }
 
 /// Seconds since `time`.

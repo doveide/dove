@@ -175,8 +175,11 @@ pub use anchor::{MOVE_REACH, RemapOutcome, Remapped};
 pub use apply::{AppliedSuggestion, UndoneSuggestion};
 pub use findings::{Issue, ReviewerReport, Verdict};
 pub use message::Outgoing;
-pub use model::{Agent, Anchor, Applied, Author, CONTEXT_LINES, Comment, Outdated, Severity, Side, Suggestion, Thread, ThreadId, ThreadState, Timestamp, line_label};
+pub use model::{
+    Agent, Anchor, Applied, Author, CONTEXT_LINES, Comment, Outdated, Severity, Side, Suggestion, Thread, ThreadId, ThreadState, Timestamp,
+    line_label,
+};
 pub use persist::{FORMAT_VERSION, LoadError};
-pub use review::{Refused, Review, Sent, Transition};
 pub use replies::parse_replies;
+pub use review::{Refused, Review, Sent, Transition};
 pub use views::{Counts, FileThreads, LineMarker, Marker, ThreadFilter, ThreadSummary};

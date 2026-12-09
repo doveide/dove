@@ -125,7 +125,12 @@ pub fn init(cx: &mut App) {
                     let number = pr.number;
                     let who = match news {
                         News::Approved => None,
-                        _ => cx.background_executor().spawn(async move { github::pr(&asked, number) }).await.ok().and_then(|detail| latest_other(&detail)),
+                        _ => cx
+                            .background_executor()
+                            .spawn(async move { github::pr(&asked, number) })
+                            .await
+                            .ok()
+                            .and_then(|detail| latest_other(&detail)),
                     };
                     cx.update(|cx| tell(&root, &pr, news, who, cx));
                 }

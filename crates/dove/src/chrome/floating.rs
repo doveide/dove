@@ -37,13 +37,7 @@ pub enum Kind {
 impl Kind {
     /// Every kind, for the tests that go through them.
     #[cfg(test)]
-    pub const ALL: [Kind; 5] = [
-        Kind::QuickFix,
-        Kind::References,
-        Kind::Rename,
-        Kind::BreakpointEditor,
-        Kind::EditorList,
-    ];
+    pub const ALL: [Kind; 5] = [Kind::QuickFix, Kind::References, Kind::Rename, Kind::BreakpointEditor, Kind::EditorList];
 
     /// A popover with its own focus and keys; an editor's list is not one.
     fn is_popover(self) -> bool {
@@ -185,11 +179,7 @@ pub fn menu_open(window: &Window) -> bool {
 /// a popover, by an editor's card for the editor's list), it takes no
 /// room and no pointer.
 pub fn mark(afloat: &Afloat) -> impl IntoElement + use<> {
-    div()
-        .absolute()
-        .size_0()
-        .track_focus(&afloat.marker.outer)
-        .child(div().size_0().track_focus(&afloat.marker.inner))
+    div().absolute().size_0().track_focus(&afloat.marker.outer).child(div().size_0().track_focus(&afloat.marker.inner))
 }
 
 /// A popover hung at `anchor` (window coordinates), kept inside the
@@ -197,13 +187,8 @@ pub fn mark(afloat: &Afloat) -> impl IntoElement + use<> {
 /// it is not under the pointer. Drawing one takes the [`Afloat`] it
 /// entered with, and is what puts it on screen for [`open`].
 pub fn layer<P: IntoElement>(entered: &Afloat, anchor: Point<Pixels>, popover: P) -> impl IntoElement + use<P> {
-    deferred(
-        anchored()
-            .position(anchor)
-            .snap_to_window_with_margin(px(8.))
-            .child(div().occlude().child(mark(entered)).child(popover)),
-    )
-    .with_priority(1)
+    deferred(anchored().position(anchor).snap_to_window_with_margin(px(8.)).child(div().occlude().child(mark(entered)).child(popover)))
+        .with_priority(1)
 }
 
 #[cfg(test)]
@@ -496,11 +481,7 @@ mod tests {
                 .expect("the window is open")
         };
         assert!(!cx.update(drawn), "no menu has the focus yet");
-        cx.update(|cx| {
-            window
-                .update(cx, |view, window, cx| view.menu.focus_handle(cx).focus(window, cx))
-                .expect("the window is open")
-        });
+        cx.update(|cx| window.update(cx, |view, window, cx| view.menu.focus_handle(cx).focus(window, cx)).expect("the window is open"));
         assert!(cx.update(drawn));
     }
 }

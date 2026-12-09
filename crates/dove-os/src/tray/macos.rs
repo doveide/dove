@@ -95,7 +95,12 @@ impl Tray {
         for (ix, label) in menu.items.iter().enumerate() {
             // SAFETY: `itemChosen:` is `Target`'s, which takes the item.
             let entry = unsafe {
-                NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), &NSString::from_str(label), Some(sel!(itemChosen:)), &NSString::new())
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &NSString::from_str(label),
+                    Some(sel!(itemChosen:)),
+                    &NSString::new(),
+                )
             };
             // SAFETY: the target is the class the selector belongs to, and
             // lives as long as the menu (both are the tray's).

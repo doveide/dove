@@ -7,9 +7,9 @@ use std::{path::PathBuf, time::Duration};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use gpui_kit::component::{h_flex, v_flex};
 
 use super::{DraggedEntries, FileTree};
 use crate::{
@@ -147,17 +147,9 @@ impl FileTree {
                         h_flex()
                             .gap(px(7.))
                             .child(role_icon(mark.role, 13., &t))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.text)
-                                    .child(title),
-                            ),
+                            .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title)),
                     )
-                    .when_some(detail, |this, detail| {
-                        this.child(div().text_size(px(12.)).text_color(t.text_secondary).child(detail))
-                    }),
+                    .when_some(detail, |this, detail| this.child(div().text_size(px(12.)).text_color(t.text_secondary).child(detail))),
             )
             .child(
                 h_flex()
@@ -190,18 +182,12 @@ impl FileTree {
                         )
                     })
                     .child(div().flex_1())
-                    .child(
-                        div()
-                            .id("tree-card-chat")
-                            .cursor_pointer()
-                            .text_size(px(12.))
-                            .text_color(t.blue)
-                            .child("Open chat")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.card = None;
-                                agents_panel::open_task(chat.clone(), window, cx);
-                            })),
-                    ),
+                    .child(div().id("tree-card-chat").cursor_pointer().text_size(px(12.)).text_color(t.blue).child("Open chat").on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.card = None;
+                            agents_panel::open_task(chat.clone(), window, cx);
+                        }),
+                    )),
             );
         Some(
             deferred(
@@ -290,9 +276,7 @@ fn ghost_chip(icon: Icon, name: String, more: usize, t: &Tokens) -> Div {
         .shadow(vec![Tokens::drop_shadow(t, 10., 24., 0xa0)])
         .child(icon)
         .child(div().text_size(px(13.)).text_color(t.text).child(name))
-        .when(more > 0, |this| {
-            this.child(div().text_size(px(11.5)).text_color(t.text_muted).child(format!("+{more}")))
-        })
+        .when(more > 0, |this| this.child(div().text_size(px(11.5)).text_color(t.text_muted).child(format!("+{more}"))))
 }
 
 #[cfg(test)]

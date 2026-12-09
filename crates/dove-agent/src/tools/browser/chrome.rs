@@ -133,7 +133,8 @@ fn candidates() -> Vec<PathBuf> {
         "Chromium/Application/chrome.exe",
         "Chromium.app/Contents/MacOS/Chromium",
     ];
-    const ON_PATH: [&str; 6] = ["google-chrome", "google-chrome-stable", "microsoft-edge", "microsoft-edge-stable", "chromium", "chromium-browser"];
+    const ON_PATH: [&str; 6] =
+        ["google-chrome", "google-chrome-stable", "microsoft-edge", "microsoft-edge-stable", "chromium", "chromium-browser"];
     let roots = dove_os::paths::app_roots();
     let mut found: Vec<PathBuf> = INSTALLED.iter().flat_map(|suffix| roots.iter().map(move |root| root.join(suffix))).collect();
     found.extend(ON_PATH.iter().filter_map(|name| dove_os::paths::which(name)));
@@ -237,9 +238,7 @@ fn start(exe: &Path, profile: PathBuf, headed: bool, abort: &AbortSignal) -> Res
         }
     };
     let mut process = Process { child, tree: None, profile: Some(profile) };
-    process.tree = Some(Arc::new(
-        ProcessTree::adopt(&process.child).map_err(|error| format!("Cannot start {}: {error}", exe.display()))?,
-    ));
+    process.tree = Some(Arc::new(ProcessTree::adopt(&process.child).map_err(|error| format!("Cannot start {}: {error}", exe.display()))?));
 
     let started = Instant::now();
     let (port, path) = loop {
@@ -337,7 +336,8 @@ pub(super) fn relaunch(mut old: Browser, headed: bool, fallback: &str, abort: &A
         });
     }
     browser.next_tab = next_tab.max(browser.next_tab);
-    browser.current = current.filter(|id| browser.tabs.iter().any(|tab| tab.id == *id)).or_else(|| browser.tabs.last().map(|tab| tab.id.clone()));
+    browser.current =
+        current.filter(|id| browser.tabs.iter().any(|tab| tab.id == *id)).or_else(|| browser.tabs.last().map(|tab| tab.id.clone()));
     Ok(browser)
 }
 
@@ -361,14 +361,7 @@ impl Browser {
     }
 
     /// A DevTools call on `tab` (the browser for `None`).
-    pub fn call(
-        &self,
-        tab: Option<&Tab>,
-        method: &str,
-        params: Json,
-        timeout: Duration,
-        abort: &AbortSignal,
-    ) -> Result<Json, String> {
+    pub fn call(&self, tab: Option<&Tab>, method: &str, params: Json, timeout: Duration, abort: &AbortSignal) -> Result<Json, String> {
         self.cdp.call(method, params, tab.map(|tab| tab.session_id.as_str()), timeout, abort)
     }
 
@@ -377,13 +370,11 @@ impl Browser {
         let target_id = match self.spare.take() {
             Some(target) => target,
             None => {
-                let created =
-                    self.call(None, "Target.createTarget", json!({ "url": "about:blank" }), CALL_TIMEOUT, abort)?;
+                let created = self.call(None, "Target.createTarget", json!({ "url": "about:blank" }), CALL_TIMEOUT, abort)?;
                 created["targetId"].as_str().ok_or("The browser created no tab.")?.to_owned()
             }
         };
-        let attached =
-            self.call(None, "Target.attachToTarget", json!({ "targetId": target_id, "flatten": true }), CALL_TIMEOUT, abort)?;
+        let attached = self.call(None, "Target.attachToTarget", json!({ "targetId": target_id, "flatten": true }), CALL_TIMEOUT, abort)?;
         let session_id = attached["sessionId"].as_str().ok_or("The browser gave no session for the tab.")?.to_owned();
         self.adopt(session_id, target_id, "about:blank", false, abort)
     }
@@ -395,9 +386,8 @@ impl Browser {
         let session = Some(session_id.as_str());
         // A fixed 1280×800 viewport headless (the window's frame would
         // take its share); headed pages fit the real window.
-        let viewport = (!self.headed).then(|| {
-            json!({ "width": VIEWPORT.0, "height": VIEWPORT.1, "deviceScaleFactor": 1, "mobile": false })
-        });
+        let viewport =
+            (!self.headed).then(|| json!({ "width": VIEWPORT.0, "height": VIEWPORT.1, "deviceScaleFactor": 1, "mobile": false }));
         let calls = [
             ("Page.enable", Some(json!({}))),
             ("Runtime.enable", Some(json!({}))),
@@ -422,12 +412,8 @@ impl Browser {
 
     /// Tabs that closed themselves (or crashed) leave the list; their ids.
     pub fn prune(&mut self) -> Vec<String> {
-        let gone: Vec<Tab> = self
-            .tabs
-            .iter()
-            .filter(|tab| self.cdp.with_tab(&tab.session_id, |events| events.gone).unwrap_or(true))
-            .cloned()
-            .collect();
+        let gone: Vec<Tab> =
+            self.tabs.iter().filter(|tab| self.cdp.with_tab(&tab.session_id, |events| events.gone).unwrap_or(true)).cloned().collect();
         for tab in &gone {
             self.remove(&tab.id);
         }
@@ -448,12 +434,7 @@ impl Browser {
     pub fn tab(&self, id: Option<&str>) -> Result<Tab, String> {
         let ids = || self.tabs.iter().map(|tab| tab.id.as_str()).collect::<Vec<_>>().join(", ");
         match id.map(str::trim).filter(|id| !id.is_empty()) {
-            Some(id) => self
-                .tabs
-                .iter()
-                .find(|tab| tab.id == id)
-                .cloned()
-                .ok_or_else(|| format!("No tab {id}; open tabs: {}.", ids())),
+            Some(id) => self.tabs.iter().find(|tab| tab.id == id).cloned().ok_or_else(|| format!("No tab {id}; open tabs: {}.", ids())),
             None => self
                 .current
                 .as_deref()

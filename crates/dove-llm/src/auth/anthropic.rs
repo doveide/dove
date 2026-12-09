@@ -32,9 +32,7 @@ pub(crate) fn identity_hook(credentials: &mut OAuthCredentials, phase: Phase, bo
         return;
     }
     let Some(identity) = bootstrap(&credentials.access, bootstrap_url) else { return };
-    let field = |path: &str| {
-        identity.get("oauth_account")?.get(path)?.as_str().filter(|value| !value.is_empty()).map(str::to_owned)
-    };
+    let field = |path: &str| identity.get("oauth_account")?.get(path)?.as_str().filter(|value| !value.is_empty()).map(str::to_owned);
     credentials.account_id = credentials.account_id.take().or_else(|| field("account_uuid"));
     credentials.email = credentials.email.take().or_else(|| field("account_email"));
     if phase == Phase::Login {

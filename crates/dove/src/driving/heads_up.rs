@@ -4,7 +4,10 @@
 //! it will do (the agent's `plan`, else the op itself), and starts after a
 //! three-second countdown unless the user says Not now.
 
-use std::{sync::Arc, time::{Duration, Instant}};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use dove_agent::tools::computer::driving::{self, Answer, HeadsUp};
 use gpui_kit::assets::IconName;
@@ -12,7 +15,11 @@ use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::*;
 
 use super::{GlobalIndicator, Who, card, who};
-use crate::{chrome::agent_stack::flock_tile, desktop_dock::ring::{Sweep, ring}, theme::tokens};
+use crate::{
+    chrome::agent_stack::flock_tile,
+    desktop_dock::ring::{Sweep, ring},
+    theme::tokens,
+};
 
 /// How long the card waits before the agent starts.
 pub const COUNTDOWN: Duration = Duration::from_secs(3);
@@ -95,31 +102,15 @@ impl Render for HeadsUpCard {
         let sub = if task.is_empty() { name.to_string() } else { format!("{name} · “{task}”") };
         let id = self.request.id;
 
-        let header = h_flex()
-            .h(px(HEADER))
-            .gap(px(12.))
-            .child(flock_tile(px(30.), px(8.), &t))
-            .child(
-                v_flex()
-                    .min_w_0()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.text)
-                            .child("Flock wants to use your computer"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(t.text_muted)
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(sub),
-                    ),
-            );
+        let header = h_flex().h(px(HEADER)).gap(px(12.)).child(flock_tile(px(30.), px(8.), &t)).child(
+            v_flex()
+                .min_w_0()
+                .gap(px(2.))
+                .child(
+                    div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Flock wants to use your computer"),
+                )
+                .child(div().text_size(px(12.5)).text_color(t.text_muted).whitespace_nowrap().overflow_hidden().text_ellipsis().child(sub)),
+        );
 
         let app_icon = match &self.icon {
             Some(icon) => img(icon.clone()).size(px(20.)).flex_none().into_any_element(),
@@ -173,38 +164,26 @@ impl Render for HeadsUpCard {
             );
 
         let steps = items(&self.request).into_iter().map(|step| {
-            h_flex()
-                .h(px(ITEM))
-                .gap(px(10.))
-                .child(Icon::new(item_icon(&step)).size(px(14.)).text_color(t.text_secondary))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(13.5))
-                        .text_color(t.text)
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .child(step),
-                )
+            h_flex().h(px(ITEM)).gap(px(10.)).child(Icon::new(item_icon(&step)).size(px(14.)).text_color(t.text_secondary)).child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(13.5))
+                    .text_color(t.text)
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(step),
+            )
         });
-        let plan = v_flex()
-            .child(div().h(px(IT_WILL)).text_size(px(12.)).text_color(t.text_muted).child("It will"))
-            .children(steps)
-            .child(
-                h_flex()
-                    .mt(px(10.))
-                    .h(px(SAFETY))
-                    .gap(px(8.))
-                    .child(Icon::new(IconName::ShieldCheck).size(px(14.)).text_color(t.status_done))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(t.text_secondary)
-                            .child("Never password fields. Esc or Stop ends it at once."),
-                    ),
-            );
+        let plan = v_flex().child(div().h(px(IT_WILL)).text_size(px(12.)).text_color(t.text_muted).child("It will")).children(steps).child(
+            h_flex()
+                .mt(px(10.))
+                .h(px(SAFETY))
+                .gap(px(8.))
+                .child(Icon::new(IconName::ShieldCheck).size(px(14.)).text_color(t.status_done))
+                .child(div().text_size(px(12.5)).text_color(t.text_secondary).child("Never password fields. Esc or Stop ends it at once.")),
+        );
 
         let elapsed = self.shown.elapsed();
         let (seconds, left) = countdown(elapsed);

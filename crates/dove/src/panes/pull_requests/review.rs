@@ -57,7 +57,10 @@ actions!(
 /// Escape closes the popover or the comment, from its field too (bound
 /// after the review's, which would close a composer of its own).
 pub(crate) fn register(cx: &mut App) {
-    cx.bind_keys(["DovePrSubmit", "DovePrSubmit > Input", "DovePrComposer", "DovePrComposer > Input"].map(|context| KeyBinding::new("escape", Dismiss, Some(context))));
+    cx.bind_keys(
+        ["DovePrSubmit", "DovePrSubmit > Input", "DovePrComposer", "DovePrComposer > Input"]
+            .map(|context| KeyBinding::new("escape", Dismiss, Some(context))),
+    );
 }
 
 /// Row keys: what a host row is, by its top byte.
@@ -170,7 +173,14 @@ fn body_text(text: &str, t: &Tokens) -> StyledText {
             continue;
         }
         shown.push_str(part);
-        runs.push(TextRun { len: part.len(), font: if index % 2 == 1 { mono.clone() } else { ui.clone() }, color: t.text, background_color: None, underline: None, strikethrough: None });
+        runs.push(TextRun {
+            len: part.len(),
+            font: if index % 2 == 1 { mono.clone() } else { ui.clone() },
+            color: t.text,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
     }
     StyledText::new(shown).with_runs(runs)
 }
@@ -230,14 +240,17 @@ impl PrReview {
                 if let Some(tail) = rows.tail.get(&file).filter(|tail| !tail.is_empty())
                     && let Some(texts) = set.read(cx).texts(file)
                 {
-                    let end = last_line(&texts.new).map(|line| (Side::New, line)).or_else(|| last_line(&texts.old).map(|line| (Side::Old, line)));
+                    let end =
+                        last_line(&texts.new).map(|line| (Side::New, line)).or_else(|| last_line(&texts.old).map(|line| (Side::Old, line)));
                     if let Some((side, line)) = end {
                         lines.extend(tail.iter().map(|&(key, height)| HostLine { side, line, key, height }));
                     }
                 }
                 lines
             }),
-            row: Rc::new(move |key, room, window, cx| row.upgrade().map_or_else(|| div().into_any_element(), |this| this.update(cx, |this, cx| this.row(key, room, window, cx)))),
+            row: Rc::new(move |key, room, window, cx| {
+                row.upgrade().map_or_else(|| div().into_any_element(), |this| this.update(cx, |this, cx| this.row(key, room, window, cx)))
+            }),
             lane: Rc::new(move |cell, _, cx| lane.upgrade().and_then(|this| this.update(cx, |this, cx| this.lane(cell, cx)))),
             fold: Rc::new(|_, _, _, _| None),
             header: Rc::new(move |file, _, cx| header.upgrade().and_then(|this| this.update(cx, |this, cx| this.badge(file, cx)))),
@@ -339,7 +352,12 @@ impl PrReview {
             };
             let key = KEY_THREAD | index as u64;
             match thread.line.filter(|_| !thread.outdated) {
-                Some(line) => rows.lines.entry(file).or_default().push(HostLine { side: to_diff(thread.side), line: line.saturating_sub(1) as usize, key, height: self.estimate(key) }),
+                Some(line) => rows.lines.entry(file).or_default().push(HostLine {
+                    side: to_diff(thread.side),
+                    line: line.saturating_sub(1) as usize,
+                    key,
+                    height: self.estimate(key),
+                }),
                 None => rows.tail.entry(file).or_default().push((key, self.estimate(key))),
             }
         }
@@ -351,12 +369,22 @@ impl PrReview {
                 continue;
             }
             let key = KEY_DRAFT | index as u64;
-            rows.lines.entry(file).or_default().push(HostLine { side: to_diff(draft.side), line: draft.line.saturating_sub(1) as usize, key, height: self.estimate(key) });
+            rows.lines.entry(file).or_default().push(HostLine {
+                side: to_diff(draft.side),
+                line: draft.line.saturating_sub(1) as usize,
+                key,
+                height: self.estimate(key),
+            });
         }
         if let Some(composer) = &self.composer
             && let Some(&file) = self.ids.get(&composer.path)
         {
-            rows.lines.entry(file).or_default().push(HostLine { side: composer.side, line: composer.line.saturating_sub(1) as usize, key: KEY_COMPOSER, height: self.estimate(KEY_COMPOSER) });
+            rows.lines.entry(file).or_default().push(HostLine {
+                side: composer.side,
+                line: composer.line.saturating_sub(1) as usize,
+                key: KEY_COMPOSER,
+                height: self.estimate(KEY_COMPOSER),
+            });
         }
         *self.rows.borrow_mut() = rows;
         if let Some(surface) = self.surface.upgrade() {
@@ -404,7 +432,9 @@ impl PrReview {
 
     fn open_composer(&mut self, path: String, side: Side, line: u32, editing: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let text = editing.and_then(|index| self.drafts.get(index)).map(|draft| draft.body.clone()).unwrap_or_default();
-        let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 10).submit_on_enter(true).placeholder(format!("Comment on line {line}\u{2026}")));
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx).auto_grow(1, 10).submit_on_enter(true).placeholder(format!("Comment on line {line}\u{2026}"))
+        });
         input.update(cx, |input, cx| input.set_value(text, window, cx));
         let changed_path = path.clone();
         let subscription = cx.subscribe_in(&input, window, move |this, _, event: &InputEvent, window, cx| match event {
@@ -558,13 +588,17 @@ impl PrReview {
                 this.busy.remove(&thread);
                 match result {
                     Ok(()) => {
-                        if let Some(found) = this.detail.as_mut().and_then(|detail| detail.threads.iter_mut().find(|candidate| candidate.id == thread)) {
+                        if let Some(found) =
+                            this.detail.as_mut().and_then(|detail| detail.threads.iter_mut().find(|candidate| candidate.id == thread))
+                        {
                             found.resolved = resolved;
                         }
                         this.opened.remove(&thread);
                         this.rebuild_rows(cx);
                     }
-                    Err(err) => cx.emit(PrEvent::Notice(format!("Could not {} the thread: {err}", if resolved { "resolve" } else { "unresolve" }).into())),
+                    Err(err) => cx.emit(PrEvent::Notice(
+                        format!("Could not {} the thread: {err}", if resolved { "resolve" } else { "unresolve" }).into(),
+                    )),
                 }
                 cx.notify();
             });
@@ -670,7 +704,12 @@ impl PrReview {
         let path = self.paths.get(&cell.file)?;
         let line = cell.line as u32 + 1;
         let draft = self.drafts.iter().any(|draft| &draft.path == path && to_diff(draft.side) == cell.side && draft.line == line);
-        let thread = self.threads().iter().filter(|thread| &thread.path == path && !thread.outdated && to_diff(thread.side) == cell.side && thread.line == Some(line)).map(|thread| thread.resolved).min();
+        let thread = self
+            .threads()
+            .iter()
+            .filter(|thread| &thread.path == path && !thread.outdated && to_diff(thread.side) == cell.side && thread.line == Some(line))
+            .map(|thread| thread.resolved)
+            .min();
         let color = match (draft, thread) {
             (true, _) => t.accent,
             (false, Some(false)) => t.warning,
@@ -761,25 +800,23 @@ impl PrReview {
     }
 
     fn comment_row(login: &str, when: SharedString, tag: Option<Div>, body: &str, t: &Tokens) -> Div {
-        h_flex()
-            .items_start()
-            .gap(px(10.))
-            .child(avatar(login, 22., t))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(3.))
-                    .child(
-                        h_flex()
-                            .h(px(20.))
-                            .gap(px(10.))
-                            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(login.to_string()))
-                            .child(div().text_size(px(12.)).text_color(t.text_muted).child(when))
-                            .children(tag),
-                    )
-                    .when(!body.trim().is_empty(), |this| this.child(div().text_size(px(13.5)).line_height(px(20.)).child(body_text(body.trim(), t)))),
-            )
+        h_flex().items_start().gap(px(10.)).child(avatar(login, 22., t)).child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(3.))
+                .child(
+                    h_flex()
+                        .h(px(20.))
+                        .gap(px(10.))
+                        .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(login.to_string()))
+                        .child(div().text_size(px(12.)).text_color(t.text_muted).child(when))
+                        .children(tag),
+                )
+                .when(!body.trim().is_empty(), |this| {
+                    this.child(div().text_size(px(13.5)).line_height(px(20.)).child(body_text(body.trim(), t)))
+                }),
+        )
     }
 
     fn thread_card(&mut self, index: usize, window: &mut Window, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
@@ -816,10 +853,20 @@ impl PrReview {
                         .hover(|style| style.bg(t.text.opacity(0.03)))
                         .child(Icon::new(IconName::Github).size(px(13.)).text_color(t.text_muted))
                         .child(status)
-                        .child(div().flex_none().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text_secondary).child(who))
+                        .child(
+                            div().flex_none().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text_secondary).child(who),
+                        )
                         .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(t.text_muted).child(gist))
                         .child(div().flex_1())
-                        .when(thread.comments.len() > 1, |this| this.child(div().flex_none().text_size(px(12.)).text_color(t.text_muted).child(format!("{} comments", thread.comments.len()))))
+                        .when(thread.comments.len() > 1, |this| {
+                            this.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(12.))
+                                    .text_color(t.text_muted)
+                                    .child(format!("{} comments", thread.comments.len())),
+                            )
+                        })
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_opened(&open_id, cx))),
                 )
                 .into_any_element();
@@ -830,7 +877,10 @@ impl PrReview {
             Some(line) => format!("was on line {line}"),
             None => "on code that changed".into(),
         });
-        let comments = thread.comments.iter().map(|comment| Self::comment_row(&comment.author, ago(comment.created, now).into(), None, &comment.body, t));
+        let comments = thread
+            .comments
+            .iter()
+            .map(|comment| Self::comment_row(&comment.author, ago(comment.created, now).into(), None, &comment.body, t));
         Self::frame(if thread.resolved || thread.outdated { t.border } else { t.border_strong }, t)
             .child(
                 h_flex()
@@ -875,8 +925,18 @@ impl PrReview {
                             .child(Input::new(&reply).appearance(false).small().px_0().text_size(px(13.)).disabled(busy)),
                     )
                     .child(
-                        action(("pr-thread-resolve", index), Some(if thread.resolved { IconName::Undo2 } else { IconName::Check }), if thread.resolved { "Unresolve" } else { "Resolve" }, None, Tone::Tinted, !busy, t)
-                            .when(!busy, |this| this.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_resolved(&toggle_id, cx)))),
+                        action(
+                            ("pr-thread-resolve", index),
+                            Some(if thread.resolved { IconName::Undo2 } else { IconName::Check }),
+                            if thread.resolved { "Unresolve" } else { "Resolve" },
+                            None,
+                            Tone::Tinted,
+                            !busy,
+                            t,
+                        )
+                        .when(!busy, |this| {
+                            this.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_resolved(&toggle_id, cx)))
+                        }),
                     ),
             )
             .into_any_element()
@@ -900,18 +960,20 @@ impl PrReview {
                     .pb(px(10.))
                     .gap(px(10.))
                     .child(
-                        h_flex()
-                            .items_start()
-                            .gap(px(10.))
-                            .child(avatar(&login, 22., t))
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(px(3.))
-                                    .child(h_flex().h(px(20.)).gap(px(10.)).child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("you")).child(tag))
-                                    .child(div().text_size(px(13.5)).line_height(px(20.)).child(body_text(draft.body.trim(), t))),
-                            ),
+                        h_flex().items_start().gap(px(10.)).child(avatar(&login, 22., t)).child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(3.))
+                                .child(
+                                    h_flex()
+                                        .h(px(20.))
+                                        .gap(px(10.))
+                                        .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("you"))
+                                        .child(tag),
+                                )
+                                .child(div().text_size(px(13.5)).line_height(px(20.)).child(body_text(draft.body.trim(), t))),
+                        ),
                     )
                     .child(
                         h_flex()
@@ -924,7 +986,10 @@ impl PrReview {
                                 this.open_composer(path.clone(), side, line, Some(index), window, cx);
                             })))
                             .child("\u{b7}")
-                            .child(link(("pr-draft-delete", index), "Delete").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.delete_draft(index, cx)))),
+                            .child(
+                                link(("pr-draft-delete", index), "Delete")
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.delete_draft(index, cx))),
+                            ),
                     ),
             )
             .into_any_element()
@@ -966,10 +1031,21 @@ impl PrReview {
                     .border_color(t.text.opacity(0.06))
                     .child(div().pl(px(6.)).text_size(px(12.)).text_color(t.text_muted).child("Pending until you submit the review"))
                     .child(div().flex_1())
-                    .child(action("pr-composer-cancel", None, "Cancel", Some("Esc"), Tone::Ghost, true, t).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.cancel_composer(window, cx))))
                     .child(
-                        action("pr-composer-keep", None, if editing { "Save" } else { "Add to review" }, Some("Enter"), Tone::Primary, true, t)
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.keep_composer(window, cx))),
+                        action("pr-composer-cancel", None, "Cancel", Some("Esc"), Tone::Ghost, true, t)
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.cancel_composer(window, cx))),
+                    )
+                    .child(
+                        action(
+                            "pr-composer-keep",
+                            None,
+                            if editing { "Save" } else { "Add to review" },
+                            Some("Enter"),
+                            Tone::Primary,
+                            true,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.keep_composer(window, cx))),
                     ),
             )
             .into_any_element()
@@ -1020,16 +1096,19 @@ impl PrReview {
         bar.child(Icon::new(icon).size(px(16.)).text_color(icon_color).flex_none())
             // The title and who wants to merge what give way to the pills
             // and buttons in a narrow pane.
-            .child(div().min_w(px(60.)).max_w(px(360.)).truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(summary.title.clone()))
-            .child(div().flex_none().text_color(t.text_muted).child(format!("#{number}")))
             .child(
-                h_flex()
-                    .min_w_0()
-                    .gap(px(7.))
-                    .text_color(t.text_muted)
-                    .child(avatar(&summary.author, 18., &t))
-                    .child(div().min_w_0().truncate().child(format!("{} wants to merge {} \u{2192} {}", summary.author, summary.head, summary.base))),
+                div()
+                    .min_w(px(60.))
+                    .max_w(px(360.))
+                    .truncate()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(summary.title.clone()),
             )
+            .child(div().flex_none().text_color(t.text_muted).child(format!("#{number}")))
+            .child(h_flex().min_w_0().gap(px(7.)).text_color(t.text_muted).child(avatar(&summary.author, 18., &t)).child(
+                div().min_w_0().truncate().child(format!("{} wants to merge {} \u{2192} {}", summary.author, summary.head, summary.base)),
+            ))
             .child(div().flex_1().min_w(px(8.)))
             .children(checks_pill(summary.checks, true, &t))
             .children(threads_pill)
@@ -1121,12 +1200,9 @@ impl PrReview {
                         .justify_center()
                         .when(on, |this| this.child(div().size(px(8.)).rounded_full().bg(t.primary))),
                 )
-                .child(
-                    v_flex()
-                        .gap(px(1.))
-                        .child(div().text_size(px(13.5)).text_color(t.text).child(label))
-                        .child(div().text_size(px(12.)).text_color(t.text_muted).child(if enabled { detail } else { "Not on your own pull request" })),
-                )
+                .child(v_flex().gap(px(1.)).child(div().text_size(px(13.5)).text_color(t.text).child(label)).child(
+                    div().text_size(px(12.)).text_color(t.text_muted).child(if enabled { detail } else { "Not on your own pull request" }),
+                ))
                 .when(enabled, |this| {
                     this.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if let Some(form) = &mut this.submit {
@@ -1157,16 +1233,13 @@ impl PrReview {
                     this.close_submit(window, cx);
                 }
             }))
-            .child(
-                v_flex()
-                    .gap(px(2.))
-                    .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child("Submit review"))
-                    .child(div().text_size(px(12.5)).text_color(t.text_muted).child(match pending {
-                        0 => "No pending comments".to_string(),
-                        1 => "1 pending comment".to_string(),
-                        count => format!("{count} pending comments"),
-                    })),
-            )
+            .child(v_flex().gap(px(2.)).child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child("Submit review")).child(
+                div().text_size(px(12.5)).text_color(t.text_muted).child(match pending {
+                    0 => "No pending comments".to_string(),
+                    1 => "1 pending comment".to_string(),
+                    count => format!("{count} pending comments"),
+                }),
+            ))
             .child(
                 div()
                     .min_h(px(76.))
@@ -1211,7 +1284,9 @@ impl PrReview {
                             .when(!sending, |this| this.cursor_pointer().hover(|style| style.opacity(0.9)))
                             .child(if sending { "Submitting\u{2026}" } else { "Submit review" })
                             .child(Icon::new(IconName::CornerDownLeft).size(px(13.)))
-                            .when(!sending, |this| this.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send_review(window, cx)))),
+                            .when(!sending, |this| {
+                                this.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send_review(window, cx)))
+                            }),
                     ),
             );
         Some(deferred(div().absolute().top(px(44.)).right(px(12.)).child(card)).with_priority(1).into_any_element())

@@ -73,7 +73,13 @@ impl ChangesPage {
             .bg(t.input_bg)
             // Just written: blue. Under the Commit ▾ menu, the box is plain
             // again (96 tall), as the design shows it there.
-            .map(|this| if written.is_some() && self.menu.is_none() { this.border(px(1.5)).border_color(t.blue) } else { this.border_1().border_color(t.veil(0x1a)) })
+            .map(|this| {
+                if written.is_some() && self.menu.is_none() {
+                    this.border(px(1.5)).border_color(t.blue)
+                } else {
+                    this.border_1().border_color(t.veil(0x1a))
+                }
+            })
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let keys = &event.keystroke;
                 if keys.key == "enter" && (keys.modifiers.control || keys.modifiers.platform) {
@@ -96,7 +102,13 @@ impl ChangesPage {
                     .items_center()
                     .gap(px(5.))
                     .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple))
-                    .child(div().flex_1().text_size(px(11.5)).text_color(t.text_muted).child(format!("Written from {files} staged {}", if files == 1 { "file" } else { "files" })))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(11.5))
+                            .text_color(t.text_muted)
+                            .child(format!("Written from {files} staged {}", if files == 1 { "file" } else { "files" })),
+                    )
                     .child(
                         div()
                             .id("changes-rewrite")
@@ -106,7 +118,11 @@ impl ChangesPage {
                             .gap(px(3.))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, window, cx| this.write_message(window, cx)))
-                            .child(div().text_size(px(11.5)).text_color(t.purple).child(if writing { "Writing\u{2026}" } else { "Rewrite" }))
+                            .child(div().text_size(px(11.5)).text_color(t.purple).child(if writing {
+                                "Writing\u{2026}"
+                            } else {
+                                "Rewrite"
+                            }))
                             .child(Icon::new(IconName::ChevronDown).size(px(14.)).text_color(t.purple)),
                     )
             };
@@ -117,29 +133,45 @@ impl ChangesPage {
                 Some(files) if !editing && !self.commit.writing => {
                     let value = self.commit.message.read(cx).value().to_string();
                     let (title, body) = value.split_once('\n').map_or((value.as_str(), ""), |(title, body)| (title, body.trim()));
-                    message = message.h(px(if self.menu.is_none() { 112. } else { 96. })).gap(px(6.)).child(
-                        div()
-                            .id("changes-message-shown")
-                            .control(accesskit::Role::Button, format!("Commit message: {title}. Edit it"), &t)
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_h_0()
-                            .gap(px(6.))
-                            .overflow_hidden()
-                            .cursor_text()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.commit.message.update(cx, |input, cx| input.focus(window, cx));
-                                cx.notify();
-                            }))
-                            .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).truncate().child(title.to_string()))
-                            .when(!body.is_empty(), |this| this.child(div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(body.to_string()))),
-                    )
-                    .child(written_row(files, false, cx));
+                    message = message
+                        .h(px(if self.menu.is_none() { 112. } else { 96. }))
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .id("changes-message-shown")
+                                .control(accesskit::Role::Button, format!("Commit message: {title}. Edit it"), &t)
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_h_0()
+                                .gap(px(6.))
+                                .overflow_hidden()
+                                .cursor_text()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.commit.message.update(cx, |input, cx| input.focus(window, cx));
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text)
+                                        .truncate()
+                                        .child(title.to_string()),
+                                )
+                                .when(!body.is_empty(), |this| {
+                                    this.child(
+                                        div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(body.to_string()),
+                                    )
+                                }),
+                        )
+                        .child(written_row(files, false, cx));
                 }
                 _ => {
                     let writing = self.commit.writing;
-                    message = message.child(message_text(&self.commit.message, &t)).when_some(written, |this, files| this.child(div().pt(px(4.)).child(written_row(files, writing, cx))));
+                    message = message
+                        .child(message_text(&self.commit.message, &t))
+                        .when_some(written, |this, files| this.child(div().pt(px(4.)).child(written_row(files, writing, cx))));
                 }
             }
         }
@@ -177,7 +209,9 @@ impl ChangesPage {
                     .px(px(11.))
                     .text_size(px(12.5))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .when(can_commit, |this| this.cursor_pointer().on_click(cx.listener(|this, _, window, cx| this.commit(Then::Nothing, window, cx))))
+                    .when(can_commit, |this| {
+                        this.cursor_pointer().on_click(cx.listener(|this, _, window, cx| this.commit(Then::Nothing, window, cx)))
+                    })
                     .child(self.busy.clone().unwrap_or(label.into())),
             )
             // The divider and the menu half's hover are the button's own ink,
@@ -221,7 +255,13 @@ impl ChangesPage {
                         .items_start()
                         .gap(px(6.))
                         .child(Icon::new(IconName::TriangleAlert).size(px(13.)).text_color(t.yellow))
-                        .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_secondary).child("This commit is already pushed. Amending it means replacing the remote's copy when you push next.")),
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .line_height(px(16.))
+                                .text_color(t.text_secondary)
+                                .child("This commit is already pushed. Amending it means replacing the remote's copy when you push next."),
+                        ),
                 )
             })
             .child(
@@ -327,8 +367,15 @@ impl ChangesPage {
     fn open_commit_button_menu(&mut self, staged: usize, at: Point<Pixels>, cx: &mut Context<Self>) {
         let head = self.snapshot.as_ref().and_then(|snapshot| snapshot.log.first().map(|commit| commit.short_id().to_string()));
         let mut rows = vec![
-            Row::Item(Item::new("Commit", |this, _, window, cx| this.commit(Then::Nothing, window, cx)).checked(true).keys(crate::palette::keys_for(&crate::actions::CommitStaged, cx).unwrap_or_default())),
-            Row::Item(Item::new("Commit and push", |this, _, window, cx| this.commit(Then::Push, window, cx)).keys(crate::actions::keys_name(crate::actions::secondary!("shift-enter")))),
+            Row::Item(
+                Item::new("Commit", |this, _, window, cx| this.commit(Then::Nothing, window, cx))
+                    .checked(true)
+                    .keys(crate::palette::keys_for(&crate::actions::CommitStaged, cx).unwrap_or_default()),
+            ),
+            Row::Item(
+                Item::new("Commit and push", |this, _, window, cx| this.commit(Then::Push, window, cx))
+                    .keys(crate::actions::keys_name(crate::actions::secondary!("shift-enter"))),
+            ),
             Row::Item(Item::new("Commit to a new branch\u{2026}", |this, _, window, cx| this.start_branch_commit(window, cx))),
         ];
         if let Some(head) = head {
@@ -411,7 +458,13 @@ impl ChangesPage {
             return None;
         }
         // The agents and tasks behind the staged files you kept from tasks.
-        let staged: Vec<String> = self.deps.project.read(cx).git().map(|git| git.files.iter().filter(|file| file.staged.is_some()).map(|file| file.path.clone()).collect()).unwrap_or_default();
+        let staged: Vec<String> = self
+            .deps
+            .project
+            .read(cx)
+            .git()
+            .map(|git| git.files.iter().filter(|file| file.staged.is_some()).map(|file| file.path.clone()).collect())
+            .unwrap_or_default();
         let mut agents: Vec<String> = Vec::new();
         let mut tasks: Vec<String> = Vec::new();
         for path in &staged {
@@ -481,7 +534,12 @@ fn commit_made(root: &std::path::Path, message: &str, amend: bool) -> anyhow::Re
 /// remote keeps it until a push replaces it.
 pub(super) fn tell_if_pushed(pushed: bool, window: &mut Window, cx: &mut App) {
     if pushed {
-        crate::workspace::notify(window, cx, crate::project::NoticeLevel::Info, "That commit was already pushed, so the remote still has it. Once you commit again, Push offers to replace it there.");
+        crate::workspace::notify(
+            window,
+            cx,
+            crate::project::NoticeLevel::Info,
+            "That commit was already pushed, so the remote still has it. Once you commit again, Push offers to replace it there.",
+        );
     }
 }
 

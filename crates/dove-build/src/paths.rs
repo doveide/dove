@@ -51,10 +51,7 @@ pub(crate) struct Resolver {
 
 impl Resolver {
     pub(crate) fn new(base: &Path) -> Self {
-        Self {
-            base: base.to_path_buf(),
-            cache: HashMap::new(),
-        }
+        Self { base: base.to_path_buf(), cache: HashMap::new() }
     }
 
     pub(crate) fn base(&self) -> &Path {
@@ -74,11 +71,7 @@ impl Resolver {
 /// `name` (as a tool printed it) against `base`.
 pub(crate) fn resolve_in(base: &Path, name: &str) -> PathBuf {
     let raw = Path::new(name);
-    if raw.is_absolute() {
-        canonical(raw)
-    } else {
-        canonical(&base.join(raw))
-    }
+    if raw.is_absolute() { canonical(raw) } else { canonical(&base.join(raw)) }
 }
 
 /// Takes the project folder out of build output, so the log reads

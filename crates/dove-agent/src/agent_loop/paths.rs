@@ -51,16 +51,16 @@ impl PathScan {
                 b'"' => {
                     self.in_string = true;
                     self.string_start = at;
-                },
+                }
                 b':' => {
                     self.at_value = self.after_key;
                     self.after_key = false;
-                },
-                b' ' | b'\t' | b'\r' | b'\n' => {},
+                }
+                b' ' | b'\t' | b'\r' | b'\n' => {}
                 _ => {
                     self.after_key = false;
                     self.at_value = false;
-                },
+                }
             }
         }
         found

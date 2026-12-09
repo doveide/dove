@@ -7,9 +7,9 @@ use windows::{
     Win32::{
         Foundation::{COLORREF, HWND, RECT},
         Graphics::Gdi::{
-            ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS, CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-            DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FW_BOLD, HGDIOBJ, OUT_DEFAULT_PRECIS,
-            SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+            ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS, CreateBitmap, CreateCompatibleDC,
+            CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject,
+            DrawTextW, FW_BOLD, HGDIOBJ, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
         },
         System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx},
         UI::{
@@ -119,7 +119,8 @@ fn badge_icon(text: &str) -> Option<HICON> {
         let mut rect = RECT { left: 0, top: 0, right: SIZE, bottom: SIZE };
         let mut wide: Vec<u16> = text.encode_utf16().collect();
         DrawTextW(dc, &mut wide, &mut rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        let coverage: Vec<u8> = std::slice::from_raw_parts(bits.cast::<u8>(), (SIZE * SIZE * 4) as usize).chunks(4).map(|px| px[1]).collect();
+        let coverage: Vec<u8> =
+            std::slice::from_raw_parts(bits.cast::<u8>(), (SIZE * SIZE * 4) as usize).chunks(4).map(|px| px[1]).collect();
         // The icon: the disc in its ring, the text blended over it.
         let mut colour_bits: *mut core::ffi::c_void = std::ptr::null_mut();
         let colour = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut colour_bits, None, 0).ok()?;

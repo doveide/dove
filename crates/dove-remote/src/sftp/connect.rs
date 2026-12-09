@@ -144,9 +144,7 @@ pub(super) fn agent_path(identity_agent: Option<&str>, home: &Path) -> Option<St
     match identity_agent {
         Some(agent) if agent.eq_ignore_ascii_case("none") => None,
         Some("SSH_AUTH_SOCK") => env_var("SSH_AUTH_SOCK"),
-        Some(agent) if agent.starts_with('$') => {
-            env_var(agent.trim_start_matches('$').trim_start_matches('{').trim_end_matches('}'))
-        }
+        Some(agent) if agent.starts_with('$') => env_var(agent.trim_start_matches('$').trim_start_matches('{').trim_end_matches('}')),
         Some(agent) => match agent.strip_prefix("~/") {
             Some(rest) => Some(home.join(rest).to_string_lossy().into_owned()),
             None => Some(agent.to_string()),
@@ -192,19 +190,13 @@ pub(crate) async fn connect_direct(host: &SshHost, options: &DirectOptions) -> R
 async fn direct(host: &SshHost, options: &DirectOptions) -> Result<Connection, DirectError> {
     let alias = &host.alias;
     let address = format!("{}:{}", host.host_name, host.port);
-    let stream =
-        match tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect((host.host_name.as_str(), host.port)))
-            .await
-        {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(error)) => return Err(DirectError::new(format!("can't reach {alias} at {address}: {error}"))),
-            Err(_) => {
-                return Err(DirectError::new(format!(
-                    "{alias} at {address} didn't answer within {}s",
-                    CONNECT_TIMEOUT.as_secs()
-                )));
-            }
-        };
+    let stream = match tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect((host.host_name.as_str(), host.port))).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(error)) => return Err(DirectError::new(format!("can't reach {alias} at {address}: {error}"))),
+        Err(_) => {
+            return Err(DirectError::new(format!("{alias} at {address} didn't answer within {}s", CONNECT_TIMEOUT.as_secs())));
+        }
+    };
     let _ = stream.set_nodelay(true);
 
     // Like OpenSSH, ask for a key type known_hosts has for this host, so a
@@ -222,12 +214,8 @@ async fn direct(host: &SshHost, options: &DirectOptions) -> Result<Connection, D
         keepalive_max: 3,
         ..Default::default()
     };
-    let check = HostKeyCheck {
-        alias: alias.clone(),
-        host: host.host_name.clone(),
-        port: host.port,
-        known_hosts: options.known_hosts.clone(),
-    };
+    let check =
+        HostKeyCheck { alias: alias.clone(), host: host.host_name.clone(), port: host.port, known_hosts: options.known_hosts.clone() };
     let mut handle = client::connect_stream(Arc::new(config), stream, check).await.map_err(|error| match error {
         SshError::HostKey(message) => DirectError { message, host_key: true },
         SshError::Russh(error) => DirectError::new(format!("SSH handshake with {alias} failed: {error}")),
@@ -235,21 +223,13 @@ async fn direct(host: &SshHost, options: &DirectOptions) -> Result<Connection, D
 
     authenticate(&mut handle, alias, options).await?;
 
-    let channel = handle
-        .channel_open_session()
-        .await
-        .map_err(|error| DirectError::new(format!("{alias} refused a session: {error}")))?;
-    channel
-        .request_subsystem(true, "sftp")
-        .await
-        .map_err(|error| DirectError::new(format!("{alias} refused SFTP: {error}")))?;
+    let channel = handle.channel_open_session().await.map_err(|error| DirectError::new(format!("{alias} refused a session: {error}")))?;
+    channel.request_subsystem(true, "sftp").await.map_err(|error| DirectError::new(format!("{alias} refused SFTP: {error}")))?;
     let sftp = SftpSession::new_with_config(channel.into_stream(), sftp_config(REQUEST_TIMEOUT_SECS))
         .await
         .map_err(|error| DirectError::new(format!("{alias} didn't start SFTP: {error}")))?;
-    let home = sftp
-        .canonicalize(".")
-        .await
-        .map_err(|error| DirectError::new(format!("can't find the home directory on {alias}: {error}")))?;
+    let home =
+        sftp.canonicalize(".").await.map_err(|error| DirectError::new(format!("can't find the home directory on {alias}: {error}")))?;
     Ok(Connection { sftp, transport: Transport::Direct, home, link: Link::Direct(handle) })
 }
 
@@ -259,9 +239,7 @@ fn sftp_config(request_timeout_secs: u64) -> russh_sftp::client::Config {
 
 /// russh's host key algorithms, the kinds in `known` first.
 pub(super) fn host_key_order(known: &[PublicKey]) -> Vec<Algorithm> {
-    let same_kind = |a: &Algorithm, b: &Algorithm| {
-        a == b || (matches!(a, Algorithm::Rsa { .. }) && matches!(b, Algorithm::Rsa { .. }))
-    };
+    let same_kind = |a: &Algorithm, b: &Algorithm| a == b || (matches!(a, Algorithm::Rsa { .. }) && matches!(b, Algorithm::Rsa { .. }));
     let mut order = russh::Preferred::DEFAULT.key.to_vec();
     // Stable: the known kinds keep their relative order, as do the rest.
     order.sort_by_key(|algorithm| !known.iter().any(|key| same_kind(&key.algorithm(), algorithm)));
@@ -300,9 +278,7 @@ impl client::Handler for HostKeyCheck {
         };
         match keys::check_known_hosts_path(&self.host, self.port, key, &self.known_hosts) {
             Ok(true) => Ok(true),
-            Ok(false) => Err(SshError::HostKey(format!(
-                "host key for {alias} is not in known_hosts; connect once with ssh in a terminal"
-            ))),
+            Ok(false) => Err(SshError::HostKey(format!("host key for {alias} is not in known_hosts; connect once with ssh in a terminal"))),
             Err(keys::Error::KeyChanged { line }) => {
                 let host = if self.port == 22 { self.host.clone() } else { format!("[{}]:{}", self.host, self.port) };
                 Err(SshError::HostKey(format!(
@@ -310,10 +286,9 @@ impl client::Handler for HostKeyCheck {
                      remove the old one with `ssh-keygen -R {host}` and connect once with ssh in a terminal"
                 )))
             }
-            Err(error) => Err(SshError::HostKey(format!(
-                "can't check the host key for {alias} against {}: {error}",
-                self.known_hosts.display()
-            ))),
+            Err(error) => {
+                Err(SshError::HostKey(format!("can't check the host key for {alias} against {}: {error}", self.known_hosts.display())))
+            }
         }
     }
 }
@@ -339,9 +314,8 @@ async fn authenticate(handle: &mut Handle<HostKeyCheck>, alias: &str, options: &
     let mut agent_keys = 0;
     let mut files = Vec::new();
 
-    let wanted: Option<Vec<KeyData>> = options
-        .identities_only
-        .then(|| options.identity_files.iter().filter_map(|path| public_key_of(path)).collect());
+    let wanted: Option<Vec<KeyData>> =
+        options.identities_only.then(|| options.identity_files.iter().filter_map(|path| public_key_of(path)).collect());
     if let Some(path) = &options.agent {
         match tokio::time::timeout(Duration::from_secs(2), connect_agent(path)).await {
             Ok(Ok(mut agent)) => match agent.request_identities().await {
@@ -355,9 +329,7 @@ async fn authenticate(handle: &mut Handle<HostKeyCheck>, alias: &str, options: &
                         offered.push(key.key_data().clone());
                         agent_keys += 1;
                         let result = match identity {
-                            AgentIdentity::PublicKey { key, .. } => {
-                                handle.authenticate_publickey_with(user, key, hash, &mut agent).await
-                            }
+                            AgentIdentity::PublicKey { key, .. } => handle.authenticate_publickey_with(user, key, hash, &mut agent).await,
                             AgentIdentity::Certificate { certificate, .. } => {
                                 handle.authenticate_certificate_with(user, certificate, hash, &mut agent).await
                             }
@@ -404,10 +376,7 @@ async fn authenticate(handle: &mut Handle<HostKeyCheck>, alias: &str, options: &
 
     let message = if agent_keys == 0 && files.is_empty() {
         let candidates: Vec<String> = options.identity_files.iter().map(|path| display_name(path)).collect();
-        format!(
-            "no SSH key to log in to {alias} as {user}: none in an agent, and no unencrypted key among {}",
-            candidates.join(", ")
-        )
+        format!("no SSH key to log in to {alias} as {user}: none in an agent, and no unencrypted key among {}", candidates.join(", "))
     } else {
         let mut sources = Vec::new();
         if agent_keys > 0 {
@@ -421,11 +390,7 @@ async fn authenticate(handle: &mut Handle<HostKeyCheck>, alias: &str, options: &
 
 /// The RSA signature hash the server takes (asked once), `None` for other
 /// key types.
-async fn rsa_hash_for(
-    handle: &Handle<HostKeyCheck>,
-    key: &PublicKey,
-    cached: &mut Option<Option<HashAlg>>,
-) -> Option<HashAlg> {
+async fn rsa_hash_for(handle: &Handle<HostKeyCheck>, key: &PublicKey, cached: &mut Option<Option<HashAlg>>) -> Option<HashAlg> {
     if !matches!(key.algorithm(), Algorithm::Rsa { .. }) {
         return None;
     }
@@ -475,12 +440,7 @@ impl OpenSshError {
 /// works.
 pub(crate) async fn connect_openssh(alias: &str) -> Result<Connection, OpenSshError> {
     let mut command = Command::new("ssh");
-    command
-        .args(openssh_args(alias))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    command.args(openssh_args(alias)).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     dove_os::spawn::quiet(command.as_std_mut());
     let mut child = command.spawn().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -489,8 +449,7 @@ pub(crate) async fn connect_openssh(alias: &str) -> Result<Connection, OpenSshEr
             OpenSshError::new(format!("can't run ssh: {error}"))
         }
     })?;
-    let (Some(stdin), Some(stdout), Some(mut stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take())
-    else {
+    let (Some(stdin), Some(stdout), Some(mut stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
         return Err(OpenSshError::new("ssh started without its pipes".to_string()));
     };
     // Keep ssh's last words for the error message, draining the pipe for as

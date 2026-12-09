@@ -29,16 +29,7 @@ pub(super) fn gcc(line: &str) -> Option<Raw<'_>> {
         Some(code) if !code.starts_with('-') => "clang-tidy",
         _ => "build",
     };
-    Some(Raw {
-        file,
-        line: line_no,
-        col,
-        end: None,
-        severity,
-        code,
-        message: message.to_owned(),
-        source,
-    })
+    Some(Raw { file, line: line_no, col, end: None, severity, code, message: message.to_owned(), source })
 }
 
 /// The message without its trailing `[-Wflag]` or `[check-name]`, and that
@@ -55,9 +46,7 @@ fn split_flag(message: &str) -> (&str, Option<String>) {
     let flag = &body[open + 2..];
     let flag_like = flag.contains('-')
         && !flag.starts_with('[')
-        && flag
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'=' | b',' | b'.' | b'+'));
+        && flag.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'=' | b',' | b'.' | b'+'));
     if !flag_like {
         return (trimmed, None);
     }
@@ -97,16 +86,13 @@ pub(super) fn msvc<'a>(line: &'a str, source: &'static str) -> Option<Raw<'a>> {
             (None, [0; 4], &line[at + 3..])
         }
     };
-    let (severity, rest) = MSVC_SEVERITIES
-        .iter()
-        .find_map(|(word, severity)| rest.strip_prefix(word).map(|rest| (*severity, rest)))?;
+    let (severity, rest) = MSVC_SEVERITIES.iter().find_map(|(word, severity)| rest.strip_prefix(word).map(|rest| (*severity, rest)))?;
     let (code, message) = if let Some(message) = rest.strip_prefix(": ") {
         (None, message)
     } else {
         let rest = rest.strip_prefix(' ')?;
         let (code, message) = rest.split_once(": ")?;
-        let code_like = code.starts_with(|c: char| c.is_ascii_alphabetic())
-            && code.bytes().all(|b| b.is_ascii_alphanumeric());
+        let code_like = code.starts_with(|c: char| c.is_ascii_alphabetic()) && code.bytes().all(|b| b.is_ascii_alphanumeric());
         if !code_like {
             return None;
         }
@@ -219,10 +205,7 @@ pub(super) fn cmake_header(line: &str) -> Option<CMakeHeader> {
             source: "cmake",
         }));
     }
-    let location = rest
-        .strip_prefix(" at ")
-        .or_else(|| rest.strip_prefix(" in "))?
-        .strip_suffix(':')?;
+    let location = rest.strip_prefix(" at ").or_else(|| rest.strip_prefix(" in "))?.strip_suffix(':')?;
     // `file:line (command)`, or just `file`.
     let location = match location.rfind(" (") {
         Some(open) if location.ends_with(')') => &location[..open],
@@ -243,11 +226,7 @@ pub(super) fn cmake_header(line: &str) -> Option<CMakeHeader> {
 impl CMakeBlock {
     pub(super) fn feed(&mut self, line: &str) -> Feed {
         if line.trim().is_empty() {
-            return if self.message.is_empty() {
-                Feed::Taken
-            } else {
-                Feed::Done { consumed: true }
-            };
+            return if self.message.is_empty() { Feed::Taken } else { Feed::Done { consumed: true } };
         }
         if !line.starts_with(' ') {
             return Feed::Done { consumed: false };
@@ -322,10 +301,7 @@ ninja: build stopped: subcommand failed.";
         assert_eq!(error.severity, Severity::Error);
         assert!(ends_with(&error.path, "src/render/queue.cpp"));
         assert_eq!((error.line, error.col), (13, 9));
-        assert_eq!(
-            error.message,
-            "no matching function for call to 'kestrel::render::Queue::flush(std::scoped_lock<std::mutex>&)'"
-        );
+        assert_eq!(error.message, "no matching function for call to 'kestrel::render::Queue::flush(std::scoped_lock<std::mutex>&)'");
         assert_eq!(error.source, "build");
         assert_eq!(error.related.len(), 1);
         assert_eq!(error.related[0].severity, Severity::Note);
@@ -358,10 +334,7 @@ clang: error: linker command failed with exit code 1 (use -v to see invocation)
         assert_eq!(diagnostics.len(), 4);
         assert_eq!(diagnostics[0].related.len(), 1);
         assert_eq!(diagnostics[1].code.as_deref(), Some("-Wunused-result"));
-        assert_eq!(
-            diagnostics[1].message,
-            "ignoring return value of function declared with 'nodiscard' attribute"
-        );
+        assert_eq!(diagnostics[1].message, "ignoring return value of function declared with 'nodiscard' attribute");
         assert_eq!(diagnostics[2].source, "clang-tidy");
         assert_eq!(diagnostics[2].code.as_deref(), Some("clang-analyzer-deadcode.DeadStores"));
         assert_eq!(diagnostics[3].path, None);
@@ -371,8 +344,7 @@ clang: error: linker command failed with exit code 1 (use -v to see invocation)
 
     #[test]
     fn gcc_windows_paths_and_werror() {
-        let raw = gcc(r"C:\kestrel\src\render\queue.cpp:13:9: error: unused variable 'x' [-Werror=unused-variable]")
-            .expect("a diagnostic");
+        let raw = gcc(r"C:\kestrel\src\render\queue.cpp:13:9: error: unused variable 'x' [-Werror=unused-variable]").expect("a diagnostic");
         assert_eq!(raw.file, Some(r"C:\kestrel\src\render\queue.cpp"));
         assert_eq!((raw.line, raw.col), (13, 9));
         assert_eq!(raw.code.as_deref(), Some("-Wunused-variable"));
@@ -401,12 +373,7 @@ LINK : fatal error LNK1104: cannot open file 'vulkan-1.lib' [C:\kestrel\build\ke
         assert_eq!(error.related.len(), 1);
         assert_eq!(error.related[0].line, 8);
         assert_eq!(diagnostics[1].severity, Severity::Warning);
-        assert!(
-            diagnostics[1]
-                .path
-                .as_deref()
-                .is_some_and(|path| path.to_string_lossy().contains("Windows Kits"))
-        );
+        assert!(diagnostics[1].path.as_deref().is_some_and(|path| path.to_string_lossy().contains("Windows Kits")));
         assert_eq!(diagnostics[2].code.as_deref(), Some("D9002"));
         assert_eq!(diagnostics[2].path, None);
         assert_eq!(diagnostics[3].code.as_deref(), Some("LNK1104"));

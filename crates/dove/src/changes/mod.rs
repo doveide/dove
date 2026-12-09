@@ -51,11 +51,11 @@ pub use agent::{EditRange, KeepMark};
 pub use dove_diff::Generated;
 pub use edits::UndoPlan;
 // How a view names what to open.
-pub use git::GitCompare;
 pub use agent::{Span, Who, session_who};
+pub(crate) use facts::tree_order;
+pub use git::GitCompare;
 pub use parts::{Act, Discarded, Part};
 pub(crate) use parts::{PutBackError, Snapshot, apply_working_part, put_back, snapshotted};
-pub(crate) use facts::tree_order;
 
 /// A file of a change set. The same file keeps its id for as long as the set
 /// lives, whatever happens to its content, and gets it back if it leaves the
@@ -78,7 +78,9 @@ pub enum FileStatus {
     Modified,
     Deleted,
     /// Moved, with how alike the two versions are in percent.
-    Renamed { similarity: u8 },
+    Renamed {
+        similarity: u8,
+    },
     /// Still there, as another kind of entry (a file became a link).
     TypeChanged,
     /// Left unmerged by a merge.
@@ -90,9 +92,15 @@ pub enum FileStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileKind {
     Text,
-    Binary { old_size: Option<u64>, new_size: Option<u64> },
+    Binary {
+        old_size: Option<u64>,
+        new_size: Option<u64>,
+    },
     /// A picture, by its extension.
-    Image { old_size: Option<u64>, new_size: Option<u64> },
+    Image {
+        old_size: Option<u64>,
+        new_size: Option<u64>,
+    },
 }
 
 /// Lines added and removed, as `dove-diff` counts them with its default
@@ -153,7 +161,9 @@ pub enum SideText {
     Unknown,
     Text(Arc<str>),
     /// Not text by `dove-diff`'s rule; [`ChangeSet::load_bytes`] reads it.
-    Binary { size: u64 },
+    Binary {
+        size: u64,
+    },
 }
 
 /// Both sides of a file at one revision of it.
@@ -184,11 +194,7 @@ pub enum ChangeSetEvent {
     /// Files joined the change (`added`), got new content and with it a new
     /// revision (`changed`), or left it (`removed`). [`ChangeSet::files`] is
     /// already the new list.
-    Files {
-        added: Vec<FileId>,
-        changed: Vec<FileId>,
-        removed: Vec<FileId>,
-    },
+    Files { added: Vec<FileId>, changed: Vec<FileId>, removed: Vec<FileId> },
     /// Facts about these files came in or changed (kind and sizes, line
     /// counts, the generated hint, agents, who is editing); their texts are
     /// the same. [`ChangeSet::progress`] may have moved.
@@ -210,11 +216,21 @@ pub(crate) enum TextSource {
     Unknown,
     /// Already in memory (an agent's edit).
     Memory(Arc<str>),
-    Blob { root: Arc<Path>, id: Arc<str> },
+    Blob {
+        root: Arc<Path>,
+        id: Arc<str>,
+    },
     /// The index entry of a path.
-    Index { root: Arc<Path>, path: Arc<str> },
+    Index {
+        root: Arc<Path>,
+        path: Arc<str>,
+    },
     /// A path in a revision's tree.
-    Revision { root: Arc<Path>, revision: Arc<str>, path: Arc<str> },
+    Revision {
+        root: Arc<Path>,
+        revision: Arc<str>,
+        path: Arc<str>,
+    },
     /// The file on disk.
     Disk(PathBuf),
 }
@@ -322,11 +338,7 @@ impl Delta {
 }
 
 fn initial_kind(display: &str) -> FileKind {
-    if facts::is_image(display) {
-        FileKind::Image { old_size: None, new_size: None }
-    } else {
-        FileKind::Text
-    }
+    if facts::is_image(display) { FileKind::Image { old_size: None, new_size: None } } else { FileKind::Text }
 }
 
 /// The files of a change set in tree order, with the ids and revisions that
@@ -361,8 +373,7 @@ impl FileTable {
     pub fn apply(&mut self, mut drafts: Vec<FileDraft>) -> Delta {
         drafts.sort_by(|a, b| facts::tree_order(&a.display, &b.display));
         drafts.dedup_by(|later, earlier| later.display == earlier.display);
-        let mut before: HashMap<FileId, ChangeFile> =
-            std::mem::take(&mut self.files).into_iter().map(|file| (file.id, file)).collect();
+        let mut before: HashMap<FileId, ChangeFile> = std::mem::take(&mut self.files).into_iter().map(|file| (file.id, file)).collect();
         let mut delta = Delta::default();
         for draft in drafts {
             let id = match self.ids.get(&draft.display) {
@@ -580,13 +591,7 @@ fn measure(job: &MeasureJob, readers: &mut Readers) -> Measured {
     } else {
         FileKind::Text
     };
-    Measured {
-        id: job.id,
-        revision: job.revision,
-        kind,
-        counts,
-        generated: dove_diff::generated(&job.display, shown),
-    }
+    Measured { id: job.id, revision: job.revision, kind, counts, generated: dove_diff::generated(&job.display, shown) }
 }
 
 type TextResult = Result<FileTexts, SharedString>;
@@ -692,10 +697,7 @@ impl ChangeSet {
     }
 
     pub fn progress(&self) -> Progress {
-        Progress {
-            known: self.table.files.len(),
-            read: self.table.files.iter().filter(|file| file.measured).count(),
-        }
+        Progress { known: self.table.files.len(), read: self.table.files.iter().filter(|file| file.measured).count() }
     }
 
     /// The changed files in tree order.
@@ -709,13 +711,10 @@ impl ChangeSet {
 
     /// Lines added and removed over the files read so far.
     pub fn counts(&self) -> LineCounts {
-        self.table.files.iter().filter_map(|file| file.counts).fold(
-            LineCounts { added: 0, removed: 0 },
-            |total, counts| LineCounts {
-                added: total.added + counts.added,
-                removed: total.removed + counts.removed,
-            },
-        )
+        self.table.files.iter().filter_map(|file| file.counts).fold(LineCounts { added: 0, removed: 0 }, |total, counts| LineCounts {
+            added: total.added + counts.added,
+            removed: total.removed + counts.removed,
+        })
     }
 
     /// Read the change again: an agent's from its transcript, the others
@@ -903,9 +902,7 @@ impl ChangeSet {
                 TextState::Loading { waiters, .. } => {
                     let (answer, answered) = smol::channel::bounded(1);
                     waiters.push(answer);
-                    return cx
-                        .background_executor()
-                        .spawn(async move { answered.recv().await.unwrap_or_else(|_| Err(SUPERSEDED.into())) });
+                    return cx.background_executor().spawn(async move { answered.recv().await.unwrap_or_else(|_| Err(SUPERSEDED.into())) });
                 }
             }
         }
@@ -928,15 +925,8 @@ impl ChangeSet {
             let result: Result<FileTexts, String> = read.await;
             let _ = this.update(cx, |this, cx| this.texts_read(id, revision, result.map_err(SharedString::from), cx));
         });
-        self.texts.insert(
-            id,
-            TextEntry {
-                revision,
-                state: TextState::Loading { waiters: vec![answer], _read: reading },
-            },
-        );
-        cx.background_executor()
-            .spawn(async move { answered.recv().await.unwrap_or_else(|_| Err(SUPERSEDED.into())) })
+        self.texts.insert(id, TextEntry { revision, state: TextState::Loading { waiters: vec![answer], _read: reading } });
+        cx.background_executor().spawn(async move { answered.recv().await.unwrap_or_else(|_| Err(SUPERSEDED.into())) })
     }
 
     fn texts_read(&mut self, id: FileId, revision: u64, result: TextResult, cx: &mut Context<Self>) {
@@ -971,9 +961,7 @@ impl ChangeSet {
         };
         let pool = self.readers.clone();
         cx.background_executor().spawn(async move {
-            read_bytes(&source, &mut Readers::from(&pool))
-                .map(|bytes| bytes.map(Arc::from))
-                .map_err(SharedString::from)
+            read_bytes(&source, &mut Readers::from(&pool)).map(|bytes| bytes.map(Arc::from)).map_err(SharedString::from)
         })
     }
 
@@ -1005,8 +993,7 @@ impl ChangeSet {
                 let Some(files) = origin.pending(file.map(|id| self.table.file(id))) else {
                     return Task::ready(Err(GONE.into()));
                 };
-                cx.background_executor()
-                    .spawn(async move { Ok(edits::undo_plan(&files, |path| fs::read_to_string(path).ok())) })
+                cx.background_executor().spawn(async move { Ok(edits::undo_plan(&files, |path| fs::read_to_string(path).ok())) })
             }
             Origin::Held(_) => Task::ready(Ok(UndoPlan::default())),
             Origin::Git(_) => Task::ready(Err("Only an agent's change can be undone.".into())),
@@ -1052,10 +1039,8 @@ impl ChangeSet {
         let shown = self.load_texts(id, cx);
         cx.spawn(async move |this, cx| {
             let shown = shown.await.map_err(WriteError::Failed)?;
-            let written = cx
-                .background_executor()
-                .spawn(async move { write_checked(&path, &shown.new, &text).map(|()| (path, text)) })
-                .await;
+            let written =
+                cx.background_executor().spawn(async move { write_checked(&path, &shown.new, &text).map(|()| (path, text)) }).await;
             let (path, text) = written?;
             let _ = this.update(cx, |this, cx| match &this.origin {
                 Origin::Agent(_) => this.agent_wrote(path, text, cx),
@@ -1192,13 +1177,8 @@ mod tests {
 
     #[test]
     fn a_file_is_measured_with_the_diffs_own_counts() {
-        let job = |display: &str, old: TextSource, new: TextSource| MeasureJob {
-            id: FileId(1),
-            revision: 1,
-            display: display.into(),
-            old,
-            new,
-        };
+        let job =
+            |display: &str, old: TextSource, new: TextSource| MeasureJob { id: FileId(1), revision: 1, display: display.into(), old, new };
         let memory = |text: &str| TextSource::Memory(text.into());
         let mut readers = Readers::default();
 
@@ -1213,7 +1193,8 @@ mod tests {
         assert_eq!(measured.generated, Some(Generated::Lockfile));
 
         // Generated by what it says inside.
-        let measured = measure(&job("src/bindings.rs", memory("// @generated\nfn a() {}\n"), memory("// @generated\nfn b() {}\n")), &mut readers);
+        let measured =
+            measure(&job("src/bindings.rs", memory("// @generated\nfn a() {}\n"), memory("// @generated\nfn b() {}\n")), &mut readers);
         assert_eq!(measured.generated, Some(Generated::Marker));
 
         // What was deleted is unknown: so are the counts.
@@ -1228,7 +1209,8 @@ mod tests {
         let measured = measure(&job("data.bin", TextSource::Missing, TextSource::Disk(dir.join("data.bin"))), &mut readers);
         assert_eq!(measured.kind, FileKind::Binary { old_size: None, new_size: Some(3) });
         assert_eq!(measured.counts, None);
-        let measured = measure(&job("logo.png", TextSource::Disk(dir.join("missing.png")), TextSource::Disk(dir.join("logo.png"))), &mut readers);
+        let measured =
+            measure(&job("logo.png", TextSource::Disk(dir.join("missing.png")), TextSource::Disk(dir.join("logo.png"))), &mut readers);
         assert_eq!(measured.kind, FileKind::Image { old_size: None, new_size: Some(6) });
         assert_eq!(read_side(&TextSource::Disk(dir.join("missing.png")), &mut readers), Ok(SideText::Absent));
         let _ = fs::remove_dir_all(&dir);

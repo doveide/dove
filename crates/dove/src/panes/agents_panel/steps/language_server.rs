@@ -50,19 +50,29 @@ impl Kind for LanguageServer {
             LspCard::References { symbol, total, files, refs, .. } => {
                 let more = (*total as usize).saturating_sub(refs.len());
                 card::shell(t)
-                    .child(card::header(IconName::Braces, "References", Some(symbol.clone().into()), Some(pill(found(*total, *files).into(), Tone::Quiet, t)), t))
+                    .child(card::header(
+                        IconName::Braces,
+                        "References",
+                        Some(symbol.clone().into()),
+                        Some(pill(found(*total, *files).into(), Tone::Quiet, t)),
+                        t,
+                    ))
                     .child(
                         card::body()
                             .gap(px(5.))
                             .children(refs.iter().enumerate().map(|(ix, reference)| reference_row(ix, reference, body, cx)))
-                            .children((more > 0).then(|| div().text_size(px(11.)).text_color(t.text_muted).child(SharedString::from(format!("and {more} more"))))),
+                            .children((more > 0).then(|| {
+                                div().text_size(px(11.)).text_color(t.text_muted).child(SharedString::from(format!("and {more} more")))
+                            })),
                     )
                     .into_any_element()
             }
             LspCard::Rename { from, to, edits, files, .. } => {
                 let session = body.view.session.clone();
                 let agent = match body.at.from {
-                    From::Agent(agent) => body.view.session.read(cx).subagents().get(agent).map(|sub| std::sync::Arc::<str>::from(sub.name.as_str())),
+                    From::Agent(agent) => {
+                        body.view.session.read(cx).subagents().get(agent).map(|sub| std::sync::Arc::<str>::from(sub.name.as_str()))
+                    }
                     From::Shown => None,
                 };
                 let review = card::link(body.at.id("lsp-review"), "Review changes →", t).on_click(move |_, window, cx| {
@@ -89,11 +99,16 @@ impl Kind for LanguageServer {
                 };
                 let (label, tone) = problems(*errors, *warnings);
                 let what: SharedString = path.as_deref().map_or_else(|| "the workspace".to_string(), file_name).into();
-                let shell = card::shell(t).child(card::header_tinted(icon, color, "Diagnostics", Some(what), Some(pill(label.into(), tone, t)), t));
+                let shell =
+                    card::shell(t).child(card::header_tinted(icon, color, "Diagnostics", Some(what), Some(pill(label.into(), tone, t)), t));
                 if rows.is_empty() {
                     shell.into_any_element()
                 } else {
-                    shell.child(card::body().gap(px(8.)).children(rows.iter().enumerate().map(|(ix, row)| diagnostic_row(ix, row, body, cx)))).into_any_element()
+                    shell
+                        .child(
+                            card::body().gap(px(8.)).children(rows.iter().enumerate().map(|(ix, row)| diagnostic_row(ix, row, body, cx))),
+                        )
+                        .into_any_element()
                 }
             }
         })
@@ -127,7 +142,8 @@ fn op_of(call: &ToolCall) -> (&str, &str) {
 fn line_of(op: &str, subject: &str, running: bool) -> (&'static str, Object) {
     let pick = |now: &'static str, done: &'static str| if running { now } else { done };
     let code = || if subject.is_empty() { Object::Nothing } else { Object::Code(subject.to_string().into()) };
-    let file = || if subject.is_empty() { Object::Note("the workspace".into()) } else { Object::Code(file_name(Path::new(subject)).into()) };
+    let file =
+        || if subject.is_empty() { Object::Note("the workspace".into()) } else { Object::Code(file_name(Path::new(subject)).into()) };
     match op {
         "definition" => (pick("Finding the definition of", "Found the definition of"), code()),
         "type_definition" => (pick("Finding the type of", "Found the type of"), code()),
@@ -208,7 +224,14 @@ fn diagnostic_row(ix: usize, row: &CardDiagnostic, body: &Body, cx: &mut Context
         .w_full()
         .gap(px(2.))
         .child(h_flex().gap(px(7.)).child(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(color)).children(place))
-        .child(div().pl(px(22.)).text_size(px(11.5)).line_height(px(15.)).text_color(t.text_secondary).child(SharedString::from(row.message.clone())))
+        .child(
+            div()
+                .pl(px(22.))
+                .text_size(px(11.5))
+                .line_height(px(15.))
+                .text_color(t.text_secondary)
+                .child(SharedString::from(row.message.clone())),
+        )
         .into_any_element()
 }
 

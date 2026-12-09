@@ -80,7 +80,7 @@ pub fn render(root: Option<PathBuf>, window: &mut Window, cx: &mut App) -> AnyEl
             let view = cx.new(|cx| RulesView::new(window, cx));
             cx.default_global::<Shown>().view = Some(view.clone());
             view
-        },
+        }
     };
     let edit = cx.default_global::<Shown>().edit.take();
     view.update(cx, |view, cx| {
@@ -102,7 +102,8 @@ enum Filter {
     Git,
 }
 
-const FILTERS: [(Filter, &str); 5] = [(Filter::All, "All"), (Filter::Commands, "Commands"), (Filter::Internet, "Internet"), (Filter::Files, "Files"), (Filter::Git, "Git")];
+const FILTERS: [(Filter, &str); 5] =
+    [(Filter::All, "All"), (Filter::Commands, "Commands"), (Filter::Internet, "Internet"), (Filter::Files, "Files"), (Filter::Git, "Git")];
 
 /// The four groups, in the page's order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,7 +190,16 @@ impl RulesView {
             }),
             cx.observe_global::<store::Changed>(|_, cx| cx.notify()),
         ];
-        Self { root: None, search, query: String::new(), filter: Filter::All, form: None, ran: false, hovered: None, _subscriptions: subscriptions }
+        Self {
+            root: None,
+            search,
+            query: String::new(),
+            filter: Filter::All,
+            form: None,
+            ran: false,
+            hovered: None,
+            _subscriptions: subscriptions,
+        }
     }
 
     fn project_name(&self) -> Option<String> {
@@ -243,7 +253,8 @@ impl RulesView {
         }
         let scopes: Vec<Scope> = self.root.iter().map(|root| Scope::Project(root.clone())).chain([Scope::User]).collect();
         for scope in &scopes {
-            let listed: Vec<String> = store::own(ids::ALLOWED_COMMANDS, scope).and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default();
+            let listed: Vec<String> =
+                store::own(ids::ALLOWED_COMMANDS, scope).and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default();
             for pattern in listed {
                 let uses = usage.counts.get(&pattern).copied().unwrap_or(0);
                 out.push(Row {
@@ -271,7 +282,14 @@ impl RulesView {
         };
         let deleted = format!("they go to {}", dove_os::trash::NAME);
         let kinds: [(&'static str, IconName, Filter, &str, &str, &str); 4] = [
-            (ids::ALLOW_EDIT, IconName::Pencil, Filter::Files, "Edit files in this project", "changes still wait for you to Keep them", "Edit files in the project"),
+            (
+                ids::ALLOW_EDIT,
+                IconName::Pencil,
+                Filter::Files,
+                "Edit files in this project",
+                "changes still wait for you to Keep them",
+                "Edit files in the project",
+            ),
             (ids::ALLOW_RUN, IconName::Terminal, Filter::Commands, "Any command", "runs without asking", "Any other command"),
             (ids::ALLOW_DELETE, IconName::Trash, Filter::Files, "Delete files in this project", &deleted, "Delete files in the project"),
             (ids::ALLOW_INTERNET, IconName::Globe, Filter::Internet, "Any website", "looks things up without asking", "Any other website"),
@@ -308,10 +326,31 @@ impl RulesView {
             kind,
             source: Source::Fixed,
         };
-        out.push(fixed(Group::Allowed, IconName::GitBranch, "Read git: status, diff, log", Some("built in"), Some("All projects"), Filter::Git));
+        out.push(fixed(
+            Group::Allowed,
+            IconName::GitBranch,
+            "Read git: status, diff, log",
+            Some("built in"),
+            Some("All projects"),
+            Filter::Git,
+        ));
         out.push(fixed(Group::Asks, IconName::FolderOpen, "Edit or delete files outside the project", None, None, Filter::Files));
-        out.push(fixed(Group::BuiltIn, IconName::ArrowUp, "Push, publish or open a pull request", Some("always asks, even with Always allow on"), None, Filter::Git));
-        out.push(fixed(Group::BuiltIn, IconName::Key, "Your API keys", Some("never shown to agents or put in their terminals"), None, Filter::All));
+        out.push(fixed(
+            Group::BuiltIn,
+            IconName::ArrowUp,
+            "Push, publish or open a pull request",
+            Some("always asks, even with Always allow on"),
+            None,
+            Filter::Git,
+        ));
+        out.push(fixed(
+            Group::BuiltIn,
+            IconName::Key,
+            "Your API keys",
+            Some("never shown to agents or put in their terminals"),
+            None,
+            Filter::All,
+        ));
         out
     }
 
@@ -329,7 +368,7 @@ impl RulesView {
             Some(Source::Rule(file, rule)) => {
                 let here = rule.project.is_some() || self.root.as_ref().is_some_and(|root| *file == rules::project_file(root));
                 (rule.target, rule.effect, here, rule.patterns.join("\n"))
-            },
+            }
             Some(Source::Listed(scope, pattern)) => (Target::Command, Effect::Allow, matches!(scope, Scope::Project(_)), pattern.clone()),
             _ => (Target::Command, Effect::Allow, self.root.is_some(), String::new()),
         };
@@ -337,7 +376,8 @@ impl RulesView {
             input.set_value(text, window, cx);
             input.focus(window, cx);
         });
-        self.form = Some(Form { editing: row.map(|row| row.source), target, effect, project: project && self.root.is_some(), input, error: None });
+        self.form =
+            Some(Form { editing: row.map(|row| row.source), target, effect, project: project && self.root.is_some(), input, error: None });
         cx.notify();
     }
 
@@ -375,7 +415,7 @@ impl RulesView {
             Some(source) => {
                 remove(&source, cx);
                 rules::add(&file, rule)
-            },
+            }
             None => rules::add(&file, rule),
         };
         match result {
@@ -384,7 +424,7 @@ impl RulesView {
                 if let Some(form) = &mut self.form {
                     form.error = Some(format!("Couldn't save it: {error}"));
                 }
-            },
+            }
         }
         cx.notify();
     }
@@ -438,12 +478,13 @@ fn remove(source: &Source, cx: &mut App) {
         Source::Rule(file, rule) => {
             let _ = rules::remove(file, rule);
             cx.refresh_windows();
-        },
+        }
         Source::Listed(scope, pattern) => {
-            let mut listed: Vec<String> = store::own(ids::ALLOWED_COMMANDS, scope).and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default();
+            let mut listed: Vec<String> =
+                store::own(ids::ALLOWED_COMMANDS, scope).and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default();
             listed.retain(|known| known != pattern);
             store::set(ids::ALLOWED_COMMANDS, scope, (!listed.is_empty()).then(|| json!(listed)), cx);
-        },
+        }
         Source::Policy(id, scope) => {
             // The project's own value goes; at the user's, Ask.
             let value = match scope {
@@ -451,8 +492,8 @@ fn remove(source: &Source, cx: &mut App) {
                 Scope::User => Some(Value::from("ask")),
             };
             store::set(id, scope, value, cx);
-        },
-        Source::Fixed => {},
+        }
+        Source::Fixed => {}
     }
 }
 
@@ -539,8 +580,8 @@ impl Render for RulesView {
                     .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_faint))
                     .child(div().flex_1().text_size(px(12.5)).child(Input::new(&self.search).appearance(false))),
             )
-            .child(
-                h_flex().flex_none().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)).children(FILTERS.iter().map(|(option, label)| {
+            .child(h_flex().flex_none().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)).children(FILTERS.iter().map(
+                |(option, label)| {
                     let on = *option == filter;
                     let option = *option;
                     div()
@@ -558,8 +599,8 @@ impl Render for RulesView {
                             this.filter = option;
                             cx.notify();
                         }))
-                })),
-            );
+                },
+            )));
         let mut body: Vec<AnyElement> = vec![back.into_any_element(), head.into_any_element(), tools.into_any_element()];
         if self.ran {
             body.push(self.render_ran(&t));
@@ -581,9 +622,16 @@ impl Render for RulesView {
             let count = members.len();
             let mut card_rows: Vec<AnyElement> = Vec::new();
             for (n, (ix, row)) in members.into_iter().enumerate() {
-                let editing = self.form.as_ref().is_some_and(|form| form.editing.as_ref() == Some(&row.source) && row.source != Source::Fixed);
+                let editing =
+                    self.form.as_ref().is_some_and(|form| form.editing.as_ref() == Some(&row.source) && row.source != Source::Fixed);
                 let element = if editing { self.render_form(&t, cx) } else { self.render_row(ix, row, &t, cx) };
-                card_rows.push(div().w_full().when(n + 1 < count, |this| this.border_b_1().border_color(t.veil(0x0f))).child(element).into_any_element());
+                card_rows.push(
+                    div()
+                        .w_full()
+                        .when(n + 1 < count, |this| this.border_b_1().border_color(t.veil(0x0f)))
+                        .child(element)
+                        .into_any_element(),
+                );
             }
             body.push(
                 v_flex()
@@ -595,12 +643,28 @@ impl Render for RulesView {
                             .gap(px(7.))
                             .px(px(4.))
                             .child(Icon::new(icon).size(px(size)).text_color(color))
-                            .child(div().text_size(px(12.5)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .line_height(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text)
+                                    .child(title),
+                            )
                             .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_muted).child(count.to_string()))
                             .child(div().flex_1())
                             .children(note.map(|note| div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(note))),
                     )
-                    .child(v_flex().w_full().rounded(px(10.)).bg(t.veil(0x07)).border_1().border_color(t.veil(0x0f)).overflow_hidden().children(card_rows))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .rounded(px(10.))
+                            .bg(t.veil(0x07))
+                            .border_1()
+                            .border_color(t.veil(0x0f))
+                            .overflow_hidden()
+                            .children(card_rows),
+                    )
                     .into_any_element(),
             );
         }
@@ -630,12 +694,30 @@ impl RulesView {
                 .text_color(t.text)
                 .child(row.code.join("  ·  "))
         });
-        let label = row.code.is_empty().then(|| div().flex_none().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child(row.label.clone()));
+        let label = row
+            .code
+            .is_empty()
+            .then(|| div().flex_none().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child(row.label.clone()));
         let meta = row.meta.clone().map(|meta| {
-            div().min_w_0().truncate().text_size(px(11.5)).line_height(px(14.)).text_color(if row.fresh { t.blue } else { t.text_muted }).child(meta)
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(11.5))
+                .line_height(px(14.))
+                .text_color(if row.fresh { t.blue } else { t.text_muted })
+                .child(meta)
         });
         let scope = row.scope.clone().map(|scope| {
-            div().flex_none().py(px(1.)).px(px(7.)).rounded(px(5.)).bg(t.veil(0x0f)).text_size(px(11.)).line_height(px(13.)).text_color(t.text_secondary).child(scope)
+            div()
+                .flex_none()
+                .py(px(1.))
+                .px(px(7.))
+                .rounded(px(5.))
+                .bg(t.veil(0x0f))
+                .text_size(px(11.))
+                .line_height(px(13.))
+                .text_color(t.text_secondary)
+                .child(scope)
         });
         let end: AnyElement = if removable {
             let source = row.source.clone();
@@ -676,7 +758,13 @@ impl RulesView {
             .when(hovered && !row.fresh, move |this| this.bg(lit))
             .when(editable, |this| this.cursor_pointer())
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                let now = if *hovered { Some(ix) } else if this.hovered == Some(ix) { None } else { this.hovered };
+                let now = if *hovered {
+                    Some(ix)
+                } else if this.hovered == Some(ix) {
+                    None
+                } else {
+                    this.hovered
+                };
                 if now != this.hovered {
                     this.hovered = now;
                     cx.notify();
@@ -687,7 +775,11 @@ impl RulesView {
                     this.open_form(Some(row_for_form.clone()), window, cx);
                 }
             }))
-            .child(Icon::new(row.icon).size(px(if row.icon == IconName::Terminal || row.icon == IconName::Pencil { 13. } else { 15. })).text_color(t.text_secondary))
+            .child(
+                Icon::new(row.icon)
+                    .size(px(if row.icon == IconName::Terminal || row.icon == IconName::Pencil { 13. } else { 15. }))
+                    .text_color(t.text_secondary),
+            )
             .children(code)
             .children(label)
             .children(meta)
@@ -703,25 +795,27 @@ impl RulesView {
         let Some(form) = &self.form else { return div().into_any_element() };
         let project = self.project_name();
         let seg = |id: &'static str, options: Vec<(&'static str, bool, Box<dyn Fn(&mut Form)>)>, cx: &mut Context<Self>| {
-            h_flex().flex_none().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)).children(options.into_iter().enumerate().map(|(n, (label, on, pick))| {
-                div()
-                    .id((id, n))
-                    .py(px(3.))
-                    .px(px(10.))
-                    .rounded(px(5.))
-                    .text_size(px(12.))
-                    .line_height(px(15.))
-                    .when(on, |this| this.bg(t.veil(0x24)).font_weight(FontWeight::MEDIUM).text_color(t.text))
-                    .when(!on, |this| this.text_color(t.text_secondary).cursor_pointer())
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(form) = &mut this.form {
-                            pick(form);
-                            form.error = None;
-                        }
-                        cx.notify();
-                    }))
-            }))
+            h_flex().flex_none().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)).children(options.into_iter().enumerate().map(
+                |(n, (label, on, pick))| {
+                    div()
+                        .id((id, n))
+                        .py(px(3.))
+                        .px(px(10.))
+                        .rounded(px(5.))
+                        .text_size(px(12.))
+                        .line_height(px(15.))
+                        .when(on, |this| this.bg(t.veil(0x24)).font_weight(FontWeight::MEDIUM).text_color(t.text))
+                        .when(!on, |this| this.text_color(t.text_secondary).cursor_pointer())
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(form) = &mut this.form {
+                                pick(form);
+                                form.error = None;
+                            }
+                            cx.notify();
+                        }))
+                },
+            ))
         };
         let target = seg(
             "rules-form-target",
@@ -771,7 +865,13 @@ impl RulesView {
                     .text_size(px(12.))
                     .child(Textarea::new(&form.input).appearance(false)),
             )
-            .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(if form.error.is_some() { t.red } else { t.text_muted }).child(form.error.clone().unwrap_or_else(|| hint.to_owned())))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(14.))
+                    .text_color(if form.error.is_some() { t.red } else { t.text_muted })
+                    .child(form.error.clone().unwrap_or_else(|| hint.to_owned())),
+            )
             .child(
                 h_flex()
                     .w_full()
@@ -781,7 +881,11 @@ impl RulesView {
                         this.form = None;
                         cx.notify();
                     })))
-                    .child(crate::kit::Btn::new("rules-form-save", if form.editing.is_some() { "Save" } else { "Add the rule" }).primary().on_click(cx.listener(|this, _, _, cx| this.save(cx)))),
+                    .child(
+                        crate::kit::Btn::new("rules-form-save", if form.editing.is_some() { "Save" } else { "Add the rule" })
+                            .primary()
+                            .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+                    ),
             )
             .into_any_element()
     }
@@ -792,7 +896,15 @@ impl RulesView {
         let usage = dove_agents::native::agent_dir().as_deref().map(rules::usage).unwrap_or_default();
         let ran = this_week(&usage, self.root.as_deref(), rules::now());
         let rows: Vec<AnyElement> = if ran.is_empty() {
-            vec![div().py(px(10.)).px(px(14.)).text_size(px(12.)).text_color(t.text_muted).child("Nothing ran without asking this week.").into_any_element()]
+            vec![
+                div()
+                    .py(px(10.))
+                    .px(px(14.))
+                    .text_size(px(12.))
+                    .text_color(t.text_muted)
+                    .child("Nothing ran without asking this week.")
+                    .into_any_element(),
+            ]
         } else {
             ran.into_iter()
                 .take(40)
@@ -804,7 +916,13 @@ impl RulesView {
                         "tool" => IconName::Plug,
                         _ => IconName::Terminal,
                     };
-                    let ago = crate::tasks::age(UNIX_EPOCH.checked_add(Duration::from_secs(last)).and_then(|at| SystemTime::now().duration_since(at).ok()).unwrap_or_default(), true);
+                    let ago = crate::tasks::age(
+                        UNIX_EPOCH
+                            .checked_add(Duration::from_secs(last))
+                            .and_then(|at| SystemTime::now().duration_since(at).ok())
+                            .unwrap_or_default(),
+                        true,
+                    );
                     h_flex()
                         .w_full()
                         .h(px(32.))
@@ -812,9 +930,17 @@ impl RulesView {
                         .pl(px(14.))
                         .pr(px(12.))
                         .child(Icon::new(icon).size(px(13.)).text_color(t.text_secondary))
-                        .child(div().min_w_0().truncate().font_family(t.mono_font.clone()).text_size(px(11.5)).text_color(t.text).child(what))
+                        .child(
+                            div().min_w_0().truncate().font_family(t.mono_font.clone()).text_size(px(11.5)).text_color(t.text).child(what),
+                        )
                         .child(div().flex_1())
-                        .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(format!("{} · {ago} ago", if times == 1 { "once".to_owned() } else { format!("{times} times") })))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(11.5))
+                                .text_color(t.text_muted)
+                                .child(format!("{} · {ago} ago", if times == 1 { "once".to_owned() } else { format!("{times} times") })),
+                        )
                         .into_any_element()
                 })
                 .collect()
@@ -827,9 +953,17 @@ impl RulesView {
                     .gap(px(7.))
                     .px(px(4.))
                     .child(Icon::new(IconName::RotateCcwClock).size(px(15.)).text_color(t.text_secondary))
-                    .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Ran without asking this week")),
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text)
+                            .child("Ran without asking this week"),
+                    ),
             )
-            .child(v_flex().w_full().rounded(px(10.)).bg(t.veil(0x07)).border_1().border_color(t.veil(0x0f)).overflow_hidden().children(rows))
+            .child(
+                v_flex().w_full().rounded(px(10.)).bg(t.veil(0x07)).border_1().border_color(t.veil(0x0f)).overflow_hidden().children(rows),
+            )
             .into_any_element()
     }
 }
@@ -873,7 +1007,15 @@ mod tests {
     use super::*;
 
     fn rule(effect: Effect, patterns: &[&str], from: Option<&str>, added: u64) -> Rule {
-        Rule { target: Target::Command, effect, patterns: patterns.iter().map(|p| (*p).to_owned()).collect(), from: from.map(Into::into), added, once: false, project: None }
+        Rule {
+            target: Target::Command,
+            effect,
+            patterns: patterns.iter().map(|p| (*p).to_owned()).collect(),
+            from: from.map(Into::into),
+            added,
+            once: false,
+            project: None,
+        }
     }
 
     #[test]
@@ -882,10 +1024,12 @@ mod tests {
         usage.counts.insert("cargo check *".into(), 100);
         usage.counts.insert("cargo clippy *".into(), 12);
         let file = Path::new("x/permissions.json");
-        let fresh = rule_row(file, &rule(Effect::Allow, &["cargo bench -p dove-git *"], Some("gutter debounce"), 1000), "dove", &usage, 1010);
+        let fresh =
+            rule_row(file, &rule(Effect::Allow, &["cargo bench -p dove-git *"], Some("gutter debounce"), 1000), "dove", &usage, 1010);
         assert_eq!(fresh.meta.as_deref(), Some("added just now from gutter debounce"));
         assert!(fresh.fresh);
-        let used = rule_row(file, &rule(Effect::Allow, &["cargo check *", "cargo clippy *"], Some("t"), 10), "All projects", &usage, 100_000);
+        let used =
+            rule_row(file, &rule(Effect::Allow, &["cargo check *", "cargo clippy *"], Some("t"), 10), "All projects", &usage, 100_000);
         assert_eq!(used.meta.as_deref(), Some("used 112 times"));
         assert!(!used.fresh);
         let mine = rule_row(file, &rule(Effect::Allow, &["cargo test *"], None, 10), "dove", &usage, 100_000);
@@ -908,8 +1052,17 @@ mod tests {
 
     #[test]
     fn the_week_counts_each_thing_once_for_this_project() {
-        let ran = |at: u64, what: &str, project: &str| rules::Ran { at, what: what.into(), kind: "command".into(), project: Some(PathBuf::from(project)), pattern: None };
-        let usage = Usage { counts: Default::default(), ran: vec![ran(10, "cargo test", "/a"), ran(20, "cargo test", "/a"), ran(30, "ls", "/b"), ran(40, "cargo fmt", "/a")] };
+        let ran = |at: u64, what: &str, project: &str| rules::Ran {
+            at,
+            what: what.into(),
+            kind: "command".into(),
+            project: Some(PathBuf::from(project)),
+            pattern: None,
+        };
+        let usage = Usage {
+            counts: Default::default(),
+            ran: vec![ran(10, "cargo test", "/a"), ran(20, "cargo test", "/a"), ran(30, "ls", "/b"), ran(40, "cargo fmt", "/a")],
+        };
         let week = this_week(&usage, Some(Path::new("/a")), 100);
         assert_eq!(week, [("cargo fmt".to_owned(), "command".to_owned(), 1, 40), ("cargo test".to_owned(), "command".to_owned(), 2, 20)]);
         // A task on a branch of its own runs in the project's task worktree.

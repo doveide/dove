@@ -138,13 +138,7 @@ fn preview(line: &str, line_no: u32, matches: &[Range<usize>]) -> Hit {
         .filter(|m| m.start >= start && m.start < end)
         .map(|m| ((m.start as isize + shift) as usize)..((m.end.min(end) as isize + shift) as usize))
         .collect();
-    Hit {
-        line: line_no,
-        column,
-        preview: format!("{prefix}{shown}{suffix}"),
-        ranges,
-        matches: matches.len(),
-    }
+    Hit { line: line_no, column, preview: format!("{prefix}{shown}{suffix}"), ranges, matches: matches.len() }
 }
 
 /// Include and exclude globs as typed under Filters: comma separated, each
@@ -202,10 +196,7 @@ impl Scope {
 /// Every file under `root` (relative, `/` separated, sorted), ignored ones
 /// too, without `.git`: the files of a search that includes ignored files.
 pub fn all_files(root: &Path, cancel: &AtomicBool) -> Vec<String> {
-    let walker = ignore::WalkBuilder::new(root)
-        .standard_filters(false)
-        .filter_entry(|entry| entry.file_name() != ".git")
-        .build();
+    let walker = ignore::WalkBuilder::new(root).standard_filters(false).filter_entry(|entry| entry.file_name() != ".git").build();
     let mut files = Vec::new();
     for entry in walker.flatten() {
         if cancel.load(Ordering::Relaxed) {
@@ -271,14 +262,7 @@ const BATCH_EVERY: Duration = Duration::from_millis(80);
 /// calling `report` with what was found as it goes and once at the end
 /// (`done`). Binary and very large files are skipped. Stops early when
 /// `cancel` is set; `report` returning false stops it too.
-pub fn search(
-    root: &Path,
-    files: &[String],
-    scope: &Scope,
-    re: &Regex,
-    cancel: &Arc<AtomicBool>,
-    mut report: impl FnMut(Batch) -> bool,
-) {
+pub fn search(root: &Path, files: &[String], scope: &Scope, re: &Regex, cancel: &Arc<AtomicBool>, mut report: impl FnMut(Batch) -> bool) {
     let wanted: Vec<&String> = files.iter().filter(|file| scope.takes(file)).collect();
     let total = wanted.len();
     let mut found = Vec::new();
@@ -603,7 +587,8 @@ mod tests {
         assert_eq!(lines("bar$"), [2]);
         assert_eq!(lines(r"\s+$"), [1]);
         let hits = find_in_text(text, &re("ba.*", regex));
-        let ranges: Vec<Vec<(usize, usize)>> = hits.iter().map(|hit| hit.ranges.iter().map(|range| (range.start, range.end)).collect()).collect();
+        let ranges: Vec<Vec<(usize, usize)>> =
+            hits.iter().map(|hit| hit.ranges.iter().map(|range| (range.start, range.end)).collect()).collect();
         assert_eq!(ranges, [[(0, 3)], [(0, 3)]]);
         assert_eq!(find_in_text(text, &any_of(&["bar$".to_owned()]).unwrap()).len(), 1);
     }

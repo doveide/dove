@@ -126,7 +126,8 @@ impl Conversation {
     /// The checks that passed, of those that ran.
     pub fn checks_passed(&self) -> (usize, usize) {
         let ran = self.checks.iter().filter(|check| check.state != CheckState::Skipped);
-        let (passed, total) = ran.fold((0, 0), |(passed, total), check| (passed + usize::from(check.state == CheckState::Passed), total + 1));
+        let (passed, total) =
+            ran.fold((0, 0), |(passed, total), check| (passed + usize::from(check.state == CheckState::Passed), total + 1));
         (passed, total)
     }
 
@@ -161,7 +162,8 @@ impl Conversation {
             ([one], _) => needs.push(format!("{one}'s approval")),
             (many, _) => needs.push(format!("approvals from {}", and_list(many))),
         }
-        let failed: Vec<&str> = self.checks.iter().filter(|check| check.state == CheckState::Failed).map(|check| check.name.as_str()).collect();
+        let failed: Vec<&str> =
+            self.checks.iter().filter(|check| check.state == CheckState::Failed).map(|check| check.name.as_str()).collect();
         match failed.as_slice() {
             [] => {}
             [one] => needs.push(format!("a passing {one}")),
@@ -195,7 +197,8 @@ pub fn snippet(hunk: &str, lines: usize) -> Vec<(Option<u32>, String)> {
     for line in hunk.lines() {
         if let Some(header) = line.strip_prefix("@@") {
             // "@@ -41,6 +41,8 @@ fn spawn": the new side starts at 41.
-            next = header.split_whitespace().find_map(|part| part.strip_prefix('+')).and_then(|start| start.split(',').next()?.parse().ok());
+            next =
+                header.split_whitespace().find_map(|part| part.strip_prefix('+')).and_then(|start| start.split(',').next()?.parse().ok());
             continue;
         }
         let Some(number) = next else { continue };
@@ -323,8 +326,12 @@ struct RawFile {
 #[serde(untagged)]
 enum Reviewer {
     /// A person, a bot (Copilot) or a mannequin.
-    User { login: String },
-    Team { name: String },
+    User {
+        login: String,
+    },
+    Team {
+        name: String,
+    },
     /// A kind of reviewer the query reads nothing of.
     Other {},
 }
@@ -445,11 +452,28 @@ pub fn parse(json: &str) -> Result<Conversation, GhError> {
                 resolved: thread.is_resolved,
                 outdated: thread.is_outdated,
                 hunk,
-                comments: thread.comments.nodes.into_iter().map(|comment| Comment { id: comment.id, author: login(comment.author), body: comment.body, created: comment.created_at }).collect(),
+                comments: thread
+                    .comments
+                    .nodes
+                    .into_iter()
+                    .map(|comment| Comment {
+                        id: comment.id,
+                        author: login(comment.author),
+                        body: comment.body,
+                        created: comment.created_at,
+                    })
+                    .collect(),
             }
         })
         .collect();
-    let checks = pr.commits.nodes.into_iter().last().and_then(|node| node.commit.status_check_rollup).map(|rollup| rollup.contexts.nodes.into_iter().filter_map(check).collect()).unwrap_or_default();
+    let checks = pr
+        .commits
+        .nodes
+        .into_iter()
+        .last()
+        .and_then(|node| node.commit.status_check_rollup)
+        .map(|rollup| rollup.contexts.nodes.into_iter().filter_map(check).collect())
+        .unwrap_or_default();
     Ok(Conversation {
         number: pr.number,
         title: pr.title,
@@ -487,7 +511,12 @@ pub fn parse(json: &str) -> Result<Conversation, GhError> {
             .collect(),
         threads,
         checks,
-        files: pr.files.nodes.into_iter().map(|file| PrFile { path: file.path, additions: file.additions, deletions: file.deletions, change: file.change_type }).collect(),
+        files: pr
+            .files
+            .nodes
+            .into_iter()
+            .map(|file| PrFile { path: file.path, additions: file.additions, deletions: file.deletions, change: file.change_type })
+            .collect(),
         changed_files: pr.changed_files,
         additions: pr.additions,
         deletions: pr.deletions,

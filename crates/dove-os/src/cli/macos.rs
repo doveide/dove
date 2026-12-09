@@ -1,8 +1,4 @@
-use std::{
-    io,
-    path::Path,
-    process::Command,
-};
+use std::{io, path::Path, process::Command};
 
 use super::{Installed, unix};
 use crate::{Error, Result};

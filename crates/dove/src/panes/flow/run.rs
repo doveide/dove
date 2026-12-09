@@ -34,9 +34,7 @@ fn command(program: &str, args: &[&str], cwd: Option<&Path>) -> Command {
 
 /// `program args…`'s stdout, or an error with its stderr when it failed.
 pub fn output(program: &str, args: &[&str], cwd: Option<&Path>) -> Result<String> {
-    let out = command(program, args, cwd)
-        .output()
-        .map_err(|err| anyhow!("{program}: {err}"))?;
+    let out = command(program, args, cwd).output().map_err(|err| anyhow!("{program}: {err}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let message = stderr.trim();
@@ -52,9 +50,7 @@ pub fn output(program: &str, args: &[&str], cwd: Option<&Path>) -> Result<String
 /// Like [`output`], for commands that change something: stdout and stderr
 /// together on success (gh prints URLs to either).
 pub fn run_checked(program: &str, args: &[&str], cwd: Option<&Path>) -> Result<String> {
-    let out = command(program, args, cwd)
-        .output()
-        .map_err(|err| anyhow!("{program}: {err}"))?;
+    let out = command(program, args, cwd).output().map_err(|err| anyhow!("{program}: {err}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
@@ -117,7 +113,12 @@ mod tests {
 
     #[test]
     fn git_answers_in_english_whatever_the_systems_language() {
-        let locale = |program: &str| command(program, &[], None).get_envs().find(|(key, _)| *key == "LC_ALL").and_then(|(_, value)| value.map(|value| value.to_owned()));
+        let locale = |program: &str| {
+            command(program, &[], None)
+                .get_envs()
+                .find(|(key, _)| *key == "LC_ALL")
+                .and_then(|(_, value)| value.map(|value| value.to_owned()))
+        };
         assert_eq!(locale("git").as_deref(), Some(std::ffi::OsStr::new("C")));
         assert_eq!(locale("/usr/bin/git").as_deref(), Some(std::ffi::OsStr::new("C")));
         assert_eq!(locale("gh"), None);

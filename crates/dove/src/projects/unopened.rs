@@ -129,7 +129,8 @@ fn project_of(roots: &[PathBuf], cwd: &Path) -> Option<PathBuf> {
 
 /// Read the projects' statuses again in every window.
 fn refresh(cx: &mut App) {
-    let shells: Vec<_> = cx.try_global::<Shells>().map(|shells| shells.0.iter().filter_map(|(_, shell)| shell.upgrade()).collect()).unwrap_or_default();
+    let shells: Vec<_> =
+        cx.try_global::<Shells>().map(|shells| shells.0.iter().filter_map(|(_, shell)| shell.upgrade()).collect()).unwrap_or_default();
     for shell in shells {
         shell.update(cx, |shell, cx| shell.refresh(cx));
     }

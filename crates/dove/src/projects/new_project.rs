@@ -148,7 +148,12 @@ pub fn create(name: &str, parent: &Path, starter: Starter, git: bool) -> Result<
 /// What the dialog asks of the shell.
 pub enum NewProjectEvent {
     /// Make this project (the shell runs [`create`] and opens it).
-    Create { name: String, parent: PathBuf, starter: Starter, git: bool },
+    Create {
+        name: String,
+        parent: PathBuf,
+        starter: Starter,
+        git: bool,
+    },
     Close,
 }
 
@@ -207,7 +212,12 @@ impl NewProjectDialog {
     }
 
     fn pick_parent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Make the project in".into()) });
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Make the project in".into()),
+        });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = paths.await
                 && let Some(parent) = paths.into_iter().next()
@@ -242,21 +252,33 @@ impl Render for NewProjectDialog {
                     .px(px(6.))
                     .rounded(px(9.))
                     .cursor_pointer()
-                    .map(|this| if on { this.bg(with_alpha(t.blue, 0x1a)).border(px(1.5)).border_color(t.blue) } else { this.bg(t.veil(0x08)).border_1().border_color(t.veil(0x14)).hover(|this| this.bg(t.veil(0x0f))) })
+                    .map(|this| {
+                        if on {
+                            this.bg(with_alpha(t.blue, 0x1a)).border(px(1.5)).border_color(t.blue)
+                        } else {
+                            this.bg(t.veil(0x08)).border_1().border_color(t.veil(0x14)).hover(|this| this.bg(t.veil(0x0f)))
+                        }
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.starter = starter;
                         cx.notify();
                     }))
                     .child(
-                        Icon::new(if starter == Starter::Empty { IconName::FileText } else { IconName::Braces })
-                            .size(px(13.))
-                            .text_color(match (starter, on) {
+                        Icon::new(if starter == Starter::Empty { IconName::FileText } else { IconName::Braces }).size(px(13.)).text_color(
+                            match (starter, on) {
                                 (Starter::Empty, _) => t.text_secondary,
                                 (_, true) => t.text,
                                 _ => t.blue,
-                            }),
+                            },
+                        ),
                     )
-                    .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(if on { t.text } else { t.text_secondary }).child(starter.label())),
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(14.))
+                            .text_color(if on { t.text } else { t.text_secondary })
+                            .child(starter.label()),
+                    ),
             )
         });
         ui::card("new-project", 560., &t)
@@ -285,33 +307,39 @@ impl Render for NewProjectDialog {
                                     .flex_col()
                                     .gap(px(6.))
                                     .child(ui::field_label("Name", &t))
-                                    .child(ui::field_frame(focused, self.problem.is_some() && self.tried, &t).child(Input::new(&self.name).appearance(false).px_0().py_0().text_size(px(12.5))))
+                                    .child(
+                                        ui::field_frame(focused, self.problem.is_some() && self.tried, &t)
+                                            .child(Input::new(&self.name).appearance(false).px_0().py_0().text_size(px(12.5))),
+                                    )
                                     .when_some(self.problem.clone().filter(|_| self.tried), |this, problem| {
                                         this.child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.red).child(problem))
                                     }),
                             )
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.))
-                                    .child(ui::field_label("In", &t))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.))
-                                            .child(
-                                                ui::field_frame(false, false, &t)
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .child(Icon::new(IconName::FolderOpen).size(px(14.)).text_color(t.text_muted))
-                                                    .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).child(self.parent.display().to_string())),
-                                            )
-                                            .child(ui::outline_btn("new-project-place", "…", None, &t).on_click(cx.listener(|this, _, window, cx| this.pick_parent(window, cx)))),
-                                    ),
+                                div().flex_1().min_w_0().flex().flex_col().gap(px(6.)).child(ui::field_label("In", &t)).child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            ui::field_frame(false, false, &t)
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(Icon::new(IconName::FolderOpen).size(px(14.)).text_color(t.text_muted))
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(px(12.5))
+                                                        .text_color(t.text)
+                                                        .child(self.parent.display().to_string()),
+                                                ),
+                                        )
+                                        .child(
+                                            ui::outline_btn("new-project-place", "…", None, &t)
+                                                .on_click(cx.listener(|this, _, window, cx| this.pick_parent(window, cx))),
+                                        ),
+                                ),
                             ),
                     )
                     .child(div().flex().flex_col().gap(px(6.)).child(ui::field_label("Start from", &t)).child(starters))
@@ -327,7 +355,13 @@ impl Render for NewProjectDialog {
                                     .flex_col()
                                     .gap(px(2.))
                                     .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child("Start git"))
-                                    .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child("Needed for agents to work on their own branches")),
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .line_height(px(14.))
+                                            .text_color(t.text_muted)
+                                            .child("Needed for agents to work on their own branches"),
+                                    ),
                             )
                             .child(crate::pages::settings::kit::toggle("new-project-git", self.git, &t, {
                                 let this = cx.entity().downgrade();
@@ -343,8 +377,15 @@ impl Render for NewProjectDialog {
             .child(
                 ui::foot(&t)
                     .child(ui::foot_note(if self.busy { "Making it…" } else { self.starter.note() }, &t))
-                    .child(ui::outline_btn("new-project-cancel", "Cancel", None, &t).on_click(cx.listener(|_, _, _, cx| cx.emit(NewProjectEvent::Close))))
-                    .child(ui::blue_btn("new-project-create", "Create", None, &t).when(self.busy, |this| this.opacity(0.5)).on_click(cx.listener(|this, _, _, cx| this.create(cx)))),
+                    .child(
+                        ui::outline_btn("new-project-cancel", "Cancel", None, &t)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(NewProjectEvent::Close))),
+                    )
+                    .child(
+                        ui::blue_btn("new-project-create", "Create", None, &t)
+                            .when(self.busy, |this| this.opacity(0.5))
+                            .on_click(cx.listener(|this, _, _, cx| this.create(cx))),
+                    ),
             )
     }
 }

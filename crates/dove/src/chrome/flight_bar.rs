@@ -105,12 +105,7 @@ impl FlightBar {
     /// A bar showing `chips` in order. Pass an `Rc<[BlockChip]>` kept on the
     /// caller to avoid rebuilding the list each frame.
     pub fn new(chips: impl Into<Rc<[BlockChip]>>) -> Self {
-        Self {
-            chips: chips.into(),
-            agents: None,
-            on_chip: None,
-            on_input: None,
-        }
+        Self { chips: chips.into(), agents: None, on_chip: None, on_input: None }
     }
 
     /// The dock's agent stack, drawn after the chips (before the divider).
@@ -121,10 +116,7 @@ impl FlightBar {
 
     /// Called when a chip is clicked (left: `Primary`, right: `Secondary`),
     /// with the chip's bounds in window coordinates.
-    pub fn on_chip(
-        mut self,
-        handler: impl Fn(EntityId, ChipClick, Bounds<Pixels>, &mut Window, &mut App) + 'static,
-    ) -> Self {
+    pub fn on_chip(mut self, handler: impl Fn(EntityId, ChipClick, Bounds<Pixels>, &mut Window, &mut App) + 'static) -> Self {
         self.on_chip = Some(Rc::new(handler));
         self
     }
@@ -171,10 +163,7 @@ impl BarState {
     }
 
     fn bounds(&self, id: EntityId) -> Option<Bounds<Pixels>> {
-        self.chips
-            .iter()
-            .find(|(chip, _)| *chip == id)
-            .and_then(|(_, slots)| slots.chip.get())
+        self.chips.iter().find(|(chip, _)| *chip == id).and_then(|(_, slots)| slots.chip.get())
     }
 
     fn retain(&mut self, chips: &[BlockChip]) {
@@ -233,11 +222,7 @@ impl RenderOnce for FlightBar {
         let (row_slot, hovered, active_bounds) = {
             let state = state.read(cx);
             let active = self.chips.iter().find(|chip| chip.active).map(|chip| chip.id);
-            (
-                state.row.clone(),
-                state.hovered,
-                active.and_then(|id| state.bounds(id)),
-            )
+            (state.row.clone(), state.hovered, active.and_then(|id| state.bounds(id)))
         };
 
         // The active chip's raised background is one element that springs
@@ -250,19 +235,15 @@ impl RenderOnce for FlightBar {
                 .rounded(px(CHIP_RADIUS))
                 .bg(t.panel_bg)
                 // Design: `0 2 6` at 13%; the theme's shadow ink is 20%.
-                .shadow(vec![
-                    BoxShadow::new(px(0.), px(2.), t.shadow.opacity(0.67)).blur_radius(px(6.)),
-                ])
+                .shadow(vec![BoxShadow::new(px(0.), px(2.), t.shadow.opacity(0.67)).blur_radius(px(6.))])
                 .with_spring(
                     "dove-flight-slider-x",
                     SpringAnimation::new(motion::spring_move()).to(chip.origin.x - row.origin.x),
                     |slider, x| slider.left(x),
                 )
-                .with_spring(
-                    "dove-flight-slider-w",
-                    SpringAnimation::new(motion::spring_move()).to(chip.size.width),
-                    |slider, width| slider.map_element(|slider| slider.w(width)),
-                )
+                .with_spring("dove-flight-slider-w", SpringAnimation::new(motion::spring_move()).to(chip.size.width), |slider, width| {
+                    slider.map_element(|slider| slider.w(width))
+                })
         });
 
         // Nothing before the input (no project open): no divider either.
@@ -275,12 +256,7 @@ impl RenderOnce for FlightBar {
             .children(self.chips.iter().map(|chip| {
                 render_chip(
                     chip,
-                    ChipContext {
-                        t: &t,
-                        state: &state,
-                        hovered: hovered == Some(chip.id),
-                        on_chip: self.on_chip.as_ref(),
-                    },
+                    ChipContext { t: &t, state: &state, hovered: hovered == Some(chip.id), on_chip: self.on_chip.as_ref() },
                     cx,
                 )
             }))
@@ -290,14 +266,7 @@ impl RenderOnce for FlightBar {
 
         let muted = t.text_muted;
         let field = div().flex_1().min_w_0().h_full().flex().items_center().child(
-            div()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .text_size(px(14.))
-                .text_color(muted)
-                .child(PLACEHOLDER),
+            div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(14.)).text_color(muted).child(PLACEHOLDER),
         );
 
         // The design lays the icon, text and key chips out in the bar's own
@@ -313,12 +282,7 @@ impl RenderOnce for FlightBar {
             .child(div().flex_none().w(px(4.)))
             .child(field)
             .child(
-                h_flex()
-                    .flex_none()
-                    .pl(px(4.))
-                    .gap(px(4.))
-                    .child(key_chip(crate::actions::secondary_name!(), &t))
-                    .child(key_chip("K", &t)),
+                h_flex().flex_none().pl(px(4.)).gap(px(4.)).child(key_chip(crate::actions::secondary_name!(), &t)).child(key_chip("K", &t)),
             )
             .child(div().flex_none().w(px(2.)))
             .cursor_text()
@@ -339,8 +303,7 @@ impl RenderOnce for FlightBar {
             .child(chips)
             .children(self.agents)
             .when(!lone_input, |bar| {
-                bar.child(div().flex_none().w(px(1.)).h(px(24.)).bg(t.border_strong))
-                    .child(div().flex_none().w(px(6.)))
+                bar.child(div().flex_none().w(px(1.)).h(px(24.)).bg(t.border_strong)).child(div().flex_none().w(px(6.)))
             })
             .child(input_area)
     }
@@ -360,28 +323,19 @@ fn render_chip(chip: &BlockChip, ctx: ChipContext, cx: &mut App) -> AnyElement {
     let ChipSlots { chip: slot, label: label_slot } = ctx.state.update(cx, |state, _| state.slot(id));
     let size = px(ICON_SIZE);
     let icon = match &chip.icon {
-        ChipIcon::Lucide(name) => Icon::new(*name)
-            .text_color(if chip.live { t.accent } else { t.text_secondary })
-            .flex_none()
-            .size(size)
-            .into_any_element(),
+        ChipIcon::Lucide(name) => {
+            Icon::new(*name).text_color(if chip.live { t.accent } else { t.text_secondary }).flex_none().size(size).into_any_element()
+        }
     };
     // One clay dot per running worker, a waiting one faded; each fades in
     // when its worker starts and eases between the two.
     let accent = t.accent;
     let dots = chip.workers.iter().take(MAX_WORKER_DOTS).enumerate().map(move |(ix, &working)| {
-        div()
-            .flex_none()
-            .ml(px(LABEL_GAP))
-            .size(px(WORKER_DOT))
-            .rounded_full()
-            .with_spring(
-                ElementId::NamedInteger("dove-flight-chip-worker".into(), id.as_u64().wrapping_mul(64).wrapping_add(ix as u64)),
-                SpringAnimation::new(motion::spring_move())
-                    .to(if working { 1f32 } else { WAITING_DOT })
-                    .from(0f32),
-                move |dot, p| dot.bg(accent.opacity(p.clamp(0., 1.))),
-            )
+        div().flex_none().ml(px(LABEL_GAP)).size(px(WORKER_DOT)).rounded_full().with_spring(
+            ElementId::NamedInteger("dove-flight-chip-worker".into(), id.as_u64().wrapping_mul(64).wrapping_add(ix as u64)),
+            SpringAnimation::new(motion::spring_move()).to(if working { 1f32 } else { WAITING_DOT }).from(0f32),
+            move |dot, p| dot.bg(accent.opacity(p.clamp(0., 1.))),
+        )
     });
     let more_workers = chip.workers.len().saturating_sub(MAX_WORKER_DOTS);
     let more_workers = (more_workers > 0).then(|| {
@@ -423,19 +377,11 @@ fn render_chip(chip: &BlockChip, ctx: ChipContext, cx: &mut App) -> AnyElement {
                 )
                 .child(bounds_probe(label_slot)),
         )
-        .with_spring(
-            ("dove-flight-chip-label", id),
-            SpringAnimation::new(motion::spring_move()).to(shown_target),
-            move |label, shown| {
-                let shown = shown.clamp(0., 1.);
-                let label = label.opacity(shown * shown);
-                if shown >= 1. {
-                    label
-                } else {
-                    label.w(natural.map_or(px(0.), |width| width * shown))
-                }
-            },
-        );
+        .with_spring(("dove-flight-chip-label", id), SpringAnimation::new(motion::spring_move()).to(shown_target), move |label, shown| {
+            let shown = shown.clamp(0., 1.);
+            let label = label.opacity(shown * shown);
+            if shown >= 1. { label } else { label.w(natural.map_or(px(0.), |width| width * shown)) }
+        });
     // The right padding grows with the label (the design's 12 with a label,
     // 8 without, each less the 1px stroke), on the same spring.
     let pad_spring = SpringAnimation::new(motion::spring_move()).to(shown_target);
@@ -532,14 +478,10 @@ fn render_chip(chip: &BlockChip, ctx: ChipContext, cx: &mut App) -> AnyElement {
     let hover_bg = t.hover_bg;
     let hover = if ctx.hovered && !chip.active { 1f32 } else { 0f32 };
     chip_el
-        .with_spring(
-            ("dove-flight-chip-hover", id),
-            SpringAnimation::new(motion::spring_move()).to(hover),
-            move |el, amount| el.bg(hover_bg.opacity(amount.clamp(0., 1.))),
-        )
-        .with_spring(("dove-flight-chip-pad", id), pad_spring, move |el, shown| {
-            el.map_element(|el| el.pr(pad(shown)))
+        .with_spring(("dove-flight-chip-hover", id), SpringAnimation::new(motion::spring_move()).to(hover), move |el, amount| {
+            el.bg(hover_bg.opacity(amount.clamp(0., 1.)))
         })
+        .with_spring(("dove-flight-chip-pad", id), pad_spring, move |el, shown| el.map_element(|el| el.pr(pad(shown))))
         .into_any_element()
 }
 
@@ -578,10 +520,7 @@ pub(crate) fn bounds_probe(slot: Rc<Cell<Option<Bounds<Pixels>>>>) -> impl IntoE
 }
 
 /// [`bounds_probe`] that also calls `changed` with the new bounds.
-fn probe(
-    slot: BoundsSlot,
-    changed: impl FnOnce(Bounds<Pixels>, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+fn probe(slot: BoundsSlot, changed: impl FnOnce(Bounds<Pixels>, &mut Window, &mut App) + 'static) -> impl IntoElement {
     canvas(
         move |bounds, window, cx| {
             if slot.get() != Some(bounds) {
@@ -600,12 +539,8 @@ fn probe(
 
 /// `count` as a badge label without allocating per frame: `0`–`99`, then `99+`.
 fn count_label(count: usize) -> SharedString {
-    static LABELS: LazyLock<Vec<SharedString>> =
-        LazyLock::new(|| (0..100).map(|n| SharedString::from(n.to_string())).collect());
-    LABELS
-        .get(count)
-        .cloned()
-        .unwrap_or_else(|| SharedString::new_static("99+"))
+    static LABELS: LazyLock<Vec<SharedString>> = LazyLock::new(|| (0..100).map(|n| SharedString::from(n.to_string())).collect());
+    LABELS.get(count).cloned().unwrap_or_else(|| SharedString::new_static("99+"))
 }
 
 #[cfg(test)]

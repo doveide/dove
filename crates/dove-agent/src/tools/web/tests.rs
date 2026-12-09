@@ -107,7 +107,10 @@ fn search_renders_the_answer_its_sources_and_reports_usage() {
     );
     assert_eq!(output.details.usage.as_ref().map(|usage| usage.input), Some(9000));
     let Some(ToolCard::Web(WebCard::Search { query, answer, sources, model, .. })) = &output.details.card else { panic!("no card") };
-    assert_eq!((query.as_str(), answer.as_str(), model.as_str()), ("latest rust", "Rust 1.99.1 is the latest stable[1].", "claude-haiku-5-5"));
+    assert_eq!(
+        (query.as_str(), answer.as_str(), model.as_str()),
+        ("latest rust", "Rust 1.99.1 is the latest stable[1].", "claude-haiku-5-5")
+    );
     let urls: Vec<&str> = sources.iter().map(|source| source.url.as_str()).collect();
     assert_eq!(urls, ["https://github.com/rust-lang/rust/releases", "https://users.rust-lang.org/"]);
 }

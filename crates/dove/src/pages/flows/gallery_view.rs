@@ -65,7 +65,14 @@ pub(crate) struct GalleryState {
 impl GalleryState {
     pub fn new(window: &mut Window, cx: &mut Context<FlowsPage>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search templates"));
-        Self { search, query: SharedString::default(), category: 0, community_shown: false, chosen: Chosen::Dove(GALLERY[0].id), community: Community::NotRead }
+        Self {
+            search,
+            query: SharedString::default(),
+            category: 0,
+            community_shown: false,
+            chosen: Chosen::Dove(GALLERY[0].id),
+            community: Community::NotRead,
+        }
     }
 
     pub fn subscriptions(&self, _: &mut Window, cx: &mut Context<FlowsPage>) -> Vec<Subscription> {
@@ -158,7 +165,8 @@ impl FlowsPage {
         }
         self.gallery.community = Community::Reading;
         let read = cx.background_executor().spawn(async move {
-            add::fetch_text(&format!("{}/search/repositories?q=topic:dove-flow&sort=stars&per_page=30", add::github_api())).and_then(|json| parse_repos(&json))
+            add::fetch_text(&format!("{}/search/repositories?q=topic:dove-flow&sort=stars&per_page=30", add::github_api()))
+                .and_then(|json| parse_repos(&json))
         });
         cx.spawn(async move |this, cx| {
             let result = read.await;
@@ -182,17 +190,19 @@ impl FlowsPage {
                     // Your own unsaved copy in the editor.
                     let Some(workspace) = super::workspace(cx) else { return };
                     let name = flow.name.clone();
-                    window.defer(cx, move |window, cx| workspace.update(cx, |workspace, cx| workspace.open_unsaved_flow(flow, Some(name), window, cx)));
+                    window.defer(cx, move |window, cx| {
+                        workspace.update(cx, |workspace, cx| workspace.open_unsaved_flow(flow, Some(name), window, cx))
+                    });
                 } else {
                     self.create(flow, window, cx);
                     self.go(Route::List, cx);
                 }
-            },
+            }
             Chosen::Community(ix) => {
                 let Community::Read(repos) = &self.gallery.community else { return };
                 let Some(repo) = repos.get(ix) else { return };
                 add::open(Some(format!("https://github.com/{}", repo.full_name)), window, cx);
-            },
+            }
         }
     }
 
@@ -238,15 +248,23 @@ impl FlowsPage {
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .child(segmented("template-filter", options.enumerate().map(|(ix, label)| (label.to_owned(), ix == state.category)).collect(), cx.listener(|this, ix: &usize, _, cx| {
-                        this.gallery.category = *ix;
-                        this.gallery.community_shown = false;
-                        cx.notify();
-                    }), &t))
+                    .child(segmented(
+                        "template-filter",
+                        options.enumerate().map(|(ix, label)| (label.to_owned(), ix == state.category)).collect(),
+                        cx.listener(|this, ix: &usize, _, cx| {
+                            this.gallery.category = *ix;
+                            this.gallery.community_shown = false;
+                            cx.notify();
+                        }),
+                        &t,
+                    ))
                     .child(div().flex_1())
                     .child(segmented(
                         "template-source",
-                        vec![(format!("From Dove {}", GALLERY.len()), !state.community_shown), ("Community".to_owned(), state.community_shown)],
+                        vec![
+                            (format!("From Dove {}", GALLERY.len()), !state.community_shown),
+                            ("Community".to_owned(), state.community_shown),
+                        ],
                         cx.listener(|this, ix: &usize, _, cx| {
                             this.gallery.community_shown = *ix == 1;
                             if this.gallery.community_shown {
@@ -331,7 +349,9 @@ impl FlowsPage {
                             .child(Icon::new(icon).size(px(15.)).text_color(hue.color(&t)))
                             .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(entry.name)),
                     )
-                    .child(div().h(px(34.)).line_clamp(2).text_size(px(12.)).line_height(px(17.)).text_color(t.text_muted).child(entry.blurb)),
+                    .child(
+                        div().h(px(34.)).line_clamp(2).text_size(px(12.)).line_height(px(17.)).text_color(t.text_muted).child(entry.blurb),
+                    ),
             )
             .child(div().flex_1())
             .child(div().px(px(4.)).text_size(px(11.5)).text_color(t.text_muted).child(meta(&flow)))
@@ -358,19 +378,31 @@ impl FlowsPage {
             .border_1()
             .border_color(with_alpha(t.yellow, 0x40))
             .child(Icon::new(IconName::ShieldCheck).size(px(15.)).text_color(t.yellow))
-            .child(div().text_size(px(12.)).text_color(t.text_secondary).child("Made by other people, not by Dove. You'll see what each one runs before it's added."));
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(t.text_secondary)
+                    .child("Made by other people, not by Dove. You'll see what each one runs before it's added."),
+            );
         let body = match &self.gallery.community {
-            Community::NotRead | Community::Reading => div().text_size(px(12.5)).text_color(t.text_muted).child("Reading github.com/topics/dove-flow…").into_any_element(),
+            Community::NotRead | Community::Reading => {
+                div().text_size(px(12.5)).text_color(t.text_muted).child("Reading github.com/topics/dove-flow…").into_any_element()
+            }
             Community::Failed(error) => div()
                 .flex()
                 .items_center()
                 .gap(px(10.))
                 .child(div().text_size(px(12.5)).text_color(t.text_muted).child(format!("GitHub didn't answer: {error}")))
-                .child(button("community-retry", "Try again", Look::Outline, &t).on_click(cx.listener(|this, _, _, cx| this.read_community(cx))))
+                .child(
+                    button("community-retry", "Try again", Look::Outline, &t)
+                        .on_click(cx.listener(|this, _, _, cx| this.read_community(cx))),
+                )
                 .into_any_element(),
-            Community::Read(repos) if repos.is_empty() => {
-                div().text_size(px(12.5)).text_color(t.text_muted).child("Nobody has shared a flow with the dove-flow topic yet.").into_any_element()
-            },
+            Community::Read(repos) if repos.is_empty() => div()
+                .text_size(px(12.5))
+                .text_color(t.text_muted)
+                .child("Nobody has shared a flow with the dove-flow topic yet.")
+                .into_any_element(),
             Community::Read(repos) => div()
                 .flex()
                 .flex_col()
@@ -404,7 +436,13 @@ impl FlowsPage {
                                         .flex()
                                         .items_center()
                                         .gap(px(8.))
-                                        .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(repo.name.clone()))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.text)
+                                                .child(repo.name.clone()),
+                                        )
                                         .child(div().text_size(px(11.5)).text_color(t.text_muted).child(format!("by {}", repo.owner))),
                                 )
                                 .child(div().truncate().text_size(px(11.5)).text_color(t.text_muted).child(repo.description.clone())),
@@ -418,10 +456,12 @@ impl FlowsPage {
                                 .child(Icon::new(IconName::StarFill).size(px(14.)).text_color(t.text_muted))
                                 .child(div().text_size(px(11.5)).text_color(t.text_muted).child(stars(repo.stars))),
                         )
-                        .child(button(("community-preview", ix), "Preview", Look::Outline, &t).on_click(cx.listener(move |this, _, window, cx| {
-                            this.gallery.chosen = Chosen::Community(ix);
-                            this.use_template(false, window, cx);
-                        })))
+                        .child(button(("community-preview", ix), "Preview", Look::Outline, &t).on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.gallery.chosen = Chosen::Community(ix);
+                                this.use_template(false, window, cx);
+                            },
+                        )))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.gallery.chosen = Chosen::Community(ix);
                             cx.notify();
@@ -433,7 +473,12 @@ impl FlowsPage {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(div().flex().child(div().flex_1()).child(div().text_size(px(11.5)).text_color(t.text_muted).child("from github.com/topics/dove-flow")))
+            .child(
+                div()
+                    .flex()
+                    .child(div().flex_1())
+                    .child(div().text_size(px(11.5)).text_color(t.text_muted).child("from github.com/topics/dove-flow")),
+            )
             .child(banner)
             .child(body)
             .into_any_element()
@@ -502,7 +547,13 @@ impl FlowsPage {
                             .gap(px(10.))
                             .py(px(14.))
                             .px(px(16.))
-                            .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.text_secondary).child("How it works"))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.text_secondary)
+                                    .child("How it works"),
+                            )
                             .child(div().flex().flex_col().gap(px(8.)).children(entry.steps.iter().enumerate().map(|(ix, step)| {
                                 div()
                                     .flex()
@@ -522,7 +573,15 @@ impl FlowsPage {
                                             .text_color(t.text_secondary)
                                             .child((ix + 1).to_string()),
                                     )
-                                    .child(div().flex_1().min_w_0().text_size(px(12.5)).line_height(px(18.)).text_color(t.text_secondary).child(*step))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(12.5))
+                                            .line_height(px(18.))
+                                            .text_color(t.text_secondary)
+                                            .child(*step),
+                                    )
                             }))),
                     )
                     .child(
@@ -534,9 +593,17 @@ impl FlowsPage {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.text_secondary).child("Uses your models"))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.text_secondary)
+                                            .child("Uses your models"),
+                                    )
                                     .child(div().flex_1())
-                                    .when(roles_only, |this| this.child(div().text_size(px(11.)).text_color(t.text_muted).child("from Who does what"))),
+                                    .when(roles_only, |this| {
+                                        this.child(div().text_size(px(11.)).text_color(t.text_muted).child("from Who does what"))
+                                    }),
                             )
                             .children(models.into_iter().map(|(role, model, kind)| {
                                 let resolved = self.models.resolve(&model).map(|id| id.to_string()).unwrap_or_default();
@@ -559,9 +626,14 @@ impl FlowsPage {
                             .py(px(12.))
                             .px(px(16.))
                             .child(Icon::new(IconName::Wallet).size(px(15.)).text_color(t.text_muted))
-                            .child(div().text_size(px(12.)).text_color(t.text_secondary).child(data::range(crate::flow_editor::models::run_cost(&flow)))),
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(t.text_secondary)
+                                    .child(data::range(crate::flow_editor::models::run_cost(&flow))),
+                            ),
                     );
-            },
+            }
             Chosen::Community(ix) => {
                 let repo = match &self.gallery.community {
                     Community::Read(repos) => repos.get(ix).cloned(),
@@ -575,20 +647,25 @@ impl FlowsPage {
                             .px(px(16.))
                             .pb(px(14.))
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(tile(IconName::Github, data::Hue::Grey, 26., 8., &t))
-                                    .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(repo.name.clone())),
+                                div().flex().items_center().gap(px(8.)).child(tile(IconName::Github, data::Hue::Grey, 26., 8., &t)).child(
+                                    div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(repo.name.clone()),
+                                ),
                             )
-                            .child(div().text_size(px(12.)).text_color(t.text_muted).child(format!("{} · {} stars", repo.owner, stars(repo.stars))))
-                            .child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text_secondary).child(repo.description.clone())),
+                            .child(div().text_size(px(12.)).text_color(t.text_muted).child(format!(
+                                "{} · {} stars",
+                                repo.owner,
+                                stars(repo.stars)
+                            )))
+                            .child(
+                                div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text_secondary).child(repo.description.clone()),
+                            ),
                     );
                 } else {
-                    body = body.child(div().pt(px(16.)).px(px(16.)).text_size(px(12.5)).text_color(t.text_muted).child("Pick one to see what it does."));
+                    body = body.child(
+                        div().pt(px(16.)).px(px(16.)).text_size(px(12.5)).text_color(t.text_muted).child("Pick one to see what it does."),
+                    );
                 }
-            },
+            }
         }
         let community = matches!(self.gallery.chosen, Chosen::Community(_));
         // Nothing picked (the community list is empty or still loading): nothing to use.
@@ -606,17 +683,22 @@ impl FlowsPage {
             .pb(px(14.))
             .border_t_1()
             .border_color(t.veil(0x12))
-            .child(div().flex().child(
-                button("template-use", if community { "Look at it before adding" } else { "Use this template" }, Look::Blue, &t)
-                    .on_click(cx.listener(|this, _, window, cx| this.use_template(false, window, cx))),
-            ))
+            .child(
+                div().flex().child(
+                    button("template-use", if community { "Look at it before adding" } else { "Use this template" }, Look::Blue, &t)
+                        .on_click(cx.listener(|this, _, window, cx| this.use_template(false, window, cx))),
+                ),
+            )
             .when(!community, |this| {
                 this.child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(button("template-change", "Change it first", Look::Outline, &t).on_click(cx.listener(|this, _, window, cx| this.use_template(true, window, cx))))
+                        .child(
+                            button("template-change", "Change it first", Look::Outline, &t)
+                                .on_click(cx.listener(|this, _, window, cx| this.use_template(true, window, cx))),
+                        )
                         .child(div().flex_1())
                         .child(div().text_size(px(11.5)).text_color(t.text_muted).child("Makes your own copy")),
                 )
@@ -634,7 +716,12 @@ impl FlowsPage {
 }
 
 /// A row of options, one on: the gallery's filters.
-fn segmented(id: &'static str, options: Vec<(String, bool)>, on_pick: impl Fn(&usize, &mut Window, &mut App) + 'static, t: &Tokens) -> AnyElement {
+fn segmented(
+    id: &'static str,
+    options: Vec<(String, bool)>,
+    on_pick: impl Fn(&usize, &mut Window, &mut App) + 'static,
+    t: &Tokens,
+) -> AnyElement {
     let on_pick = std::rc::Rc::new(on_pick);
     div()
         .flex()

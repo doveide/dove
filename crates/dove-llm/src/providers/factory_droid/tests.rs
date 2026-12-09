@@ -14,8 +14,13 @@ use crate::{
 
 /// A stored Factory login as the store resolves it.
 fn resolved(org: &str, region: Option<&str>) -> ResolvedAuth {
-    let mut credentials =
-        OAuthCredentials { access: "wos-token".into(), refresh: "r".into(), expires: i64::MAX, org_id: Some(org.into()), ..Default::default() };
+    let mut credentials = OAuthCredentials {
+        access: "wos-token".into(),
+        refresh: "r".into(),
+        expires: i64::MAX,
+        org_id: Some(org.into()),
+        ..Default::default()
+    };
     if let Some(region) = region {
         credentials.extra.insert("region".into(), json!(region));
     }
@@ -147,7 +152,10 @@ fn responses_route_streams_a_function_call() {
     assert_eq!(request.body["model"], "gpt-5.5");
     assert_eq!(request.body["tools"][0]["strict"], false, "native declares tools non-strict");
     assert_eq!(request.body["reasoning"]["effort"], "medium");
-    assert!(request.body["instructions"].as_str().unwrap_or_default().contains(DROID_IDENTITY) || request.body.to_string().contains(DROID_IDENTITY));
+    assert!(
+        request.body["instructions"].as_str().unwrap_or_default().contains(DROID_IDENTITY)
+            || request.body.to_string().contains(DROID_IDENTITY)
+    );
 }
 
 #[test]
@@ -195,7 +203,10 @@ fn generate_route_speaks_native_gemini() {
     assert_eq!(request.header("x-provider-routing-source"), Some("session_lock"), "google routes lock the session");
     assert_eq!(request.body["model"], "gemini-3.5-flash");
     let generation = &request.body["generationConfig"];
-    assert_eq!((generation["temperature"].as_f64(), generation["topP"].as_f64(), generation["topK"].as_i64()), (Some(1.0), Some(0.95), Some(64)));
+    assert_eq!(
+        (generation["temperature"].as_f64(), generation["topP"].as_f64(), generation["topK"].as_i64()),
+        (Some(1.0), Some(0.95), Some(64))
+    );
     assert_eq!(generation["thinkingConfig"], json!({ "includeThoughts": true, "thinkingLevel": "LOW" }));
     assert!(request.body["systemInstruction"].to_string().contains(DROID_IDENTITY));
     assert_eq!(request.body["tools"][0]["functionDeclarations"][0]["name"], "read");
@@ -243,7 +254,8 @@ fn missing_login_and_region_rejections_explain_themselves() {
 
 #[test]
 fn earlier_replies_replay_on_the_route_wire_and_lock_the_session() {
-    let (base, requests) = serve(vec![sse("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")]);
+    let (base, requests) =
+        serve(vec![sse("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")]);
     let model = row("kimi-k3", &base);
     let first = crate::types::AssistantMessage {
         content: vec![Content::Text { text: "earlier".into(), text_signature: None }],

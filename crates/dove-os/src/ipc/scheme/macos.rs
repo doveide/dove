@@ -24,7 +24,7 @@ pub fn deliver(url: &str) -> bool {
         (Some((scheme, urls)), Some(of)) if scheme.eq_ignore_ascii_case(of) => {
             urls.push_back(url.to_owned());
             true
-        },
+        }
         _ => false,
     }
 }

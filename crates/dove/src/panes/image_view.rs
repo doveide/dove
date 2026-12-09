@@ -53,9 +53,7 @@ const FIT_MARGIN: f32 = 16.;
 const MIN_SCALE: f32 = 0.02;
 const MAX_SCALE: f32 = 32.;
 /// The zooms Ctrl+= and Ctrl+- step through.
-const STEPS: [f32; 22] = [
-    0.02, 0.03, 0.05, 0.08, 0.1, 0.125, 0.17, 0.25, 0.33, 0.5, 0.67, 1., 1.5, 2., 3., 4., 6., 8., 12., 16., 24., 32.,
-];
+const STEPS: [f32; 22] = [0.02, 0.03, 0.05, 0.08, 0.1, 0.125, 0.17, 0.25, 0.33, 0.5, 0.67, 1., 1.5, 2., 3., 4., 6., 8., 12., 16., 24., 32.];
 /// A checkerboard square, and the squares a checkerboard tile holds per side.
 const CHECKER_CELL: f32 = 8.;
 const CHECKER_CELLS: u32 = 16;
@@ -293,11 +291,7 @@ impl Picture {
     /// screen pixel (an SVG: its own size).
     fn natural(&self, scale_factor: f32) -> Size<f32> {
         let (width, height) = (self.size.0 as f32, self.size.1 as f32);
-        if self.svg.is_some() {
-            size(width, height)
-        } else {
-            size(width / scale_factor, height / scale_factor)
-        }
+        if self.svg.is_some() { size(width, height) } else { size(width / scale_factor, height / scale_factor) }
     }
 }
 
@@ -587,10 +581,7 @@ impl ImageView {
         let source = self.source.clone();
         let renderer = cx.svg_renderer();
         self.reading = Some(cx.spawn(async move |this, cx| {
-            let read = cx
-                .background_executor()
-                .spawn(async move { read_picture(&path, named, source, renderer) })
-                .await;
+            let read = cx.background_executor().spawn(async move { read_picture(&path, named, source, renderer) }).await;
             let _ = this.update(cx, |this, cx| this.finish_read(read, cx));
         }));
     }
@@ -807,12 +798,12 @@ impl ImageView {
         let height = (width * natural.height / natural.width).round().max(1.);
         let renderer = cx.svg_renderer();
         let task = cx.spawn(async move |this, cx| {
-            let raster = cx
-                .background_executor()
-                .spawn(async move {
-                    renderer.render_parsed(&svg, SvgSize::Size(size(DevicePixels(width as i32), DevicePixels(height as i32))))
-                })
-                .await;
+            let raster =
+                cx.background_executor()
+                    .spawn(async move {
+                        renderer.render_parsed(&svg, SvgSize::Size(size(DevicePixels(width as i32), DevicePixels(height as i32))))
+                    })
+                    .await;
             let _ = this.update(cx, |this, cx| {
                 this.rastering = None;
                 let (Ok(raster), Some(picture)) = (raster, this.picture.as_mut()) else { return };

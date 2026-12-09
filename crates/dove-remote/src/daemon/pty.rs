@@ -92,12 +92,8 @@ pub(crate) struct Session {
 
 impl Session {
     pub(crate) fn spawn(id: u64, spec: &SpawnSpec) -> anyhow::Result<Arc<Session>> {
-        let pair = native_pty_system().openpty(PtySize {
-            rows: spec.rows.max(1),
-            cols: spec.cols.max(1),
-            pixel_width: 0,
-            pixel_height: 0,
-        })?;
+        let pair =
+            native_pty_system().openpty(PtySize { rows: spec.rows.max(1), cols: spec.cols.max(1), pixel_width: 0, pixel_height: 0 })?;
         let mut cmd = CommandBuilder::new(&spec.program);
         cmd.args(&spec.args);
         if let Some(cwd) = &spec.cwd {
@@ -139,9 +135,7 @@ impl Session {
                 killer: Mutex::new(killer),
             });
             let for_reader = session.clone();
-            thread::Builder::new()
-                .name(format!("dove-daemon-pty-{id}"))
-                .spawn(move || for_reader.read_output(reader))?;
+            thread::Builder::new().name(format!("dove-daemon-pty-{id}")).spawn(move || for_reader.read_output(reader))?;
             anyhow::Ok(session)
         })();
         let session = match started {
@@ -152,10 +146,7 @@ impl Session {
             }
         };
         let for_waiter = session.clone();
-        if let Err(err) = thread::Builder::new()
-            .name(format!("dove-daemon-wait-{id}"))
-            .spawn(move || for_waiter.wait_child(child))
-        {
+        if let Err(err) = thread::Builder::new().name(format!("dove-daemon-wait-{id}")).spawn(move || for_waiter.wait_child(child)) {
             session.kill();
             return Err(err.into());
         }
@@ -261,10 +252,7 @@ impl Session {
         }
         let sent = (|| {
             let mut stream = &slot.stream;
-            write_control(
-                &mut stream,
-                &ServerMsg::Attached { info: Box::new(info), offline_ms, replay_len: replay.len() as u64 },
-            )?;
+            write_control(&mut stream, &ServerMsg::Attached { info: Box::new(info), offline_ms, replay_len: replay.len() as u64 })?;
             if !replay.is_empty() {
                 write_data(&mut stream, &replay)?;
             }
@@ -305,9 +293,9 @@ impl Session {
     /// A no-op once the child has exited.
     pub(crate) fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
         match lock(&self.master).as_ref() {
-            Some(master) => master
-                .resize(PtySize { rows: rows.max(1), cols: cols.max(1), pixel_width: 0, pixel_height: 0 })
-                .map_err(io::Error::other),
+            Some(master) => {
+                master.resize(PtySize { rows: rows.max(1), cols: cols.max(1), pixel_width: 0, pixel_height: 0 }).map_err(io::Error::other)
+            }
             None => Ok(()),
         }
     }

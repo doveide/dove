@@ -99,7 +99,15 @@ pub fn tree_rows(files: &[TreeFile<'_>], collapsed: &HashSet<String>, filter: &s
 
 /// Add the rows of `listed`, whose paths all start with `prefix`
 /// (`skip` bytes), at `depth`.
-fn build(files: &[TreeFile<'_>], listed: &[(usize, &str)], skip: usize, prefix: &str, depth: usize, collapsed: Option<&HashSet<String>>, rows: &mut Vec<TreeRow>) {
+fn build(
+    files: &[TreeFile<'_>],
+    listed: &[(usize, &str)],
+    skip: usize,
+    prefix: &str,
+    depth: usize,
+    collapsed: Option<&HashSet<String>>,
+    rows: &mut Vec<TreeRow>,
+) {
     let mut at = 0;
     while at < listed.len() {
         let (place, path) = listed[at];
@@ -189,7 +197,9 @@ mod tests {
     fn drawn(rows: &[TreeRow]) -> Vec<String> {
         rows.iter()
             .map(|row| match row {
-                TreeRow::Folder { depth, label, collapsed, files, .. } => format!("{}{label}/{} ({files})", "  ".repeat(*depth), if *collapsed { "+" } else { "" }),
+                TreeRow::Folder { depth, label, collapsed, files, .. } => {
+                    format!("{}{label}/{} ({files})", "  ".repeat(*depth), if *collapsed { "+" } else { "" })
+                }
                 TreeRow::File { depth, place, name, from } => match from {
                     Some(from) => format!("{}{name} <- {from} #{place}", "  ".repeat(*depth)),
                     None => format!("{}{name} #{place}", "  ".repeat(*depth)),
@@ -249,7 +259,13 @@ mod tests {
         let rows = tree_rows(&list, &HashSet::new(), "");
         assert_eq!(
             drawn(&rows),
-            ["crates/dove-git/src/ (1)", "  settle.rs <- debounce.rs #0", "docs/ (1)", "  guide.md <- README.md #1", "notes.md <- notes.txt #2"]
+            [
+                "crates/dove-git/src/ (1)",
+                "  settle.rs <- debounce.rs #0",
+                "docs/ (1)",
+                "  guide.md <- README.md #1",
+                "notes.md <- notes.txt #2"
+            ]
         );
         // The filter finds a file by its old name too.
         assert_eq!(drawn(&tree_rows(&list, &HashSet::new(), "debounce")), ["crates/dove-git/src/ (1)", "  settle.rs <- debounce.rs #0"]);
@@ -260,7 +276,10 @@ mod tests {
         let collapsed: HashSet<String> = ["crates/dove-git".to_string()].into();
         let list = files(&CHANGE);
         let rows = tree_rows(&list, &collapsed, "");
-        assert_eq!(drawn(&rows), ["crates/ (4)", "  dove/src/ (1)", "    settings.rs #0", "  dove-git/+ (3)", "docs/ (1)", "  settings.md #4"]);
+        assert_eq!(
+            drawn(&rows),
+            ["crates/ (4)", "  dove/src/ (1)", "    settings.rs #0", "  dove-git/+ (3)", "docs/ (1)", "  settings.md #4"]
+        );
         // Every word of the filter has to be in the path, in any case; what
         // was collapsed is open while filtering.
         let rows = tree_rows(&list, &collapsed, "GUTTER git");
@@ -293,7 +312,9 @@ mod tests {
         let collapsed: HashSet<String> = ["crates/dove-git".to_string()].into();
         let list = files(&CHANGE);
         let open = tree_rows(&list, &HashSet::new(), "");
-        let marks = |rows: &[TreeRow], top: Option<usize>, on_screen: Range<usize>| rows.iter().map(|row| shown(row, top, &on_screen)).collect::<Vec<_>>();
+        let marks = |rows: &[TreeRow], top: Option<usize>, on_screen: Range<usize>| {
+            rows.iter().map(|row| shown(row, top, &on_screen)).collect::<Vec<_>>()
+        };
         use Shown::{No, OnScreen, Top};
         // The file at the top and the one after it on screen.
         assert_eq!(marks(&open, Some(1), 1..3), [No, No, No, No, No, Top, OnScreen, No, No, No, No]);

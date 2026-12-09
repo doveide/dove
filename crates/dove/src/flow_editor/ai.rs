@@ -52,7 +52,13 @@ enum Fate {
 enum Turn {
     You(String),
     /// `note`: what the flow on the canvas still gets wrong.
-    Answer { text: String, changes: Vec<(Mark, String)>, cost: Option<String>, fate: Fate, note: Option<String> },
+    Answer {
+        text: String,
+        changes: Vec<(Mark, String)>,
+        cost: Option<String>,
+        fate: Fate,
+        note: Option<String>,
+    },
     /// The model answered without a flow that reads, or not at all.
     Failed(String),
 }
@@ -77,7 +83,9 @@ pub fn system_prompt(flow: &Flow, known: &Known) -> String {
     for item in palette::ITEMS {
         let Some(kind) = palette::new_kind(item.id) else { continue };
         let ports = dove_flow::ports::ports(&kind, &flow.swarms);
-        let pins = |dir: dove_flow::ports::PortDir| ports.iter().filter(|port| port.dir == dir).map(|port| port.id.to_string()).collect::<Vec<_>>().join(", ");
+        let pins = |dir: dove_flow::ports::PortDir| {
+            ports.iter().filter(|port| port.dir == dir).map(|port| port.id.to_string()).collect::<Vec<_>>().join(", ")
+        };
         let node = Node::new(NodeId::new("n9"), [0., 0.], kind);
         let hint = if item.hint.is_empty() { String::new() } else { format!(" ({})", item.hint) };
         kinds.push_str(&format!(
@@ -90,7 +98,13 @@ pub fn system_prompt(flow: &Flow, known: &Known) -> String {
     }
     let builtins: Vec<String> = Builtin::ALL
         .iter()
-        .map(|builtin| format!("{} ({})", serde_json::to_value(builtin).ok().and_then(|name| name.as_str().map(str::to_owned)).unwrap_or_default(), builtin.gives()))
+        .map(|builtin| {
+            format!(
+                "{} ({})",
+                serde_json::to_value(builtin).ok().and_then(|name| name.as_str().map(str::to_owned)).unwrap_or_default(),
+                builtin.gives()
+            )
+        })
         .collect();
     let wire = Wire::new(
         WireId::new("w1"),
@@ -141,7 +155,11 @@ fn known(cwd: Option<&Path>) -> Known {
     let offered = catalog
         .connected()
         .into_iter()
-        .map(|model| KnownModel { selector: model.selector.clone(), name: models::short_name(&model.name), provider: models::provider_name(&model.provider) })
+        .map(|model| KnownModel {
+            selector: model.selector.clone(),
+            name: models::short_name(&model.name),
+            provider: models::provider_name(&model.provider),
+        })
         .collect();
     let roles = catalog.roles.iter().map(|(role, selector)| (role.clone(), selector.clone())).collect();
     let servers = cwd.and_then(|cwd| dove_agents::native::mcp_tools(cwd).ok()).map(|servers| {
@@ -157,26 +175,36 @@ fn known(cwd: Option<&Path>) -> Known {
 /// model selector ("Opus 5.5").
 pub fn summary(before: &Flow, after: &Flow, found: &diff::FlowDiff, model_name: &dyn Fn(&str) -> String) -> Vec<(Mark, String)> {
     let (old, new) = (&before.graph, &after.graph);
-    let title = |flow: &Flow, id: &NodeId| flow.graph.node(id).map_or_else(|| id.as_str().to_owned(), |node| geometry::node_title(&flow.swarms, node));
+    let title = |flow: &Flow, id: &NodeId| {
+        flow.graph.node(id).map_or_else(|| id.as_str().to_owned(), |node| geometry::node_title(&flow.swarms, node))
+    };
     let mut lines = Vec::new();
     for node in new.nodes.iter().filter(|node| old.node(&node.id).is_none()) {
         let name = geometry::node_title(&after.swarms, node);
-        lines.push((Mark::Added, match models::node_model(&node.kind) {
-            Some(model) => format!("{name} node · {}", model_name(&model)),
-            None => format!("{name} node"),
-        }));
+        lines.push((
+            Mark::Added,
+            match models::node_model(&node.kind) {
+                Some(model) => format!("{name} node · {}", model_name(&model)),
+                None => format!("{name} node"),
+            },
+        ));
     }
     let same = |a: &Wire, b: &Wire| a.kind == b.kind && a.from == b.from && a.to == b.to;
     let added: Vec<&Wire> = new.wires.iter().filter(|wire| !old.wires.iter().any(|was| same(was, wire))).collect();
     let label = |wire: &Wire| geometry::input_labels(after, new, &[wire]).remove(0);
     if let Some(named) = added.iter().find(|wire| wire.retry.is_some()).or(added.first()) {
         let to = title(after, &named.to.node);
-        lines.push((Mark::Added, match added.len() {
-            1 => format!("a wire: {} → {to}", label(named)),
-            n => format!("{n} wires, including {} → {to}", label(named)),
-        }));
+        lines.push((
+            Mark::Added,
+            match added.len() {
+                1 => format!("a wire: {} → {to}", label(named)),
+                n => format!("{n} wires, including {} → {to}", label(named)),
+            },
+        ));
     }
-    for wire in added.iter().filter(|wire| wire.kind == WireKind::Results && wire.to.port.as_str() == "inputs" && old.node(&wire.to.node).is_some()) {
+    for wire in
+        added.iter().filter(|wire| wire.kind == WireKind::Results && wire.to.port.as_str() == "inputs" && old.node(&wire.to.node).is_some())
+    {
         lines.push((Mark::Added, format!("{} gets a {} input", title(after, &wire.to.node), label(wire))));
     }
     for node in old.nodes.iter().filter(|node| new.node(&node.id).is_none()) {
@@ -209,7 +237,8 @@ fn mark_sign(mark: Mark) -> &'static str {
 
 impl AiPanel {
     pub fn new(doc: Entity<FlowDoc>, cwd: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 5).submit_on_enter(true).placeholder("Describe a change to this flow"));
+        let input =
+            cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 5).submit_on_enter(true).placeholder("Describe a change to this flow"));
         let subscriptions = vec![cx.subscribe_in(&input, window, |this: &mut Self, _, event: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { .. } = event {
                 this.send(window, cx);
@@ -261,7 +290,9 @@ impl AiPanel {
             let mut last = String::new();
             let built = answer::build(prompt, &asked, &known, |turns| {
                 if let [.., said, again] = turns {
-                    log::warn!("Build with AI: its flow can't be used yet, asking again.\n--- its answer ---\n{said}\n--- sent back ---\n{again}");
+                    log::warn!(
+                        "Build with AI: its flow can't be used yet, asking again.\n--- its answer ---\n{said}\n--- sent back ---\n{again}"
+                    );
                 }
                 let reply = dove_agents::native::converse(ROLE, &system, turns, MAX_TOKENS)?;
                 last.clone_from(&reply.text);
@@ -329,7 +360,8 @@ impl AiPanel {
             return;
         }
         let delta = models::run_cost(&after) - models::run_cost(&before);
-        let cost = (delta.abs() >= 0.005).then(|| format!("about {} {} a run", ui::money(delta.abs()), if delta > 0. { "more" } else { "less" }));
+        let cost =
+            (delta.abs() >= 0.005).then(|| format!("about {} {} a run", ui::money(delta.abs()), if delta > 0. { "more" } else { "less" }));
         let mut changes = summary(&before, &after, &found, &|selector| models::label(selector).0);
         if changes.is_empty() {
             changes = found.changes.iter().map(|change| (change.mark, change.title.clone())).collect();
@@ -420,7 +452,10 @@ impl Render for AiPanel {
                 ),
                 Turn::Failed(text) => div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text_muted).child(text.clone()),
                 Turn::Answer { text, changes, cost, fate, note } => {
-                    let mut answer = v_flex().w_full().gap(px(7.)).child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text).child(text.clone()));
+                    let mut answer = v_flex()
+                        .w_full()
+                        .gap(px(7.))
+                        .child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text).child(text.clone()));
                     if !changes.is_empty() && *fate != Fate::Kept {
                         let mut list = v_flex()
                             .w_full()
@@ -443,9 +478,25 @@ impl Render for AiPanel {
                                     .w_full()
                                     .items_start()
                                     .gap(px(7.))
-                                    .child(div().flex_none().w(px(8.)).font_family(t.mono_font.clone()).text_size(px(12.)).text_color(color).child(mark_sign(*mark)))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .w(px(8.))
+                                            .font_family(t.mono_font.clone())
+                                            .text_size(px(12.))
+                                            .text_color(color)
+                                            .child(mark_sign(*mark)),
+                                    )
                                     // Long lines wrap inside the card.
-                                    .child(div().flex_1().min_w_0().text_size(px(12.)).line_height(px(16.)).text_color(t.text_secondary).child(title.clone())),
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(12.))
+                                            .line_height(px(16.))
+                                            .text_color(t.text_secondary)
+                                            .child(title.clone()),
+                                    ),
                             );
                         }
                         if let Some(cost) = cost {
@@ -453,8 +504,24 @@ impl Render for AiPanel {
                                 h_flex()
                                     .w_full()
                                     .gap(px(7.))
-                                    .child(div().flex_none().w(px(8.)).font_family(t.mono_font.clone()).text_size(px(12.)).text_color(t.text_muted).child("$"))
-                                    .child(div().flex_1().min_w_0().text_size(px(12.)).line_height(px(16.)).text_color(t.text_secondary).child(cost.clone())),
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .w(px(8.))
+                                            .font_family(t.mono_font.clone())
+                                            .text_size(px(12.))
+                                            .text_color(t.text_muted)
+                                            .child("$"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(12.))
+                                            .line_height(px(16.))
+                                            .text_color(t.text_secondary)
+                                            .child(cost.clone()),
+                                    ),
                             );
                         }
                         answer = answer.child(list);
@@ -466,9 +533,17 @@ impl Render for AiPanel {
                         Fate::Waiting => h_flex()
                             .w_full()
                             .gap(px(6.))
-                            .child(ui::outline(("flow-ai-undo", ix), "Undo", None, &t).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.undo(cx))))
+                            .child(
+                                ui::outline(("flow-ai-undo", ix), "Undo", None, &t)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.undo(cx))),
+                            )
                             .child(div().flex_1())
-                            .child(ui::white(("flow-ai-keep", ix), "Keep", None, &t).h(px(21.)).rounded(px(6.)).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.keep(cx))))
+                            .child(
+                                ui::white(("flow-ai-keep", ix), "Keep", None, &t)
+                                    .h(px(21.))
+                                    .rounded(px(6.))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.keep(cx))),
+                            )
                             .into_any_element(),
                         Fate::Kept | Fate::Undone => h_flex()
                             .flex_none()
@@ -477,8 +552,16 @@ impl Render for AiPanel {
                             .gap(px(6.))
                             .rounded(px(6.))
                             .bg(t.veil(0x0a))
-                            .child(Icon::new(if *fate == Fate::Kept { IconName::Check } else { IconName::Undo2 }).size(px(14.)).text_color(if *fate == Fate::Kept { t.green } else { t.text_muted }))
-                            .child(div().text_size(px(11.5)).text_color(t.text_muted).child(if *fate == Fate::Kept { "Kept" } else { "Undone" }))
+                            .child(
+                                Icon::new(if *fate == Fate::Kept { IconName::Check } else { IconName::Undo2 })
+                                    .size(px(14.))
+                                    .text_color(if *fate == Fate::Kept { t.green } else { t.text_muted }),
+                            )
+                            .child(div().text_size(px(11.5)).text_color(t.text_muted).child(if *fate == Fate::Kept {
+                                "Kept"
+                            } else {
+                                "Undone"
+                            }))
                             .into_any_element(),
                         Fate::Folded => div().into_any_element(),
                     });
@@ -500,43 +583,36 @@ impl Render for AiPanel {
             1 => "about the selected node".to_owned(),
             n => format!("about the {n} selected nodes"),
         };
-        v_flex()
-            .size_full()
-            .child(div().id("flow-ai-chat").flex_1().min_h_0().overflow_y_scroll().child(chat))
-            .child(
-                div().flex_none().p(px(12.)).child(
-                    v_flex()
-                        .w_full()
-                        .gap(px(8.))
-                        .px(px(12.))
-                        .py(px(10.))
-                        .rounded(px(10.))
-                        .bg(t.input_bg)
-                        .border_1()
-                        .border_color(t.veil(0x1a))
-                        .child(Textarea::new(&self.input).appearance(false).px_0().py_0().text_size(px(12.5)))
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .child(div().text_size(px(11.)).text_color(t.text_faint).child(hint))
-                                .child(div().flex_1())
-                                .child(
-                                    div()
-                                        .id("flow-ai-send")
-                                        .size(px(26.))
-                                        .rounded(px(7.))
-                                        .bg(t.primary)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .when(self.asking.is_some(), |button| button.opacity(0.5))
-                                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send(window, cx)))
-                                        .child(Icon::new(IconName::ArrowUp).size(px(14.)).text_color(t.on_primary)),
-                                ),
+        v_flex().size_full().child(div().id("flow-ai-chat").flex_1().min_h_0().overflow_y_scroll().child(chat)).child(
+            div().flex_none().p(px(12.)).child(
+                v_flex()
+                    .w_full()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(10.))
+                    .bg(t.input_bg)
+                    .border_1()
+                    .border_color(t.veil(0x1a))
+                    .child(Textarea::new(&self.input).appearance(false).px_0().py_0().text_size(px(12.5)))
+                    .child(
+                        h_flex().w_full().child(div().text_size(px(11.)).text_color(t.text_faint).child(hint)).child(div().flex_1()).child(
+                            div()
+                                .id("flow-ai-send")
+                                .size(px(26.))
+                                .rounded(px(7.))
+                                .bg(t.primary)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .when(self.asking.is_some(), |button| button.opacity(0.5))
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send(window, cx)))
+                                .child(Icon::new(IconName::ArrowUp).size(px(14.)).text_color(t.on_primary)),
                         ),
-                ),
-            )
+                    ),
+            ),
+        )
     }
 }
 
@@ -564,7 +640,11 @@ mod tests {
     #[test]
     fn the_model_is_told_your_models_and_mcp_servers() {
         let known = Known {
-            models: vec![KnownModel { selector: "anthropic/claude-opus-5-5".into(), name: "Opus 5.5".into(), provider: "Anthropic".into() }],
+            models: vec![KnownModel {
+                selector: "anthropic/claude-opus-5-5".into(),
+                name: "Opus 5.5".into(),
+                provider: "Anthropic".into(),
+            }],
             roles: vec![("lead".into(), "anthropic/claude-opus-5-5".into())],
             servers: Some(vec![("ida".into(), vec!["decompile".into(), "xrefs_to".into()])]),
         };
@@ -607,7 +687,12 @@ mod tests {
         let mut safe = Node::new(
             NodeId::new("safe"),
             [700., 300.],
-            NodeKind::Branch { condition: Condition::Judge { question: "Is this diff free of unsafe code?".into(), model: "anthropic/claude-opus-5-5".into() } },
+            NodeKind::Branch {
+                condition: Condition::Judge {
+                    question: "Is this diff free of unsafe code?".into(),
+                    model: "anthropic/claude-opus-5-5".into(),
+                },
+            },
         );
         safe.name = "Safe?".into();
         after.graph.nodes.push(safe);

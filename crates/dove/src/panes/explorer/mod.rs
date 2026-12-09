@@ -203,14 +203,8 @@ pub(crate) fn list_dir(path: &Path) -> Result<Vec<DirEntry>, ReadError> {
             // The listing says what each entry is; only a link needs a look
             // at what it points to (one `stat` per file would cost seconds
             // in a folder like `target/debug/deps`).
-            let is_dir = entry.file_type().is_ok_and(|kind| {
-                kind.is_dir() || (kind.is_symlink() && path.is_dir())
-            });
-            DirEntry {
-                name: entry.file_name().to_string_lossy().into_owned().into(),
-                path,
-                is_dir,
-            }
+            let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir() || (kind.is_symlink() && path.is_dir()));
+            DirEntry { name: entry.file_name().to_string_lossy().into_owned().into(), path, is_dir }
         })
         .collect();
     entries.sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase()));
@@ -560,10 +554,12 @@ impl FileTree {
         }
         let hidden = self.hidden.clone();
         let read = cx.background_executor().spawn(async move {
-            dirs.into_iter().map(|dir| {
-                let fresh = shown(list_dir(&dir), hidden.as_ref());
-                (dir, fresh)
-            }).collect::<Vec<_>>()
+            dirs.into_iter()
+                .map(|dir| {
+                    let fresh = shown(list_dir(&dir), hidden.as_ref());
+                    (dir, fresh)
+                })
+                .collect::<Vec<_>>()
         });
         self.rescan_task = Some(cx.spawn(async move |this, cx| {
             let read = read.await;
@@ -578,8 +574,7 @@ impl FileTree {
                     };
                     let stale = match (&*old, &fresh) {
                         (Ok(old), Ok(fresh)) => {
-                            old.len() != fresh.len()
-                                || old.iter().zip(fresh).any(|(a, b)| a.path != b.path || a.is_dir != b.is_dir)
+                            old.len() != fresh.len() || old.iter().zip(fresh).any(|(a, b)| a.path != b.path || a.is_dir != b.is_dir)
                         }
                         (Err(old), Err(fresh)) => old != fresh,
                         _ => true,
@@ -643,10 +638,7 @@ impl FileTree {
         let ranked = |mark: &FileMark| (mark.working, mark.changed);
         self.file_marks.clear();
         for (ix, mark) in self.marks.iter().enumerate() {
-            let better = self
-                .file_marks
-                .get(&mark.path)
-                .is_none_or(|shown| ranked(mark) > ranked(&self.marks[shown.mark]));
+            let better = self.file_marks.get(&mark.path).is_none_or(|shown| ranked(mark) > ranked(&self.marks[shown.mark]));
             if better {
                 self.file_marks.insert(mark.path.clone(), RowMark { role: mark.role, mark: ix });
             }
@@ -658,10 +650,8 @@ impl FileTree {
                 if !folder.starts_with(&root) || folder == root {
                     break;
                 }
-                let better = self
-                    .folder_marks
-                    .get(folder)
-                    .is_none_or(|held| ranked(&self.marks[shown.mark]) > ranked(&self.marks[held.mark]));
+                let better =
+                    self.folder_marks.get(folder).is_none_or(|held| ranked(&self.marks[shown.mark]) > ranked(&self.marks[held.mark]));
                 if better {
                     self.folder_marks.insert(folder.to_path_buf(), *shown);
                 }
@@ -723,14 +713,7 @@ impl FileTree {
         };
         for entry in entries {
             let expanded = entry.is_dir && self.expanded.contains(&entry.path);
-            self.rows.push(Row {
-                name: entry.name,
-                path: entry.path.clone(),
-                depth,
-                is_dir: entry.is_dir,
-                expanded,
-                kind: RowKind::Entry,
-            });
+            self.rows.push(Row { name: entry.name, path: entry.path.clone(), depth, is_dir: entry.is_dir, expanded, kind: RowKind::Entry });
             if expanded {
                 self.push_dir(&entry.path, depth + 1);
             }
@@ -875,16 +858,11 @@ impl FileTree {
 
     /// Move the selection `step` rows; with `extend`, widen it instead.
     fn step(&mut self, step: isize, extend: bool, cx: &mut Context<Self>) {
-        let entries: Vec<usize> =
-            self.rows.iter().enumerate().filter(|(_, row)| row.kind == RowKind::Entry).map(|(ix, _)| ix).collect();
+        let entries: Vec<usize> = self.rows.iter().enumerate().filter(|(_, row)| row.kind == RowKind::Entry).map(|(ix, _)| ix).collect();
         if entries.is_empty() {
             return;
         }
-        let at = self
-            .selection
-            .last()
-            .and_then(|path| self.row_of(path))
-            .and_then(|ix| entries.iter().position(|&entry| entry == ix));
+        let at = self.selection.last().and_then(|path| self.row_of(path)).and_then(|ix| entries.iter().position(|&entry| entry == ix));
         let next = match at {
             Some(at) => (at as isize + step).clamp(0, entries.len() as isize - 1) as usize,
             None if step > 0 => 0,
@@ -1087,11 +1065,8 @@ impl FileTree {
         // waits for its edits.
         let mut deferred = false;
         let done = match &target {
-            EditTarget::New { parent, folder } => ops::resolve_name(&typed, parent, None).and_then(|path| {
-                ops::create(&path, *folder)
-                    .map(|()| path)
-                    .map_err(|err| format!("Couldn't create it: {err}"))
-            }),
+            EditTarget::New { parent, folder } => ops::resolve_name(&typed, parent, None)
+                .and_then(|path| ops::create(&path, *folder).map(|()| path).map_err(|err| format!("Couldn't create it: {err}"))),
             EditTarget::Rename { path, is_dir } => {
                 let parent = path.parent().unwrap_or(path.as_path());
                 ops::resolve_name(&typed, parent, Some(path)).and_then(|to| {
@@ -1103,9 +1078,7 @@ impl FileTree {
                         deferred = true;
                         return Ok(to);
                     }
-                    std::fs::rename(path, &to)
-                        .map(|()| to)
-                        .map_err(|err| format!("Couldn't rename it: {err}"))
+                    std::fs::rename(path, &to).map(|()| to).map_err(|err| format!("Couldn't rename it: {err}"))
                 })
             }
         };
@@ -1143,10 +1116,7 @@ impl FileTree {
                 if from == made {
                     self.rebuild(cx);
                 } else if deferred {
-                    let known = edit
-                        .and_then(|edit| edit.imports)
-                        .filter(|(name, _)| &**name == typed.as_str())
-                        .map(|(_, edits)| edits);
+                    let known = edit.and_then(|edit| edit.imports).filter(|(name, _)| &**name == typed.as_str()).map(|(_, edits)| edits);
                     self.move_with_imports(vec![(from, made)], known, None, window, cx);
                 } else {
                     self.renamed(vec![(from, made.clone())], window, cx);
@@ -1296,11 +1266,8 @@ impl FileTree {
     /// Each `from` is its `to` now: the tree keeps its open folders and
     /// selection, and file panes showing one (or a file in it) follow.
     fn renamed(&mut self, moves: Vec<(PathBuf, PathBuf)>, window: &mut Window, cx: &mut Context<Self>) {
-        self.expanded = self
-            .expanded
-            .drain()
-            .map(|path| moves.iter().find_map(|(from, to)| ops::moved(&path, from, to)).unwrap_or(path))
-            .collect();
+        self.expanded =
+            self.expanded.drain().map(|path| moves.iter().find_map(|(from, to)| ops::moved(&path, from, to)).unwrap_or(path)).collect();
         self.selection = moves.iter().map(|(_, to)| to.clone()).collect();
         self.anchor = self.selection.last().cloned();
         self.changed(None, cx);
@@ -1319,10 +1286,8 @@ impl FileTree {
     fn delete(&mut self, paths: Vec<(PathBuf, bool)>, window: &mut Window, cx: &mut Context<Self>) {
         let root = self.root(cx);
         let all: Vec<PathBuf> = paths.iter().map(|(path, _)| path.clone()).collect();
-        let paths: Vec<(PathBuf, bool)> = paths
-            .into_iter()
-            .filter(|(path, _)| *path != root && !ops::inside_another(path, all.iter().map(PathBuf::as_path)))
-            .collect();
+        let paths: Vec<(PathBuf, bool)> =
+            paths.into_iter().filter(|(path, _)| *path != root && !ops::inside_another(path, all.iter().map(PathBuf::as_path))).collect();
         if self.read_only(cx) || paths.is_empty() {
             return;
         }
@@ -1331,9 +1296,7 @@ impl FileTree {
         // After this update: the question reads the workspace's panes.
         window.defer(cx, move |window, cx| {
             let unsaved = workspace.upgrade().is_some_and(|workspace| {
-                paths.iter().any(|(path, _)| {
-                    workspace.read(cx).file_panels_under(path, cx).iter().any(|panel| panel.read(cx).is_dirty())
-                })
+                paths.iter().any(|(path, _)| workspace.read(cx).file_panels_under(path, cx).iter().any(|panel| panel.read(cx).is_dirty()))
             });
             let name = |path: &Path| path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
             let (title, mut detail) = match paths.as_slice() {
@@ -1345,10 +1308,7 @@ impl FileTree {
                         format!("It can be restored from {}.", trash::NAME)
                     },
                 ),
-                many => (
-                    format!("Move {} items to {}?", many.len(), trash::NAME),
-                    format!("They can be restored from {}.", trash::NAME),
-                ),
+                many => (format!("Move {} items to {}?", many.len(), trash::NAME), format!("They can be restored from {}.", trash::NAME)),
             };
             if unsaved {
                 detail.push_str(" Unsaved changes in their open tabs are lost.");
@@ -1369,10 +1329,13 @@ impl FileTree {
                     let results = cx
                         .background_executor()
                         .spawn(async move {
-                            targets.into_iter().map(|path| {
-                                let result = trash::trash(&path, trash::Otherwise::Ask);
-                                (path, result)
-                            }).collect::<Vec<_>>()
+                            targets
+                                .into_iter()
+                                .map(|path| {
+                                    let result = trash::trash(&path, trash::Otherwise::Ask);
+                                    (path, result)
+                                })
+                                .collect::<Vec<_>>()
                         })
                         .await;
                     let _ = this.update_in(cx, |this, window, cx| {
@@ -1413,10 +1376,7 @@ impl FileTree {
         cx.spawn_in(window, async move |this, cx| {
             let target = copy.clone();
             let from = path.clone();
-            let copied = cx
-                .background_executor()
-                .spawn(async move { ops::copy_recursive(&from, &target) })
-                .await;
+            let copied = cx.background_executor().spawn(async move { ops::copy_recursive(&from, &target) }).await;
             let _ = this.update_in(cx, |this, window, cx| match copied {
                 Ok(()) => this.changed(Some(&copy), cx),
                 Err(err) => {

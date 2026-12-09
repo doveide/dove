@@ -18,8 +18,8 @@ use regex::Regex;
 use serde::Deserialize;
 
 use crate::{
-    Command, DebugTarget, Discovery, Failure, Kind, Location, OutputParser, Outcome, Project, RunPlan, Selection,
-    TestCase, TestEvent, TestResult, TestRunner,
+    Command, DebugTarget, Discovery, Failure, Kind, Location, Outcome, OutputParser, Project, RunPlan, Selection, TestCase, TestEvent,
+    TestResult, TestRunner,
 };
 
 pub struct CTestRunner;
@@ -77,9 +77,7 @@ impl TestRunner for CTestRunner {
     }
 
     fn plan(&self, project: &Project, selection: Selection<'_>) -> Result<RunPlan, String> {
-        let base = Command::new(&project.program, &project.root)
-            .args(project.base_args.iter().cloned())
-            .arg("--output-on-failure");
+        let base = Command::new(&project.program, &project.root).args(project.base_args.iter().cloned()).arg("--output-on-failure");
         let (steps, planned) = match selection {
             Selection::All => (vec![base], None),
             Selection::Cases(cases) => {
@@ -104,10 +102,7 @@ impl TestRunner for CTestRunner {
             }
         };
         let build = build_of(project);
-        Ok(RunPlan {
-            steps,
-            parser: Box::new(CTestParser::new(build, planned)),
-        })
+        Ok(RunPlan { steps, parser: Box::new(CTestParser::new(build, planned)) })
     }
 
     fn debug(&self, project: &Project, case: &TestCase) -> Result<Command, String> {
@@ -121,10 +116,8 @@ impl TestRunner for CTestRunner {
     }
 
     fn debug_target(&self, project: &Project, case: &TestCase) -> Result<DebugTarget, String> {
-        let test = list(project)?
-            .into_iter()
-            .find(|test| test.name == case.id)
-            .ok_or_else(|| format!("CTest no longer lists {}", case.id))?;
+        let test =
+            list(project)?.into_iter().find(|test| test.name == case.id).ok_or_else(|| format!("CTest no longer lists {}", case.id))?;
         native_target(test, &build_of(project))
     }
 }
@@ -159,20 +152,16 @@ fn build_dir(dir: &Path) -> Option<PathBuf> {
     let subdirs = |dir: &Path| -> Vec<PathBuf> {
         std::fs::read_dir(dir)
             .map(|entries| {
-                entries
-                    .flatten()
-                    .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-                    .map(|entry| entry.path())
-                    .collect()
+                entries.flatten().filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir())).map(|entry| entry.path()).collect()
             })
             .unwrap_or_default()
     };
     let mut candidates = vec![dir.to_path_buf(), dir.join("build")];
     candidates.extend(subdirs(&dir.join("build")));
     candidates.extend(subdirs(&dir.join("out").join("build")));
-    candidates.extend(subdirs(dir).into_iter().filter(|path| {
-        path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("cmake-build-"))
-    }));
+    candidates.extend(
+        subdirs(dir).into_iter().filter(|path| path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("cmake-build-"))),
+    );
     candidates
         .into_iter()
         .filter_map(|candidate| {
@@ -215,9 +204,7 @@ fn escape(name: &str) -> String {
 
 /// Run `ctest -N --show-only=json-v1` and read it.
 fn list(project: &Project) -> Result<Vec<ListedTest>, String> {
-    let command = Command::new(&project.program, &project.root)
-        .args(project.base_args.iter().cloned())
-        .args(["-N", "--show-only=json-v1"]);
+    let command = Command::new(&project.program, &project.root).args(project.base_args.iter().cloned()).args(["-N", "--show-only=json-v1"]);
     let out = crate::output(&command)?;
     if !out.success && out.stdout.trim().is_empty() {
         let error = out.stderr.lines().filter(|line| !line.trim().is_empty()).collect::<Vec<_>>().join("\n");
@@ -303,13 +290,7 @@ fn parse_list(json: &str) -> Result<Vec<ListedTest>, String> {
                 .filter_map(|entry| entry.split_once('='))
                 .map(|(name, value)| (name.to_owned(), value.to_owned()))
                 .collect();
-            ListedTest {
-                name: test.name,
-                command: test.command,
-                working_dir,
-                env,
-                defined,
-            }
+            ListedTest { name: test.name, command: test.command, working_dir, env, defined }
         })
         .collect())
 }
@@ -330,13 +311,7 @@ fn case(project: &Project, test: &ListedTest) -> TestCase {
             .replace('\\', "/"),
         None => gtest_suite(&test.name).unwrap_or_default().to_owned(),
     };
-    TestCase {
-        id: test.name.clone(),
-        package: project.name.clone(),
-        module,
-        name: test.name.clone(),
-        location: test.defined.clone(),
-    }
+    TestCase { id: test.name.clone(), package: project.name.clone(), module, name: test.name.clone(), location: test.defined.clone() }
 }
 
 static START: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*Start\s+\d+: (.+?)\s*$").expect("valid regex"));
@@ -357,9 +332,8 @@ static ASSERT_GLIBC: LazyLock<Regex> =
 
 /// `C:\src\calc_test.cpp(42): error: Expected…` (MSVC) and
 /// `tests/calc_test.cpp:42: Failure` / `file.c:17: error: …` (gcc, clang).
-static FAILURE_AT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(.+?)(?:\((\d+)\)|:(\d+)(?::\d+)?): (?:(Failure)\s*$|(?:fatal )?error: (.*)$)").expect("valid regex")
-});
+static FAILURE_AT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(.+?)(?:\((\d+)\)|:(\d+)(?::\d+)?): (?:(Failure)\s*$|(?:fatal )?error: (.*)$)").expect("valid regex"));
 
 /// Turns CTest's output into events.
 struct CTestParser {
@@ -374,12 +348,7 @@ struct CTestParser {
 
 impl CTestParser {
     fn new(build: PathBuf, planned: Option<u32>) -> Self {
-        Self {
-            build,
-            planned,
-            announced: false,
-            pending: None,
-        }
+        Self { build, planned, announced: false, pending: None }
     }
 
     fn flush(&mut self, out: &mut Vec<TestEvent>) {
@@ -423,9 +392,7 @@ impl OutputParser for CTestParser {
         let plain = dove_build::ansi::strip(line);
         if let Some(start) = START.captures(&plain) {
             self.flush(out);
-            out.push(TestEvent::Started {
-                id: start[1].to_owned(),
-            });
+            out.push(TestEvent::Started { id: start[1].to_owned() });
             return;
         }
         if let Some(found) = RESULT.captures(&plain) {
@@ -487,22 +454,14 @@ fn parse_failure(output: &[String], base: &Path) -> Option<Failure> {
         || lines.first().is_some_and(|first| first.starts_with("Expected") || first.starts_with("Value of") || *first == "Failed");
     if gtest {
         lines.extend(
-            output[at + 1..]
-                .iter()
-                .map(String::as_str)
-                .take_while(|line| !line.starts_with('[') && FAILURE_AT.captures(line).is_none()),
+            output[at + 1..].iter().map(String::as_str).take_while(|line| !line.starts_with('[') && FAILURE_AT.captures(line).is_none()),
         );
     }
     let (expected, actual) = values(&lines);
     while lines.last().is_some_and(|line| line.trim().is_empty()) {
         lines.pop();
     }
-    Some(Failure {
-        message: lines.join("\n"),
-        expected,
-        actual,
-        location,
-    })
+    Some(Failure { message: lines.join("\n"), expected, actual, location })
 }
 
 /// The first C `assert` that fired, in a test's output.
@@ -516,12 +475,7 @@ fn c_assert(output: &[String], base: &Path) -> Option<Failure> {
                 (found[3].to_owned(), found[1].to_owned(), found[2].parse().unwrap_or(0))
             }
         };
-        Some(Failure {
-            message,
-            expected: None,
-            actual: None,
-            location: Some(Location::new(crate::resolve(base, file.trim()), number, 0)),
-        })
+        Some(Failure { message, expected: None, actual: None, location: Some(Location::new(crate::resolve(base, file.trim()), number, 0)) })
     })
 }
 
@@ -547,12 +501,7 @@ fn values(lines: &[&str]) -> (Option<String>, Option<String>) {
         let actual = operands.next();
         return (operands.next(), actual);
     }
-    let field = |label: &str| {
-        lines
-            .iter()
-            .find_map(|line| line.trim_start().strip_prefix(label))
-            .map(|value| value.trim().to_owned())
-    };
+    let field = |label: &str| lines.iter().find_map(|line| line.trim_start().strip_prefix(label)).map(|value| value.trim().to_owned());
     match (field("Expected: "), field("Actual: ")) {
         (Some(expected), Some(actual)) => (Some(expected), Some(actual)),
         _ => (None, None),
@@ -705,19 +654,11 @@ mod tests {
         let all = CTestRunner.plan(&project(), Selection::All).expect("plan");
         assert_eq!(all.steps.len(), 1);
         assert_eq!(all.steps[0].args, ["--test-dir", BUILD, "--output-on-failure"]);
-        let case = |name: &str| TestCase {
-            id: name.into(),
-            package: "calc".into(),
-            module: String::new(),
-            name: name.into(),
-            location: None,
-        };
+        let case =
+            |name: &str| TestCase { id: name.into(), package: "calc".into(), module: String::new(), name: name.into(), location: None };
         let cases = [case("adds"), case("math.pow works"), case("Calc.Divides")];
         let plan = CTestRunner.plan(&project(), Selection::Cases(&cases)).expect("plan");
-        assert_eq!(
-            plan.steps[0].args,
-            ["--test-dir", BUILD, "--output-on-failure", "-R", r"^(adds|math\.pow works|Calc\.Divides)$"]
-        );
+        assert_eq!(plan.steps[0].args, ["--test-dir", BUILD, "--output-on-failure", "-R", r"^(adds|math\.pow works|Calc\.Divides)$"]);
     }
 
     #[test]
@@ -772,10 +713,8 @@ mod tests {
         // The C runtime names the file as compiled: `C:/…` is only absolute on Windows.
         #[cfg(windows)]
         assert_eq!(location.path, PathBuf::from("C:/src/test.c"));
-        let glibc = run(
-            "1/1 Test #1: t ....***Exception: SubprocessAborted  0.01 sec\nt: /src/t.c:7: main: Assertion `x == 5' failed.\n",
-            None,
-        );
+        let glibc =
+            run("1/1 Test #1: t ....***Exception: SubprocessAborted  0.01 sec\nt: /src/t.c:7: main: Assertion `x == 5' failed.\n", None);
         let failure = result(&glibc, "t").failure.as_ref().expect("failure");
         assert_eq!(failure.message, "Assertion `x == 5' failed.\n(Exception: SubprocessAborted)");
         assert_eq!(failure.location.as_ref().map(|at| at.line), Some(7));

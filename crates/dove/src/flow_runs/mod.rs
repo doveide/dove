@@ -115,7 +115,9 @@ pub fn color_of(node: &Node) -> NodeColor {
         NodeKind::Agent(_) | NodeKind::TeamLead(_) => NodeColor::Teal,
         NodeKind::Swarm { .. } => NodeColor::Blue,
         NodeKind::Branch { .. } | NodeKind::LoopUntil { .. } => NodeColor::Orange,
-        NodeKind::AskMeFirst { .. } | NodeKind::ReportToYou(_) | NodeKind::SwarmOutput { .. } | NodeKind::OpenPullRequest { .. } => NodeColor::Yellow,
+        NodeKind::AskMeFirst { .. } | NodeKind::ReportToYou(_) | NodeKind::SwarmOutput { .. } | NodeKind::OpenPullRequest { .. } => {
+            NodeColor::Yellow
+        }
         kind if kind.is_trigger() || matches!(kind, NodeKind::SwarmInput) => NodeColor::Green,
         _ => NodeColor::Grey,
     })

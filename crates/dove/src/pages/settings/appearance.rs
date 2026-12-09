@@ -26,10 +26,7 @@ const LINE_HEIGHTS: &[Choice] = &[
     Choice::new(Def::Float(2.0), "2.0"),
 ];
 
-const DENSITIES: &[Choice] = &[
-    Choice::new(Def::Str("comfortable"), "Comfortable"),
-    Choice::new(Def::Str("compact"), "Compact"),
-];
+const DENSITIES: &[Choice] = &[Choice::new(Def::Str("comfortable"), "Comfortable"), Choice::new(Def::Str("compact"), "Compact")];
 
 const OPENS_AS: &[Choice] = &[
     Choice::new(Def::Str("Hold"), "Hold").desc("Shows while Ctrl is held; let go to jump to the pane you picked."),
@@ -70,9 +67,16 @@ pub const SETTINGS: &[Setting] = &[
         Control::Number { min: 10., max: 20., step: 1., unit: "pt" },
     )
     .words("font size zoom bigger smaller ui"),
-    Setting::new("appearance.code_font", Page::Appearance, "Text", "Code font", Def::Str(crate::theme::MONO_FONT), Control::Custom(controls::code_font))
-        .words("monospace typeface family editor")
-        .on_change(crate::theme::apply_look),
+    Setting::new(
+        "appearance.code_font",
+        Page::Appearance,
+        "Text",
+        "Code font",
+        Def::Str(crate::theme::MONO_FONT),
+        Control::Custom(controls::code_font),
+    )
+    .words("monospace typeface family editor")
+    .on_change(crate::theme::apply_look),
     Setting::new(
         "appearance.code_size",
         Page::Appearance,
@@ -97,18 +101,32 @@ pub const SETTINGS: &[Setting] = &[
     Setting::new("appearance.file_icons", Page::Appearance, "Window", "File type icons", Def::Bool(true), Control::Toggle)
         .words("icons files tabs tree")
         .on_change(crate::theme::apply_look),
-    Setting::new("appearance.agent_labels", Page::Appearance, "Window", "Show which agent touched a file", Def::Bool(true), Control::Toggle)
-        .desc("Coloured labels in Files and tabs.")
-        .words("worker reviewer tester badge tag")
-        .on_change(crate::theme::apply_look),
+    Setting::new(
+        "appearance.agent_labels",
+        Page::Appearance,
+        "Window",
+        "Show which agent touched a file",
+        Def::Bool(true),
+        Control::Toggle,
+    )
+    .desc("Coloured labels in Files and tabs.")
+    .words("worker reviewer tester badge tag")
+    .on_change(crate::theme::apply_look),
     Setting::new("appearance.panes_overview", Page::Appearance, "Window", "All panes overview", Def::Bool(true), Control::Toggle)
         .desc("Ctrl Tab zooms out to every open pane as cards, to jump to one fast.")
         .words("nest overview ctrl tab navigation switch panes")
         .legacy("/nest_enabled"),
-    Setting::new("appearance.panes_overview_opens", Page::Appearance, "Window", "The overview opens", Def::Str("Hold"), Control::Segmented(OPENS_AS))
-        .desc("Hold: while Ctrl is down, let go to jump. Toggle: until you pick a pane or press Esc.")
-        .words("nest overview hold toggle navigation")
-        .legacy("/nest_opens_as"),
+    Setting::new(
+        "appearance.panes_overview_opens",
+        Page::Appearance,
+        "Window",
+        "The overview opens",
+        Def::Str("Hold"),
+        Control::Segmented(OPENS_AS),
+    )
+    .desc("Hold: while Ctrl is down, let go to jump. Toggle: until you pick a pane or press Esc.")
+    .words("nest overview hold toggle navigation")
+    .legacy("/nest_opens_as"),
     Setting::new("appearance.smooth_caret", Page::Appearance, "Motion", "Smooth caret", Def::Bool(true), Control::Toggle)
         .desc("The caret glides to where it moves instead of jumping.")
         .words("animation cursor")
@@ -137,18 +155,32 @@ pub const SETTINGS: &[Setting] = &[
         .desc("3 px and higher contrast.")
         .words("keyboard focus ring outline contrast accessibility")
         .on_change(|cx| cx.refresh_windows()),
-    Setting::new("appearance.a11y_code_size", Page::Appearance, "Accessibility", "Code text size", Def::Null, Control::Custom(controls::code_size))
-        .desc("The same as Text › Code text size.")
-        .words("font size bigger larger editor accessibility"),
-    Setting::new("appearance.read_progress", Page::Appearance, "Accessibility", "Read agents' progress", Def::Str("needs"), Control::Select(READ_OUT))
-        .desc(if cfg!(target_os = "macos") {
-            "What VoiceOver reads out as agents work."
-        } else if cfg!(windows) {
-            "What Narrator or NVDA reads out as agents work."
-        } else {
-            "What Orca reads out as agents work."
-        })
-        .words("screen reader narrator nvda announce accessibility"),
+    Setting::new(
+        "appearance.a11y_code_size",
+        Page::Appearance,
+        "Accessibility",
+        "Code text size",
+        Def::Null,
+        Control::Custom(controls::code_size),
+    )
+    .desc("The same as Text › Code text size.")
+    .words("font size bigger larger editor accessibility"),
+    Setting::new(
+        "appearance.read_progress",
+        Page::Appearance,
+        "Accessibility",
+        "Read agents' progress",
+        Def::Str("needs"),
+        Control::Select(READ_OUT),
+    )
+    .desc(if cfg!(target_os = "macos") {
+        "What VoiceOver reads out as agents work."
+    } else if cfg!(windows) {
+        "What Narrator or NVDA reads out as agents work."
+    } else {
+        "What Orca reads out as agents work."
+    })
+    .words("screen reader narrator nvda announce accessibility"),
     Setting::new("appearance.graphics", Page::Appearance, "Graphics", "Graphics adapter", Def::Null, Control::Block(controls::graphics))
         .words("gpu graphics card adapter software rendering lean")
         .when(|cx| crate::lean::graphics(cx).is_some()),

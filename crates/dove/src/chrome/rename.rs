@@ -238,12 +238,7 @@ impl Render for RenamePopover {
                     .border_1()
                     .border_color(t.blue)
                     .font_family(t.mono_font.clone())
-                    .child(
-                        Input::new(&self.input)
-                            .appearance(false)
-                            .px_0()
-                            .text_size(px(12.5)),
-                    ),
+                    .child(Input::new(&self.input).appearance(false).px_0().text_size(px(12.5))),
             )
             .child(hint)
             .with_animation("rename-in", Animation::new(fade), |popover, t| popover.opacity(t))

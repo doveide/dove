@@ -34,14 +34,7 @@ fn yes() -> bool {
 
 impl BreakpointSpec {
     pub fn new(path: PathBuf, line: u32) -> Self {
-        Self {
-            path,
-            line,
-            enabled: true,
-            condition: None,
-            hit_condition: None,
-            log_message: None,
-        }
+        Self { path, line, enabled: true, condition: None, hit_condition: None, log_message: None }
     }
 
     /// What kind of mark the gutter draws.
@@ -130,11 +123,7 @@ impl Persisted {
     /// The breakpoints of `path`, in line order.
     pub fn breakpoints_in(&self, path: &Path) -> Vec<&BreakpointSpec> {
         let key = path_key(path);
-        let mut found: Vec<&BreakpointSpec> = self
-            .breakpoints
-            .iter()
-            .filter(|breakpoint| path_key(&breakpoint.path) == key)
-            .collect();
+        let mut found: Vec<&BreakpointSpec> = self.breakpoints.iter().filter(|breakpoint| path_key(&breakpoint.path) == key).collect();
         found.sort_by_key(|breakpoint| breakpoint.line);
         found
     }
@@ -142,9 +131,7 @@ impl Persisted {
     /// The index of the breakpoint on `line` of `path`.
     pub fn find(&self, path: &Path, line: u32) -> Option<usize> {
         let key = path_key(path);
-        self.breakpoints
-            .iter()
-            .position(|breakpoint| breakpoint.line == line && path_key(&breakpoint.path) == key)
+        self.breakpoints.iter().position(|breakpoint| breakpoint.line == line && path_key(&breakpoint.path) == key)
     }
 
     /// Add a breakpoint on `line`, or remove the one there. Returns whether
@@ -167,9 +154,7 @@ impl Persisted {
     /// that landed on one line merge. Returns whether anything moved.
     pub fn relocate(&mut self, path: &Path, lines: &[u32]) -> bool {
         let key = path_key(path);
-        let mut order: Vec<usize> = (0..self.breakpoints.len())
-            .filter(|&ix| path_key(&self.breakpoints[ix].path) == key)
-            .collect();
+        let mut order: Vec<usize> = (0..self.breakpoints.len()).filter(|&ix| path_key(&self.breakpoints[ix].path) == key).collect();
         if order.len() != lines.len() {
             return false;
         }
@@ -183,8 +168,7 @@ impl Persisted {
         }
         if changed {
             let mut seen = std::collections::HashSet::new();
-            self.breakpoints
-                .retain(|breakpoint| path_key(&breakpoint.path) != key || seen.insert(breakpoint.line));
+            self.breakpoints.retain(|breakpoint| path_key(&breakpoint.path) != key || seen.insert(breakpoint.line));
         }
         changed
     }
@@ -231,8 +215,9 @@ pub enum ValueKind {
 pub fn value_kind(value: &str) -> ValueKind {
     let value = value.trim();
     match value {
-        "nil" | "null" | "None" | "nullptr" | "NULL" | "undefined" | "<nil>" | "0x0000000000000000"
-        | "0x00000000" => return ValueKind::Nil,
+        "nil" | "null" | "None" | "nullptr" | "NULL" | "undefined" | "<nil>" | "0x0000000000000000" | "0x00000000" => {
+            return ValueKind::Nil;
+        }
         "true" | "false" | "True" | "False" => return ValueKind::Bool,
         _ => {}
     }
@@ -246,13 +231,9 @@ pub fn value_kind(value: &str) -> ValueKind {
     let digits = value.strip_prefix('-').unwrap_or(value);
     let numeric = !digits.is_empty()
         && (digits.parse::<f64>().is_ok()
-            || digits
-                .strip_prefix("0x")
-                .is_some_and(|hex| !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit())));
+            || digits.strip_prefix("0x").is_some_and(|hex| !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit())));
     // A char's value next to its number: `97 'a'`.
-    let char_value = value
-        .split_once(' ')
-        .is_some_and(|(number, rest)| number.parse::<i64>().is_ok() && rest.starts_with('\''));
+    let char_value = value.split_once(' ').is_some_and(|(number, rest)| number.parse::<i64>().is_ok() && rest.starts_with('\''));
     if numeric || char_value {
         return ValueKind::Number;
     }
@@ -291,10 +272,7 @@ pub fn one_line(value: &str, max: usize) -> String {
 
 /// `handler.go:20` for a frame or breakpoint row.
 pub fn place(path: &Path, line: u32) -> String {
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string_lossy().into_owned());
     if line == 0 { name } else { format!("{name}:{line}") }
 }
 
@@ -315,11 +293,7 @@ mod tests {
         assert!(persisted.toggle(&p("/src/handler.go"), 21));
         assert!(persisted.toggle(&p("/src/store.go"), 4));
         assert_eq!(
-            persisted
-                .breakpoints_in(&p("/src/handler.go"))
-                .iter()
-                .map(|breakpoint| breakpoint.line)
-                .collect::<Vec<_>>(),
+            persisted.breakpoints_in(&p("/src/handler.go")).iter().map(|breakpoint| breakpoint.line).collect::<Vec<_>>(),
             vec![19, 21]
         );
         assert!(!persisted.toggle(&p("/src/handler.go"), 19));

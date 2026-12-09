@@ -41,7 +41,10 @@ pub enum CCompiler {
 /// How to compile the code a function came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
-    C { command: CompileCommand, compiler: CCompiler },
+    C {
+        command: CompileCommand,
+        compiler: CCompiler,
+    },
     Cargo {
         root: PathBuf,
         /// `["-p", "pkg", "--lib"]` or `["--bin", "name"]`.
@@ -51,7 +54,10 @@ pub enum Source {
         /// "dev", "release" or a custom profile.
         profile: String,
     },
-    Go { root: PathBuf, package: String },
+    Go {
+        root: PathBuf,
+        package: String,
+    },
 }
 
 impl Source {
@@ -85,11 +91,7 @@ impl Source {
             Source::C { compiler: CCompiler::Msvc, .. } => Vec::new(),
             _ => {
                 let at_o3 = current_flags.contains("-O3") || current_flags.contains("opt-level=3");
-                let mut variants = if at_o3 {
-                    vec![Variant::Native, Variant::O2]
-                } else {
-                    vec![Variant::O3, Variant::Native]
-                };
+                let mut variants = if at_o3 { vec![Variant::Native, Variant::O2] } else { vec![Variant::O3, Variant::Native] };
                 if matches!(self, Source::Cargo { .. }) {
                     variants.retain(|variant| *variant != Variant::O2 || at_o3);
                 }
@@ -217,10 +219,7 @@ pub fn find_compile_command(root: &Path, source: &Path) -> Option<CompileCommand
 
 /// Which compiler `program` is (asking it when its name doesn't say).
 pub fn c_compiler(program: &str) -> CCompiler {
-    let name = Path::new(program)
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
+    let name = Path::new(program).file_stem().map(|stem| stem.to_string_lossy().to_lowercase()).unwrap_or_default();
     if name == "clang-cl" {
         return CCompiler::ClangCl;
     }
@@ -377,22 +376,11 @@ pub fn parse_c_remarks(stderr: &str) -> Vec<Remark> {
             } else {
                 (RemarkKind::Analysis, "")
             };
-            remarks.push(Remark {
-                file,
-                line: number,
-                col,
-                kind,
-                pass: pass.to_owned(),
-                message: message.trim().to_owned(),
-            });
+            remarks.push(Remark { file, line: number, col, kind, pass: pass.to_owned(), message: message.trim().to_owned() });
             continue;
         }
         // GCC: "optimized: loop vectorized using 32 byte vectors".
-        for (prefix, kind) in [
-            ("optimized:", RemarkKind::Passed),
-            ("missed:", RemarkKind::Missed),
-            ("note:", RemarkKind::Analysis),
-        ] {
+        for (prefix, kind) in [("optimized:", RemarkKind::Passed), ("missed:", RemarkKind::Missed), ("note:", RemarkKind::Analysis)] {
             if let Some(message) = rest.strip_prefix(prefix) {
                 remarks.push(Remark {
                     file: file.clone(),
@@ -432,14 +420,7 @@ pub fn parse_rust_remarks(stderr: &str) -> Vec<Remark> {
         let Some((file, number, col, message)) = split_location(location) else {
             continue;
         };
-        remarks.push(Remark {
-            file,
-            line: number,
-            col,
-            kind,
-            pass: pass.trim().to_owned(),
-            message: message.to_owned(),
-        });
+        remarks.push(Remark { file, line: number, col, kind, pass: pass.trim().to_owned(), message: message.to_owned() });
     }
     remarks
 }
@@ -469,14 +450,7 @@ pub fn parse_go_remarks(stderr: &str) -> Vec<Remark> {
             "bce" => "bounds check kept".to_owned(),
             _ => message.to_owned(),
         };
-        remarks.push(Remark {
-            file,
-            line: number,
-            col,
-            kind,
-            pass: pass.to_owned(),
-            message,
-        });
+        remarks.push(Remark { file, line: number, col, kind, pass: pass.to_owned(), message });
     }
     remarks
 }
@@ -485,8 +459,7 @@ pub fn parse_go_remarks(stderr: &str) -> Vec<Remark> {
 /// branch"), for the remarks worth a pill (missed vectorization).
 pub fn short_remark(remark: &Remark) -> Option<String> {
     let message = remark.message.to_lowercase();
-    if !(message.contains("not vectorized") || message.contains("couldn't vectorize") || message.contains("not vectorize"))
-    {
+    if !(message.contains("not vectorized") || message.contains("couldn't vectorize") || message.contains("not vectorize")) {
         return None;
     }
     let reason = if message.contains("control flow") || message.contains("branch") || message.contains("if-convert") {
@@ -512,20 +485,14 @@ pub fn short_remark(remark: &Remark) -> Option<String> {
 /// Where to compile `function` of `binary` from, given the source file its
 /// lines come from and the project folder.
 pub fn source_for(root: &Path, binary: &Binary, function: &Function, source_file: &Path) -> Option<Source> {
-    let extension = source_file
-        .extension()
-        .map(|ext| ext.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
+    let extension = source_file.extension().map(|ext| ext.to_string_lossy().to_lowercase()).unwrap_or_default();
     match extension.as_str() {
         "rs" => cargo_source(root, binary, function),
         "go" => {
             let dir = source_file.parent()?;
             let relative = dir.strip_prefix(root).ok()?;
             let package = format!("./{}", relative.to_string_lossy().replace('\\', "/"));
-            Some(Source::Go {
-                root: root.to_path_buf(),
-                package: package.trim_end_matches('/').to_owned().replace("./.", "."),
-            })
+            Some(Source::Go { root: root.to_path_buf(), package: package.trim_end_matches('/').to_owned().replace("./.", ".") })
         }
         _ => {
             let command = find_compile_command(root, source_file)?;
@@ -556,9 +523,7 @@ struct CargoTarget {
 fn cargo_source(root: &Path, binary: &Binary, function: &Function) -> Option<Source> {
     let cargo = dove_os::paths::find_program("cargo")?;
     let output = process::run(
-        process::hidden(&cargo)
-            .args(["metadata", "--no-deps", "--format-version", "1"])
-            .current_dir(root),
+        process::hidden(&cargo).args(["metadata", "--no-deps", "--format-version", "1"]).current_dir(root),
         None,
         &Cancel::new(),
     )
@@ -586,20 +551,12 @@ fn cargo_source(root: &Path, binary: &Binary, function: &Function) -> Option<Sou
             } else {
                 continue;
             };
-            return Some(Source::Cargo {
-                root: root.to_path_buf(),
-                selection,
-                crate_name: target_crate,
-                profile,
-            });
+            return Some(Source::Cargo { root: root.to_path_buf(), selection, crate_name: target_crate, profile });
         }
     }
     // Generic code of a dependency instantiated in the binary: compile the
     // binary's own crate.
-    let package = metadata
-        .packages
-        .iter()
-        .find(|package| package.targets.iter().any(|target| target.name == bin_stem))?;
+    let package = metadata.packages.iter().find(|package| package.targets.iter().any(|target| target.name == bin_stem))?;
     Some(Source::Cargo {
         root: root.to_path_buf(),
         selection: vec!["-p".into(), package.name.clone(), "--bin".into(), bin_stem.clone()],
@@ -634,12 +591,7 @@ fn cargo_rustc(
     args.extend(rustc_args.iter().map(|arg| (*arg).to_owned()));
     let output = run_in(root, &cargo.to_string_lossy(), &args, cancel)?;
     if !output.success {
-        let error = output
-            .stderr
-            .lines()
-            .find(|line| line.starts_with("error"))
-            .unwrap_or("cargo rustc failed")
-            .to_owned();
+        let error = output.stderr.lines().find(|line| line.starts_with("error")).unwrap_or("cargo rustc failed").to_owned();
         return Err(error);
     }
     Ok(output)
@@ -683,24 +635,14 @@ pub fn remarks(source: &Source, cancel: &Cancel) -> Result<Vec<Remark>, String> 
             let _ = std::fs::remove_file(&object);
             Ok(parse_c_remarks(&output.stderr))
         }
-        Source::Cargo {
-            root,
-            selection,
-            crate_name,
-            profile,
-        } => {
+        Source::Cargo { root, selection, crate_name, profile } => {
             let target_dir = cargo_target_dir(root, "remarks");
             let output = cargo_rustc(
                 root,
                 selection,
                 profile,
                 &target_dir,
-                &[
-                    "-C",
-                    "remark=loop-vectorize,slp-vectorizer,loop-unroll,licm,inline",
-                    "-C",
-                    "debuginfo=1",
-                ],
+                &["-C", "remark=loop-vectorize,slp-vectorizer,loop-unroll,licm,inline", "-C", "debuginfo=1"],
                 cancel,
             )?;
             // cargo replays nothing for a fresh crate: keep the last run's.
@@ -710,9 +652,7 @@ pub fn remarks(source: &Source, cancel: &Cancel) -> Result<Vec<Remark>, String> 
                 let _ = std::fs::write(&cache, &output.stderr);
                 Ok(remarks)
             } else {
-                Ok(std::fs::read_to_string(&cache)
-                    .map(|text| parse_rust_remarks(&text))
-                    .unwrap_or(remarks))
+                Ok(std::fs::read_to_string(&cache).map(|text| parse_rust_remarks(&text)).unwrap_or(remarks))
             }
         }
         Source::Go { root, package } => {
@@ -751,12 +691,7 @@ pub fn llvm_ir(source: &Source, function: &Function, cancel: &Cancel) -> Result<
                     args.extend(["-S".into(), "-emit-llvm".into(), "-o".into(), out.to_string_lossy().into_owned()]);
                 }
                 CCompiler::ClangCl => {
-                    args.extend([
-                        "/clang:-S".into(),
-                        "/clang:-emit-llvm".into(),
-                        "/clang:-o".into(),
-                        format!("/clang:{}", out.display()),
-                    ]);
+                    args.extend(["/clang:-S".into(), "/clang:-emit-llvm".into(), "/clang:-o".into(), format!("/clang:{}", out.display())]);
                 }
                 _ => return Err(source.no_ir_reason().unwrap_or("No LLVM IR").to_owned()),
             }
@@ -768,22 +703,10 @@ pub fn llvm_ir(source: &Source, function: &Function, cancel: &Cancel) -> Result<
             let _ = std::fs::remove_file(&out);
             text
         }
-        Source::Cargo {
-            root,
-            selection,
-            crate_name,
-            profile,
-        } => {
+        Source::Cargo { root, selection, crate_name, profile } => {
             let target_dir = cargo_target_dir(root, "ir");
             let started = SystemTime::now();
-            cargo_rustc(
-                root,
-                selection,
-                profile,
-                &target_dir,
-                &["--emit=llvm-ir,link", "-C", "codegen-units=1"],
-                cancel,
-            )?;
+            cargo_rustc(root, selection, profile, &target_dir, &["--emit=llvm-ir,link", "-C", "codegen-units=1"], cancel)?;
             let deps = target_dir.join(profile_dir(profile)).join("deps");
             let file = newest_with(&deps, &format!("{crate_name}-"), "ll").ok_or("rustc wrote no IR")?;
             let _ = started;
@@ -802,9 +725,7 @@ fn newest_with(dir: &Path, prefix: &str, extension: &str) -> Option<PathBuf> {
         .map(|entry| entry.path())
         .filter(|path| {
             path.extension().is_some_and(|ext| ext == extension)
-                && path
-                    .file_name()
-                    .is_some_and(|name| name.to_string_lossy().starts_with(prefix))
+                && path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(prefix))
         })
         .max_by_key(|path| std::fs::metadata(path).and_then(|meta| meta.modified()).ok())
 }
@@ -830,11 +751,7 @@ fn names_function(symbol: &str, function: &Function) -> bool {
             _ => {}
         }
     }
-    let segments: Vec<&str> = plain
-        .split("::")
-        .map(str::trim)
-        .filter(|segment| !segment.is_empty() && !segment.starts_with('{'))
-        .collect();
+    let segments: Vec<&str> = plain.split("::").map(str::trim).filter(|segment| !segment.is_empty() && !segment.starts_with('{')).collect();
     if segments.is_empty() {
         return symbol == function.name;
     }
@@ -894,10 +811,7 @@ pub fn extract_function(module: &str, function: &Function) -> Option<Vec<IrLine>
         // Other attachments (", !tbaa !7", "!prof !3").
         while let Some(at) = text.find(", !") {
             let rest = &text[at + 3..];
-            let end = rest
-                .find(", !")
-                .map(|next| at + 3 + next)
-                .unwrap_or(text.len());
+            let end = rest.find(", !").map(|next| at + 3 + next).unwrap_or(text.len());
             // ", !prof !20": a name and a node.
             if text[at + 2..end].split_whitespace().count() <= 2 {
                 text = format!("{}{}", &text[..at], &text[end..]);
@@ -908,10 +822,7 @@ pub fn extract_function(module: &str, function: &Function) -> Option<Vec<IrLine>
         if let Some(brace) = text.rfind(" !dbg !") {
             text.truncate(brace);
         }
-        out.push(IrLine {
-            text: text.trim_end().to_owned(),
-            line: source_line,
-        });
+        out.push(IrLine { text: text.trim_end().to_owned(), line: source_line });
         if line.starts_with('}') {
             break;
         }
@@ -948,12 +859,7 @@ pub fn compare_object(source: &Source, variant: Variant, cancel: &Cancel) -> Res
             }
             Ok(object)
         }
-        Source::Cargo {
-            root,
-            selection,
-            crate_name,
-            profile,
-        } => {
+        Source::Cargo { root, selection, crate_name, profile } => {
             let target_dir = cargo_target_dir(root, &format!("compare-{variant:?}").to_lowercase());
             let flag = match variant {
                 Variant::O3 => "opt-level=3",
@@ -1052,9 +958,7 @@ note: optimization remark for loop-unroll at /p/src/main.rs:20:9: unrolled loop 
 
     #[test]
     fn commands_lose_their_outputs() {
-        let args: Vec<String> = split_command(
-            r#"clang++ -Isrc -O2 -g -MD -MF dep.d -o out/x.o -c "src/my file.cpp""#,
-        );
+        let args: Vec<String> = split_command(r#"clang++ -Isrc -O2 -g -MD -MF dep.d -o out/x.o -c "src/my file.cpp""#);
         assert_eq!(args.last().map(String::as_str), Some("src/my file.cpp"));
         assert_eq!(base_args(&args, false), ["-Isrc", "-O2", "-g", "src/my file.cpp"]);
         assert_eq!(base_args(&args, true), ["-Isrc", "-g", "src/my file.cpp"]);
@@ -1072,12 +976,7 @@ define dso_local noundef float @_Z12total_weightNSt3__14spanIK8ParticleLm1844674
 !12 = !DILocation(line: 15, column: 5, scope: !10)
 !13 = !DILocation(line: 18, column: 5, scope: !10)
 "#;
-        let function = Function {
-            name: "total_weight(std::span<Particle const>)".into(),
-            symbol: None,
-            addr: 0,
-            size: 0,
-        };
+        let function = Function { name: "total_weight(std::span<Particle const>)".into(), symbol: None, addr: 0, size: 0 };
         let ir = extract_function(module, &function).unwrap();
         // define, icmp, br, ret and the closing brace; the #dbg_value record is dropped.
         assert_eq!(ir.len(), 5);
@@ -1086,12 +985,7 @@ define dso_local noundef float @_Z12total_weightNSt3__14spanIK8ParticleLm1844674
         assert_eq!(ir[1].line, Some(15));
         assert_eq!(ir[2].text, "  br i1 %3, label %10, label %4");
         assert_eq!(ir[3].line, Some(18));
-        let rust = Function {
-            name: "disasm_rust::total_weight".into(),
-            symbol: None,
-            addr: 0,
-            size: 0,
-        };
+        let rust = Function { name: "disasm_rust::total_weight".into(), symbol: None, addr: 0, size: 0 };
         assert!(names_function("_ZN11disasm_rust12total_weight17h0123456789abcdefE", &rust));
         assert!(!names_function("_ZN11disasm_rust3dot17h0123456789abcdefE", &rust));
     }

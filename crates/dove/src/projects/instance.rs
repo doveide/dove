@@ -89,11 +89,7 @@ pub enum Launch {
 /// (`automation`), keeps to itself.
 pub fn decide(args: &Args, automation: bool) -> Launch {
     let folder = args.folder.clone();
-    if args.new_instance || automation {
-        Launch::Isolated { folder }
-    } else {
-        Launch::Shared { folder }
-    }
+    if args.new_instance || automation { Launch::Isolated { folder } } else { Launch::Shared { folder } }
 }
 
 /// What one launch asks the running instance.
@@ -162,9 +158,7 @@ fn connect() -> Option<Stream> {
 /// once, in the main instance, after its window opened.
 pub fn serve(cx: &mut App, reopen: impl Fn(Option<PathBuf>, &mut App) + 'static) {
     let (requests, incoming) = smol::channel::unbounded::<(Request, Stream)>();
-    let spawned = std::thread::Builder::new()
-        .name("dove-instance".into())
-        .spawn(move || listen(&requests));
+    let spawned = std::thread::Builder::new().name("dove-instance".into()).spawn(move || listen(&requests));
     if let Err(err) = spawned {
         log::warn!("can't serve other dove launches: {err}");
         return;
@@ -236,9 +230,7 @@ fn listen(requests: &smol::channel::Sender<(Request, Stream)>) {
         match listener.accept() {
             Ok(stream) => {
                 let requests = requests.clone();
-                let _ = std::thread::Builder::new()
-                    .name("dove-instance-client".into())
-                    .spawn(move || read_request(stream, &requests));
+                let _ = std::thread::Builder::new().name("dove-instance-client".into()).spawn(move || read_request(stream, &requests));
             }
             Err(err) => {
                 log::warn!("dove instance endpoint {}: {err}", endpoint.path().display());
@@ -287,15 +279,9 @@ mod tests {
     #[test]
     fn launches_share_the_running_dove_unless_kept_apart() {
         let folder = Some(PathBuf::from("/code/kestrel"));
-        assert_eq!(
-            decide(&args(&["/code/kestrel"]), false),
-            Launch::Shared { folder: folder.clone() }
-        );
+        assert_eq!(decide(&args(&["/code/kestrel"]), false), Launch::Shared { folder: folder.clone() });
         assert_eq!(decide(&args(&[]), false), Launch::Shared { folder: None });
-        assert_eq!(
-            decide(&args(&["--new-instance", "/code/kestrel"]), false),
-            Launch::Isolated { folder: folder.clone() }
-        );
+        assert_eq!(decide(&args(&["--new-instance", "/code/kestrel"]), false), Launch::Isolated { folder: folder.clone() });
         // The automation harness implies --new-instance.
         assert_eq!(decide(&args(&["/code/kestrel"]), true), Launch::Isolated { folder });
         assert_eq!(decide(&args(&[]), true), Launch::Isolated { folder: None });

@@ -71,14 +71,11 @@ pub fn toasts(shell: &Entity<ProjectShell>, cx: &App) -> Option<AnyElement> {
         }
         if let Some(info) = logo {
             tile = tile.child(
-                div()
-                    .absolute()
-                    .left(px(16.))
-                    .top(px(16.))
-                    .rounded_full()
-                    .border_2()
-                    .border_color(t.panel_bg)
-                    .child(agent_logo(&info, px(16.), &t)),
+                div().absolute().left(px(16.)).top(px(16.)).rounded_full().border_2().border_color(t.panel_bg).child(agent_logo(
+                    &info,
+                    px(16.),
+                    &t,
+                )),
             );
         }
         column = column.child(
@@ -113,14 +110,7 @@ pub fn toasts(shell: &Entity<ProjectShell>, cx: &App) -> Option<AnyElement> {
                 ),
         );
     }
-    Some(
-        div()
-            .absolute()
-            .right(px(TOAST_RIGHT))
-            .bottom(bar_top + px(TOAST_ABOVE_BAR))
-            .child(column)
-            .into_any_element(),
-    )
+    Some(div().absolute().right(px(TOAST_RIGHT)).bottom(bar_top + px(TOAST_ABOVE_BAR)).child(column).into_any_element())
 }
 
 fn toast_card(t: &Tokens) -> Div {
@@ -140,20 +130,9 @@ fn toast_card(t: &Tokens) -> Div {
 }
 
 fn toast_title(text: String, t: &Tokens) -> Div {
-    div()
-        .truncate()
-        .text_size(px(13.))
-        .line_height(px(16.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(t.text)
-        .child(text)
+    div().truncate().text_size(px(13.)).line_height(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(text)
 }
 
 fn toast_detail(text: String, t: &Tokens) -> Div {
-    div()
-        .truncate()
-        .text_size(px(11.5))
-        .line_height(px(14.))
-        .text_color(t.text_muted)
-        .child(text)
+    div().truncate().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(text)
 }

@@ -74,27 +74,16 @@ impl CustomForm {
         let pattern = input(pattern, "(?P<status>…)(?P<name>…)", window, cx);
         let report = input(report, "build/test-results.xml", window, cx);
         command.update(cx, |command, cx| command.focus(window, cx));
-        Self {
-            command,
-            pattern,
-            report,
-            choice,
-            error: None,
-            on_done,
-        }
+        Self { command, pattern, report, choice, error: None, on_done }
     }
 
     fn config(&self, cx: &App) -> CustomConfig {
         CustomConfig {
             command: self.command.read(cx).value().trim().to_owned(),
             format: match self.choice {
-                Choice::Regex => CustomFormat::Regex {
-                    pattern: self.pattern.read(cx).value().trim().to_owned(),
-                },
+                Choice::Regex => CustomFormat::Regex { pattern: self.pattern.read(cx).value().trim().to_owned() },
                 Choice::Tap => CustomFormat::Tap,
-                Choice::Junit => CustomFormat::Junit {
-                    report: self.report.read(cx).value().trim().to_owned(),
-                },
+                Choice::Junit => CustomFormat::Junit { report: self.report.read(cx).value().trim().to_owned() },
             },
         }
     }
@@ -111,28 +100,14 @@ impl CustomForm {
     }
 
     fn field(label: &'static str, input: &Entity<InputState>, t: &Tokens) -> impl IntoElement {
-        v_flex()
-            .gap(px(5.))
-            .child(div().text_size(px(11.5)).text_color(t.text_muted).child(label))
-            .child(
-                h_flex()
-                    .h(px(30.))
-                    .px(px(10.))
-                    .rounded(px(8.))
-                    .bg(t.well_bg)
-                    .border_1()
-                    .border_color(t.border)
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(input)
-                                .small()
-                                .appearance(false)
-                                .px_0()
-                                .font_family(t.mono_font.clone())
-                                .text_size(px(12.)),
-                        ),
-                    ),
-            )
+        v_flex().gap(px(5.)).child(div().text_size(px(11.5)).text_color(t.text_muted).child(label)).child(
+            h_flex().h(px(30.)).px(px(10.)).rounded(px(8.)).bg(t.well_bg).border_1().border_color(t.border).child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(input).small().appearance(false).px_0().font_family(t.mono_font.clone()).text_size(px(12.))),
+            ),
+        )
     }
 }
 
@@ -141,13 +116,7 @@ impl Render for CustomForm {
         let t = tokens(cx);
         let mut choices = h_flex().gap(px(6.));
         for (ix, choice) in Choice::ALL.into_iter().enumerate() {
-            let on = ease(
-                ease_id("tests-form-choice", ix as u64),
-                if choice == self.choice { 1. } else { 0. },
-                SELECT_EASE,
-                window,
-                cx,
-            );
+            let on = ease(ease_id("tests-form-choice", ix as u64), if choice == self.choice { 1. } else { 0. }, SELECT_EASE, window, cx);
             choices = choices.child(
                 div()
                     .id(("tests-form-choice", ix))
@@ -185,13 +154,7 @@ impl Render for CustomForm {
                 h_flex()
                     .gap(px(8.))
                     .child(Icon::new(IconName::SquareTerminal).size(px(14.)).text_color(t.accent))
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.text)
-                            .child("Test command"),
-                    ),
+                    .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child("Test command")),
             )
             .child(
                 div()
@@ -200,22 +163,11 @@ impl Render for CustomForm {
                     .child("For a folder dove has no test runner for: the command that runs every test, and how to read what it prints."),
             )
             .child(Self::field("Command", &self.command, &t))
-            .child(
-                v_flex()
-                    .gap(px(5.))
-                    .child(div().text_size(px(11.5)).text_color(t.text_muted).child("Results"))
-                    .child(choices),
-            )
-            .when(self.choice == Choice::Regex, |this| {
-                this.child(Self::field("Pattern", &self.pattern, &t))
-            })
-            .when(self.choice == Choice::Junit, |this| {
-                this.child(Self::field("Report file", &self.report, &t))
-            })
+            .child(v_flex().gap(px(5.)).child(div().text_size(px(11.5)).text_color(t.text_muted).child("Results")).child(choices))
+            .when(self.choice == Choice::Regex, |this| this.child(Self::field("Pattern", &self.pattern, &t)))
+            .when(self.choice == Choice::Junit, |this| this.child(Self::field("Report file", &self.report, &t)))
             .child(div().text_size(px(11.5)).text_color(t.text_muted).child(hint))
-            .when_some(self.error.clone(), |this, error| {
-                this.child(div().text_size(px(12.)).text_color(t.danger).child(error))
-            })
+            .when_some(self.error.clone(), |this, error| this.child(div().text_size(px(12.)).text_color(t.danger).child(error)))
             .child(
                 h_flex()
                     .gap(px(6.))

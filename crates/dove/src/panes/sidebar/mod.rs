@@ -24,18 +24,18 @@ use gpui_kit::component::{
     kbd::Kbd,
     tooltip::{ManagedTooltipExt as _, Tooltip},
 };
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use gpui_kit::component::{h_flex, v_flex};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    kit::Control as _,
     panes::{
         PaneDeps,
         explorer::{self, FileTree, TreeEvent},
         panel_state,
     },
-    kit::Control as _,
     theme::tokens,
 };
 use outline::OutlineView;
@@ -273,15 +273,8 @@ impl SidebarPanel {
     /// The hidden sidebar's strip: one icon per tab.
     fn render_rail(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = tokens(cx);
-        v_flex()
-            .id("sidebar-rail")
-            .size_full()
-            .items_center()
-            .gap(px(4.))
-            .py(px(8.))
-            .px(px(4.))
-            .bg(t.chrome_bg)
-            .children(SidebarTab::ALL.into_iter().map(|tab| {
+        v_flex().id("sidebar-rail").size_full().items_center().gap(px(4.)).py(px(8.)).px(px(4.)).bg(t.chrome_bg).children(
+            SidebarTab::ALL.into_iter().map(|tab| {
                 let current = self.tab == tab;
                 let (icon, size) = tab.icon();
                 div()
@@ -311,7 +304,8 @@ impl SidebarPanel {
                         this.tab = tab;
                         cx.emit(SidebarEvent::Expand(tab));
                     }))
-            }))
+            }),
+        )
     }
 }
 

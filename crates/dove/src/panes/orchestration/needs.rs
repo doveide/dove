@@ -59,12 +59,7 @@ pub struct NeedsPanel {
 }
 
 impl NeedsPanel {
-    pub fn new(
-        deps: PaneDeps,
-        orchestration: Option<Entity<Orchestration>>,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(deps: PaneDeps, orchestration: Option<Entity<Orchestration>>, _: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut subscriptions = Vec::new();
         if let Some(orchestration) = &orchestration {
             subscriptions.push(cx.observe(orchestration, |_, _, cx| cx.notify()));
@@ -159,7 +154,7 @@ impl NeedsPanel {
         match ticked.iter().position(|known| *known == option) {
             Some(at) => {
                 ticked.remove(at);
-            },
+            }
             None => ticked.push(option),
         }
         cx.notify();
@@ -186,11 +181,9 @@ impl NeedsPanel {
         };
         let orchestration = orchestration.read(cx);
         let lead = orchestration.session().clone();
-        let (Some(held), Some(session), Some(agent_dir)) = (
-            orchestration.held_of(worker).cloned(),
-            lead.read(cx).session_id().cloned(),
-            dove_agents::native::agent_dir(),
-        ) else {
+        let (Some(held), Some(session), Some(agent_dir)) =
+            (orchestration.held_of(worker).cloned(), lead.read(cx).session_id().cloned(), dove_agents::native::agent_dir())
+        else {
             return;
         };
         let lead = lead.downgrade();
@@ -204,11 +197,7 @@ impl NeedsPanel {
     fn merge(&self, worker: &str, discard: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(orchestration) = &self.orchestration {
             orchestration.update(cx, |orchestration, cx| {
-                if discard {
-                    orchestration.discard(worker, window, cx)
-                } else {
-                    orchestration.merge(worker, window, cx)
-                }
+                if discard { orchestration.discard(worker, window, cx) } else { orchestration.merge(worker, window, cx) }
             });
         }
     }
@@ -263,8 +252,7 @@ impl NeedsPanel {
     ) -> Option<AnyElement> {
         let subagents = session.subagents();
         let avatar = |name: Option<&str>| -> AnyElement {
-            name.and_then(|name| avatar_of(subagents, name, 24., t))
-                .unwrap_or_else(|| agent_logo(session.info(), px(24.), t))
+            name.and_then(|name| avatar_of(subagents, name, 24., t)).unwrap_or_else(|| agent_logo(session.info(), px(24.), t))
         };
         let key = need.key();
         let row = match need {
@@ -281,10 +269,13 @@ impl NeedsPanel {
                 };
                 let changing = self.directing.as_ref().is_some_and(|(open, _)| *open == approval.id);
                 let mut buttons: Vec<AnyElement> = Vec::new();
-                for (ix, (option, label, primary)) in
-                    [(GUARD_STOP, "Stop", false), (GUARD_CHANGE, if changing { "Cancel" } else { "Change approach" }, false), (GUARD_CONTINUE, "Continue", true)]
-                        .into_iter()
-                        .enumerate()
+                for (ix, (option, label, primary)) in [
+                    (GUARD_STOP, "Stop", false),
+                    (GUARD_CHANGE, if changing { "Cancel" } else { "Change approach" }, false),
+                    (GUARD_CONTINUE, "Continue", true),
+                ]
+                .into_iter()
+                .enumerate()
                 {
                     if !approval.options.iter().any(|known| known.id.as_ref() == option) {
                         continue;
@@ -295,16 +286,16 @@ impl NeedsPanel {
                         .child(crate::panes::agent::guard_probe(format!("needs-{option}")));
                     buttons.push(if option == GUARD_CHANGE {
                         button
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.toggle_direction(approval_id.clone(), window, cx)
-                            }))
+                            .on_click(
+                                cx.listener(move |this, _: &ClickEvent, window, cx| this.toggle_direction(approval_id.clone(), window, cx)),
+                            )
                             .into_any_element()
                     } else {
                         let answer = if option == GUARD_STOP { GuardAnswer::Stop } else { GuardAnswer::Continue };
                         button
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.answer_guard(approval_id.clone(), answer.clone(), cx)
-                            }))
+                            .on_click(
+                                cx.listener(move |this, _: &ClickEvent, _, cx| this.answer_guard(approval_id.clone(), answer.clone(), cx)),
+                            )
                             .into_any_element()
                     });
                 }
@@ -317,39 +308,49 @@ impl NeedsPanel {
                     .rounded(px(10.))
                     .bg(t.warning.opacity(0.10))
                     .child(
-                        h_flex()
-                            .w_full()
-                            .items_start()
-                            .gap(px(10.))
-                            .child(avatar(worker.as_deref()))
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(px(2.))
-                                    .child(
-                                        h_flex()
-                                            .gap(px(5.))
-                                            .child(Icon::new(IconName::ShieldQuestionMark).size(px(12.)).text_color(t.warning))
-                                            .child(div().min_w_0().truncate().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.warning).child(heading)),
-                                    )
-                                    .when(!approval.title.starts_with("Guard"), |column| {
-                                        column.child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(approval.title.clone()))
-                                    })
-                                    .children(approval.detail.clone().map(|detail| {
+                        h_flex().w_full().items_start().gap(px(10.)).child(avatar(worker.as_deref())).child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.))
+                                .child(
+                                    h_flex()
+                                        .gap(px(5.))
+                                        .child(Icon::new(IconName::ShieldQuestionMark).size(px(12.)).text_color(t.warning))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.warning)
+                                                .child(heading),
+                                        ),
+                                )
+                                .when(!approval.title.starts_with("Guard"), |column| {
+                                    column.child(
                                         div()
-                                            .text_size(px(11.5))
-                                            .font_family(t.mono_font.clone())
-                                            .text_color(t.text_muted)
-                                            .child(model::first_line(&detail).to_string())
-                                    })),
-                            ),
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.text)
+                                            .child(approval.title.clone()),
+                                    )
+                                })
+                                .children(approval.detail.clone().map(|detail| {
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_family(t.mono_font.clone())
+                                        .text_color(t.text_muted)
+                                        .child(model::first_line(&detail).to_string())
+                                })),
+                        ),
                     )
                     .child(h_flex().w_full().flex_wrap().justify_end().gap(px(6.)).pl(px(34.)).children(buttons))
             }
             Need::Approval { id, worker }
                 if session.approvals().any(|approval| {
-                    approval.id == *id && approval.options.iter().any(|option| matches!(option.kind, ApprovalKind::Pick | ApprovalKind::Typed))
+                    approval.id == *id
+                        && approval.options.iter().any(|option| matches!(option.kind, ApprovalKind::Pick | ApprovalKind::Typed))
                 }) =>
             {
                 let approval = session.approvals().find(|approval| approval.id == *id)?.clone();
@@ -371,16 +372,18 @@ impl NeedsPanel {
                                     this.toggle_tick(approval_id.clone(), option_id.clone(), cx)
                                 }))
                                 .into_any_element()
-                        },
-                        ApprovalKind::Typed => action_button(element, if typing { "Cancel".into() } else { option.label.clone() }, false, t)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.toggle_direction(approval_id.clone(), window, cx)
-                            }))
-                            .into_any_element(),
+                        }
+                        ApprovalKind::Typed => {
+                            action_button(element, if typing { "Cancel".into() } else { option.label.clone() }, false, t)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.toggle_direction(approval_id.clone(), window, cx)
+                                }))
+                                .into_any_element()
+                        }
                         _ => action_button(element, option.label.clone(), false, t)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.respond(approval_id.clone(), option_id.clone(), cx)
-                            }))
+                            .on_click(
+                                cx.listener(move |this, _: &ClickEvent, _, cx| this.respond(approval_id.clone(), option_id.clone(), cx)),
+                            )
                             .into_any_element(),
                     });
                 }
@@ -403,21 +406,22 @@ impl NeedsPanel {
                     .rounded(px(10.))
                     .bg(t.warning.opacity(0.10))
                     .child(
-                        h_flex()
-                            .w_full()
-                            .items_start()
-                            .gap(px(10.))
-                            .child(avatar(worker.as_deref()))
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(px(2.))
-                                    .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(format!("{who}: {}", approval.title)))
-                                    .children(approval.detail.clone().map(|detail| {
-                                        div().text_size(px(11.5)).text_color(t.text_muted).child(detail)
-                                    })),
-                            ),
+                        h_flex().w_full().items_start().gap(px(10.)).child(avatar(worker.as_deref())).child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text)
+                                        .child(format!("{who}: {}", approval.title)),
+                                )
+                                .children(
+                                    approval.detail.clone().map(|detail| div().text_size(px(11.5)).text_color(t.text_muted).child(detail)),
+                                ),
+                        ),
                     )
                     .child(h_flex().w_full().flex_wrap().justify_end().gap(px(6.)).pl(px(34.)).children(buttons))
             }
@@ -465,9 +469,9 @@ impl NeedsPanel {
                     .map(|(ix, option)| {
                         let (approval_id, option_id) = (approval.id.clone(), option.id.clone());
                         action_button(("orchestration-option", ix), option.label.clone(), Some(ix) == primary, t)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.respond(approval_id.clone(), option_id.clone(), cx)
-                            }))
+                            .on_click(
+                                cx.listener(move |this, _: &ClickEvent, _, cx| this.respond(approval_id.clone(), option_id.clone(), cx)),
+                            )
                             .into_any_element()
                     })
                     .collect::<Vec<_>>();
@@ -475,7 +479,9 @@ impl NeedsPanel {
                     let (session, approval_id) = (orchestration.session().clone(), approval.id.clone());
                     buttons.push(
                         action_button("orchestration-open", "Open", true, t)
-                            .on_click(move |_, window, cx| crate::panes::agents_panel::show_request(session.clone(), approval_id.clone(), window, cx))
+                            .on_click(move |_, window, cx| {
+                                crate::panes::agents_panel::show_request(session.clone(), approval_id.clone(), window, cx)
+                            })
                             .into_any_element(),
                     );
                 }
@@ -505,27 +511,20 @@ impl NeedsPanel {
                         .rounded(px(10.))
                         .bg(t.warning.opacity(0.10))
                         .child(
-                            h_flex()
-                                .w_full()
-                                .items_start()
-                                .gap(px(10.))
-                                .child(avatar(worker.as_deref()))
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap(px(2.))
-                                        .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(title))
-                                        .children(detail.map(|detail| {
-                                            div().text_size(px(11.5)).text_color(t.text_muted).child(model::first_line(&detail).to_string())
-                                        })),
-                                ),
+                            h_flex().w_full().items_start().gap(px(10.)).child(avatar(worker.as_deref())).child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(2.))
+                                    .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(title))
+                                    .children(detail.map(|detail| {
+                                        div().text_size(px(11.5)).text_color(t.text_muted).child(model::first_line(&detail).to_string())
+                                    })),
+                            ),
                         )
                         .child(h_flex().w_full().flex_wrap().justify_end().gap(px(6.)).pl(px(34.)).children(buttons))
                 } else {
-                    item_row(&key, avatar(worker.as_deref()), title, detail, command, t)
-                        .bg(t.warning.opacity(0.10))
-                        .children(buttons)
+                    item_row(&key, avatar(worker.as_deref()), title, detail, command, t).bg(t.warning.opacity(0.10)).children(buttons)
                 }
             }
             Need::Merge { worker, clean } => {
@@ -535,10 +534,7 @@ impl NeedsPanel {
                 let (title, detail) = if *clean {
                     (format!("{worker} is ready to merge"), format!("w/{worker} · {counts}"))
                 } else {
-                    (
-                        format!("{worker}'s change conflicts with yours"),
-                        format!("w/{worker} · {counts} · your tree is untouched"),
-                    )
+                    (format!("{worker}'s change conflicts with yours"), format!("w/{worker} · {counts} · your tree is untouched"))
                 };
                 let review = {
                     let worker = worker.clone();
@@ -558,15 +554,10 @@ impl NeedsPanel {
                     if busy {
                         button.opacity(0.6).cursor_default()
                     } else {
-                        button.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.merge(&worker, discard, window, cx)
-                        }))
+                        button.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.merge(&worker, discard, window, cx)))
                     }
                 };
-                item_row(&key, avatar(Some(&**worker)), title, Some(detail), false, t)
-                    .bg(t.well_bg)
-                    .child(review)
-                    .child(settle)
+                item_row(&key, avatar(Some(&**worker)), title, Some(detail), false, t).bg(t.well_bg).child(review).child(settle)
             }
             Need::Question { id, from } => {
                 let message = session.messages().iter().find(|message| message.id == *id)?;
@@ -575,22 +566,16 @@ impl NeedsPanel {
                 let id = id.clone();
                 let answer = action_button(("orchestration-answer", name_id(&id)), if open { "Cancel" } else { "Answer" }, false, t)
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.toggle_answer(id.clone(), window, cx)));
-                item_row(&key, avatar(Some(&**from)), format!("{from} asked a question"), Some(body), false, t)
-                    .bg(t.well_bg)
-                    .child(answer)
+                item_row(&key, avatar(Some(&**from)), format!("{from} asked a question"), Some(body), false, t).bg(t.well_bg).child(answer)
             }
         };
         let answer_input = match need {
-            Need::Question { id, .. } => self
-                .answering
-                .as_ref()
-                .filter(|(answering, _)| answering == id)
-                .map(|(_, input)| self.render_answer(input)),
-            Need::Approval { id, .. } => self
-                .directing
-                .as_ref()
-                .filter(|(directing, _)| directing == id)
-                .map(|(_, input)| self.render_answer(input)),
+            Need::Question { id, .. } => {
+                self.answering.as_ref().filter(|(answering, _)| answering == id).map(|(_, input)| self.render_answer(input))
+            }
+            Need::Approval { id, .. } => {
+                self.directing.as_ref().filter(|(directing, _)| directing == id).map(|(_, input)| self.render_answer(input))
+            }
             _ => None,
         };
         let element = v_flex().w_full().gap(px(6.)).child(row).children(answer_input);
@@ -599,14 +584,10 @@ impl NeedsPanel {
             element.into_any_element()
         } else {
             element
-                .with_animation(
-                    ElementId::Name(format!("orchestration-enter-{key}").into()),
-                    Animation::new(period),
-                    |row, t| {
-                        let eased = 1. - (1. - t).powi(3);
-                        row.opacity(eased).mt(px(8. * (1. - eased)))
-                    },
-                )
+                .with_animation(ElementId::Name(format!("orchestration-enter-{key}").into()), Animation::new(period), |row, t| {
+                    let eased = 1. - (1. - t).powi(3);
+                    row.opacity(eased).mt(px(8. * (1. - eased)))
+                })
                 .into_any_element()
         })
     }
@@ -679,12 +660,7 @@ impl BasePanel for NeedsPanel {
         self.orchestration.is_some()
     }
 
-    fn on_added_to(
-        &mut self,
-        _: WeakEntity<gpui_kit::component::dock::TabGroup>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_added_to(&mut self, _: WeakEntity<gpui_kit::component::dock::TabGroup>, window: &mut Window, cx: &mut Context<Self>) {
         if self.orchestration.is_none() {
             remove_later(&self.deps, cx.entity(), window, cx);
         }
@@ -719,21 +695,15 @@ impl Panel for NeedsPanel {
         };
         let hold = orchestration.read(cx).hold_review();
         let refresh = orchestration.downgrade();
-        let menu = menu.item(PopupMenuItem::new("Check held changes again").icon(IconName::RefreshCw).on_click(
-            move |_, _, cx| {
-                let _ = refresh.update(cx, |orchestration, cx| orchestration.refresh(cx));
-            },
-        ));
+        let menu = menu.item(PopupMenuItem::new("Check held changes again").icon(IconName::RefreshCw).on_click(move |_, _, cx| {
+            let _ = refresh.update(cx, |orchestration, cx| orchestration.refresh(cx));
+        }));
         match hold {
             Some(hold) => {
                 let toggle = orchestration.downgrade();
-                menu.item(
-                    PopupMenuItem::new("Hold isolated changes for review")
-                        .checked(hold)
-                        .on_click(move |_, window, cx| {
-                            let _ = toggle.update(cx, |orchestration, cx| orchestration.set_hold_review(!hold, window, cx));
-                        }),
-                )
+                menu.item(PopupMenuItem::new("Hold isolated changes for review").checked(hold).on_click(move |_, window, cx| {
+                    let _ = toggle.update(cx, |orchestration, cx| orchestration.set_hold_review(!hold, window, cx));
+                }))
             }
             None => menu,
         }
@@ -751,12 +721,8 @@ impl Panel for NeedsPanel {
 impl Render for NeedsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
-        let root = div()
-            .id("orchestration-needs")
-            .track_focus(&self.focus_handle)
-            .size_full()
-            .font_family(t.ui_font.clone())
-            .text_color(t.text);
+        let root =
+            div().id("orchestration-needs").track_focus(&self.focus_handle).size_full().font_family(t.ui_font.clone()).text_color(t.text);
         let Some(orchestration) = self.orchestration.clone() else {
             return root;
         };
@@ -790,10 +756,7 @@ impl Render for NeedsPanel {
         let rows: Vec<AnyElement> = {
             let orchestration = orchestration.read(cx);
             let session = orchestration.session().read(cx);
-            needs
-                .iter()
-                .filter_map(|need| self.render_need(need, orchestration, session, &t, cx))
-                .collect()
+            needs.iter().filter_map(|need| self.render_need(need, orchestration, session, &t, cx)).collect()
         };
         root.child(
             div()

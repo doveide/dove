@@ -7,14 +7,14 @@ pub mod context;
 pub mod entries;
 pub(crate) mod owner;
 pub mod store;
-pub mod title;
 #[cfg(test)]
 pub(crate) mod testing;
+pub mod title;
 
 pub use compaction::{
-    COMPACTION_IN_PLACE_PROMPT, CompactionPlan, CompactionSettings, FileAccess, SummaryRequest, assemble_summary,
-    carry_cost, compaction_trigger, condensed_tokens, estimate_tokens, needs_compaction, pays_to_compact,
-    plan_compaction, summary_max_tokens, summary_requests,
+    COMPACTION_IN_PLACE_PROMPT, CompactionPlan, CompactionSettings, FileAccess, SummaryRequest, assemble_summary, carry_cost,
+    compaction_trigger, condensed_tokens, estimate_tokens, needs_compaction, pays_to_compact, plan_compaction, summary_max_tokens,
+    summary_requests,
 };
 pub use context::{SessionContext, build_context, interrupted_turn};
 pub use entries::{Entry, EntryBody};

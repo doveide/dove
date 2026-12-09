@@ -104,10 +104,7 @@ pub fn agent() -> &'static ureq::Agent {
 }
 
 fn env_timeout(name: &str) -> Option<Duration> {
-    let ms = std::env::var(name)
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_STREAM_TIMEOUT_MS);
+    let ms = std::env::var(name).ok().and_then(|value| value.trim().parse::<u64>().ok()).unwrap_or(DEFAULT_STREAM_TIMEOUT_MS);
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
@@ -256,12 +253,7 @@ fn send_once(agent: &ureq::Agent, url: &str, headers: &[(String, String)], body:
     }
     let response = request.send(body).map_err(|error| Failure::Network(error.to_string()))?;
     let status = response.status().as_u16();
-    log::debug!(
-        "llm request to {} ({} bytes): HTTP {status} headers after {} ms",
-        redact_url(url),
-        body.len(),
-        sent.elapsed().as_millis()
-    );
+    log::debug!("llm request to {} ({} bytes): HTTP {status} headers after {} ms", redact_url(url), body.len(), sent.elapsed().as_millis());
     if (200..300).contains(&status) {
         return Ok(response.into_body());
     }
@@ -375,7 +367,8 @@ impl FailureKind {
     /// tries", "The answer from Venice broke off 10 times", "Venice timed
     /// out after 300 s, 10 tries", "Rate limited by Venice, 10 tries".
     pub fn gave_up(self, provider: &str, tries: u32) -> String {
-        let (times, tried) = if tries == 1 { ("once".to_owned(), "1 try".to_owned()) } else { (format!("{tries} times"), format!("{tries} tries")) };
+        let (times, tried) =
+            if tries == 1 { ("once".to_owned(), "1 try".to_owned()) } else { (format!("{tries} times"), format!("{tries} tries")) };
         capitalized(&match self {
             Self::Connect => format!("couldn't reach {provider} after {tried}"),
             Self::Cut | Self::Loop => format!("{} {times}", self.phrase(provider)),
@@ -744,10 +737,7 @@ mod tests {
         assert_eq!(classify_error(None, "HTTP 503: upstream"), Retryable);
         assert_eq!(classify_error(None, "HTTP 401: invalid token"), Auth);
         assert_eq!(classify_error(None, "HTTP 400: tools.0: bad schema"), Fatal);
-        assert_eq!(
-            classify_error(None, "The input token count (1200000) exceeds the maximum number of tokens allowed"),
-            Overflow
-        );
+        assert_eq!(classify_error(None, "The input token count (1200000) exceeds the maximum number of tokens allowed"), Overflow);
         assert_eq!(classify_error(None, "refusal"), Fatal);
     }
 

@@ -129,10 +129,7 @@ static CHAINS: [ChainSpec; 3] = [
             },
             Spec {
                 // Debugger.
-                probes: &[
-                    Probe { program: "lldb-dap", query: VERSION_FLAG },
-                    Probe { program: "gdb", query: VERSION_FLAG },
-                ],
+                probes: &[Probe { program: "lldb-dap", query: VERSION_FLAG }, Probe { program: "gdb", query: VERSION_FLAG }],
             },
         ],
     },
@@ -214,11 +211,7 @@ pub async fn detect() -> Vec<Toolchain> {
         for task in tasks {
             tools.push(task.await);
         }
-        toolchains.push(Toolchain {
-            name: chain.name,
-            headline: headline(chain.headline, &tools),
-            tools,
-        });
+        toolchains.push(Toolchain { name: chain.name, headline: headline(chain.headline, &tools), tools });
     }
     toolchains
 }
@@ -288,17 +281,9 @@ fn probe(spec: &Spec, dirs: &[PathBuf], go: Option<&Path>) -> Tool {
                 .filter(|output| output.success)
                 .and_then(|output| parse_go_module_version(&output.text)),
         };
-        return Tool {
-            name: SharedString::new_static(candidate.program),
-            version: version.map(SharedString::from),
-            path: Some(path),
-        };
+        return Tool { name: SharedString::new_static(candidate.program), version: version.map(SharedString::from), path: Some(path) };
     }
-    Tool {
-        name: SharedString::new_static(spec.probes[0].program),
-        version: None,
-        path: None,
-    }
+    Tool { name: SharedString::new_static(spec.probes[0].program), version: None, path: None }
 }
 
 struct Output {
@@ -311,8 +296,7 @@ impl Output {
     /// Whether the tool ran: it exited cleanly, or printed a version without
     /// an error (MSVC's `cl` exits non-zero when given no input).
     fn usable(&self) -> bool {
-        self.success
-            || (parse_version(&self.text).is_some() && !self.text.to_ascii_lowercase().contains("error"))
+        self.success || (parse_version(&self.text).is_some() && !self.text.to_ascii_lowercase().contains("error"))
     }
 }
 
@@ -322,11 +306,7 @@ fn run(program: &Path, args: &[impl AsRef<OsStr>]) -> Option<Output> {
     let deadline = Instant::now() + PROBE_TIMEOUT;
     let (reader, writer) = std::io::pipe().ok()?;
     let mut command = Command::new(program);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(writer.try_clone().ok()?)
-        .stderr(writer);
+    command.args(args).stdin(Stdio::null()).stdout(writer.try_clone().ok()?).stderr(writer);
     dove_os::spawn::quiet(&mut command);
     let mut child = command.spawn().ok()?;
     // Close our copies of the write end so the reader sees end-of-file when
@@ -339,9 +319,7 @@ fn run(program: &Path, args: &[impl AsRef<OsStr>]) -> Option<Output> {
         let _ = reader.take(MAX_OUTPUT).read_to_end(&mut bytes);
         let _ = sender.send(bytes);
     });
-    let bytes = receiver
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .ok();
+    let bytes = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok();
 
     let status = loop {
         match child.try_wait() {
@@ -356,10 +334,7 @@ fn run(program: &Path, args: &[impl AsRef<OsStr>]) -> Option<Output> {
             }
         }
     };
-    Some(Output {
-        success: status?.success(),
-        text: String::from_utf8_lossy(&bytes?).into_owned(),
-    })
+    Some(Output { success: status?.success(), text: String::from_utf8_lossy(&bytes?).into_owned() })
 }
 
 /// The version in a tool's `--version` output: the first line that has one,
@@ -402,17 +377,9 @@ fn version_in_line(line: &str) -> Option<&str> {
 /// `v0.20.0`), without its prefix and any trailing punctuation.
 fn version_token(word: &str) -> Option<&str> {
     let word = word.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '\'' | '"' | '`'));
-    let word = word
-        .strip_prefix("go")
-        .or_else(|| word.strip_prefix(['v', 'V']))
-        .unwrap_or(word);
+    let word = word.strip_prefix("go").or_else(|| word.strip_prefix(['v', 'V'])).unwrap_or(word);
     let bytes = word.as_bytes();
-    let digits = |from: usize| {
-        bytes[from..]
-            .iter()
-            .take_while(|byte| byte.is_ascii_digit())
-            .count()
-    };
+    let digits = |from: usize| bytes[from..].iter().take_while(|byte| byte.is_ascii_digit()).count();
 
     // The numeric core: digits, then at least one `.digits`.
     let mut end = digits(0);
@@ -429,10 +396,7 @@ fn version_token(word: &str) -> Option<&str> {
     }
     // A pre-release suffix such as `-nightly`, `-beta.3` or `-stable`.
     if end + 1 < bytes.len() && bytes[end] == b'-' && bytes[end + 1].is_ascii_alphanumeric() {
-        let suffix = bytes[end + 1..]
-            .iter()
-            .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'.')
-            .count();
+        let suffix = bytes[end + 1..].iter().take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'.').count();
         end += 1 + suffix;
         while bytes[end - 1] == b'.' {
             end -= 1;
@@ -476,8 +440,15 @@ const PYTHON: Package = Package {
     pacman: "python",
     zypper: "python3",
 };
-const NODE: Package =
-    Package { name: "Node.js", winget: "OpenJS.NodeJS.LTS", brew: "node", apt: "nodejs npm", dnf: "nodejs npm", pacman: "nodejs npm", zypper: "" };
+const NODE: Package = Package {
+    name: "Node.js",
+    winget: "OpenJS.NodeJS.LTS",
+    brew: "node",
+    apt: "nodejs npm",
+    dnf: "nodejs npm",
+    pacman: "nodejs npm",
+    zypper: "",
+};
 
 /// The package that brings `language`'s compiler (a language id of the
 /// servers' registry).
@@ -534,7 +505,8 @@ mod tests {
             InstalledDir: C:/Users/me/llvm-mingw-20260616-ucrt-x86_64/bin\n";
         assert_eq!(version(llvm_mingw).as_deref(), Some("22.1.8"));
 
-        let official = "clang version 19.1.7\nTarget: x86_64-pc-windows-msvc\nThread model: posix\nInstalledDir: C:\\Program Files\\LLVM\\bin\n";
+        let official =
+            "clang version 19.1.7\nTarget: x86_64-pc-windows-msvc\nThread model: posix\nInstalledDir: C:\\Program Files\\LLVM\\bin\n";
         assert_eq!(version(official).as_deref(), Some("19.1.7"));
 
         let apple = "Apple clang version 15.0.0 (clang-1500.3.9.4)\nTarget: arm64-apple-darwin23.4.0\nThread model: posix\n";
@@ -596,24 +568,15 @@ mod tests {
     #[test]
     fn rust_tools() {
         assert_eq!(version("rustc 1.99.1 (58cf8f9c3 2026-10-13)\n").as_deref(), Some("1.99.1"));
-        assert_eq!(
-            version("rustc 1.93.0-nightly (1d60f9e07 2025-11-01)\n").as_deref(),
-            Some("1.93.0-nightly")
-        );
+        assert_eq!(version("rustc 1.93.0-nightly (1d60f9e07 2025-11-01)\n").as_deref(), Some("1.93.0-nightly"));
         assert_eq!(version("rustc 1.92.0-beta.3 (a1b2c3d4e 2025-11-02)\n").as_deref(), Some("1.92.0-beta.3"));
         assert_eq!(version("cargo 1.99.1 (5f94df478 2026-08-27)\n").as_deref(), Some("1.99.1"));
         let rustup = "rustup 1.29.3 (edbc831ce 2026-11-02)\n\
             info: This is the version for the rustup toolchain manager, not the rustc compiler.\n\
             info: the currently active `rustc` version is `rustc 1.99.1 (58cf8f9c3 2026-10-13)`\n";
         assert_eq!(version(rustup).as_deref(), Some("1.29.3"));
-        assert_eq!(
-            version("rustfmt 1.10.0-stable (58cf8f9c35 2026-10-13)\n").as_deref(),
-            Some("1.10.0-stable")
-        );
-        assert_eq!(
-            version("rust-analyzer 0.3.2593-standalone\n").as_deref(),
-            Some("0.3.2593-standalone")
-        );
+        assert_eq!(version("rustfmt 1.10.0-stable (58cf8f9c35 2026-10-13)\n").as_deref(), Some("1.10.0-stable"));
+        assert_eq!(version("rust-analyzer 0.3.2593-standalone\n").as_deref(), Some("0.3.2593-standalone"));
         // A rustup proxy whose component is missing prints no version.
         let missing = "error: Unknown binary 'rust-analyzer.exe' in official toolchain '1.99.1-x86_64-pc-windows-msvc'.\n";
         assert_eq!(version(missing), None);
@@ -652,23 +615,13 @@ mod tests {
             version: version.map(SharedString::new_static),
             path: found.then(|| PathBuf::from(name)),
         };
-        assert_eq!(
-            headline(Headline::Compiler, &[tool("clang", Some("19.1.7"), true)]).as_deref(),
-            Some("clang 19.1.7")
-        );
+        assert_eq!(headline(Headline::Compiler, &[tool("clang", Some("19.1.7"), true)]).as_deref(), Some("clang 19.1.7"));
         assert_eq!(headline(Headline::Compiler, &[tool("clang", None, false)]), None);
         assert_eq!(
-            headline(
-                Headline::Rust,
-                &[tool("rustc", Some("1.99.1"), true), tool("rustup", Some("1.29.3"), true)]
-            )
-            .as_deref(),
+            headline(Headline::Rust, &[tool("rustc", Some("1.99.1"), true), tool("rustup", Some("1.29.3"), true)]).as_deref(),
             Some("stable 1.99.1 · rustup")
         );
-        assert_eq!(
-            headline(Headline::Rust, &[tool("rustc", Some("1.93.0-nightly"), true)]).as_deref(),
-            Some("nightly 1.93.0")
-        );
+        assert_eq!(headline(Headline::Rust, &[tool("rustc", Some("1.93.0-nightly"), true)]).as_deref(), Some("nightly 1.93.0"));
     }
 
     #[test]

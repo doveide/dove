@@ -120,19 +120,15 @@ fn pick_default(items: Option<&Json>) -> Option<&Json> {
 /// token.
 pub(crate) fn mint_key(oauth_token: &str, endpoints: &Endpoints) -> anyhow::Result<String> {
     let http = Http::new(REQUEST_TIMEOUT);
-    let login = unwrap_envelope(
-        post(&http, &endpoints.business_login, None, &serde_json::json!({ "token": oauth_token }))?,
-        "business login",
-    )?;
+    let login =
+        unwrap_envelope(post(&http, &endpoints.business_login, None, &serde_json::json!({ "token": oauth_token }))?, "business login")?;
     let biz_token = trimmed(login.get("access_token"))
         .or_else(|| trimmed(login.get("accessToken")))
         .context("Z.AI business login returned no access token")?;
     let bearer = format!("Bearer {biz_token}");
 
-    let customer = unwrap_envelope(
-        get(&http, &format!("{}/api/biz/customer/getCustomerInfo", endpoints.biz_base), &bearer)?,
-        "customer lookup",
-    )?;
+    let customer =
+        unwrap_envelope(get(&http, &format!("{}/api/biz/customer/getCustomerInfo", endpoints.biz_base), &bearer)?, "customer lookup")?;
     let org = pick_default(customer.get("organizations"));
     let project = pick_default(org.and_then(|org| org.get("projects")));
     let (Some(organization_id), Some(project_id)) =

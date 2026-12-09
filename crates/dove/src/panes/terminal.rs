@@ -20,8 +20,8 @@ pub(crate) use command::CommandFeed;
 
 use std::{
     cell::RefCell,
-    rc::Rc,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{Arc, Mutex, PoisonError, mpsc},
     time::Duration,
 };
@@ -44,9 +44,9 @@ pub(crate) use shells::{Shell, default_command, frequent_commands, shells, shell
 use crate::{
     agents::{AgentSession, AgentStore},
     chrome::confirm::Confirm,
-    tasks,
     kit::{self, Btn, MenuItem, Role},
     panes::{PaneDeps, TerminalState, home_relative, panel_state, skin::menus},
+    tasks,
     theme::{Tokens, tokens, with_alpha},
 };
 
@@ -220,11 +220,8 @@ impl TerminalPanel {
         let group = deps.project.read(cx).root().to_path_buf();
         let opened = crate::remote::terminal::open(&cwd, &group, session, daemon.as_deref(), size, style(cx), window, cx)
             .map_err(|err| SharedString::from(format!("{err:#}")));
-        let (session, daemon, block) = opened
-            .as_ref()
-            .ok()
-            .map(|opened| (opened.session, opened.daemon.clone(), opened.shell.clone()))
-            .unwrap_or_default();
+        let (session, daemon, block) =
+            opened.as_ref().ok().map(|opened| (opened.session, opened.daemon.clone(), opened.shell.clone())).unwrap_or_default();
         let view = opened.map(|opened| opened.view);
         let mut panel = Self::with_view(deps, cwd, group, view, session, daemon, cx);
         panel.block = block;
@@ -235,8 +232,9 @@ impl TerminalPanel {
     /// of its own.
     pub(crate) fn with_shell(deps: PaneDeps, cwd: PathBuf, shell: Shell, _: &mut Window, cx: &mut Context<Self>) -> Self {
         let group = deps.project.read(cx).root().to_path_buf();
-        let view = TerminalView::spawn_program_with_env(shell.program.clone(), shell.args.clone(), Some(cwd.clone()), prefs::env(), style(cx), cx)
-            .map_err(|err| SharedString::from(format!("{err:#}")));
+        let view =
+            TerminalView::spawn_program_with_env(shell.program.clone(), shell.args.clone(), Some(cwd.clone()), prefs::env(), style(cx), cx)
+                .map_err(|err| SharedString::from(format!("{err:#}")));
         let mut panel = Self::with_view(deps, cwd, group, view, None, None, cx);
         panel.shell = Some(shell);
         panel
@@ -485,8 +483,7 @@ impl TerminalPanel {
         };
         // A run the agent stopped did not fail; the view has the exit code
         // as soon as it says the run ended.
-        let failed = !matches!(status, FeedStatus::Stopped { .. })
-            && view.read(cx).exit_status().is_some_and(|code| code != 0);
+        let failed = !matches!(status, FeedStatus::Stopped { .. }) && view.read(cx).exit_status().is_some_and(|code| code != 0);
         let t = tokens(cx);
         let colors = failed.then(|| dove_terminal::FailureColors { failure: t.red, rest: t.text_secondary });
         view.update(cx, |view, cx| view.mark_failures(colors, cx));
@@ -505,14 +502,15 @@ impl TerminalPanel {
         }
         let sessions = AgentStore::read_global(cx).sessions();
         let task = crate::tool_watch::existing_tabs(cx).and_then(|tabs| tabs.read(cx).task_of(pid));
-        let session = match task.and_then(|task| sessions.iter().find(|session| session.entity_id() == task)) {
-            Some(session) => session,
-            None => sessions.iter().find(|session| {
-                session.read(cx).items().iter().any(|item| {
-                    matches!(item, Item::Tool(call) if matches!(&call.card, Some(ToolCard::Service(card)) if card.pid == pid))
-                })
-            })?,
-        };
+        let session =
+            match task.and_then(|task| sessions.iter().find(|session| session.entity_id() == task)) {
+                Some(session) => session,
+                None => sessions.iter().find(|session| {
+                    session.read(cx).items().iter().any(
+                        |item| matches!(item, Item::Tool(call) if matches!(&call.card, Some(ToolCard::Service(card)) if card.pid == pid)),
+                    )
+                })?,
+            };
         let owner = Owner::of(session.clone(), self.service.as_ref().and_then(ServiceFeed::agent), cx);
         *self.owner.borrow_mut() = Some(owner.clone());
         Some(owner)
@@ -562,7 +560,8 @@ impl TerminalPanel {
             let session = owner.session.clone();
             // 147773: "● Reviewer wants to run cargo bench. Answer in the
             // Agents panel →", right under the output.
-            let line = format!("{} wants to run {}. Answer in the Agents panel \u{2192}", role.label(), crate::approvals::program(&command));
+            let line =
+                format!("{} wants to run {}. Answer in the Agents panel \u{2192}", role.label(), crate::approvals::program(&command));
             let render = move |_: &mut Window, cx: &mut App| {
                 let t = tokens(cx);
                 let row = (FONT_SIZE * LINE_HEIGHT).round();
@@ -604,11 +603,7 @@ impl TerminalPanel {
         self.exit_shown = code.is_some();
         let after = code.map(|code| {
             let failure = (code != 0).then(|| failed_line(&view.read(cx).last_lines(20))).flatten();
-            let card = Rc::new(ExitCard {
-                code,
-                shell: self.shell_name(cx).unwrap_or_else(|| "The shell".into()),
-                failure,
-            });
+            let card = Rc::new(ExitCard { code, shell: self.shell_name(cx).unwrap_or_else(|| "The shell".into()), failure });
             let panel = cx.entity().downgrade();
             let workspace = self.deps.workspace.clone();
             let render = move |_: &mut Window, cx: &mut App| Self::render_exited(&panel, &workspace, &card, cx);
@@ -819,10 +814,7 @@ impl TerminalPanel {
             (FeedStatus::Running { .. }, _) => (
                 with_alpha(role.color(&t), 0x14),
                 format!("{who}'s terminal"),
-                format!(
-                    "you're watching \u{b7} it runs in {}",
-                    if in_worktree { "the task's worktree" } else { "the project folder" }
-                ),
+                format!("you're watching \u{b7} it runs in {}", if in_worktree { "the task's worktree" } else { "the project folder" }),
                 match &self.command {
                     Some(command) => {
                         let command = command.clone();
@@ -888,9 +880,7 @@ impl TerminalPanel {
                         .cursor_pointer()
                         .hover(|button| button.bg(t.veil(0x0f)))
                         .child("Explain")
-                        .on_click(move |_, window, cx| {
-                            entity.update(cx, |this, cx| this.explain(&ExplainOutput, window, cx))
-                        })
+                        .on_click(move |_, window, cx| entity.update(cx, |this, cx| this.explain(&ExplainOutput, window, cx)))
                         .into_any_element(),
                 )
             }
@@ -1016,18 +1006,13 @@ impl TerminalPanel {
                 .py(px(12.))
                 .bg(t.panel_bg)
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(kit::spinner(13., t.text_secondary))
-                        .child(
-                            div()
-                                .font_family(t.mono_font.clone())
-                                .text_size(px(12.))
-                                .text_color(t.text_secondary)
-                                .child(format!("Starting {shell} in {}", home_relative(&self.cwd))),
-                        ),
+                    div().flex().items_center().gap(px(8.)).child(kit::spinner(13., t.text_secondary)).child(
+                        div()
+                            .font_family(t.mono_font.clone())
+                            .text_size(px(12.))
+                            .text_color(t.text_secondary)
+                            .child(format!("Starting {shell} in {}", home_relative(&self.cwd))),
+                    ),
                 )
                 .when(waited >= SLOW_START, |this| {
                     this.child(
@@ -1040,13 +1025,11 @@ impl TerminalPanel {
                             .rounded(px(7.))
                             .bg(t.veil(0x0a))
                             .child(Icon::new(IconName::RotateCcwClock).size(px(15.)).text_color(t.text_secondary))
-                            .child(
-                                div().flex_1().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(format!(
-                                    "Taking longer than usual: {} has been loading for {:.1} s. This is often nvm or conda.",
-                                    shells::startup_file(&program),
-                                    waited.as_secs_f32()
-                                )),
-                            ),
+                            .child(div().flex_1().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(format!(
+                                "Taking longer than usual: {} has been loading for {:.1} s. This is often nvm or conda.",
+                                shells::startup_file(&program),
+                                waited.as_secs_f32()
+                            ))),
                     )
                 })
                 .into_any_element(),
@@ -1055,7 +1038,12 @@ impl TerminalPanel {
 
     /// After the shell exited: the code, the line that failed, and Restart,
     /// the file, Explain.
-    fn render_exited(panel: &WeakEntity<Self>, workspace: &WeakEntity<crate::workspace::Workspace>, card: &ExitCard, cx: &App) -> AnyElement {
+    fn render_exited(
+        panel: &WeakEntity<Self>,
+        workspace: &WeakEntity<crate::workspace::Workspace>,
+        card: &ExitCard,
+        cx: &App,
+    ) -> AnyElement {
         let t = tokens(cx);
         let ExitCard { code, shell, failure } = card;
         let code = *code;
@@ -1063,66 +1051,57 @@ impl TerminalPanel {
         let workspace = workspace.clone();
         let failed = code != 0;
         div()
-                .flex()
-                .flex_col()
-                .flex_none()
-                .gap(px(7.))
-                .mt(px(8.))
-                // Clicks on the card are not a selection of the output.
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .px(px(12.))
-                .py(px(10.))
-                .rounded(px(9.))
-                .when(failed, |card| card.bg(with_alpha(t.red, 0x14)).border_1().border_color(with_alpha(t.red, 0x59)))
-                .when(!failed, |card| card.bg(t.veil(0x0a)))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(7.))
-                        .when(failed, |row| row.child(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.red)))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.text)
-                                .child(if failed { format!("{shell} exited with code {code}") } else { format!("{shell} exited") }),
-                        ),
-                )
-                .when_some(failure.as_ref().map(Failure::sentence), |card, sentence| {
-                    card.child(div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(sentence))
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .pt(px(2.))
-                        .child(
-                            Btn::new("dove-shell-restart", "Restart")
-                                .primary()
-                                .on_click(move |_, window, cx| {
-                                    let _ = restart.update(cx, |this, cx| this.restart(window, cx));
-                                }),
-                        )
-                        .when_some(failure.as_ref().and_then(|failure| failure.file.clone()), |row, (file, line)| {
-                            let label = format!("Open {}:{line}", home_relative(&file));
-                            row.child(Btn::new("dove-shell-open", label).on_click(move |_, window, cx| {
-                                let file = file.clone();
-                                let _ = workspace.update(cx, |workspace, cx| workspace.open_file_at(file, line, 0, window, cx));
-                            }))
-                        })
-                        .child(div().flex_1())
-                        .when(failed, |row| {
-                            row.child(
-                                explain_button("dove-shell-explain", &t)
-                                    .on_click(move |_, window, cx| {
-                                        let _ = explain.update(cx, |this, cx| this.explain(&ExplainOutput, window, cx));
-                                    }),
-                            )
-                        }),
-                )
-                .into_any_element()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(px(7.))
+            .mt(px(8.))
+            // Clicks on the card are not a selection of the output.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(9.))
+            .when(failed, |card| card.bg(with_alpha(t.red, 0x14)).border_1().border_color(with_alpha(t.red, 0x59)))
+            .when(!failed, |card| card.bg(t.veil(0x0a)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .when(failed, |row| row.child(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.red)))
+                    .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(if failed {
+                        format!("{shell} exited with code {code}")
+                    } else {
+                        format!("{shell} exited")
+                    })),
+            )
+            .when_some(failure.as_ref().map(Failure::sentence), |card, sentence| {
+                card.child(div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(sentence))
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .pt(px(2.))
+                    .child(Btn::new("dove-shell-restart", "Restart").primary().on_click(move |_, window, cx| {
+                        let _ = restart.update(cx, |this, cx| this.restart(window, cx));
+                    }))
+                    .when_some(failure.as_ref().and_then(|failure| failure.file.clone()), |row, (file, line)| {
+                        let label = format!("Open {}:{line}", home_relative(&file));
+                        row.child(Btn::new("dove-shell-open", label).on_click(move |_, window, cx| {
+                            let file = file.clone();
+                            let _ = workspace.update(cx, |workspace, cx| workspace.open_file_at(file, line, 0, window, cx));
+                        }))
+                    })
+                    .child(div().flex_1())
+                    .when(failed, |row| {
+                        row.child(explain_button("dove-shell-explain", &t).on_click(move |_, window, cx| {
+                            let _ = explain.update(cx, |this, cx| this.explain(&ExplainOutput, window, cx));
+                        }))
+                    }),
+            )
+            .into_any_element()
     }
 
     /// The right-click menu's rows. Its actions run on the terminal, with
@@ -1145,14 +1124,11 @@ impl TerminalPanel {
         };
         let keys = |action: &dyn Action| focus.as_ref().and_then(|focus| keys_in(action, focus, window));
         vec![
-            menus::with_keys(MenuItem::new("Copy"), keys(&input::Copy))
-                .disabled(!selected)
-                .on_select(run(|| Box::new(input::Copy))),
+            menus::with_keys(MenuItem::new("Copy"), keys(&input::Copy)).disabled(!selected).on_select(run(|| Box::new(input::Copy))),
             menus::with_keys(MenuItem::new("Paste"), keys(&input::Paste)).on_select(run(|| Box::new(input::Paste))),
             MenuItem::new("Select all").on_select(run(|| Box::new(SelectAllOutput))),
             MenuItem::separator(),
-            menus::with_keys(MenuItem::new("Add to chat").icon(IconName::Plus), keys(&AddToChat))
-                .on_select(run(|| Box::new(AddToChat))),
+            menus::with_keys(MenuItem::new("Add to chat").icon(IconName::Plus), keys(&AddToChat)).on_select(run(|| Box::new(AddToChat))),
             MenuItem::new("Explain this output").ai().on_select(run(|| Box::new(ExplainOutput))),
             MenuItem::separator(),
             menus::with_keys(MenuItem::new("Clear"), keys(&ClearTerminal)).on_select(run(|| Box::new(ClearTerminal))),
@@ -1213,11 +1189,8 @@ fn seconds(duration: Duration) -> String {
 /// FAILED. 10 passed; 2 failed").
 fn failed_tests(lines: &[String]) -> Option<(usize, usize)> {
     let summary = lines.iter().rev().find(|line| line.contains("test result:"))?;
-    let count = |word: &str| {
-        summary
-            .split([';', '.'])
-            .find_map(|part| part.trim().strip_suffix(word).and_then(|n| n.trim().parse::<usize>().ok()))
-    };
+    let count =
+        |word: &str| summary.split([';', '.']).find_map(|part| part.trim().strip_suffix(word).and_then(|n| n.trim().parse::<usize>().ok()));
     let passed = count("passed").unwrap_or(0);
     let failed = count("failed")?;
     (failed > 0).then_some((failed, passed + failed))
@@ -1302,12 +1275,7 @@ fn command_line(folder: &str, command: &str, muted: Hsla) -> String {
     let muted = Rgba::from(muted);
     let channel = |value: f32| (value.clamp(0., 1.) * 255.).round() as u8;
     let command = command.lines().next().unwrap_or_default();
-    format!(
-        "\x1b[38;2;{};{};{}m{folder} $\x1b[0m {command}\r\n",
-        channel(muted.r),
-        channel(muted.g),
-        channel(muted.b)
-    )
+    format!("\x1b[38;2;{};{};{}m{folder} $\x1b[0m {command}\r\n", channel(muted.r), channel(muted.g), channel(muted.b))
 }
 
 /// `\n` as `\r\n` (the service writes to a pipe, not a terminal, so nothing
@@ -1386,9 +1354,7 @@ impl BasePanel for TerminalPanel {
 
     fn dump(&self, cx: &App) -> PanelState {
         let view = self.terminal().map(|view| view.read(cx));
-        let cwd = view
-            .and_then(|view| view.working_directory().cloned())
-            .unwrap_or_else(|| self.cwd.clone());
+        let cwd = view.and_then(|view| view.working_directory().cloned()).unwrap_or_else(|| self.cwd.clone());
         let size = view.map(|view| view.grid_size()).map(|(cols, rows)| (cols as u16, rows as u16));
         let shell = self.shell.as_ref().map(|shell| (shell.name.to_string(), shell.program.clone(), shell.args.clone()));
         let state = TerminalState { cwd: Some(cwd), session: self.session, daemon: self.daemon.clone(), size, shell };
@@ -1499,9 +1465,13 @@ impl Render for TerminalPanel {
                                 ),
                         )
                         .child(div().text_size(px(12.)).text_color(t.text_secondary).child(error.clone()))
-                        .child(div().flex().child(Btn::new("dove-shell-retry", "Restart").primary().on_click(move |_, window, cx| {
-                            entity.update(cx, |this, cx| this.restart(window, cx))
-                        }))),
+                        .child(
+                            div().flex().child(
+                                Btn::new("dove-shell-retry", "Restart")
+                                    .primary()
+                                    .on_click(move |_, window, cx| entity.update(cx, |this, cx| this.restart(window, cx))),
+                            ),
+                        ),
                 )
                 .into_any_element(),
         }

@@ -23,8 +23,8 @@ use dove_build::{Diagnostic, Severity};
 use regex::Regex;
 
 use crate::{
-    Command, DebugTarget, Discovery, Failure, Kind, Location, OutputParser, Outcome, Project, RunPlan, Selection,
-    TestCase, TestEvent, TestResult, TestRunner,
+    Command, DebugTarget, Discovery, Failure, Kind, Location, Outcome, OutputParser, Project, RunPlan, Selection, TestCase, TestEvent,
+    TestResult, TestRunner,
     formats::junit::{self, JunitCase, assertion_values, relative_path, report_path},
     resolve,
 };
@@ -81,10 +81,7 @@ impl TestRunner for PytestRunner {
             .arg(format!("--junitxml={}", report.display()));
         if let Selection::Cases(cases) = selection {
             if cases.is_empty() {
-                return Ok(RunPlan {
-                    steps: Vec::new(),
-                    parser: Box::new(parser),
-                });
+                return Ok(RunPlan { steps: Vec::new(), parser: Box::new(parser) });
             }
             for case in cases {
                 parser.know(&case.id);
@@ -93,18 +90,14 @@ impl TestRunner for PytestRunner {
             if length > ARGS_LIMIT {
                 let path = report_path("pytest-args", "txt");
                 let ids: Vec<&str> = cases.iter().map(|case| case.id.as_str()).collect();
-                std::fs::write(&path, ids.join("\n"))
-                    .map_err(|err| format!("could not write {}: {err}", path.display()))?;
+                std::fs::write(&path, ids.join("\n")).map_err(|err| format!("could not write {}: {err}", path.display()))?;
                 command = command.arg(format!("@{}", path.display()));
                 parser.args_file = Some(path);
             } else {
                 command = command.args(cases.iter().map(|case| case.id.as_str()));
             }
         }
-        Ok(RunPlan {
-            steps: vec![command],
-            parser: Box::new(parser),
-        })
+        Ok(RunPlan { steps: vec![command], parser: Box::new(parser) })
     }
 
     fn debug(&self, project: &Project, case: &TestCase) -> Result<Command, String> {
@@ -164,8 +157,7 @@ fn has_test_files(dir: &Path, depth: u32) -> bool {
         if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             depth > 0 && !name.starts_with(['.', '_']) && has_test_files(&entry.path(), depth - 1)
         } else {
-            name.strip_suffix(".py")
-                .is_some_and(|stem| stem.starts_with("test_") || stem.ends_with("_test"))
+            name.strip_suffix(".py").is_some_and(|stem| stem.starts_with("test_") || stem.ends_with("_test"))
         }
     })
 }
@@ -179,17 +171,11 @@ fn python(dir: &Path) -> Option<PathBuf> {
         .iter()
         .flat_map(|venv| VENV_PYTHONS.iter().map(move |python| dir.join(venv).join(python)))
         .find(|path| path.is_file())
-        .or_else(|| {
-            ["python", "python3", "py"]
-                .into_iter()
-                .filter_map(dove_os::paths::find_program)
-                .find(|path| !is_store_alias(path))
-        })
+        .or_else(|| ["python", "python3", "py"].into_iter().filter_map(dove_os::paths::find_program).find(|path| !is_store_alias(path)))
 }
 
 fn is_store_alias(path: &Path) -> bool {
-    path.components()
-        .any(|part| part.as_os_str().to_string_lossy().eq_ignore_ascii_case("WindowsApps"))
+    path.components().any(|part| part.as_os_str().to_string_lossy().eq_ignore_ascii_case("WindowsApps"))
 }
 
 /// The last `count` non-empty lines of `text`.
@@ -239,9 +225,7 @@ fn locate(cases: &mut [TestCase], root: &Path) {
     for case in cases {
         let (file, rest) = case.id.split_once("::").unwrap_or((&case.id, ""));
         let path = root.join(file);
-        let source = sources
-            .entry(file.to_owned())
-            .or_insert_with(|| std::fs::read_to_string(&path).ok());
+        let source = sources.entry(file.to_owned()).or_insert_with(|| std::fs::read_to_string(&path).ok());
         let Some(source) = source else { continue };
         let mut parts: Vec<&str> = rest.split("::").collect();
         let function = parts.pop().unwrap_or("");
@@ -272,10 +256,8 @@ fn find_definition(source: &str, classes: &[&str], function: &str) -> Option<u32
     source.lines().enumerate().skip(from).find_map(|(index, line)| {
         let indent = indentation(line);
         let code = line[indent..].strip_prefix("async ").unwrap_or(&line[indent..]);
-        let defines = code
-            .strip_prefix("def ")
-            .and_then(|rest| rest.strip_prefix(function))
-            .is_some_and(|rest| rest.trim_start().starts_with('('));
+        let defines =
+            code.strip_prefix("def ").and_then(|rest| rest.strip_prefix(function)).is_some_and(|rest| rest.trim_start().starts_with('('));
         (indent >= min_indent && defines).then(|| index as u32 + 1)
     })
 }
@@ -315,22 +297,14 @@ struct CollectError {
 
 impl CollectErrors {
     fn line(&mut self, line: &str, root: &Path, out: &mut Vec<Diagnostic>) {
-        static HEADER: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"^_+ ERROR collecting (.+?) _+$").expect("valid regex"));
-        static FILE_LINE: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r#"^File "(.+)", line (\d+)"#).expect("valid regex"));
-        static ENTRY: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"^(\S.*?\.py):(\d+): ").expect("valid regex"));
+        static HEADER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^_+ ERROR collecting (.+?) _+$").expect("valid regex"));
+        static FILE_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^File "(.+)", line (\d+)"#).expect("valid regex"));
+        static ENTRY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\S.*?\.py):(\d+): ").expect("valid regex"));
         let line = line.trim_end();
         if line.starts_with(['_', '=', '!']) {
             self.flush(root, out);
             if let Some(captures) = HEADER.captures(line) {
-                self.section = Some(CollectError {
-                    file: captures[1].replace('\\', "/"),
-                    message: None,
-                    place: None,
-                    entry: None,
-                });
+                self.section = Some(CollectError { file: captures[1].replace('\\', "/"), message: None, place: None, entry: None });
             }
             return;
         }
@@ -469,15 +443,12 @@ impl PytestParser {
 
 impl OutputParser for PytestParser {
     fn line(&mut self, line: &str, out: &mut Vec<TestEvent>) {
-        static VERBOSE: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"^(\S.*?::.*?) (PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)(?:\s|$)").expect("valid regex")
-        });
-        static SUMMARY: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"^(PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS) (\S.*?)(?: - (.*))?$").expect("valid regex")
-        });
-        static COLLECTED: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"collected (\d+) items?(?: / \d+ deselected)?(?: / (\d+) selected)?").expect("valid regex")
-        });
+        static VERBOSE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^(\S.*?::.*?) (PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)(?:\s|$)").expect("valid regex"));
+        static SUMMARY: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^(PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS) (\S.*?)(?: - (.*))?$").expect("valid regex"));
+        static COLLECTED: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"collected (\d+) items?(?: / \d+ deselected)?(?: / (\d+) selected)?").expect("valid regex"));
         out.push(TestEvent::Line(line.to_owned()));
         let text = dove_build::ansi::strip(line);
         let text = text.trim_end();
@@ -503,12 +474,7 @@ impl OutputParser for PytestParser {
                 if matches!(&captures[1], "FAILED" | "ERROR") {
                     let message = captures.get(3).map_or("", |message| message.as_str()).to_owned();
                     let (expected, actual) = assertion_values(&message).unzip();
-                    result.failure = Some(Failure {
-                        message,
-                        expected,
-                        actual,
-                        location: None,
-                    });
+                    result.failure = Some(Failure { message, expected, actual, location: None });
                 }
                 self.finished(result, out);
             }
@@ -698,7 +664,10 @@ mod tests {
     #[test]
     fn summary_stands_in_for_a_missing_report() {
         let mut parser = PytestParser::new(&project("C:/work/shop"), report_path("pytest-missing", "xml"));
-        let events = run(&mut parser, "=== short test summary info ===\nFAILED tests/a.py::test_b - AssertionError: assert 1 == 2\nSKIPPED [1] tests\\a.py:3: later\n");
+        let events = run(
+            &mut parser,
+            "=== short test summary info ===\nFAILED tests/a.py::test_b - AssertionError: assert 1 == 2\nSKIPPED [1] tests\\a.py:3: later\n",
+        );
         let results = finished(&events);
         assert_eq!(results.len(), 1);
         let failure = results[0].failure.as_ref().expect("failure");
@@ -736,10 +705,7 @@ mod tests {
         let args = &some.steps[0].args;
         assert_eq!(
             &args[args.len() - 2..],
-            [
-                "tests/test_cart.py::TestDiscounts::test_percent[10-90]",
-                "tests/test_cart.py::TestDiscounts::test_percent[50-50]"
-            ]
+            ["tests/test_cart.py::TestDiscounts::test_percent[10-90]", "tests/test_cart.py::TestDiscounts::test_percent[50-50]"]
         );
 
         let debug = PytestRunner.debug(&project, &cases[1]).expect("debugs");

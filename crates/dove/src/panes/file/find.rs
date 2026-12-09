@@ -14,8 +14,11 @@ use std::ops::Range;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, Sizable as _,
-    input::{Input, InputEvent, InputState, LineBackground, LineBackgroundCollection, OverviewRulerDecoration, OverviewRulerDecorationCollection,
-        OverviewRulerLane, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, RopeExt as _},
+    input::{
+        Input, InputEvent, InputState, LineBackground, LineBackgroundCollection, OverviewRulerDecoration,
+        OverviewRulerDecorationCollection, OverviewRulerLane, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle,
+        RopeExt as _,
+    },
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -36,7 +39,9 @@ enum Meaning {
     Off,
     /// AI is turning the description into searches (the task is held so it
     /// runs).
-    Asking { _task: Task<()> },
+    Asking {
+        _task: Task<()>,
+    },
     /// The searches it made, as one expression.
     Found(Regex),
 }
@@ -306,12 +311,12 @@ impl FilePanel {
         }
         let prompt = search::meaning_prompt(&description, None, &[place]);
         let task = cx.spawn(async move |this, cx| {
-            let answer = cx
-                .background_executor()
-                .spawn(async move {
-                    dove_agents::native::complete("runner", search::MEANING_SYSTEM, &prompt).map_err(|err| format!("{err:#}"))
-                })
-                .await;
+            let answer =
+                cx.background_executor()
+                    .spawn(async move {
+                        dove_agents::native::complete("runner", search::MEANING_SYSTEM, &prompt).map_err(|err| format!("{err:#}"))
+                    })
+                    .await;
             let _ = this.update(cx, |this, cx| {
                 let found = answer.and_then(|answer| search::meaning_patterns(&answer)).and_then(|patterns| search::any_of(&patterns));
                 let Some(find) = &mut this.find else { return };
@@ -363,12 +368,22 @@ impl FilePanel {
         // matches aren't text to swap).
         let replacing = find.replacing;
         let boxed = |id: &'static str, icon: IconName, size: f32, enabled: bool| {
-            if replacing { icon_button(id, icon, size, enabled).size(px(22.)).rounded(px(5.)) } else { icon_button(id, icon, size, enabled) }
+            if replacing {
+                icon_button(id, icon, size, enabled).size(px(22.)).rounded(px(5.))
+            } else {
+                icon_button(id, icon, size, enabled)
+            }
         };
-        let main = h_row()
-            .gap(px(6.))
-            .child(
-                icon_button("find-replace", if find.replacing { IconName::ChevronDown } else { IconName::ChevronRight }, 12., !self.view_only)
+        let main =
+            h_row()
+                .gap(px(6.))
+                .child(
+                    icon_button(
+                        "find-replace",
+                        if find.replacing { IconName::ChevronDown } else { IconName::ChevronRight },
+                        12.,
+                        !self.view_only,
+                    )
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         let view_only = this.view_only;
                         if let Some(find) = &mut this.find {
@@ -379,69 +394,75 @@ impl FilePanel {
                         }
                         cx.notify();
                     })),
-            )
-            .child(
-                h_row()
-                    .when(replacing, |this| this.flex_1().min_w_0().h(px(28.)))
-                    .when(!replacing, |this| this.w(px(200.)).h(px(26.)))
-                    .pl(px(8.))
-                    .pr(px(4.))
-                    .gap(px(4.))
-                    .rounded(px(6.))
-                    .bg(t.input_bg)
-                    .border_1()
-                    .border_color(if focused { with_alpha(t.blue, 0xcc) } else { t.veil(0x14) })
-                    .when(meaning, |this| this.child(Icon::new(IconName::Sparkles).flex_none().size(px(12.)).text_color(t.purple)))
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&find.query).small().appearance(false).px_0().text_size(px(12.5)).placeholder_color(t.text_faint),
-                        ),
-                    )
-                    .when(!meaning, |this| {
-                        this.child(option("find-case", "Aa", find.options.case, &t).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_find_option(|options| &mut options.case, cx)),
-                        ))
-                        .child(option("find-word", "W", find.options.word, &t).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_find_option(|options| &mut options.word, cx)),
-                        ))
-                        .child(option("find-regex", ".*", find.options.regex, &t).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_find_option(|options| &mut options.regex, cx)),
-                        ))
-                    }),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .min_w(px(31.))
-                    .max_w(px(160.))
-                    .truncate()
-                    .text_size(px(12.))
-                    .text_color(if erred { t.red } else { t.text_secondary })
-                    .child(count),
-            )
-            .child(boxed("find-prev", if replacing { IconName::ArrowUp } else { IconName::ChevronUp }, if replacing { 14. } else { 11. }, has_matches).on_click(
-                cx.listener(|this, _: &ClickEvent, window, cx| this.step_find(-1, window, cx)),
-            ))
-            .child(boxed("find-next", IconName::ArrowDown, 12., has_matches).on_click(
-                cx.listener(|this, _: &ClickEvent, window, cx| this.step_find(1, window, cx)),
-            ))
-            .when(!replacing, |this| {
-                this.child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.veil(0x1f))).child(
-                    h_row()
-                        .id("find-by-meaning")
-                        .gap(px(4.))
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .when(meaning, |this| this.bg(with_alpha(t.purple, 0x1f)))
-                        .hover(|this| this.bg(with_alpha(t.purple, 0x14)))
-                        .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple))
-                        .child(div().text_size(px(12.)).text_color(t.purple).whitespace_nowrap().child("By meaning"))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_meaning(cx))),
                 )
-            })
-            .child(boxed("find-close", IconName::X, 16., true).on_click(
-                cx.listener(|this, _: &ClickEvent, window, cx| this.close_find(window, cx)),
-            ));
+                .child(
+                    h_row()
+                        .when(replacing, |this| this.flex_1().min_w_0().h(px(28.)))
+                        .when(!replacing, |this| this.w(px(200.)).h(px(26.)))
+                        .pl(px(8.))
+                        .pr(px(4.))
+                        .gap(px(4.))
+                        .rounded(px(6.))
+                        .bg(t.input_bg)
+                        .border_1()
+                        .border_color(if focused { with_alpha(t.blue, 0xcc) } else { t.veil(0x14) })
+                        .when(meaning, |this| this.child(Icon::new(IconName::Sparkles).flex_none().size(px(12.)).text_color(t.purple)))
+                        .child(div().flex_1().min_w_0().child(
+                            Input::new(&find.query).small().appearance(false).px_0().text_size(px(12.5)).placeholder_color(t.text_faint),
+                        ))
+                        .when(!meaning, |this| {
+                            this.child(option("find-case", "Aa", find.options.case, &t).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_find_option(|options| &mut options.case, cx)),
+                            ))
+                            .child(option("find-word", "W", find.options.word, &t).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_find_option(|options| &mut options.word, cx)),
+                            ))
+                            .child(option("find-regex", ".*", find.options.regex, &t).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_find_option(|options| &mut options.regex, cx)),
+                            ))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .min_w(px(31.))
+                        .max_w(px(160.))
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(if erred { t.red } else { t.text_secondary })
+                        .child(count),
+                )
+                .child(
+                    boxed(
+                        "find-prev",
+                        if replacing { IconName::ArrowUp } else { IconName::ChevronUp },
+                        if replacing { 14. } else { 11. },
+                        has_matches,
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.step_find(-1, window, cx))),
+                )
+                .child(
+                    boxed("find-next", IconName::ArrowDown, 12., has_matches)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.step_find(1, window, cx))),
+                )
+                .when(!replacing, |this| {
+                    this.child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.veil(0x1f))).child(
+                        h_row()
+                            .id("find-by-meaning")
+                            .gap(px(4.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .when(meaning, |this| this.bg(with_alpha(t.purple, 0x1f)))
+                            .hover(|this| this.bg(with_alpha(t.purple, 0x14)))
+                            .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple))
+                            .child(div().text_size(px(12.)).text_color(t.purple).whitespace_nowrap().child("By meaning"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_meaning(cx))),
+                    )
+                })
+                .child(
+                    boxed("find-close", IconName::X, 16., true)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.close_find(window, cx))),
+                );
         let replace_focused = find.replace.read(cx).focus_handle(cx).is_focused(window);
         let total = find.matches.len();
         let replace_row = find.replacing.then(|| {
@@ -460,18 +481,23 @@ impl FilePanel {
                         .bg(t.input_bg)
                         .border(px(if replace_focused { 1.5 } else { 1. }))
                         .border_color(if replace_focused { t.blue } else { t.veil(0x1a) })
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                Input::new(&find.replace).small().appearance(false).px_0().text_size(px(12.5)).placeholder_color(t.text_faint),
-                            ),
-                        ),
+                        .child(div().flex_1().min_w_0().child(
+                            Input::new(&find.replace).small().appearance(false).px_0().text_size(px(12.5)).placeholder_color(t.text_faint),
+                        )),
                 )
-                .child(outline_button("find-replace-one", "Replace".into(), has_matches, &t).on_click(
-                    cx.listener(|this, _: &ClickEvent, window, cx| this.replace_current(window, cx)),
-                ))
-                .child(outline_button("find-replace-all", if total > 0 { format!("All {total}").into() } else { "All".into() }, has_matches, &t).on_click(
-                    cx.listener(|this, _: &ClickEvent, window, cx| this.replace_all(window, cx)),
-                ))
+                .child(
+                    outline_button("find-replace-one", "Replace".into(), has_matches, &t)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.replace_current(window, cx))),
+                )
+                .child(
+                    outline_button(
+                        "find-replace-all",
+                        if total > 0 { format!("All {total}").into() } else { "All".into() },
+                        has_matches,
+                        &t,
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.replace_all(window, cx))),
+                )
         });
         Some(
             div()
@@ -643,7 +669,10 @@ mod tests {
         let text = "sam@dove.dev, lena@dove.dev";
         let pattern = search::matcher(r"(\w+)@", Options { regex: true, ..Options::default() }).unwrap().unwrap();
         let matches = find_all(&pattern, text);
-        assert_eq!(replace_ranges(text, &matches, |range| replacement(&pattern, text, range, "$1 at ", true)), "sam at dove.dev, lena at dove.dev");
+        assert_eq!(
+            replace_ranges(text, &matches, |range| replacement(&pattern, text, range, "$1 at ", true)),
+            "sam at dove.dev, lena at dove.dev"
+        );
         assert_eq!(replacement(&pattern, text, &matches[1], "$1", false), "$1");
     }
 }

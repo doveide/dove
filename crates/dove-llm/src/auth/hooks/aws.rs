@@ -175,7 +175,9 @@ pub(crate) fn resolve_profile(var: &dyn Fn(&str) -> Option<String>, explicit: Op
 /// `~/.aws/config` takes part when a profile is chosen, or with
 /// `AWS_SDK_LOAD_CONFIG`.
 fn should_load_config(var: &dyn Fn(&str) -> Option<String>, explicit: Option<&str>) -> bool {
-    explicit.is_some() || var("AWS_PROFILE").is_some() || var("AWS_SDK_LOAD_CONFIG").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    explicit.is_some()
+        || var("AWS_PROFILE").is_some()
+        || var("AWS_SDK_LOAD_CONFIG").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
 /// `AWS_REGION`, `AWS_DEFAULT_REGION`, else the profile's `region`.
@@ -224,7 +226,9 @@ fn profile_has_source(
         if let Some(source) = merged.get("credential_source") {
             return match source.as_str() {
                 "Environment" => var("AWS_ACCESS_KEY_ID").is_some() && var("AWS_SECRET_ACCESS_KEY").is_some(),
-                "EcsContainer" => var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI").is_some() || var("AWS_CONTAINER_CREDENTIALS_FULL_URI").is_some(),
+                "EcsContainer" => {
+                    var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI").is_some() || var("AWS_CONTAINER_CREDENTIALS_FULL_URI").is_some()
+                }
                 "Ec2InstanceMetadata" => !var("AWS_EC2_METADATA_DISABLED").is_some_and(|v| v.eq_ignore_ascii_case("true")),
                 _ => false,
             };
@@ -377,7 +381,9 @@ fn resolve_fresh(chain: &Chain<'_>, profile: &str, region: &str, load_config: bo
     {
         return Ok(credentials);
     }
-    bail!("Unable to resolve AWS credentials. Configure static environment keys, web identity, an AWS profile, ECS credentials, or an EC2 instance role.")
+    bail!(
+        "Unable to resolve AWS credentials. Configure static environment keys, web identity, an AWS profile, ECS credentials, or an EC2 instance role."
+    )
 }
 
 impl Chain<'_> {
@@ -427,7 +433,13 @@ impl ProfileContext<'_, '_> {
         Ok(None)
     }
 
-    fn assume_role(&self, profile: &str, role: &str, merged: &HashMap<String, String>, seen: &mut Vec<String>) -> anyhow::Result<AwsCredentials> {
+    fn assume_role(
+        &self,
+        profile: &str,
+        role: &str,
+        merged: &HashMap<String, String>,
+        seen: &mut Vec<String>,
+    ) -> anyhow::Result<AwsCredentials> {
         let get = |key: &str| merged.get(key).filter(|value| !value.is_empty()).map(String::as_str);
         if let Some(file) = get("web_identity_token_file") {
             return assume_role_with_web_identity(self.chain, role, file, get("role_session_name"), self.region);
@@ -488,7 +500,13 @@ impl ProfileContext<'_, '_> {
     }
 }
 
-fn assume_role_with_web_identity(chain: &Chain<'_>, role: &str, file: &str, session: Option<&str>, region: &str) -> anyhow::Result<AwsCredentials> {
+fn assume_role_with_web_identity(
+    chain: &Chain<'_>,
+    role: &str,
+    file: &str,
+    session: Option<&str>,
+    region: &str,
+) -> anyhow::Result<AwsCredentials> {
     let token = std::fs::read_to_string(file).with_context(|| "Unable to read AWS web identity token file")?;
     let token = token.trim();
     anyhow::ensure!(!token.is_empty(), "AWS web identity token file is empty.");
@@ -503,7 +521,10 @@ fn assume_role_with_web_identity(chain: &Chain<'_>, role: &str, file: &str, sess
     let headers = [("content-type".to_owned(), "application/x-www-form-urlencoded".to_owned())];
     let (status, xml) = http_post(&chain.sts_url(region), &headers, body.as_bytes())?;
     if !(200..300).contains(&status) {
-        bail!("AWS AssumeRoleWithWebIdentity failed: {status} {}", xml_tag(&xml, "Message").unwrap_or_else(|| xml.chars().take(200).collect()));
+        bail!(
+            "AWS AssumeRoleWithWebIdentity failed: {status} {}",
+            xml_tag(&xml, "Message").unwrap_or_else(|| xml.chars().take(200).collect())
+        );
     }
     sts_credentials(&xml, "AWS web identity")
 }
@@ -512,16 +533,20 @@ fn xml_tag(xml: &str, tag: &str) -> Option<String> {
     let start = xml.find(&format!("<{tag}>"))? + tag.len() + 2;
     let end = start + xml[start..].find(&format!("</{tag}>"))?;
     let value = &xml[start..end];
-    (!value.is_empty()).then(|| {
-        value.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
-    })
+    (!value.is_empty())
+        .then(|| value.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&"))
 }
 
 fn sts_credentials(xml: &str, source: &str) -> anyhow::Result<AwsCredentials> {
-    let (Some(access), Some(secret), Some(token)) = (xml_tag(xml, "AccessKeyId"), xml_tag(xml, "SecretAccessKey"), xml_tag(xml, "SessionToken")) else {
+    let (Some(access), Some(secret), Some(token)) =
+        (xml_tag(xml, "AccessKeyId"), xml_tag(xml, "SecretAccessKey"), xml_tag(xml, "SessionToken"))
+    else {
         bail!("{source} response is missing credentials.");
     };
-    let expires = xml_tag(xml, "Expiration").as_deref().and_then(rfc3339_ms).with_context(|| format!("{source} response has a missing or invalid Expiration."))?;
+    let expires = xml_tag(xml, "Expiration")
+        .as_deref()
+        .and_then(rfc3339_ms)
+        .with_context(|| format!("{source} response has a missing or invalid Expiration."))?;
     Ok(AwsCredentials::new(&access, &secret, Some(&token), Some(expires)))
 }
 
@@ -556,11 +581,8 @@ fn sso_credentials(chain: &Chain<'_>, profile: &HashMap<String, String>, config:
     let access = token["accessToken"].as_str().unwrap_or_default();
     let account = profile.get("sso_account_id").map(String::as_str).unwrap_or_default();
     let role = profile.get("sso_role_name").map(String::as_str).unwrap_or_default();
-    let url = format!(
-        "{}/federation/credentials?{}",
-        chain.sso_portal(&sso_region),
-        form_encode([("account_id", account), ("role_name", role)])
-    );
+    let url =
+        format!("{}/federation/credentials?{}", chain.sso_portal(&sso_region), form_encode([("account_id", account), ("role_name", role)]));
     let (status, text) = http_get(&url, &[("x-amz-sso_bearer_token".into(), access.to_owned())], REQUEST_TIMEOUT)?;
     if !(200..300).contains(&status) {
         bail!("AWS SSO GetRoleCredentials failed: {status} {}", text.chars().take(200).collect::<String>());
@@ -580,7 +602,8 @@ fn sso_cached_token(dir: &Path, start_url: &str, session: Option<&str>) -> Optio
         .map(|byte| format!("{byte:02x}"))
         .collect();
     let preferred = format!("{hash}.json");
-    let mut names: Vec<String> = std::fs::read_dir(dir).ok()?.filter_map(|entry| Some(entry.ok()?.file_name().to_string_lossy().into_owned())).collect();
+    let mut names: Vec<String> =
+        std::fs::read_dir(dir).ok()?.filter_map(|entry| Some(entry.ok()?.file_name().to_string_lossy().into_owned())).collect();
     names.retain(|name| name.ends_with(".json"));
     names.sort_by_key(|name| *name != preferred);
     names.into_iter().find_map(|name| {
@@ -773,13 +796,24 @@ pub(crate) fn tokenize_posix(command: &str) -> anyhow::Result<Vec<String>> {
 fn container_credentials(var: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<Option<AwsCredentials>> {
     let url = match (var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"), var("AWS_CONTAINER_CREDENTIALS_FULL_URI")) {
         (Some(relative), _) => {
-            anyhow::ensure!(relative.starts_with('/') && !relative.starts_with("//"), "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI must be a single-host absolute path.");
+            anyhow::ensure!(
+                relative.starts_with('/') && !relative.starts_with("//"),
+                "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI must be a single-host absolute path."
+            );
             format!("{ECS_BASE_URL}{relative}")
         }
         (None, Some(full)) => {
             let host = full.split("://").nth(1).and_then(|rest| rest.split(['/', ':']).next()).unwrap_or_default();
-            let local = host == "localhost" || host.starts_with("127.") || host == "[::1]" || host == "169.254.170.2" || host == "169.254.170.23" || host == "[fd00:ec2::23]";
-            anyhow::ensure!(full.starts_with("https://") || local, "AWS_CONTAINER_CREDENTIALS_FULL_URI must use HTTPS or a local metadata host.");
+            let local = host == "localhost"
+                || host.starts_with("127.")
+                || host == "[::1]"
+                || host == "169.254.170.2"
+                || host == "169.254.170.23"
+                || host == "[fd00:ec2::23]";
+            anyhow::ensure!(
+                full.starts_with("https://") || local,
+                "AWS_CONTAINER_CREDENTIALS_FULL_URI must use HTTPS or a local metadata host."
+            );
             full
         }
         (None, None) => return Ok(None),
@@ -787,7 +821,9 @@ fn container_credentials(var: &dyn Fn(&str) -> Option<String>) -> anyhow::Result
     let authorization = match var("AWS_CONTAINER_AUTHORIZATION_TOKEN") {
         Some(token) => Some(token),
         None => match var("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE") {
-            Some(file) => Some(std::fs::read_to_string(file).context("Unable to read AWS container authorization token file")?.trim().to_owned()),
+            Some(file) => {
+                Some(std::fs::read_to_string(file).context("Unable to read AWS container authorization token file")?.trim().to_owned())
+            }
             None => None,
         },
     };
@@ -801,25 +837,42 @@ fn container_credentials(var: &dyn Fn(&str) -> Option<String>) -> anyhow::Result
     let (Some(access), Some(secret), Some(token)) = (field("AccessKeyId"), field("SecretAccessKey"), field("Token")) else {
         bail!("AWS container credential response is missing AccessKeyId/SecretAccessKey/Token.");
     };
-    let expires = field("Expiration").and_then(rfc3339_ms).context("AWS container credential response has a missing or invalid Expiration.")?;
+    let expires =
+        field("Expiration").and_then(rfc3339_ms).context("AWS container credential response has a missing or invalid Expiration.")?;
     Ok(Some(AwsCredentials::new(access, secret, Some(token), Some(expires))))
 }
 
 /// IMDSv2: a session token, the role name, then its credentials; `None` on
 /// any failure (most machines aren't EC2).
 fn imds_credentials(var: &dyn Fn(&str) -> Option<String>) -> Option<AwsCredentials> {
-    let fallback = if var("AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE").is_some_and(|mode| mode.eq_ignore_ascii_case("ipv6")) { IMDS_IPV6 } else { IMDS_IPV4 };
+    let fallback = if var("AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE").is_some_and(|mode| mode.eq_ignore_ascii_case("ipv6")) {
+        IMDS_IPV6
+    } else {
+        IMDS_IPV4
+    };
     let base = var("AWS_EC2_METADATA_SERVICE_ENDPOINT").unwrap_or_else(|| fallback.to_owned());
     let base = format!("{}/", base.trim_end_matches('/'));
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(IMDS_TIMEOUT)).build().into();
-    let token = agent.put(&format!("{base}latest/api/token")).header("x-aws-ec2-metadata-token-ttl-seconds", "21600").send_empty().ok()?.body_mut().read_to_string().ok()?;
+    let token = agent
+        .put(&format!("{base}latest/api/token"))
+        .header("x-aws-ec2-metadata-token-ttl-seconds", "21600")
+        .send_empty()
+        .ok()?
+        .body_mut()
+        .read_to_string()
+        .ok()?;
     let headers = [("x-aws-ec2-metadata-token".to_owned(), token)];
     let (status, role) = http_get(&format!("{base}latest/meta-data/iam/security-credentials/"), &headers, IMDS_TIMEOUT).ok()?;
     let role = role.lines().next().unwrap_or_default().trim().to_owned();
     if !(200..300).contains(&status) || role.is_empty() {
         return None;
     }
-    let (status, text) = http_get(&format!("{base}latest/meta-data/iam/security-credentials/{}", form_encode([("", role.as_str())]).trim_start_matches('=')), &headers, IMDS_TIMEOUT).ok()?;
+    let (status, text) = http_get(
+        &format!("{base}latest/meta-data/iam/security-credentials/{}", form_encode([("", role.as_str())]).trim_start_matches('=')),
+        &headers,
+        IMDS_TIMEOUT,
+    )
+    .ok()?;
     if !(200..300).contains(&status) {
         return None;
     }
@@ -880,8 +933,21 @@ pub struct SignRequest<'a> {
 
 /// Headers SigV4 never signs (as `@smithy/signature-v4`).
 const UNSIGNABLE: &[&str] = &[
-    "authorization", "cache-control", "connection", "expect", "from", "keep-alive", "max-forwards", "pragma", "referer", "te",
-    "trailer", "transfer-encoding", "upgrade", "user-agent", "x-amzn-trace-id",
+    "authorization",
+    "cache-control",
+    "connection",
+    "expect",
+    "from",
+    "keep-alive",
+    "max-forwards",
+    "pragma",
+    "referer",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "user-agent",
+    "x-amzn-trace-id",
 ];
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -1001,7 +1067,10 @@ pub fn sign(request: &SignRequest<'_>) -> Vec<(String, String)> {
         ("x-amz-content-sha256".to_owned(), payload_hash),
         (
             "authorization".to_owned(),
-            format!("AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_names}, Signature={signature}", request.credentials.access_key_id),
+            format!(
+                "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_names}, Signature={signature}",
+                request.credentials.access_key_id
+            ),
         ),
     ];
     if let Some(token) = &request.credentials.session_token {
@@ -1165,7 +1234,8 @@ mod tests {
     /// The same request signed independently from the spec's formulas.
     fn reference_signature() -> String {
         let canonical = "GET\n/\n\nhost:example.amazonaws.com\nx-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nx-amz-date:20150830T123600Z\n\nhost;x-amz-content-sha256;x-amz-date\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-        let to_sign = format!("AWS4-HMAC-SHA256\n20150830T123600Z\n20150830/us-east-1/service/aws4_request\n{}", sha256_hex(canonical.as_bytes()));
+        let to_sign =
+            format!("AWS4-HMAC-SHA256\n20150830T123600Z\n20150830/us-east-1/service/aws4_request\n{}", sha256_hex(canonical.as_bytes()));
         let key = [b"20150830".as_slice(), b"us-east-1", b"service", b"aws4_request"]
             .iter()
             .fold(b"AWS4wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".to_vec(), |key, part| hmac_sha256(&key, part));
@@ -1176,7 +1246,8 @@ mod tests {
     fn get_vanilla_reference_signature() {
         // aws-sig-v4-test-suite/get-vanilla: SignedHeaders=host;x-amz-date.
         let canonical = "GET\n/\n\nhost:example.amazonaws.com\nx-amz-date:20150830T123600Z\n\nhost;x-amz-date\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-        let to_sign = format!("AWS4-HMAC-SHA256\n20150830T123600Z\n20150830/us-east-1/service/aws4_request\n{}", sha256_hex(canonical.as_bytes()));
+        let to_sign =
+            format!("AWS4-HMAC-SHA256\n20150830T123600Z\n20150830/us-east-1/service/aws4_request\n{}", sha256_hex(canonical.as_bytes()));
         let key = [b"20150830".as_slice(), b"us-east-1", b"service", b"aws4_request"]
             .iter()
             .fold(b"AWS4wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".to_vec(), |key, part| hmac_sha256(&key, part));
@@ -1196,9 +1267,16 @@ mod tests {
             "/sts/" if body.contains("Action=AssumeRole&") => (200, STS_REPLY.into()),
             _ => (404, String::new()),
         });
-        let files = vec![("AWS_SHARED_CREDENTIALS_FILE", credentials_file.display().to_string()), ("AWS_CONFIG_FILE", config_file.display().to_string())];
+        let files = vec![
+            ("AWS_SHARED_CREDENTIALS_FILE", credentials_file.display().to_string()),
+            ("AWS_CONFIG_FILE", config_file.display().to_string()),
+        ];
 
-        let env = vars(vec![("AWS_ACCESS_KEY_ID", "AKIAENV".into()), ("AWS_SECRET_ACCESS_KEY", "env-secret".into()), ("AWS_SESSION_TOKEN", "tok".into())]);
+        let env = vars(vec![
+            ("AWS_ACCESS_KEY_ID", "AKIAENV".into()),
+            ("AWS_SECRET_ACCESS_KEY", "env-secret".into()),
+            ("AWS_SESSION_TOKEN", "tok".into()),
+        ]);
         let chain = Chain { var: &env, home: Some(home.0.clone()), endpoint: Some(base.clone()) };
         let from_env = resolve_fresh(&chain, "default", "us-east-1", false).unwrap();
         assert_eq!((from_env.access_key_id.as_str(), from_env.session_token.as_deref()), ("AKIAENV", Some("tok")));
@@ -1234,7 +1312,11 @@ mod tests {
         let mantle = crate::catalog::spec::provider("bedrock-mantle").unwrap();
         assert_eq!(bedrock_env_auth(bedrock, &nothing), None);
         assert_eq!(mantle_env_auth(mantle, &nothing), None);
-        let skip = vars(vec![("AWS_BEDROCK_SKIP_AUTH", "1".into()), ("AWS_EC2_METADATA_DISABLED", "true".into()), ("AWS_SHARED_CREDENTIALS_FILE", home.0.join("none").display().to_string())]);
+        let skip = vars(vec![
+            ("AWS_BEDROCK_SKIP_AUTH", "1".into()),
+            ("AWS_EC2_METADATA_DISABLED", "true".into()),
+            ("AWS_SHARED_CREDENTIALS_FILE", home.0.join("none").display().to_string()),
+        ]);
         assert_eq!(bedrock_env_auth(bedrock, &skip), Some(ResolvedAuth::default()), "skip-auth: keyless");
         assert_eq!(mantle_env_auth(mantle, &skip), None, "skip-auth is Bedrock's only");
         let bearer = vars(vec![("AWS_BEARER_TOKEN_BEDROCK", "bedrock-api-key".into()), ("AWS_REGION", "eu-north-1".into())]);
@@ -1248,7 +1330,9 @@ mod tests {
             assert!(super::super::env(hook).is_some(), "{hook} is registered");
         }
         let chain = Chain { var: &nothing, home: Some(home.0.clone()), endpoint: Some(base) };
-        assert!(resolve_fresh(&chain, "default", "us-east-1", false).unwrap_err().to_string().starts_with("Unable to resolve AWS credentials"));
+        assert!(
+            resolve_fresh(&chain, "default", "us-east-1", false).unwrap_err().to_string().starts_with("Unable to resolve AWS credentials")
+        );
     }
 
     #[test]
@@ -1265,7 +1349,8 @@ mod tests {
             "registrationExpiresAt": "2099-01-01T00:00:00Z"
         });
         let cache_file = home.write(&format!(".aws/sso/cache/{hash}.json"), &cached.to_string());
-        let (base, log) = server(|method, path, body| match (method, path) {
+        let (base, log) = server(|method, path, body| {
+            match (method, path) {
             ("POST", "/oidc/token") if body.contains("sso-refresh") => (200, json!({ "accessToken": "new-access", "expiresIn": 3600 }).to_string()),
             ("GET", "/sso/federation/credentials?account_id=111&role_name=Dev") => {
                 (200, json!({ "roleCredentials": { "accessKeyId": "ASIASSO", "secretAccessKey": "s", "sessionToken": "t", "expiration": 4_102_444_800_000_i64 } }).to_string())
@@ -1278,9 +1363,14 @@ mod tests {
                 (200, json!({ "AccessKeyId": "ASIAIMDS", "SecretAccessKey": "s", "Token": "t", "Expiration": "2099-01-01T00:00:00Z" }).to_string())
             }
             _ => (404, String::new()),
+        }
         });
         let none = home.0.join("none").display().to_string();
-        let sso_vars = vars(vec![("AWS_CONFIG_FILE", config.display().to_string()), ("AWS_SHARED_CREDENTIALS_FILE", none.clone()), ("AWS_PROFILE", "dev".into())]);
+        let sso_vars = vars(vec![
+            ("AWS_CONFIG_FILE", config.display().to_string()),
+            ("AWS_SHARED_CREDENTIALS_FILE", none.clone()),
+            ("AWS_PROFILE", "dev".into()),
+        ]);
         let chain = Chain { var: &sso_vars, home: Some(home.0.clone()), endpoint: Some(base.clone()) };
         let sso = resolve_fresh(&chain, "dev", "us-east-1", true).unwrap();
         assert_eq!(sso.access_key_id, "ASIASSO");
@@ -1290,7 +1380,10 @@ mod tests {
         assert_eq!(written["accessToken"], "new-access", "the refreshed token is written back for the CLI");
 
         let token_file = home.write("web-token", "jwt-token\n");
-        let web = vars(vec![("AWS_WEB_IDENTITY_TOKEN_FILE", token_file.display().to_string()), ("AWS_ROLE_ARN", "arn:aws:iam::1:role/Web".into())]);
+        let web = vars(vec![
+            ("AWS_WEB_IDENTITY_TOKEN_FILE", token_file.display().to_string()),
+            ("AWS_ROLE_ARN", "arn:aws:iam::1:role/Web".into()),
+        ]);
         let chain = Chain { var: &web, home: Some(home.0.clone()), endpoint: Some(base.clone()) };
         assert_eq!(resolve_fresh(&chain, "default", "us-east-1", false).unwrap().access_key_id, "ASIAROLE");
 
@@ -1316,7 +1409,8 @@ mod tests {
     #[test]
     fn credential_process_and_tokenizers() {
         let home = TempDir::new("process");
-        let envelope = r#"{"Version":1,"AccessKeyId":"ASIAPROC","SecretAccessKey":"s","SessionToken":"t","Expiration":"2099-01-01T00:00:00Z"}"#;
+        let envelope =
+            r#"{"Version":1,"AccessKeyId":"ASIAPROC","SecretAccessKey":"s","SessionToken":"t","Expiration":"2099-01-01T00:00:00Z"}"#;
         let command = if cfg!(windows) {
             let script = home.write("creds.cmd", &format!("@echo off\r\necho {envelope}\r\n"));
             format!("\"{}\"", script.display())
@@ -1327,7 +1421,10 @@ mod tests {
         let credentials = credential_process("p", &command).unwrap();
         assert_eq!((credentials.access_key_id.as_str(), credentials.expires_at_ms), ("ASIAPROC", rfc3339_ms("2099-01-01T00:00:00Z")));
 
-        assert_eq!(tokenize_windows(r#"C:\tools\aws-vault.exe exec "my profile" --json"#).unwrap(), [r"C:\tools\aws-vault.exe", "exec", "my profile", "--json"]);
+        assert_eq!(
+            tokenize_windows(r#"C:\tools\aws-vault.exe exec "my profile" --json"#).unwrap(),
+            [r"C:\tools\aws-vault.exe", "exec", "my profile", "--json"]
+        );
         assert_eq!(tokenize_windows(r#"a\\\"b "c d""#).unwrap(), [r#"a\"b"#, "c d"]);
         assert_eq!(tokenize_posix(r#"helper --name 'my profile' "x\"y" a\ b"#).unwrap(), ["helper", "--name", "my profile", "x\"y", "a b"]);
         assert!(tokenize_posix("bad 'quote").is_err());
@@ -1344,7 +1441,10 @@ mod tests {
         assert_eq!(resolve_region(&var, None, None), "ap-south-1");
         assert_eq!(resolve_region(&var, Some("eu-central-1"), None), "eu-central-1");
         assert_eq!(resolve_region(&vars(vec![]), None, None), "us-east-1");
-        assert_eq!(split_url("https://sts.us-east-1.amazonaws.com/").unwrap(), ("sts.us-east-1.amazonaws.com".into(), "/".into(), String::new()));
+        assert_eq!(
+            split_url("https://sts.us-east-1.amazonaws.com/").unwrap(),
+            ("sts.us-east-1.amazonaws.com".into(), "/".into(), String::new())
+        );
         assert_eq!(split_url("http://127.0.0.1:9/a/b?x=1").unwrap(), ("127.0.0.1:9".into(), "/a/b".into(), "x=1".into()));
     }
 }

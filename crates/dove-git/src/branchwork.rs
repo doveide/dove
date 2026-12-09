@@ -104,7 +104,8 @@ pub fn stash_push(root: &Path, name: &str, paths: &[String]) -> Result<()> {
     let changed: Vec<String> = crate::file_statuses(&repo)?.into_iter().map(|file| file.path).collect();
     // Everything but the changes not named: a path naming a staged deletion
     // matches no file, and git refuses the whole stash for it.
-    let others: Vec<String> = with_old(&changed)?.into_iter().filter(|path| !named.contains(path)).map(|path| format!(":(exclude,literal){path}")).collect();
+    let others: Vec<String> =
+        with_old(&changed)?.into_iter().filter(|path| !named.contains(path)).map(|path| format!(":(exclude,literal){path}")).collect();
     let mut args = vec!["stash", "push", "--include-untracked", "-m", name, "--", ":/"];
     args.extend(others.iter().map(String::as_str));
     cli::git(root, &args).map(drop)
@@ -300,8 +301,14 @@ mod tests {
 
     #[test]
     fn stash_subjects_give_the_branch_and_the_name() {
-        assert_eq!(parse_subject("On feat/gutter-debounce: lib.rs and Cargo.toml"), (Some("feat/gutter-debounce".into()), "lib.rs and Cargo.toml".into()));
-        assert_eq!(parse_subject("WIP on main: 1a2b3c4 Experiment: tree-sitter gutter"), (Some("main".into()), "Experiment: tree-sitter gutter".into()));
+        assert_eq!(
+            parse_subject("On feat/gutter-debounce: lib.rs and Cargo.toml"),
+            (Some("feat/gutter-debounce".into()), "lib.rs and Cargo.toml".into())
+        );
+        assert_eq!(
+            parse_subject("WIP on main: 1a2b3c4 Experiment: tree-sitter gutter"),
+            (Some("main".into()), "Experiment: tree-sitter gutter".into())
+        );
     }
 
     #[test]
@@ -318,7 +325,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dove-branchwork-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        for args in [&["init", "-q", "-b", "main"][..], &["config", "user.name", "Sam"], &["config", "user.email", "sam@dove.dev"], &["config", "core.autocrlf", "false"]] {
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.name", "Sam"],
+            &["config", "user.email", "sam@dove.dev"],
+            &["config", "core.autocrlf", "false"],
+        ] {
             cli::git(&dir, args).unwrap();
         }
         dir
@@ -342,7 +354,10 @@ mod tests {
         fs::write(root.join("a.txt"), "3\n").unwrap();
         stash_push(&root, "a.txt", &["a.txt".into()]).unwrap();
         let list = stashes(&root).unwrap();
-        assert_eq!(list.iter().map(|s| (s.index, s.name.as_str(), s.files)).collect::<Vec<_>>(), [(0, "a.txt", 1), (1, "a.txt and new.txt", 2)]);
+        assert_eq!(
+            list.iter().map(|s| (s.index, s.name.as_str(), s.files)).collect::<Vec<_>>(),
+            [(0, "a.txt", 1), (1, "a.txt and new.txt", 2)]
+        );
         assert_eq!(list[0].branch.as_deref(), Some("main"));
         stash_drop(&root, &list[0]).unwrap();
         stash_apply(&root, &list[1]).unwrap();
@@ -363,7 +378,10 @@ mod tests {
         commit(&root, "c.txt", "c\n");
         let comparison = compare(&root, "main", "feat").unwrap();
         assert_eq!((comparison.ahead, comparison.behind), (2, 1));
-        assert_eq!(comparison.files, [FileDiff { path: "a.txt".into(), added: 1, removed: 0 }, FileDiff { path: "b.txt".into(), added: 1, removed: 0 }]);
+        assert_eq!(
+            comparison.files,
+            [FileDiff { path: "a.txt".into(), added: 1, removed: 0 }, FileDiff { path: "b.txt".into(), added: 1, removed: 0 }]
+        );
         assert_eq!((comparison.added(), comparison.removed()), (2, 0));
         let _ = fs::remove_dir_all(&root);
     }
@@ -376,7 +394,8 @@ mod tests {
         let clone = std::env::temp_dir().join(format!("dove-branchwork-diverged-clone-{}", std::process::id()));
         let _ = fs::remove_dir_all(&clone);
         cli::git(&origin, &["clone", "-q", "-c", "core.autocrlf=false", &origin.to_string_lossy(), &clone.to_string_lossy()]).unwrap();
-        for args in [&["config", "user.name", "Ana"][..], &["config", "user.email", "ana@dove.dev"], &["config", "core.autocrlf", "false"]] {
+        for args in [&["config", "user.name", "Ana"][..], &["config", "user.email", "ana@dove.dev"], &["config", "core.autocrlf", "false"]]
+        {
             cli::git(&clone, args).unwrap();
         }
         assert_eq!(diverged(&clone).unwrap(), None);
@@ -413,7 +432,12 @@ mod tests {
         assert!(root.join("agent new.txt").exists(), "an agent's new file stays");
         stash_apply(&root, &stashes(&root).unwrap()[0]).unwrap();
         assert_eq!(fs::read_to_string(root.join("mine.txt")).unwrap(), "2\n");
-        assert!(root.join("mine new.txt").exists() && root.join("new.txt").exists() && !root.join("old.txt").exists() && !root.join("gone.txt").exists());
+        assert!(
+            root.join("mine new.txt").exists()
+                && root.join("new.txt").exists()
+                && !root.join("old.txt").exists()
+                && !root.join("gone.txt").exists()
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

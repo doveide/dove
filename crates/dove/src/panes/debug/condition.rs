@@ -21,11 +21,7 @@ use crate::{
 };
 
 const WIDTH: f32 = 560.;
-const FIELDS: [BreakpointField; 3] = [
-    BreakpointField::Condition,
-    BreakpointField::HitCondition,
-    BreakpointField::LogMessage,
-];
+const FIELDS: [BreakpointField; 3] = [BreakpointField::Condition, BreakpointField::HitCondition, BreakpointField::LogMessage];
 
 pub enum ConditionEvent {
     Closed,
@@ -62,11 +58,7 @@ impl ConditionEditor {
         cx: &mut Context<Self>,
     ) -> Self {
         let current = Self::current(&path, line, field, cx);
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(field.placeholder())
-                .default_value(current)
-        });
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(field.placeholder()).default_value(current));
         input.update(cx, |state, cx| state.focus(window, cx));
         let subscription = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| {
             if let InputEvent::PressEnter { .. } = event {
@@ -127,13 +119,7 @@ impl Render for ConditionEditor {
         let selected = FIELDS.iter().position(|field| *field == self.field).unwrap_or(0);
         let id = cx.entity_id().as_u64();
         let segments = FIELDS.iter().enumerate().map(|(ix, &field)| {
-            let on = ease(
-                ease_id("bp-field", id * 4 + ix as u64),
-                if ix == selected { 1. } else { 0. },
-                SELECT_EASE,
-                window,
-                cx,
-            );
+            let on = ease(ease_id("bp-field", id * 4 + ix as u64), if ix == selected { 1. } else { 0. }, SELECT_EASE, window, cx);
             div()
                 .id(("bp-field", ix))
                 .py(px(2.))

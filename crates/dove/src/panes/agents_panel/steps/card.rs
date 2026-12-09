@@ -55,12 +55,25 @@ pub(super) fn shell(t: &Tokens) -> Div {
 
 /// "⊕ Searched the web  query … (4 sources)": its icon, title, what it
 /// acted on in mono (cut short) and a pill (or anything) at the right.
-pub(super) fn header(icon: IconName, title: impl Into<SharedString>, object: Option<SharedString>, end: Option<AnyElement>, t: &Tokens) -> Div {
+pub(super) fn header(
+    icon: IconName,
+    title: impl Into<SharedString>,
+    object: Option<SharedString>,
+    end: Option<AnyElement>,
+    t: &Tokens,
+) -> Div {
     header_tinted(icon, t.text_secondary, title, object, end, t)
 }
 
 /// [`header`] with its icon in `color` (a red alert, a green check).
-pub(super) fn header_tinted(icon: IconName, color: Hsla, title: impl Into<SharedString>, object: Option<SharedString>, end: Option<AnyElement>, t: &Tokens) -> Div {
+pub(super) fn header_tinted(
+    icon: IconName,
+    color: Hsla,
+    title: impl Into<SharedString>,
+    object: Option<SharedString>,
+    end: Option<AnyElement>,
+    t: &Tokens,
+) -> Div {
     h_flex()
         .w_full()
         .gap(px(7.))

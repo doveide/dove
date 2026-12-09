@@ -17,8 +17,7 @@ pub fn price(model: &Model, usage: &mut Usage) {
     cost.input = rates.input * PER_TOKEN * usage.input as f64;
     cost.output = rates.output * PER_TOKEN * usage.output as f64;
     cost.cache_read = rates.cache_read * PER_TOKEN * usage.cache_read as f64;
-    cost.cache_write = rates.cache_write * PER_TOKEN * five_minute as f64
-        + rates.input * 2.0 * PER_TOKEN * one_hour as f64;
+    cost.cache_write = rates.cache_write * PER_TOKEN * five_minute as f64 + rates.input * 2.0 * PER_TOKEN * one_hour as f64;
     cost.total = cost.input + cost.output + cost.cache_read + cost.cache_write;
 }
 
@@ -53,14 +52,7 @@ mod tests {
     #[test]
     fn matches_the_recorded_entry() {
         let opus = model(Pricing { input: 4.0, output: 20.0, cache_read: 0.2, cache_write: 5.0 });
-        let mut usage = Usage {
-            input: 4,
-            output: 4,
-            cache_read: 0,
-            cache_write: 25_986,
-            cache_write_1h: 25_986,
-            ..Usage::default()
-        };
+        let mut usage = Usage { input: 4, output: 4, cache_read: 0, cache_write: 25_986, cache_write_1h: 25_986, ..Usage::default() };
         price(&opus, &mut usage);
         assert!(close(usage.cost.cache_write, 0.207888), "{}", usage.cost.cache_write);
         assert!(close(usage.cost.input, 0.000016));
@@ -72,14 +64,8 @@ mod tests {
     #[test]
     fn five_minute_writes_and_the_residual_use_the_flat_rate() {
         let opus = model(Pricing { input: 4.0, output: 20.0, cache_read: 0.2, cache_write: 5.0 });
-        let mut usage = Usage {
-            input: 1_000,
-            output: 500,
-            cache_read: 2_000_000,
-            cache_write: 3_000,
-            cache_write_1h: 1_000,
-            ..Usage::default()
-        };
+        let mut usage =
+            Usage { input: 1_000, output: 500, cache_read: 2_000_000, cache_write: 3_000, cache_write_1h: 1_000, ..Usage::default() };
         price(&opus, &mut usage);
         // 2 000 five-minute tokens at $5/M plus 1 000 one-hour tokens at $8/M.
         assert!(close(usage.cost.cache_write, 0.010 + 0.008), "{}", usage.cost.cache_write);

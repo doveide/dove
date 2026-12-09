@@ -176,7 +176,12 @@ fn merge_keeping(session: &Entity<AgentSession>, keep_mine: bool, window: &mut W
                         [one] => format!("; yours is kept as {one}"),
                         many => format!("; yours are kept as {}", many.join(", ")),
                     };
-                    crate::workspace::notify(window, cx, NoticeLevel::Success, format!("Merged {} into {}{kept}", branch.branch, merged.base));
+                    crate::workspace::notify(
+                        window,
+                        cx,
+                        NoticeLevel::Success,
+                        format!("Merged {} into {}{kept}", branch.branch, merged.base),
+                    );
                 }
                 Err(err) => {
                     if let Some(changed) = err.downcast_ref::<crate::shell::task_start::ChangedSince>()
@@ -252,7 +257,9 @@ pub fn discard(session: &Entity<AgentSession>, window: &mut Window, cx: &mut App
             if answer.await != Some(0) {
                 return;
             }
-            let Ok(job) = cx.update(|_, cx| cx.background_executor().spawn(async move { branches::discard_task_branch(&tree) })) else { return };
+            let Ok(job) = cx.update(|_, cx| cx.background_executor().spawn(async move { branches::discard_task_branch(&tree) })) else {
+                return;
+            };
             let discarded = job.await;
             let _ = cx.update(|window, cx| match discarded {
                 Ok(()) => {

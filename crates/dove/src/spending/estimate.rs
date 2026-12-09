@@ -35,10 +35,10 @@ pub struct Estimate {
 
 /// Words that say nothing about what a task is.
 const FILLER: &[&str] = &[
-    "the", "and", "for", "with", "into", "from", "that", "this", "then", "than", "them", "they", "make", "add", "fix", "use", "all",
-    "new", "get", "set", "its", "our", "your", "you", "can", "should", "please", "also", "out", "over", "under", "about", "after",
-    "before", "when", "where", "what", "which", "whole", "every", "each", "some", "any", "not", "but", "are", "was", "were", "have",
-    "has", "had", "will", "would", "could", "there", "here", "via", "per",
+    "the", "and", "for", "with", "into", "from", "that", "this", "then", "than", "them", "they", "make", "add", "fix", "use", "all", "new",
+    "get", "set", "its", "our", "your", "you", "can", "should", "please", "also", "out", "over", "under", "about", "after", "before",
+    "when", "where", "what", "which", "whole", "every", "each", "some", "any", "not", "but", "are", "was", "were", "have", "has", "had",
+    "will", "would", "could", "there", "here", "via", "per",
 ];
 
 /// The words of `text` that say what it is about: lower case, three
@@ -69,7 +69,8 @@ fn quantile(sorted: &[f64], q: f64) -> f64 {
 /// cost)`) like it cost; `None` with fewer than three alike.
 pub fn estimate(prompt: &str, tasks: &[(String, f64)]) -> Option<Estimate> {
     let asked = words(prompt);
-    let mut costs: Vec<f64> = tasks.iter().filter(|(title, cost)| *cost > 0. && alike(&asked, &words(title))).map(|(_, cost)| *cost).collect();
+    let mut costs: Vec<f64> =
+        tasks.iter().filter(|(title, cost)| *cost > 0. && alike(&asked, &words(title))).map(|(_, cost)| *cost).collect();
     if costs.len() < 3 {
         return None;
     }
@@ -159,7 +160,8 @@ pub fn offered(about: f64, usual: f64) -> f64 {
 /// per-task limit is $1."
 pub fn words_of(prompt: &str, files: Option<usize>, estimate: Estimate, usual: f64) -> String {
     let line = prompt.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
-    let quote: String = if line.chars().count() > 80 { format!("{}…", line.chars().take(79).collect::<String>().trim_end()) } else { line.to_owned() };
+    let quote: String =
+        if line.chars().count() > 80 { format!("{}…", line.chars().take(79).collect::<String>().trim_end()) } else { line.to_owned() };
     let range = format!("{} to {}", usd(estimate.low), usd(estimate.high));
     let limit = format!("Your per-task limit is {}.", usd_short(usual));
     match files {
@@ -368,8 +370,14 @@ pub fn overlay(window: &Window, cx: &App) -> Option<AnyElement> {
                 .border_color(t.veil(0x12))
                 .child(div().text_size(px(11.5)).text_color(t.text_muted).child(used))
                 .child(div().flex_1())
-                .child(Btn::new("estimate-usual", format!("Start with {}", usd_short(usual))).outline().on_click(|_, _, cx| start(None, cx)))
-                .child(Btn::new("estimate-own", format!("Start with {}", usd_short(limit))).primary().on_click(move |_, _, cx| start(Some(limit), cx))),
+                .child(
+                    Btn::new("estimate-usual", format!("Start with {}", usd_short(usual))).outline().on_click(|_, _, cx| start(None, cx)),
+                )
+                .child(
+                    Btn::new("estimate-own", format!("Start with {}", usd_short(limit)))
+                        .primary()
+                        .on_click(move |_, _, cx| start(Some(limit), cx)),
+                ),
         );
     Some(
         div()

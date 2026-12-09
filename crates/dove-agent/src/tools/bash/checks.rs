@@ -93,8 +93,7 @@ static FAILURE: LazyLock<Regex> = LazyLock::new(|| {
 static FAILED_WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bfailed\b").expect("failed pattern"));
 
 /// A count of failed tests in a run's output.
-static FAILED_COUNT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b([1-9]\d*)\s+(failed|failing)\b").expect("failed-count pattern"));
+static FAILED_COUNT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b([1-9]\d*)\s+(failed|failing)\b").expect("failed-count pattern"));
 
 /// Timings and artifact ids: what differs between two runs of the same
 /// checks on the same files.
@@ -110,9 +109,7 @@ pub(crate) fn is_check(command: &str) -> bool {
 /// Whether `command` is one check and nothing else: no pipe, `;`, `&&`,
 /// `||` or `&` that would make its exit status another command's.
 pub(crate) fn is_whole_check(command: &str) -> bool {
-    parts(command).is_some_and(|parts| {
-        parts.len() == 1 && matches!(parts[0].then, Then::End | Then::Next) && runs_check(parts[0].text)
-    })
+    parts(command).is_some_and(|parts| parts.len() == 1 && matches!(parts[0].then, Then::End | Then::Next) && runs_check(parts[0].text))
 }
 
 /// Whether the output reports a failure (`FAILED`, `3 failed`, a panic, …).
@@ -153,7 +150,7 @@ fn lines(captured: &Captured) -> Vec<Line> {
             let first = captured.lines.saturating_sub(count_lines(tail)) + 1;
             lines.extend(clean(tail, first, false));
             lines
-        },
+        }
     }
 }
 
@@ -185,10 +182,7 @@ pub(crate) fn summary(captured: &Captured) -> Option<String> {
 
 /// The last count of failed tests the output names.
 fn failed_count(captured: &Captured) -> Option<String> {
-    lines(captured)
-        .iter()
-        .rev()
-        .find_map(|line| FAILED_COUNT.captures(&line.text).map(|found| found[1].to_owned()))
+    lines(captured).iter().rev().find_map(|line| FAILED_COUNT.captures(&line.text).map(|found| found[1].to_owned()))
 }
 
 // ----- the command line, split -------------------------------------------------
@@ -254,31 +248,31 @@ pub(crate) fn parts(line: &str) -> Option<Vec<Part<'_>>> {
                         b'\\' => at += 1,
                         b'`' => return None,
                         b'$' if bytes.get(at + 1) == Some(&b'(') => return None,
-                        _ => {},
+                        _ => {}
                     }
                     at += 1;
                 }
-            },
+            }
             b'\\' => at += 1,
             b'`' | b'(' | b')' | b'{' | b'}' => return None,
             b'$' => match bytes.get(at + 1) {
                 Some(b'(') => return None,
                 Some(b'{') => at += 1 + line[at + 1..].find('}')?,
-                _ => {},
+                _ => {}
             },
             b'<' if bytes.get(at + 1) == Some(&b'<') => return None,
             b'#' if at == 0 || bytes[at - 1].is_ascii_whitespace() || b";&|".contains(&bytes[at - 1]) => end = Some(at),
             b'\n' => {
                 push(line, &mut parts, start, end.take().unwrap_or(at), Then::Next);
                 start = at + 1;
-            },
+            }
             b';' => {
                 if bytes.get(at + 1) == Some(&b';') {
                     return None;
                 }
                 push(line, &mut parts, start, at, Then::Next);
                 start = at + 1;
-            },
+            }
             b'|' => {
                 // `>|` is a redirection.
                 if at > 0 && bytes[at - 1] == b'>' {
@@ -294,7 +288,7 @@ pub(crate) fn parts(line: &str) -> Option<Vec<Part<'_>>> {
                 at += width;
                 start = at;
                 continue;
-            },
+            }
             b'&' => {
                 // `>&2`, `2>&1`, `&>file`, `&>>file` are redirections.
                 if (at > 0 && matches!(bytes[at - 1], b'>' | b'<')) || bytes.get(at + 1) == Some(&b'>') {
@@ -306,8 +300,8 @@ pub(crate) fn parts(line: &str) -> Option<Vec<Part<'_>>> {
                 at += width;
                 start = at;
                 continue;
-            },
-            _ => {},
+            }
+            _ => {}
         }
         at += 1;
     }
@@ -458,10 +452,10 @@ impl CheckRuns {
                     runs.remove(&oldest.expect("full"));
                 }
                 runs.insert(pending.key.clone(), Run { after, step: self.step.load(Ordering::Relaxed), output });
-            },
+            }
             None => {
                 runs.remove(&pending.key);
-            },
+            }
         }
         same
     }
@@ -486,7 +480,7 @@ fn fingerprint(dir: &Path) -> Option<u64> {
                         let path = record.splitn(10, ' ').nth(9);
                         records.next();
                         path
-                    },
+                    }
                     Some(("u ", _)) => record.splitn(11, ' ').nth(10),
                     Some(("? ", rest)) => Some(rest),
                     _ => None,
@@ -495,7 +489,7 @@ fn fingerprint(dir: &Path) -> Option<u64> {
                     stamp(&root.join(path), &mut hasher);
                 }
             }
-        },
+        }
         None => {
             let mut files = 0;
             for entry in ignore::WalkBuilder::new(dir).hidden(false).build() {
@@ -509,7 +503,7 @@ fn fingerprint(dir: &Path) -> Option<u64> {
                     stamp(entry.path(), &mut hasher);
                 }
             }
-        },
+        }
     }
     Some(hasher.finish())
 }
@@ -591,7 +585,15 @@ mod tests {
             ])
         );
         assert_eq!(texts("echo \"${HOME}/x | y\" |& cat"), Some(vec![("echo \"${HOME}/x | y\"", Then::Pipe), ("cat", Then::End)]));
-        for unsure in ["(cd a && pytest)", "echo $(pytest)", "echo `pytest`", "cat <<EOF\nx\nEOF", "{ pytest; }", "echo 'open", "case x in a) ;; esac"] {
+        for unsure in [
+            "(cd a && pytest)",
+            "echo $(pytest)",
+            "echo `pytest`",
+            "cat <<EOF\nx\nEOF",
+            "{ pytest; }",
+            "echo 'open",
+            "case x in a) ;; esac",
+        ] {
             assert_eq!(parts(unsure), None, "{unsure}");
         }
     }
@@ -604,7 +606,9 @@ mod tests {
 
     #[test]
     fn a_passing_run_is_summed_up_by_its_count_and_timing_lines() {
-        let mut log = String::from("   Compiling parser v0.1.0\n    Finished `test` profile [unoptimized] target(s) in 4.20s\n     Running unittests src/lib.rs\n\nrunning 40 tests\n");
+        let mut log = String::from(
+            "   Compiling parser v0.1.0\n    Finished `test` profile [unoptimized] target(s) in 4.20s\n     Running unittests src/lib.rs\n\nrunning 40 tests\n",
+        );
         for n in 0..40 {
             log.push_str(&format!("test tests::case_{n} ... ok\n"));
         }
@@ -615,7 +619,8 @@ mod tests {
             "    Finished `test` profile [unoptimized] target(s) in 4.20s\nrunning 40 tests\n\
              test result: ok. 40 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s"
         );
-        let pytest = "collected 3 items\n\ntests/test_a.py ...\n\n============================== 3 passed in 0.12s ==============================\n";
+        let pytest =
+            "collected 3 items\n\ntests/test_a.py ...\n\n============================== 3 passed in 0.12s ==============================\n";
         assert_eq!(summary(&whole(pytest)).unwrap(), "============================== 3 passed in 0.12s ==============================");
         assert!(summary(&whole("all good\nnothing to count\n")).is_none());
     }
@@ -660,10 +665,7 @@ mod tests {
         assert_eq!(instrument("ls | wc -l"), None, "no check");
         assert_eq!(instrument("echo $(cargo test) | tail"), None, "not safely split");
         let cargo = whole("test result: FAILED. 15 passed; 3 failed; 0 ignored\n");
-        assert_eq!(
-            footers(&checks, "0 101\n", &cargo),
-            ["[check: `RUST_LOG=1 cargo test 2>&1` exited 101 (failed) · 3 failed]"]
-        );
+        assert_eq!(footers(&checks, "0 101\n", &cargo), ["[check: `RUST_LOG=1 cargo test 2>&1` exited 101 (failed) · 3 failed]"]);
         assert_eq!(footers(&checks, "0 0\n", &whole("ok\n")), ["[check: `RUST_LOG=1 cargo test 2>&1` exited 0 (passed)]"]);
         let text = "x\n[check: `cargo test` exited 101 (failed)]";
         assert_eq!(outcome("cargo test | tail", text, false), Some(false));

@@ -76,7 +76,8 @@ pub fn generated(path: &str, text: &str) -> Option<Generated> {
     if lower.ends_with(".min.js") || lower.ends_with(".min.css") || lower.ends_with(".min.mjs") {
         return Some(Generated::Minified);
     }
-    let by_name = [".pb.go", "_pb2.py", "_pb2_grpc.py", ".pb.h", ".pb.cc", ".g.dart", ".freezed.dart", ".designer.cs", ".js.map", ".css.map"];
+    let by_name =
+        [".pb.go", "_pb2.py", "_pb2_grpc.py", ".pb.h", ".pb.cc", ".g.dart", ".freezed.dart", ".designer.cs", ".js.map", ".css.map"];
     if by_name.iter().any(|suffix| lower.ends_with(suffix)) || lower.contains(".generated.") {
         return Some(Generated::Name);
     }

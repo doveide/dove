@@ -125,10 +125,7 @@ impl Default for Endpoints {
 }
 
 fn oauth_headers() -> Vec<(String, String)> {
-    vec![
-        ("Accept".to_owned(), "application/json".to_owned()),
-        ("User-Agent".to_owned(), OAUTH_USER_AGENT.to_owned()),
-    ]
+    vec![("Accept".to_owned(), "application/json".to_owned()), ("User-Agent".to_owned(), OAUTH_USER_AGENT.to_owned())]
 }
 
 fn post_form(url: &str, params: &[(&str, &str)]) -> anyhow::Result<Json> {
@@ -146,10 +143,7 @@ fn post_form(url: &str, params: &[(&str, &str)]) -> anyhow::Result<Json> {
 
 /// `discoverGitHubCopilotApiEndpoint`: best effort.
 pub(crate) fn discover_api_endpoint(user_url: &str, token: &str) -> Option<String> {
-    let mut headers = vec![
-        ("Accept".to_owned(), "application/json".to_owned()),
-        ("Authorization".to_owned(), format!("token {token}")),
-    ];
+    let mut headers = vec![("Accept".to_owned(), "application/json".to_owned()), ("Authorization".to_owned(), format!("token {token}"))];
     headers.extend(copilot::github_headers());
     let response: Response = common::send("GET", user_url, &headers, None, REQUEST_TIMEOUT).ok()?;
     if !response.ok() {
@@ -165,13 +159,9 @@ fn device_token(oauth_base: &str, domain: &str, pacing: &Pacing, ui: &dyn LoginU
         .context("GitHub device authorization")?;
     let text = |key: &str| device.get(key).and_then(Json::as_str).map(str::to_owned);
     let number = |key: &str| device.get(key).and_then(Json::as_f64).filter(|value| value.is_finite());
-    let (Some(device_code), Some(user_code), Some(verification_uri), Some(interval), Some(expires_in)) = (
-        text("device_code"),
-        text("user_code"),
-        text("verification_uri"),
-        number("interval"),
-        number("expires_in"),
-    ) else {
+    let (Some(device_code), Some(user_code), Some(verification_uri), Some(interval), Some(expires_in)) =
+        (text("device_code"), text("user_code"), text("verification_uri"), number("interval"), number("expires_in"))
+    else {
         bail!("Invalid device code response fields");
     };
     ui.device_code(&DeviceCode {
@@ -182,42 +172,32 @@ fn device_token(oauth_base: &str, domain: &str, pacing: &Pacing, ui: &dyn LoginU
     });
     ui.progress("Waiting for GitHub authorization…");
     let token_url = format!("{oauth_base}/login/oauth/access_token");
-    device::poll(
-        Some(pacing.unit.mul_f64(interval.max(0.0))),
-        Some(pacing.unit.mul_f64(expires_in.max(0.0))),
-        pacing,
-        ui,
-        || {
-            let body = post_form(
-                &token_url,
-                &[
-                    ("client_id", client),
-                    ("device_code", &device_code),
-                    ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-                ],
-            )?;
-            if let Some(token) = body.get("access_token").and_then(Json::as_str) {
-                return Ok(Poll::Complete(token.to_owned()));
+    device::poll(Some(pacing.unit.mul_f64(interval.max(0.0))), Some(pacing.unit.mul_f64(expires_in.max(0.0))), pacing, ui, || {
+        let body = post_form(
+            &token_url,
+            &[("client_id", client), ("device_code", &device_code), ("grant_type", "urn:ietf:params:oauth:grant-type:device_code")],
+        )?;
+        if let Some(token) = body.get("access_token").and_then(Json::as_str) {
+            return Ok(Poll::Complete(token.to_owned()));
+        }
+        let Some(error) = body.get("error").and_then(Json::as_str) else {
+            return Ok(Poll::Pending);
+        };
+        Ok(match error {
+            "authorization_pending" => Poll::Pending,
+            "slow_down" => Poll::SlowDown {
+                interval: body
+                    .get("interval")
+                    .and_then(Json::as_f64)
+                    .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+                    .map(|seconds| pacing.unit.mul_f64(seconds)),
+            },
+            other => {
+                let detail = body.get("error_description").and_then(Json::as_str).map(|text| format!(": {text}")).unwrap_or_default();
+                Poll::Failed(format!("Device flow failed: {other}{detail}"))
             }
-            let Some(error) = body.get("error").and_then(Json::as_str) else {
-                return Ok(Poll::Pending);
-            };
-            Ok(match error {
-                "authorization_pending" => Poll::Pending,
-                "slow_down" => Poll::SlowDown {
-                    interval: body
-                        .get("interval")
-                        .and_then(Json::as_f64)
-                        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-                        .map(|seconds| pacing.unit.mul_f64(seconds)),
-                },
-                other => {
-                    let detail = body.get("error_description").and_then(Json::as_str).map(|text| format!(": {text}")).unwrap_or_default();
-                    Poll::Failed(format!("Device flow failed: {other}{detail}"))
-                }
-            })
-        },
-    )
+        })
+    })
 }
 
 /// `enableGitHubCopilotModel` for each id, five at a time; returns the ids
@@ -226,10 +206,8 @@ pub(crate) fn enable_models(base: &str, token: &str, ids: &[String]) -> Vec<Stri
     let mut failed = Vec::new();
     for batch in ids.chunks(POLICY_BATCH) {
         let results: Vec<(String, bool)> = std::thread::scope(|scope| {
-            let handles: Vec<_> = batch
-                .iter()
-                .map(|id| scope.spawn(move || (id.clone(), copilot::enable_policy(base, token, id))))
-                .collect();
+            let handles: Vec<_> =
+                batch.iter().map(|id| scope.spawn(move || (id.clone(), copilot::enable_policy(base, token, id)))).collect();
             handles.into_iter().filter_map(|handle| handle.join().ok()).collect()
         });
         failed.extend(results.into_iter().filter(|(_, ok)| !ok).map(|(id, _)| id));
@@ -286,11 +264,7 @@ pub(crate) fn login_with(endpoints: &Endpoints, models: &[String], ui: &dyn Logi
         credentials.extra.insert("apiEndpoint".to_owned(), Json::String(endpoint.clone()));
     }
     ui.progress("Enabling models…");
-    let base = endpoints
-        .policy_base
-        .clone()
-        .or(api_endpoint)
-        .unwrap_or_else(|| copilot::base_url(enterprise.as_deref()));
+    let base = endpoints.policy_base.clone().or(api_endpoint).unwrap_or_else(|| copilot::base_url(enterprise.as_deref()));
     let failed = enable_models(&base, &token, models);
     if !failed.is_empty() {
         log::info!("GitHub Copilot: {} model policies weren't enabled ({})", failed.len(), failed.join(", "));
@@ -353,7 +327,10 @@ mod tests {
         assert_eq!(enterprise_domain(Some("acme.ghe.com")).as_deref(), Some("acme.ghe.com"));
         assert_eq!(client_id("github.com"), OPENCODE_CLIENT_ID);
         assert_eq!(client_id("acme.ghe.com"), COPILOT_CLI_CLIENT_ID);
-        assert_eq!(normalize_api_endpoint("https://api.business.githubcopilot.com/").as_deref(), Some("https://api.business.githubcopilot.com"));
+        assert_eq!(
+            normalize_api_endpoint("https://api.business.githubcopilot.com/").as_deref(),
+            Some("https://api.business.githubcopilot.com")
+        );
         assert_eq!(normalize_api_endpoint("http://insecure.example"), None);
     }
 
@@ -424,8 +401,12 @@ mod tests {
         let (base, _) = fake_github(COPILOT_CLI_CLIENT_ID);
         let ui = TestUi::default();
         ui.answers.lock().unwrap().push(Some("https://acme.ghe.com/".to_owned()));
-        let endpoints =
-            Endpoints { oauth_base: Some(base.clone()), user_url: format!("{base}/nowhere"), policy_base: Some(format!("{base}/capi")), pacing: PACING.fast() };
+        let endpoints = Endpoints {
+            oauth_base: Some(base.clone()),
+            user_url: format!("{base}/nowhere"),
+            policy_base: Some(format!("{base}/capi")),
+            pacing: PACING.fast(),
+        };
         let credentials = login_with(&endpoints, &["denied-model".to_owned()], &ui).unwrap();
         assert_eq!(credentials.extra["enterpriseUrl"], "acme.ghe.com");
         assert!(!credentials.extra.contains_key("apiEndpoint"));
@@ -445,7 +426,11 @@ mod tests {
     #[test]
     fn device_errors_fail_the_login() {
         let (base, _) = test_server::serve(|request| match request.path.as_str() {
-            "/login/device/code" => (200, json!({"device_code": "dc", "user_code": "u", "verification_uri": "https://v", "interval": 5, "expires_in": 900}).to_string()),
+            "/login/device/code" => (
+                200,
+                json!({"device_code": "dc", "user_code": "u", "verification_uri": "https://v", "interval": 5, "expires_in": 900})
+                    .to_string(),
+            ),
             _ => (200, r#"{"error":"access_denied","error_description":"The user denied"}"#.into()),
         });
         let ui = TestUi::default();

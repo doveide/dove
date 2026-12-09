@@ -56,13 +56,7 @@ struct Pending {
 impl TapParser {
     /// A parser resolving relative paths against `cwd`.
     pub fn new(cwd: &Path) -> Self {
-        Self {
-            cwd: cwd.to_path_buf(),
-            plan: None,
-            subtests: Vec::new(),
-            output: Vec::new(),
-            pending: None,
-        }
+        Self { cwd: cwd.to_path_buf(), plan: None, subtests: Vec::new(), output: Vec::new(), pending: None }
     }
 
     /// The top-level plan (`1..N`), once it was read. Node prints it last.
@@ -152,14 +146,7 @@ impl TapParser {
             _ => None,
         };
         self.pending = Some(Pending {
-            result: TapResult {
-                name,
-                outcome,
-                duration,
-                failure: None,
-                output: std::mem::take(&mut self.output),
-                location: None,
-            },
+            result: TapResult { name, outcome, duration, failure: None, output: std::mem::take(&mut self.output), location: None },
             indent,
             yaml: None,
         });
@@ -189,9 +176,7 @@ impl TapParser {
             return;
         }
         if result.outcome == Outcome::Failed {
-            failure.location = stack
-                .and_then(|stack| stack_location(&stack, &self.cwd))
-                .or_else(|| result.location.clone());
+            failure.location = stack.and_then(|stack| stack_location(&stack, &self.cwd)).or_else(|| result.location.clone());
             if failure.message.is_empty() {
                 failure.message = "failed".into();
             }
@@ -217,11 +202,7 @@ enum Directive {
 
 /// `ok 3 - adds numbers # SKIP not ready`, split up.
 fn test_point(content: &str) -> Option<Point<'_>> {
-    let (ok, rest) = if let Some(rest) = content.strip_prefix("not ok") {
-        (false, rest)
-    } else {
-        (true, content.strip_prefix("ok")?)
-    };
+    let (ok, rest) = if let Some(rest) = content.strip_prefix("not ok") { (false, rest) } else { (true, content.strip_prefix("ok")?) };
     if !(rest.is_empty() || rest.starts_with([' ', '\t'])) {
         return None;
     }
@@ -246,11 +227,7 @@ fn test_point(content: &str) -> Option<Point<'_>> {
         }
         None => (rest, None),
     };
-    Some(Point {
-        ok,
-        description,
-        directive,
-    })
+    Some(Point { ok, description, directive })
 }
 
 /// Where the directive of a description starts: its last `#` that isn't
@@ -357,12 +334,7 @@ fn yaml_fields(lines: &[String], base: usize) -> Vec<(&str, Option<String>)> {
 /// `lines` with their common indentation removed, joined with `separator`,
 /// trailing blank lines dropped.
 fn dedent(lines: &[String], separator: &str) -> String {
-    let common = lines
-        .iter()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| indentation(line))
-        .min()
-        .unwrap_or(0);
+    let common = lines.iter().filter(|line| !line.trim().is_empty()).map(|line| indentation(line)).min().unwrap_or(0);
     let end = lines.iter().rposition(|line| !line.trim().is_empty()).map_or(0, |at| at + 1);
     let mut text = String::new();
     for (index, line) in lines[..end].iter().enumerate() {
@@ -461,10 +433,7 @@ mod tests {
     }
 
     fn named<'a>(results: &'a [TapResult], name: &str) -> &'a TapResult {
-        results
-            .iter()
-            .find(|result| result.name == name)
-            .unwrap_or_else(|| panic!("no result {name}"))
+        results.iter().find(|result| result.name == name).unwrap_or_else(|| panic!("no result {name}"))
     }
 
     #[test]

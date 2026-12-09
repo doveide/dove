@@ -62,12 +62,7 @@ impl Guest {
 }
 
 impl Host {
-    pub(crate) fn new(
-        endpoint: Endpoint,
-        me: PeerInfo,
-        events: smol::channel::Sender<ShareEvent>,
-        peers: Peers,
-    ) -> Host {
+    pub(crate) fn new(endpoint: Endpoint, me: PeerInfo, events: smol::channel::Sender<ShareEvent>, peers: Peers) -> Host {
         let (net, net_rx) = mpsc::unbounded_channel();
         Host {
             me,
@@ -212,28 +207,17 @@ impl Host {
                 self.admitted.remove(&peer);
                 self.drop_guest(peer, reason);
             }
-            Frame::Hello { .. }
-            | Frame::Welcome { .. }
-            | Frame::Denied { .. }
-            | Frame::PeerJoined { .. }
-            | Frame::PeerLeft { .. } => {}
+            Frame::Hello { .. } | Frame::Welcome { .. } | Frame::Denied { .. } | Frame::PeerJoined { .. } | Frame::PeerLeft { .. } => {}
         }
     }
 
     fn is_current(&self, peer: &PeerId, wire: u64) -> bool {
-        self.guests
-            .get(peer)
-            .and_then(|guest| guest.wire.as_ref())
-            .is_some_and(|current| current.id == wire)
+        self.guests.get(peer).and_then(|guest| guest.wire.as_ref()).is_some_and(|current| current.id == wire)
     }
 
     fn tick(&mut self) {
-        let expired: Vec<PeerId> = self
-            .pending
-            .iter()
-            .filter(|(_, pending)| pending.asked.elapsed() >= ADMISSION_TIMEOUT)
-            .map(|(id, _)| id.clone())
-            .collect();
+        let expired: Vec<PeerId> =
+            self.pending.iter().filter(|(_, pending)| pending.asked.elapsed() >= ADMISSION_TIMEOUT).map(|(id, _)| id.clone()).collect();
         for peer in expired {
             if let Some(pending) = self.pending.remove(&peer) {
                 drop(pending.wire.close(Some(&Frame::Denied { reason: "The host didn't answer in time.".into() })));
@@ -281,12 +265,7 @@ impl Host {
     /// Lets a guest in (again): tells it who's here, sends what waited for
     /// it, and tells everyone else it joined.
     fn welcome(&mut self, id: &PeerId) {
-        let peers: Vec<PeerInfo> = self
-            .guests
-            .values()
-            .filter(|guest| &guest.info.id != id)
-            .map(|guest| guest.info.clone())
-            .collect();
+        let peers: Vec<PeerInfo> = self.guests.values().filter(|guest| &guest.info.id != id).map(|guest| guest.info.clone()).collect();
         let guest = self.guests.get_mut(id).expect("welcomed guest");
         let Some(wire) = &guest.wire else { return };
         wire.send_frame(&Frame::Welcome { host: self.me.clone(), peers });

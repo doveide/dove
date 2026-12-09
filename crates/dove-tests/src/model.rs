@@ -62,11 +62,7 @@ pub struct Location {
 
 impl Location {
     pub fn new(path: impl Into<PathBuf>, line: u32, col: u32) -> Self {
-        Self {
-            path: path.into(),
-            line,
-            col,
-        }
+        Self { path: path.into(), line, col }
     }
 }
 
@@ -135,12 +131,8 @@ impl Outcome {
     pub fn from_word(word: &str) -> Option<Outcome> {
         match word.trim().to_ascii_lowercase().as_str() {
             "ok" | "pass" | "passed" | "success" | "succeeded" | "xfail" | "xfailed" => Some(Outcome::Passed),
-            "fail" | "failed" | "failure" | "error" | "errored" | "not ok" | "xpass" | "xpassed" | "timeout" => {
-                Some(Outcome::Failed)
-            }
-            "skip" | "skipped" | "ignored" | "pending" | "todo" | "notexecuted" | "not executed" | "disabled" => {
-                Some(Outcome::Skipped)
-            }
+            "fail" | "failed" | "failure" | "error" | "errored" | "not ok" | "xpass" | "xpassed" | "timeout" => Some(Outcome::Failed),
+            "skip" | "skipped" | "ignored" | "pending" | "todo" | "notexecuted" | "not executed" | "disabled" => Some(Outcome::Skipped),
             _ => None,
         }
     }
@@ -175,13 +167,7 @@ pub struct TestResult {
 
 impl TestResult {
     pub fn new(id: impl Into<String>, outcome: Outcome) -> Self {
-        Self {
-            id: id.into(),
-            outcome,
-            duration: None,
-            failure: None,
-            output: Vec::new(),
-        }
+        Self { id: id.into(), outcome, duration: None, failure: None, output: Vec::new() }
     }
 }
 

@@ -106,7 +106,7 @@ impl Repeat {
             _ => {
                 let steps = text.strip_prefix("gap:").or_else(|| text.strip_prefix("after-gap:"))?;
                 Self::Gap(steps.trim().parse().ok()?)
-            },
+            }
         })
     }
 
@@ -184,11 +184,7 @@ pub(crate) fn default_threshold(detector: Detector) -> u32 {
         // Percent of the pause level reached (behaviour.rs: a quarter of the
         // agent's budget in five minutes, at least $0.50, else $2 a minute).
         Detector::SpendVelocity => 100,
-        Detector::TestWeakening
-        | Detector::OutOfScope
-        | Detector::ToolCallAsText
-        | Detector::UnknownTool
-        | Detector::TeamOverlap => 1,
+        Detector::TestWeakening | Detector::OutOfScope | Detector::ToolCallAsText | Detector::UnknownTool | Detector::TeamOverlap => 1,
         Detector::DroppedPlan => super::behaviour::PLAN_DRIFT_STEPS,
     }
 }
@@ -225,7 +221,7 @@ fn strings(value: Option<&Yaml>, split: bool) -> Result<Vec<String>, String> {
         }
     };
     match value {
-        None | Some(Yaml::Null) => {},
+        None | Some(Yaml::Null) => {}
         Some(Yaml::String(text)) => push(text),
         Some(Yaml::Sequence(items)) => {
             for item in items {
@@ -235,7 +231,7 @@ fn strings(value: Option<&Yaml>, split: bool) -> Result<Vec<String>, String> {
                     other => return Err(format!("expected text, got {other:?}")),
                 }
             }
-        },
+        }
         Some(other) => return Err(format!("expected text or a list, got {other:?}")),
     }
     Ok(out)
@@ -261,7 +257,7 @@ pub(crate) fn split_tokens(value: &str) -> Vec<&str> {
                 if ch == open && previous != '\\' {
                     quote = None;
                 }
-            },
+            }
             None => match ch {
                 '"' | '\'' => quote = Some(ch),
                 '(' | '[' | '{' => depth += 1,
@@ -269,8 +265,8 @@ pub(crate) fn split_tokens(value: &str) -> Vec<&str> {
                 ',' if depth == 0 => {
                     tokens.push(&value[start..at]);
                     start = at + 1;
-                },
-                _ => {},
+                }
+                _ => {}
             },
         }
         previous = ch;
@@ -301,7 +297,7 @@ pub fn parse_guard(id: &str, text: &str, source: GuardSource) -> Result<Guard, S
     let front: Yaml = match front {
         Some(front) if !front.trim().is_empty() => {
             serde_yaml_ng::from_str(front).map_err(|error| format!("the frontmatter isn't valid YAML: {error}"))?
-        },
+        }
         _ => Yaml::Mapping(Default::default()),
     };
     if !front.is_mapping() {
@@ -362,14 +358,14 @@ pub fn parse_guard(id: &str, text: &str, source: GuardSource) -> Result<Guard, S
     match kind {
         GuardKind::Pattern if condition.is_empty() && ast_condition.is_empty() => {
             return Err("a pattern guard needs a `condition` or an `astCondition`".into());
-        },
+        }
         GuardKind::Behaviour if detector.is_none() => return Err("a behaviour guard needs a `detector`".into()),
         GuardKind::Judge if judge.is_none() => return Err("a judge guard needs a `judge` rule".into()),
         // The judge costs a request: only calls the cheap filters let through.
         GuardKind::Judge if condition.is_empty() && ast_condition.is_empty() && scope.is_empty() => {
             return Err("a judge guard needs a pre-filter: a `condition`, or a `scope` naming the tools it checks".into());
-        },
-        _ => {},
+        }
+        _ => {}
     }
     let interrupt_mode = match text_field("interruptMode")? {
         Some(mode) => InterruptMode::parse(&mode)
@@ -393,7 +389,7 @@ pub fn parse_guard(id: &str, text: &str, source: GuardSource) -> Result<Guard, S
                 return Err("`ladder` is empty".into());
             }
             ladder
-        },
+        }
     };
     let repeat = match get("repeat") {
         None | Some(Yaml::Null) => Repeat::Turn,

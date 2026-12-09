@@ -22,10 +22,8 @@ const ABANDONED_CAPTION: &str = "The conversation was rewound past these edits. 
                                  left them on disk; read them again before relying on their earlier content.";
 const ABANDONED_LIST_CAPTION: &str = "Files changed on the abandoned branch:";
 /// Blocks earlier dove versions stored; removed (and read) like ours.
-const LEGACY_BLOCKS: [(&str, &str, FileAccess); 2] = [
-    ("<read-files>", "</read-files>", FileAccess::Read),
-    ("<modified-files>", "</modified-files>", FileAccess::Modified),
-];
+const LEGACY_BLOCKS: [(&str, &str, FileAccess); 2] =
+    [("<read-files>", "</read-files>", FileAccess::Read), ("<modified-files>", "</modified-files>", FileAccess::Modified)];
 
 /// How the condensed work used a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,8 +122,7 @@ pub(super) fn collect<'a>(messages: impl Iterator<Item = &'a Message>) -> Vec<(S
 /// changed, moved or deleted, which stay so although the conversation no
 /// longer shows those edits. `None` when it changed none.
 pub(crate) fn abandoned_edits<'a>(messages: impl Iterator<Item = &'a Message>) -> Option<String> {
-    let changed: Vec<(String, FileAccess)> =
-        collect(messages).into_iter().filter(|(_, access)| access.modified()).collect();
+    let changed: Vec<(String, FileAccess)> = collect(messages).into_iter().filter(|(_, access)| access.modified()).collect();
     (!changed.is_empty()).then(|| format!("{ABANDONED_CAPTION}\n\n{}", block(&changed, ABANDONED_LIST_CAPTION)))
 }
 
@@ -246,9 +243,10 @@ pub(super) fn parse_blocks(text: &str) -> Vec<(String, FileAccess)> {
                         dirs.push(if dir.is_empty() { "" } else { dir });
                         continue;
                     }
-                    let Some((name, access)) = entry.rsplit_once(" (").and_then(|(name, marker)| {
-                        FileAccess::from_marker(&format!("({marker}")).map(|access| (name, access))
-                    }) else {
+                    let Some((name, access)) = entry
+                        .rsplit_once(" (")
+                        .and_then(|(name, marker)| FileAccess::from_marker(&format!("({marker}")).map(|access| (name, access)))
+                    else {
                         continue;
                     };
                     let parents = &dirs[..depth.min(dirs.len())];

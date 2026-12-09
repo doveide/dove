@@ -30,7 +30,13 @@ const CHOICE: &str = "choice:";
 const TYPED: &str = "typed";
 
 /// Branch: `yes` or `no` by `condition` on its `value` (else the token).
-pub(super) fn branch(run: &FlowRun, path: &NodePath, condition: &Condition, token: &Payload, abort: &AbortSignal) -> Vec<(String, Payload)> {
+pub(super) fn branch(
+    run: &FlowRun,
+    path: &NodePath,
+    condition: &Condition,
+    token: &Payload,
+    abort: &AbortSignal,
+) -> Vec<(String, Payload)> {
     run.set_node(path, NodeState::Running, None);
     let value = value_of(run, path, token);
     let (yes, reason) = verdict(run, condition, &value, abort);
@@ -90,13 +96,20 @@ pub(super) fn loop_until(
 /// done is kept). Past `wait_mins` it either goes on as approved or pauses
 /// ("Stopped: no answer in 1 hour") and still takes an answer. Without
 /// anyone to ask, it stops.
-pub(super) fn ask_me_first(run: &FlowRun, path: &NodePath, kind: &NodeKind, token: &Payload, abort: &AbortSignal) -> Vec<(String, Payload)> {
+pub(super) fn ask_me_first(
+    run: &FlowRun,
+    path: &NodePath,
+    kind: &NodeKind,
+    token: &Payload,
+    abort: &AbortSignal,
+) -> Vec<(String, Payload)> {
     let NodeKind::AskMeFirst { question, show, answers, choices, wait_mins, if_no_answer, .. } = kind else { return Vec::new() };
     let mut inputs = run.inputs_of(path);
     if !show.is_empty() {
         inputs.retain(|(port, _)| show.contains(port));
     }
-    let context = run.latest(path, "context").or_else(|| inputs.first().map(|(_, payload)| payload.clone())).unwrap_or_else(|| token.clone());
+    let context =
+        run.latest(path, "context").or_else(|| inputs.first().map(|(_, payload)| payload.clone())).unwrap_or_else(|| token.clone());
     let detail = context.text.trim();
     let detail = if detail.chars().count() > CONTEXT_CHARS {
         format!("{}…", detail.chars().take(CONTEXT_CHARS).collect::<String>())
@@ -106,7 +119,9 @@ pub(super) fn ask_me_first(run: &FlowRun, path: &NodePath, kind: &NodeKind, toke
     let title = if question.trim().is_empty() { "Go on with the flow?".to_owned() } else { question.trim().to_owned() };
     let option = |id: String, label: &str, kind| ApprovalOption { id: id.into(), label: label.to_owned(), kind };
     let mut options = match answers {
-        AskAnswers::ApproveChange => vec![option(APPROVE.into(), "Approve", ApprovalKind::AllowOnce), option(CHANGE.into(), "Change…", ApprovalKind::Typed)],
+        AskAnswers::ApproveChange => {
+            vec![option(APPROVE.into(), "Approve", ApprovalKind::AllowOnce), option(CHANGE.into(), "Change…", ApprovalKind::Typed)]
+        }
         AskAnswers::Choices => choices
             .iter()
             .enumerate()
@@ -124,7 +139,11 @@ pub(super) fn ask_me_first(run: &FlowRun, path: &NodePath, kind: &NodeKind, toke
         approval: id.to_string(),
         shows: inputs
             .iter()
-            .map(|(port, payload)| Shown { port: port.clone(), from: payload.from.as_ref().map(ToString::to_string), text: runs::clip(&payload.text, runs::TEXT_MAX).to_owned() })
+            .map(|(port, payload)| Shown {
+                port: port.clone(),
+                from: payload.from.as_ref().map(ToString::to_string),
+                text: runs::clip(&payload.text, runs::TEXT_MAX).to_owned(),
+            })
             .collect(),
         back_to: back_to.iter().map(ToString::to_string).collect(),
         next: run.hops(path, "approved").first().map(|hop| hop.to.to_string()),
@@ -145,10 +164,11 @@ pub(super) fn ask_me_first(run: &FlowRun, path: &NodePath, kind: &NodeKind, toke
         Some(reply) => {
             let (picked, typed) = parse_ask_reply(reply);
             (picked.first().map(|picked| (*picked).to_owned()).unwrap_or_default(), typed.map(str::to_owned))
-        },
+        }
         None => (DECLINE.to_owned(), None),
     };
-    let answered = |answer: &str, note: Option<String>| run.record(Ev::Answered { node: path.to_string(), answer: answer.to_owned(), note });
+    let answered =
+        |answer: &str, note: Option<String>| run.record(Ev::Answered { node: path.to_string(), answer: answer.to_owned(), note });
     let with = |text: String| Payload { from: Some(path.clone()), text, ok: Some(true), ..context.clone() };
     if picked == APPROVE {
         answered("approved", None);
@@ -179,7 +199,7 @@ pub(super) fn ask_me_first(run: &FlowRun, path: &NodePath, kind: &NodeKind, toke
                     run.set_node(path, NodeState::Done, Some("stopped".into()));
                     run.stop();
                     return Vec::new();
-                },
+                }
             },
         };
         let note = typed.unwrap_or_default();
@@ -200,7 +220,14 @@ pub(super) fn ask_me_first(run: &FlowRun, path: &NodePath, kind: &NodeKind, toke
 
 /// [`ask`], for an Ask me node that waits at most `wait`: then it goes on
 /// as approved, or says it stopped waiting and keeps the question open.
-fn ask_for(run: &FlowRun, approval: Approval, abort: &AbortSignal, wait: Option<Duration>, no_answer: NoAnswer, path: &NodePath) -> Option<String> {
+fn ask_for(
+    run: &FlowRun,
+    approval: Approval,
+    abort: &AbortSignal,
+    wait: Option<Duration>,
+    no_answer: NoAnswer,
+    path: &NodePath,
+) -> Option<String> {
     let Some(wait) = wait else { return ask(run, approval, abort) };
     let desk = run.cx.desk.as_ref()?;
     let id = approval.id.clone();
@@ -211,7 +238,7 @@ fn ask_for(run: &FlowRun, approval: Approval, abort: &AbortSignal, wait: Option<
     loop {
         match answers.recv_timeout(POLL) {
             Ok(Inbox::Ui(Command::Respond { approval, option })) if approval == id => return Some(option.to_string()),
-            Ok(_) => {},
+            Ok(_) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if abort.is_aborted() || run.abort.is_aborted() {
                     desk.withdraw(&id);
@@ -227,7 +254,7 @@ fn ask_for(run: &FlowRun, approval: Approval, abort: &AbortSignal, wait: Option<
                     run.record(Ev::Paused { node: path.to_string(), reason: why.clone(), detail: String::new() });
                     run.set_node(path, NodeState::NeedsYou, Some(why));
                 }
-            },
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => return None,
         }
     }
@@ -243,13 +270,13 @@ pub(super) fn ask(run: &FlowRun, approval: Approval, abort: &AbortSignal) -> Opt
     loop {
         match answers.recv_timeout(POLL) {
             Ok(Inbox::Ui(Command::Respond { approval, option })) if approval == id => return Some(option.to_string()),
-            Ok(_) => {},
+            Ok(_) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if abort.is_aborted() || run.abort.is_aborted() {
                     desk.withdraw(&id);
                     return None;
                 }
-            },
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => return None,
         }
     }
@@ -274,7 +301,7 @@ fn verdict(run: &FlowRun, condition: &Condition, value: &Payload, abort: &AbortS
         Condition::Judge { question, model } => {
             let (yes, reason) = judge(run, question, model, value, abort);
             (yes, Some(reason))
-        },
+        }
     }
 }
 
@@ -287,7 +314,7 @@ fn field(value: &Payload, path: &str) -> Option<Json> {
         None => {
             parsed = serde_json::from_str::<Json>(value.text.trim()).ok()?;
             &parsed
-        },
+        }
     };
     let mut at = data;
     for key in path.split('.').filter(|key| !key.is_empty()) {
@@ -320,7 +347,7 @@ fn judge(run: &FlowRun, question: &str, model: &str, value: &Payload, abort: &Ab
         Err(error) => {
             log::warn!("flow judge failed: {error}");
             (false, format!("The check couldn't run: {error}"))
-        },
+        }
     }
 }
 

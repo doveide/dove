@@ -91,11 +91,7 @@ impl Engine {
             other => other.message(),
         })?;
         let mut raw = String::new();
-        response
-            .into_reader()
-            .take(REPLY_LIMIT)
-            .read_to_string(&mut raw)
-            .map_err(|error| format!("network error: {error}"))?;
+        response.into_reader().take(REPLY_LIMIT).read_to_string(&mut raw).map_err(|error| format!("network error: {error}"))?;
         serde_json::from_str(&raw).map_err(|error| format!("{} sent an unreadable reply: {error}", self.label()))
     }
 
@@ -192,9 +188,18 @@ mod tests {
         assert_eq!(error(Engine::Exa, 402, ""), "exa: 402 credits exhausted");
         assert_eq!(error(Engine::Kagi, 401, r#"{"error":[{"code":401,"msg":"bad token"}]}"#), "kagi: 401 unauthorized");
         assert_eq!(error(Engine::Parallel, 403, "nope"), "parallel: 403 forbidden");
-        assert_eq!(error(Engine::Tavily, 400, r#"{"detail":{"error":"Query is too long."}}"#), "Tavily API error (400): Query is too long.");
-        assert_eq!(error(Engine::Kagi, 400, r#"{"error":[{"code":400,"msg":"limit out of range"}]}"#), "Kagi API error (400): limit out of range");
-        assert_eq!(error(Engine::Parallel, 422, r#"{"error":{"message":"objective required"}}"#), "Parallel API error (422): objective required");
+        assert_eq!(
+            error(Engine::Tavily, 400, r#"{"detail":{"error":"Query is too long."}}"#),
+            "Tavily API error (400): Query is too long."
+        );
+        assert_eq!(
+            error(Engine::Kagi, 400, r#"{"error":[{"code":400,"msg":"limit out of range"}]}"#),
+            "Kagi API error (400): limit out of range"
+        );
+        assert_eq!(
+            error(Engine::Parallel, 422, r#"{"error":{"message":"objective required"}}"#),
+            "Parallel API error (422): objective required"
+        );
         assert_eq!(error(Engine::Exa, 400, "  bad request \n"), "Exa API error (400): bad request");
         assert_eq!(error(Engine::Kagi, 404, ""), "Kagi API error (404)");
     }

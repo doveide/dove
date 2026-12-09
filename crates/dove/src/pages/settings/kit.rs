@@ -66,9 +66,7 @@ impl Popup {
     }
 
     fn get(cx: &App) -> (Option<SharedString>, Option<(SharedString, usize)>, bool) {
-        cx.try_global::<Popup>()
-            .map(|popup| (popup.open.clone(), popup.confirm.clone(), popup.only_project))
-            .unwrap_or_default()
+        cx.try_global::<Popup>().map(|popup| (popup.open.clone(), popup.confirm.clone(), popup.only_project)).unwrap_or_default()
     }
 
     fn highlight(cx: &App) -> Option<usize> {
@@ -138,7 +136,9 @@ pub fn page_header(title: impl Into<SharedString>, after: Option<AnyElement>, su
                 .items_center()
                 .gap(px(10.))
                 .w_full()
-                .child(div().text_size(px(20.)).line_height(px(24.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title.into()))
+                .child(
+                    div().text_size(px(20.)).line_height(px(24.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title.into()),
+                )
                 .children(after)
                 .child(div().flex_1())
                 .when(!plain, |this| {
@@ -192,20 +192,11 @@ pub fn section(title: impl Into<SharedString>, card: impl IntoElement, t: &Token
 /// A card of rows, each but the last ruled off from the next.
 pub fn card(rows: Vec<AnyElement>, t: &Tokens) -> Div {
     let last = rows.len().saturating_sub(1);
-    div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .rounded(px(10.))
-        .border_1()
-        .border_color(t.veil(0x0f))
-        .bg(t.card_bg)
-        .children(rows.into_iter().enumerate().map(|(ix, row)| {
-            div()
-                .w_full()
-                .when(ix < last, |cell| cell.border_b_1().border_color(t.veil(0x0f)))
-                .child(row)
-        }))
+    div().flex().flex_col().w_full().rounded(px(10.)).border_1().border_color(t.veil(0x0f)).bg(t.card_bg).children(
+        rows.into_iter()
+            .enumerate()
+            .map(|(ix, row)| div().w_full().when(ix < last, |cell| cell.border_b_1().border_color(t.veil(0x0f))).child(row)),
+    )
 }
 
 /// A row: the text column (label line over its description lines) and the
@@ -235,12 +226,7 @@ pub fn description(text: impl Into<SharedString>, t: &Tokens) -> Div {
 /// A plain row: label, optional description, control.
 pub fn plain_row(label_text: impl Into<SharedString>, desc: Option<SharedString>, control: Option<AnyElement>, t: &Tokens) -> Div {
     row(
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(3.))
-            .child(label(label_text, t))
-            .when_some(desc, |this, desc| this.child(description(desc, t))),
+        div().flex().flex_col().gap(px(3.)).child(label(label_text, t)).when_some(desc, |this, desc| this.child(description(desc, t))),
         control,
     )
 }
@@ -273,7 +259,12 @@ pub fn toggle(id: impl Into<ElementId>, on: bool, t: &Tokens, on_toggle: impl Fn
 }
 
 /// An outline button ("Change for dove", "Cancel", "Edit .editorconfig").
-pub fn outline_button(id: impl Into<ElementId>, text: impl Into<SharedString>, t: &Tokens, on_click: impl Fn(&mut Window, &mut App) + 'static) -> Stateful<Div> {
+pub fn outline_button(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    t: &Tokens,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
     let text: SharedString = text.into();
     div()
         .id(id)
@@ -297,7 +288,12 @@ pub fn outline_button(id: impl Into<ElementId>, text: impl Into<SharedString>, t
 }
 
 /// The light filled button ("Allow", "Restart now", "Import").
-pub fn primary_button(id: impl Into<ElementId>, text: impl Into<SharedString>, t: &Tokens, on_click: impl Fn(&mut Window, &mut App) + 'static) -> Stateful<Div> {
+pub fn primary_button(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    t: &Tokens,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
     let text: SharedString = text.into();
     div()
         .id(id)
@@ -320,7 +316,13 @@ pub fn primary_button(id: impl Into<ElementId>, text: impl Into<SharedString>, t
 }
 
 /// A blue text link ("Use that", "Reset").
-pub fn link(id: impl Into<ElementId>, text: impl Into<SharedString>, size: f32, t: &Tokens, on_click: impl Fn(&mut Window, &mut App) + 'static) -> Stateful<Div> {
+pub fn link(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    size: f32,
+    t: &Tokens,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
     let text: SharedString = text.into();
     div()
         .id(id)
@@ -420,7 +422,8 @@ pub fn select(
             let pending = confirm.is_some_and(|(pending, _)| pending == key_down_key);
             let keystroke = &event.keystroke;
             let key = keystroke.key.as_str();
-            let alt_only = keystroke.modifiers.alt && !keystroke.modifiers.control && !keystroke.modifiers.shift && !keystroke.modifiers.platform;
+            let alt_only =
+                keystroke.modifiers.alt && !keystroke.modifiers.control && !keystroke.modifiers.shift && !keystroke.modifiers.platform;
             match key {
                 "down" | "up" if alt_only => {
                     cx.stop_propagation();
@@ -510,7 +513,14 @@ pub fn select(
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .child(div().text_size(px(12.5)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(choice.label))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .line_height(px(15.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text)
+                                .child(choice.label),
+                        )
                         .when(!choice.description.is_empty(), |this| {
                             this.child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(choice.description))
                         }),
@@ -519,13 +529,7 @@ pub fn select(
                 .on_click(move |_, window, cx| choose(&key, choices, ix, chosen, &on_pick, window, cx))
                 .into_any_element()
         });
-        popup_card(t)
-            .id("choices")
-            .w(px(300.))
-            .p(px(5.))
-            .gap(px(2.))
-            .on_mouse_down_out(|_, _, cx| Popup::close(cx))
-            .children(rows)
+        popup_card(t).id("choices").w(px(300.)).p(px(5.)).gap(px(2.)).on_mouse_down_out(|_, _, cx| Popup::close(cx)).children(rows)
     });
     let confirm = pending.and_then(|ix| {
         let ask = choices[ix].confirm?;
@@ -552,7 +556,11 @@ pub fn select(
                                 div()
                                     .id("only")
                                     .control(gpui_kit::accesskit::Role::CheckBox, format!("Only in {project}"), t)
-                                    .aria_toggled(if only_project { gpui_kit::accesskit::Toggled::True } else { gpui_kit::accesskit::Toggled::False })
+                                    .aria_toggled(if only_project {
+                                        gpui_kit::accesskit::Toggled::True
+                                    } else {
+                                        gpui_kit::accesskit::Toggled::False
+                                    })
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
@@ -562,7 +570,13 @@ pub fn select(
                                         cx.refresh_windows();
                                     })
                                     .child(checkbox(only_project, t))
-                                    .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_secondary).child(format!("Only in {project}"))),
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .line_height(px(15.))
+                                            .text_color(t.text_secondary)
+                                            .child(format!("Only in {project}")),
+                                    ),
                             )
                         })
                         .child(div().flex_1())
@@ -575,17 +589,20 @@ pub fn select(
                 ),
         )
     });
-    div()
-        .relative()
-        .flex_none()
-        .child(face)
-        .when_some(list.or(confirm), |this, popup| this.child(drop_down(popup)))
-        .into_any_element()
+    div().relative().flex_none().child(face).when_some(list.or(confirm), |this, popup| this.child(drop_down(popup))).into_any_element()
 }
 
 /// Pick row `ix` of a select's open list: a risky choice asks its confirm
 /// first; picking the current one just closes the list.
-fn choose(key: &SharedString, choices: &'static [Choice], ix: usize, chosen: Option<usize>, on_pick: &OnPick, window: &mut Window, cx: &mut App) {
+fn choose(
+    key: &SharedString,
+    choices: &'static [Choice],
+    ix: usize,
+    chosen: Option<usize>,
+    on_pick: &OnPick,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let choice = &choices[ix];
     let picked = Some(ix) == chosen;
     if choice.confirm.is_some() && !picked {
@@ -632,11 +649,25 @@ impl Element for DropDown {
         None
     }
 
-    fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, ()) {
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
         (div().absolute().inset_0().into_any_element().request_layout(window, cx), ())
     }
 
-    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, control: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App) {
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        control: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let Some(popup) = self.popup.take() else { return };
         let mut card = anchored()
             .attach(control, Anchor::BottomRight)
@@ -650,7 +681,17 @@ impl Element for DropDown {
         window.defer_draw(card, Point::default(), 2, None);
     }
 
-    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), _: &mut (), _: &mut Window, _: &mut App) {}
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
 }
 
 /// A small square check box.
@@ -757,7 +798,13 @@ pub struct StepperField {
 /// valid number is entered (Enter, or leaving the field). While typing,
 /// the value in use stays: typing 5000 never applies 5, 50 and 500 on the
 /// way.
-pub fn stepper_field(key: impl Into<ElementId>, setting: &'static Setting, scope: Scope, window: &mut Window, cx: &mut App) -> Entity<StepperField> {
+pub fn stepper_field(
+    key: impl Into<ElementId>,
+    setting: &'static Setting,
+    scope: Scope,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<StepperField> {
     window.use_keyed_state(key, cx, move |window, cx| {
         let input = cx.new(|cx| InputState::new(window, cx));
         let events = cx.subscribe_in(&input, window, move |this: &mut StepperField, input, event: &InputEvent, _, cx| {
@@ -789,7 +836,15 @@ pub fn stepper_field(key: impl Into<ElementId>, setting: &'static Setting, scope
 
 /// The stepper: − value unit +, its value typed in place. `error` draws it
 /// red (the row says why).
-pub fn stepper(key: SharedString, field: &Entity<StepperField>, value: &Value, setting: &'static Setting, scope: Scope, window: &mut Window, cx: &mut App) -> (AnyElement, Option<String>) {
+pub fn stepper(
+    key: SharedString,
+    field: &Entity<StepperField>,
+    value: &Value,
+    setting: &'static Setting,
+    scope: Scope,
+    window: &mut Window,
+    cx: &mut App,
+) -> (AnyElement, Option<String>) {
     let t = tokens(cx);
     let Control::Number { min, max, step, unit } = setting.control else {
         return (div().into_any_element(), None);
@@ -1022,7 +1077,6 @@ pub fn chips(
         .into_any_element()
 }
 
-
 /// A text field that saves on Enter and when left.
 pub struct TextField {
     pub input: Entity<InputState>,
@@ -1124,7 +1178,8 @@ pub fn control(row: &RowCx, window: &mut Window, cx: &mut App) -> (Option<AnyEle
         }
         Control::Chips { add } => {
             // A project's list that adds to the user's edits its own items.
-            let own = (setting.adds && row.scope != Scope::User).then(|| store::own(setting.id, &row.scope).unwrap_or(Value::Array(Vec::new())));
+            let own =
+                (setting.adds && row.scope != Scope::User).then(|| store::own(setting.id, &row.scope).unwrap_or(Value::Array(Vec::new())));
             let items: Vec<String> = own
                 .as_ref()
                 .unwrap_or(&row.value)
@@ -1137,7 +1192,9 @@ pub fn control(row: &RowCx, window: &mut Window, cx: &mut App) -> (Option<AnyEle
             });
             (Some(chips(key, &items, add, window, cx, on_change)), None)
         }
-        Control::Text { placeholder } => (Some(text_field(ElementId::Name(format!("text-{key}").into()), row, placeholder, window, cx)), None),
+        Control::Text { placeholder } => {
+            (Some(text_field(ElementId::Name(format!("text-{key}").into()), row, placeholder, window, cx)), None)
+        }
         Control::Custom(render) => (Some(render(row, window, cx)), None),
         Control::Block(_) | Control::Header(_) | Control::Note(_) | Control::NoteWith(_) => (None, None),
     }
@@ -1176,7 +1233,9 @@ pub fn setting_row(row: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement
         }
         Control::Block(render) | Control::Header(render) => return render(row, window, cx),
         Control::Note(text) => return note(text, &tokens(cx)).into_any_element(),
-        Control::NoteWith(text) => return text(cx).map_or_else(|| div().into_any_element(), |text| note(text, &tokens(cx)).into_any_element()),
+        Control::NoteWith(text) => {
+            return text(cx).map_or_else(|| div().into_any_element(), |text| note(text, &tokens(cx)).into_any_element());
+        }
         _ => {}
     }
     let t = tokens(cx);
@@ -1219,10 +1278,12 @@ pub fn setting_row(row: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement
             Scope::User => format!("Default: {}", setting.describe(&setting.default.value())),
             Scope::Project(_) => format!("Everywhere: {}", setting.describe(&store::value(setting.id, None))),
         };
-        link(ElementId::Name(format!("reset-{}", setting.id).into()), "Reset", 11.5, &t, move |_, cx| store::set(setting.id, &scope, None, cx))
-            .invisible()
-            .group_hover(group.clone(), |this| this.visible())
-            .tooltip(move |window, cx| reset_tooltip(back_to.clone(), window, cx))
+        link(ElementId::Name(format!("reset-{}", setting.id).into()), "Reset", 11.5, &t, move |_, cx| {
+            store::set(setting.id, &scope, None, cx)
+        })
+        .invisible()
+        .group_hover(group.clone(), |this| this.visible())
+        .tooltip(move |window, cx| reset_tooltip(back_to.clone(), window, cx))
     });
     let label_line = div()
         .flex()
@@ -1261,8 +1322,16 @@ pub fn setting_row(row: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_muted).child(format!("Everywhere else: {}", setting.describe(&everywhere))))
-                .child(link(ElementId::Name(format!("use-that-{}", setting.id).into()), "Use that", 12., &t, move |_, cx| store::set(setting.id, &scope, None, cx)))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(15.))
+                        .text_color(t.text_muted)
+                        .child(format!("Everywhere else: {}", setting.describe(&everywhere))),
+                )
+                .child(link(ElementId::Name(format!("use-that-{}", setting.id).into()), "Use that", 12., &t, move |_, cx| {
+                    store::set(setting.id, &scope, None, cx)
+                }))
                 .into_any_element(),
         )
     } else if row.in_search {
@@ -1275,7 +1344,10 @@ pub fn setting_row(row: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement
     } else {
         (!setting.description.is_empty()).then(|| description(setting.description, &t).into_any_element())
     };
-    row_shell(div().child(label_line).children(under).children(error_line), control).id(ElementId::Name(group.clone())).group(group).into_any_element()
+    row_shell(div().child(label_line).children(under).children(error_line), control)
+        .id(ElementId::Name(group.clone()))
+        .group(group)
+        .into_any_element()
 }
 
 /// A row's frame around its text column and control.
@@ -1316,9 +1388,12 @@ pub fn project_default_row(row: &RowCx, cx: &App) -> AnyElement {
                 .id(ElementId::Name(format!("change-for-wrap-{}", setting.id).into()))
                 .opacity(0.5)
                 .hover(|this| this.opacity(1.))
-                .child(outline_button(ElementId::Name(format!("change-for-{}", setting.id).into()), format!("Change for {name}"), &t, move |_, cx| {
-                    store::set(setting.id, &Scope::Project(root.clone()), Some(everywhere.clone()), cx)
-                }))
+                .child(outline_button(
+                    ElementId::Name(format!("change-for-{}", setting.id).into()),
+                    format!("Change for {name}"),
+                    &t,
+                    move |_, cx| store::set(setting.id, &Scope::Project(root.clone()), Some(everywhere.clone()), cx),
+                ))
                 .into_any_element()
         }),
     )

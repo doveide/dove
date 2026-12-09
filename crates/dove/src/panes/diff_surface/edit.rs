@@ -259,7 +259,11 @@ impl DiffSurface {
         let revision = data.revision;
         let read = cx.background_executor().spawn({
             let path = path.clone();
-            async move { std::fs::read(&path).map_err(|err| err.to_string()).and_then(|bytes| String::from_utf8(bytes).map_err(|_| "it is not UTF-8 text".to_string())) }
+            async move {
+                std::fs::read(&path)
+                    .map_err(|err| err.to_string())
+                    .and_then(|bytes| String::from_utf8(bytes).map_err(|_| "it is not UTF-8 text".to_string()))
+            }
         });
         self.edit_opening = Some(cx.spawn_in(window, async move |this, cx| {
             let text = read.await;
@@ -268,7 +272,15 @@ impl DiffSurface {
     }
 
     /// The file of `id` was read: open the editor on it.
-    fn begin_editing(&mut self, id: FileId, revision: u64, path: PathBuf, text: Result<String, String>, window: &mut Window, cx: &mut Context<Self>) {
+    fn begin_editing(
+        &mut self,
+        id: FileId,
+        revision: u64,
+        path: PathBuf,
+        text: Result<String, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.edit_opening = None;
         let Some(place) = self.place(id) else {
             return;
@@ -320,7 +332,13 @@ impl DiffSurface {
         let lsp = host.as_ref().and_then(|host| lsp::attach(&editor, &path, &host.root, host.workspace.clone(), window, cx)).map(Rc::new);
         let card = host.map(|host| {
             let place = self.set.read(cx).file(id).map_or_else(|| path.to_string_lossy().into_owned(), |file| file.display.to_string());
-            cx.new(|cx| HoverCard::new(HoverCardRequest { editor: editor.clone(), place, language, doc: lsp.clone(), workspace: host.workspace }, window, cx))
+            cx.new(|cx| {
+                HoverCard::new(
+                    HoverCardRequest { editor: editor.clone(), place, language, doc: lsp.clone(), workspace: host.workspace },
+                    window,
+                    cx,
+                )
+            })
         });
         let subscriptions = vec![
             cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
@@ -411,13 +429,7 @@ impl DiffSurface {
         let from = ((self.scroll.top + f64::from(HEADER_HEIGHT) - top) / f64::from(LINE_HEIGHT)).ceil().max(0.) as usize;
         let to = ((self.scroll.top + f64::from(self.geometry.height) - top) / f64::from(LINE_HEIGHT)).floor().max(0.) as usize;
         let last = data.diff.new_lines().len().saturating_sub(1);
-        data.diff
-            .blocks()
-            .iter()
-            .map(|block| block.new.start)
-            .find(|line| (from..to).contains(line))
-            .unwrap_or(from)
-            .min(last)
+        data.diff.blocks().iter().map(|block| block.new.start).find(|line| (from..to).contains(line)).unwrap_or(from).min(last)
     }
 
     /// The first line of the new side of file `place` that the viewport
@@ -430,7 +442,8 @@ impl DiffSurface {
         if from <= 0. || state.body != BodyKind::Rows {
             return None;
         }
-        let (line, top) = model::first_new_line(&state.sheet, &data.diff, self.mode, state.wrapped.as_deref(), from + f64::from(HEADER_HEIGHT))?;
+        let (line, top) =
+            model::first_new_line(&state.sheet, &data.diff, self.mode, state.wrapped.as_deref(), from + f64::from(HEADER_HEIGHT))?;
         let y = top - from;
         (y < f64::from(self.geometry.height)).then_some((line, y))
     }
@@ -553,13 +566,22 @@ impl DiffSurface {
             if !untouched {
                 editing.conflict = true;
                 cx.emit(SurfaceEvent::Notice(
-                    format!(concat!("{} changed on disk while it was edited here, so your text was not saved. ", crate::actions::secondary_name!(), "+S saves it over what the file holds now."), editing.name).into(),
+                    format!(
+                        concat!(
+                            "{} changed on disk while it was edited here, so your text was not saved. ",
+                            crate::actions::secondary_name!(),
+                            "+S saves it over what the file holds now."
+                        ),
+                        editing.name
+                    )
+                    .into(),
                 ));
                 cx.notify();
                 return false;
             }
         }
-        let written = if editing.crlf { std::fs::write(&editing.path, text.replace('\n', "\r\n")) } else { std::fs::write(&editing.path, &text) };
+        let written =
+            if editing.crlf { std::fs::write(&editing.path, text.replace('\n', "\r\n")) } else { std::fs::write(&editing.path, &text) };
         if let Err(err) = written {
             cx.emit(SurfaceEvent::Notice(format!("Could not save {}: {err}", editing.name).into()));
             return false;
@@ -602,7 +624,8 @@ impl DiffSurface {
         }
         let text = editing.editor.read(cx).text().to_string();
         if std::fs::read_to_string(&editing.path).is_ok_and(|now| same_text(&now, &editing.on_disk)) {
-            let written = if editing.crlf { std::fs::write(&editing.path, text.replace('\n', "\r\n")) } else { std::fs::write(&editing.path, &text) };
+            let written =
+                if editing.crlf { std::fs::write(&editing.path, text.replace('\n', "\r\n")) } else { std::fs::write(&editing.path, &text) };
             if let Err(err) = written {
                 log::warn!("could not save {}: {err}", editing.path.display());
             }
@@ -640,9 +663,23 @@ impl DiffSurface {
                 editing.saving = None;
                 let name = &editing.name;
                 let notice = if editing.dirty {
-                    format!(concat!("{name} changed on disk while it was edited here, so your text is not saved. ", crate::actions::secondary_name!(), "+S saves it over what the file holds now."), name = name)
+                    format!(
+                        concat!(
+                            "{name} changed on disk while it was edited here, so your text is not saved. ",
+                            crate::actions::secondary_name!(),
+                            "+S saves it over what the file holds now."
+                        ),
+                        name = name
+                    )
                 } else {
-                    format!(concat!("{name} changed on disk while it was open here. Esc shows what it holds now; ", crate::actions::secondary_name!(), "+S saves the text here over it."), name = name)
+                    format!(
+                        concat!(
+                            "{name} changed on disk while it was open here. Esc shows what it holds now; ",
+                            crate::actions::secondary_name!(),
+                            "+S saves the text here over it."
+                        ),
+                        name = name
+                    )
                 };
                 cx.emit(SurfaceEvent::Notice(notice.into()));
                 cx.notify();
@@ -682,7 +719,15 @@ impl DiffSurface {
             // the user has said which text stands.
             (WayOut::Stay, _) => {
                 cx.emit(SurfaceEvent::Notice(
-                    format!(concat!("{} changed on disk while it was edited here. ", crate::actions::secondary_name!(), "+S saves your text over it; closing now would lose your text."), editing.name).into(),
+                    format!(
+                        concat!(
+                            "{} changed on disk while it was edited here. ",
+                            crate::actions::secondary_name!(),
+                            "+S saves your text over it; closing now would lose your text."
+                        ),
+                        editing.name
+                    )
+                    .into(),
                 ));
                 self.edit_next = None;
                 return false;
@@ -729,7 +774,10 @@ impl DiffSurface {
         // Edit on another file ended this one: that file's header stays
         // where it was clicked, whatever height this file's rows come to.
         let next = self.edit_next.take();
-        let next_y = next.and_then(|next| self.place(next)).map(|place| self.file_top(place) - self.scroll.top).filter(|y| (0. ..f64::from(self.geometry.height)).contains(y));
+        let next_y = next
+            .and_then(|next| self.place(next))
+            .map(|place| self.file_top(place) - self.scroll.top)
+            .filter(|y| (0. ..f64::from(self.geometry.height)).contains(y));
         let mut left = None;
         match (self.place(id), data) {
             (Some(_), Some((data, hides))) => {
@@ -829,7 +877,8 @@ impl DiffSurface {
         let lane = self.host.clone().map(|host| {
             let top = self.file_top(place) + f64::from(HEADER_HEIGHT);
             let first = ((self.scroll.top - top) / f64::from(LINE_HEIGHT)).floor().max(0.) as usize;
-            let last = (((self.scroll.top + f64::from(self.geometry.height) - top) / f64::from(LINE_HEIGHT)).ceil().max(0.) as usize).min(editing.lines);
+            let last = (((self.scroll.top + f64::from(self.geometry.height) - top) / f64::from(LINE_HEIGHT)).ceil().max(0.) as usize)
+                .min(editing.lines);
             (first..last)
                 .filter_map(|line| {
                     let mark = (host.lane)(LaneCell { file: id, side: dove_diff::Side::New, line, hovered: false }, window, cx)?;

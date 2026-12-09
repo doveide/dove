@@ -85,7 +85,13 @@ pub(crate) fn cost_words(price: Option<f64>) -> (String, bool) {
         Some(price) if price <= 0. => ("free".into(), true),
         Some(price) => {
             let each = price * TOKENS / 1e6;
-            let each = if each < 0.0005 { "under $0.001".to_owned() } else if each < 0.01 { format!("about ${each:.3}") } else { format!("about ${each:.2}") };
+            let each = if each < 0.0005 {
+                "under $0.001".to_owned()
+            } else if each < 0.01 {
+                format!("about ${each:.3}")
+            } else {
+                format!("about ${each:.2}")
+            };
             (format!("{each} a suggestion"), false)
         }
     }
@@ -134,7 +140,8 @@ pub fn render(popups: WeakEntity<ShellPopups>, window: &mut Window, cx: &mut App
                     .id(("suggest-off-remove", ix))
                     .cursor_pointer()
                     .on_click(move |_, _, cx| {
-                        let entries = store::get::<Vec<String>>(suggest::OFF_IN, None).into_iter().filter(|entry| *entry != remove).collect();
+                        let entries =
+                            store::get::<Vec<String>>(suggest::OFF_IN, None).into_iter().filter(|entry| *entry != remove).collect();
                         set_off_in(entries, cx);
                     })
                     .child(Icon::new(IconName::X).size(px(16.)).text_color(t.text_muted)),
@@ -215,12 +222,12 @@ pub fn render(popups: WeakEntity<ShellPopups>, window: &mut Window, cx: &mut App
                     store::set(ON, &Scope::User, Some(serde_json::Value::Bool(on)), cx);
                 })),
         )
-        .child(
-            row(&t)
-                .child(label("Model", &t))
-                .child(div().flex_1())
-                .child(ai::ui::model_select("suggestions-popover", Job::Setting(ai::ids::SUGGESTIONS_MODEL), window, cx)),
-        )
+        .child(row(&t).child(label("Model", &t)).child(div().flex_1()).child(ai::ui::model_select(
+            "suggestions-popover",
+            Job::Setting(ai::ids::SUGGESTIONS_MODEL),
+            window,
+            cx,
+        )))
         .when_some(cost, |this, (cost, free)| {
             this.child(
                 row(&t)
@@ -230,30 +237,23 @@ pub fn render(popups: WeakEntity<ShellPopups>, window: &mut Window, cx: &mut App
             )
         })
         .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(label("Off in", &t))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(6.))
-                        .children(chips)
-                        .children(picks)
-                        .when(front.is_some() || adding, |this| this.child(add)),
-                ),
+            div().flex().flex_col().gap(px(6.)).child(label("Off in", &t)).child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .children(chips)
+                    .children(picks)
+                    .when(front.is_some() || adding, |this| this.child(add)),
+            ),
         )
         .child(
             row(&t)
-                .child(
-                    crate::pages::settings::kit::outline_button("suggest-pause", pause_label, &t, move |_, cx| {
-                        suggest::pause((!suggest::paused(cx)).then_some(Duration::from_secs(60 * 60)), cx);
-                        cx.refresh_windows();
-                    }),
-                )
+                .child(crate::pages::settings::kit::outline_button("suggest-pause", pause_label, &t, move |_, cx| {
+                    suggest::pause((!suggest::paused(cx)).then_some(Duration::from_secs(60 * 60)), cx);
+                    cx.refresh_windows();
+                }))
                 .children(pause_note.map(|note| div().text_size(px(11.5)).text_color(t.text_muted).child(note)))
                 .child(div().flex_1())
                 .child(
@@ -265,7 +265,10 @@ pub fn render(popups: WeakEntity<ShellPopups>, window: &mut Window, cx: &mut App
                         .hover(|this| this.underline())
                         .on_click(move |_, window, cx| {
                             let _ = popups.update(cx, |popups, cx| popups.close(window, cx));
-                            let Some(workspace) = cx.try_global::<crate::panes::PaneDeps>().and_then(|deps| deps.workspace.upgrade()) else { return };
+                            let Some(workspace) = cx.try_global::<crate::panes::PaneDeps>().and_then(|deps| deps.workspace.upgrade())
+                            else {
+                                return;
+                            };
                             window.defer(cx, move |window, cx| {
                                 workspace.update(cx, |workspace, cx| {
                                     workspace.open_settings_at(crate::settings::registry::Page::Editor, Some(suggest::OFF_IN), window, cx)

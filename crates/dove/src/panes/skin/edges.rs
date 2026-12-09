@@ -66,14 +66,18 @@ fn pane_size(design: Pixels, min: Pixels, extent: Pixels, frame: Pixels) -> Pixe
 /// beside the editor 344, in a window the design frame's size or larger. A
 /// smaller window gives each pane its share of the window, down to the
 /// theme's minimum (the docks follow the window).
-pub(crate) fn default_dock_size(placement: DockPlacement, arrangement: DockArrangement, holds: Holds, window: Size<Pixels>, t: &Tokens) -> Pixels {
+pub(crate) fn default_dock_size(
+    placement: DockPlacement,
+    arrangement: DockArrangement,
+    holds: Holds,
+    window: Size<Pixels>,
+    t: &Tokens,
+) -> Pixels {
     let sidebar = pane_size(SIDEBAR_WIDTH, t.left_dock_min_width, window.width, DESIGN_FRAME.width);
     let agents = pane_size(AGENTS_WIDTH, t.right_dock_min_width, window.width, DESIGN_FRAME.width);
     match placement {
         DockPlacement::Bottom if arrangement.bottom_beside => hairline_extent(agents),
-        DockPlacement::Bottom => {
-            hairline_extent(pane_size(BOTTOM_HEIGHT, t.bottom_dock_min_height, window.height, DESIGN_FRAME.height))
-        }
+        DockPlacement::Bottom => hairline_extent(pane_size(BOTTOM_HEIGHT, t.bottom_dock_min_height, window.height, DESIGN_FRAME.height)),
         _ => match (holds.sidebar, holds.agents) {
             (true, true) => sidebar + hairline_extent(hairline_extent(agents)),
             (true, false) => hairline_extent(sidebar),
@@ -233,9 +237,7 @@ pub(super) fn render(
                 }
             })
         })
-        .when(drag.is_none(), |band| {
-            band.tooltip(|window, cx| Tooltip::new("Drag to resize · double-click to reset").build(window, cx))
-        })
+        .when(drag.is_none(), |band| band.tooltip(|window, cx| Tooltip::new("Drag to resize · double-click to reset").build(window, cx)))
         .on_click({
             let area = area.clone();
             move |event, window, cx| {
@@ -261,14 +263,7 @@ pub(super) fn render(
                         (holds(area, placement, cx), area.dock_size(placement).unwrap_or_default())
                     })
                     .unwrap_or_default();
-                edges.drag.set(Some(Drag {
-                    placement,
-                    holds,
-                    start,
-                    size: start - px(1.),
-                    pointer: point(px(0.), px(0.)),
-                    hiding: false,
-                }));
+                edges.drag.set(Some(Drag { placement, holds, start, size: start - px(1.), pointer: point(px(0.), px(0.)), hiding: false }));
                 cx.new(|_| EdgeDrag)
             }
         });
@@ -290,14 +285,7 @@ pub(super) fn render(
             .absolute()
             .size_full(),
         )
-        .child(
-            div()
-                .relative()
-                .flex()
-                .size_full()
-                .when(hiding, |this| this.opacity(0.35))
-                .child(content),
-        )
+        .child(div().relative().flex().size_full().when(hiding, |this| this.opacity(0.35)).child(content))
         // The hairline: the dock's own outermost pixel toward the editor.
         .when(!maximized, |this| this.child(along(div(), px(1.)).bg(t.hairline)))
         .when(lit && !maximized, |this| this.child(along(div(), LIT).bg(edge_color)))

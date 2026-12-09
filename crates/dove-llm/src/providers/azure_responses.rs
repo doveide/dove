@@ -71,9 +71,10 @@ struct Config {
 
 impl Config {
     fn resolve(model: &Model, auth: &ResolvedAuth, env: &dyn Fn(&str) -> Option<String>) -> Result<Self, String> {
-        let key = Some(auth.token.clone()).filter(|token| !token.is_empty()).or_else(|| env("AZURE_OPENAI_API_KEY")).ok_or(
-            "HTTP 401: Azure OpenAI API key is required. Set AZURE_OPENAI_API_KEY or sign in with a key.",
-        )?;
+        let key = Some(auth.token.clone())
+            .filter(|token| !token.is_empty())
+            .or_else(|| env("AZURE_OPENAI_API_KEY"))
+            .ok_or("HTTP 401: Azure OpenAI API key is required. Set AZURE_OPENAI_API_KEY or sign in with a key.")?;
         let configured = model.base_url.trim();
         let base = env("AZURE_OPENAI_BASE_URL")
             .map(|base| base.trim().to_owned())
@@ -81,7 +82,11 @@ impl Config {
             .or_else(|| (!configured.is_empty()).then(|| configured.to_owned()))
             .ok_or("Azure OpenAI base URL is required. Set AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME.")?;
         let version = env("AZURE_OPENAI_API_VERSION").unwrap_or_else(|| DEFAULT_API_VERSION.to_owned());
-        let url = format!("{}/responses?api-version={}", base.trim_end_matches('/'), crate::auth::oauth::form_encode([("", version.as_str())]).trim_start_matches('='));
+        let url = format!(
+            "{}/responses?api-version={}",
+            base.trim_end_matches('/'),
+            crate::auth::oauth::form_encode([("", version.as_str())]).trim_start_matches('=')
+        );
         let deployment = env("AZURE_OPENAI_DEPLOYMENT_NAME_MAP")
             .and_then(|map| {
                 map.split(',').find_map(|entry| {
@@ -126,7 +131,12 @@ mod tests {
         let ctx = Context {
             system: vec!["sys".into()],
             messages: vec![user("read a")],
-            tools: vec![ToolSpec { name: "read".into(), description: "Read".into(), parameters: json!({ "type": "object" }), strict: false }],
+            tools: vec![ToolSpec {
+                name: "read".into(),
+                description: "Read".into(),
+                parameters: json!({ "type": "object" }),
+                strict: false,
+            }],
         };
         let opts = StreamOptions { effort: Some(Effort::High), ..Default::default() };
         let (_, message) = collect(&AzureResponsesProvider, &model, &ctx, &opts, &auth);
@@ -144,13 +154,19 @@ mod tests {
 
     #[test]
     fn configuration_from_the_environment() {
-        let env = |pairs: &'static [(&'static str, &'static str)]| move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).to_owned());
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).to_owned())
+        };
         let model = model(Api::AzureOpenAiResponses, "azure", "gpt-5.5", "");
         let key = ResolvedAuth { kind: AuthKind::ApiKey, token: "k".into(), ..Default::default() };
         let config = Config::resolve(
             &model,
             &key,
-            &env(&[("AZURE_OPENAI_RESOURCE_NAME", "contoso"), ("AZURE_OPENAI_API_VERSION", "2025-04-01-preview"), ("AZURE_OPENAI_DEPLOYMENT_NAME_MAP", "gpt-4o=prod-4o, gpt-5.5=prod-55")]),
+            &env(&[
+                ("AZURE_OPENAI_RESOURCE_NAME", "contoso"),
+                ("AZURE_OPENAI_API_VERSION", "2025-04-01-preview"),
+                ("AZURE_OPENAI_DEPLOYMENT_NAME_MAP", "gpt-4o=prod-4o, gpt-5.5=prod-55"),
+            ]),
         )
         .unwrap();
         assert_eq!(config.url, "https://contoso.openai.azure.com/openai/v1/responses?api-version=2025-04-01-preview");
@@ -159,7 +175,12 @@ mod tests {
         assert!(error.contains("base URL"), "{error}");
         let error = Config::resolve(&model, &ResolvedAuth::default(), &env(&[("AZURE_OPENAI_BASE_URL", "https://x")])).err().unwrap();
         assert!(error.starts_with("HTTP 401"), "{error}");
-        let from_env = Config::resolve(&model, &ResolvedAuth::default(), &env(&[("AZURE_OPENAI_BASE_URL", "https://x/openai/v1/"), ("AZURE_OPENAI_API_KEY", "ek")])).unwrap();
+        let from_env = Config::resolve(
+            &model,
+            &ResolvedAuth::default(),
+            &env(&[("AZURE_OPENAI_BASE_URL", "https://x/openai/v1/"), ("AZURE_OPENAI_API_KEY", "ek")]),
+        )
+        .unwrap();
         assert_eq!(from_env.url, "https://x/openai/v1/responses?api-version=v1");
         assert!(from_env.headers.contains(&("api-key".into(), "ek".into())));
     }

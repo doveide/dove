@@ -143,7 +143,9 @@ pub enum Decision {
     /// Refused without asking (a `deny` policy).
     Deny(String),
     /// Ask the user; `reason` is the safety override that forced it.
-    Prompt { reason: Option<String> },
+    Prompt {
+        reason: Option<String>,
+    },
 }
 
 /// The mode, per-tool policies and the session's grants. Clones share the
@@ -337,7 +339,14 @@ impl ApprovalPolicy {
     }
 
     /// Note a call that runs without asking (one that only reads isn't).
-    fn record(&self, tool: &str, args: &Value, cwd: Option<&std::path::Path>, category: Option<permissions::Category>, pattern: Option<String>) {
+    fn record(
+        &self,
+        tool: &str,
+        args: &Value,
+        cwd: Option<&std::path::Path>,
+        category: Option<permissions::Category>,
+        pattern: Option<String>,
+    ) {
         let (Some(agent_dir), Some(category)) = (&self.agent_dir, category) else { return };
         let request = permissions::request::describe(tool, args, crate::tools::Tier::Write, cwd, None);
         let kind = match category {
@@ -348,7 +357,10 @@ impl ApprovalPolicy {
             permissions::Category::McpRead | permissions::Category::McpChange => "tool",
         };
         let what = if request.subject.is_empty() { tool.to_owned() } else { request.subject };
-        rules::record(agent_dir, rules::Ran { at: rules::now(), what, kind: kind.to_owned(), project: cwd.map(std::path::Path::to_path_buf), pattern });
+        rules::record(
+            agent_dir,
+            rules::Ran { at: rules::now(), what, kind: kind.to_owned(), project: cwd.map(std::path::Path::to_path_buf), pattern },
+        );
     }
 }
 
@@ -366,14 +378,7 @@ fn internet_url<'a>(tool: &str, args: &'a Value) -> Option<&'a str> {
 
 /// The dialog for one call: allow it once, allow the tool for the rest of
 /// the session, or deny. A safety override offers no session grant.
-pub fn approval_request(
-    id: &str,
-    tool: &str,
-    title: &str,
-    detail: Option<String>,
-    reason: Option<&str>,
-    item: Option<ItemId>,
-) -> Approval {
+pub fn approval_request(id: &str, tool: &str, title: &str, detail: Option<String>, reason: Option<&str>, item: Option<ItemId>) -> Approval {
     let option = |id: &str, label: String, kind| ApprovalOption { id: id.into(), label, kind };
     let mut options = vec![option(ALLOW_ONCE, "Allow once".into(), ApprovalKind::AllowOnce)];
     if reason.is_none() {
@@ -424,17 +429,36 @@ mod tests {
         let mut policy = ApprovalPolicy::new(ApprovalMode::Write);
         policy.agent_dir = Some(agent_dir.path().to_path_buf());
         let file = rules::project_file(project.path());
-        rules::add(&file, rules::Rule::new(rules::Target::Command, rules::Effect::Allow, vec!["cargo bench *".into()], Some("gutter".into()))).unwrap();
-        rules::add(&rules::user_file(agent_dir.path()), rules::Rule::new(rules::Target::Command, rules::Effect::Deny, vec!["rm -rf *".into()], None)).unwrap();
-        rules::add(&rules::user_file(agent_dir.path()), rules::Rule::new(rules::Target::Site, rules::Effect::Allow, vec!["docs.rs".into()], None)).unwrap();
+        rules::add(
+            &file,
+            rules::Rule::new(rules::Target::Command, rules::Effect::Allow, vec!["cargo bench *".into()], Some("gutter".into())),
+        )
+        .unwrap();
+        rules::add(
+            &rules::user_file(agent_dir.path()),
+            rules::Rule::new(rules::Target::Command, rules::Effect::Deny, vec!["rm -rf *".into()], None),
+        )
+        .unwrap();
+        rules::add(
+            &rules::user_file(agent_dir.path()),
+            rules::Rule::new(rules::Target::Site, rules::Effect::Allow, vec!["docs.rs".into()], None),
+        )
+        .unwrap();
         permissions::trust::set(agent_dir.path(), project.path(), true).unwrap();
         let (exec, cwd) = (tier(Tier::Exec), Some(project.path()));
         let bash = |line: &str| json!({ "command": line });
         assert_eq!(policy.decide_call("bash", &bash("cargo bench -p dove-git"), &exec, cwd), Decision::Allow);
-        assert_eq!(policy.decide_call("bash", &bash("cargo bench -p dove-git"), &exec, None), Decision::Prompt { reason: None }, "dove's rule, not another project's");
+        assert_eq!(
+            policy.decide_call("bash", &bash("cargo bench -p dove-git"), &exec, None),
+            Decision::Prompt { reason: None },
+            "dove's rule, not another project's"
+        );
         policy.set_session_mode(Some(ApprovalMode::Yolo));
         let stopped = policy.decide_call("bash", &bash("rm -rf target/"), &exec, cwd);
-        assert!(matches!(&stopped, Decision::Deny(text) if rules::refused_pattern(text) == Some("rm -rf *")), "a Never rule holds under Always allow: {stopped:?}");
+        assert!(
+            matches!(&stopped, Decision::Deny(text) if rules::refused_pattern(text) == Some("rm -rf *")),
+            "a Never rule holds under Always allow: {stopped:?}"
+        );
         policy.set_session_mode(None);
         assert_eq!(policy.decide_call("web", &json!({ "url": "https://docs.rs/notify" }), &exec, cwd), Decision::Allow, "an allowed site");
         assert_eq!(policy.decide_call("web", &json!({ "url": "https://example.com" }), &exec, cwd), Decision::Prompt { reason: None });
@@ -531,11 +555,7 @@ mod tests {
         let ids: Vec<(&str, ApprovalKind)> = approval.options.iter().map(|o| (&*o.id, o.kind)).collect();
         assert_eq!(
             ids,
-            [
-                (ALLOW_ONCE, ApprovalKind::AllowOnce),
-                (ALLOW_ALWAYS, ApprovalKind::AllowAlways),
-                (REJECT_ONCE, ApprovalKind::RejectOnce),
-            ]
+            [(ALLOW_ONCE, ApprovalKind::AllowOnce), (ALLOW_ALWAYS, ApprovalKind::AllowAlways), (REJECT_ONCE, ApprovalKind::RejectOnce),]
         );
         assert!(approval.options[1].label.contains("bash"), "the session option names the tool");
         assert_eq!(approval.detail.as_deref(), Some("ls"));
@@ -565,7 +585,11 @@ mod tests {
         policy.agent_dir = Some(agent_dir.path().to_path_buf());
         let file = rules::project_file(project.path());
         rules::add(&file, rules::Rule::new(rules::Target::Command, rules::Effect::Allow, vec!["cargo bench *".into()], None)).unwrap();
-        rules::add(&rules::user_file(agent_dir.path()), rules::Rule::new(rules::Target::Command, rules::Effect::Deny, vec!["git push --force *".into()], None)).unwrap();
+        rules::add(
+            &rules::user_file(agent_dir.path()),
+            rules::Rule::new(rules::Target::Command, rules::Effect::Deny, vec!["git push --force *".into()], None),
+        )
+        .unwrap();
         let mut once = rules::Rule::new(rules::Target::Command, rules::Effect::Allow, vec!["*".into()], None);
         once.once = true;
         rules::add(&file, once).unwrap();
@@ -575,20 +599,31 @@ mod tests {
         let ask = Decision::Prompt { reason: None };
         assert_eq!(policy.decide_call("bash", &bash("cargo bench -p x"), &exec, cwd), ask, "its allow waits for a yes");
         assert_eq!(policy.decide_call("bash", &bash("make all"), &exec, cwd), ask, "and so do its allowed commands");
-        assert!(matches!(policy.decide_call("bash", &bash("git push --force origin"), &exec, cwd), Decision::Deny(_)), "its one-time allow doesn't count");
+        assert!(
+            matches!(policy.decide_call("bash", &bash("git push --force origin"), &exec, cwd), Decision::Deny(_)),
+            "its one-time allow doesn't count"
+        );
         assert_eq!(policy.decide_call("bash", &bash("ls"), &exec, cwd), ask);
         permissions::trust::set(agent_dir.path(), project.path(), true).unwrap();
         assert_eq!(policy.decide_call("bash", &bash("cargo bench -p x"), &exec, cwd), Decision::Allow, "after the yes");
         assert_eq!(policy.decide_call("bash", &bash("make all"), &exec, cwd), Decision::Allow);
-        assert!(matches!(policy.decide_call("bash", &bash("git push --force origin"), &exec, cwd), Decision::Deny(_)), "a one-time allow counts only from the user's file");
+        assert!(
+            matches!(policy.decide_call("bash", &bash("git push --force origin"), &exec, cwd), Decision::Deny(_)),
+            "a one-time allow counts only from the user's file"
+        );
         policy.set_session_mode(Some(ApprovalMode::Yolo));
         let answers = json!({ "path": permissions::trust::file(agent_dir.path()).to_string_lossy(), "content": "{}" });
-        assert_eq!(policy.decide_call("write", &answers, &tier(Tier::Write), cwd), Decision::Prompt { reason: Some(RULES_REASON.to_owned()) }, "changing the answers asks");
+        assert_eq!(
+            policy.decide_call("write", &answers, &tier(Tier::Write), cwd),
+            Decision::Prompt { reason: Some(RULES_REASON.to_owned()) },
+            "changing the answers asks"
+        );
     }
 
     #[test]
     fn a_command_always_allowed_in_a_project_is_allowed_at_once() {
-        let (agent_dir, project, other) = (crate::session::testing::TempDir::new(), crate::session::testing::TempDir::new(), crate::session::testing::TempDir::new());
+        let (agent_dir, project, other) =
+            (crate::session::testing::TempDir::new(), crate::session::testing::TempDir::new(), crate::session::testing::TempDir::new());
         let mut policy = ApprovalPolicy::new(ApprovalMode::AlwaysAsk);
         policy.agent_dir = Some(agent_dir.path().to_path_buf());
         let exec = tier(Tier::Exec);
@@ -621,7 +656,11 @@ mod tests {
         let mut policy = ApprovalPolicy::new(ApprovalMode::AlwaysAsk);
         policy.agent_dir = Some(agent_dir.path().to_path_buf());
         let user = rules::user_file(agent_dir.path());
-        rules::add(&user, rules::Rule::new(rules::Target::Command, rules::Effect::Deny, vec!["git push *".into(), "rm -rf *".into()], None)).unwrap();
+        rules::add(
+            &user,
+            rules::Rule::new(rules::Target::Command, rules::Effect::Deny, vec!["git push *".into(), "rm -rf *".into()], None),
+        )
+        .unwrap();
         let allow_once = |command: &str| {
             let mut once = rules::Rule::new(rules::Target::Command, rules::Effect::Allow, vec![command.into()], None);
             once.once = true;
@@ -633,9 +672,16 @@ mod tests {
         assert!(matches!(push, Decision::Prompt { reason: Some(_) }), "a push still asks: {push:?}");
         allow_once("rm -rf build");
         let critical = ToolTier { tier: Tier::Exec, override_reason: Some("Deletes a folder".into()) };
-        assert_eq!(policy.decide_call("bash", &bash("rm -rf build"), &critical, None), Decision::Prompt { reason: Some("Deletes a folder".into()) });
+        assert_eq!(
+            policy.decide_call("bash", &bash("rm -rf build"), &critical, None),
+            Decision::Prompt { reason: Some("Deletes a folder".into()) }
+        );
         allow_once("rm -rf target");
-        assert_eq!(policy.decide_call("bash", &bash("rm -rf target"), &tier(Tier::Exec), None), Decision::Allow, "past the Never rule, once");
+        assert_eq!(
+            policy.decide_call("bash", &bash("rm -rf target"), &tier(Tier::Exec), None),
+            Decision::Allow,
+            "past the Never rule, once"
+        );
         assert!(matches!(policy.decide_call("bash", &bash("rm -rf target"), &tier(Tier::Exec), None), Decision::Deny(_)), "used up");
     }
 
@@ -647,23 +693,44 @@ mod tests {
         lead.agent_dir = Some(agent_dir.path().to_path_buf());
         permissions::trust::set(agent_dir.path(), project.path(), true).unwrap();
         permissions::trust::set(agent_dir.path(), copy.path(), true).unwrap();
-        rules::add(&rules::project_file(project.path()), rules::Rule::new(rules::Target::Command, rules::Effect::Allow, vec!["cargo test *".into()], None)).unwrap();
-        rules::add(&rules::project_file(copy.path()), rules::Rule::new(rules::Target::Command, rules::Effect::Allow, vec!["make *".into()], None)).unwrap();
+        rules::add(
+            &rules::project_file(project.path()),
+            rules::Rule::new(rules::Target::Command, rules::Effect::Allow, vec!["cargo test *".into()], None),
+        )
+        .unwrap();
+        rules::add(
+            &rules::project_file(copy.path()),
+            rules::Rule::new(rules::Target::Command, rules::Effect::Allow, vec!["make *".into()], None),
+        )
+        .unwrap();
         let worker = lead.in_copy_of(project.path());
         let nested = worker.in_copy_of(copy.path());
         let (exec, bash) = (tier(Tier::Exec), |line: &str| json!({ "command": line }));
         for policy in [&worker, &nested] {
-            assert_eq!(policy.decide_call("bash", &bash("cargo test -p x"), &exec, Some(copy.path())), Decision::Allow, "the project's rule");
-            assert_eq!(policy.decide_call("bash", &bash("make all"), &exec, Some(copy.path())), Decision::Prompt { reason: None }, "not its copy's");
+            assert_eq!(
+                policy.decide_call("bash", &bash("cargo test -p x"), &exec, Some(copy.path())),
+                Decision::Allow,
+                "the project's rule"
+            );
+            assert_eq!(
+                policy.decide_call("bash", &bash("make all"), &exec, Some(copy.path())),
+                Decision::Prompt { reason: None },
+                "not its copy's"
+            );
         }
     }
 
     #[test]
     fn an_mcp_tools_command_is_not_matched_against_command_rules() {
         let mut policy = ApprovalPolicy::new(ApprovalMode::Write);
-        policy.rules = Rules::from_json(Some(&json!({ "run": "allow", "allowedCommands": ["ls *"], "mcp": { "servers": { "ssh": { "change": "deny" } } } })));
+        policy.rules = Rules::from_json(Some(
+            &json!({ "run": "allow", "allowedCommands": ["ls *"], "mcp": { "servers": { "ssh": { "change": "deny" } } } }),
+        ));
         let exec = json!({ "command": "ls /srv" });
-        assert!(matches!(policy.decide_call("mcp__ssh_exec", &exec, &tier(Tier::Write), None), Decision::Deny(_)), "the server's Never holds");
+        assert!(
+            matches!(policy.decide_call("mcp__ssh_exec", &exec, &tier(Tier::Write), None), Decision::Deny(_)),
+            "the server's Never holds"
+        );
         policy.rules = Rules::from_json(Some(&json!({ "allowedCommands": ["ls *"] })));
         assert_eq!(policy.decide_call("mcp__ssh_exec", &exec, &tier(Tier::Write), None), Decision::Prompt { reason: None });
         assert_eq!(policy.decide_call("bash", &exec, &tier(Tier::Exec), None), Decision::Allow);

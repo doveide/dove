@@ -112,19 +112,13 @@ fn declares_function(trimmed: &str) -> bool {
     // ending the line with an opening brace and not a control statement.
     const CONTROL: [&str; 9] = ["if", "for", "while", "switch", "catch", "else", "do", "try", "return"];
     let opens = trimmed.ends_with('{') && trimmed.contains('(') && trimmed.contains(')');
-    let first_word = trimmed
-        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .next()
-        .unwrap_or_default();
+    let first_word = trimmed.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or_default();
     opens && !CONTROL.contains(&first_word) && !trimmed.starts_with('}')
 }
 
 /// Leading whitespace width (a tab counts 4).
 fn indent(text: &str) -> usize {
-    text.chars()
-        .take_while(|c| c.is_whitespace())
-        .map(|c| if c == '\t' { 4 } else { 1 })
-        .sum()
+    text.chars().take_while(|c| c.is_whitespace()).map(|c| if c == '\t' { 4 } else { 1 }).sum()
 }
 
 /// The names a line mentions outside strings and comments, in order;
@@ -256,11 +250,7 @@ func (h *Handler) GetOrder(w http.ResponseWriter, r *http.Request) {
         let shown = inline_values(&lines, 7, &values, "cpp");
         assert_eq!(
             shown,
-            vec![
-                (5, vec!["count = 4".to_owned()]),
-                (6, vec!["name = 0x0040 \"count\"".to_owned()]),
-                (7, vec!["count = 4".to_owned()]),
-            ]
+            vec![(5, vec!["count = 4".to_owned()]), (6, vec!["name = 0x0040 \"count\"".to_owned()]), (7, vec!["count = 4".to_owned()]),]
         );
     }
 

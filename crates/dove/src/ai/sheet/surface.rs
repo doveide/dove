@@ -11,13 +11,7 @@ use crate::{motion, theme::Tokens};
 
 /// `element` fading and lifting in as the `index`th row, as the settings
 /// pages' rows do; `generation` replays it.
-pub(super) fn enter(
-    element: impl IntoElement,
-    id: &'static str,
-    generation: u64,
-    index: &mut usize,
-    cx: &App,
-) -> AnyElement {
+pub(super) fn enter(element: impl IntoElement, id: &'static str, generation: u64, index: &mut usize, cx: &App) -> AnyElement {
     let delay = motion::stagger(*index, cx);
     let total = (delay + motion::duration(ROW_IN, cx)).max(Duration::from_millis(1));
     let id = ElementId::NamedInteger(id.into(), (generation << 16) | *index as u64);
@@ -37,12 +31,7 @@ pub(super) fn enter(
 
 /// The accent button that commits an expanded row; dimmed and inert unless
 /// `enabled`.
-pub(super) fn accent_button(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    enabled: bool,
-    t: &Tokens,
-) -> Stateful<Div> {
+pub(super) fn accent_button(id: impl Into<ElementId>, label: impl Into<SharedString>, enabled: bool, t: &Tokens) -> Stateful<Div> {
     let hover = t.accent.opacity(0.88);
     div()
         .id(id)

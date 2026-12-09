@@ -140,10 +140,8 @@ fn read_whoami(endpoints: &Endpoints, identity: OAuthCredentials, phase: Phase) 
     let unresolved = |identity: &OAuthCredentials| {
         (login && identity.org_id.is_none()).then(|| anyhow::anyhow!("Factory login did not resolve an organization"))
     };
-    let mut headers = vec![
-        ("Authorization".to_owned(), format!("Bearer {}", identity.access)),
-        ("Accept".to_owned(), "application/json".to_owned()),
-    ];
+    let mut headers =
+        vec![("Authorization".to_owned(), format!("Bearer {}", identity.access)), ("Accept".to_owned(), "application/json".to_owned())];
     if let Some(org) = &identity.org_id {
         headers.push(("X-Factory-Org-Id".to_owned(), org.clone()));
     }
@@ -169,12 +167,8 @@ fn read_whoami(endpoints: &Endpoints, identity: OAuthCredentials, phase: Phase) 
     if response.ok()
         && let Json::Object(body) = &response.body
     {
-        let org_id = body
-            .get("orgId")
-            .and_then(Json::as_str)
-            .filter(|org| !org.is_empty())
-            .map(str::to_owned)
-            .or_else(|| identity.org_id.clone());
+        let org_id =
+            body.get("orgId").and_then(Json::as_str).filter(|org| !org.is_empty()).map(str::to_owned).or_else(|| identity.org_id.clone());
         // Another organization must not inherit the stored scope.
         let carried = match (&org_id, &identity.org_id) {
             (Some(new), Some(old)) => new == old,
@@ -204,10 +198,8 @@ fn read_whoami(endpoints: &Endpoints, identity: OAuthCredentials, phase: Phase) 
 
 /// The account's WorkOS organization, from `/api/cli/org`.
 fn lookup_workos_org(endpoints: &Endpoints, credentials: &OAuthCredentials, region: Option<&str>) -> Option<String> {
-    let headers = [
-        ("Authorization".to_owned(), format!("Bearer {}", credentials.access)),
-        ("Accept".to_owned(), "application/json".to_owned()),
-    ];
+    let headers =
+        [("Authorization".to_owned(), format!("Bearer {}", credentials.access)), ("Accept".to_owned(), "application/json".to_owned())];
     let url = format!("{}/api/cli/org", endpoints.api_base(region));
     let response = common::send("GET", &url, &headers, None, REQUEST_TIMEOUT).ok()?;
     if !response.ok() {
@@ -260,12 +252,12 @@ pub(crate) fn attach_with(
         bail!("Factory token response missing refresh token");
     }
     let stored_active = stored.and_then(|stored| extra(stored, ACTIVE_ORG));
-    let selected =
-        raw.get("organization_id").and_then(Json::as_str).map(str::to_owned).or_else(|| stored_active.map(str::to_owned));
+    let selected = raw.get("organization_id").and_then(Json::as_str).map(str::to_owned).or_else(|| stored_active.map(str::to_owned));
     // The token's Factory organization claim belongs to the new bearer: a
     // different claim is an organization change even when the WorkOS
     // selection is unchanged.
-    let org_changed = matches!((&credentials.org_id, stored.and_then(|stored| stored.org_id.as_ref())), (Some(new), Some(old)) if new != old);
+    let org_changed =
+        matches!((&credentials.org_id, stored.and_then(|stored| stored.org_id.as_ref())), (Some(new), Some(old)) if new != old);
     let same_org = !org_changed
         && match (&selected, stored_active) {
             (Some(selected), Some(active)) => selected == active,
@@ -367,7 +359,13 @@ mod tests {
         }
     }
 
-    fn run(endpoints: &Endpoints, credentials: OAuthCredentials, raw: &Json, phase: Phase, stored: Option<&OAuthCredentials>) -> anyhow::Result<OAuthCredentials> {
+    fn run(
+        endpoints: &Endpoints,
+        credentials: OAuthCredentials,
+        raw: &Json,
+        phase: Phase,
+        stored: Option<&OAuthCredentials>,
+    ) -> anyhow::Result<OAuthCredentials> {
         attach_with(endpoints, credentials, raw, phase, stored)
     }
 
@@ -398,10 +396,9 @@ mod tests {
             "/global/api/cli/whoami" if request.header("x-factory-org-id").is_none() => (200, "{}".into()),
             "/global/api/cli/whoami" => (200, r#"{"orgId":"org_scoped","region":"global","inferenceRegion":"us"}"#.into()),
             "/global/api/cli/org" => (200, r#"{"workosOrgIds":["org_workos"]}"#.into()),
-            "/workos/token" => (
-                200,
-                json!({"access_token": token_for_server, "refresh_token": "rt2", "organization_id": "org_workos"}).to_string(),
-            ),
+            "/workos/token" => {
+                (200, json!({"access_token": token_for_server, "refresh_token": "rt2", "organization_id": "org_workos"}).to_string())
+            }
             _ => (404, String::new()),
         });
         let raw = json!({"access_token": "plain", "refresh_token": "rt"});

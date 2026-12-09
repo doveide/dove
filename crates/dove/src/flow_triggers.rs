@@ -68,11 +68,7 @@ const PR_POLL: Duration = Duration::from_secs(120);
 /// `DOVE_FLOW_PR_POLL_MS` says, so a test needn't wait two minutes.
 fn pr_poll() -> Duration {
     let automation = std::env::var_os("DOVE_AUTOMATION").is_some_and(|value| value == "1");
-    std::env::var("DOVE_FLOW_PR_POLL_MS")
-        .ok()
-        .filter(|_| automation)
-        .and_then(|ms| ms.parse().ok())
-        .map_or(PR_POLL, Duration::from_millis)
+    std::env::var("DOVE_FLOW_PR_POLL_MS").ok().filter(|_| automation).and_then(|ms| ms.parse().ok()).map_or(PR_POLL, Duration::from_millis)
 }
 
 /// One saved flow, as the Flow row's menu and the triggers need it.
@@ -119,7 +115,11 @@ fn library_flow(id: FlowId, name: String, errors: usize, flow: Option<Arc<Flow>>
 /// Whether two reads of the library differ in what the menus, triggers and
 /// Versions show (a pull can change a flow without bumping its `rev`).
 fn differ(old: &[LibraryFlow], new: &[LibraryFlow]) -> bool {
-    old.len() != new.len() || old.iter().zip(new).any(|(old, new)| old.id != new.id || old.name != new.name || old.errors != new.errors || old.flow != new.flow)
+    old.len() != new.len()
+        || old
+            .iter()
+            .zip(new)
+            .any(|(old, new)| old.id != new.id || old.name != new.name || old.errors != new.errors || old.flow != new.flow)
 }
 
 impl FlowLibrary {
@@ -184,9 +184,12 @@ impl FlowLibrary {
                             let id = dove_flow::project::reference(&file);
                             match flow {
                                 Ok(flow) => {
-                                    let errors = dove_flow::validate(&flow).iter().filter(|problem| problem.severity == dove_flow::Severity::Error).count();
+                                    let errors = dove_flow::validate(&flow)
+                                        .iter()
+                                        .filter(|problem| problem.severity == dove_flow::Severity::Error)
+                                        .count();
                                     library_flow(id, flow.name.clone(), errors, Some(Arc::new(flow)))
-                                },
+                                }
                                 Err(_) => library_flow(id, String::new(), 0, None),
                             }
                         })
@@ -453,7 +456,12 @@ pub fn events(items: &[serde_json::Value], at_key: &str) -> Vec<GhEvent> {
                 body: text(item, "body"),
                 at,
                 base: text(item, "baseRefName"),
-                labels: item["labels"].as_array().into_iter().flatten().filter_map(|label| label["name"].as_str().map(str::to_owned)).collect(),
+                labels: item["labels"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|label| label["name"].as_str().map(str::to_owned))
+                    .collect(),
             })
         })
         .collect()
@@ -467,7 +475,9 @@ pub fn fresh(mut events: Vec<GhEvent>, since: DateTime<Utc>, watch: &Watch, defa
             && match watch {
                 Watch::Merge { branch } => branch.as_deref().or(default_branch).is_none_or(|branch| event.base == branch),
                 Watch::PullRequest { branch } => branch.as_deref().is_none_or(|branch| event.base == branch),
-                Watch::Issue { label } => label.as_deref().is_none_or(|label| event.labels.iter().any(|has| has.eq_ignore_ascii_case(label))),
+                Watch::Issue { label } => {
+                    label.as_deref().is_none_or(|label| event.labels.iter().any(|has| has.eq_ignore_ascii_case(label)))
+                }
             }
     });
     events.sort_by_key(|event| event.at);
@@ -529,15 +539,22 @@ fn poll_watch(root: &Path, since: DateTime<Utc>, watch: &Watch) -> Result<Vec<Gh
             let found = list(&["pr", "list", "--state", "merged", "--limit", "30", "--json", &fields], "mergedAt")?;
             let default = match branch {
                 Some(_) => None,
-                None => gh_json(root, &["repo", "view", "--json", "defaultBranchRef"])?["defaultBranchRef"]["name"].as_str().map(str::to_owned),
+                None => {
+                    gh_json(root, &["repo", "view", "--json", "defaultBranchRef"])?["defaultBranchRef"]["name"].as_str().map(str::to_owned)
+                }
             };
             Ok(fresh(found, since, watch, default.as_deref()))
-        },
-        Watch::PullRequest { .. } => Ok(fresh(list(&["pr", "list", "--state", "open", "--limit", "30", "--json", FIELDS], "createdAt")?, since, watch, None)),
+        }
+        Watch::PullRequest { .. } => {
+            Ok(fresh(list(&["pr", "list", "--state", "open", "--limit", "30", "--json", FIELDS], "createdAt")?, since, watch, None))
+        }
         Watch::Issue { .. } => {
-            let found = list(&["issue", "list", "--state", "open", "--limit", "30", "--json", "number,title,url,author,body,labels,createdAt"], "createdAt")?;
+            let found = list(
+                &["issue", "list", "--state", "open", "--limit", "30", "--json", "number,title,url,author,body,labels,createdAt"],
+                "createdAt",
+            )?;
             Ok(fresh(found, since, watch, None))
-        },
+        }
     }
 }
 
@@ -646,7 +663,12 @@ fn relative(root: &Path, path: &Path) -> Option<String> {
 /// A file-save trigger's glob: `*` crosses folders, so `*.rs` matches any
 /// Rust file and `src/**/*.ts` what it says.
 fn compile_glob(pattern: &str) -> Option<globset::GlobMatcher> {
-    globset::GlobBuilder::new(pattern.trim()).literal_separator(false).case_insensitive(dove_os::paths::CASE_INSENSITIVE).build().ok().map(|glob| glob.compile_matcher())
+    globset::GlobBuilder::new(pattern.trim())
+        .literal_separator(false)
+        .case_insensitive(dove_os::paths::CASE_INSENSITIVE)
+        .build()
+        .ok()
+        .map(|glob| glob.compile_matcher())
 }
 
 impl Triggers {
@@ -724,13 +746,17 @@ impl Triggers {
                 want(&root, dove_flow::project::reference(file), flow, Some(file.as_path()));
             }
             // The saved flow it resolves to (a project reference is armed above).
-            let Some(id) = resolved.filter(|id| id.as_str() != BUILTIN_ID && dove_flow::project::referenced(id).is_none()) else { continue };
+            let Some(id) = resolved.filter(|id| id.as_str() != BUILTIN_ID && dove_flow::project::referenced(id).is_none()) else {
+                continue;
+            };
             let Some(entry) = library.flow(id.as_str()) else { continue };
             let Some(flow) = entry.flow.as_ref().filter(|_| entry.errors == 0) else { continue };
             want(&root, id, flow, None);
         }
         // Keep what is armed as wanted; drop the rest (their tasks stop).
-        self.triggers.retain(|trigger| wanted.iter().any(|(key, _, config, _, file)| *key == trigger.key && *config == trigger.config && *file == trigger.file));
+        self.triggers.retain(|trigger| {
+            wanted.iter().any(|(key, _, config, _, file)| *key == trigger.key && *config == trigger.config && *file == trigger.file)
+        });
         for (key, flow, config, kind, file) in wanted {
             if let Some(armed) = self.triggers.iter_mut().find(|trigger| trigger.key == key) {
                 // Armed as it was; its name or the rest of the flow may have changed.
@@ -817,7 +843,8 @@ impl Triggers {
                         match found {
                             Ok(events) => {
                                 if let Some(newest) = events.last().map(|event| event.at)
-                                    && let Some(Trigger { armed: Armed::Gh { since, .. }, .. }) = this.triggers.iter_mut().find(|trigger| trigger.key == key)
+                                    && let Some(Trigger { armed: Armed::Gh { since, .. }, .. }) =
+                                        this.triggers.iter_mut().find(|trigger| trigger.key == key)
                                 {
                                     *since = newest;
                                 }
@@ -848,7 +875,9 @@ impl Triggers {
             }
         }
         for key in due {
-            let Some(Trigger { armed: Armed::FileSave { debounce, timer, .. }, .. }) = self.triggers.iter_mut().find(|trigger| trigger.key == key) else {
+            let Some(Trigger { armed: Armed::FileSave { debounce, timer, .. }, .. }) =
+                self.triggers.iter_mut().find(|trigger| trigger.key == key)
+            else {
                 continue;
             };
             let debounce = *debounce;
@@ -968,8 +997,8 @@ fn open(root: PathBuf, session: WeakEntity<AgentSession>, window: &mut Window, c
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::prelude::v1::test;
     use chrono::NaiveDate;
+    use core::prelude::v1::test;
 
     fn at(day: u32, hour: u32, minute: u32) -> NaiveDateTime {
         // 2026-11-13 is a Friday.

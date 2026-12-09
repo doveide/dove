@@ -169,7 +169,10 @@ pub enum Placement {
     Snapped(SnapPoint),
     /// Dropped away from the edges: the bar's top-left as fractions (0..=1)
     /// of the room it has to move in inside the guide.
-    Free { x: f32, y: f32 },
+    Free {
+        x: f32,
+        y: f32,
+    },
 }
 
 impl Default for Placement {
@@ -221,10 +224,7 @@ pub fn place(monitor: &Monitor, placement: Placement, (w, h): (f32, f32)) -> Rec
 pub fn free_placement(monitor: &Monitor, bar: &Rect) -> Placement {
     let guide = monitor.guide();
     let fraction = |offset: f32, room: f32| if room > 0. { (offset / room).clamp(0., 1.) } else { 0.5 };
-    Placement::Free {
-        x: fraction(bar.x - guide.x, guide.w - bar.w),
-        y: fraction(bar.y - guide.y, guide.h - bar.h),
-    }
+    Placement::Free { x: fraction(bar.x - guide.x, guide.w - bar.w), y: fraction(bar.y - guide.y, guide.h - bar.h) }
 }
 
 /// The snap point a bar dragged to `bar` would land on, if it is within
@@ -285,19 +285,12 @@ pub struct Target {
 pub fn resolve(monitors: &[Monitor], cursor: (f32, f32), bar: &Rect, vertical: (f32, f32), snap: bool) -> Option<Target> {
     let ix = monitor_at(monitors, cursor)?;
     let monitor = &monitors[ix];
-    let placement = snap
-        .then(|| snap_point(monitor, bar))
-        .flatten()
-        .map_or_else(|| free_placement(monitor, bar), Placement::Snapped);
+    let placement = snap.then(|| snap_point(monitor, bar)).flatten().map_or_else(|| free_placement(monitor, bar), Placement::Snapped);
     let size = match placement.orientation() {
         Orientation::Horizontal => (bar.w, bar.h),
         Orientation::Vertical => vertical,
     };
-    Some(Target {
-        monitor: ix,
-        placement,
-        rect: place(monitor, placement, size),
-    })
+    Some(Target { monitor: ix, placement, rect: place(monitor, placement, size) })
 }
 
 /// Which way the dock's cards (the panel, toasts, hover cards) open from
@@ -379,11 +372,7 @@ pub fn frame(monitor: &Monitor, bar: &Rect, orientation: Orientation, reach: Rea
                 Side::Up => ((bar.y - reach.height).max(work.y), bar.bottom()),
                 _ => (bar.y, (bar.bottom() + reach.height).min(work.bottom())),
             };
-            Frame {
-                window: Rect::new(span.x, top, span.w, bottom - top),
-                side,
-                align,
-            }
+            Frame { window: Rect::new(span.x, top, span.w, bottom - top), side, align }
         }
         Orientation::Vertical => {
             let side = if cx > wx { Side::Left } else { Side::Right };
@@ -393,11 +382,7 @@ pub fn frame(monitor: &Monitor, bar: &Rect, orientation: Orientation, reach: Rea
             };
             let top = work.y.min(bar.y);
             let bottom = work.bottom().max(bar.bottom());
-            Frame {
-                window: Rect::new(left, top, right - left, bottom - top),
-                side,
-                align: Align::Center,
-            }
+            Frame { window: Rect::new(left, top, right - left, bottom - top), side, align: Align::Center }
         }
     }
 }

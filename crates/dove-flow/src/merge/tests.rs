@@ -117,8 +117,13 @@ fn nodes_both_sides_added_are_both_kept() {
     assert!(merge.conflicts.is_empty(), "{:?}", merge.conflicts);
     let merged = merge.resolve(&[]).unwrap();
     let role = |id: &NodeId| merged.graph.node(id).and_then(|node| node.kind.agent()).map(|agent| agent.role.clone()).unwrap_or_default();
-    let fed: Vec<(String, String)> =
-        merged.graph.wires.iter().filter(|wire| wire.kind == WireKind::Results && wire.to.port.as_str() == "inputs").map(|wire| (role(&wire.from.node), wire.to.node.to_string())).collect();
+    let fed: Vec<(String, String)> = merged
+        .graph
+        .wires
+        .iter()
+        .filter(|wire| wire.kind == WireKind::Results && wire.to.port.as_str() == "inputs")
+        .map(|wire| (role(&wire.from.node), wire.to.node.to_string()))
+        .collect();
     assert_eq!(merged.graph.nodes.len(), base.graph.nodes.len() + 2);
     assert!(fed.contains(&("Linter".into(), "n3".into())) && fed.contains(&("Tester".into(), "n2".into())), "{fed:?}");
 }

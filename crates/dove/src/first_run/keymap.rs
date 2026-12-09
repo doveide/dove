@@ -26,9 +26,9 @@ use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
 use crate::actions::{
-    self, BuildProject, CloseFile, CommandList, CommitStaged, FILE_CONTEXT, FileFinder, NewTerminal, NextProblem,
-    OpenSettings, PreviousProblem, QuickFix, RenameSymbol, RunProject, ShowProblems, SplitDown, SplitRight, StopBuild,
-    TestProject, ToggleBottomPanel, ToggleExplorer, ToggleGitPanel, ToggleTerminalDock, secondary,
+    self, BuildProject, CloseFile, CommandList, CommitStaged, FILE_CONTEXT, FileFinder, NewTerminal, NextProblem, OpenSettings,
+    PreviousProblem, QuickFix, RenameSymbol, RunProject, ShowProblems, SplitDown, SplitRight, StopBuild, TestProject, ToggleBottomPanel,
+    ToggleExplorer, ToggleGitPanel, ToggleTerminalDock, secondary,
 };
 
 /// Which shortcuts dove starts from.
@@ -280,7 +280,8 @@ fn rebind(name: &str, keys: Option<Option<&str>>, cx: &App) -> Vec<KeyBinding> {
 /// both collide: no context holds everywhere; otherwise the outermost
 /// context ("DoveFile" of "DoveFile > Input") must be the same.
 pub fn contexts_overlap(a: Option<&str>, b: Option<&str>) -> bool {
-    let outer = |context: &str| context.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).find(|part| !part.is_empty()).map(str::to_owned);
+    let outer =
+        |context: &str| context.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).find(|part| !part.is_empty()).map(str::to_owned);
     match (a, b) {
         (None, _) | (_, None) => true,
         (Some(a), Some(b)) => outer(a) == outer(b),
@@ -398,7 +399,8 @@ mod tests {
     #[test]
     fn only_the_actions_whose_keys_changed_are_rebound() {
         let old: Overrides = [("dove::NewTask".to_owned(), Some("ctrl-n".to_owned())), ("dove::NewAgent".to_owned(), None)].into();
-        let new: Overrides = [("dove::NewTask".to_owned(), Some("ctrl-n".to_owned())), ("dove::GoToLine".to_owned(), Some("ctrl-l".to_owned()))].into();
+        let new: Overrides =
+            [("dove::NewTask".to_owned(), Some("ctrl-n".to_owned())), ("dove::GoToLine".to_owned(), Some("ctrl-l".to_owned()))].into();
         let changed: Vec<&str> = changed_actions(&old, &new).into_iter().collect();
         assert_eq!(changed, ["dove::GoToLine", "dove::NewAgent"], "NewAgent got its own keys back, GoToLine new ones");
         assert!(changed_actions(&new, &new).is_empty());

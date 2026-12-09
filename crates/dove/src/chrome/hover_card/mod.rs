@@ -52,11 +52,7 @@ use crate::{
     motion,
     panes::{
         agent::code_context::{self, Part},
-        debug::{
-            self as debugger,
-            rust_values,
-            store::DebugStore,
-        },
+        debug::{self as debugger, rust_values, store::DebugStore},
     },
     theme::{Tokens, tokens, with_alpha},
     workspace::Workspace,
@@ -253,9 +249,7 @@ pub fn key_moves_on(keystroke: &Keystroke) -> bool {
 
 impl HoverCard {
     pub fn new(request: HoverCardRequest, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        request
-            .editor
-            .update(cx, |editor, _| editor.set_host_hover_cards(true));
+        request.editor.update(cx, |editor, _| editor.set_host_hover_cards(true));
         let debug_store = debugger::store(cx);
         let floating = floating::store(cx);
         let subscriptions = vec![
@@ -356,10 +350,7 @@ impl HoverCard {
             menu,
             popover,
             list,
-            overlay: self
-                .workspace
-                .upgrade()
-                .is_some_and(|workspace| workspace.read(cx).overlay_open(window, cx)),
+            overlay: self.workspace.upgrade().is_some_and(|workspace| workspace.read(cx).overlay_open(window, cx)),
         }
     }
 
@@ -417,9 +408,7 @@ impl HoverCard {
 
     /// The hover, when there is something to show of it.
     fn shown(&self) -> Option<&Shown> {
-        self.hover
-            .as_ref()
-            .filter(|shown| !shown.info.is_empty() || self.debug.is_some())
+        self.hover.as_ref().filter(|shown| !shown.info.is_empty() || self.debug.is_some())
     }
 
     /// Follow what the editor has under the pointer.
@@ -465,10 +454,7 @@ impl HoverCard {
                 (None, None) => true,
                 _ => false,
             };
-            (
-                (!hover_same).then(|| editor.hover_popover().cloned()),
-                (!problem_same).then_some(diagnostic),
-            )
+            ((!hover_same).then(|| editor.hover_popover().cloned()), (!problem_same).then_some(diagnostic))
         };
         if hover.is_none() && diagnostic.is_none() {
             return;
@@ -496,18 +482,10 @@ impl HoverCard {
         };
         let rope = self.text(cx);
         let range = state.symbol_range.clone();
-        let word = if range.end <= rope.len() && range.start <= range.end {
-            rope.slice(range.clone()).to_string()
-        } else {
-            String::new()
-        };
+        let word = if range.end <= rope.len() && range.start <= range.end { rope.slice(range.clone()).to_string() } else { String::new() };
         let info = parse_hover(&state.hover);
         let theme = cx.theme().highlight_theme.clone();
-        let signature = info
-            .signature
-            .as_ref()
-            .map(|code| highlight_lines(&code.text, self.language, &theme))
-            .unwrap_or_default();
+        let signature = info.signature.as_ref().map(|code| highlight_lines(&code.text, self.language, &theme)).unwrap_or_default();
         let doc_code = info
             .doc
             .iter()
@@ -518,11 +496,7 @@ impl HoverCard {
             .collect();
 
         let mut tasks = Vec::new();
-        let include_path = info
-            .include
-            .as_ref()
-            .and_then(|include| include.path.as_deref())
-            .map(PathBuf::from);
+        let include_path = info.include.as_ref().and_then(|include| include.path.as_deref()).map(PathBuf::from);
         match include_path {
             Some(path) => tasks.push(self.count_lines(path, range.clone(), cx)),
             // Where the symbol (or a module without a path) is defined.
@@ -541,15 +515,9 @@ impl HoverCard {
                             return;
                         };
                         let start = link.target_selection_range.start;
-                        let place = Place {
-                            path,
-                            line: start.line + 1,
-                            col: start.character + 1,
-                        };
+                        let place = Place { path, line: start.line + 1, col: start.character + 1 };
                         let _ = this.update(cx, |this, cx| {
-                            let module = this.hover.as_ref().is_some_and(|shown| {
-                                shown.range == for_range && shown.info.include.is_some()
-                            });
+                            let module = this.hover.as_ref().is_some_and(|shown| shown.range == for_range && shown.info.include.is_some());
                             if let Some(shown) = this.hover.as_mut().filter(|shown| shown.range == for_range) {
                                 shown.definition = Some(place.clone());
                                 cx.notify();
@@ -603,10 +571,8 @@ impl HoverCard {
     /// Count `path`'s lines off the main thread, for the include header.
     fn count_lines(&self, path: PathBuf, range: Range<usize>, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
-            let lines = cx
-                .background_executor()
-                .spawn(async move { std::fs::read_to_string(&path).ok().map(|text| text.lines().count()) })
-                .await;
+            let lines =
+                cx.background_executor().spawn(async move { std::fs::read_to_string(&path).ok().map(|text| text.lines().count()) }).await;
             let _ = this.update(cx, |this, cx| {
                 if let Some(shown) = this.hover.as_mut().filter(|shown| shown.range == range) {
                     shown.include_lines = lines;
@@ -634,15 +600,11 @@ impl HoverCard {
                     }
                 };
                 let _ = this.update(cx, |this, cx| {
-                    if let Some(problem) = this.problem.as_mut().filter(|problem| Rc::ptr_eq(&problem.entry, &for_entry))
-                    {
+                    if let Some(problem) = this.problem.as_mut().filter(|problem| Rc::ptr_eq(&problem.entry, &for_entry)) {
                         problem.fixes = actions
                             .into_iter()
                             .filter(|action| {
-                                action
-                                    .kind
-                                    .as_ref()
-                                    .is_none_or(|kind| kind.as_str().starts_with(lsp::CodeActionKind::QUICKFIX.as_str()))
+                                action.kind.as_ref().is_none_or(|kind| kind.as_str().starts_with(lsp::CodeActionKind::QUICKFIX.as_str()))
                             })
                             .take(MAX_FIXES)
                             .collect();
@@ -651,11 +613,7 @@ impl HoverCard {
                 });
             })
         });
-        self.problem = Some(Problem {
-            entry,
-            fixes: Vec::new(),
-            _fetch: fetch,
-        });
+        self.problem = Some(Problem { entry, fixes: Vec::new(), _fetch: fetch });
     }
 
     /// The debugger paused, resumed or moved to another frame.
@@ -687,25 +645,16 @@ impl HoverCard {
         };
         let expression = shown.word.trim().to_owned();
         let evaluable = !expression.is_empty()
-            && expression
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$')
+            && expression.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$')
             && expression.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$');
         let variable_like = shown.info.include.is_none()
             && shown.info.kind.as_deref().is_none_or(|kind| {
-                matches!(
-                    parse::role_of(kind),
-                    NameRole::Variable | NameRole::Constant | NameRole::Plain
-                ) && kind != "macro"
+                matches!(parse::role_of(kind), NameRole::Variable | NameRole::Constant | NameRole::Plain) && kind != "macro"
             });
         if !evaluable || !variable_like {
             return;
         }
-        let Some(live) = debugger::store::read(cx)
-            .and_then(DebugStore::live)
-            .filter(|live| live.is_paused())
-        else {
+        let Some(live) = debugger::store::read(cx).and_then(DebugStore::live).filter(|live| live.is_paused()) else {
             return;
         };
         let Some(session) = live.session().cloned() else {
@@ -769,13 +718,7 @@ impl HoverCard {
             let _ = this.update(cx, |this, cx| {
                 if this.hover.as_ref().is_some_and(|shown| shown.range == range) {
                     this.watched = true;
-                    this.debug = Some(DebugValue {
-                        range,
-                        name: expression,
-                        value: value_text,
-                        type_,
-                        children: fields,
-                    });
+                    this.debug = Some(DebugValue { range, name: expression, value: value_text, type_, children: fields });
                     cx.notify();
                 }
             });
@@ -784,9 +727,7 @@ impl HoverCard {
 
     /// The text the card hangs under: the hovered symbol, else the problem.
     fn trigger(&self) -> Option<Range<usize>> {
-        self.shown()
-            .map(|shown| shown.range.clone())
-            .or_else(|| self.problem.as_ref().map(|problem| problem.entry.range.clone()))
+        self.shown().map(|shown| shown.range.clone()).or_else(|| self.problem.as_ref().map(|problem| problem.entry.range.clone()))
     }
 
     fn dismiss(&mut self, cx: &mut Context<Self>) {
@@ -914,11 +855,8 @@ impl HoverCard {
             self.dismiss(cx);
             return;
         }
-        let ask = HoverAsk {
-            prompt: format!("Fix this {}.", problem_said(&problem.entry)),
-            line: Self::problem_line(problem),
-            agent: None,
-        };
+        let ask =
+            HoverAsk { prompt: format!("Fix this {}.", problem_said(&problem.entry)), line: Self::problem_line(problem), agent: None };
         let fallback = self.problem_prompt(cx);
         self.ask_agents(ask, fallback, window, cx);
     }
@@ -988,11 +926,7 @@ impl HoverCard {
             return;
         };
         self.with_workspace(window, cx, move |workspace, window, cx| {
-            if beside {
-                workspace.open_file_split(path, window, cx)
-            } else {
-                workspace.open_file(path, window, cx)
-            }
+            if beside { workspace.open_file_split(path, window, cx) } else { workspace.open_file(path, window, cx) }
         });
         self.dismiss(cx);
     }
@@ -1008,17 +942,11 @@ impl HoverCard {
         let kind = info.kind.as_deref().map(|kind| format!(" ({kind})")).unwrap_or_default();
         let mut question = format!("Explain `{name}`{kind}, used at `{}:{}`.\n", self.place, row + 1);
         if let Some(debug) = &self.debug {
-            question.push_str(&format!(
-                "\nThe debugger is paused; in the selected frame `{}` = `{}`.\n",
-                debug.name, debug.value
-            ));
+            question.push_str(&format!("\nThe debugger is paused; in the selected frame `{}` = `{}`.\n", debug.name, debug.value));
         }
         let mut parts = vec![Part::Text(question)];
         if let Some(signature) = &info.signature {
-            parts.push(Part::Declaration {
-                language: self.language.to_owned(),
-                code: signature.text.clone(),
-            });
+            parts.push(Part::Declaration { language: self.language.to_owned(), code: signature.text.clone() });
         }
         let doc: Vec<&str> = info
             .doc
@@ -1029,10 +957,7 @@ impl HoverCard {
             })
             .collect();
         if !doc.is_empty() {
-            parts.push(Part::Text(format!(
-                "\nIts documentation:\n\n> {}\n",
-                doc.join("\n\n").replace('\n', "\n> ")
-            )));
+            parts.push(Part::Text(format!("\nIts documentation:\n\n> {}\n", doc.join("\n\n").replace('\n', "\n> "))));
         }
         parts.push(quick_fix::code_lines(rope, row, row, &self.place, self.language));
         Some(code_context::text(&parts))
@@ -1059,10 +984,7 @@ impl HoverCard {
             self.place,
             entry.message.replace('\n', "\n> "),
         );
-        Some(code_context::text(&[
-            Part::Text(question),
-            quick_fix::code_lines(rope, row, row, &self.place, self.language),
-        ]))
+        Some(code_context::text(&[Part::Text(question), quick_fix::code_lines(rope, row, row, &self.place, self.language)]))
     }
 
     // Rendering.
@@ -1176,24 +1098,12 @@ impl HoverCard {
                         .child(div().flex_1())
                         .when_some(entry.code.clone(), |this, code| {
                             this.child(
-                                div()
-                                    .flex_none()
-                                    .font_family(t.mono_font.clone())
-                                    .text_size(px(11.))
-                                    .text_color(t.text_muted)
-                                    .child(code),
+                                div().flex_none().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child(code),
                             )
                         }),
                 )
                 .when_some(detail, |this, detail| {
-                    this.child(
-                        div()
-                            .w_full()
-                            .text_size(px(12.5))
-                            .line_height(px(18.))
-                            .text_color(t.text_secondary)
-                            .child(detail),
-                    )
+                    this.child(div().w_full().text_size(px(12.5)).line_height(px(18.)).text_color(t.text_secondary).child(detail))
                 })
                 .into_any_element(),
         ];
@@ -1208,13 +1118,7 @@ impl HoverCard {
                     .bg(with_alpha(note.role.color(t), 0x14))
                     .child(role_icon(note.role, 13., t).flex_none())
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(12.))
-                            .line_height(px(17.))
-                            .text_color(t.text)
-                            .child(note_text(note, wrote)),
+                        div().flex_1().min_w_0().text_size(px(12.)).line_height(px(17.)).text_color(t.text).child(note_text(note, wrote)),
                     )
                     .into_any_element(),
             );
@@ -1262,9 +1166,10 @@ impl HoverCard {
                     .into_any_element(),
             );
         }
-        let source = entry.source.clone().map(|source| {
-            div().flex_none().text_size(px(12.)).text_color(t.text_faint).child(source).into_any_element()
-        });
+        let source = entry
+            .source
+            .clone()
+            .map(|source| div().flex_none().text_size(px(12.)).text_color(t.text_faint).child(source).into_any_element());
         parts.push(footer(actions, source, t));
         parts
     }
@@ -1272,14 +1177,7 @@ impl HoverCard {
     /// "Hover on a symbol": the container and the signature in mono, the
     /// documentation and who added the line, then Go to definition,
     /// References and Explain.
-    fn render_symbol(
-        &self,
-        shown: &Shown,
-        sections: &mut Vec<AnyElement>,
-        t: &Tokens,
-        theme: &HighlightTheme,
-        cx: &mut Context<Self>,
-    ) {
+    fn render_symbol(&self, shown: &Shown, sections: &mut Vec<AnyElement>, t: &Tokens, theme: &HighlightTheme, cx: &mut Context<Self>) {
         let info = &shown.info;
         let note = self.note_at(self.line_of(shown.range.start, cx), cx);
         let added = note.as_ref().map(|note| agent_row(note, t));
@@ -1332,11 +1230,7 @@ impl HoverCard {
             );
             if let Some(value) = &info.value {
                 let (value, hex) = split_value(value);
-                let server = self
-                    .doc
-                    .as_ref()
-                    .and_then(|doc| doc.server_name(cx))
-                    .map(SharedString::new_static);
+                let server = self.doc.as_ref().and_then(|doc| doc.server_name(cx)).map(SharedString::new_static);
                 sections.push(value_well(IconName::Hash, t.text_muted, value, hex, server, t, theme).mb(px(8.)).into_any_element());
             }
             if let Some(doc) = self.render_doc(shown, added, t) {
@@ -1389,10 +1283,9 @@ impl HoverCard {
             .iter()
             .map(|block| match block {
                 DocBlock::Text(text) => div().w_full().child(paragraph(text, t)).into_any_element(),
-                DocBlock::Code(_) => code
-                    .next()
-                    .map(|lines| code_well(lines, t).mx(px(0.)).into_any_element())
-                    .unwrap_or_else(|| div().into_any_element()),
+                DocBlock::Code(_) => {
+                    code.next().map(|lines| code_well(lines, t).mx(px(0.)).into_any_element()).unwrap_or_else(|| div().into_any_element())
+                }
             })
             .collect();
         Some(
@@ -1416,14 +1309,7 @@ impl HoverCard {
         )
     }
 
-    fn render_include(
-        &self,
-        shown: &Shown,
-        sections: &mut Vec<AnyElement>,
-        t: &Tokens,
-        theme: &HighlightTheme,
-        cx: &mut Context<Self>,
-    ) {
+    fn render_include(&self, shown: &Shown, sections: &mut Vec<AnyElement>, t: &Tokens, theme: &HighlightTheme, cx: &mut Context<Self>) {
         let info = &shown.info;
         let Some(include) = info.include.as_ref() else {
             return;
@@ -1455,15 +1341,7 @@ impl HoverCard {
                 .px(px(12.))
                 .gap(px(8.))
                 .child(Icon::new(IconName::FileCode).size(px(14.)).text_color(role_color(NameRole::Type, theme, t)))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(t.mono_font.clone())
-                        .text_size(px(12.5))
-                        .text_color(t.text)
-                        .child(name),
-                )
+                .child(div().min_w_0().truncate().font_family(t.mono_font.clone()).text_size(px(12.5)).text_color(t.text).child(name))
                 .child(div().flex_1())
                 .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(detail))
                 .into_any_element(),
@@ -1532,12 +1410,19 @@ impl HoverCard {
         if file.is_none() {
             return;
         }
-        let open = footer_button("hover-open", Some(IconName::ExternalLink), "Open file", Some(concat!(crate::actions::secondary_name!(), "+Click").into()), false, t)
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                cx.stop_propagation();
-                this.open_include(false, window, cx);
-            }))
-            .into_any_element();
+        let open = footer_button(
+            "hover-open",
+            Some(IconName::ExternalLink),
+            "Open file",
+            Some(concat!(crate::actions::secondary_name!(), "+Click").into()),
+            false,
+            t,
+        )
+        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            this.open_include(false, window, cx);
+        }))
+        .into_any_element();
         let beside = footer_button("hover-open-beside", Some(IconName::SquareSplitHorizontal), "Open beside", None, false, t)
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 cx.stop_propagation();
@@ -1560,14 +1445,7 @@ impl HoverCard {
     fn render_value(&self, debug: &DebugValue, t: &Tokens, cx: &mut Context<Self>) -> Stateful<Div> {
         let mono = t.mono_font.clone();
         let link = |id: &'static str, label: &'static str| {
-            div()
-                .id(id)
-                .flex_none()
-                .cursor_pointer()
-                .text_size(px(12.))
-                .line_height(px(15.))
-                .text_color(t.blue)
-                .child(label)
+            div().id(id).flex_none().cursor_pointer().text_size(px(12.)).line_height(px(15.)).text_color(t.blue).child(label)
         };
         v_flex()
             .id("hover-card")
@@ -1598,15 +1476,7 @@ impl HoverCard {
                             .child(debug.name.clone()),
                     )
                     .when_some(debug.type_.clone(), |this, ty| {
-                        this.child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(11.5))
-                                .line_height(px(14.))
-                                .text_color(t.text_muted)
-                                .child(ty),
-                        )
+                        this.child(div().min_w_0().truncate().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(ty))
                     })
                     .child(div().flex_1())
                     .child(
@@ -1621,8 +1491,8 @@ impl HoverCard {
                     ),
             )
             .when(!debug.children.is_empty(), |this| {
-                this.child(v_flex().w_full().gap(px(3.)).pt(px(2.)).pb(px(2.)).pl(px(14.)).children(
-                    debug.children.iter().map(|(name, value)| {
+                this.child(v_flex().w_full().gap(px(3.)).pt(px(2.)).pb(px(2.)).pl(px(14.)).children(debug.children.iter().map(
+                    |(name, value)| {
                         h_flex()
                             .w_full()
                             .gap(px(6.))
@@ -1631,8 +1501,8 @@ impl HoverCard {
                             .line_height(px(16.))
                             .child(div().flex_none().text_color(t.syntax.keyword).child(name.clone()))
                             .child(div().min_w_0().truncate().text_color(t.text).child(value.clone()))
-                    }),
-                ))
+                    },
+                )))
             })
             .child(
                 h_flex()
@@ -1721,19 +1591,8 @@ impl Render for HoverCard {
         } else {
             INSET
         });
-        let chip = !value
-            && self.problem.is_none()
-            && matches!(&self.host, Host::Editor(editor) if !editor.read(cx).hover_highlight());
-        CardAnchor {
-            anchor,
-            inset,
-            value,
-            chip,
-            close,
-            on_symbol: self.on_symbol.clone(),
-            card: Some(card),
-        }
-        .into_any_element()
+        let chip = !value && self.problem.is_none() && matches!(&self.host, Host::Editor(editor) if !editor.read(cx).hover_highlight());
+        CardAnchor { anchor, inset, value, chip, close, on_symbol: self.on_symbol.clone(), card: Some(card) }.into_any_element()
     }
 }
 
@@ -1754,10 +1613,7 @@ fn include_file(shown: &Shown) -> Option<PathBuf> {
 
 /// "header", "source" or "module", by extension.
 fn file_kind(path: &Path) -> &'static str {
-    let extension = path
-        .extension()
-        .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
+    let extension = path.extension().map(|extension| extension.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     match extension.as_str() {
         // The standard library's headers have no extension.
         "" | "h" | "hh" | "hpp" | "hxx" | "h++" | "inc" | "inl" | "ipp" | "tpp" => "header",
@@ -1784,9 +1640,7 @@ fn symbol_role(symbol: &str) -> NameRole {
     let second = chars.next().unwrap_or_default();
     if leaf.ends_with("()") {
         NameRole::Function
-    } else if (first == 'k' && second.is_uppercase())
-        || (leaf.chars().any(char::is_alphabetic) && !leaf.chars().any(char::is_lowercase))
-    {
+    } else if (first == 'k' && second.is_uppercase()) || (leaf.chars().any(char::is_alphabetic) && !leaf.chars().any(char::is_lowercase)) {
         NameRole::Constant
     } else if first.is_uppercase() {
         NameRole::Type
@@ -1808,14 +1662,7 @@ fn role_color(role: NameRole, theme: &HighlightTheme, t: &Tokens) -> Hsla {
 
 /// A footer action ("Go to definition F12"): its label, and its key or
 /// count in faint mono; `ai` in purple with its sparkles.
-fn footer_button(
-    id: &'static str,
-    icon: Option<IconName>,
-    label: &str,
-    key: Option<SharedString>,
-    ai: bool,
-    t: &Tokens,
-) -> Stateful<Div> {
+fn footer_button(id: &'static str, icon: Option<IconName>, label: &str, key: Option<SharedString>, ai: bool, t: &Tokens) -> Stateful<Div> {
     let fg = if ai { t.purple } else { t.text_secondary };
     let hovered = if ai { t.purple } else { t.text };
     h_flex()
@@ -1831,14 +1678,7 @@ fn footer_button(
         .when_some(icon, |this, icon| this.child(Icon::new(icon).flex_none().size(px(13.)).text_color(fg)))
         .child(div().min_w_0().truncate().child(SharedString::from(label.to_owned())))
         .when_some(key, |this, key| {
-            this.child(
-                div()
-                    .flex_none()
-                    .font_family(t.mono_font.clone())
-                    .text_size(px(10.5))
-                    .text_color(t.text_faint)
-                    .child(key),
-            )
+            this.child(div().flex_none().font_family(t.mono_font.clone()).text_size(px(10.5)).text_color(t.text_faint).child(key))
         })
 }
 
@@ -1878,10 +1718,7 @@ fn code_lines(lines: &[CodeLine], t: &Tokens) -> Div {
         .line_height(px(16.))
         .text_color(t.code_text)
         .children(lines.iter().take(MAX_CODE_LINES).map(|(text, highlights)| {
-            div()
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .child(StyledText::new(text.clone()).with_highlights(highlights.clone()))
+            div().whitespace_nowrap().overflow_hidden().child(StyledText::new(text.clone()).with_highlights(highlights.clone()))
         }))
         .when(more, |this| this.child(div().text_color(t.text_muted).child("…")))
 }
@@ -1950,10 +1787,7 @@ fn problem_said(entry: &DiagnosticEntry) -> String {
 /// The darker inset the signature and values sit in.
 fn well(t: &Tokens) -> Div {
     // The design's inset is twice the agent cards' well.
-    let inset = Hsla {
-        a: (t.well_bg.a * 2.).min(1.),
-        ..t.well_bg
-    };
+    let inset = Hsla { a: (t.well_bg.a * 2.).min(1.), ..t.well_bg };
     div().mx(px(8.)).rounded(px(8.)).bg(inset)
 }
 
@@ -1970,10 +1804,7 @@ fn code_well(lines: &[CodeLine], t: &Tokens) -> Div {
         .line_height(px(18.))
         .text_color(t.text)
         .children(lines.iter().take(MAX_CODE_LINES).map(|(text, highlights)| {
-            div()
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .child(StyledText::new(text.clone()).with_highlights(highlights.clone()))
+            div().whitespace_nowrap().overflow_hidden().child(StyledText::new(text.clone()).with_highlights(highlights.clone()))
         }))
         .when(more, |this| this.child(div().text_color(t.text_muted).child("…")))
 }
@@ -2009,19 +1840,10 @@ fn value_well(
                 .child(value),
         )
         .when_some(hex, |this, hex| {
-            this.child(
-                div()
-                    .flex_none()
-                    .font_family(t.mono_font.clone())
-                    .text_size(px(12.))
-                    .text_color(t.line_number)
-                    .child(hex),
-            )
+            this.child(div().flex_none().font_family(t.mono_font.clone()).text_size(px(12.)).text_color(t.line_number).child(hex))
         })
         .child(div().flex_1())
-        .when_some(source, |this, source| {
-            this.child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(source))
-        })
+        .when_some(source, |this, source| this.child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(source)))
 }
 
 /// A documentation paragraph: secondary text with inline code in mono.
@@ -2148,22 +1970,12 @@ impl Element for CardAnchor {
             Anchor::Placed(bounds) => Some(*bounds),
         };
         let (Some(trigger), Some(card)) = (trigger, self.card.take()) else {
-            return (
-                layout_id,
-                AnchorLayout {
-                    bounds: Bounds::default(),
-                    trigger: Bounds::default(),
-                    word: None,
-                    card: None,
-                },
-            );
+            return (layout_id, AnchorLayout { bounds: Bounds::default(), trigger: Bounds::default(), word: None, card: None });
         };
         let mut card = deferred(card).with_priority(PRIORITY).into_any_element();
         let size = card.layout_as_root(AvailableSpace::min_size(), window, cx);
         let viewport = window.viewport_size();
-        let x = (trigger.left() - self.inset)
-            .min(viewport.width - size.width - px(EDGE))
-            .max(px(EDGE));
+        let x = (trigger.left() - self.inset).min(viewport.width - size.width - px(EDGE)).max(px(EDGE));
         let below = trigger.bottom() + px(GAP);
         let room_below = viewport.height - px(EDGE) - below;
         let room_above = trigger.top() - px(GAP) - px(EDGE);
@@ -2181,15 +1993,7 @@ impl Element for CardAnchor {
             None if size.height <= room_below || room_below >= room_above => below,
             None => (trigger.top() - px(GAP) - size.height).max(px(EDGE)),
         };
-        (
-            layout_id,
-            AnchorLayout {
-                bounds: Bounds::new(point(x, y), size),
-                trigger,
-                word,
-                card: Some(card),
-            },
-        )
+        (layout_id, AnchorLayout { bounds: Bounds::new(point(x, y), size), trigger, word, card: Some(card) })
     }
 
     fn prepaint(
@@ -2242,10 +2046,7 @@ impl Element for CardAnchor {
         });
         let close = self.close.clone();
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-            let scrolled = gate::Pointer::Scrolled {
-                at: event.position,
-                by: event.delta.pixel_delta(window.line_height()),
-            };
+            let scrolled = gate::Pointer::Scrolled { at: event.position, by: event.delta.pixel_delta(window.line_height()) };
             if phase.bubble() && gate::pointer_closes(scrolled, trigger, bounds) {
                 close(cx);
             }
@@ -2314,9 +2115,7 @@ mod tests {
             range: 7..11,
             diagnostic: Diagnostic::new(range, "Unknown type name 'BOOL'").with_severity(DiagnosticSeverity::Error),
         };
-        window
-            .update(cx, |editor, _, cx| editor.present_diagnostic(problem, cx))
-            .expect("the window is open");
+        window.update(cx, |editor, _, cx| editor.present_diagnostic(problem, cx)).expect("the window is open");
     }
 
     /// Whether the editor still holds something under the pointer.
@@ -2353,9 +2152,7 @@ mod tests {
     }
 
     fn enter(kind: floating::Kind, window: WindowHandle<EditorState>, cx: &mut App) -> floating::Afloat {
-        window
-            .update(cx, |_, window, cx| floating::enter(kind, window, cx))
-            .expect("the window is open")
+        window.update(cx, |_, window, cx| floating::enter(kind, window, cx)).expect("the window is open")
     }
 
     #[test]
@@ -2413,11 +2210,7 @@ mod tests {
             let pane = |(editor, card): &(Entity<EditorState>, Entity<HoverCard>)| {
                 div().w_1_2().h_full().child(Editor::new(editor).h_full()).child(card.clone())
             };
-            div()
-                .size_full()
-                .flex()
-                .when(self.left_in_front, |panes| panes.child(pane(&self.left)))
-                .child(pane(&self.right))
+            div().size_full().flex().when(self.left_in_front, |panes| panes.child(pane(&self.left))).child(pane(&self.right))
         }
     }
 
@@ -2611,13 +2404,7 @@ mod tests {
 
     /// `BOOL`'s value as the paused debugger gave it.
     fn value_of_bool() -> DebugValue {
-        DebugValue {
-            range: 7..11,
-            name: "BOOL".into(),
-            value: "1".into(),
-            type_: Some("int".into()),
-            children: Vec::new(),
-        }
+        DebugValue { range: 7..11, name: "BOOL".into(), value: "1".into(), type_: Some("int".into()), children: Vec::new() }
     }
 
     #[test]
@@ -2628,9 +2415,7 @@ mod tests {
             cx.bind_keys([KeyBinding::new("f10", debugger::StepOver, None), KeyBinding::new("f11", debugger::StepInto, None)]);
         });
         let hover = |cx: &mut App| {
-            window
-                .update(cx, |editor, _, cx| editor.present_hover(7..11, hover_of_bool(), cx))
-                .expect("the window is open");
+            window.update(cx, |editor, _, cx| editor.present_hover(7..11, hover_of_bool(), cx)).expect("the window is open");
         };
         // The paused debugger answered: the card shows the value.
         let watch = |cx: &mut App| {
@@ -2683,9 +2468,7 @@ mod tests {
             // A session is live and paused, as the card hears of it, and
             // the pointer is on a type: the debugger has no value for it.
             cx.update(|cx| {
-                window
-                    .update(cx, |editor, _, cx| editor.present_hover(7..11, hover_of_bool(), cx))
-                    .expect("the window is open");
+                window.update(cx, |editor, _, cx| editor.present_hover(7..11, hover_of_bool(), cx)).expect("the window is open");
             });
             cx.run_until_parked();
             cx.update(|cx| card.update(cx, |card, _| card.debug_key = Some((true, Some(1)))));

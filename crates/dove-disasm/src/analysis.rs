@@ -59,12 +59,7 @@ pub fn analyze(listing: &Listing, lp: usize, mca_path: Option<&Path>, cancel: &C
             }
         }
     }
-    Analysis {
-        facts,
-        mca: report,
-        cpu: cpu_label,
-        iterations: ITERATIONS,
-    }
+    Analysis { facts, mca: report, cpu: cpu_label, iterations: ITERATIONS }
 }
 
 /// A value carried around the loop: the instructions that compute the
@@ -144,14 +139,8 @@ impl Facts {
 /// says whether the instruction after `insns[i]` in memory is in the loop
 /// (so a branch's not-taken side stays in it).
 pub fn facts(arch: Arch, insns: &[&Insn], falls_inside: &[bool]) -> Facts {
-    let flows: Vec<Flow> = insns
-        .iter()
-        .map(|insn| isa::flow(arch, &insn.mnemonic, &insn.operands))
-        .collect();
-    let accesses: Vec<isa::Access> = insns
-        .iter()
-        .map(|insn| isa::access(arch, &insn.mnemonic, &insn.operands))
-        .collect();
+    let flows: Vec<Flow> = insns.iter().map(|insn| isa::flow(arch, &insn.mnemonic, &insn.operands)).collect();
+    let accesses: Vec<isa::Access> = insns.iter().map(|insn| isa::access(arch, &insn.mnemonic, &insn.operands)).collect();
     let mut facts = Facts {
         instructions: insns.len(),
         branches: flows.iter().filter(|flow| matches!(flow, Flow::Jump | Flow::Branch)).count(),
@@ -178,13 +167,11 @@ pub fn facts(arch: Arch, insns: &[&Insn], falls_inside: &[bool]) -> Facts {
     let inside = |addr: u64| insns.iter().any(|insn| insn.addr == addr);
     let falls = |ix: usize| falls_inside.get(ix).copied().unwrap_or(false);
     // The exit test: the last conditional branch with one side leaving.
-    let exit = (0..insns.len()).rev().find(|&ix| {
-        flows[ix] == Flow::Branch && insns[ix].target.is_some_and(|target| inside(target) != falls(ix))
-    });
+    let exit =
+        (0..insns.len()).rev().find(|&ix| flows[ix] == Flow::Branch && insns[ix].target.is_some_and(|target| inside(target) != falls(ix)));
     // Control flow inside the body: a conditional branch both of whose
     // sides stay in the loop (an `if`).
-    facts.inner_branch = (0..insns.len())
-        .find(|&ix| flows[ix] == Flow::Branch && insns[ix].target.is_some_and(inside) && falls(ix));
+    facts.inner_branch = (0..insns.len()).find(|&ix| flows[ix] == Flow::Branch && insns[ix].target.is_some_and(inside) && falls(ix));
     facts.chains = chains(arch, insns, &accesses);
     facts.trip = exit.and_then(|exit| trip(arch, insns, exit));
     facts
@@ -207,10 +194,8 @@ fn chains(arch: Arch, insns: &[&Insn], accesses: &[isa::Access]) -> Vec<Chain> {
             continue;
         }
         let first_write = accesses.iter().position(|access| access.writes.contains(&family));
-        let read_before_write = accesses
-            .iter()
-            .enumerate()
-            .any(|(ix, access)| access.reads.contains(&family) && first_write.is_none_or(|write| ix <= write));
+        let read_before_write =
+            accesses.iter().enumerate().any(|(ix, access)| access.reads.contains(&family) && first_write.is_none_or(|write| ix <= write));
         if !read_before_write {
             continue;
         }
@@ -266,9 +251,7 @@ fn trip(arch: Arch, insns: &[&Insn], latch: usize) -> Option<Trip> {
             let ops = isa::split_operands(&insn.operands);
             let m = insn.mnemonic.as_str();
             let dest = ops.first()?;
-            let same = |op: &str| {
-                isa::register_family(arch, op.split('.').next().unwrap_or(op)).as_deref() == Some(family.as_str())
-            };
+            let same = |op: &str| isa::register_family(arch, op.split('.').next().unwrap_or(op)).as_deref() == Some(family.as_str());
             if !same(dest) {
                 return None;
             }
@@ -299,10 +282,7 @@ fn trip(arch: Arch, insns: &[&Insn], latch: usize) -> Option<Trip> {
     // Otherwise the last flag setter before the latch.
     let setter = insns[..latch].iter().rev().find(|insn| {
         let base = insn.mnemonic.as_str();
-        matches!(
-            base,
-            "cmp" | "test" | "subs" | "adds" | "dec" | "inc" | "sub" | "add" | "cmn" | "tst"
-        )
+        matches!(base, "cmp" | "test" | "subs" | "adds" | "dec" | "inc" | "sub" | "add" | "cmn" | "tst")
     })?;
     let ops = isa::split_operands(&setter.operands);
     match setter.mnemonic.as_str() {
@@ -384,11 +364,7 @@ impl Analysis {
             let mut text = parts.join(" → ");
             text.push_str(" → ");
             text.push_str(names[0]);
-            return Bottleneck::Dependency {
-                chain: text,
-                register: chain.register.clone(),
-                cycles: latency,
-            };
+            return Bottleneck::Dependency { chain: text, register: chain.register.clone(), cycles: latency };
         }
         if report.resource_pressure > 5. && report.resource_pressure >= report.data_dependencies {
             let busiest = report
@@ -431,10 +407,7 @@ pub fn register_form(arch: Arch, insn: &Insn) -> String {
     } else {
         "r11b"
     };
-    let replaced: Vec<String> = ops
-        .iter()
-        .map(|op| if op.contains('[') { scratch.to_owned() } else { (*op).to_owned() })
-        .collect();
+    let replaced: Vec<String> = ops.iter().map(|op| if op.contains('[') { scratch.to_owned() } else { (*op).to_owned() }).collect();
     format!("{} {}", insn.mnemonic, replaced.join(", "))
 }
 
@@ -462,10 +435,7 @@ pub fn insight(
             Some(condition) => format!("the branch on {condition}"),
             None => "the branch inside the loop".to_owned(),
         };
-        return Some((
-            format!("One {op} per element: {branch} keeps the loop scalar."),
-            InsightKind::BranchKeepsScalar,
-        ));
+        return Some((format!("One {op} per element: {branch} keeps the loop scalar."), InsightKind::BranchKeepsScalar));
     }
     if let Some(chain) = facts.critical_chain()
         && chain.insns.contains(&ix)
@@ -486,10 +456,7 @@ pub fn insight(
     {
         let lanes = simd.bits / element;
         let kind = if simd.float { "float" } else { "integer" };
-        return Some((
-            format!("{lanes} × {element}-bit {kind} lanes per instruction ({}-bit vectors).", simd.bits),
-            InsightKind::Vector,
-        ));
+        return Some((format!("{lanes} × {element}-bit {kind} lanes per instruction ({}-bit vectors).", simd.bits), InsightKind::Vector));
     }
     if let Some(simd) = simd
         && !simd.packed
@@ -573,14 +540,7 @@ mod tests {
     use super::*;
 
     fn insn(addr: u64, mnemonic: &str, operands: &str, target: Option<u64>) -> Insn {
-        Insn {
-            addr,
-            mnemonic: mnemonic.into(),
-            operands: operands.into(),
-            target,
-            comment: None,
-            source: None,
-        }
+        Insn { addr, mnemonic: mnemonic.into(), operands: operands.into(), target, comment: None, source: None }
     }
 
     fn frame_loop() -> Vec<Insn> {
@@ -611,14 +571,7 @@ mod tests {
         assert_eq!(registers, ["xmm0", "rax"]);
         assert_eq!(facts.chains[0].insns, [2]);
         let trip = facts.trip.clone().unwrap();
-        assert_eq!(
-            trip,
-            Trip {
-                counter: "rax".into(),
-                step: 8,
-                bound: Some("rsi".into())
-            }
-        );
+        assert_eq!(trip, Trip { counter: "rax".into(), step: 8, bound: Some("rsi".into()) });
         assert_eq!(trip.describe(), "rax += 8 until rsi · ≈ rsi/8 trips");
     }
 
@@ -642,14 +595,7 @@ mod tests {
             cpu: Some("Zen 4".into()),
             iterations: 100,
         };
-        assert_eq!(
-            analysis.bottleneck(),
-            Bottleneck::Dependency {
-                chain: "vaddss → vaddss".into(),
-                register: "xmm0".into(),
-                cycles: 3
-            }
-        );
+        assert_eq!(analysis.bottleneck(), Bottleneck::Dependency { chain: "vaddss → vaddss".into(), register: "xmm0".into(), cycles: 3 });
         let (text, kind) = insight(Arch::X86_64, &analysis, &refs, 2, Some("p.alive")).unwrap();
         assert_eq!(text, "One add per element: the branch on p.alive keeps the loop scalar.");
         assert_eq!(kind, InsightKind::BranchKeepsScalar);
@@ -657,10 +603,12 @@ mod tests {
 
     #[test]
     fn counts_down_loops() {
-        let body = [insn(0x0, "ldr", "s1, [x0], #4", None),
+        let body = [
+            insn(0x0, "ldr", "s1, [x0], #4", None),
             insn(0x4, "fadd", "s0, s0, s1", None),
             insn(0x8, "subs", "x1, x1, #1", None),
-            insn(0xc, "b.ne", "", Some(0x0))];
+            insn(0xc, "b.ne", "", Some(0x0)),
+        ];
         let refs: Vec<&Insn> = body.iter().collect();
         let facts = facts(Arch::Aarch64, &refs, &[true, true, true, false]);
         assert_eq!(facts.inner_branch, None);

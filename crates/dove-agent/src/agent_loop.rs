@@ -20,29 +20,28 @@ use std::{
 };
 
 use dove_agent_model::{
-    Attachment, Command, CompactionEvent, ContextBreakdown, Deferred, Diff, EffortInfo, Event, FlowChoice, FlowEvent, ImageSource,
-    Item, ItemId, ModelInfo, NodeState, NoticeLevel, PlanEntry, PlanStatus, RunOutcome, StartOptions, Status, ToolCall, ToolCard, ToolKind,
+    Attachment, Command, CompactionEvent, ContextBreakdown, Deferred, Diff, EffortInfo, Event, FlowChoice, FlowEvent, ImageSource, Item,
+    ItemId, ModelInfo, NodeState, NoticeLevel, PlanEntry, PlanStatus, RunOutcome, StartOptions, Status, ToolCall, ToolCard, ToolKind,
     ToolStatus, TriggerPayload, Usage as UiUsage, gateway_call, is_internal_url, str_arg, tool_kind, tool_title,
 };
 use dove_llm::{
-    AbortSignal, AssistantMessage, CacheRetention, Content, Context, Effort, ErrorClass, Json, Message,
-    Model, Providers, ResolvedAuth, StopReason, StreamEvent, StreamOptions, ToolResultMessage, ToolSpec, Usage,
-    UserMessage,
+    AbortSignal, AssistantMessage, CacheRetention, Content, Context, Effort, ErrorClass, Json, Message, Model, Providers, ResolvedAuth,
+    StopReason, StreamEvent, StreamOptions, ToolResultMessage, ToolSpec, Usage, UserMessage,
     catalog::roles::ROLES,
     classify_error,
     http::{MAX_DELAY_MS, retry_after_hint},
     price,
 };
 
-pub(crate) mod auto_effort;
 mod arguments;
+pub(crate) mod auto_effort;
 mod batching;
 mod drift;
 mod guarding;
-pub(crate) mod pausing;
 mod learning;
 mod live_edit;
 mod paths;
+pub(crate) mod pausing;
 pub(crate) mod resuming;
 mod settled;
 mod stalling;
@@ -50,12 +49,12 @@ mod waiting;
 
 use crate::flow::{EntryOutcome, EntryWait, Payload, RunCx};
 use crate::guards::{engine::Guards, matcher::StreamScan};
-use guarding::{Guarded, RanCall};
-use live_edit::LiveEdit;
-use paths::PathScan;
 use crate::{
     approval::{ALLOW_ONCE, ApprovalMode, ApprovalPolicy, Decision, REJECT_ONCE, approval_request},
-    flow::{FlowRun, McpAllow, NodePath, RunMode, budget::{TaskBudget, usd}},
+    flow::{
+        FlowRun, McpAllow, NodePath, RunMode,
+        budget::{TaskBudget, usd},
+    },
     mcp::{McpChange, McpStatus, deferred::McpSnapshot},
     prompt::{PromptInputs, agent_prompt, build_system_prompt},
     roles::Routing,
@@ -63,9 +62,9 @@ use crate::{
     session::{
         Entry, EntryBody, SessionContext, SessionId, SessionInfo, SessionStore,
         compaction::{
-            COMPACTION_IN_PLACE_PROMPT, CompactionPlan, CompactionSettings, NOTES_TOKENS, abandoned_edits,
-            assemble_summary, carry_cost, compaction_trigger, condensed_tokens, estimate_tokens, in_place_notes,
-            needs_compaction, pays_to_compact, plan_compaction, summary_max_tokens, summary_requests,
+            COMPACTION_IN_PLACE_PROMPT, CompactionPlan, CompactionSettings, NOTES_TOKENS, abandoned_edits, assemble_summary, carry_cost,
+            compaction_trigger, condensed_tokens, estimate_tokens, in_place_notes, needs_compaction, pays_to_compact, plan_compaction,
+            summary_max_tokens, summary_requests,
         },
         context::{TURN_END, TURN_START, build_context, interrupted_turn},
         owner,
@@ -79,16 +78,21 @@ use crate::{
         registry::{Desk, Registry, Spawner, default_name, role_text, yield_reminder},
     },
     tools::{
-        AskAnswer, AskQuestion, Concurrency, EditStore, Hosted, PlanItem, PlanState, Scratch, ShownImage, Tier, Tool, ToolTier,
-        ToolCx, ToolOutput, ToolUi, Turn, Yielded, image::load_image, message::flock_tools,
-        task::{TaskStream, early_item, format_duration},
-        plan::{self, PlanTool},
+        AskAnswer, AskQuestion, Concurrency, EditStore, Hosted, PlanItem, PlanState, Scratch, ShownImage, Tier, Tool, ToolCx, ToolOutput,
+        ToolTier, ToolUi, Turn, Yielded, edit,
         gateway::{self, Gateway},
-        edit, yield_,
+        image::load_image,
+        message::flock_tools,
+        plan::{self, PlanTool},
+        task::{TaskStream, early_item, format_duration},
         web::{self, WebTool},
+        yield_,
     },
     warm_gate::head_key,
 };
+use guarding::{Guarded, RanCall};
+use live_edit::LiveEdit;
+use paths::PathScan;
 
 /// How often a subagent checks its parent's abort signal while waiting.
 const ABORT_POLL: Duration = Duration::from_millis(100);
@@ -114,12 +118,27 @@ pub(crate) enum Inbox {
     Ui(Command),
     /// From the stream thread of request `n`.
     Stream(u64, StreamEvent),
-    ToolProgress { batch: u64, index: usize, text: String },
+    ToolProgress {
+        batch: u64,
+        index: usize,
+        text: String,
+    },
     /// What a running call found so far, for its card.
-    ToolCard { batch: u64, index: usize, card: ToolCard },
-    ToolDone { batch: u64, index: usize, output: ToolOutput },
+    ToolCard {
+        batch: u64,
+        index: usize,
+        card: ToolCard,
+    },
+    ToolDone {
+        batch: u64,
+        index: usize,
+        output: ToolOutput,
+    },
     /// `ask` blocks its tool thread on `reply`.
-    Ask { questions: Vec<AskQuestion>, reply: mpsc::Sender<Option<Vec<AskAnswer>>> },
+    Ask {
+        questions: Vec<AskQuestion>,
+        reply: mpsc::Sender<Option<Vec<AskAnswer>>>,
+    },
     /// A generated session title.
     Title(String),
     Mcp(McpChange),
@@ -129,7 +148,10 @@ pub(crate) enum Inbox {
     Refreshed(Box<AssistantMessage>),
     /// A guard drafted from the user's correction (or not), and what the
     /// light model's replies cost.
-    Learned { suggestion: Option<Box<dove_agent_model::GuardSuggestion>>, replies: Vec<AssistantMessage> },
+    Learned {
+        suggestion: Option<Box<dove_agent_model::GuardSuggestion>>,
+        replies: Vec<AssistantMessage>,
+    },
     /// The prompt kept for a quiet conversation has had its refreshes
     /// (made up by [`Agent::next`], never sent).
     Lapsing,
@@ -304,11 +326,24 @@ impl ToolUi for HeadlessUi {
 
 /// One streamed content block.
 enum Block {
-    Text { item: ItemId, text: String },
-    Thinking { item: ItemId, text: String },
+    Text {
+        item: ItemId,
+        text: String,
+    },
+    Thinking {
+        item: ItemId,
+        text: String,
+    },
     /// `paths`: an edit's, following the files it names as they stream;
     /// `live`: an `edit`'s, reading its change as it streams.
-    Tool { item: ItemId, id: String, name: String, json: String, paths: Option<PathScan>, live: Option<LiveEdit> },
+    Tool {
+        item: ItemId,
+        id: String,
+        name: String,
+        json: String,
+        paths: Option<PathScan>,
+        live: Option<LiveEdit>,
+    },
 }
 
 enum Streamed {
@@ -444,7 +479,7 @@ impl Batch {
                     self.exclusive
                         || self.running > self.writing.len()
                         || self.writing.iter().any(|(_, running)| Concurrency::overlaps(running, paths))
-                },
+                }
             }
     }
 }
@@ -1032,7 +1067,7 @@ impl Agent {
             match message {
                 Inbox::Ui(command) => self.idle_command(command),
                 // A conductor runs no model: mail to it wakes nothing.
-                Inbox::Flock if self.shared.flow().mode == RunMode::Conductor => {},
+                Inbox::Flock if self.shared.flow().mode == RunMode::Conductor => {}
                 Inbox::Flock => self.flock_wake(),
                 Inbox::Lapsing => self.lapse(),
                 Inbox::Flow => self.flow_wake(),
@@ -1102,7 +1137,7 @@ impl Agent {
                             });
                         }
                     }
-                },
+                }
                 Err(error) => self.notice(NoticeLevel::Error, format!("Can't read the session: {error:#}")),
             }
             // The run's agents as the bus kept them (a running one is
@@ -1121,12 +1156,12 @@ impl Agent {
                 Some(_) if flow.mode == RunMode::Conductor => {
                     self.let_go();
                     self.notice(NoticeLevel::Warning, resuming::notice_unresumable(&flow.flow.name));
-                },
+                }
                 Some(found) => {
                     self.notice(NoticeLevel::Warning, resuming::notice(&found, &cut_turn.unwrap_or_default()));
                     self.interrupted = Some(found);
-                },
-                None => {},
+                }
+                None => {}
             }
             if let Some(title) = info.title {
                 (self.emit)(Event::Title(title));
@@ -1144,7 +1179,7 @@ impl Agent {
             Message::Assistant(sent) if self.last_compaction.is_none_or(|at| sent.timestamp > at) => {
                 let prompt = sent.usage.input + sent.usage.cache_read + sent.usage.cache_write;
                 (prompt > 0).then(|| (format!("{}/{}", sent.provider, sent.model).into(), context.effort, prompt))
-            },
+            }
             _ => None,
         });
         let resumed = self.log.session().is_some();
@@ -1179,9 +1214,9 @@ impl Agent {
             .and_then(|selector| self.shared.resolve_model(selector))
             .or_else(|| self.entry_model())
             .or_else(|| self.shared.lead_model());
-        let chosen = chosen.or(fallback).or_else(|| {
-            self.shared.catalog.available(&*self.shared.creds).into_iter().next().map(|model| (model, None))
-        });
+        let chosen = chosen
+            .or(fallback)
+            .or_else(|| self.shared.catalog.available(&*self.shared.creds).into_iter().next().map(|model| (model, None)));
         match chosen {
             Some((model, suffix)) => {
                 if let Some(level) = suffix {
@@ -1195,7 +1230,7 @@ impl Agent {
                     other => clamp_effort(&model, other.level()),
                 };
                 self.model = Some(model);
-            },
+            }
             None => self.notice(NoticeLevel::Error, "No model is available: sign in or add an API key.".into()),
         }
     }
@@ -1210,7 +1245,7 @@ impl Agent {
             Err(error) => {
                 log::warn!("can't read the session's approval mode: {error:#}");
                 None
-            },
+            }
         };
         if kept.is_some() {
             self.policy.set_session_mode(kept);
@@ -1244,9 +1279,7 @@ impl Agent {
         let results: HashMap<&str, &ToolResultMessage> = branch
             .iter()
             .filter_map(|entry| match &entry.body {
-                EntryBody::Message { message: Message::ToolResult(result) } => {
-                    Some((result.tool_call_id.as_str(), result))
-                },
+                EntryBody::Message { message: Message::ToolResult(result) } => Some((result.tool_call_id.as_str(), result)),
                 _ => None,
             })
             .collect();
@@ -1260,7 +1293,7 @@ impl Agent {
                     times.push((id.clone(), entry.created_at));
                     let (text, attachments) = split_user_content(&user.content);
                     (self.emit)(Event::ItemAdded(Item::User { id, text, attachments }));
-                },
+                }
                 EntryBody::Message { message: Message::Assistant(message) } => {
                     self.usage_add(&message.usage);
                     for content in &message.content {
@@ -1269,31 +1302,30 @@ impl Agent {
                                 let id = self.item_id("a");
                                 times.push((id.clone(), entry.created_at));
                                 (self.emit)(Event::ItemAdded(Item::Assistant { id, text: text.clone() }));
-                            },
+                            }
                             Content::Thinking { thinking, .. } if !thinking.is_empty() => {
                                 let id = self.item_id("t");
                                 times.push((id.clone(), entry.created_at));
                                 (self.emit)(Event::ItemAdded(Item::Thinking { id, text: thinking.clone() }));
-                            },
+                            }
                             Content::ToolCall { id, name, arguments, .. } => {
                                 self.call_ids.insert(id.clone());
                                 let mut item = self.tool_item(name, arguments);
                                 match results.get(id.as_str()) {
                                     Some(result) => {
-                                        item.status =
-                                            if result.is_error { ToolStatus::Failed } else { ToolStatus::Done };
+                                        item.status = if result.is_error { ToolStatus::Failed } else { ToolStatus::Done };
                                         item.output = tail(text_of(&result.content));
-                                    },
+                                    }
                                     None => item.status = ToolStatus::Failed,
                                 }
                                 item.card = card_of(&cards, id, name, arguments).or(item.card.take());
                                 times.push((item.id.clone(), entry.created_at));
                                 (self.emit)(Event::ItemAdded(Item::Tool(item)));
-                            },
-                            _ => {},
+                            }
+                            _ => {}
                         }
                     }
-                },
+                }
                 EntryBody::Compaction { tokens_before, summary, first_kept_entry_id } => {
                     self.last_compaction = Some(entry.created_at);
                     let kept = branch[..at].iter().position(|e| e.id == *first_kept_entry_id).unwrap_or(at);
@@ -1305,28 +1337,28 @@ impl Agent {
                         })
                         .collect();
                     let kept_turns = kept_messages.iter().filter(|m| matches!(m, Message::User(_))).count();
-                    let after = (summary.len() as u64).div_ceil(4)
-                        + kept_messages.iter().map(|message| estimate_tokens(message)).sum::<u64>();
+                    let after =
+                        (summary.len() as u64).div_ceil(4) + kept_messages.iter().map(|message| estimate_tokens(message)).sum::<u64>();
                     (self.emit)(Event::Compaction(CompactionEvent::Done {
                         before: *tokens_before,
                         after,
                         kept_turns,
                         summary: summary.clone(),
                     }));
-                },
+                }
                 EntryBody::Custom { custom_type, data } if custom_type == NOTICE_ENTRY => {
                     if let Some((level, text)) = saved_notice_of(data) {
                         let id = self.item_id("notice");
                         times.push((id.clone(), entry.created_at));
                         (self.emit)(Event::ItemAdded(Item::Notice { id, level, text }));
                     }
-                },
+                }
                 EntryBody::Custom { custom_type, data } if custom_type == SHOWN_IMAGE_ENTRY => {
                     if let Some(image) = shown_image_from_json(data) {
                         self.show_image(image);
                     }
-                },
-                _ => {},
+                }
+                _ => {}
             }
         }
         if !times.is_empty() {
@@ -1373,7 +1405,7 @@ impl Agent {
                     self.request_title();
                     opening = Opening::Input(next);
                     asked = true;
-                },
+                }
                 None => {
                     self.flush_queues();
                     // A turn dove's closing cut off stays open, for Resume.
@@ -1390,7 +1422,7 @@ impl Agent {
                     self.kept_warm = if self.held.is_some() { kept } else { kept.map(KeptWarm::into_idle) };
                     self.request_title();
                     return;
-                },
+                }
             }
         }
     }
@@ -1413,7 +1445,8 @@ impl Agent {
         }
         let Some(agent) = run.unused_reviewer() else { return };
         let spawner = self.spawner();
-        let (Some(change), Some(spawner)) = (measured.change().filter(|change| policy::reviews_on_its_own(change, self.review_asked)), spawner)
+        let (Some(change), Some(spawner)) =
+            (measured.change().filter(|change| policy::reviews_on_its_own(change, self.review_asked)), spawner)
         else {
             // Said once a run in the chat, quietly; the node keeps why.
             if run.note_unreviewed(policy::not_reviewed(&agent, &measured))
@@ -1539,7 +1572,7 @@ impl Agent {
             Some(trigger) if self.shared.flow().mode == RunMode::Entry => {
                 let asked = UserInput::text(self.log.branch().map(|branch| resuming::asked(&branch)).unwrap_or_default());
                 self.run_flow(trigger, asked, Some(found), None, Vec::new());
-            },
+            }
             _ => self.go_on(found, ""),
         }
     }
@@ -1576,7 +1609,7 @@ impl Agent {
                 run.stop();
                 self.set_status(Status::Idle);
                 self.entry_settled();
-            },
+            }
             _ => self.settle(Status::Done),
         }
     }
@@ -1713,7 +1746,7 @@ impl Agent {
                 if let Some(cut) = &cut {
                     self.carry_cut(&run, cut);
                 }
-            },
+            }
             None => run.start(Spawner::clone(&spawner)),
         }
         loop {
@@ -1728,13 +1761,13 @@ impl Agent {
                                     false => UserInput { text: format!("{}\n\n{inputs}", input.text.trim_end()), ..input },
                                 };
                                 self.prompt(input, true);
-                            },
+                            }
                         }
                         self.bind_run_session(&run);
                         return;
-                    },
+                    }
                     EntryWait::Ended => break,
-                    EntryWait::Pending => {},
+                    EntryWait::Pending => {}
                 }
             }
             if run.settled() {
@@ -1742,13 +1775,13 @@ impl Agent {
             }
             match self.next(None) {
                 Some(Inbox::Ui(command)) => self.conductor_command(command, &run),
-                Some(Inbox::Flow | Inbox::Flock) => {},
+                Some(Inbox::Flow | Inbox::Flock) => {}
                 Some(other) => self.background(other),
                 None => {
                     self.stop_children();
                     run.stop();
                     return;
-                },
+                }
             }
             if self.closed {
                 // Closed on purpose (stopped first): the run is over.
@@ -1798,25 +1831,25 @@ impl Agent {
                             }
                         }
                         self.add_user_input(UserInput { text, attachments });
-                    },
+                    }
                     _ => {
                         (self.emit)(Event::Deferred(Deferred::NextRun { text: text.clone() }));
                         self.follow_ups.push_back(UserInput { text, attachments });
-                    },
+                    }
                 }
-            },
+            }
             // The agents are told first: one that ends as the run stops is
             // stopped, not cut off.
             Command::Cancel => {
                 self.stop_asked = true;
                 self.end_children();
                 run.stop();
-            },
+            }
             Command::Close => {
                 self.closed = true;
                 self.stop_children();
                 run.stop();
-            },
+            }
             command => self.busy_command(command),
         }
     }
@@ -1944,10 +1977,16 @@ impl Agent {
                 }
                 if let Some(outcome) = saved.outcome.as_deref().and_then(crate::flow::run::saved_outcome) {
                     let files = saved.files;
-                    (self.emit)(Event::Flow(FlowEvent::RunFinished { run, outcome, cost_usd: saved.cost_usd, duration_ms: saved.duration_ms, files }));
+                    (self.emit)(Event::Flow(FlowEvent::RunFinished {
+                        run,
+                        outcome,
+                        cost_usd: saved.cost_usd,
+                        duration_ms: saved.duration_ms,
+                        files,
+                    }));
                 }
-            },
-            Ok(None) => {},
+            }
+            Ok(None) => {}
             Err(error) => log::warn!("can't read session {id}'s last flow run: {error:#}"),
         }
     }
@@ -1961,7 +2000,7 @@ impl Agent {
             Err(error) => {
                 log::warn!("can't read session {id}'s last flow run: {error:#}");
                 None
-            },
+            }
         }
     }
 
@@ -2013,9 +2052,7 @@ impl Agent {
 
     fn idle_command(&mut self, command: Command) {
         match command {
-            Command::Prompt { text, attachments } | Command::Steer { text, attachments } => {
-                self.on_prompt(UserInput { text, attachments })
-            },
+            Command::Prompt { text, attachments } | Command::Steer { text, attachments } => self.on_prompt(UserInput { text, attachments }),
             Command::Compact => self.compact_now(true),
             Command::SetModel { model } => self.set_model(&model),
             Command::SetThinking { level } => self.set_thinking(level.as_deref()),
@@ -2023,13 +2060,13 @@ impl Agent {
             Command::SetWake { wake } => {
                 self.set_wake(wake);
                 self.flock_wake();
-            },
+            }
             Command::SetApprovalMode { mode } => self.set_approval_mode(mode.as_deref()),
             command @ (Command::Answer { .. } | Command::Message { .. }) => self.speak(command),
             Command::Close => {
                 self.closed = true;
                 self.stop_children();
-            },
+            }
             // Stops the background agents a finished turn left running.
             Command::Cancel => {
                 self.end_children();
@@ -2038,12 +2075,12 @@ impl Agent {
                 if self.held.is_some() {
                     self.held = Some(Status::Idle);
                 }
-            },
+            }
             Command::Resume => self.resume(),
             Command::StopWorker { name, reason } => self.stop_worker(&name, reason),
             Command::StopCall { agent, item } => {
                 self.shared.stops.stop(agent.as_deref(), &item);
-            },
+            }
             Command::Hold { agent, held } => self.shared.hold.set(agent.as_deref(), held),
             Command::HoldForBudget { held } => self.shared.hold.set_budget(held),
             // A worker's relayed approval, or an answer to a dialog that is gone.
@@ -2051,7 +2088,7 @@ impl Agent {
                 if let Some(desk) = &self.desk {
                     desk.answer(&approval, &option);
                 }
-            },
+            }
             Command::SetFlow { flow } => self.set_flow(flow),
             Command::Fire { trigger, payload } => self.fire(trigger, payload),
             Command::SetRunBudget { run, limit_usd } => self.set_run_budget(&run, limit_usd),
@@ -2060,7 +2097,7 @@ impl Agent {
                 if let Some(desk) = &self.desk {
                     desk.answer_guard(&approval, &answer);
                 }
-            },
+            }
         }
     }
 
@@ -2077,14 +2114,14 @@ impl Agent {
                 self.learner.steer_denied = self.approval.is_some();
                 self.deny_pending();
                 self.steering.push_back(UserInput { text, attachments });
-            },
+            }
             Command::Compact => self.compact_requested = true,
             Command::Cancel => {
                 self.stop_asked = true;
                 self.abort.abort();
                 self.end_children();
                 self.stop_run();
-            },
+            }
             // Nothing is cut off while a turn runs; one waiting out a
             // provider error retries now ("Retry now").
             Command::Resume => self.retry_now = true,
@@ -2092,21 +2129,19 @@ impl Agent {
                 if !self.desk.as_ref().is_some_and(|desk| desk.answer(&approval, &option)) {
                     self.answers.push_back((approval, option));
                 }
-            },
+            }
             Command::SetModel { model } => self.set_model(&model),
             Command::SetThinking { level } => self.set_thinking(level.as_deref()),
             // Stopping already (Retry or Save and resend stop it first):
             // the rewind waits for the turn to be over.
             Command::Rewind { user_index, files_undone } if self.abort.is_aborted() => self.held_rewind = Some((user_index, files_undone)),
-            Command::Rewind { .. } => {
-                self.notice(NoticeLevel::Warning, "Can't rewind while the agent is working; stop it first.".into())
-            },
+            Command::Rewind { .. } => self.notice(NoticeLevel::Warning, "Can't rewind while the agent is working; stop it first.".into()),
             Command::SetWake { wake } => self.set_wake(wake),
             Command::SetApprovalMode { mode } => self.set_approval_mode(mode.as_deref()),
             Command::StopWorker { name, reason } => self.stop_worker(&name, reason),
             Command::StopCall { agent, item } => {
                 self.shared.stops.stop(agent.as_deref(), &item);
-            },
+            }
             Command::Hold { agent, held } => self.shared.hold.set(agent.as_deref(), held),
             Command::HoldForBudget { held } => self.shared.hold.set_budget(held),
             command @ (Command::Answer { .. } | Command::Message { .. }) => self.speak(command),
@@ -2114,17 +2149,15 @@ impl Agent {
                 self.closed = true;
                 self.abort.abort();
                 self.stop_children();
-            },
-            Command::SetFlow { .. } => {
-                self.notice(NoticeLevel::Warning, "Switch Flock flows after this turn.".into())
-            },
+            }
+            Command::SetFlow { .. } => self.notice(NoticeLevel::Warning, "Switch Flock flows after this turn.".into()),
             Command::Fire { trigger, payload } => self.queued_fires.push_back((trigger, payload)),
             Command::SetRunBudget { run, limit_usd } => self.set_run_budget(&run, limit_usd),
             Command::GuardAnswer { approval, answer } => {
                 if !self.desk.as_ref().is_some_and(|desk| desk.answer_guard(&approval, &answer)) {
                     self.guard_answers.push_back((approval, answer));
                 }
-            },
+            }
         }
     }
 
@@ -2156,29 +2189,29 @@ impl Agent {
             Inbox::Mcp(McpChange::Status { server, status: McpStatus::Failed(error) }) => {
                 self.mcp_down.insert(server.clone());
                 self.notice(NoticeLevel::Warning, format!("MCP server `{server}` failed: {error}"))
-            },
+            }
             // Dropped mid-session: said once (each try to reach it again
             // drops it anew) until it answers again.
             Inbox::Mcp(McpChange::Status { server, status: McpStatus::Disconnected(why) }) => {
                 if self.mcp_down.insert(server.clone()) {
                     self.notice(NoticeLevel::Warning, format!("MCP server `{server}` stopped answering: {why}"));
                 }
-            },
+            }
             Inbox::Mcp(McpChange::Status { server, status: McpStatus::Connected }) => {
                 self.mcp_down.remove(&server);
-            },
+            }
             Inbox::Mcp(McpChange::Status { server, status: McpStatus::NeedsSignIn }) => {
                 self.notice(NoticeLevel::Info, format!("{server} needs sign-in — Settings → MCP"))
-            },
+            }
             Inbox::Mcp(McpChange::Status { server, status: McpStatus::NeedsApproval }) => self.notice(
                 NoticeLevel::Info,
                 format!("This project's MCP server `{server}` runs a command on your machine; allow it in Settings → MCP to use it"),
             ),
-            Inbox::Mcp(McpChange::Status { .. }) => {},
+            Inbox::Mcp(McpChange::Status { .. }) => {}
             // `ask` outside a batch (a tool thread that outlived its turn).
             Inbox::Ask { reply, .. } => {
                 let _ = reply.send(None);
-            },
+            }
             // A detached stream or an abandoned tool; Flock mail waits for
             // the next step boundary; a prompt lapses only on the idle loop.
             Inbox::Stream(..)
@@ -2187,7 +2220,7 @@ impl Agent {
             | Inbox::ToolCard { .. }
             | Inbox::Flock
             | Inbox::Lapsing
-            | Inbox::Flow => {},
+            | Inbox::Flow => {}
             // What a refresh of the cached prompt read counts like any
             // request; the next usage report carries it (one sent now would
             // have to guess the context while a tool call is still open).
@@ -2200,7 +2233,7 @@ impl Agent {
                     let settings = self.shared.live_settings().compaction;
                     self.carried += carry_cost(usage, prompt, condensed_tokens(self.fixed_tokens(), &settings), &model);
                 }
-            },
+            }
             Inbox::Learned { suggestion, replies } => self.learned(suggestion, replies),
         }
     }
@@ -2271,7 +2304,7 @@ impl Agent {
             None => {
                 let effort = self.effort.or(self.shared.live_settings().default_thinking.level());
                 self.effort = clamp_effort(&model, effort);
-            },
+            }
         }
         // The prompt kept for the old model is of no use to the next request.
         self.kept_warm = None;
@@ -2294,7 +2327,7 @@ impl Agent {
                 None => {
                     self.notice(NoticeLevel::Warning, format!("Unknown thinking level `{name}`."));
                     return;
-                },
+                }
             },
         };
         let wanted = thinking.level();
@@ -2322,20 +2355,20 @@ impl Agent {
             Thinking::Auto => {
                 let auto = self.auto.get_or_insert_default();
                 self.model.as_ref().and_then(|model| auto.level(model))
-            },
+            }
             fixed => {
                 self.auto = None;
                 match &self.model {
                     Some(model) => clamp_effort(model, fixed.level()),
                     None => fixed.level(),
                 }
-            },
+            }
         };
         if self.log.session().is_some() {
             match (was_auto, self.auto.is_some()) {
                 (false, true) => self.persist(auto_effort::on_entry(self.effort)),
                 (true, false) => self.persist(auto_effort::off_entry()),
-                _ => {},
+                _ => {}
             }
         }
         self.emit_effort();
@@ -2439,9 +2472,10 @@ impl Agent {
         })();
         match result {
             Ok(Some(text)) => {
-                self.last_compaction = self.log.branch().ok().and_then(|branch| {
-                    branch.iter().rev().find(|e| matches!(e.body, EntryBody::Compaction { .. })).map(|e| e.created_at)
-                });
+                self.last_compaction =
+                    self.log.branch().ok().and_then(|branch| {
+                        branch.iter().rev().find(|e| matches!(e.body, EntryBody::Compaction { .. })).map(|e| e.created_at)
+                    });
                 self.cached = None;
                 self.kept_warm = None;
                 // The title came from the first message, which is gone: the
@@ -2456,7 +2490,7 @@ impl Agent {
                     self.let_go();
                     self.set_status(Status::Idle);
                 }
-            },
+            }
             Ok(None) => self.notice(NoticeLevel::Warning, format!("There is no user message {} to rewind to.", user_index + 1)),
             Err(error) => self.notice(NoticeLevel::Warning, format!("Can't rewind: {error:#}")),
         }
@@ -2479,11 +2513,8 @@ impl Agent {
             return;
         };
         self.title_wanted = false;
-        let model = self
-            .shared
-            .resolve_model_for("@titles,@runner", self.model.as_ref())
-            .map(|(model, _)| model)
-            .or_else(|| self.model.clone());
+        let model =
+            self.shared.resolve_model_for("@titles,@runner", self.model.as_ref()).map(|(model, _)| model).or_else(|| self.model.clone());
         let Some(model) = model else { return };
         let (providers, creds, tx) = (self.shared.providers.clone(), self.shared.creds.clone(), self.tx.clone());
         // What the title cost is kept aside, where Settings › Spending reads it.
@@ -2528,7 +2559,7 @@ impl Agent {
     fn set_title(&mut self, title: String) {
         if let Log::Store { store, session: Some(id), .. } = &self.log {
             match store.set_title(id, &title, true) {
-                Ok(true) => {},
+                Ok(true) => {}
                 Ok(false) => return,
                 Err(error) => log::warn!("can't save the session title: {error:#}"),
             }
@@ -2589,7 +2620,7 @@ impl Agent {
                     Some(existing) => *existing = Json::Array(vec![existing.take(), data]),
                     None => {
                         map.insert(label, data);
-                    },
+                    }
                 }
             }
             Json::Object(map)
@@ -2667,10 +2698,10 @@ impl Agent {
                 let digest = (first && self.shared.live_settings().file_list).then(|| crate::prompt::digest::digest(&self.cwd));
                 self.open_turn();
                 self.add_user_input_with(input, digest);
-            },
+            }
             // The turn dove's closing cut off goes on: its start is saved,
             // and what the model reads of it ([`Self::go_on`]).
-            Opening::Resumed => {},
+            Opening::Resumed => {}
         }
         self.look = if asked { self.first_look() } else { None };
         self.guards.new_turn();
@@ -2732,8 +2763,7 @@ impl Agent {
                 let closing = calls.iter().all(|(_, name, _)| name == plan::NAME) && !text_of(&message.content).trim().is_empty();
                 let written = batching::written_files(&calls);
                 let mut results = self.run_batch(calls, Self::words_of(&message));
-                closed_with_reply =
-                    closing && results.iter().all(|result| !result.is_error) && plan::stop_reminder(&self.plan).is_none();
+                closed_with_reply = closing && results.iter().all(|result| !result.is_error) && plan::stop_reminder(&self.plan).is_none();
                 let ran_at = Instant::now();
                 // Work that looks done: name the dev servers it left running.
                 let settled = self.settled.observe(&self.cwd, &ran_calls, &mut results);
@@ -2856,7 +2886,7 @@ impl Agent {
                         self.set_status(Status::Working);
                     }
                     return Ok(Some(reservation));
-                },
+                }
                 crate::flow::budget::Admit::Stop(error) => return Err(Box::new(self.fail(error))),
                 // The user stopped the run: cut off, as a Stop cuts a turn.
                 crate::flow::budget::Admit::Aborted => return Err(Box::new(Step::Aborted)),
@@ -2868,7 +2898,7 @@ impl Agent {
                     if !self.backoff(Duration::from_millis(50)) {
                         return Err(Box::new(Step::Aborted));
                     }
-                },
+                }
             }
         }
     }
@@ -2924,15 +2954,12 @@ impl Agent {
             TaskBudget::Continue(more) => {
                 self.task_budget = Some(more);
                 None
-            },
+            }
             TaskBudget::Stop => {
                 let did = self.last_assistant_text();
                 let did = if did.trim().is_empty() { "nothing it reported yet.".to_owned() } else { did };
-                Some(TurnEnd::Failed(format!(
-                    "Stopped at its budget per task ({}) after {steps} steps. What it did: {did}",
-                    usd(limit)
-                )))
-            },
+                Some(TurnEnd::Failed(format!("Stopped at its budget per task ({}) after {steps} steps. What it did: {did}", usd(limit))))
+            }
         }
     }
 
@@ -2978,11 +3005,7 @@ impl Agent {
                 Ok(context) => context.messages,
                 Err(error) => return self.fail(format!("Can't rebuild the session: {error:#}")),
             };
-            let context = Context {
-                system: self.system.clone(),
-                messages,
-                tools: self.tools.iter().map(|tool| tool.spec()).collect(),
-            };
+            let context = Context { system: self.system.clone(), messages, tools: self.tools.iter().map(|tool| tool.spec()).collect() };
             // Another agent was told to come back later: this one would be too.
             if let Some(wait) = self.shared.held_for(&model, &auth) {
                 // Spread out the restart of everyone who waited.
@@ -3014,10 +3037,9 @@ impl Agent {
             let sent = Instant::now();
             let streamed = match look {
                 Some(effort) => {
-                    let options =
-                        StreamOptions { effort: Some(effort), max_tokens: Some(LOOK_MAX_TOKENS), ..self.request_options(None) };
+                    let options = StreamOptions { effort: Some(effort), max_tokens: Some(LOOK_MAX_TOKENS), ..self.request_options(None) };
                     self.stream_with(&model, context, auth.clone(), options, false)
-                },
+                }
                 None => self.stream(&model, context, auth.clone()),
             };
             let mut message = match streamed {
@@ -3026,16 +3048,16 @@ impl Agent {
                     self.estimate_unreported(&model, prompt, &mut message);
                     self.account_aside(&model, &mut message);
                     return Step::Aborted;
-                },
+                }
                 Streamed::Aborted(mut message) => {
                     self.estimate_unreported(&model, prompt, &mut message);
                     self.finish_aborted(&model, message);
                     return Step::Aborted;
-                },
+                }
                 Streamed::Done(mut message) => {
                     self.estimate_unreported(&model, prompt, &mut message);
                     message
-                },
+                }
                 // A guard cut it: dropped (its cost counted), the correction
                 // added, requested again.
                 Streamed::Guarded(mut message, items) => {
@@ -3053,9 +3075,9 @@ impl Agent {
                                 return Step::Aborted;
                             }
                             continue;
-                        },
+                        }
                     }
-                },
+                }
             };
             if look.is_some() && message.stop_reason != StopReason::Error {
                 if !self.look_stands(&message) {
@@ -3074,11 +3096,11 @@ impl Agent {
                 let repaired = if runs { self.repair_calls(&mut message) } else { Vec::new() };
                 // Guards decide before anything of it runs or is kept.
                 match self.guard_response(&model, &mut message, false, Vec::new()) {
-                    Guarded::Go => {},
+                    Guarded::Go => {}
                     Guarded::Retry => {
                         self.settle_early();
                         continue;
-                    },
+                    }
                     Guarded::Stop => {
                         self.account(&model, &mut message);
                         let calls = tool_calls(&message);
@@ -3086,7 +3108,7 @@ impl Agent {
                         self.placeholders(&calls, Unran::Guard);
                         self.settle_early();
                         return Step::Aborted;
-                    },
+                    }
                 }
                 self.account(&model, &mut message);
                 self.persist(EntryBody::Message { message: Message::Assistant(message.clone()) });
@@ -3113,7 +3135,7 @@ impl Agent {
             // a model that keeps looping ends the turn.
             let looped = dove_llm::is_loop_error(&error);
             match classify_error(None, &error) {
-                ErrorClass::Retryable if looped && loops >= MAX_LOOP_RESAMPLES => {},
+                ErrorClass::Retryable if looped && loops >= MAX_LOOP_RESAMPLES => {}
                 ErrorClass::Retryable if attempt < self.shared.hooks.max_retries => {
                     // The attempt is paid for even though it is sampled again.
                     self.account_aside(&model, &mut message);
@@ -3138,7 +3160,7 @@ impl Agent {
                         return Step::Aborted;
                     }
                     continue;
-                },
+                }
                 ErrorClass::Overflow if !overflowed => {
                     overflowed = true;
                     self.account_aside(&model, &mut message);
@@ -3146,9 +3168,9 @@ impl Agent {
                     match self.compact(&model, false, false) {
                         Compacted::Done => continue,
                         Compacted::Aborted => return Step::Aborted,
-                        Compacted::Nothing | Compacted::Failed => {},
+                        Compacted::Nothing | Compacted::Failed => {}
                     }
-                },
+                }
                 ErrorClass::Auth if !reauthed && auth.credential_id.is_some() => {
                     reauthed = true;
                     self.account_aside(&model, &mut message);
@@ -3157,8 +3179,8 @@ impl Agent {
                         self.shared.creds.report_failure(credential, ErrorClass::Auth);
                     }
                     continue;
-                },
-                _ => {},
+                }
+                _ => {}
             }
             // A trouble that can be waited out (a key, an outage) pauses the
             // agent with its work kept and asks how to go on. A model that
@@ -3271,9 +3293,8 @@ impl Agent {
         if self.flock_effort.is_some() {
             return;
         }
-        let conversation = |agent: &Self| -> u64 {
-            agent.log.context().map_or(u64::MAX, |context| context.messages.iter().map(estimate_tokens).sum())
-        };
+        let conversation =
+            |agent: &Self| -> u64 { agent.log.context().map_or(u64::MAX, |context| context.messages.iter().map(estimate_tokens).sum()) };
         if self.sent_with == Some(effort) || conversation(self) <= FLOCK_MAX_CONVERSATION {
             self.flock_effort = Some(effort);
         }
@@ -3399,12 +3420,8 @@ impl Agent {
                     if shown {
                         self.reconcile(&blocks, &message);
                     }
-                    return if message.stop_reason == StopReason::Aborted {
-                        Streamed::Aborted(message)
-                    } else {
-                        Streamed::Done(message)
-                    };
-                },
+                    return if message.stop_reason == StopReason::Aborted { Streamed::Aborted(message) } else { Streamed::Done(message) };
+                }
                 Inbox::Stream(id, event) if id == request => match event {
                     StreamEvent::TextDelta { index, delta } => {
                         let cut = self.guard_text(index, &delta, false);
@@ -3414,7 +3431,7 @@ impl Agent {
                         if cut {
                             return self.cut_stream(model, &blocks, &request_abort);
                         }
-                    },
+                    }
                     StreamEvent::ThinkingDelta { index, delta } => {
                         let cut = self.guard_text(index, &delta, true);
                         if shown {
@@ -3423,7 +3440,7 @@ impl Agent {
                         if cut {
                             return self.cut_stream(model, &blocks, &request_abort);
                         }
-                    },
+                    }
                     StreamEvent::ToolCallStart { index, id, name } => {
                         self.guard_tool_start(index, &name);
                         if name == "task" && self.may_start_early() {
@@ -3438,7 +3455,7 @@ impl Agent {
                             (self.emit)(Event::ItemAdded(Item::Tool(call)));
                             blocks.insert(index, Block::Tool { item, id, name, json: String::new(), paths, live });
                         }
-                    },
+                    }
                     StreamEvent::ToolCallDelta { index, partial_json } => {
                         if let Some((call, stream, looked)) = launching.get_mut(&index) {
                             stream.push(&partial_json);
@@ -3471,10 +3488,10 @@ impl Agent {
                         if self.guard_tool_delta(index, &partial_json) {
                             return self.cut_stream(model, &blocks, &request_abort);
                         }
-                    },
-                    _ => {},
+                    }
+                    _ => {}
                 },
-                Inbox::Stream(..) => {},
+                Inbox::Stream(..) => {}
                 other => self.background(other),
             }
         }
@@ -3527,8 +3544,8 @@ impl Agent {
             Some(Block::Text { item, text } | Block::Thinking { item, text }) => {
                 text.push_str(&delta);
                 (self.emit)(Event::TextDelta { id: item.clone(), delta });
-            },
-            Some(Block::Tool { .. }) => {},
+            }
+            Some(Block::Tool { .. }) => {}
             None => {
                 let item = self.item_id(if thinking { "t" } else { "a" });
                 let added = if thinking {
@@ -3539,7 +3556,7 @@ impl Agent {
                 (self.emit)(Event::ItemAdded(added));
                 let block = if thinking { Block::Thinking { item, text: delta } } else { Block::Text { item, text: delta } };
                 blocks.insert(index, block);
-            },
+            }
         }
     }
 
@@ -3552,20 +3569,20 @@ impl Agent {
                     if text != shown {
                         (self.emit)(Event::ItemUpdated(Item::Assistant { id: item.clone(), text: text.clone() }));
                     }
-                },
+                }
                 (Content::Thinking { thinking, .. }, Some(Block::Thinking { item, text: shown })) => {
                     if thinking != shown {
                         (self.emit)(Event::ItemUpdated(Item::Thinking { id: item.clone(), text: thinking.clone() }));
                     }
-                },
+                }
                 (Content::Text { text, .. }, _) if !text.is_empty() => {
                     let id = self.item_id("a");
                     (self.emit)(Event::ItemAdded(Item::Assistant { id, text: text.clone() }));
-                },
+                }
                 (Content::Thinking { thinking, .. }, _) if !thinking.is_empty() => {
                     let id = self.item_id("t");
                     (self.emit)(Event::ItemAdded(Item::Thinking { id, text: thinking.clone() }));
-                },
+                }
                 (Content::ToolCall { id, name, arguments, .. }, _) => {
                     let streamed = blocks.values().find_map(|block| match block {
                         Block::Tool { item, id: streamed, .. } if streamed == id => Some(item.clone()),
@@ -3580,12 +3597,12 @@ impl Agent {
                         Some(item) => {
                             call.id = item;
                             (self.emit)(Event::ItemUpdated(Item::Tool(call.clone())));
-                        },
+                        }
                         None => (self.emit)(Event::ItemAdded(Item::Tool(call.clone()))),
                     }
                     self.tool_items.insert(id.clone(), call);
-                },
-                _ => {},
+                }
+                _ => {}
             }
         }
     }
@@ -3754,14 +3771,12 @@ impl Agent {
             Err(NoNotes::Aborted) => {
                 failed(self, ABORTED.into());
                 return Compacted::Aborted;
-            },
+            }
             Err(NoNotes::Failed(reason)) => return failed(self, reason),
         };
         let kept = branch.iter().position(|entry| entry.id == plan.first_kept_entry_id).unwrap_or(branch.len());
-        let kept_turns = branch[kept..]
-            .iter()
-            .filter(|entry| matches!(entry.body, EntryBody::Message { message: Message::User(_) }))
-            .count();
+        let kept_turns =
+            branch[kept..].iter().filter(|entry| matches!(entry.body, EntryBody::Message { message: Message::User(_) })).count();
         self.persist(EntryBody::Compaction {
             summary: summary.clone(),
             first_kept_entry_id: plan.first_kept_entry_id.clone(),
@@ -3802,8 +3817,7 @@ impl Agent {
             content: vec![Content::Text { text: COMPACTION_IN_PLACE_PROMPT.trim().to_owned(), text_signature: None }],
             timestamp: now_ms(),
         }));
-        let context =
-            Context { system: self.system.clone(), messages, tools: self.tools.iter().map(|tool| tool.spec()).collect() };
+        let context = Context { system: self.system.clone(), messages, tools: self.tools.iter().map(|tool| tool.spec()).collect() };
         // The conversation's own options: another effort would miss the cache.
         let options = self.request_options(Some(summary_max_tokens(settings)));
         let Some(replies) = self.complete_all(model, vec![(context, options)], auth, Some(condensing)) else {
@@ -3844,8 +3858,7 @@ impl Agent {
                 })
             })
             .collect();
-        let Some(replies) = self.complete_all(model, requests.iter().flatten().cloned().collect(), auth, Some(messages))
-        else {
+        let Some(replies) = self.complete_all(model, requests.iter().flatten().cloned().collect(), auth, Some(messages)) else {
             return Err(NoNotes::Aborted);
         };
         let mut replies = replies.into_iter();
@@ -3860,7 +3873,7 @@ impl Agent {
                         return Err(NoNotes::Failed(reply.error_message.unwrap_or_else(|| "the summary was cut off".into())));
                     }
                     Some(text_of(&reply.content))
-                },
+                }
                 None => None,
             };
             texts.push(text);
@@ -3908,7 +3921,7 @@ impl Agent {
                         self.account_aside(model, &mut message);
                         replies[at] = Some(message);
                     }
-                },
+                }
                 Some(Inbox::Stream(id, StreamEvent::TextDelta { delta, .. })) => {
                     let Some(messages) = notes.filter(|_| ids.contains(&id)) else { continue };
                     written += delta.chars().count() as u64;
@@ -3917,8 +3930,8 @@ impl Agent {
                         let written = written.div_ceil(4);
                         (self.emit)(Event::Compaction(CompactionEvent::Progress { messages, written, expected: NOTES_TOKENS }));
                     }
-                },
-                Some(Inbox::Stream(..)) | None => {},
+                }
+                Some(Inbox::Stream(..)) | None => {}
                 Some(other) => self.background(other),
             }
         }
@@ -3929,19 +3942,15 @@ impl Agent {
     /// compaction, plus an estimate of what came after it.
     fn context_tokens(&self, messages: &[Message]) -> u64 {
         let anchor = messages.iter().rposition(|message| match message {
-            Message::Assistant(a) => {
-                usage_tokens(&a.usage) > 0 && self.last_compaction.is_none_or(|at| a.timestamp > at)
-            },
+            Message::Assistant(a) => usage_tokens(&a.usage) > 0 && self.last_compaction.is_none_or(|at| a.timestamp > at),
             _ => false,
         });
         match anchor {
             Some(at) => {
                 let Message::Assistant(a) = &messages[at] else { unreachable!() };
                 usage_tokens(&a.usage) + messages[at + 1..].iter().map(estimate_tokens).sum::<u64>()
-            },
-            None => {
-                self.fixed_tokens() + messages.iter().map(estimate_tokens).sum::<u64>()
-            },
+            }
+            None => self.fixed_tokens() + messages.iter().map(estimate_tokens).sum::<u64>(),
         }
     }
 
@@ -4163,9 +4172,10 @@ impl Agent {
             background_abort: self.children_abort.clone(),
             desk: self.desk.clone(),
             parent: self.agent_name.clone(),
-            session: self.session_of.clone().unwrap_or_else(|| {
-                self.log.session().map_or_else(|| self.cache_key.clone(), |id| id.to_string())
-            }),
+            session: self
+                .session_of
+                .clone()
+                .unwrap_or_else(|| self.log.session().map_or_else(|| self.cache_key.clone(), |id| id.to_string())),
             calls: Arc::default(),
             node: self.node.clone(),
             run: self.flow_run.clone(),
@@ -4273,17 +4283,17 @@ impl Agent {
                     batch.exclusive = false;
                 }
                 self.finish_call(call, output);
-            },
+            }
             Inbox::ToolProgress { batch: id, index, text } if id == batch.id => {
                 let item = &mut batch.calls[index].item;
                 push_tail(&mut item.output, &text);
                 (self.emit)(Event::ItemUpdated(Item::Tool(item.clone())));
-            },
+            }
             Inbox::ToolCard { batch: id, index, card } if id == batch.id => {
                 let item = &mut batch.calls[index].item;
                 item.card = Some(card);
                 (self.emit)(Event::ItemUpdated(Item::Tool(item.clone())));
-            },
+            }
             Inbox::Ask { questions, reply } => self.start_ask(questions, reply),
             other => self.background(other),
         }
@@ -4296,10 +4306,7 @@ impl Agent {
             let (name, args) = (batch.calls[at].name.clone(), batch.calls[at].args.clone());
             let Some(tool) = self.callable(&name) else {
                 let error = match &self.gateway {
-                    Some(gateway) => format!(
-                        "Tool `{name}` is not available. On demand through `tool`: {}.",
-                        gateway.names().join(", ")
-                    ),
+                    Some(gateway) => format!("Tool `{name}` is not available. On demand through `tool`: {}.", gateway.names().join(", ")),
                     None => format!("Tool `{name}` is not available."),
                 };
                 self.finish_call(&mut batch.calls[at], error_output(error));
@@ -4324,11 +4331,11 @@ impl Agent {
                     if exclusive {
                         return;
                     }
-                },
+                }
                 Decision::Deny(reason) => {
                     self.finish_call(&mut batch.calls[at], error_output(reason));
                     batch.next += 1;
-                },
+                }
                 Decision::Prompt { .. } if self.headless && self.desk.is_none() => {
                     let error = format!(
                         "Tool `{target}` needs approval, and this agent runs without anyone to give it. \
@@ -4336,10 +4343,11 @@ impl Agent {
                     );
                     self.finish_call(&mut batch.calls[at], error_output(error));
                     batch.next += 1;
-                },
+                }
                 Decision::Prompt { reason } => {
                     self.approvals_requested += 1;
-                    let mut request = crate::permissions::request::describe(&target, &target_args, tier.tier, Some(&self.cwd), batch.why.clone());
+                    let mut request =
+                        crate::permissions::request::describe(&target, &target_args, tier.tier, Some(&self.cwd), batch.why.clone());
                     if let Some(ToolCard::Mcp(card)) = &batch.calls[at].item.card {
                         crate::permissions::request::of_mcp_server(&mut request, card);
                     }
@@ -4347,7 +4355,8 @@ impl Agent {
                     let call = &batch.calls[at];
                     let detail = approval_detail(&target, &target_args);
                     // "GitHub · create issue in doveide/dove", not the tool's code name.
-                    let asked = request.server.as_ref().map_or_else(|| call.item.title.clone(), |server| format!("{server} · {}", request.subject));
+                    let asked =
+                        request.server.as_ref().map_or_else(|| call.item.title.clone(), |server| format!("{server} · {}", request.subject));
                     match (&self.desk, &self.agent_name) {
                         // A subagent: the session's UI answers, in turn.
                         (Some(desk), Some(name)) if self.headless => {
@@ -4362,25 +4371,19 @@ impl Agent {
                             (self.emit)(Event::ApprovalRequested(own));
                             desk.request(approval, self.tx.clone());
                             self.approval = Some(PendingApproval { id, index: at, grant: reason.is_none() });
-                        },
+                        }
                         _ => {
                             let id: Arc<str> = format!("approval-{}", self.approvals_requested).into();
-                            let mut approval = approval_request(
-                                &id,
-                                &target,
-                                &asked,
-                                detail,
-                                reason.as_deref(),
-                                Some(call.item.id.clone()),
-                            );
+                            let mut approval =
+                                approval_request(&id, &target, &asked, detail, reason.as_deref(), Some(call.item.id.clone()));
                             approval.request = Some(request);
                             self.approval = Some(PendingApproval { id, index: at, grant: reason.is_none() });
                             (self.emit)(Event::ApprovalRequested(approval));
-                        },
+                        }
                     }
                     self.set_status(Status::NeedsYou);
                     return;
-                },
+                }
             }
         }
     }
@@ -4479,8 +4482,8 @@ impl Agent {
                 after: after.as_deref(),
                 checks: &run_ctx.checks,
             };
-            let output = catch_unwind(AssertUnwindSafe(|| tool.run(args, &cx)))
-                .unwrap_or_else(|_| error_output(format!("Tool `{name}` crashed.")));
+            let output =
+                catch_unwind(AssertUnwindSafe(|| tool.run(args, &cx))).unwrap_or_else(|_| error_output(format!("Tool `{name}` crashed.")));
             turn.finish();
             let _ = tx.send(Inbox::ToolDone { batch: batch_id, index: at, output });
         });
@@ -4564,9 +4567,7 @@ impl Agent {
         }
         // A data-less section takes the last assistant turn's text.
         let section_text = match &output.details.yielded {
-            Some(Yielded::Section { data: None, .. }) if self.child.is_some() => {
-                Some(Json::String(self.last_assistant_text()))
-            },
+            Some(Yielded::Section { data: None, .. }) if self.child.is_some() => Some(Json::String(self.last_assistant_text())),
             _ => None,
         };
         if let (Some(child), Some(yielded)) = (&mut self.child, &output.details.yielded) {
@@ -4576,12 +4577,12 @@ impl Agent {
                     for label in labels {
                         child.sections.push((label.clone(), data.clone()));
                     }
-                },
+                }
                 terminal => {
                     if child.yielded.is_none() {
                         child.yielded = Some(terminal.clone());
                     }
-                },
+                }
             }
         }
         let mut diffs: Vec<_> = output.details.diff.iter().cloned().collect();
@@ -4666,7 +4667,9 @@ impl Agent {
                 let call = &batch.calls[at];
                 let (name, args) = (call.name.clone(), call.args.clone());
                 match crate::approval::answer(&option) {
-                    answer @ (crate::approval::Answer::Allow | crate::approval::Answer::AllowAlways | crate::approval::Answer::AllowWith(_)) => {
+                    answer @ (crate::approval::Answer::Allow
+                    | crate::approval::Answer::AllowAlways
+                    | crate::approval::Answer::AllowWith(_)) => {
                         let (target, target_args) = self.effective_call(&name, &args);
                         // A grant the dialog didn't offer (a safety
                         // override's) allows this call once.
@@ -4675,7 +4678,11 @@ impl Agent {
                             // reaching the internet, not the tool (a `bash`
                             // grant would let any command run unasked).
                             let request = crate::permissions::request::describe(&target, &target_args, Tier::Exec, None, None);
-                            let grant = if request.kind == dove_agent_model::RequestKind::Internet { crate::approval::INTERNET_GRANT } else { target.as_str() };
+                            let grant = if request.kind == dove_agent_model::RequestKind::Internet {
+                                crate::approval::INTERNET_GRANT
+                            } else {
+                                target.as_str()
+                            };
                             self.policy.grant(grant);
                             self.keep_grant(grant);
                         }
@@ -4690,7 +4697,10 @@ impl Agent {
                             });
                             let call = &mut batch.calls[at];
                             let Some((old, new)) = replaced else {
-                                self.finish_call(call, error_output("Not run: it couldn't be run as the command the user chose.".to_owned()));
+                                self.finish_call(
+                                    call,
+                                    error_output("Not run: it couldn't be run as the command the user chose.".to_owned()),
+                                );
                                 batch.next = at + 1;
                                 continue;
                             };
@@ -4702,19 +4712,19 @@ impl Agent {
                             Some(tool) => {
                                 let mode = tool.concurrency(&args);
                                 self.start_call(batch, at, tool, mode);
-                            },
+                            }
                             None => {
                                 self.finish_call(&mut batch.calls[at], error_output(format!("Tool `{name}` is not available.")));
                                 batch.next = at + 1;
-                            },
+                            }
                         }
-                    },
+                    }
                     crate::approval::Answer::Deny(reason) => {
                         let call_id = batch.calls[at].id.clone();
                         self.finish_call(&mut batch.calls[at], error_output(crate::approval::denied(reason)));
                         self.learn_denied(&call_id);
                         batch.next = at + 1;
-                    },
+                    }
                 }
                 continue;
             }
@@ -4748,7 +4758,8 @@ impl Agent {
         }
         self.approvals_requested += 1;
         let round = self.approvals_requested;
-        let ids: Vec<Arc<str>> = (0..questions.len()).map(|at| format!("{}{round}-{at}", dove_agent_model::Approval::ASK_ID).into()).collect();
+        let ids: Vec<Arc<str>> =
+            (0..questions.len()).map(|at| format!("{}{round}-{at}", dove_agent_model::Approval::ASK_ID).into()).collect();
         for (question, id) in questions.iter().zip(&ids) {
             (self.emit)(Event::ApprovalRequested(question.approval(id.clone())));
         }
@@ -4961,7 +4972,7 @@ impl Agent {
                     if deadline.is_none() && self.external_abort.is_some() {
                         return None;
                     }
-                },
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return None,
             }
         }
@@ -5017,13 +5028,13 @@ impl Agent {
                     }
                     let _ = tx.send(Inbox::Refreshed(Box::new(message)));
                     ControlFlow::Break(())
-                },
+                }
                 // The prompt has been read: nothing of the answer is wanted.
                 _ => {
                     began = true;
                     stop.abort();
                     ControlFlow::Continue(())
-                },
+                }
             });
         });
         if let Err(error) = spawned {
@@ -5122,12 +5133,12 @@ impl Agent {
                     self.owned = owner::own(&self.shared.agent_dir, &id).ok();
                     (self.emit)(Event::SessionId(id.to_string().into()));
                     *session = Some(id);
-                },
+                }
                 Err(error) => {
                     let text = format!("Can't save the session: {error:#}");
                     self.notice(NoticeLevel::Error, text);
                     return;
-                },
+                }
             }
         }
         let result = match &mut self.log {
@@ -5147,7 +5158,7 @@ impl Agent {
                 }
                 entries.push(entry);
                 Ok(())
-            },
+            }
         };
         if let Err(error) = result {
             self.notice(NoticeLevel::Error, format!("Can't save the session: {error:#}"));
@@ -5193,13 +5204,13 @@ impl Agent {
                 if let Err(error) = store.record_aside(Some(id), "aside", message) {
                     log::warn!("can't keep what session {id}'s reply cost: {error:#}");
                 }
-            },
-            Log::Store { session: None, .. } => {},
+            }
+            Log::Store { session: None, .. } => {}
             Log::Memory { .. } => {
                 if let Some(flock) = &self.flock {
                     flock.record_aside(message);
                 }
-            },
+            }
         }
     }
 
@@ -5279,7 +5290,7 @@ impl Agent {
         let compact_at = match (&self.model, window) {
             (Some(model), Some(window)) if settings.enabled => {
                 Some(compaction_trigger(model.context_window, &settings) as f32 / window as f32)
-            },
+            }
             _ => None,
         };
         let breakdown = tokens.map(|tokens| self.context_breakdown(&messages, tokens));
@@ -5307,7 +5318,7 @@ impl Agent {
             match message {
                 Message::ToolResult(result) if matches!(result.tool_name.as_str(), "read" | "search" | "grep") => {
                     files += estimate_tokens(message)
-                },
+                }
                 _ => conversation += estimate_tokens(message),
             }
         }
@@ -5346,9 +5357,7 @@ impl Agent {
     /// The tool a call really runs and its arguments: a gateway's target
     /// (`mcp_call` → `mcp__server_tool`), else the call itself.
     fn effective_call(&self, name: &str, args: &Json) -> (String, Json) {
-        self.find_tool(name)
-            .and_then(|tool| tool.delegate(args))
-            .unwrap_or_else(|| (name.to_owned(), args.clone()))
+        self.find_tool(name).and_then(|tool| tool.delegate(args)).unwrap_or_else(|| (name.to_owned(), args.clone()))
     }
 
     /// The transcript item of a call, titled after the tool it really runs.
@@ -5451,16 +5460,14 @@ pub(crate) fn unran_text(why: Unran) -> String {
                  dove dropped the call and nothing happened. Make the call again with arguments well inside that \
                  limit, such as a targeted `edit` rather than a whole-file rewrite."
             )
-        },
+        }
         Unran::Failed(error) => {
             format!(
                 "Not run: the provider's stream failed before this call could run, so nothing happened. The error: \
                  {error}"
             )
-        },
-        Unran::Stopped { running: false } => {
-            "Not run: the user stopped this step before the call started, so it had no effect.".into()
-        },
+        }
+        Unran::Stopped { running: false } => "Not run: the user stopped this step before the call started, so it had no effect.".into(),
         Unran::Stopped { running: true } => "Interrupted: the user stopped this step while the call was running. It may \
                                              have done part of its work (a file partly written, a command partly run): \
                                              check the state before you rely on it or run it again."
@@ -5614,10 +5621,7 @@ struct UnfinishedCall {
 /// on the branch: what a turn cut off left running. None when a prompt
 /// came after it, or when the turn failed.
 fn unfinished_calls(branch: &[Entry]) -> Vec<UnfinishedCall> {
-    let Some(at) = branch
-        .iter()
-        .rposition(|entry| matches!(entry.body, EntryBody::Message { message: Message::Assistant(_) }))
-    else {
+    let Some(at) = branch.iter().rposition(|entry| matches!(entry.body, EntryBody::Message { message: Message::Assistant(_) })) else {
         return Vec::new();
     };
     let EntryBody::Message { message: Message::Assistant(reply) } = &branch[at].body else { return Vec::new() };
@@ -5818,7 +5822,7 @@ fn saved_cards(entries: &[Entry]) -> HashMap<&str, ToolCard> {
                 let call = data.get("call")?.as_str()?;
                 let card = serde_json::from_value(data.get("card")?.clone()).ok()?;
                 Some((call, card))
-            },
+            }
             _ => None,
         })
         .collect()
@@ -5882,16 +5886,16 @@ pub(crate) fn transcript_items(entries: &[Entry], cwd: &Path) -> Vec<(Item, i64)
             EntryBody::Message { message: Message::User(user) } => {
                 let (text, attachments) = split_user_content(&user.content);
                 items.push((Item::User { id: id("u"), text, attachments }, at));
-            },
+            }
             EntryBody::Message { message: Message::Assistant(message) } => {
                 for content in &message.content {
                     match content {
                         Content::Thinking { thinking, .. } if !thinking.is_empty() => {
                             items.push((Item::Thinking { id: id("t"), text: thinking.clone() }, at));
-                        },
+                        }
                         Content::Text { text, .. } if !text.is_empty() => {
                             items.push((Item::Assistant { id: id("a"), text: text.clone() }, at));
-                        },
+                        }
                         Content::ToolCall { id: call_id, name, arguments, .. } => {
                             let (status, output) = match results.get(call_id.as_str()) {
                                 Some(result) if result.is_error => (ToolStatus::Failed, tail(text_of(&result.content))),
@@ -5903,7 +5907,8 @@ pub(crate) fn transcript_items(entries: &[Entry], cwd: &Path) -> Vec<(Item, i64)
                             } else {
                                 Vec::new()
                             };
-                            let output = if name == yield_::NAME && status == ToolStatus::Done { yield_::handed_in(arguments) } else { output };
+                            let output =
+                                if name == yield_::NAME && status == ToolStatus::Done { yield_::handed_in(arguments) } else { output };
                             let mut written = written.into_iter();
                             // How long it ran: from the message that made it
                             // to its result.
@@ -5928,7 +5933,9 @@ pub(crate) fn transcript_items(entries: &[Entry], cwd: &Path) -> Vec<(Item, i64)
                             let more: Vec<ToolCall> = written
                                 .enumerate()
                                 .map(|(ix, (path, diff))| {
-                                    let file = path.file_name().map_or_else(|| path.display().to_string(), |file| file.to_string_lossy().into_owned());
+                                    let file = path
+                                        .file_name()
+                                        .map_or_else(|| path.display().to_string(), |file| file.to_string_lossy().into_owned());
                                     ToolCall {
                                         id: format!("{}-{}", call.id, ix + 2).into(),
                                         kind: ToolKind::Edit,
@@ -5946,16 +5953,16 @@ pub(crate) fn transcript_items(entries: &[Entry], cwd: &Path) -> Vec<(Item, i64)
                                 .collect();
                             items.push((Item::Tool(call), at));
                             items.extend(more.into_iter().map(|call| (Item::Tool(call), at)));
-                        },
-                        _ => {},
+                        }
+                        _ => {}
                     }
                 }
-            },
+            }
             EntryBody::Custom { custom_type, data } if custom_type == NOTICE_ENTRY => {
                 if let Some((level, text)) = saved_notice_of(data) {
                     items.push((Item::Notice { id: id("notice"), level, text }, at));
                 }
-            },
+            }
             EntryBody::Custom { custom_type, data } if custom_type == SHOWN_IMAGE_ENTRY => {
                 if let Some(image) = shown_image_from_json(data) {
                     let image = Item::Image {
@@ -5968,7 +5975,7 @@ pub(crate) fn transcript_items(entries: &[Entry], cwd: &Path) -> Vec<(Item, i64)
                     };
                     items.push((image, at));
                 }
-            },
+            }
             EntryBody::Compaction { tokens_before, .. } => items.push((
                 Item::Notice {
                     id: id("notice"),
@@ -5977,7 +5984,7 @@ pub(crate) fn transcript_items(entries: &[Entry], cwd: &Path) -> Vec<(Item, i64)
                 },
                 at,
             )),
-            _ => {},
+            _ => {}
         }
     }
     items
@@ -5994,9 +6001,9 @@ fn written_files(arguments: &Json, output: &str, cwd: &Path) -> Vec<(PathBuf, Op
     };
     // "Created <path>: …" / "Replaced <path>: …", by the file's path.
     let said = |verb: &str, path: &Path| {
-        output.lines().any(|line| {
-            line.strip_prefix(verb).and_then(|rest| rest.split_once(": ")).is_some_and(|(shown, _)| resolve(shown) == path)
-        })
+        output
+            .lines()
+            .any(|line| line.strip_prefix(verb).and_then(|rest| rest.split_once(": ")).is_some_and(|(shown, _)| resolve(shown) == path))
     };
     crate::tools::write::entries(arguments)
         .into_iter()
@@ -6047,9 +6054,9 @@ fn with_command(args: &Json, old: &str, new: &str) -> Json {
                         replace(value, old, new);
                     }
                 }
-            },
+            }
             Json::Array(items) => items.iter_mut().for_each(|item| replace(item, old, new)),
-            _ => {},
+            _ => {}
         }
     }
     let mut args = args.clone();
@@ -6107,8 +6114,7 @@ fn arg_locations(cwd: &Path, name: &str, args: &Json) -> Vec<PathBuf> {
                 return Some(path);
             }
             let (base, selector) = raw.rsplit_once(':')?;
-            let selector_ok = !selector.is_empty()
-                && selector.chars().all(|c| c.is_ascii_digit() || matches!(c, '-' | '+' | ','));
+            let selector_ok = !selector.is_empty() && selector.chars().all(|c| c.is_ascii_digit() || matches!(c, '-' | '+' | ','));
             let path = resolve(base);
             (selector_ok && path.is_file()).then_some(path)
         })
@@ -6148,8 +6154,17 @@ mod tests {
     #[test]
     fn changes_to_different_files_run_together_and_nothing_else_with_them() {
         let files = |paths: &[&str]| Concurrency::Files(paths.iter().map(|path| (*path).to_owned()).collect());
-        let mut batch =
-            Batch { id: 1, calls: Vec::new(), next: 0, running: 0, exclusive: false, writing: Vec::new(), spawner: None, turns: HashMap::new(), why: None };
+        let mut batch = Batch {
+            id: 1,
+            calls: Vec::new(),
+            next: 0,
+            running: 0,
+            exclusive: false,
+            writing: Vec::new(),
+            spawner: None,
+            turns: HashMap::new(),
+            why: None,
+        };
         assert!(!batch.waits(&files(&["src/a.py"])), "nothing runs");
         batch.running = 1;
         batch.writing.push((0, vec!["src/a.py".into()]));
@@ -6184,15 +6199,23 @@ mod tests {
             } })
         };
         let bodies = [
-            assistant(serde_json::json!([{ "type": "toolCall", "id": "r", "name": "read", "arguments": { "paths": [{ "path": "src/a.h" }, { "path": "src/b.h" }] } }])),
+            assistant(
+                serde_json::json!([{ "type": "toolCall", "id": "r", "name": "read", "arguments": { "paths": [{ "path": "src/a.h" }, { "path": "src/b.h" }] } }]),
+            ),
             result("r", "read", "== src/a.h =="),
             assistant(serde_json::json!([{ "type": "toolCall", "id": "w", "name": "write", "arguments": { "files": [
                 { "path": "src/one.cpp", "content": "1\n2\n" },
                 { "path": "src/two.cpp", "content": "3\n" },
                 { "path": "src/a.h", "content": "b\n" },
             ] } }])),
-            result("w", "write", "Created src/one.cpp: 2 lines · v1\nCreated src/two.cpp: 1 line · v2\nReplaced src/a.h: 1 line (was 1) · v3"),
-            assistant(serde_json::json!([{ "type": "toolCall", "id": "y", "name": "yield", "arguments": { "result": "Wrote one and two." } }])),
+            result(
+                "w",
+                "write",
+                "Created src/one.cpp: 2 lines · v1\nCreated src/two.cpp: 1 line · v2\nReplaced src/a.h: 1 line (was 1) · v3",
+            ),
+            assistant(
+                serde_json::json!([{ "type": "toolCall", "id": "y", "name": "yield", "arguments": { "result": "Wrote one and two." } }]),
+            ),
             result("y", "yield", "Result handed in."),
         ];
         let entries: Vec<Entry> = bodies
@@ -6220,7 +6243,10 @@ mod tests {
         assert_eq!(read.locations, vec![dir.join("src/a.h")], "the files it read that are there");
         let (one, at) = calls[1];
         assert_eq!(at, 2_000);
-        assert_eq!(one.diff.as_ref().map(|diff| (diff.path.clone(), diff.old_text.clone(), diff.new_text.as_str())), Some((dir.join("src/one.cpp"), None, "1\n2\n")));
+        assert_eq!(
+            one.diff.as_ref().map(|diff| (diff.path.clone(), diff.old_text.clone(), diff.new_text.as_str())),
+            Some((dir.join("src/one.cpp"), None, "1\n2\n"))
+        );
         let (two, _) = calls[2];
         assert_eq!(two.id, ItemId::from(format!("{}-2", one.id)));
         assert_eq!(two.diff.as_ref().map(|diff| diff.new_text.as_str()), Some("3\n"));
@@ -6236,7 +6262,10 @@ mod tests {
         use serde_json::json;
 
         let direct = json!({ "command": "npm install" });
-        assert_eq!(with_command(&direct, "npm install", "npm install --ignore-scripts"), json!({ "command": "npm install --ignore-scripts" }));
+        assert_eq!(
+            with_command(&direct, "npm install", "npm install --ignore-scripts"),
+            json!({ "command": "npm install --ignore-scripts" })
+        );
         let gateway = json!({ "name": "service", "args": { "op": "start", "command": "npm install && npm run dev" } });
         let safer = with_command(&gateway, "npm install && npm run dev", "npm install --ignore-scripts && npm run dev");
         assert_eq!(safer["args"]["command"], "npm install --ignore-scripts && npm run dev");

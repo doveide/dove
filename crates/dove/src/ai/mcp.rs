@@ -84,7 +84,9 @@ fn cwd(cx: &App) -> Option<PathBuf> {
 
 fn command_of(transport: &McpTransport) -> Option<String> {
     match transport {
-        McpTransport::Stdio { command, args, .. } => Some(std::iter::once(command.as_str()).chain(args.iter().map(String::as_str)).collect::<Vec<_>>().join(" ")),
+        McpTransport::Stdio { command, args, .. } => {
+            Some(std::iter::once(command.as_str()).chain(args.iter().map(String::as_str)).collect::<Vec<_>>().join(" "))
+        }
         _ => None,
     }
 }
@@ -107,7 +109,8 @@ fn load(cwd: &Path, dir: &Path) -> (Vec<Server>, Vec<(String, Option<Policy>, Op
             }
         })
         .collect();
-    let rules = dove_agent::permissions::load_rules(dir).mcp_servers.into_iter().map(|(name, rules)| (name, rules.read, rules.change)).collect();
+    let rules =
+        dove_agent::permissions::load_rules(dir).mcp_servers.into_iter().map(|(name, rules)| (name, rules.read, rules.change)).collect();
     (list, rules)
 }
 
@@ -156,7 +159,10 @@ fn list_tools(cwd: PathBuf, cx: &mut App) {
         let listed = listed.await;
         cx.update(|cx| {
             let servers = cx.default_global::<Servers>();
-            servers.tools = listed.into_iter().map(|server| (server.server, server.tools.into_iter().map(|tool| tool.name).collect(), server.error)).collect();
+            servers.tools = listed
+                .into_iter()
+                .map(|server| (server.server, server.tools.into_iter().map(|tool| tool.name).collect(), server.error))
+                .collect();
             servers._tools = None;
             cx.refresh_windows();
         });
@@ -351,8 +357,13 @@ pub fn header(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
             .flex()
             .items_center()
             .gap(px(10.))
-            .child(kit::link("browse-servers", "Browse servers", 12., &t, |_, cx| cx.open_url("https://github.com/modelcontextprotocol/servers")))
-            .child(ui::small_button("add-server", Some(IconName::Plus), "Add a server", &t).on_click(|_, window, cx| open(ServerStep::Add, window, cx))),
+            .child(kit::link("browse-servers", "Browse servers", 12., &t, |_, cx| {
+                cx.open_url("https://github.com/modelcontextprotocol/servers")
+            }))
+            .child(
+                ui::small_button("add-server", Some(IconName::Plus), "Add a server", &t)
+                    .on_click(|_, window, cx| open(ServerStep::Add, window, cx)),
+            ),
         &t,
     )
     .h(px(23.))
@@ -365,105 +376,158 @@ pub fn rows(_: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
     let list = servers(cx);
     let signing = cx.try_global::<SignIn>().map(|sign_in| sign_in.server.clone());
     let count = list.len();
-    let (error, sign_in_failed, listing) = cx.try_global::<Servers>().map(|servers| (servers.error.clone(), servers.sign_in_failed.clone(), servers._tools.is_some())).unwrap_or_default();
-    let cells: Vec<AnyElement> = list
-        .into_iter()
-        .map(|server| {
-            let tools = tools_of(&server.name, cx);
-            let (_, change_rule) = rules_of(&server.name, cx);
-            let read_only = change_rule == Some(Policy::Deny);
-            let needs_sign_in = server.url.is_some() && matches!(server.status, Some(McpStatus::NeedsSignIn));
-            let offers_sign_in = offers_sign_in(&server, tools.as_ref(), listing);
-            let sign_in_failed = sign_in_failed.as_ref().filter(|(who, _)| *who == server.name).map(|(_, why)| why.clone());
-            let failed = match &server.status {
-                Some(McpStatus::Failed(why)) | Some(McpStatus::Disconnected(why)) if server.enabled => Some(why.clone()),
-                _ => None,
-            };
-            let name = server.name.clone();
-            let line: AnyElement = if needs_sign_in {
-                div().text_size(px(12.)).line_height(px(15.)).text_color(t.yellow).child(if server.signed_in { "Needs you to sign in again" } else { "Needs you to sign in" }).into_any_element()
-            } else if let Some(command) = &server.needs_approval {
-                // The whole line, wrapped: Allow trusts exactly it.
-                div().min_w_0().text_size(px(12.)).line_height(px(15.)).text_color(t.yellow).child(format!("Wants to run {command}")).into_any_element()
-            } else if let Some(why) = &failed {
-                div().truncate().text_size(px(12.)).line_height(px(15.)).text_color(t.red).child(format!("Not connected: {why}")).into_any_element()
-            } else {
-                div().truncate().text_size(px(12.)).line_height(px(15.)).text_color(t.text_muted).child(describe(&server, tools.as_ref(), read_only)).into_any_element()
-            };
-            let action: AnyElement = if offers_sign_in {
-                let who = name.clone();
-                kit::primary_button(SharedString::from(format!("sign-in-{name}")), "Sign in", &t, move |window, cx| sign_in(who.clone(), window, cx)).into_any_element()
-            } else if let Some(command) = server.needs_approval.clone() {
-                let who = name.clone();
-                kit::primary_button(SharedString::from(format!("allow-{name}")), "Allow", &t, move |_, cx| {
-                    let (Some(cwd), who, command) = (cwd(cx), who.clone(), command.clone()) else { return };
-                    change(move |_| native::mcp_allow(&cwd, &who, &command), cx);
-                })
-                .into_any_element()
-            } else if failed.is_some() {
-                let who = name.clone();
-                ui::small_button(SharedString::from(format!("retry-{name}")), None, "Try again", &t)
-                    .on_click(move |_, _, cx| {
-                        let who = who.clone();
-                        change(move |_| native::mcp_retry(&who), cx);
+    let (error, sign_in_failed, listing) = cx
+        .try_global::<Servers>()
+        .map(|servers| (servers.error.clone(), servers.sign_in_failed.clone(), servers._tools.is_some()))
+        .unwrap_or_default();
+    let cells: Vec<AnyElement> =
+        list.into_iter()
+            .map(|server| {
+                let tools = tools_of(&server.name, cx);
+                let (_, change_rule) = rules_of(&server.name, cx);
+                let read_only = change_rule == Some(Policy::Deny);
+                let needs_sign_in = server.url.is_some() && matches!(server.status, Some(McpStatus::NeedsSignIn));
+                let offers_sign_in = offers_sign_in(&server, tools.as_ref(), listing);
+                let sign_in_failed = sign_in_failed.as_ref().filter(|(who, _)| *who == server.name).map(|(_, why)| why.clone());
+                let failed = match &server.status {
+                    Some(McpStatus::Failed(why)) | Some(McpStatus::Disconnected(why)) if server.enabled => Some(why.clone()),
+                    _ => None,
+                };
+                let name = server.name.clone();
+                let line: AnyElement = if needs_sign_in {
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(15.))
+                        .text_color(t.yellow)
+                        .child(if server.signed_in { "Needs you to sign in again" } else { "Needs you to sign in" })
+                        .into_any_element()
+                } else if let Some(command) = &server.needs_approval {
+                    // The whole line, wrapped: Allow trusts exactly it.
+                    div()
+                        .min_w_0()
+                        .text_size(px(12.))
+                        .line_height(px(15.))
+                        .text_color(t.yellow)
+                        .child(format!("Wants to run {command}"))
+                        .into_any_element()
+                } else if let Some(why) = &failed {
+                    div()
+                        .truncate()
+                        .text_size(px(12.))
+                        .line_height(px(15.))
+                        .text_color(t.red)
+                        .child(format!("Not connected: {why}"))
+                        .into_any_element()
+                } else {
+                    div()
+                        .truncate()
+                        .text_size(px(12.))
+                        .line_height(px(15.))
+                        .text_color(t.text_muted)
+                        .child(describe(&server, tools.as_ref(), read_only))
+                        .into_any_element()
+                };
+                let action: AnyElement = if offers_sign_in {
+                    let who = name.clone();
+                    kit::primary_button(SharedString::from(format!("sign-in-{name}")), "Sign in", &t, move |window, cx| {
+                        sign_in(who.clone(), window, cx)
                     })
                     .into_any_element()
-            } else {
-                let who: Arc<str> = name.as_str().into();
-                ui::small_button(SharedString::from(format!("manage-{name}")), None, "Manage", &t).on_click(move |_, window, cx| open(ServerStep::Manage(who.clone()), window, cx)).into_any_element()
-            };
-            let on = server.enabled;
-            let who = name.clone();
-            let toggle = kit::toggle(SharedString::from(format!("on-{name}")), on, &t, move |on, _, cx| {
-                let who = who.clone();
-                change(move |dir| dove_agent::mcp::config::set_server_enabled(dir, &who, on), cx);
-            });
-            let panel = (signing.as_deref() == Some(name.as_str())).then(|| sign_in_panel(window, &t, cx)).flatten();
-            div()
-                .flex()
-                .flex_col()
-                .w_full()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(16.))
-                        .w_full()
-                        .px(px(14.))
-                        .py(px(11.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .child(Icon::new(server_icon(&name)).size(px(15.)).text_color(t.text))
-                                        .child(div().text_size(px(13.)).line_height(px(16.)).text_color(t.text).child(name.clone())),
-                                )
-                                .child(line),
-                        )
-                        .child(div().flex().flex_none().items_center().gap(px(10.)).child(action).child(toggle)),
-                )
-                .children(panel)
-                .children(sign_in_failed.map(|why| div().w_full().px(px(14.)).pb(px(11.)).text_size(px(12.)).line_height(px(15.)).text_color(t.red).child(why)))
-                .into_any_element()
-        })
-        .collect();
+                } else if let Some(command) = server.needs_approval.clone() {
+                    let who = name.clone();
+                    kit::primary_button(SharedString::from(format!("allow-{name}")), "Allow", &t, move |_, cx| {
+                        let (Some(cwd), who, command) = (cwd(cx), who.clone(), command.clone()) else { return };
+                        change(move |_| native::mcp_allow(&cwd, &who, &command), cx);
+                    })
+                    .into_any_element()
+                } else if failed.is_some() {
+                    let who = name.clone();
+                    ui::small_button(SharedString::from(format!("retry-{name}")), None, "Try again", &t)
+                        .on_click(move |_, _, cx| {
+                            let who = who.clone();
+                            change(move |_| native::mcp_retry(&who), cx);
+                        })
+                        .into_any_element()
+                } else {
+                    let who: Arc<str> = name.as_str().into();
+                    ui::small_button(SharedString::from(format!("manage-{name}")), None, "Manage", &t)
+                        .on_click(move |_, window, cx| open(ServerStep::Manage(who.clone()), window, cx))
+                        .into_any_element()
+                };
+                let on = server.enabled;
+                let who = name.clone();
+                let toggle = kit::toggle(SharedString::from(format!("on-{name}")), on, &t, move |on, _, cx| {
+                    let who = who.clone();
+                    change(move |dir| dove_agent::mcp::config::set_server_enabled(dir, &who, on), cx);
+                });
+                let panel = (signing.as_deref() == Some(name.as_str())).then(|| sign_in_panel(window, &t, cx)).flatten();
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(16.))
+                            .w_full()
+                            .px(px(14.))
+                            .py(px(11.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(Icon::new(server_icon(&name)).size(px(15.)).text_color(t.text))
+                                            .child(div().text_size(px(13.)).line_height(px(16.)).text_color(t.text).child(name.clone())),
+                                    )
+                                    .child(line),
+                            )
+                            .child(div().flex().flex_none().items_center().gap(px(10.)).child(action).child(toggle)),
+                    )
+                    .children(panel)
+                    .children(sign_in_failed.map(|why| {
+                        div().w_full().px(px(14.)).pb(px(11.)).text_size(px(12.)).line_height(px(15.)).text_color(t.red).child(why)
+                    }))
+                    .into_any_element()
+            })
+            .collect();
     let empty = (count == 0).then(|| {
-        div().w_full().px(px(14.)).py(px(12.)).text_size(px(12.5)).text_color(t.text_muted).child("No tool server yet. Add one, or browse the ones others made.")
+        div()
+            .w_full()
+            .px(px(14.))
+            .py(px(12.))
+            .text_size(px(12.5))
+            .text_color(t.text_muted)
+            .child("No tool server yet. Add one, or browse the ones others made.")
     });
     div()
         .flex()
         .flex_col()
         .w_full()
-        .children(error.map(|error| div().w_full().px(px(14.)).py(px(9.)).text_size(px(12.)).line_height(px(15.)).text_color(t.red).child(format!("That change wasn't saved: {error}"))))
-        .children(cells.into_iter().enumerate().map(|(ix, cell)| div().w_full().when(ix + 1 < count, |this| this.border_b_1().border_color(t.veil(0x0f))).child(cell)))
+        .children(error.map(|error| {
+            div()
+                .w_full()
+                .px(px(14.))
+                .py(px(9.))
+                .text_size(px(12.))
+                .line_height(px(15.))
+                .text_color(t.red)
+                .child(format!("That change wasn't saved: {error}"))
+        }))
+        .children(
+            cells
+                .into_iter()
+                .enumerate()
+                .map(|(ix, cell)| div().w_full().when(ix + 1 < count, |this| this.border_b_1().border_color(t.veil(0x0f))).child(cell)),
+        )
         .children(empty)
         .into_any_element()
 }
@@ -482,10 +546,16 @@ fn sign_in_panel(_: &mut Window, t: &Tokens, cx: &mut App) -> Option<AnyElement>
         cx.refresh_windows();
     });
     Some(
-        login::panel(&sign_in.view, &sign_in.answer, 0., PanelButtons { cancel: cancel.into_any_element(), submit: submit.into_any_element(), copy: copy.into_any_element() }, t)
-            .px(px(14.))
-            .pb(px(11.))
-            .into_any_element(),
+        login::panel(
+            &sign_in.view,
+            &sign_in.answer,
+            0.,
+            PanelButtons { cancel: cancel.into_any_element(), submit: submit.into_any_element(), copy: copy.into_any_element() },
+            t,
+        )
+        .px(px(14.))
+        .pb(px(11.))
+        .into_any_element(),
     )
 }
 
@@ -509,7 +579,11 @@ impl Global for OpenServer {}
 pub fn open(step: ServerStep, window: &mut Window, cx: &mut App) {
     let here = window.window_handle();
     // Opened again over itself: focus still goes back where it was before.
-    let again = cx.try_global::<OpenServer>().and_then(|open| open.0.as_ref()).filter(|(open, ..)| *open == here).map(|(_, _, restore)| restore.clone());
+    let again = cx
+        .try_global::<OpenServer>()
+        .and_then(|open| open.0.as_ref())
+        .filter(|(open, ..)| *open == here)
+        .map(|(_, _, restore)| restore.clone());
     let restore = match again {
         Some(restore) => restore,
         None => {
@@ -582,7 +656,8 @@ pub struct ServerDialog {
 impl ServerDialog {
     fn new(step: ServerStep, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Postgres · dev database"));
-        let start = cx.new(|cx| InputState::new(window, cx).placeholder("npx -y @modelcontextprotocol/server-postgres postgres://localhost/dev"));
+        let start =
+            cx.new(|cx| InputState::new(window, cx).placeholder("npx -y @modelcontextprotocol/server-postgres postgres://localhost/dev"));
         if step == ServerStep::Add {
             name.update(cx, |field, cx| field.focus(window, cx));
         }
@@ -594,7 +669,17 @@ impl ServerDialog {
             InputEvent::PressEnter { .. } => this.run_test(cx),
             _ => {}
         })];
-        Self { step, name, start, by_url: false, tested: Tested::None, test: None, saving: None, error: None, _subscriptions: subscriptions }
+        Self {
+            step,
+            name,
+            start,
+            by_url: false,
+            tested: Tested::None,
+            test: None,
+            saving: None,
+            error: None,
+            _subscriptions: subscriptions,
+        }
     }
 
     fn new_server(&self, cx: &App) -> NewServer {
@@ -607,7 +692,8 @@ impl ServerDialog {
         let name = self.name.read(cx).value().trim().to_string();
         let name = if name.is_empty() { "test".to_string() } else { name };
         let Some(config) = dove_agent::mcp::config::new_server_config(&name, &self.new_server(cx)) else {
-            self.tested = Tested::Failed(if self.by_url { "Type the server's URL." } else { "Type the command that starts the server." }.into());
+            self.tested =
+                Tested::Failed(if self.by_url { "Type the server's URL." } else { "Type the command that starts the server." }.into());
             cx.notify();
             return;
         };
@@ -708,15 +794,28 @@ impl ServerDialog {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.by_url = url;
                     this.tested = Tested::None;
-                    let placeholder = if url { "https://mcp.linear.app/mcp" } else { "npx -y @modelcontextprotocol/server-postgres postgres://localhost/dev" };
+                    let placeholder = if url {
+                        "https://mcp.linear.app/mcp"
+                    } else {
+                        "npx -y @modelcontextprotocol/server-postgres postgres://localhost/dev"
+                    };
                     this.start.update(cx, |field, cx| field.set_placeholder(placeholder, window, cx));
                     cx.notify();
                 }))
-                .child(div().text_size(px(12.)).line_height(px(15.)).when(on, |this| this.font_weight(FontWeight::MEDIUM).text_color(t.text)).when(!on, |this| this.text_color(t.text_secondary)).child(label))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(15.))
+                        .when(on, |this| this.font_weight(FontWeight::MEDIUM).text_color(t.text))
+                        .when(!on, |this| this.text_color(t.text_secondary))
+                        .child(label),
+                )
         };
         let result: Option<AnyElement> = match &self.tested {
             Tested::None => None,
-            Tested::Testing => Some(div().text_size(px(12.)).text_color(t.text_muted).child("Starting it and asking for its tools…").into_any_element()),
+            Tested::Testing => {
+                Some(div().text_size(px(12.)).text_color(t.text_muted).child("Starting it and asking for its tools…").into_any_element())
+            }
             Tested::Connected(tools) => Some(
                 div()
                     .flex()
@@ -735,13 +834,24 @@ impl ServerDialog {
                             .items_center()
                             .gap(px(6.))
                             .child(Icon::new(IconName::CircleCheck).size(px(12.)).text_color(t.green))
-                            .child(div().text_size(px(12.5)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(match tools.len() {
-                                1 => "Connected · 1 tool".to_string(),
-                                n => format!("Connected · {n} tools"),
-                            })),
+                            .child(
+                                div().text_size(px(12.5)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(
+                                    match tools.len() {
+                                        1 => "Connected · 1 tool".to_string(),
+                                        n => format!("Connected · {n} tools"),
+                                    },
+                                ),
+                            ),
                     )
                     .when(!tools.is_empty(), |this| {
-                        this.child(div().font_family(t.mono_font.clone()).text_size(px(11.5)).line_height(px(15.)).text_color(t.text_secondary).child(tools.join(" · ")))
+                        this.child(
+                            div()
+                                .font_family(t.mono_font.clone())
+                                .text_size(px(11.5))
+                                .line_height(px(15.))
+                                .text_color(t.text_secondary)
+                                .child(tools.join(" · ")),
+                        )
                     })
                     .into_any_element(),
             ),
@@ -751,7 +861,13 @@ impl ServerDialog {
                     .items_center()
                     .gap(px(6.))
                     .child(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.yellow))
-                    .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text).child("It answered, and needs you to sign in. Add it, then press Sign in on its row."))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(15.))
+                            .text_color(t.text)
+                            .child("It answered, and needs you to sign in. Add it, then press Sign in on its row."),
+                    )
                     .into_any_element(),
             ),
             Tested::Failed(why) => Some(
@@ -774,7 +890,14 @@ impl ServerDialog {
             .pt(px(18.))
             .px(px(20.))
             .pb(px(16.))
-            .child(div().text_size(px(15.)).line_height(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Add a tool server"))
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .line_height(px(18.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text)
+                    .child("Add a tool server"),
+            )
             .child(field("Name", &self.name, false))
             .child(
                 div()
@@ -782,7 +905,16 @@ impl ServerDialog {
                     .items_center()
                     .gap(px(10.))
                     .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_secondary).child("Starts with"))
-                    .child(div().flex().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)).child(seg("A command", false, cx)).child(seg("A URL", true, cx))),
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(2.))
+                            .p(px(2.))
+                            .rounded(px(7.))
+                            .bg(t.veil(0x0f))
+                            .child(seg("A command", false, cx))
+                            .child(seg("A URL", true, cx)),
+                    ),
             )
             .child(field(if self.by_url { "URL" } else { "Command" }, &self.start, true))
             .children(result)
@@ -793,12 +925,19 @@ impl ServerDialog {
                     .items_center()
                     .gap(px(6.))
                     .w_full()
-                    .child(ui::small_button("server-test", None, if tested { "Test again" } else { "Test" }, t).on_click(cx.listener(|this, _, _, cx| this.run_test(cx))))
+                    .child(
+                        ui::small_button("server-test", None, if tested { "Test again" } else { "Test" }, t)
+                            .on_click(cx.listener(|this, _, _, cx| this.run_test(cx))),
+                    )
                     .child(div().flex_1())
                     .child(ui::small_button("server-cancel", None, "Cancel", t).on_click(|_, _, cx| {
                         close(cx);
                     }))
-                    .child(kit::primary_button("server-add", "Add", t, |_, _| {}).when(!ready, |this| this.opacity(0.5)).on_click(cx.listener(|this, _, _, cx| this.add(cx)))),
+                    .child(
+                        kit::primary_button("server-add", "Add", t, |_, _| {})
+                            .when(!ready, |this| this.opacity(0.5))
+                            .on_click(cx.listener(|this, _, _, cx| this.add(cx))),
+                    ),
             )
     }
 
@@ -807,29 +946,39 @@ impl ServerDialog {
         let tools = tools_of(name, cx);
         let (read, change_rule) = rules_of(name, cx);
         let policy_row = |label: &'static str, read_side: bool, current: Option<Policy>, cx: &mut Context<Self>| {
-            let options: [(&'static str, Option<Policy>); 4] = [("As set for all", None), ("Allow", Some(Policy::Allow)), ("Ask", Some(Policy::Prompt)), ("Never", Some(Policy::Deny))];
+            let options: [(&'static str, Option<Policy>); 4] =
+                [("As set for all", None), ("Allow", Some(Policy::Allow)), ("Ask", Some(Policy::Prompt)), ("Never", Some(Policy::Deny))];
             div()
                 .flex()
                 .items_center()
                 .gap(px(10.))
                 .w_full()
                 .child(div().flex_1().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child(label))
-                .child(div().flex().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)).children(options.into_iter().map(|(text, policy)| {
-                    let on = current == policy;
-                    let server = name.to_string();
-                    div()
-                        .id(SharedString::from(format!("{label}-{text}")))
-                        .px(px(9.))
-                        .py(px(3.))
-                        .rounded(px(5.))
-                        .cursor_pointer()
-                        .when(on, |this| this.bg(t.veil(0x24)))
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            let server = server.clone();
-                            change(move |dir| dove_agent::permissions::save_mcp_policy(dir, Some(&server), read_side, policy), cx);
-                        }))
-                        .child(div().text_size(px(12.)).line_height(px(15.)).when(on, |this| this.font_weight(FontWeight::MEDIUM).text_color(t.text)).when(!on, |this| this.text_color(t.text_secondary)).child(text))
-                })))
+                .child(div().flex().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)).children(options.into_iter().map(
+                    |(text, policy)| {
+                        let on = current == policy;
+                        let server = name.to_string();
+                        div()
+                            .id(SharedString::from(format!("{label}-{text}")))
+                            .px(px(9.))
+                            .py(px(3.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .when(on, |this| this.bg(t.veil(0x24)))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                let server = server.clone();
+                                change(move |dir| dove_agent::permissions::save_mcp_policy(dir, Some(&server), read_side, policy), cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .line_height(px(15.))
+                                    .when(on, |this| this.font_weight(FontWeight::MEDIUM).text_color(t.text))
+                                    .when(!on, |this| this.text_color(t.text_secondary))
+                                    .child(text),
+                            )
+                    },
+                )))
         };
         let how = server.as_ref().and_then(|server| server.url.clone().or_else(|| server.command.clone())).unwrap_or_default();
         let signed_in = server.as_ref().is_some_and(|server| server.url.is_some() && server.signed_in);
@@ -841,7 +990,14 @@ impl ServerDialog {
                 .gap(px(2.))
                 .max_h(px(180.))
                 .overflow_y_scroll()
-                .children(list.iter().map(|tool| div().font_family(t.mono_font.clone()).text_size(px(12.)).line_height(px(16.)).text_color(t.text_secondary).child(tool.clone())))
+                .children(list.iter().map(|tool| {
+                    div()
+                        .font_family(t.mono_font.clone())
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(t.text_secondary)
+                        .child(tool.clone())
+                }))
                 .into_any_element(),
             Some((_, Some(error))) => div().text_size(px(12.)).text_color(t.text_muted).child(error.clone()).into_any_element(),
             _ => div().text_size(px(12.)).text_color(t.text_muted).child("Listing its tools…").into_any_element(),
@@ -856,22 +1012,26 @@ impl ServerDialog {
             .pt(px(18.))
             .px(px(20.))
             .pb(px(16.))
+            .child(div().flex().items_center().gap(px(8.)).child(Icon::new(server_icon(name)).size(px(16.)).text_color(t.text)).child(
+                div().text_size(px(15.)).line_height(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(name.to_string()),
+            ))
+            .child(div().font_family(t.mono_font.clone()).text_size(px(11.5)).line_height(px(15.)).text_color(t.text_muted).child(how))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(Icon::new(server_icon(name)).size(px(16.)).text_color(t.text))
-                    .child(div().text_size(px(15.)).line_height(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(name.to_string())),
+                    .text_size(px(12.5))
+                    .line_height(px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_secondary)
+                    .child("When AI uses its tools"),
             )
-            .child(div().font_family(t.mono_font.clone()).text_size(px(11.5)).line_height(px(15.)).text_color(t.text_muted).child(how))
-            .child(div().text_size(px(12.5)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_secondary).child("When AI uses its tools"))
             .child(policy_row("Tools that only read", true, read, cx))
             .child(policy_row("Tools that change things", false, change_rule, cx))
-            .child(div().text_size(px(12.5)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_secondary).child(match &tools {
-                Some((list, _)) if !list.is_empty() => format!("Its tools · {}", list.len()),
-                _ => "Its tools".to_string(),
-            }))
+            .child(div().text_size(px(12.5)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_secondary).child(
+                match &tools {
+                    Some((list, _)) if !list.is_empty() => format!("Its tools · {}", list.len()),
+                    _ => "Its tools".to_string(),
+                },
+            ))
             .child(tool_list)
             .child(
                 div()
@@ -881,10 +1041,12 @@ impl ServerDialog {
                     .w_full()
                     .pt(px(6.))
                     .when_some(config, |this, config| {
-                        this.child(ui::small_button("server-config", Some(IconName::Braces), "Edit mcp.json", t).on_click(move |_, window, cx| {
-                            close(cx);
-                            ui::open_file(config.clone(), window, cx);
-                        }))
+                        this.child(ui::small_button("server-config", Some(IconName::Braces), "Edit mcp.json", t).on_click(
+                            move |_, window, cx| {
+                                close(cx);
+                                ui::open_file(config.clone(), window, cx);
+                            },
+                        ))
                     })
                     .when(signed_in, |this| {
                         this.child(ui::small_button("server-sign-out", None, "Sign out", t).on_click(move |_, _, cx| {

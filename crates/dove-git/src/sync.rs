@@ -102,7 +102,12 @@ pub fn replaced_upstream(root: &Path) -> Option<String> {
     }
     // The commits made on this branch here: "commit: …", "commit (amend): …".
     let log = cli::git(root, &["log", "--walk-reflogs", "--format=%H%x00%gs", &format!("refs/heads/{}", branch.trim())]).ok()?;
-    let made: Vec<&str> = log.lines().filter_map(|line| line.split_once('\0')).filter(|(_, subject)| subject.starts_with("commit")).map(|(id, _)| id).collect();
+    let made: Vec<&str> = log
+        .lines()
+        .filter_map(|line| line.split_once('\0'))
+        .filter(|(_, subject)| subject.starts_with("commit"))
+        .map(|(id, _)| id)
+        .collect();
     theirs.lines().all(|id| made.contains(&id)).then(|| tip.trim().to_owned())
 }
 
@@ -115,7 +120,12 @@ pub fn push_replacing(root: &Path, expected: &str) -> Result<()> {
     let remote = cli::git(root, &["config", "--get", &format!("branch.{branch}.remote")])?;
     let merge = cli::git(root, &["config", "--get", &format!("branch.{branch}.merge")])?;
     let merge = merge.trim();
-    cli::git_within(root, &["push", "--quiet", &format!("--force-with-lease={merge}:{expected}"), remote.trim(), &format!("HEAD:{merge}")], cli::NETWORK_LIMIT).map(drop)
+    cli::git_within(
+        root,
+        &["push", "--quiet", &format!("--force-with-lease={merge}:{expected}"), remote.trim(), &format!("HEAD:{merge}")],
+        cli::NETWORK_LIMIT,
+    )
+    .map(drop)
 }
 
 /// How a pull ended.
@@ -275,7 +285,19 @@ pub fn merge_state(root: &Path) -> Result<Option<MergeState>> {
     let remotes = remote_urls(root);
     let conflicted = conflicted_in(&message);
     let deleted = deleted_in(root, false)?;
-    Ok(Some(MergeState { conflicts, conflicted, merged, theirs: merged_name(&message, &remotes), rebase: false, am: false, picking: None, pull: pulls(&message), author, time, deleted }))
+    Ok(Some(MergeState {
+        conflicts,
+        conflicted,
+        merged,
+        theirs: merged_name(&message, &remotes),
+        rebase: false,
+        am: false,
+        picking: None,
+        pull: pulls(&message),
+        author,
+        time,
+        deleted,
+    }))
 }
 
 /// Whether git's merge `message` is a pull's ("Merge branch 'main' of
@@ -340,7 +362,10 @@ fn rebase_state(root: &Path, git_dir: &Path) -> Result<Option<MergeState>> {
     let merged = merged_cleanly(root, &conflicts);
     let branch = read("head-name");
     let branch = branch.strip_prefix("refs/heads/").unwrap_or(&branch);
-    let upstream = cli::git(root, &["rev-parse", "--abbrev-ref", &format!("{branch}@{{u}}")]).map(|name| name.trim().to_owned()).ok().filter(|name| !name.is_empty());
+    let upstream = cli::git(root, &["rev-parse", "--abbrev-ref", &format!("{branch}@{{u}}")])
+        .map(|name| name.trim().to_owned())
+        .ok()
+        .filter(|name| !name.is_empty());
     let onto = read("onto");
     // Pulling with Rebase puts your commits on the upstream's tip; any other
     // rebase is onto a branch of yours, named as git names that commit.
@@ -358,7 +383,19 @@ fn rebase_state(root: &Path, git_dir: &Path) -> Result<Option<MergeState>> {
     let author = fields.next().unwrap_or_default().to_owned();
     let time = fields.next().and_then(|time| time.parse().ok()).unwrap_or(0);
     let deleted = deleted_in(root, true)?;
-    Ok(Some(MergeState { conflicted: conflicts.clone(), conflicts, merged, theirs, rebase: true, am: false, picking: None, pull, author, time, deleted }))
+    Ok(Some(MergeState {
+        conflicted: conflicts.clone(),
+        conflicts,
+        merged,
+        theirs,
+        rebase: true,
+        am: false,
+        picking: None,
+        pull,
+        author,
+        time,
+        deleted,
+    }))
 }
 
 /// A `git am` that stopped on a patch, as a [`MergeState`]: "theirs" is the
@@ -376,7 +413,19 @@ fn am_state(root: &Path, git_dir: &Path) -> Result<Option<MergeState>> {
     let since = cli::git(root, &["rev-parse", &format!("--since={}", field("GIT_AUTHOR_DATE"))]).unwrap_or_default();
     let time = since.trim().strip_prefix("--max-age=").and_then(|time| time.parse().ok()).unwrap_or(0);
     let deleted = deleted_in(root, false)?;
-    Ok(Some(MergeState { conflicted: conflicts.clone(), conflicts, merged, theirs: "the patch".into(), rebase: false, am: true, picking: None, pull: false, author: field("GIT_AUTHOR_NAME"), time, deleted }))
+    Ok(Some(MergeState {
+        conflicted: conflicts.clone(),
+        conflicts,
+        merged,
+        theirs: "the patch".into(),
+        rebase: false,
+        am: true,
+        picking: None,
+        pull: false,
+        author: field("GIT_AUTHOR_NAME"),
+        time,
+        deleted,
+    }))
 }
 
 /// A revert or cherry-pick (`command`) that stopped, as a [`MergeState`]:
@@ -395,7 +444,19 @@ fn pick_state(root: &Path, git_dir: &Path, command: &'static str) -> Result<Opti
     let short = fields.next().unwrap_or_default();
     let theirs = if command == "revert" { format!("the revert of {short}") } else { short.to_owned() };
     let deleted = deleted_in(root, false)?;
-    Ok(Some(MergeState { conflicts, conflicted, merged, theirs, rebase: false, am: false, picking: Some(command), pull: false, author, time, deleted }))
+    Ok(Some(MergeState {
+        conflicts,
+        conflicted,
+        merged,
+        theirs,
+        rebase: false,
+        am: false,
+        picking: Some(command),
+        pull: false,
+        author,
+        time,
+        deleted,
+    }))
 }
 
 /// The files under "# Conflicts:" in git's merge message.
@@ -572,7 +633,11 @@ pub const TASK: &str = "Dove-Task";
 /// per task (none twice), in one trailer block.
 pub fn with_trailers(message: &str, agents: &[String], tasks: &[String]) -> String {
     let mut trailers: Vec<String> = Vec::new();
-    for line in agents.iter().map(|agent| format!("{ASSISTED}: {agent}")).chain(tasks.iter().map(|task| format!("{TASK}: {}", task.replace('\n', " ")))) {
+    for line in agents
+        .iter()
+        .map(|agent| format!("{ASSISTED}: {agent}"))
+        .chain(tasks.iter().map(|task| format!("{TASK}: {}", task.replace('\n', " "))))
+    {
         if !trailers.contains(&line) {
             trailers.push(line);
         }
@@ -778,7 +843,9 @@ pub fn create_branch(root: &Path, name: &str, start: Option<&str>) -> Result<()>
 /// trunk (as Branches marks it), its upstream or the checked-out branch.
 pub fn delete_branch(root: &Path, name: &str) -> Result<()> {
     // `branch --delete` checks against the upstream or HEAD only.
-    let in_trunk = stack::trunk(root)?.is_some_and(|trunk| trunk != name && cli::git(root, &["merge-base", "--is-ancestor", &format!("refs/heads/{name}"), &trunk]).is_ok());
+    let in_trunk = stack::trunk(root)?.is_some_and(|trunk| {
+        trunk != name && cli::git(root, &["merge-base", "--is-ancestor", &format!("refs/heads/{name}"), &trunk]).is_ok()
+    });
     cli::git(root, &["branch", if in_trunk { "-D" } else { "--delete" }, "--quiet", name]).map(drop)
 }
 
@@ -816,7 +883,8 @@ pub fn drop_new_branch(root: &Path, name: &str, before: &(Option<String>, Option
 /// removed. Returns the id it pointed to, so it can be made again from
 /// there.
 pub fn force_delete_branch(root: &Path, name: &str) -> Result<String> {
-    let tip = cli::git(root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{name}")]).map_err(|_| anyhow!("There's no branch named {name}."))?;
+    let tip = cli::git(root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{name}")])
+        .map_err(|_| anyhow!("There's no branch named {name}."))?;
     if let Some(tree) = crate::worktree::of_branch(root, name) {
         crate::worktree::remove(root, &tree);
         if tree.exists() {
@@ -968,7 +1036,12 @@ impl Made {
 pub fn undo_commit(root: &Path, made: &Made) -> Result<String> {
     let (id, branch) = head_now(root);
     if branch != made.branch {
-        bail!("{} was made on {}, and {} is checked out now: it can't be undone from here.", made.short(), on(made.branch.as_deref()), on(branch.as_deref()));
+        bail!(
+            "{} was made on {}, and {} is checked out now: it can't be undone from here.",
+            made.short(),
+            on(made.branch.as_deref()),
+            on(branch.as_deref())
+        );
     }
     if id.as_deref() != Some(made.id.as_str()) {
         bail!("{} is no longer the last commit on {}: it can't be undone from here.", made.short(), on(branch.as_deref()));
@@ -1158,7 +1231,8 @@ pub fn conflict_regions(text: &str) -> Vec<Region> {
 /// byte, line endings included.
 pub fn resolve_conflict(text: &str, index: usize, with: &[&str]) -> Option<String> {
     let regions = conflict_regions(text);
-    let Region::Conflict { lines, .. } = regions.iter().filter(|region| matches!(region, Region::Conflict { .. })).nth(index)?.clone() else {
+    let Region::Conflict { lines, .. } = regions.iter().filter(|region| matches!(region, Region::Conflict { .. })).nth(index)?.clone()
+    else {
         return None;
     };
     let ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
@@ -1371,7 +1445,10 @@ mod tests {
         assert_eq!(message, "Make it two\n\nAssisted-by: Tester\nAssisted-by: Worker\nDove-Task: gutter debounce\n");
         cli::git(&root, &["commit", "-q", "-m", &message]).unwrap();
         commit(&root, "b.txt", "1");
-        assert_eq!(line_log(&root, "a.txt", 1, 10).unwrap().iter().map(|c| c.summary.as_str()).collect::<Vec<_>>(), ["Make it two", "a.txt: 1"]);
+        assert_eq!(
+            line_log(&root, "a.txt", 1, 10).unwrap().iter().map(|c| c.summary.as_str()).collect::<Vec<_>>(),
+            ["Make it two", "a.txt: 1"]
+        );
         let log = file_log(&root, "a.txt", 10).unwrap();
         assert_eq!(log.iter().map(|c| c.summary.as_str()).collect::<Vec<_>>(), ["Make it two", "a.txt: 1"]);
         let ids: Vec<String> = log.iter().map(|c| c.id.clone()).collect();
@@ -1479,8 +1556,33 @@ mod tests {
     fn branch_names_are_judged_as_git_judges_them() {
         let root = scratch("names");
         let names = [
-            "topic", "fix/ci", "feature-2", "ünïcode", "bad name..x", "a b", "a..b", "a~1", "a^", "a:b", "a?", "a*", "a[", "a\\b", "a@{1}",
-            "-x", "x/", "/x", "a//b", "a.", ".a", "a/.b", "a.lock", "a/b.lock/c", "HEAD", "a@b", "a/b/c",
+            "topic",
+            "fix/ci",
+            "feature-2",
+            "ünïcode",
+            "bad name..x",
+            "a b",
+            "a..b",
+            "a~1",
+            "a^",
+            "a:b",
+            "a?",
+            "a*",
+            "a[",
+            "a\\b",
+            "a@{1}",
+            "-x",
+            "x/",
+            "/x",
+            "a//b",
+            "a.",
+            ".a",
+            "a/.b",
+            "a.lock",
+            "a/b.lock/c",
+            "HEAD",
+            "a@b",
+            "a/b/c",
         ];
         for name in names {
             let git_says = cli::git(&root, &["check-ref-format", "--branch", name]).is_ok();
@@ -1522,7 +1624,11 @@ mod tests {
         assert_eq!(local, [("feat", true, 2, 0, false), ("main", false, 0, 4, false), ("fix/ci", false, 0, 0, true)]);
         // Its commits merged, its worktree still holds work: not merged.
         let held = std::collections::HashMap::from([("fix/ci".to_owned(), 10)]);
-        let fix = parse_branches(text, Some("main"), &["main".into(), "fix/ci".into()], &held).local.into_iter().find(|b| b.name == "fix/ci").unwrap();
+        let fix = parse_branches(text, Some("main"), &["main".into(), "fix/ci".into()], &held)
+            .local
+            .into_iter()
+            .find(|b| b.name == "fix/ci")
+            .unwrap();
         assert_eq!((fix.merged, fix.uncommitted), (false, 10));
         assert_eq!(branches.remote, [RemoteBranch { name: "origin/ana/blog".into(), author: "Ana".into(), time: 250 }]);
         assert_eq!(track_counts("[ahead 1, behind 3]"), (1, 3));
@@ -1580,7 +1686,9 @@ mod tests {
             assert_eq!(state.author, "Dove Test", "the other side is named after the upstream's author");
             let text = fs::read_to_string(root.join("g.rs")).unwrap();
             let lines: Vec<&str> = text.lines().collect();
-            let Some(Region::Conflict { ours, theirs, .. }) = conflict_regions(&text).into_iter().find(|region| matches!(region, Region::Conflict { .. })) else {
+            let Some(Region::Conflict { ours, theirs, .. }) =
+                conflict_regions(&text).into_iter().find(|region| matches!(region, Region::Conflict { .. }))
+            else {
                 panic!("no conflict in {text}");
             };
             let (yours, other) = state.sides(ours, theirs);
@@ -1665,7 +1773,11 @@ mod tests {
         assert!(state.time > 0, "the patch's date is read");
         // Your branch is the first section, as in a merge.
         let text = fs::read_to_string(root.join("g.rs")).unwrap();
-        let Some(Region::Conflict { ours, theirs, .. }) = conflict_regions(&text).into_iter().find(|region| matches!(region, Region::Conflict { .. })) else { panic!("{text}") };
+        let Some(Region::Conflict { ours, theirs, .. }) =
+            conflict_regions(&text).into_iter().find(|region| matches!(region, Region::Conflict { .. }))
+        else {
+            panic!("{text}")
+        };
         let lines: Vec<&str> = text.lines().collect();
         let (yours, _) = state.sides(ours, theirs);
         assert_eq!(lines[yours], ["mine"]);
@@ -1714,14 +1826,20 @@ mod tests {
         let matched = |name: &str| cli::git(&root, &["check-ignore", "-q", "--", name]).is_ok();
         assert!(matched("notes[1].txt") && matched("a*b") && matched("trail "));
         assert!(!matched("notes1.txt") && !matched("ab") && !matched("trail"));
-        let left: Vec<_> = fs::read_dir(&root).unwrap().filter_map(|entry| entry.ok()?.file_name().into_string().ok()).filter(|name| name.ends_with(".tmp")).collect();
+        let left: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
         assert!(left.is_empty(), "no temporary file is left: {left:?}");
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn only_a_remote_ahead_means_pull_first() {
-        assert!(push_was_rejected("git push: To github.com:x/y.git\n ! [rejected]        main -> main (fetch first)\nerror: failed to push some refs"));
+        assert!(push_was_rejected(
+            "git push: To github.com:x/y.git\n ! [rejected]        main -> main (fetch first)\nerror: failed to push some refs"
+        ));
         assert!(push_was_rejected(" ! [rejected]        main -> main (non-fast-forward)"));
         let protected = "git push: remote: error: GH006: Protected branch update failed for refs/heads/main.\nTo github.com:x/y.git\n ! [remote rejected] main -> main (protected branch hook declined)\nerror: failed to push some refs";
         assert!(!push_was_rejected(protected));
@@ -1823,7 +1941,11 @@ mod tests {
         assert!(state.theirs.starts_with("the revert of "), "{}", state.theirs);
         // Your branch is the first section, as in a merge.
         let text = fs::read_to_string(root.join("f.txt")).unwrap();
-        let Some(Region::Conflict { ours, theirs, .. }) = conflict_regions(&text).into_iter().find(|region| matches!(region, Region::Conflict { .. })) else { panic!("{text}") };
+        let Some(Region::Conflict { ours, theirs, .. }) =
+            conflict_regions(&text).into_iter().find(|region| matches!(region, Region::Conflict { .. }))
+        else {
+            panic!("{text}")
+        };
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[state.sides(ours, theirs).0], ["newer"]);
         abort_merge(&root).unwrap();
@@ -1896,7 +2018,8 @@ mod tests {
     fn deleting_a_branch_asks_about_what_goes() {
         let tree = Some(PathBuf::from("/data/task-trees/wf/task-word-freq"));
         let files = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
-        let loss = |commits, worktree: Option<PathBuf>, uncommitted| BranchLoss { commits, trunk: Some("main".into()), worktree, uncommitted };
+        let loss =
+            |commits, worktree: Option<PathBuf>, uncommitted| BranchLoss { commits, trunk: Some("main".into()), worktree, uncommitted };
         assert_eq!(
             loss(0, tree.clone(), files(&["word_freq.py", "tests/test_word_freq.py"])).question(),
             "Its 2 uncommitted files, not in main, go with it: word_freq.py, test_word_freq.py. The folder it is checked out in is removed too."

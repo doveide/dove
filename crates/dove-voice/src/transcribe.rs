@@ -1,7 +1,7 @@
 //! whisper.cpp transcription of a 16 kHz mono buffer.
 
-use crate::level::{SILENCE_RMS, peak_rms};
 use crate::SAMPLE_RATE;
+use crate::level::{SILENCE_RMS, peak_rms};
 use std::ffi::c_void;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperError, WhisperState};
 
@@ -43,12 +43,7 @@ impl Transcriber {
     /// returned true while whisper ran. Silence isn't skipped here: whisper
     /// makes words up from it ("Thank you.", "you"), so callers trim it off
     /// first (the VAD) or skip it ([`silent`]).
-    pub(crate) fn transcribe(
-        &mut self,
-        audio: &[f32],
-        pass: &Pass,
-        abort: &dyn Fn() -> bool,
-    ) -> Result<Option<String>, WhisperError> {
+    pub(crate) fn transcribe(&mut self, audio: &[f32], pass: &Pass, abort: &dyn Fn() -> bool) -> Result<Option<String>, WhisperError> {
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
         params.set_n_threads(self.threads);
         params.set_language(Some("en"));
@@ -118,12 +113,12 @@ pub(crate) fn clean(raw: &str) -> String {
     for c in raw.chars() {
         match closing {
             Some(close) if c == close => closing = None,
-            Some(_) => {},
+            Some(_) => {}
             None => match c {
                 '[' => closing = Some(']'),
                 '(' => closing = Some(')'),
                 '*' => closing = Some('*'),
-                '♪' | '♫' => {},
+                '♪' | '♫' => {}
                 _ => out.push(c),
             },
         }

@@ -13,8 +13,8 @@ use x11rb::{
         randr::ConnectionExt as _,
         shape::{ConnectionExt as _, SK, SO},
         xproto::{
-            Atom, AtomEnum, ClientMessageEvent, ClipOrdering, ConfigureWindowAux, ConnectionExt as _, EventMask,
-            ImageFormat, MapState, PropMode, Rectangle, StackMode, Window,
+            Atom, AtomEnum, ClientMessageEvent, ClipOrdering, ConfigureWindowAux, ConnectionExt as _, EventMask, ImageFormat, MapState,
+            PropMode, Rectangle, StackMode, Window,
         },
     },
     rust_connection::RustConnection,
@@ -42,11 +42,11 @@ static CONNECTION: LazyLock<Option<X11>> = LazyLock::new(|| {
         Ok((conn, screen)) => {
             let root = conn.setup().roots.get(screen)?.root;
             Some(X11 { conn, root })
-        },
+        }
         Err(error) => {
             log::warn!("window: no X server: {error}");
             None
-        },
+        }
     }
 });
 
@@ -111,9 +111,7 @@ pub fn set_region(handle: Handle, shapes: &[Shape]) -> Result<()> {
             height: height.min(u32::from(u16::MAX)) as u16,
         })
         .collect();
-    x.conn
-        .shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, window, 0, 0, &rects)
-        .map_err(os)?;
+    x.conn.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, window, 0, 0, &rects).map_err(os)?;
     flush(x)
 }
 
@@ -129,9 +127,7 @@ pub fn set_topmost(handle: Handle, topmost: bool) -> Result<()> {
     }
     let (state, above) = (atom(x, "_NET_WM_STATE")?, atom(x, "_NET_WM_STATE_ABOVE")?);
     let event = ClientMessageEvent::new(32, window, state, [if topmost { ADD } else { REMOVE }, above, 0, 1, 0]);
-    x.conn
-        .send_event(false, x.root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, event)
-        .map_err(os)?;
+    x.conn.send_event(false, x.root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, event).map_err(os)?;
     flush(x)
 }
 
@@ -214,8 +210,7 @@ pub fn monitors() -> Result<Vec<Monitor>> {
         .monitors
         .iter()
         .map(|monitor| {
-            let bounds =
-                Rect::new(f32::from(monitor.x), f32::from(monitor.y), f32::from(monitor.width), f32::from(monitor.height));
+            let bounds = Rect::new(f32::from(monitor.x), f32::from(monitor.y), f32::from(monitor.width), f32::from(monitor.height));
             let id = x
                 .conn
                 .get_atom_name(monitor.name)
@@ -319,12 +314,7 @@ pub fn info(window: WindowId) -> Option<Info> {
         .unwrap_or_default();
     Some(Info {
         title,
-        client: Rect::new(
-            f32::from(origin.dst_x),
-            f32::from(origin.dst_y),
-            f32::from(geometry.width),
-            f32::from(geometry.height),
-        ),
+        client: Rect::new(f32::from(origin.dst_x), f32::from(origin.dst_y), f32::from(geometry.width), f32::from(geometry.height)),
         visible: attributes.map_state == MapState::VIEWABLE,
     })
 }

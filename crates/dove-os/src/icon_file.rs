@@ -10,7 +10,10 @@ use std::{
 
 /// The folder: `XDG_RUNTIME_DIR` (the user's own), else `dove-<uid>` in
 /// the temporary folder.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux's notifications and tray use it; elsewhere only its tests are built"))]
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "Linux's notifications and tray use it; elsewhere only its tests are built")
+)]
 pub(crate) fn dir() -> io::Result<PathBuf> {
     match std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|dir| dir.is_absolute()) {
         Some(dir) => Ok(dir),

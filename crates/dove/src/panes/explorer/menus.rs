@@ -67,13 +67,12 @@ impl FileTree {
         let folder = path.parent().map(Path::to_path_buf).unwrap_or_else(|| self.root(cx));
         let mut items = vec![{
             let path = path.clone();
-            item(this, "Open to the side", move |this, window, cx| this.open_to_side(path.clone(), window, cx)).kbd(keys(&super::OpenToSide, cx))
+            item(this, "Open to the side", move |this, window, cx| this.open_to_side(path.clone(), window, cx))
+                .kbd(keys(&super::OpenToSide, cx))
         }];
         if status.is_some() || self.file_marks.contains_key(&path) {
             let path = path.clone();
-            items.push(
-                item(this, "Open changes", move |this, window, cx| this.open_changes(path.clone(), window, cx)).detail("diff"),
-            );
+            items.push(item(this, "Open changes", move |this, window, cx| this.open_changes(path.clone(), window, cx)).detail("diff"));
         }
         if !read_only {
             let (new, rename, duplicate, delete) = (folder.clone(), path.clone(), path.clone(), path.clone());
@@ -82,7 +81,8 @@ impl FileTree {
                 item(this, "New file…", move |this, window, cx| this.start_new(new.clone(), false, window, cx)),
                 item(this, "Rename", move |this, window, cx| this.start_rename(rename.clone(), false, window, cx)).kbd("F2"),
                 item(this, "Duplicate", move |this, window, cx| this.duplicate(duplicate.clone(), false, window, cx)),
-                item(this, "Delete", move |this, window, cx| this.delete(vec![(delete.clone(), false)], window, cx)).kbd(crate::palette::keys_for(&super::DeleteEntry, cx).unwrap_or_default()),
+                item(this, "Delete", move |this, window, cx| this.delete(vec![(delete.clone(), false)], window, cx))
+                    .kbd(crate::palette::keys_for(&super::DeleteEntry, cx).unwrap_or_default()),
             ]);
             items.push(MenuItem::separator());
             items.extend(self.clip_items(this, vec![path.clone()], cx));
@@ -121,14 +121,17 @@ impl FileTree {
         if !read_only {
             let (file, folder) = (path.clone(), path.clone());
             items.extend([
-                item(this, "New file…", move |this, window, cx| this.start_new(file.clone(), false, window, cx)).kbd(keys(&super::NewFile, cx)),
+                item(this, "New file…", move |this, window, cx| this.start_new(file.clone(), false, window, cx))
+                    .kbd(keys(&super::NewFile, cx)),
                 item(this, "New folder…", move |this, window, cx| this.start_new(folder.clone(), true, window, cx)),
                 MenuItem::separator(),
             ]);
         }
         let search = path.clone();
         items.push(
-            item(this, "Find in folder…", move |_, _, cx| cx.emit(TreeEvent::SearchIn(search.clone()))).icon(IconName::Search).kbd(keys(&super::SearchInFolder, cx)),
+            item(this, "Find in folder…", move |_, _, cx| cx.emit(TreeEvent::SearchIn(search.clone())))
+                .icon(IconName::Search)
+                .kbd(keys(&super::SearchInFolder, cx)),
         );
         items.push(item(this, "Collapse all", |this, _, cx| this.collapse_all(cx)));
         if !read_only {
@@ -142,7 +145,8 @@ impl FileTree {
             items.push(self.paste_item(this, path.clone(), cx));
             items.extend([
                 item(this, "Rename", move |this, window, cx| this.start_rename(rename.clone(), true, window, cx)).kbd("F2"),
-                item(this, "Delete", move |this, window, cx| this.delete(vec![(delete.clone(), true)], window, cx)).kbd(crate::palette::keys_for(&super::DeleteEntry, cx).unwrap_or_default()),
+                item(this, "Delete", move |this, window, cx| this.delete(vec![(delete.clone(), true)], window, cx))
+                    .kbd(crate::palette::keys_for(&super::DeleteEntry, cx).unwrap_or_default()),
             ]);
         }
         let copy = path.clone();
@@ -152,9 +156,7 @@ impl FileTree {
         let relative = self.deps.project.read(cx).relative(&explain).unwrap_or_else(|| name(&explain));
         items.extend([
             MenuItem::new("Explain this folder").ai().on_select(move |window, cx| {
-                let prompt = format!(
-                    "Explain the folder {relative}: what it is for, its main parts and how they fit together."
-                );
+                let prompt = format!("Explain the folder {relative}: what it is for, its main parts and how they fit together.");
                 agents_panel::ask(prompt, Some(code_ref(&explain)), window, cx);
             }),
             MenuItem::new("New task in this folder…").icon(IconName::Plus).on_select(move |window, cx| {
@@ -171,14 +173,19 @@ impl FileTree {
         if !self.read_only(cx) {
             let (file, folder) = (root.clone(), root.clone());
             items.extend([
-                item(this, "New file…", move |this, window, cx| this.start_new(file.clone(), false, window, cx)).kbd(keys(&super::NewFile, cx)),
+                item(this, "New file…", move |this, window, cx| this.start_new(file.clone(), false, window, cx))
+                    .kbd(keys(&super::NewFile, cx)),
                 item(this, "New folder…", move |this, window, cx| this.start_new(folder.clone(), true, window, cx)),
                 self.paste_item(this, root.clone(), cx),
                 MenuItem::separator(),
             ]);
         }
         let search = root.clone();
-        items.push(item(this, "Find in folder…", move |_, _, cx| cx.emit(TreeEvent::SearchIn(search.clone()))).icon(IconName::Search).kbd(keys(&super::SearchInFolder, cx)));
+        items.push(
+            item(this, "Find in folder…", move |_, _, cx| cx.emit(TreeEvent::SearchIn(search.clone())))
+                .icon(IconName::Search)
+                .kbd(keys(&super::SearchInFolder, cx)),
+        );
         items.push(item(this, "Collapse all", |this, _, cx| this.collapse_all(cx)));
         let copy = root.clone();
         items.push(item(this, "Copy path", move |this, _, cx| this.copy_paths(std::slice::from_ref(&copy), false, cx)));
@@ -197,7 +204,10 @@ impl FileTree {
         let mut items = vec![MenuItem::header(format!("{} items", picked.len()), None)];
         if !self.read_only(cx) {
             items.extend(self.clip_items(this, paths.clone(), cx));
-            items.push(item(this, "Delete", move |this, window, cx| this.delete(picked.clone(), window, cx)).kbd(crate::palette::keys_for(&super::DeleteEntry, cx).unwrap_or_default()));
+            items.push(
+                item(this, "Delete", move |this, window, cx| this.delete(picked.clone(), window, cx))
+                    .kbd(crate::palette::keys_for(&super::DeleteEntry, cx).unwrap_or_default()),
+            );
             items.push(MenuItem::separator());
         }
         let (absolute, relative, chat) = (paths.clone(), paths.clone(), paths);
@@ -233,15 +243,15 @@ impl FileTree {
     /// Copy path, and Copy relative path for an item inside the folder.
     fn path_items(&self, this: &WeakEntity<FileTree>, path: &Path, folder: bool, cx: &App) -> Vec<MenuItem> {
         let absolute = path.to_path_buf();
-        let mut items = vec![
-            item(this, "Copy path", move |this, _, cx| this.copy_paths(std::slice::from_ref(&absolute), false, cx))
-                .kbd(if folder { SharedString::default() } else { keys(&super::CopyPath, cx) }),
-        ];
+        let mut items =
+            vec![item(this, "Copy path", move |this, _, cx| this.copy_paths(std::slice::from_ref(&absolute), false, cx)).kbd(if folder {
+                SharedString::default()
+            } else {
+                keys(&super::CopyPath, cx)
+            })];
         if self.deps.project.read(cx).relative(path).is_some() {
             let relative = path.to_path_buf();
-            items.push(item(this, "Copy relative path", move |this, _, cx| {
-                this.copy_paths(std::slice::from_ref(&relative), true, cx)
-            }));
+            items.push(item(this, "Copy relative path", move |this, _, cx| this.copy_paths(std::slice::from_ref(&relative), true, cx)));
         }
         items
     }
@@ -281,9 +291,9 @@ impl FileTree {
         let Some(relative) = project.read(cx).git_relative(&path) else {
             return;
         };
-        let work = cx.background_executor().spawn(async move {
-            if stage { dove_git::stage(&root, &[relative]) } else { dove_git::unstage(&root, &[relative]) }
-        });
+        let work = cx
+            .background_executor()
+            .spawn(async move { if stage { dove_git::stage(&root, &[relative]) } else { dove_git::unstage(&root, &[relative]) } });
         cx.spawn_in(window, async move |_, cx| {
             let result = work.await;
             let _ = cx.update(|window, cx| {
@@ -320,10 +330,7 @@ impl FileTree {
             if answer.await != Some(0) {
                 return;
             }
-            let result = cx
-                .background_executor()
-                .spawn(async move { dove_git::restore(&root, "HEAD", &[relative]) })
-                .await;
+            let result = cx.background_executor().spawn(async move { dove_git::restore(&root, "HEAD", &[relative]) }).await;
             let _ = cx.update(|window, cx| {
                 if let Err(err) = result {
                     notify(window, cx, NoticeLevel::Error, format!("Couldn't discard: {err:#}"));

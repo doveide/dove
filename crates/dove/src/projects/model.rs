@@ -87,18 +87,12 @@ pub struct OpenSet {
 
 impl OpenSet {
     pub fn new(root: PathBuf) -> Self {
-        Self {
-            roots: vec![root],
-            active: 0,
-        }
+        Self { roots: vec![root], active: 0 }
     }
 
     /// No project open.
     pub fn empty() -> Self {
-        Self {
-            roots: Vec::new(),
-            active: 0,
-        }
+        Self { roots: Vec::new(), active: 0 }
     }
 
     /// The set a launch restores: the stored open projects that still exist
@@ -244,13 +238,7 @@ impl OpenSet {
 /// Put `path` first among the recent projects, opened at `now`.
 pub fn touch_recent(recent: &mut Vec<RecentProject>, path: &Path, now: i64) {
     recent.retain(|project| !same_path(&project.path, path));
-    recent.insert(
-        0,
-        RecentProject {
-            path: path.to_path_buf(),
-            opened: now,
-        },
-    );
+    recent.insert(0, RecentProject { path: path.to_path_buf(), opened: now });
     recent.truncate(MAX_RECENT);
 }
 
@@ -305,12 +293,7 @@ fn unique(paths: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
 /// open project and the first recent one. Once, the recent projects are
 /// also seeded with every folder dove kept a layout for (`seed`, see
 /// [`seed_from_layouts`]), so existing users start with their history.
-pub fn migrate(
-    stored: &mut ProjectsSettings,
-    last_folder: Option<&Path>,
-    now: i64,
-    seed: impl FnOnce() -> Vec<RecentProject>,
-) {
+pub fn migrate(stored: &mut ProjectsSettings, last_folder: Option<&Path>, now: i64, seed: impl FnOnce() -> Vec<RecentProject>) {
     if !stored.seeded {
         stored.seeded = true;
         let mut all: Vec<RecentProject> = stored.recent.drain(..).chain(seed()).collect();
@@ -339,11 +322,7 @@ const SEED_PATHS: usize = 64;
 /// (`file_for`, the name `settings::layout_path` gives it). Folders `keep`
 /// rejects (gone, an unreachable host) are left out; at most
 /// [`MAX_RECENT`].
-pub fn seed_from_layouts(
-    dir: &Path,
-    file_for: impl Fn(&Path) -> PathBuf,
-    keep: impl Fn(&Path) -> bool,
-) -> Vec<RecentProject> {
+pub fn seed_from_layouts(dir: &Path, file_for: impl Fn(&Path) -> PathBuf, keep: impl Fn(&Path) -> bool) -> Vec<RecentProject> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -380,12 +359,10 @@ fn layout_root(layout: &serde_json::Value, file: &Path, file_for: &impl Fn(&Path
     let name = file.file_name()?;
     let mut paths = Vec::new();
     collect_paths(layout, &mut paths);
-    paths.into_iter().take(SEED_PATHS).find_map(|path| {
-        Path::new(&path)
-            .ancestors()
-            .find(|ancestor| file_for(ancestor).file_name() == Some(name))
-            .map(Path::to_path_buf)
-    })
+    paths
+        .into_iter()
+        .take(SEED_PATHS)
+        .find_map(|path| Path::new(&path).ancestors().find(|ancestor| file_for(ancestor).file_name() == Some(name)).map(Path::to_path_buf))
 }
 
 /// Every string in `value` that looks like an absolute path.
@@ -505,10 +482,7 @@ pub fn is_git_url(text: &str) -> bool {
         return false;
     }
     let lower = text.to_ascii_lowercase();
-    if ["https://", "http://", "ssh://", "git://", "git+ssh://"]
-        .iter()
-        .any(|scheme| lower.starts_with(scheme))
-    {
+    if ["https://", "http://", "ssh://", "git://", "git+ssh://"].iter().any(|scheme| lower.starts_with(scheme)) {
         return lower.split_once("://").is_some_and(|(_, rest)| rest.contains('/'));
     }
     // scp-like: git@github.com:owner/repo.git
@@ -530,10 +504,7 @@ pub fn is_git_url(text: &str) -> bool {
 pub fn clone_url(text: &str) -> String {
     let text = text.trim();
     let lower = text.to_ascii_lowercase();
-    if ["github.com/", "gitlab.com/", "bitbucket.org/", "codeberg.org/"]
-        .iter()
-        .any(|forge| lower.starts_with(forge))
-    {
+    if ["github.com/", "gitlab.com/", "bitbucket.org/", "codeberg.org/"].iter().any(|forge| lower.starts_with(forge)) {
         format!("https://{text}")
     } else {
         text.to_string()
@@ -583,10 +554,7 @@ pub struct StartRow {
 /// pinned), then the others, latest first.
 pub fn start_rows(recent: &[RecentProject], pinned: &[PathBuf]) -> Vec<StartRow> {
     let opened = |path: &Path| recent.iter().find(|project| same_path(&project.path, path)).map(|project| project.opened);
-    let mut rows: Vec<StartRow> = pinned
-        .iter()
-        .map(|path| StartRow { path: path.clone(), opened: opened(path), pinned: true })
-        .collect();
+    let mut rows: Vec<StartRow> = pinned.iter().map(|path| StartRow { path: path.clone(), opened: opened(path), pinned: true }).collect();
     let mut rest: Vec<&RecentProject> = recent.iter().filter(|project| !pinned.iter().any(|pin| same_path(pin, &project.path))).collect();
     rest.sort_by_key(|project| std::cmp::Reverse(project.opened));
     rows.extend(rest.into_iter().map(|project| StartRow { path: project.path.clone(), opened: Some(project.opened), pinned: false }));
@@ -663,7 +631,8 @@ pub fn clone_stats(line: &str) -> Option<CloneStats> {
     let mut stats = CloneStats { phase, progress, received: None, rate: None, receiving: None };
     if stats.phase == "Receiving objects" {
         let rest = line.split_once(':').map_or("", |(_, rest)| rest);
-        stats.receiving = rest.trim().split('%').next().and_then(|percent| percent.trim().parse::<f32>().ok()).map(|percent| percent / 100.);
+        stats.receiving =
+            rest.trim().split('%').next().and_then(|percent| percent.trim().parse::<f32>().ok()).map(|percent| percent / 100.);
         if let Some((_, sizes)) = rest.split_once("),") {
             let mut parts = sizes.split('|');
             stats.received = parts.next().and_then(parse_size);
@@ -769,7 +738,11 @@ pub fn classify_failure(stderr: &str) -> CloneFailure {
     let lower = stderr.to_lowercase();
     if lower.contains("already exists and is not an empty directory") {
         CloneFailure::Exists
-    } else if lower.contains("could not resolve host") || lower.contains("failed to connect") || lower.contains("could not connect") || lower.contains("timed out") {
+    } else if lower.contains("could not resolve host")
+        || lower.contains("failed to connect")
+        || lower.contains("could not connect")
+        || lower.contains("timed out")
+    {
         let host = lower
             .split("could not resolve host:")
             .nth(1)
@@ -783,9 +756,19 @@ pub fn classify_failure(stderr: &str) -> CloneFailure {
             })
             .unwrap_or_default();
         CloneFailure::Unreachable(host)
-    } else if ["repository not found", "authentication failed", "could not read username", "permission denied", "access denied", "terminal prompts disabled", "does not appear to be a git repository", "403", "401"]
-        .iter()
-        .any(|sign| lower.contains(sign))
+    } else if [
+        "repository not found",
+        "authentication failed",
+        "could not read username",
+        "permission denied",
+        "access denied",
+        "terminal prompts disabled",
+        "does not appear to be a git repository",
+        "403",
+        "401",
+    ]
+    .iter()
+    .any(|sign| lower.contains(sign))
     {
         CloneFailure::NoAccess
     } else {
@@ -799,7 +782,9 @@ pub fn ssh_link(url: &str) -> Option<String> {
     let rest = url.trim().strip_prefix("https://").or_else(|| url.trim().strip_prefix("http://"))?;
     let (host, path) = rest.split_once('/')?;
     let path = path.trim_end_matches('/');
-    if !["github.com", "gitlab.com", "bitbucket.org", "codeberg.org"].contains(&host) || path.split('/').filter(|part| !part.is_empty()).count() < 2 {
+    if !["github.com", "gitlab.com", "bitbucket.org", "codeberg.org"].contains(&host)
+        || path.split('/').filter(|part| !part.is_empty()).count() < 2
+    {
         return None;
     }
     let path = path.strip_suffix(".git").unwrap_or(path);
@@ -833,11 +818,7 @@ mod tests {
     }
 
     fn stored(open: &[&str], active: Option<&str>) -> ProjectsSettings {
-        ProjectsSettings {
-            open: open.iter().map(|path| p(path)).collect(),
-            active: active.map(p),
-            ..ProjectsSettings::default()
-        }
+        ProjectsSettings { open: open.iter().map(|path| p(path)).collect(), active: active.map(p), ..ProjectsSettings::default() }
     }
 
     #[test]
@@ -998,12 +979,7 @@ mod tests {
 
     #[test]
     fn migration_seeds_recents_once_after_the_last_folder() {
-        let seed = || {
-            vec![
-                RecentProject { path: p("/code/b"), opened: 20 },
-                RecentProject { path: p("/code/old"), opened: 10 },
-            ]
-        };
+        let seed = || vec![RecentProject { path: p("/code/b"), opened: 20 }, RecentProject { path: p("/code/old"), opened: 10 }];
         let mut stored = ProjectsSettings::default();
         migrate(&mut stored, Some(Path::new("/code/old")), 50, seed);
         let order: Vec<_> = stored.recent.iter().map(|project| project.path.clone()).collect();
@@ -1035,12 +1011,7 @@ mod tests {
         std::fs::create_dir_all(alpha.join("src")).unwrap();
         std::fs::create_dir_all(&beta).unwrap();
         let file_for = |root: &Path| {
-            let name: String = root
-                .to_string_lossy()
-                .to_lowercase()
-                .chars()
-                .map(|c| if c.is_alphanumeric() { c } else { '_' })
-                .collect();
+            let name: String = root.to_string_lossy().to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
             layouts.join(format!("{name}.json"))
         };
         let write = |root: &Path, saved: &Path, age_secs: u64| {
@@ -1097,7 +1068,10 @@ mod tests {
         let set = OpenSet::of_window(&kept, &[PathBuf::from("/a")], |root| root != Path::new("/gone"));
         assert_eq!(set.roots(), [PathBuf::from("/b"), PathBuf::from("/c")], "not /a, open in the main window; not one gone");
         assert_eq!(set.active_root(), Some(Path::new("/c")));
-        assert_eq!(set.window(), WindowProjects { open: vec![PathBuf::from("/b"), PathBuf::from("/c")], active: Some(PathBuf::from("/c")) });
+        assert_eq!(
+            set.window(),
+            WindowProjects { open: vec![PathBuf::from("/b"), PathBuf::from("/c")], active: Some(PathBuf::from("/c")) }
+        );
         let all = [PathBuf::from("/a"), PathBuf::from("/b"), PathBuf::from("/c")];
         assert!(OpenSet::of_window(&kept, &all, |root| root != Path::new("/gone")).is_empty(), "nothing left to open");
         let old: ProjectsSettings = serde_json::from_str(r#"{"open":["/a"],"active":"/a"}"#).unwrap();
@@ -1165,7 +1139,10 @@ mod tests {
         assert_eq!(stored.pinned, vec![p("/private/tmp/alpha")]);
         // Open, it is no recent project besides.
         let rows = candidates(&stored.open, &[], &stored.recent);
-        assert_eq!(rows.iter().map(|(root, open, _)| (root.clone(), *open)).collect::<Vec<_>>(), vec![(p("/private/tmp/alpha"), Some(0)), (p("/code/beta"), Some(1))]);
+        assert_eq!(
+            rows.iter().map(|(root, open, _)| (root.clone(), *open)).collect::<Vec<_>>(),
+            vec![(p("/private/tmp/alpha"), Some(0)), (p("/code/beta"), Some(1))]
+        );
     }
 
     #[cfg(windows)]
@@ -1208,7 +1185,8 @@ mod tests {
         assert_eq!(hue("kestrel", 8), hue("Kestrel", 8));
         assert!(hue("anything", 8) < 8);
         // The design's projects take different tiles (frame 7235).
-        let slots: std::collections::HashSet<usize> = ["dove", "blog", "sp-site", "new", "aracari"].iter().map(|name| hue(name, 8)).collect();
+        let slots: std::collections::HashSet<usize> =
+            ["dove", "blog", "sp-site", "new", "aracari"].iter().map(|name| hue(name, 8)).collect();
         assert_eq!(slots.len(), 5);
     }
 
@@ -1266,7 +1244,11 @@ mod tests {
     #[test]
     fn removing_from_recent_undoes_to_the_same_place() {
         let mut stored = ProjectsSettings {
-            recent: vec![RecentProject { path: p("/a"), opened: 3 }, RecentProject { path: p("/b"), opened: 2 }, RecentProject { path: p("/c"), opened: 1 }],
+            recent: vec![
+                RecentProject { path: p("/a"), opened: 3 },
+                RecentProject { path: p("/b"), opened: 2 },
+                RecentProject { path: p("/c"), opened: 1 },
+            ],
             pinned: vec![p("/x"), p("/b")],
             ..ProjectsSettings::default()
         };
@@ -1322,7 +1304,10 @@ mod tests {
     fn clone_failures_read_like_git_said_them() {
         let no_access = "remote: Repository not found.\nfatal: Authentication failed for 'https://github.com/acme/billing/'";
         assert_eq!(classify_failure(no_access), CloneFailure::NoAccess);
-        assert_eq!(classify_failure("fatal: could not read Username for 'https://github.com': terminal prompts disabled"), CloneFailure::NoAccess);
+        assert_eq!(
+            classify_failure("fatal: could not read Username for 'https://github.com': terminal prompts disabled"),
+            CloneFailure::NoAccess
+        );
         assert_eq!(
             classify_failure("fatal: unable to access 'https://github.com/a/b/': Could not resolve host: github.com"),
             CloneFailure::Unreachable("github.com".into())

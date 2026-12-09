@@ -174,13 +174,26 @@ impl StartScreen {
         let copy = path.clone();
         let items = vec![
             MenuItem::new("Open").icon(IconName::FolderOpen).kbd("Enter").on_select(send(StartEvent::Open, path.clone())),
-            MenuItem::new("Open in a new window").icon(IconName::ExternalLink).kbd(crate::actions::keys_name(crate::actions::secondary!("enter"))).on_select(send(StartEvent::NewWindow, path.clone())),
-            MenuItem::new(if pinned { "Unpin" } else { "Pin to the top" }).icon(IconName::Star).on_select(send(StartEvent::TogglePin, path.clone())),
+            MenuItem::new("Open in a new window")
+                .icon(IconName::ExternalLink)
+                .kbd(crate::actions::keys_name(crate::actions::secondary!("enter")))
+                .on_select(send(StartEvent::NewWindow, path.clone())),
+            MenuItem::new(if pinned { "Unpin" } else { "Pin to the top" })
+                .icon(IconName::Star)
+                .on_select(send(StartEvent::TogglePin, path.clone())),
             MenuItem::separator(),
-            MenuItem::new(if cfg!(windows) { "Show in File Explorer" } else if cfg!(target_os = "macos") { "Show in Finder" } else { "Show in Files" })
-                .icon(IconName::FolderOpen)
-                .on_select(move |_, cx| cx.reveal_path(&reveal)),
-            MenuItem::new("Copy path").icon(IconName::Copy).on_select(move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.display().to_string()))),
+            MenuItem::new(if cfg!(windows) {
+                "Show in File Explorer"
+            } else if cfg!(target_os = "macos") {
+                "Show in Finder"
+            } else {
+                "Show in Files"
+            })
+            .icon(IconName::FolderOpen)
+            .on_select(move |_, cx| cx.reveal_path(&reveal)),
+            MenuItem::new("Copy path")
+                .icon(IconName::Copy)
+                .on_select(move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.display().to_string()))),
             MenuItem::separator(),
             MenuItem::new("Remove from recent").icon(IconName::X).detail("keeps the folder").on_select(send(StartEvent::Remove, path)),
         ];
@@ -198,7 +211,13 @@ impl StartScreen {
     fn render_left(&self, cx: &mut Context<Self>) -> Div {
         let t = tokens(cx);
         let connected = crate::ai::providers::connected(cx).len();
-        let action = |id: &'static str, tile_bg: Hsla, icon: AnyElement, title: &'static str, sub: &'static str, keys: Option<&'static str>, event: fn() -> StartEvent| {
+        let action = |id: &'static str,
+                      tile_bg: Hsla,
+                      icon: AnyElement,
+                      title: &'static str,
+                      sub: &'static str,
+                      keys: Option<&'static str>,
+                      event: fn() -> StartEvent| {
             div()
                 .id(id)
                 .flex()
@@ -217,7 +236,9 @@ impl StartScreen {
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .child(div().text_size(px(13.5)).line_height(px(16.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(title))
+                        .child(
+                            div().text_size(px(13.5)).line_height(px(16.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(title),
+                        )
                         .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_muted).child(sub)),
                 )
                 .children(keys.map(|keys| ui::kbd(keys, &t)))
@@ -263,19 +284,27 @@ impl StartScreen {
             .border_r_1()
             .border_color(t.veil(0x0f))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(kit::dove_tile(44., 11., 24.29, &t))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(div().text_size(px(20.)).line_height(px(24.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Dove"))
-                            .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_muted).child(concat!(env!("CARGO_PKG_VERSION"), " · open source"))),
-                    ),
+                div().flex().items_center().gap(px(12.)).child(kit::dove_tile(44., 11., 24.29, &t)).child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(20.))
+                                .line_height(px(24.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text)
+                                .child("Dove"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .line_height(px(15.))
+                                .text_color(t.text_muted)
+                                .child(concat!(env!("CARGO_PKG_VERSION"), " · open source")),
+                        ),
+                ),
             )
             .child(div().h(px(36.)))
             .child(div().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_muted).child("Start"))
@@ -310,10 +339,19 @@ impl StartScreen {
             .child(div().h(px(24.)))
             .child(div().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_muted).child("Also"))
             .child(div().h(px(6.)))
-            .child(also("start-bring", IconName::ArrowDown, 12., "Bring settings from VS Code or Cursor", None).on_click(cx.listener(|_, _, _, cx| cx.emit(StartEvent::Bring))))
             .child(
-                also("start-settings", IconName::Settings, 19., "Settings", Some(ui::kbd(concat!(crate::actions::secondary_name!(), " ,"), &t).into_any_element()))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(StartEvent::Settings(Page::General)))),
+                also("start-bring", IconName::ArrowDown, 12., "Bring settings from VS Code or Cursor", None)
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(StartEvent::Bring))),
+            )
+            .child(
+                also(
+                    "start-settings",
+                    IconName::Settings,
+                    19.,
+                    "Settings",
+                    Some(ui::kbd(concat!(crate::actions::secondary_name!(), " ,"), &t).into_any_element()),
+                )
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(StartEvent::Settings(Page::General)))),
             )
             .child(
                 also(
@@ -321,7 +359,14 @@ impl StartScreen {
                     IconName::Sparkles,
                     13.,
                     "AI and models",
-                    Some(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(format!("{connected} connected")).into_any_element()),
+                    Some(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(14.))
+                            .text_color(t.text_muted)
+                            .child(format!("{connected} connected"))
+                            .into_any_element(),
+                    ),
                 )
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(StartEvent::Settings(Page::Ai)))),
             )
@@ -372,8 +417,14 @@ impl StartScreen {
                         .child(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.yellow))
                         .child(div().text_size(px(12.)).text_color(t.yellow).child("Can't find this folder")),
                 )
-                .child(ui::outline_btn(("start-locate", ix), "Locate…", None, t).on_click(cx.listener(move |_, _, _, cx| cx.emit(StartEvent::Locate(locate.clone())))))
-                .child(ui::outline_btn(("start-remove", ix), "Remove", None, t).on_click(cx.listener(move |_, _, _, cx| cx.emit(StartEvent::Remove(remove.clone())))))
+                .child(
+                    ui::outline_btn(("start-locate", ix), "Locate…", None, t)
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(StartEvent::Locate(locate.clone())))),
+                )
+                .child(
+                    ui::outline_btn(("start-remove", ix), "Remove", None, t)
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(StartEvent::Remove(remove.clone())))),
+                )
                 .into_any_element()
         } else if hovered {
             let (window_path, open) = (path.clone(), path.clone());
@@ -381,8 +432,14 @@ impl StartScreen {
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .child(ui::outline_btn(("start-new-window", ix), "New window", None, t).on_click(cx.listener(move |_, _, _, cx| cx.emit(StartEvent::NewWindow(window_path.clone())))))
-                .child(ui::light_btn(("start-row-open", ix), "Open", None, t).on_click(cx.listener(move |_, _, _, cx| cx.emit(StartEvent::Open(open.clone())))))
+                .child(
+                    ui::outline_btn(("start-new-window", ix), "New window", None, t)
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(StartEvent::NewWindow(window_path.clone())))),
+                )
+                .child(
+                    ui::light_btn(("start-row-open", ix), "Open", None, t)
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(StartEvent::Open(open.clone())))),
+                )
                 .into_any_element()
         } else {
             div()
@@ -446,7 +503,9 @@ impl StartScreen {
             }))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| this.open_menu(menu_path.clone(), event.position, pinned, window, cx)),
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.open_menu(menu_path.clone(), event.position, pinned, window, cx)
+                }),
             )
             .child(
                 div()
@@ -472,10 +531,25 @@ impl StartScreen {
                             .flex()
                             .items_center()
                             .gap(px(7.))
-                            .child(div().text_size(px(13.5)).line_height(px(16.)).font_weight(FontWeight::MEDIUM).text_color(if missing { t.text_muted } else { t.text }).child(name))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .line_height(px(16.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if missing { t.text_muted } else { t.text })
+                                    .child(name),
+                            )
                             .when(pinned, |this| this.child(ui::mark(ui::STAR, 14., t.yellow))),
                     )
-                    .child(div().truncate().font_family(t.mono_font.clone()).text_size(px(11.5)).line_height(px(15.)).text_color(t.text_muted).child(row.path.display().to_string())),
+                    .child(
+                        div()
+                            .truncate()
+                            .font_family(t.mono_font.clone())
+                            .text_size(px(11.5))
+                            .line_height(px(15.))
+                            .text_color(t.text_muted)
+                            .child(row.path.display().to_string()),
+                    ),
             )
             .child(right)
     }
@@ -490,7 +564,14 @@ impl StartScreen {
             .justify_center()
             .gap(px(10.))
             .child(ui::tile(32., 8., t.veil(0x0f), Icon::new(IconName::FolderOpen).size(px(14.)).text_color(t.text_secondary)))
-            .child(div().text_size(px(13.5)).line_height(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("No recent projects yet"))
+            .child(
+                div()
+                    .text_size(px(13.5))
+                    .line_height(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text)
+                    .child("No recent projects yet"),
+            )
             .child(
                 div()
                     .w(px(320.))
@@ -506,7 +587,10 @@ impl StartScreen {
                     .items_center()
                     .gap(px(8.))
                     .pt(px(6.))
-                    .child(ui::blue_btn("start-empty-open", "Open a folder", Some(IconName::FolderOpen), &t).on_click(cx.listener(|_, _, _, cx| cx.emit(StartEvent::PickFolder))))
+                    .child(
+                        ui::blue_btn("start-empty-open", "Open a folder", Some(IconName::FolderOpen), &t)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(StartEvent::PickFolder))),
+                    )
                     .child(
                         div()
                             .id("start-empty-clone")
@@ -527,7 +611,10 @@ impl StartScreen {
                             .child(ui::mark(ui::GITHUB_MARK, 13., t.text))
                             .child("Clone from GitHub"),
                     )
-                    .child(ui::outline_btn("start-empty-new", "New project", Some(IconName::Plus), &t).on_click(cx.listener(|_, _, _, cx| cx.emit(StartEvent::NewProject)))),
+                    .child(
+                        ui::outline_btn("start-empty-new", "New project", Some(IconName::Plus), &t)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(StartEvent::NewProject))),
+                    ),
             )
     }
 
@@ -542,14 +629,22 @@ impl StartScreen {
         let focused = self.search.read(cx).focus_handle(cx).is_focused(window);
         let shown = self.shown_rows(cx);
         let count = shown.len();
-        let rows: Vec<Stateful<Div>> = shown.into_iter().enumerate().map(|(ix, row)| self.render_row(row, ix, self.selected == Some(ix), &t, cx)).collect();
+        let rows: Vec<Stateful<Div>> =
+            shown.into_iter().enumerate().map(|(ix, row)| self.render_row(row, ix, self.selected == Some(ix), &t, cx)).collect();
         let searching = !query.is_empty();
         base.child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(12.))
-                .child(div().text_size(px(20.)).line_height(px(24.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Recent projects"))
+                .child(
+                    div()
+                        .text_size(px(20.))
+                        .line_height(px(24.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text)
+                        .child("Recent projects"),
+                )
                 .child(div().text_size(px(14.)).line_height(px(17.)).text_color(t.text_muted).child(total.to_string()))
                 .child(div().flex_1())
                 .child(
@@ -573,7 +668,18 @@ impl StartScreen {
                 .child("Pinned first, then the latest. Double-click or Enter opens; drag a folder anywhere to add it."),
         )
         .child(div().h(px(20.)))
-        .child(div().id("start-list").flex().flex_col().gap(px(2.)).flex_shrink(1.).min_h_0().overflow_y_scroll().track_scroll(&self.list_scroll).children(rows))
+        .child(
+            div()
+                .id("start-list")
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .flex_shrink(1.)
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.list_scroll)
+                .children(rows),
+        )
         .when(searching, |this| {
             this.child(div().h(px(12.))).child(
                 div()
@@ -591,7 +697,13 @@ impl StartScreen {
                     .hover(|this| this.bg(t.veil(0x08)))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(StartEvent::PickFolder)))
                     .child(Icon::new(IconName::FolderOpen).size(px(14.)).text_color(t.text_secondary))
-                    .child(div().flex_1().text_size(px(12.5)).text_color(t.text_secondary).child(format!("Not here? Open a folder named {query}…")))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(12.5))
+                            .text_color(t.text_secondary)
+                            .child(format!("Not here? Open a folder named {query}…")),
+                    )
                     .child(ui::kbd(concat!(crate::actions::secondary_name!(), " O"), &t)),
             )
         })

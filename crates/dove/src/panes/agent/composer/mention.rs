@@ -13,11 +13,7 @@ pub(super) fn matches(text: &str, names: &[SharedString]) -> Vec<SharedString> {
         return Vec::new();
     }
     let typed = typed.to_lowercase();
-    names
-        .iter()
-        .filter(|name| name.to_lowercase().starts_with(&typed) && !name.eq_ignore_ascii_case(&typed))
-        .cloned()
-        .collect()
+    names.iter().filter(|name| name.to_lowercase().starts_with(&typed) && !name.eq_ignore_ascii_case(&typed)).cloned().collect()
 }
 
 /// The prompt once `name` is picked: `@name `, ready for the message.

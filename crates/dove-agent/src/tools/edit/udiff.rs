@@ -89,7 +89,10 @@ pub fn parse(text: &str, path: Option<&str>) -> Result<Vec<DiffFile>, Failure> {
                         if lines[at..].iter().all(|rest| !rest.starts_with(['+', '-', '@'])) {
                             break;
                         }
-                        return Err(fail(at, format!("{} is not a hunk line: hunk lines start with a space (unchanged), `-` or `+`.", quote(line))));
+                        return Err(fail(
+                            at,
+                            format!("{} is not a hunk line: hunk lines start with a space (unchanged), `-` or `+`.", quote(line)),
+                        ));
                     }
                 }
                 at += 1;
@@ -103,7 +106,10 @@ pub fn parse(text: &str, path: Option<&str>) -> Result<Vec<DiffFile>, Failure> {
     if files.is_empty() {
         return Err(Failure::new(kind::ARGS, "`diff` has no hunks: it needs `@@` lines followed by ` `, `-` and `+` lines."));
     }
-    if let Some(file) = files.iter().find(|file| file.hunks.is_empty() && file.old_path.is_some() && file.new_path.is_some() && file.old_path == file.new_path) {
+    if let Some(file) = files
+        .iter()
+        .find(|file| file.hunks.is_empty() && file.old_path.is_some() && file.new_path.is_some() && file.old_path == file.new_path)
+    {
         return Err(Failure::new(kind::ARGS, format!("`diff` has headers for {} but no hunks.", file.old_path.as_deref().unwrap_or(""))));
     }
     Ok(files)
@@ -142,7 +148,10 @@ pub fn apply(text: &str, hunks: &[Hunk], display: &str) -> Result<(String, bool)
             if !lines.is_empty() {
                 return Err(Failure::new(
                     kind::NO_MATCH,
-                    format!("Hunk {number} (`{}`) for {display} has only `+` lines, so where it goes is unknown; include a few unchanged lines around it.", hunk.header),
+                    format!(
+                        "Hunk {number} (`{}`) for {display} has only `+` lines, so where it goes is unknown; include a few unchanged lines around it.",
+                        hunk.header
+                    ),
                 ));
             }
             out.extend(added(hunk).map(str::to_owned));
@@ -218,7 +227,12 @@ fn missed(number: usize, hunk: &Hunk, lines: &[&str], old: &[&str], cursor: usiz
         Some((at, score)) => {
             let differs = old.iter().enumerate().find(|(k, line)| lines.get(at + k).is_none_or(|have| loose(have) != loose(line)));
             let detail = differs.map_or(String::new(), |(k, line)| {
-                format!("\nFirst difference, line {}:\n  diff: {}\n  file: {}", at + k + 1, quote(line), quote(lines.get(at + k).copied().unwrap_or("")))
+                format!(
+                    "\nFirst difference, line {}:\n  diff: {}\n  file: {}",
+                    at + k + 1,
+                    quote(line),
+                    quote(lines.get(at + k).copied().unwrap_or(""))
+                )
             });
             format!(" Most alike: lines {}–{} ({score} of {} lines match).{detail}", at + 1, at + old.len(), old.len())
         }
@@ -227,6 +241,9 @@ fn missed(number: usize, hunk: &Hunk, lines: &[&str], old: &[&str], cursor: usiz
     let after = if cursor > 0 { " after the previous hunk" } else { "" };
     Failure::new(
         kind::NO_MATCH,
-        format!("Hunk {number} (`{}`) for {display}: its unchanged and `-` lines aren't in the file{after}. Copy them from a fresh read.{hint}", hunk.header),
+        format!(
+            "Hunk {number} (`{}`) for {display}: its unchanged and `-` lines aren't in the file{after}. Copy them from a fresh read.{hint}",
+            hunk.header
+        ),
     )
 }

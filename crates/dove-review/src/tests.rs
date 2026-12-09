@@ -39,7 +39,8 @@ fn in_state(state: ThreadState) -> (Review, ThreadId, String) {
     let text = file(10);
     let mut review = Review::new();
     if matches!(state, ThreadState::Finding | ThreadState::Dismissed) {
-        let issue = Issue { path: format!("{PATH}:5"), severity: Severity::Major, problem: "Starves.".into(), fix: "Add a max wait.".into() };
+        let issue =
+            Issue { path: format!("{PATH}:5"), severity: Severity::Major, problem: "Starves.".into(), fix: "Add a max wait.".into() };
         let ids = review.import_findings(&[issue], &reviewer(), ThreadId(1), Timestamp(1_000), 1, |_| Some(text.as_str())).unwrap();
         if state == ThreadState::Dismissed {
             review.dismiss(ids[0]).unwrap();
@@ -130,7 +131,11 @@ fn every_transition_is_allowed_from_its_states_and_refused_from_the_rest() {
         ("Send to Worker", |review, id, _| review.send_finding(id, worker()).map(sent), &[(Finding, Open)]),
         ("Add to review (finding)", |review, id, _| review.add_finding_to_review(id, worker()).map(to), &[(Finding, Pending)]),
         ("Dismiss", |review, id, _| review.dismiss(id).map(to), &[(Finding, Dismissed)]),
-        ("Apply", |review, id, text| review.apply_suggestion(id, text, 9).map(|applied| to(applied.transition)), &[(Draft, Applied), (Pending, Applied), (Open, Applied)]),
+        (
+            "Apply",
+            |review, id, text| review.apply_suggestion(id, text, 9).map(|applied| to(applied.transition)),
+            &[(Draft, Applied), (Pending, Applied), (Open, Applied)],
+        ),
         ("Take out of the review", |review, id, _| review.remove_from_review(id).map(to), &[(Pending, Draft)]),
     ];
     for (name, action, allowed) in table {
@@ -182,7 +187,10 @@ fn refusals_say_why() {
     assert_eq!(review.apply_suggestion(id, &text, 2), Err(Refused::AgentWorking(id)));
     assert_eq!(review.resolve(id).unwrap_err().to_string(), "cannot resolve: t1 is working");
     assert_eq!(review.agent_started(ThreadId(99)), Err(Refused::NoSuchThread(ThreadId(99))));
-    assert_eq!(review.start_draft(id, Anchor::capture(PATH, Side::New, 0..1, &text, 1), worker(), Timestamp(0)), Err(Refused::DuplicateThread(id)));
+    assert_eq!(
+        review.start_draft(id, Anchor::capture(PATH, Side::New, 0..1, &text, 1), worker(), Timestamp(0)),
+        Err(Refused::DuplicateThread(id))
+    );
 
     // An empty comment cannot be added or sent; a suggestion alone can.
     let mut review = Review::new();
@@ -257,7 +265,10 @@ fn the_agents_first_tool_call_starts_every_thread_sent_to_it() {
     }
     review.send_review(false).unwrap();
     let started = review.agent_started_all(&worker());
-    assert_eq!(started.iter().map(|transition| (transition.thread, transition.to)).collect::<Vec<_>>(), [(first, ThreadState::Working), (second, ThreadState::Working)]);
+    assert_eq!(
+        started.iter().map(|transition| (transition.thread, transition.to)).collect::<Vec<_>>(),
+        [(first, ThreadState::Working), (second, ThreadState::Working)]
+    );
     assert_eq!(review.thread(other).unwrap().state, ThreadState::Open);
     assert!(review.agent_started_all(&worker()).is_empty());
 }
@@ -271,11 +282,15 @@ fn the_review_message_is_the_spec_example_byte_for_byte() {
     let mut review = Review::new();
     // Written out of order: the message is in file and line order anyway.
     let t6 = ThreadId(6);
-    review.start_draft(t6, Anchor::capture("crates/dove/src/settings.rs", Side::New, 111..112, &settings, 1), worker(), Timestamp(2)).unwrap();
+    review
+        .start_draft(t6, Anchor::capture("crates/dove/src/settings.rs", Side::New, 111..112, &settings, 1), worker(), Timestamp(2))
+        .unwrap();
     review.edit_body(t6, "Say the unit in the doc comment: milliseconds.").unwrap();
     review.add_to_review(t6).unwrap();
     let t5 = ThreadId(5);
-    review.start_draft(t5, Anchor::capture("crates/dove-git/src/gutter.rs", Side::New, 41..42, &gutter, 1), worker(), Timestamp(1)).unwrap();
+    review
+        .start_draft(t5, Anchor::capture("crates/dove-git/src/gutter.rs", Side::New, 41..42, &gutter, 1), worker(), Timestamp(1))
+        .unwrap();
     review.edit_body(t5, "This can starve under steady typing. Add a max wait.").unwrap();
     review.add_to_review(t5).unwrap();
 
@@ -297,7 +312,10 @@ fn the_review_message_is_the_spec_example_byte_for_byte() {
          \n\
          Answer in a thread with a paragraph that starts with its id: [t5] what you did, or why not."
     );
-    assert_eq!(sent.transitions.iter().map(|transition| (transition.from, transition.to)).collect::<Vec<_>>(), [(ThreadState::Pending, ThreadState::Open); 2]);
+    assert_eq!(
+        sent.transitions.iter().map(|transition| (transition.from, transition.to)).collect::<Vec<_>>(),
+        [(ThreadState::Pending, ThreadState::Open); 2]
+    );
 }
 
 #[test]
@@ -328,7 +346,14 @@ fn a_suggestion_goes_as_a_fenced_replacement_for_its_lines() {
     review.set_suggestion(id, Some(String::new())).unwrap();
     assert_eq!(
         review.send_now(id).unwrap().messages[0].text.lines().skip(2).collect::<Vec<_>>(),
-        ["[t7] crates/dove-git/src/gutter.rs:2", "> let a = 1;", "```suggestion", "```", "", "Answer in a thread with a paragraph that starts with its id: [t7] what you did, or why not."]
+        [
+            "[t7] crates/dove-git/src/gutter.rs:2",
+            "> let a = 1;",
+            "```suggestion",
+            "```",
+            "",
+            "Answer in a thread with a paragraph that starts with its id: [t7] what you did, or why not."
+        ]
     );
     let mut review = Review::new();
     let id = draft(&mut review, 8, text, 1..2, "Document it.");
@@ -350,7 +375,10 @@ fn pending_comments_for_different_agents_go_as_one_message_each() {
     }
     assert_eq!(review.pending_by_agent(), [(worker(), 2), (reviewer(), 1)]);
     let sent = review.send_review(false).unwrap();
-    assert_eq!(sent.messages.iter().map(|message| (message.to.name.as_str(), message.threads.clone())).collect::<Vec<_>>(), [("Worker", vec![c, a]), ("Reviewer", vec![b])]);
+    assert_eq!(
+        sent.messages.iter().map(|message| (message.to.name.as_str(), message.threads.clone())).collect::<Vec<_>>(),
+        [("Worker", vec![c, a]), ("Reviewer", vec![b])]
+    );
     assert!(sent.messages[0].text.starts_with("Review of your change: 2 comments."));
     assert!(sent.messages[1].text.starts_with("Review of your change: 1 comment."));
     assert!(review.pending_by_agent().is_empty());
@@ -493,7 +521,10 @@ fn move_to_finds_the_stored_text_nearby() {
     // Move to: no longer outdated, same state, on the new lines with their text.
     assert_eq!(review.move_to_match(id, &newer), Ok(17..19));
     let thread = review.thread(id).unwrap();
-    assert_eq!((thread.state, thread.outdated.clone(), thread.anchor.text.as_str()), (ThreadState::Pending, None, "    line 10\n    line 11"));
+    assert_eq!(
+        (thread.state, thread.outdated.clone(), thread.anchor.text.as_str()),
+        (ThreadState::Pending, None, "    line 10\n    line 11")
+    );
     assert_eq!(review.move_to_match(id, &newer), Err(Refused::NotOutdated(id)));
 
     // Text further away than the reach is not offered.
@@ -506,7 +537,9 @@ fn move_to_finds_the_stored_text_nearby() {
 
 #[test]
 fn an_outdated_thread_can_be_resolved_from_any_open_state_and_reopened_to_it() {
-    for state in [ThreadState::Draft, ThreadState::Pending, ThreadState::Open, ThreadState::Working, ThreadState::ToCheck, ThreadState::Finding] {
+    for state in
+        [ThreadState::Draft, ThreadState::Pending, ThreadState::Open, ThreadState::Working, ThreadState::ToCheck, ThreadState::Finding]
+    {
         let (mut review, id, old) = in_state(state);
         let new = old.replace("line 5\n", "something else\n");
         edit(&mut review, &old, &new, 4, &[]);
@@ -593,7 +626,16 @@ fn applying_a_pending_suggestion_edits_the_file_and_leaves_the_review() {
 
     let thread = review.thread(id).unwrap();
     assert_eq!((thread.anchor.range.clone(), thread.anchor.text.as_str(), thread.anchor.edit), (42..43, "    settle_and_wait();", 4));
-    assert_eq!(thread.applied, Some(Applied { edit: 4, from: ThreadState::Pending, was: 42..45, original: "    let a = settle();\n    let b = debounce(a);\n    wait(b);".into(), dropped: false }));
+    assert_eq!(
+        thread.applied,
+        Some(Applied {
+            edit: 4,
+            from: ThreadState::Pending,
+            was: 42..45,
+            original: "    let a = settle();\n    let b = debounce(a);\n    wait(b);".into(),
+            dropped: false
+        })
+    );
     assert_eq!(thread.marker(), Marker::Resolved);
     assert_eq!(line_label(&thread.applied.as_ref().unwrap().was), "L43\u{2013}45");
     assert_eq!(line_label(&thread.anchor.range), "L43");
@@ -685,7 +727,9 @@ fn several_applied_suggestions_are_told_in_one_line() {
     let message = review.send_now(third).unwrap().messages.remove(0).text;
     assert_eq!(
         message.lines().next(),
-        Some("You applied 2 suggestions yourself: crates/dove-git/src/gutter.rs:43 (was 43\u{2013}45), crates/dove-git/src/gutter.rs:1\u{2013}2 (was 1)")
+        Some(
+            "You applied 2 suggestions yourself: crates/dove-git/src/gutter.rs:43 (was 43\u{2013}45), crates/dove-git/src/gutter.rs:1\u{2013}2 (was 1)"
+        )
     );
 }
 
@@ -738,7 +782,8 @@ fn an_edit_by_the_user_outdates_the_threads_it_overlaps() {
     // A second thread on one of the lines the suggestion replaces.
     let inside = draft(&mut review, 8, &text, 43..44, "why debounce here?");
     let applied = review.apply_suggestion(id, &text, 4).unwrap();
-    let outdated: Vec<_> = applied.remapped.iter().filter(|remapped| remapped.outcome == RemapOutcome::Outdated).map(|remapped| remapped.thread).collect();
+    let outdated: Vec<_> =
+        applied.remapped.iter().filter(|remapped| remapped.outcome == RemapOutcome::Outdated).map(|remapped| remapped.thread).collect();
     assert_eq!(outdated, [inside]);
     assert_eq!(review.thread(inside).unwrap().outdated.as_ref().map(|outdated| outdated.edit), Some(4));
     // The applied thread itself is not outdated by its own edit.
@@ -778,8 +823,19 @@ fn findings_are_read_from_the_reviewers_report_and_wait_for_the_user() {
 
     let blocker = review.thread(ids[0]).unwrap();
     assert_eq!((blocker.state, blocker.severity, blocker.addressed_to.clone()), (ThreadState::Finding, Some(Severity::Blocker), None));
-    assert_eq!((blocker.anchor.path.as_str(), blocker.anchor.range.clone(), blocker.anchor.text.as_str(), blocker.anchor.edit), ("src/lib.rs", 87..88, "line 88", 3));
-    assert_eq!(blocker.comments, [Comment { author: Author::Agent(reviewer()), body: "The lock is released before the write.\n\nHold the guard until `flush` returns.".into(), suggestion: None, time: Timestamp(50) }]);
+    assert_eq!(
+        (blocker.anchor.path.as_str(), blocker.anchor.range.clone(), blocker.anchor.text.as_str(), blocker.anchor.edit),
+        ("src/lib.rs", 87..88, "line 88", 3)
+    );
+    assert_eq!(
+        blocker.comments,
+        [Comment {
+            author: Author::Agent(reviewer()),
+            body: "The lock is released before the write.\n\nHold the guard until `flush` returns.".into(),
+            suggestion: None,
+            time: Timestamp(50)
+        }]
+    );
     assert_eq!(blocker.marker(), Marker::Finding(Severity::Blocker));
     assert_eq!(review.thread(ids[1]).unwrap().anchor.text, "line 12\nline 13\nline 14");
     assert_eq!(review.thread(ids[1]).unwrap().comments[0].body, "Unused import.");
@@ -844,7 +900,10 @@ fn counts_markers_and_the_threads_pane_read_the_same_threads() {
     let findings = review.import_findings(&issues, &reviewer(), ThreadId(6), Timestamp(7), 3, |_| Some(text.as_str())).unwrap();
 
     let counts = review.counts();
-    assert_eq!(counts, Counts { comments: 6, pending: 1, to_check: 1, working: 1, findings: 2, unsent: 2, outdated: 0, pending_outdated: 0 });
+    assert_eq!(
+        counts,
+        Counts { comments: 6, pending: 1, to_check: 1, working: 1, findings: 2, unsent: 2, outdated: 0, pending_outdated: 0 }
+    );
     assert!(!counts.any_outdated() && counts.keep_asks_first());
     assert!(!Review::new().counts().keep_asks_first());
 
@@ -870,7 +929,10 @@ fn counts_markers_and_the_threads_pane_read_the_same_threads() {
     let files = review.files(ThreadFilter::All);
     assert_eq!(files.iter().map(|file| (file.path.as_str(), file.threads.len())).collect::<Vec<_>>(), [("a/first.rs", 1), (PATH, 6)]);
     let row = &files[1].threads[1];
-    assert_eq!((row.thread, row.state, row.first_line.as_str(), row.range.clone(), &row.author), (pending, ThreadState::Pending, "pending one", 9..12, &Author::User));
+    assert_eq!(
+        (row.thread, row.state, row.first_line.as_str(), row.range.clone(), &row.author),
+        (pending, ThreadState::Pending, "pending one", 9..12, &Author::User)
+    );
     assert_eq!(files[1].threads[4].severity, Some(Severity::Major));
     assert_eq!(files[1].threads[3].edits, [2]);
     let open = review.files(ThreadFilter::Open);
@@ -952,7 +1014,10 @@ fn answers_are_the_paragraphs_that_open_with_a_threads_id() {
                 Tests pass.";
     assert_eq!(
         parse_replies(text, &asked),
-        [(t5, "Added a max wait of 2 s:\n`settled_within(debounce, max_wait)`.".to_string()), (t6, "the doc comment says milliseconds now.".to_string())]
+        [
+            (t5, "Added a max wait of 2 s:\n`settled_within(debounce, max_wait)`.".to_string()),
+            (t6, "the doc comment says milliseconds now.".to_string())
+        ]
     );
     // The forms models write a reply in.
     for (text, body) in [
@@ -1018,6 +1083,11 @@ fn a_reviewers_report_is_read_from_its_result() {
     // In a fence, or bare.
     assert!(ReviewerReport::from_result("```json\n{\"verdict\":\"approve\"}\n```").is_some_and(|report| report.issues.is_empty()));
     // A worker's result is not a report.
-    assert_eq!(ReviewerReport::from_result("<agent-report from=\"Worker\" agent=\"worker\" status=\"done\">\n<output>\nDone: {three} edits.\n</output>\n</agent-report>"), None);
+    assert_eq!(
+        ReviewerReport::from_result(
+            "<agent-report from=\"Worker\" agent=\"worker\" status=\"done\">\n<output>\nDone: {three} edits.\n</output>\n</agent-report>"
+        ),
+        None
+    );
     assert_eq!(ReviewerReport::from_result("no output"), None);
 }

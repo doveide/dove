@@ -18,8 +18,8 @@
 use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 use dove_flow::model::{
-    AgentNode, Condition, Effort, Node, NodeColor, NodeId, NodeKind, PinType, PrCommentFilter, ReportWhen, Returns, Schedule,
-    Swarm, SwarmId, WireKind,
+    AgentNode, Condition, Effort, Node, NodeColor, NodeId, NodeKind, PinType, PrCommentFilter, ReportWhen, Returns, Schedule, Swarm,
+    SwarmId, WireKind,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -46,11 +46,20 @@ const COLORS: [NodeColor; 6] = [NodeColor::Teal, NodeColor::Indigo, NodeColor::P
 #[derive(Clone, Debug)]
 pub enum InspectorEvent {
     /// A model select clicked: pick `node`'s model, from under `anchor`.
-    PickModel { node: NodeId, anchor: Bounds<Pixels> },
+    PickModel {
+        node: NodeId,
+        anchor: Bounds<Pixels>,
+    },
     /// "+ Tool": the tools menu for `node` at `at`.
-    Tools { node: NodeId, at: Point<Pixels> },
+    Tools {
+        node: NodeId,
+        at: Point<Pixels>,
+    },
     /// "Add an input": what can feed `node`, at `at`.
-    AddInput { node: NodeId, at: Point<Pixels> },
+    AddInput {
+        node: NodeId,
+        at: Point<Pixels>,
+    },
     Notice(SharedString),
 }
 
@@ -128,7 +137,16 @@ impl Inspector {
     }
 
     /// A one-line field for `key`, holding `value` unless it has the keys.
-    fn line(&mut self, owner: &str, field: &'static str, value: &str, placeholder: &'static str, write: Write, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+    fn line(
+        &mut self,
+        owner: &str,
+        field: &'static str,
+        value: &str,
+        placeholder: &'static str,
+        write: Write,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
         let key = Key { owner: owner.to_owned(), field };
         if let Some((state, _)) = self.lines.get(&key) {
             let state = state.clone();
@@ -150,7 +168,16 @@ impl Inspector {
     }
 
     /// A text area for `key` (instructions, a question).
-    fn area(&mut self, owner: &str, field: &'static str, value: &str, placeholder: &'static str, write: Write, window: &mut Window, cx: &mut Context<Self>) -> Entity<TextareaState> {
+    fn area(
+        &mut self,
+        owner: &str,
+        field: &'static str,
+        value: &str,
+        placeholder: &'static str,
+        write: Write,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextareaState> {
         let key = Key { owner: owner.to_owned(), field };
         if let Some((state, _)) = self.areas.get(&key) {
             let state = state.clone();
@@ -187,7 +214,17 @@ impl Inspector {
         })
     }
 
-    fn render_head(&mut self, owner: &str, icon: IconName, color: NodeColor, name: &str, set_color: Rc<dyn Fn(NodeColor, &mut App)>, write: Write, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn render_head(
+        &mut self,
+        owner: &str,
+        icon: IconName,
+        color: NodeColor,
+        name: &str,
+        set_color: Rc<dyn Fn(NodeColor, &mut App)>,
+        write: Write,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let t = tokens(cx);
         let state = self.line(owner, "name", name, "Name", write, window, cx);
         let shown = hue(color, &t);
@@ -215,7 +252,12 @@ impl Inspector {
                     .flex_1()
                     .min_w_0()
                     .gap(px(6.))
-                    .child(ui::field_box(&t).w(px(230.)).h(px(28.)).child(Input::new(&state).appearance(false).px_0().py_0().text_size(px(12.5))))
+                    .child(
+                        ui::field_box(&t)
+                            .w(px(230.))
+                            .h(px(28.))
+                            .child(Input::new(&state).appearance(false).px_0().py_0().text_size(px(12.5))),
+                    )
                     .child(h_flex().gap(px(6.)).children(COLORS.iter().enumerate().map(|(ix, choice)| {
                         let set_color = set_color.clone();
                         let choice = *choice;
@@ -257,7 +299,8 @@ impl Inspector {
                 let _ = doc.update(cx, |doc, cx| doc.update_whole(&id, None, |node| node.color = Some(color), cx));
             })
         };
-        let head = self.render_head(&owner, node_card::node_icon(&node), geometry::node_color(&node), &name, set_color, write_name, window, cx);
+        let head =
+            self.render_head(&owner, node_card::node_icon(&node), geometry::node_color(&node), &name, set_color, write_name, window, cx);
         let mut body = v_flex().w_full().child(head);
         match &node.kind {
             NodeKind::Agent(agent) | NodeKind::TeamLead(agent) => {
@@ -271,7 +314,11 @@ impl Inspector {
                     }
                 });
                 let state = self.area(&owner, "question", question, "What to ask you", write, window, cx);
-                body = body.child(ui::section("It asks you", None, &t).child(area_box(&state, &t)).child(note("The run waits here until you answer in the task.", &t)));
+                body = body.child(
+                    ui::section("It asks you", None, &t)
+                        .child(area_box(&state, &t))
+                        .child(note("The run waits here until you answer in the task.", &t)),
+                );
             }
             NodeKind::RunCommand { command, .. } => {
                 let write = self.kind_writer(&id, "command", |kind, text| {
@@ -289,21 +336,36 @@ impl Inspector {
                     }
                 });
                 let state = self.line(&owner, "filter", filter.as_deref().unwrap_or(""), "every test", write, window, cx);
-                body = body.child(ui::section("Which tests", None, &t).child(mono_box(&state, &t)).child(note("passed is yes when every test passed.", &t)));
+                body = body.child(
+                    ui::section("Which tests", None, &t)
+                        .child(mono_box(&state, &t))
+                        .child(note("passed is yes when every test passed.", &t)),
+                );
             }
             NodeKind::Build { check_only, .. } => {
                 let on = *check_only;
                 let doc = doc.clone();
                 let id = id.clone();
-                body = body.child(ui::section("Build", None, &t).child(switch_row("flow-build-check", "Only check, don't build", on, &t, move |on, _, cx| {
-                    let _ = doc.update(cx, |doc, cx| {
-                        doc.update_node(&id, None, |kind| {
-                            if let NodeKind::Build { check_only, .. } = kind {
-                                *check_only = on;
-                            }
-                        }, cx)
-                    });
-                })));
+                body = body.child(ui::section("Build", None, &t).child(switch_row(
+                    "flow-build-check",
+                    "Only check, don't build",
+                    on,
+                    &t,
+                    move |on, _, cx| {
+                        let _ = doc.update(cx, |doc, cx| {
+                            doc.update_node(
+                                &id,
+                                None,
+                                |kind| {
+                                    if let NodeKind::Build { check_only, .. } = kind {
+                                        *check_only = on;
+                                    }
+                                },
+                                cx,
+                            )
+                        });
+                    },
+                )));
             }
             NodeKind::OpenPullRequest { title, draft } => {
                 let write = self.kind_writer(&id, "title", |kind, text| {
@@ -320,11 +382,16 @@ impl Inspector {
                         .child(ui::field_box(&t).h(px(28.)).child(Input::new(&state).appearance(false).px_0().py_0().text_size(px(12.5))))
                         .child(switch_row("flow-pr-draft", "Open it as a draft", on, &t, move |on, _, cx| {
                             let _ = doc.update(cx, |doc, cx| {
-                                doc.update_node(&id, None, |kind| {
-                                    if let NodeKind::OpenPullRequest { draft, .. } = kind {
-                                        *draft = on;
-                                    }
-                                }, cx)
+                                doc.update_node(
+                                    &id,
+                                    None,
+                                    |kind| {
+                                        if let NodeKind::OpenPullRequest { draft, .. } = kind {
+                                            *draft = on;
+                                        }
+                                    },
+                                    cx,
+                                )
                             });
                         })),
                 );
@@ -339,21 +406,38 @@ impl Inspector {
                 let id = id.clone();
                 body = body.child(
                     ui::section("When", None, &t)
-                        .child(ui::options("flow-report-when", &["Always", "When it fails", "When it works"], when, &t, move |ix, _, cx| {
-                            let _ = doc.update(cx, |doc, cx| {
-                                doc.update_node(&id, None, |kind| {
-                                    if let NodeKind::ReportToYou(report) = kind {
-                                        report.when = [ReportWhen::Always, ReportWhen::OnFailure, ReportWhen::OnSuccess][ix];
-                                    }
-                                }, cx)
-                            });
-                        }))
+                        .child(ui::options(
+                            "flow-report-when",
+                            &["Always", "When it fails", "When it works"],
+                            when,
+                            &t,
+                            move |ix, _, cx| {
+                                let _ = doc.update(cx, |doc, cx| {
+                                    doc.update_node(
+                                        &id,
+                                        None,
+                                        |kind| {
+                                            if let NodeKind::ReportToYou(report) = kind {
+                                                report.when = [ReportWhen::Always, ReportWhen::OnFailure, ReportWhen::OnSuccess][ix];
+                                            }
+                                        },
+                                        cx,
+                                    )
+                                });
+                            },
+                        ))
                         .child(note("In the task's chat: what each input carried, as a summary.", &t)),
                 );
             }
             kind if kind.is_trigger() => body = body.child(self.render_trigger(&node, &owner, window, cx)),
-            NodeKind::SwarmInput => body = body.child(ui::section("From the flow", None, &t).child(note("What the team node gets: its request goes to the Lead.", &t))),
-            NodeKind::SwarmOutput { .. } => body = body.child(ui::section("Back to the flow", None, &t).child(note("What the team node returns: what's plugged in here.", &t))),
+            NodeKind::SwarmInput => {
+                body = body
+                    .child(ui::section("From the flow", None, &t).child(note("What the team node gets: its request goes to the Lead.", &t)))
+            }
+            NodeKind::SwarmOutput { .. } => {
+                body = body
+                    .child(ui::section("Back to the flow", None, &t).child(note("What the team node returns: what's plugged in here.", &t)))
+            }
             _ => {}
         }
         body
@@ -375,7 +459,9 @@ impl Inspector {
             let anchor = bounds.clone();
             let id = id.clone();
             ui::select("flow-model", model, Some(node_card::model_glyph(logo, 13., t.text)), &t)
-                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(InspectorEvent::PickModel { node: id.clone(), anchor: anchor.get() })))
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    cx.emit(InspectorEvent::PickModel { node: id.clone(), anchor: anchor.get() })
+                }))
                 .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().size_full())
                 .relative()
         };
@@ -384,16 +470,23 @@ impl Inspector {
             let id = id.clone();
             ui::options("flow-effort", &["Low", "Med", "High"], picked, &t, move |ix, _, cx| {
                 let _ = doc.update(cx, |doc, cx| {
-                    doc.update_node(&id, None, |kind| {
-                        if let Some(agent) = agent_mut(kind) {
-                            agent.model = geometry::strip_effort(&agent.model).to_owned();
-                            agent.effort = Some([Effort::Low, Effort::Medium, Effort::High][ix]);
-                        }
-                    }, cx)
+                    doc.update_node(
+                        &id,
+                        None,
+                        |kind| {
+                            if let Some(agent) = agent_mut(kind) {
+                                agent.model = geometry::strip_effort(&agent.model).to_owned();
+                                agent.effort = Some([Effort::Low, Effort::Medium, Effort::High][ix]);
+                            }
+                        },
+                        cx,
+                    )
                 });
             })
         };
-        out.push(ui::section("Model", None, &t).child(h_flex().w_full().gap(px(8.)).child(model_select).child(div().flex_1()).child(effort)));
+        out.push(
+            ui::section("Model", None, &t).child(h_flex().w_full().gap(px(8.)).child(model_select).child(div().flex_1()).child(effort)),
+        );
 
         // Instructions.
         let write = self.kind_writer(&id, "instructions", |kind, text| {
@@ -436,7 +529,12 @@ impl Inspector {
                             .child(Icon::new(IconName::X).size(px(16.)).text_color(t.text_muted))
                             .on_click(move |_, _, cx| {
                                 let _ = doc.update(cx, |doc, cx| {
-                                    if let Some(edit) = Edit::remove(doc.flow(), doc.scope(), &Default::default(), &std::collections::BTreeSet::from([wire_id.clone()])) {
+                                    if let Some(edit) = Edit::remove(
+                                        doc.flow(),
+                                        doc.scope(),
+                                        &Default::default(),
+                                        &std::collections::BTreeSet::from([wire_id.clone()]),
+                                    ) {
                                         doc.apply(edit, cx);
                                     }
                                 });
@@ -446,9 +544,9 @@ impl Inspector {
         }
         {
             let id = id.clone();
-            gets = gets.child(ui::add_link("flow-add-input", "Add an input", &t).on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
-                cx.emit(InspectorEvent::AddInput { node: id.clone(), at: event.position() })
-            })));
+            gets = gets.child(ui::add_link("flow-add-input", "Add an input", &t).on_click(cx.listener(
+                move |_, event: &ClickEvent, _, cx| cx.emit(InspectorEvent::AddInput { node: id.clone(), at: event.position() }),
+            )));
         }
         let conversation = agent.sees_conversation;
         let files = !agent.no_project_files;
@@ -457,11 +555,16 @@ impl Inspector {
             let id = id.clone();
             gets = gets.child(switch_row("flow-conversation", "The task's conversation", conversation, &t, move |on, _, cx| {
                 let _ = doc.update(cx, |doc, cx| {
-                    doc.update_node(&id, None, |kind| {
-                        if let Some(agent) = agent_mut(kind) {
-                            agent.sees_conversation = on;
-                        }
-                    }, cx)
+                    doc.update_node(
+                        &id,
+                        None,
+                        |kind| {
+                            if let Some(agent) = agent_mut(kind) {
+                                agent.sees_conversation = on;
+                            }
+                        },
+                        cx,
+                    )
                 });
             }));
         }
@@ -470,11 +573,16 @@ impl Inspector {
             let id = id.clone();
             gets = gets.child(switch_row("flow-project-files", "Project files, read only", files, &t, move |on, _, cx| {
                 let _ = doc.update(cx, |doc, cx| {
-                    doc.update_node(&id, None, |kind| {
-                        if let Some(agent) = agent_mut(kind) {
-                            agent.no_project_files = !on;
-                        }
-                    }, cx)
+                    doc.update_node(
+                        &id,
+                        None,
+                        |kind| {
+                            if let Some(agent) = agent_mut(kind) {
+                                agent.no_project_files = !on;
+                            }
+                        },
+                        cx,
+                    )
                 });
             }));
         }
@@ -487,7 +595,14 @@ impl Inspector {
                 .rounded(px(6.))
                 .bg(with_alpha(t.yellow, 0x14))
                 .child(Icon::new(IconName::Eye).size(px(15.)).text_color(t.yellow))
-                .child(div().flex_1().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_secondary).child("Only what's plugged in or switched on is sent.")),
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(11.5))
+                        .line_height(px(16.))
+                        .text_color(t.text_secondary)
+                        .child("Only what's plugged in or switched on is sent."),
+                ),
         );
         out.push(gets);
 
@@ -508,7 +623,9 @@ impl Inspector {
                     .bg(t.veil(0x0a))
                     .child(ui::dot(hue(geometry::node_color(asked), &t)))
                     .child(div().text_size(px(12.5)).text_color(t.text).child(geometry::node_title(&flow.swarms, asked)))
-                    .when(!ask.purpose.trim().is_empty(), |row| row.child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(ask.purpose.clone())))
+                    .when(!ask.purpose.trim().is_empty(), |row| {
+                        row.child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(ask.purpose.clone()))
+                    })
                     .child(div().flex_1())
                     .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(format!("up to {}×", ask.max))),
             );
@@ -525,14 +642,23 @@ impl Inspector {
             uses = uses.child(div().text_size(px(12.5)).text_color(t.text_muted).child("No tools"));
         } else {
             for chip in &chips {
-                uses = uses.child(div().px(px(6.)).py(px(2.)).rounded(px(5.)).bg(t.flow.tool_chip_bg).text_size(px(11.5)).text_color(t.text_secondary).child(chip.label()));
+                uses = uses.child(
+                    div()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(5.))
+                        .bg(t.flow.tool_chip_bg)
+                        .text_size(px(11.5))
+                        .text_color(t.text_secondary)
+                        .child(chip.label()),
+                );
             }
         }
         {
             let id = id.clone();
-            uses = uses.child(div().flex_1()).child(ui::outline("flow-add-tool", "Tool", Some(IconName::Plus), &t).on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
-                cx.emit(InspectorEvent::Tools { node: id.clone(), at: event.position() })
-            })));
+            uses = uses.child(div().flex_1()).child(ui::outline("flow-add-tool", "Tool", Some(IconName::Plus), &t).on_click(
+                cx.listener(move |_, event: &ClickEvent, _, cx| cx.emit(InspectorEvent::Tools { node: id.clone(), at: event.position() })),
+            ));
         }
         out.push(ui::section("Can use", None, &t).child(uses));
 
@@ -557,11 +683,16 @@ impl Inspector {
                         let id = id.clone();
                         crate::kit::MenuItem::new(pin_word(ty)).checked(ty == returns.ty).on_select(move |_, cx| {
                             let _ = doc.update(cx, |doc, cx| {
-                                doc.update_node(&id, None, |kind| {
-                                    if let Some(agent) = agent_mut(kind) {
-                                        agent.returns.get_or_insert_with(Returns::default).ty = ty;
-                                    }
-                                }, cx)
+                                doc.update_node(
+                                    &id,
+                                    None,
+                                    |kind| {
+                                        if let Some(agent) = agent_mut(kind) {
+                                            agent.returns.get_or_insert_with(Returns::default).ty = ty;
+                                        }
+                                    },
+                                    cx,
+                                )
                             });
                         })
                     })
@@ -569,16 +700,11 @@ impl Inspector {
                 super::open_menu(items, event.position(), 160., window, cx);
             })
         };
-        out.push(
-            ui::section("Returns", None, &t).child(
-                h_flex()
-                    .w_full()
-                    .gap(px(8.))
-                    .child(ty_select)
-                    .child(div().text_size(px(12.)).text_color(t.text_muted).child("as"))
-                    .child(ui::field_box(&t).w(px(120.)).h(px(28.)).child(Input::new(&state).appearance(false).px_0().py_0().text_size(px(12.5)))),
+        out.push(ui::section("Returns", None, &t).child(
+            h_flex().w_full().gap(px(8.)).child(ty_select).child(div().text_size(px(12.)).text_color(t.text_muted).child("as")).child(
+                ui::field_box(&t).w(px(120.)).h(px(28.)).child(Input::new(&state).appearance(false).px_0().py_0().text_size(px(12.5))),
             ),
-        );
+        ));
         out
     }
 
@@ -595,7 +721,9 @@ impl Inspector {
                     let anchor = bounds.clone();
                     let id = id.clone();
                     ui::select("flow-check-model", name, Some(node_card::model_glyph(logo, 13., t.text)), &t)
-                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(InspectorEvent::PickModel { node: id.clone(), anchor: anchor.get() })))
+                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                            cx.emit(InspectorEvent::PickModel { node: id.clone(), anchor: anchor.get() })
+                        }))
                         .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().size_full())
                         .relative()
                 };
@@ -620,9 +748,14 @@ impl Inspector {
                     }
                 });
                 let state = self.line(owner, "contains", text, "the words to look for", write, window, cx);
-                out.push(ui::section("yes when it says", None, &t).child(ui::field_box(&t).h(px(28.)).child(Input::new(&state).appearance(false).px_0().py_0().text_size(px(12.5)))));
+                out.push(
+                    ui::section("yes when it says", None, &t)
+                        .child(ui::field_box(&t).h(px(28.)).child(Input::new(&state).appearance(false).px_0().py_0().text_size(px(12.5)))),
+                );
             }
-            Condition::Field { path, .. } => out.push(ui::section("It checks", None, &t).child(note(format!("The field {path} of what's plugged in."), &t))),
+            Condition::Field { path, .. } => {
+                out.push(ui::section("It checks", None, &t).child(note(format!("The field {path} of what's plugged in."), &t)))
+            }
         }
         out
     }
@@ -651,15 +784,26 @@ impl Inspector {
                 {
                     let doc = doc.clone();
                     let id = id.clone();
-                    section = section.child(ui::options("flow-schedule", &["Every day", "Weekdays", "Every N minutes"], picked, &t, move |ix, _, cx| {
-                        let _ = doc.update(cx, |doc, cx| {
-                            doc.update_node(&id, None, |kind| {
-                                if let NodeKind::OnSchedule { schedule } = kind {
-                                    *schedule = reschedule(schedule, ix);
-                                }
-                            }, cx)
-                        });
-                    }));
+                    section = section.child(ui::options(
+                        "flow-schedule",
+                        &["Every day", "Weekdays", "Every N minutes"],
+                        picked,
+                        &t,
+                        move |ix, _, cx| {
+                            let _ = doc.update(cx, |doc, cx| {
+                                doc.update_node(
+                                    &id,
+                                    None,
+                                    |kind| {
+                                        if let NodeKind::OnSchedule { schedule } = kind {
+                                            *schedule = reschedule(schedule, ix);
+                                        }
+                                    },
+                                    cx,
+                                )
+                            });
+                        },
+                    ));
                 }
                 let write = self.kind_writer(&id, "schedule", |kind, text| {
                     if let NodeKind::OnSchedule { schedule } = kind {
@@ -674,7 +818,9 @@ impl Inspector {
                     }
                 });
                 let state = self.line(owner, "schedule", &at, "09:00", write, window, cx);
-                section = section.child(ui::field_box(&t).w(px(120.)).h(px(28.)).child(Input::new(&state).appearance(false).px_0().py_0().text_size(px(12.5))));
+                section = section.child(
+                    ui::field_box(&t).w(px(120.)).h(px(28.)).child(Input::new(&state).appearance(false).px_0().py_0().text_size(px(12.5))),
+                );
             }
             NodeKind::OnPrComment { filter } => {
                 let picked = match filter {
@@ -685,19 +831,30 @@ impl Inspector {
                 {
                     let doc = doc.clone();
                     let id = id.clone();
-                    section = section.child(ui::options("flow-pr-filter", &["Mentions you", "Any comment", "With a label"], picked, &t, move |ix, _, cx| {
-                        let _ = doc.update(cx, |doc, cx| {
-                            doc.update_node(&id, None, |kind| {
-                                if let NodeKind::OnPrComment { filter } = kind {
-                                    *filter = match ix {
-                                        0 => PrCommentFilter::Mentions,
-                                        1 => PrCommentFilter::Any,
-                                        _ => PrCommentFilter::Label { label: "dove".to_owned() },
-                                    };
-                                }
-                            }, cx)
-                        });
-                    }));
+                    section = section.child(ui::options(
+                        "flow-pr-filter",
+                        &["Mentions you", "Any comment", "With a label"],
+                        picked,
+                        &t,
+                        move |ix, _, cx| {
+                            let _ = doc.update(cx, |doc, cx| {
+                                doc.update_node(
+                                    &id,
+                                    None,
+                                    |kind| {
+                                        if let NodeKind::OnPrComment { filter } = kind {
+                                            *filter = match ix {
+                                                0 => PrCommentFilter::Mentions,
+                                                1 => PrCommentFilter::Any,
+                                                _ => PrCommentFilter::Label { label: "dove".to_owned() },
+                                            };
+                                        }
+                                    },
+                                    cx,
+                                )
+                            });
+                        },
+                    ));
                 }
                 // Which label: "dove" until it's changed.
                 if let PrCommentFilter::Label { label } = filter {
@@ -707,7 +864,8 @@ impl Inspector {
                         }
                     });
                     let state = self.line(owner, "pr-label", label, "dove", write, window, cx);
-                    section = section.child(ui::field_box(&t).h(px(28.)).child(Input::new(&state).appearance(false).px_0().py_0().text_size(px(12.5))));
+                    section = section
+                        .child(ui::field_box(&t).h(px(28.)).child(Input::new(&state).appearance(false).px_0().py_0().text_size(px(12.5))));
                 }
             }
             NodeKind::OnMerge { branch } | NodeKind::OnPullRequest { branch } => {
@@ -726,7 +884,8 @@ impl Inspector {
                     }
                 });
                 let state = self.line(owner, "label", label.as_deref().unwrap_or(""), "any label", write, window, cx);
-                section = section.child(ui::field_box(&t).h(px(28.)).child(Input::new(&state).appearance(false).px_0().py_0().text_size(px(12.5))));
+                section = section
+                    .child(ui::field_box(&t).h(px(28.)).child(Input::new(&state).appearance(false).px_0().py_0().text_size(px(12.5))));
             }
             _ => {}
         }
@@ -811,7 +970,11 @@ impl Inspector {
                     .child(node_card::model_glyph(logo, 12., t.text_secondary))
                     .child(div().text_size(px(11.5)).text_color(t.text_muted).child(model))
                     .child(div().flex_1())
-                    .child(div().text_size(px(11.5)).text_color(t.text_muted).child(if copies > 1 { format!("up to {copies}") } else { "1".to_owned() }))
+                    .child(div().text_size(px(11.5)).text_color(t.text_muted).child(if copies > 1 {
+                        format!("up to {copies}")
+                    } else {
+                        "1".to_owned()
+                    }))
                     .on_click(move |_, _, cx| {
                         let member_id = member_id.clone();
                         let enter = enter.clone();
@@ -843,9 +1006,13 @@ impl Inspector {
         let gets = {
             let put = put.clone();
             ui::section("Members get", None, &t)
-                .child(ui::options("flow-members-get", &["Only what the Lead sends", "Also the request"], usize::from(swarm.members_get_request), &t, move |ix, _, cx| {
-                    put(&|swarm: &mut Swarm| swarm.members_get_request = ix == 1, cx)
-                }))
+                .child(ui::options(
+                    "flow-members-get",
+                    &["Only what the Lead sends", "Also the request"],
+                    usize::from(swarm.members_get_request),
+                    &t,
+                    move |ix, _, cx| put(&|swarm: &mut Swarm| swarm.members_get_request = ix == 1, cx),
+                ))
                 .child(
                     div()
                         .text_size(px(11.5))
@@ -867,10 +1034,16 @@ impl Inspector {
                         .gap(px(8.))
                         .child(div().text_size(px(12.5)).text_color(t.text).child("Questions to members"))
                         .child(div().flex_1())
-                        .child(ui::stepper("flow-team-questions", questions.map_or("any".to_owned(), |n| n.to_string()), "at most", &t, move |up, _, cx| {
-                            let next = step_count(questions, up);
-                            up_q(&move |swarm: &mut Swarm| swarm.questions = next, cx)
-                        })),
+                        .child(ui::stepper(
+                            "flow-team-questions",
+                            questions.map_or("any".to_owned(), |n| n.to_string()),
+                            "at most",
+                            &t,
+                            move |up, _, cx| {
+                                let next = step_count(questions, up);
+                                up_q(&move |swarm: &mut Swarm| swarm.questions = next, cx)
+                            },
+                        )),
                 )
                 .child(
                     h_flex()
@@ -878,10 +1051,16 @@ impl Inspector {
                         .gap(px(8.))
                         .child(div().text_size(px(12.5)).text_color(t.text).child("Spend per run"))
                         .child(div().flex_1())
-                        .child(ui::stepper("flow-team-spend", spend.map_or("any".to_owned(), ui::money), "at most", &t, move |up, _, cx| {
-                            let next = step_money(spend, up);
-                            up_s(&move |swarm: &mut Swarm| swarm.spend = next, cx)
-                        })),
+                        .child(ui::stepper(
+                            "flow-team-spend",
+                            spend.map_or("any".to_owned(), ui::money),
+                            "at most",
+                            &t,
+                            move |up, _, cx| {
+                                let next = step_money(spend, up);
+                                up_s(&move |swarm: &mut Swarm| swarm.spend = next, cx)
+                            },
+                        )),
                 )
         };
 
@@ -909,7 +1088,9 @@ impl Inspector {
                         .child(crate::pages::settings::kit::toggle("flow-team-reuse", saved, &t, move |on, _, cx| {
                             let result = if on { teams::save(&swarm) } else { teams::remove(&swarm.name) };
                             if let Err(err) = result {
-                                let _ = this.update(cx, |_, cx| cx.emit(InspectorEvent::Notice(format!("The team couldn't be saved: {err}").into())));
+                                let _ = this.update(cx, |_, cx| {
+                                    cx.emit(InspectorEvent::Notice(format!("The team couldn't be saved: {err}").into()))
+                                });
                             }
                             cx.refresh_windows();
                         })),
@@ -929,7 +1110,8 @@ impl Inspector {
         let uses = models::uses(flow, &catalog);
         let now: f64 = uses.iter().map(|model| model.cost).sum();
         let before = doc.ai().map(|ai| models::uses(&ai.before, &catalog).iter().map(|model| model.cost).sum::<f64>());
-        let mut list = v_flex().w_full().gap(px(4.)).px(px(14.)).py(px(12.)).border_b_1().border_color(t.veil(0x0f)).child(ui::caps("MODELS", &t));
+        let mut list =
+            v_flex().w_full().gap(px(4.)).px(px(14.)).py(px(12.)).border_b_1().border_color(t.veil(0x0f)).child(ui::caps("MODELS", &t));
         for model in &uses {
             list = list.child(
                 h_flex()
@@ -938,10 +1120,18 @@ impl Inspector {
                     .gap(px(7.))
                     .child(node_card::model_glyph(model.logo, 13., t.text))
                     .child(div().text_size(px(12.5)).text_color(t.text).child(model.name.clone()))
-                    .when(model.logo.is_none() && !model.provider.is_empty(), |row| row.child(div().text_size(px(11.5)).text_color(t.text_muted).child(model.provider.clone())))
+                    .when(model.logo.is_none() && !model.provider.is_empty(), |row| {
+                        row.child(div().text_size(px(11.5)).text_color(t.text_muted).child(model.provider.clone()))
+                    })
                     .child(div().flex_1())
-                    .child(div().text_size(px(11.5)).text_color(t.text_muted).child(if model.nodes == 1 { "1 node".to_owned() } else { format!("{} nodes", model.nodes) }))
-                    .child(div().w(px(44.)).flex().justify_end().text_size(px(11.5)).text_color(t.text_secondary).child(ui::money(model.cost))),
+                    .child(div().text_size(px(11.5)).text_color(t.text_muted).child(if model.nodes == 1 {
+                        "1 node".to_owned()
+                    } else {
+                        format!("{} nodes", model.nodes)
+                    }))
+                    .child(
+                        div().w(px(44.)).flex().justify_end().text_size(px(11.5)).text_color(t.text_secondary).child(ui::money(model.cost)),
+                    ),
             );
         }
         if uses.is_empty() {
@@ -964,7 +1154,14 @@ impl Inspector {
                     _ => row.child(div().text_size(px(12.5)).text_color(t.text_muted).child(ui::money(now))),
                 }),
         );
-        let mut talk = v_flex().w_full().gap(px(6.)).px(px(14.)).py(px(12.)).border_b_1().border_color(t.veil(0x0f)).child(ui::caps("WHO TALKS TO WHOM", &t));
+        let mut talk = v_flex()
+            .w_full()
+            .gap(px(6.))
+            .px(px(14.))
+            .py(px(12.))
+            .border_b_1()
+            .border_color(t.veil(0x0f))
+            .child(ui::caps("WHO TALKS TO WHOM", &t));
         let graph = &flow.graph;
         let mut any = false;
         for wire in graph.wires.iter().filter(|wire| geometry::is_ask(wire)) {
@@ -1066,7 +1263,10 @@ fn area_box(state: &Entity<TextareaState>, t: &Tokens) -> Div {
 }
 
 fn mono_box(state: &Entity<InputState>, t: &Tokens) -> Div {
-    ui::field_box(t).h(px(28.)).font_family(t.mono_font.clone()).child(Input::new(state).appearance(false).px_0().py_0().text_size(px(11.5)))
+    ui::field_box(t)
+        .h(px(28.))
+        .font_family(t.mono_font.clone())
+        .child(Input::new(state).appearance(false).px_0().py_0().text_size(px(11.5)))
 }
 
 fn switch_row(id: &'static str, label: &'static str, on: bool, t: &Tokens, flip: impl Fn(bool, &mut Window, &mut App) + 'static) -> Div {
@@ -1089,14 +1289,7 @@ impl Render for Inspector {
             (None, Some(swarm)) => self.render_team(swarm, None, window, cx),
             (None, None) => self.render_flow(cx),
         };
-        v_flex()
-            .id("flow-details")
-            .flex_none()
-            .w(px(RIGHT_W))
-            .h_full()
-            .bg(t.chrome_bg)
-            .overflow_y_scroll()
-            .child(body)
+        v_flex().id("flow-details").flex_none().w(px(RIGHT_W)).h_full().bg(t.chrome_bg).overflow_y_scroll().child(body)
     }
 }
 

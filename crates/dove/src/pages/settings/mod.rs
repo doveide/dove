@@ -21,9 +21,9 @@ pub mod keys;
 pub mod kit;
 pub mod kit_more;
 pub mod notifications;
+mod picker;
 pub mod projects;
 pub mod restart;
-mod picker;
 pub mod rules;
 pub mod spending;
 pub mod terminal;
@@ -298,7 +298,8 @@ impl SettingsView {
 
     fn render_nav(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
-        let counts = (!self.query.is_empty()).then(|| self.matches(cx).into_iter().map(|(page, found)| (page.id, found.len())).collect::<Vec<_>>());
+        let counts =
+            (!self.query.is_empty()).then(|| self.matches(cx).into_iter().map(|(page, found)| (page.id, found.len())).collect::<Vec<_>>());
         let project = self.shown(cx).map(|root| kit::project_name(&root));
         // With no project open, Settings was opened over the start screen.
         let back_label = match self.back {
@@ -354,7 +355,9 @@ impl SettingsView {
             .child(Icon::new(IconName::Search).size(px(14.)).text_color(if searching { t.text_secondary } else { t.text_faint }))
             .child(div().flex_1().min_w_0().child(Input::new(&self.search).appearance(false).px_0().py_0().text_size(px(12.5))))
             .when(self.query.is_empty(), |this| {
-                this.child(div().font_family(t.mono_font.clone()).text_size(px(11.)).line_height(px(15.)).text_color(t.text_faint).child("/"))
+                this.child(
+                    div().font_family(t.mono_font.clone()).text_size(px(11.)).line_height(px(15.)).text_color(t.text_faint).child("/"),
+                )
             })
             .when(!self.query.is_empty(), |this| {
                 this.child(
@@ -406,10 +409,14 @@ impl SettingsView {
             let dim = count == Some(0);
             div()
                 .id(ElementId::Name(format!("settings-nav-{}", page.title).into()))
-                .control(gpui_kit::accesskit::Role::Tab, match count {
-                    Some(n) => format!("{}, {n} found", page.title),
-                    None => page.title.to_string(),
-                }, &t)
+                .control(
+                    gpui_kit::accesskit::Role::Tab,
+                    match count {
+                        Some(n) => format!("{}, {n} found", page.title),
+                        None => page.title.to_string(),
+                    },
+                    &t,
+                )
                 .aria_selected(selected)
                 .flex()
                 .flex_none()
@@ -433,7 +440,13 @@ impl SettingsView {
                 )
                 .child(div().flex_1())
                 .when_some(count, |this, n| {
-                    this.child(div().text_size(px(11.5)).line_height(px(14.)).text_color(if dim { t.text_faint } else { t.text_secondary }).child(n.to_string()))
+                    this.child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(14.))
+                            .text_color(if dim { t.text_faint } else { t.text_secondary })
+                            .child(n.to_string()),
+                    )
                 })
         }));
         let foot_link = |id: &'static str, icon: IconName, text: &'static str| {
@@ -462,15 +475,17 @@ impl SettingsView {
                 let workspace = this.deps.workspace.clone();
                 window.defer(cx, move |window, cx| json::open(&workspace, window, cx));
             })))
-            .child(foot_link("settings-import", IconName::ArrowDown, "Import from VS Code or Cursor").on_click(cx.listener(|this, _, window, cx| {
-                let dialog = cx.new(|cx| import::ImportDialog::new(window, cx));
-                this._subscriptions.push(cx.subscribe(&dialog, |this, _, _: &import::ImportDone, cx| {
-                    this.import = None;
+            .child(foot_link("settings-import", IconName::ArrowDown, "Import from VS Code or Cursor").on_click(cx.listener(
+                |this, _, window, cx| {
+                    let dialog = cx.new(|cx| import::ImportDialog::new(window, cx));
+                    this._subscriptions.push(cx.subscribe(&dialog, |this, _, _: &import::ImportDone, cx| {
+                        this.import = None;
+                        cx.notify();
+                    }));
+                    this.import = Some(dialog);
                     cx.notify();
-                }));
-                this.import = Some(dialog);
-                cx.notify();
-            })));
+                },
+            )));
         div()
             .flex()
             .flex_col()
@@ -484,7 +499,15 @@ impl SettingsView {
             .into_any_element()
     }
 
-    fn scope_option(&self, id: &'static str, label: SharedString, on: bool, project: bool, t: &Tokens, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn scope_option(
+        &self,
+        id: &'static str,
+        label: SharedString,
+        on: bool,
+        project: bool,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let has_project = self.root(cx).is_some();
         let on_host = project && !has_project && self.shown(cx).is_some();
         div()
@@ -502,7 +525,9 @@ impl SettingsView {
             .when(!on && (has_project || !project), |this| this.cursor_pointer().hover(|this| this.bg(t.veil(0x0a))))
             .when(project && !has_project, |this| this.opacity(0.5))
             .when(on_host, |this| {
-                this.tooltip(|window, cx| Tooltip::new("This project is on an SSH host: dove can't keep its own settings there yet.").build(window, cx))
+                this.tooltip(|window, cx| {
+                    Tooltip::new("This project is on an SSH host: dove can't keep its own settings there yet.").build(window, cx)
+                })
             })
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !project || this.root(cx).is_some() {
@@ -588,17 +613,19 @@ impl SettingsView {
                         .child(title)
                         .into_any_element()
                 });
-                Some(div()
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .w_full()
-                    .when(!title.trim().is_empty() || header_given, |this| this.child(title_row))
-                    .children(body)
-                    .children(notes)
-                    .when(goto && row_goto.is_none(), |this| this.child(self.goto_marker()))
-                    .into_any_element())
+                Some(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .w_full()
+                        .when(!title.trim().is_empty() || header_given, |this| this.child(title_row))
+                        .children(body)
+                        .children(notes)
+                        .when(goto && row_goto.is_none(), |this| this.child(self.goto_marker()))
+                        .into_any_element(),
+                )
             })
             .collect()
     }
@@ -706,10 +733,8 @@ impl SettingsView {
 
     fn render_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = tokens(cx);
-        let waiting: Vec<&'static Setting> = store::awaiting_restart(self.root(cx).as_deref())
-            .into_iter()
-            .filter(|setting| !self.later.contains(&setting.id))
-            .collect();
+        let waiting: Vec<&'static Setting> =
+            store::awaiting_restart(self.root(cx).as_deref()).into_iter().filter(|setting| !self.later.contains(&setting.id)).collect();
         let first = waiting.first()?;
         let what = match (waiting.len(), first.restart) {
             (1, Some(what)) if !what.is_empty() => what.to_string(),
@@ -745,13 +770,15 @@ impl SettingsView {
                                 .child(format!("Restart Dove to {what}. Your tasks and open files come back.")),
                         )
                         .child(div().flex_1())
-                        .child(kit::outline_button("restart-later", "Later", &t, move |_, cx| {
-                            let _ = view.update(cx, |view, cx| {
-                                view.later.extend(ids.iter().copied());
-                                cx.notify();
-                            });
-                        })
-                        .px(px(10.)))
+                        .child(
+                            kit::outline_button("restart-later", "Later", &t, move |_, cx| {
+                                let _ = view.update(cx, |view, cx| {
+                                    view.later.extend(ids.iter().copied());
+                                    cx.notify();
+                                });
+                            })
+                            .px(px(10.)),
+                        )
                         .child(kit::primary_button("restart-now", "Restart now", &t, |_, cx| restart::restart(cx))),
                 )
                 .into_any_element(),
@@ -887,7 +914,8 @@ impl Render for SettingsView {
         let picker = narrow.then(|| self.render_picker_bar(window, cx));
         let body = if self.query.is_empty() { self.render_page(window, cx) } else { self.render_results(window, cx) };
         // Agents › Permission rules, in place of the Agents page.
-        let rules_page = (self.query.is_empty() && self.page == Page::Agents && rules::is_open(cx)).then(|| rules::render(self.root(cx), window, cx));
+        let rules_page =
+            (self.query.is_empty() && self.page == Page::Agents && rules::is_open(cx)).then(|| rules::render(self.root(cx), window, cx));
         let showing_rules = rules_page.is_some();
         let banner = self.render_banner(cx);
         let import = self.import.clone();
@@ -927,26 +955,28 @@ impl Render for SettingsView {
                                 move |_, _, _| goto.set(None)
                             })
                             .when_some(rules_page, |this, page| this.child(page))
-                            .when(!showing_rules, |this| this.child({
-                                let content_top = self.content_top.clone();
-                                div()
-                                    .relative()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(22.))
-                                    .w(px(self.content_width()))
-                                    .pt(px(CONTENT_PAD.0))
-                                    .pb(px(CONTENT_PAD.1))
-                                    .pl(px(CONTENT_PAD.2))
-                                    .child(
-                                        canvas(move |bounds, _, _| content_top.set(bounds.origin.y), |_, _, _, _| {})
-                                            .absolute()
-                                            .top_0()
-                                            .left_0()
-                                            .size_0(),
-                                    )
-                                    .children(body)
-                            })),
+                            .when(!showing_rules, |this| {
+                                this.child({
+                                    let content_top = self.content_top.clone();
+                                    div()
+                                        .relative()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(22.))
+                                        .w(px(self.content_width()))
+                                        .pt(px(CONTENT_PAD.0))
+                                        .pb(px(CONTENT_PAD.1))
+                                        .pl(px(CONTENT_PAD.2))
+                                        .child(
+                                            canvas(move |bounds, _, _| content_top.set(bounds.origin.y), |_, _, _, _| {})
+                                                .absolute()
+                                                .top_0()
+                                                .left_0()
+                                                .size_0(),
+                                        )
+                                        .children(body)
+                                })
+                            }),
                     )
                     .children(banner),
             )

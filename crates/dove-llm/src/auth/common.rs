@@ -177,12 +177,7 @@ impl Default for CredentialMap {
         Self {
             access: CredentialField::path("access_token"),
             refresh: Some(CredentialField::path("refresh_token")),
-            expires: CredentialExpiry::Seconds {
-                path: "expires_in".to_owned(),
-                from_path: None,
-                skew_ms: 0,
-                fallback_ms: None,
-            },
+            expires: CredentialExpiry::Seconds { path: "expires_in".to_owned(), from_path: None, skew_ms: 0, fallback_ms: None },
             email: None,
             account_id: None,
             org_id: None,
@@ -246,11 +241,7 @@ pub fn process_env(name: &str) -> Option<String> {
 
 /// A rule value: env overrides first, then the hook, then the
 /// (maybe base64) literal.
-pub fn resolve_value(
-    value: &AuthValue,
-    env: EnvFn<'_>,
-    value_hook: &dyn Fn(&str) -> anyhow::Result<String>,
-) -> anyhow::Result<String> {
+pub fn resolve_value(value: &AuthValue, env: EnvFn<'_>, value_hook: &dyn Fn(&str) -> anyhow::Result<String>) -> anyhow::Result<String> {
     for name in &value.env {
         if let Some(found) = env(name).map(|found| found.trim().to_owned()).filter(|found| !found.is_empty()) {
             return Ok(found);
@@ -341,11 +332,7 @@ pub fn string_at(body: &Json, path: &str) -> Option<String> {
     }
 }
 
-fn read_field(
-    field: Option<&CredentialField>,
-    body: &Json,
-    claims: Option<&serde_json::Map<String, Json>>,
-) -> Option<String> {
+fn read_field(field: Option<&CredentialField>, body: &Json, claims: Option<&serde_json::Map<String, Json>>) -> Option<String> {
     let field = field?;
     if let Some(path) = &field.path
         && let Some(value) = scalar_string(json_path(body, path))
@@ -467,12 +454,8 @@ pub fn send(
     body: Option<(&str, String)>,
     timeout: Duration,
 ) -> anyhow::Result<Response> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .build()
-        .into();
+    let agent: ureq::Agent =
+        ureq::Agent::config_builder().timeout_global(Some(timeout)).http_status_as_error(false).max_redirects(0).build().into();
     let mut response = match (method, body) {
         ("GET", _) => {
             let mut request = agent.get(url);
@@ -539,33 +522,28 @@ pub fn post_request(
     }
     let body = match request.body {
         RequestBody::Json => {
-            let object: serde_json::Map<String, Json> =
-                params.into_iter().map(|(key, value)| (key, Json::String(value))).collect();
+            let object: serde_json::Map<String, Json> = params.into_iter().map(|(key, value)| (key, Json::String(value))).collect();
             ("application/json", Json::Object(object).to_string())
         }
-        RequestBody::Form => (
-            "application/x-www-form-urlencoded",
-            form_encode(params.iter().map(|(key, value)| (key.as_str(), value.as_str()))),
-        ),
+        RequestBody::Form => {
+            ("application/x-www-form-urlencoded", form_encode(params.iter().map(|(key, value)| (key.as_str(), value.as_str()))))
+        }
     };
     let timeout = request.timeout_ms.map_or(DEFAULT_REQUEST_TIMEOUT, Duration::from_millis);
-    let response = send("POST", &url, &all_headers, Some(body), timeout)
-        .with_context(|| format!("{provider} request to {url} failed"))?;
+    let response = send("POST", &url, &all_headers, Some(body), timeout).with_context(|| format!("{provider} request to {url} failed"))?;
     if !response.ok() && kind != RequestKind::DeviceAuth {
         let what = if kind == RequestKind::Refresh { "token refresh" } else { "token exchange" };
         let excerpt: String = body_text(&response.body).chars().take(500).collect();
-        return Err(TokenError { status: response.status, message: format!("{provider} {what} failed: {} {excerpt}", response.status) }.into());
+        return Err(
+            TokenError { status: response.status, message: format!("{provider} {what} failed: {} {excerpt}", response.status) }.into()
+        );
     }
     Ok(response)
 }
 
 /// Userinfo: a bearer GET whose `email` / `accountId` paths fill the
 /// credentials; any failure leaves them as they are.
-pub fn apply_userinfo(
-    userinfo: Option<&Userinfo>,
-    mut credentials: OAuthCredentials,
-    headers: &[(String, String)],
-) -> OAuthCredentials {
+pub fn apply_userinfo(userinfo: Option<&Userinfo>, mut credentials: OAuthCredentials, headers: &[(String, String)]) -> OAuthCredentials {
     let Some(userinfo) = userinfo else { return credentials };
     let mut all = headers.to_vec();
     all.push(("Authorization".to_owned(), format!("Bearer {}", credentials.access)));

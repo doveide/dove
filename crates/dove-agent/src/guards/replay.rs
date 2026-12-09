@@ -160,7 +160,7 @@ pub fn turns_of(entries: &[Entry]) -> Vec<Turn> {
                     .cloned()
                     .collect();
                 turns.push(Turn { user: text_of(&own), steps: Vec::new() });
-            },
+            }
             Message::Assistant(assistant) => {
                 let blocks: Vec<Block> = assistant
                     .content
@@ -170,7 +170,7 @@ pub fn turns_of(entries: &[Entry]) -> Vec<Turn> {
                         Content::Thinking { thinking, .. } if !thinking.trim().is_empty() => Some(Block::Thinking(thinking.clone())),
                         Content::ToolCall { id, name, arguments, .. } => {
                             Some(Block::Call(Call { id: id.clone(), name: name.clone(), args: arguments.clone(), result: None }))
-                        },
+                        }
                         _ => None,
                     })
                     .collect();
@@ -196,7 +196,7 @@ pub fn turns_of(entries: &[Entry]) -> Vec<Turn> {
                     tokens: usage.input + usage.output + usage.cache_read + usage.cache_write,
                     output: usage.output,
                 });
-            },
+            }
             Message::ToolResult(result) => {
                 let call = turns.iter_mut().rev().flat_map(|turn| turn.steps.iter_mut().rev()).take(4).find_map(|step| {
                     step.blocks.iter_mut().find_map(|block| match block {
@@ -207,7 +207,7 @@ pub fn turns_of(entries: &[Entry]) -> Vec<Turn> {
                 if let Some(call) = call {
                     call.result = Some(CallResult { is_error: result.is_error, output: text_of(&result.content) });
                 }
-            },
+            }
         }
     }
     turns

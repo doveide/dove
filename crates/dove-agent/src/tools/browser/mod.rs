@@ -44,8 +44,24 @@ Every result of an op on a page ends with what went wrong on it since the last r
 steps: several ops in one call, run in order, one combined result; it stops at the first failure and shows what each step returned and the page then. Check a UI in one call, e.g. [{op:open,url:localhost:3000},{op:wait,text:Ready},{op:click,selector:'#add'},{op:text},{op:console}].";
 
 const OPS: &[&str] = &[
-    "open", "navigate", "back", "reload", "snapshot", "text", "screenshot", "click", "type", "press", "select", "scroll",
-    "wait", "eval", "console", "network", "tabs", "close",
+    "open",
+    "navigate",
+    "back",
+    "reload",
+    "snapshot",
+    "text",
+    "screenshot",
+    "click",
+    "type",
+    "press",
+    "select",
+    "scroll",
+    "wait",
+    "eval",
+    "console",
+    "network",
+    "tabs",
+    "close",
 ];
 
 /// Most steps one call runs.
@@ -286,7 +302,8 @@ impl BrowserTool {
                 })
                 .flat_map(str::lines)
                 .collect();
-            let text: Vec<&str> = lines.iter().copied().filter(|line| !(status_line(line) && shown.iter().any(|seen| seen == line))).collect();
+            let text: Vec<&str> =
+                lines.iter().copied().filter(|line| !(status_line(line) && shown.iter().any(|seen| seen == line))).collect();
             shown = lines.iter().copied().filter(|line| status_line(line)).map(str::to_owned).collect();
             let head = format!("[{}/{total}] {}", n + 1, live::caption(op, args, None));
             combined.content.extend(output.content.iter().filter(|block| !matches!(block, Content::Text { .. })).cloned());
@@ -339,10 +356,7 @@ fn target_arg(args: &Json) -> Result<Option<Target>, String> {
     let text = |key: &str| util::str_arg(args, key).map(str::trim).filter(|value| !value.is_empty());
     if let Some(raw) = text("ref") {
         let number = raw.trim_matches(['[', ']']).trim_start_matches("ref=").trim_start_matches(['e', 'E']);
-        return number
-            .parse()
-            .map(|id| Some(Target::Ref(id)))
-            .map_err(|_| format!("ref {raw:?} is not a snapshot ref like e12."));
+        return number.parse().map(|id| Some(Target::Ref(id))).map_err(|_| format!("ref {raw:?} is not a snapshot ref like e12."));
     }
     if let Some(selector) = text("selector") {
         return Ok(Some(Target::Selector(selector.to_owned())));
@@ -716,15 +730,16 @@ impl Call<'_> {
     /// note for the result.
     fn settle(&self, browser: &Browser, tab: &Tab, before: u64, grace: Duration, limit: Duration) -> String {
         let session = tab.session_id.as_str();
-        let started = browser.cdp.wait_for(grace, self.abort, |events| {
-            events.tabs.get(session).filter(|tab| tab.gone || tab.started > before).map(|_| ())
-        });
+        let started = browser
+            .cdp
+            .wait_for(grace, self.abort, |events| events.tabs.get(session).filter(|tab| tab.gone || tab.started > before).map(|_| ()));
         if started.is_err() {
             return String::new();
         }
-        match browser.cdp.wait_for(limit, self.abort, |events| {
-            events.tabs.get(session).filter(|tab| tab.gone || !tab.loading()).map(|_| ())
-        }) {
+        match browser
+            .cdp
+            .wait_for(limit, self.abort, |events| events.tabs.get(session).filter(|tab| tab.gone || !tab.loading()).map(|_| ()))
+        {
             Ok(()) => String::new(),
             Err(Waited::Timeout) => format!(" Still loading after {}s.", limit.as_secs()),
             Err(Waited::Aborted) => " Cancelled while it loaded.".into(),
@@ -928,10 +943,7 @@ impl Call<'_> {
         let rendered = snapshot::render(nodes, root, SNAPSHOT_CHARS)?;
         let mut text = format!("{}\n{}", self.page_line(browser, tab), rendered.text);
         if rendered.cut_lines > 0 {
-            text.push_str(&format!(
-                "\n[{} more lines cut; snapshot one element (ref or selector) to see its part]",
-                rendered.cut_lines
-            ));
+            text.push_str(&format!("\n[{} more lines cut; snapshot one element (ref or selector) to see its part]", rendered.cut_lines));
         }
         Ok(text)
     }
@@ -1066,7 +1078,8 @@ impl Call<'_> {
         let name = match described {
             Some(name) => name,
             None => {
-                let dom = self.cdp(browser, tab, "DOM.describeNode", json!({ "backendNodeId": node })).map_err(|error| stale(node, error))?;
+                let dom =
+                    self.cdp(browser, tab, "DOM.describeNode", json!({ "backendNodeId": node })).map_err(|error| stale(node, error))?;
                 format!("<{}>", dom["node"]["localName"].as_str().filter(|name| !name.is_empty()).unwrap_or("node"))
             }
         };
@@ -1274,14 +1287,22 @@ impl Call<'_> {
                 ),
             )
         } else if let Some(text) = self.str("text") {
-            (format!("the text {text:?}"), format!("return !!document.body && document.body.innerText.includes({});", util::json_quote(text)))
+            (
+                format!("the text {text:?}"),
+                format!("return !!document.body && document.body.innerText.includes({});", util::json_quote(text)),
+            )
         } else {
             return self.wait_idle(browser, tab, limit);
         };
         loop {
             let slice = limit.saturating_sub(start.elapsed()).clamp(Duration::from_millis(1), WAIT_SLICE);
             let expression = WAIT_JS.replace("SLICE", &slice.as_millis().to_string()).replace("CONDITION", &condition);
-            match self.cdp(browser, tab, "Runtime.evaluate", json!({ "expression": expression, "returnByValue": true, "awaitPromise": true })) {
+            match self.cdp(
+                browser,
+                tab,
+                "Runtime.evaluate",
+                json!({ "expression": expression, "returnByValue": true, "awaitPromise": true }),
+            ) {
                 Ok(result) => {
                     if let Some(error) = exception(&result) {
                         return Err(format!("Cannot wait for {what}: {error}"));
@@ -1790,7 +1811,8 @@ document.getElementById('f').addEventListener('submit', (event) => {
         let fixed = Arc::new(AtomicBool::new(false));
         let overlay = serde_json::to_string(include_str!("recorded/vite-overlay.html")).unwrap();
         let is_fixed = fixed.clone();
-        let port = serve_by(move |path| match path {
+        let port = serve_by(move |path| {
+            match path {
             "/" if is_fixed.load(Ordering::SeqCst) => (
                 "200 OK",
                 r#"<!doctype html><title>Shop</title><ul id="app"></ul><script>document.getElementById('app').innerHTML = '<li>Tea</li>'</script>"#.into(),
@@ -1831,6 +1853,7 @@ setTimeout(() => {{
             ),
             "/src/main.js" => ("500 Internal Server Error", String::new()),
             _ => ("404 Not Found", "missing".into()),
+        }
         });
         let harness = crate::tools::testing::Harness::new();
         let tool = BrowserTool::new();
@@ -2119,7 +2142,13 @@ document.getElementById('go').addEventListener('click', () => {
         // shouldn't go.
         let nearby = target.nearby.as_ref().expect("what shows near it");
         assert!(nearby.text.iter().any(|[_, y, _, h]| y + h <= top + 1.), "{nearby:?}");
-        assert!(nearby.text.iter().all(|[x, y, w, h]| !(x + w / 2. > left && x + w / 2. < left + width && y + h / 2. > top && y + h / 2. < top + height)), "{nearby:?}");
+        assert!(
+            nearby
+                .text
+                .iter()
+                .all(|[x, y, w, h]| !(x + w / 2. > left && x + w / 2. < left + width && y + h / 2. > top && y + h / 2. < top + height)),
+            "{nearby:?}"
+        );
         assert!(seen.iter().any(|event| matches!(event, live::LiveEvent::Frame { .. })), "the click redraws the page");
         let tally = seen.iter().rev().find_map(|event| match event {
             live::LiveEvent::Tally(tally) => Some(*tally),

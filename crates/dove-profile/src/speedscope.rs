@@ -116,37 +116,24 @@ pub fn parse(bytes: &[u8], name: &str) -> Result<Profile, String> {
             let file = frame.file.as_ref().filter(|file| !file.is_empty()).map(PathBuf::from);
             // dotnet-trace names frames `Module!Namespace.Type.Method(…)`.
             let (module, name) = match frame.name.split_once('!') {
-                Some((module, name)) if file.is_none() && !module.contains(' ') => {
-                    (Some(builder.module(module, None, None)), name)
-                }
+                Some((module, name)) if file.is_none() && !module.contains(' ') => (Some(builder.module(module, None, None)), name),
                 _ => (None, frame.name.as_str()),
             };
             let func = builder.func(name, file, 0, module);
             builder.frame(func, frame.line.unwrap_or(0), None)
         })
         .collect();
-    let frame = |index: usize| -> Result<u32, String> {
-        frames.get(index).copied().ok_or_else(|| format!("Frame {index} is not in the file"))
-    };
+    let frame =
+        |index: usize| -> Result<u32, String> { frames.get(index).copied().ok_or_else(|| format!("Frame {index} is not in the file")) };
 
     let mut start = f64::MAX;
     let mut end = f64::MIN;
     let mut interval = f64::MAX;
     for profile in &file.profiles {
         match profile {
-            RawProfile::Sampled {
-                name,
-                unit,
-                start_value,
-                end_value,
-                samples,
-                weights,
-            } => {
+            RawProfile::Sampled { name, unit, start_value, end_value, samples, weights } => {
                 let scale = unit_ns(unit).unwrap_or(count_ns);
-                let thread = builder.thread(Thread {
-                    name: name.clone().unwrap_or_default(),
-                    ..Thread::default()
-                });
+                let thread = builder.thread(Thread { name: name.clone().unwrap_or_default(), ..Thread::default() });
                 let mut now = start_value * scale;
                 start = start.min(now);
                 for (stack, weight) in samples.iter().zip(weights) {
@@ -162,18 +149,9 @@ pub fn parse(bytes: &[u8], name: &str) -> Result<Profile, String> {
                 }
                 end = end.max(now).max(end_value * scale);
             }
-            RawProfile::Evented {
-                name,
-                unit,
-                start_value,
-                end_value,
-                events,
-            } => {
+            RawProfile::Evented { name, unit, start_value, end_value, events } => {
                 let scale = unit_ns(unit).unwrap_or(1e6);
-                let thread = builder.thread(Thread {
-                    name: name.clone().unwrap_or_default(),
-                    ..Thread::default()
-                });
+                let thread = builder.thread(Thread { name: name.clone().unwrap_or_default(), ..Thread::default() });
                 start = start.min(start_value * scale);
                 end = end.max(end_value * scale);
                 let mut open: Vec<u32> = Vec::new();

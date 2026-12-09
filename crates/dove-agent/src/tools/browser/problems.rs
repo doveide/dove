@@ -219,7 +219,10 @@ fn next(markup: &str) -> Option<Vec<String>> {
         lines.extend(text_of(&frame, &|node| has(node, "data-text")));
         let marked = text_of(&frame, &|node| has(node, "data-nextjs-codeframe-line--errored"));
         // A build error's frame is plain text; its `>` marks the line.
-        let pointed = || html::find(&frame, &|node| html::tag(node) == Some("pre")).and_then(|pre| html::lines(&pre).into_iter().find(|line| line.starts_with('>')));
+        let pointed = || {
+            html::find(&frame, &|node| html::tag(node) == Some("pre"))
+                .and_then(|pre| html::lines(&pre).into_iter().find(|line| line.starts_with('>')))
+        };
         lines.extend(marked.or_else(pointed));
     }
     Some(lines)
@@ -236,7 +239,8 @@ fn webpack(markup: &str) -> Option<Vec<String>> {
         Some((shown.parse::<u32>().ok()?, of.parse::<u32>().ok()?))
     });
     // Its buttons and its hint say nothing of the problem.
-    let mut lines: Vec<String> = all.into_iter().filter(|line| line.chars().any(char::is_alphabetic) && !line.ends_with("to dismiss.")).collect();
+    let mut lines: Vec<String> =
+        all.into_iter().filter(|line| line.chars().any(char::is_alphabetic) && !line.ends_with("to dismiss.")).collect();
     if let (Some((shown, of)), Some(first)) = (count.filter(|(_, of)| *of > 1), lines.first_mut()) {
         first.push_str(&format!(" (problem {shown} of {of})"));
     }

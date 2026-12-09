@@ -67,10 +67,7 @@ fn verb<'a>(args: &[&'a str]) -> &'a str {
 
 /// Run `git args` in `root`, returning stdout.
 pub(crate) fn git_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = command("git", root)
-        .args(args)
-        .output()
-        .context("running git (is it installed and on PATH?)")?;
+    let output = command("git", root).args(args).output().context("running git (is it installed and on PATH?)")?;
     finish("git", args, output)
 }
 
@@ -113,11 +110,7 @@ pub(crate) fn git_within(root: &Path, args: &[&str], limit: Duration) -> Result<
 
 /// Run `git args` in `root` with `input` on stdin.
 pub(crate) fn git_stdin(root: &Path, args: &[&str], input: &[u8]) -> Result<String> {
-    let mut child = command("git", root)
-        .args(args)
-        .stdin(Stdio::piped())
-        .spawn()
-        .context("running git (is it installed and on PATH?)")?;
+    let mut child = command("git", root).args(args).stdin(Stdio::piped()).spawn().context("running git (is it installed and on PATH?)")?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(input).context("writing to git")?;
     }
@@ -127,10 +120,7 @@ pub(crate) fn git_stdin(root: &Path, args: &[&str], input: &[u8]) -> Result<Stri
 
 /// Run `gh args` in `root`, returning stdout as text.
 pub(crate) fn gh(root: &Path, args: &[&str]) -> Result<String> {
-    let output = command("gh", root)
-        .args(args)
-        .output()
-        .context("running gh (the GitHub CLI)")?;
+    let output = command("gh", root).args(args).output().context("running gh (the GitHub CLI)")?;
     finish("gh", args, output).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 

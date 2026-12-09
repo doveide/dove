@@ -81,7 +81,7 @@ pub fn of_task(choice: Option<&dove_agents::FlowChoice>, cwd: &Path, cx: &App) -
                 Some(_) => file(dove_flow::project::mapped_file(cwd, id)?),
                 None => saved(id.as_str()),
             }
-        },
+        }
     };
     found.filter(|(flow, _)| asks(flow))
 }
@@ -244,7 +244,8 @@ impl Render for FirstRun {
                 .child(Icon::new(icon).size(px(size)).text_color(t.text_secondary))
                 .child(div().text_size(px(12.5)).text_color(t.text).child(words))
         };
-        let mut does: Vec<AnyElement> = does(&self.flow).into_iter().map(|(icon, words)| line(icon, 13., words).into_any_element()).collect();
+        let mut does: Vec<AnyElement> =
+            does(&self.flow).into_iter().map(|(icon, words)| line(icon, 13., words).into_any_element()).collect();
         does.push(line(IconName::Wallet, 15., format!("About {} a run with your models", self.cost)).into_any_element());
         div()
             .flex()
@@ -258,7 +259,13 @@ impl Render for FirstRun {
                     .pt(px(18.))
                     .px(px(20.))
                     .pb(px(20.))
-                    .child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text_secondary).child(intro(self.flow.origin.as_deref().unwrap_or_default())))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .line_height(px(18.))
+                            .text_color(t.text_secondary)
+                            .child(intro(self.flow.origin.as_deref().unwrap_or_default())),
+                    )
                     .child(div().flex().flex_col().gap(px(5.)).children(does))
                     .child(
                         div()
@@ -266,7 +273,9 @@ impl Render for FirstRun {
                             .items_center()
                             .gap(px(7.))
                             .child(Icon::new(IconName::Lock).size(px(15.)).text_color(t.text_muted))
-                            .child(div().text_size(px(12.)).text_color(t.text_muted).child("Commands still ask you first, as your rules say.")),
+                            .child(
+                                div().text_size(px(12.)).text_color(t.text_muted).child("Commands still ask you first, as your rules say."),
+                            ),
                     ),
             )
             .child(
@@ -280,11 +289,13 @@ impl Render for FirstRun {
                     .pr(px(16.))
                     .border_t_1()
                     .border_color(t.veil(0x12))
-                    .child(button("first-run-graph", "Look at the graph", Look::Outline, &t).on_click(cx.listener(|this, _, window, cx| {
-                        let at = this.at.clone();
-                        dialog::close(cx);
-                        super::FlowsPage::edit(&at, window, cx);
-                    })))
+                    .child(button("first-run-graph", "Look at the graph", Look::Outline, &t).on_click(cx.listener(
+                        |this, _, window, cx| {
+                            let at = this.at.clone();
+                            dialog::close(cx);
+                            super::FlowsPage::edit(&at, window, cx);
+                        },
+                    )))
                     .child(div().flex_1())
                     .child(button("first-run-cancel", "Cancel", Look::Outline, &t).on_click(|_, _, cx| dialog::close(cx)))
                     .child(button("first-run-run", "Run it", Look::Light, &t).on_click(cx.listener(|this, _, _, cx| this.run(cx)))),
@@ -302,7 +313,10 @@ mod tests {
         assert_eq!(came_from("https://github.com/sam-re/ghidra-flows/blob/main/ghidra-to-rust.json").as_deref(), Some("sam-re on GitHub"));
         assert_eq!(came_from("https://raw.githubusercontent.com/lena-k/notes/main/flow.json").as_deref(), Some("lena-k on GitHub"));
         assert_eq!(came_from("https://www.example.com/flows/a.json").as_deref(), Some("example.com"));
-        assert_eq!(came_from(r"C:\Users\me\Downloads\ghidra-to-rust.json").as_deref().map(|name| name.ends_with("ghidra-to-rust.json")), Some(true));
+        assert_eq!(
+            came_from(r"C:\Users\me\Downloads\ghidra-to-rust.json").as_deref().map(|name| name.ends_with("ghidra-to-rust.json")),
+            Some(true)
+        );
         assert_eq!(came_from("pasted"), None);
         assert_eq!(intro("pasted"), "This flow was pasted in. Before it runs for the first time, here's what it will do:");
         assert_eq!(

@@ -73,8 +73,7 @@ impl GitLab<'_> {
 
     /// `(name, ref)` of the namespace's pinned model, if any.
     pub fn pinned_model(&self, root_namespace_id: &str) -> Option<String> {
-        let payload =
-            self.graphql(AVAILABLE_MODELS_QUERY, json!({ "rootNamespaceId": graphql_namespace_id(root_namespace_id) }))?;
+        let payload = self.graphql(AVAILABLE_MODELS_QUERY, json!({ "rootNamespaceId": graphql_namespace_id(root_namespace_id) }))?;
         let pinned = payload.get("data")?.get("aiChatAvailableModels")?.get("pinnedModel")?;
         text_field(pinned, "ref").filter(|reference| !reference.trim().is_empty())
     }
@@ -157,7 +156,11 @@ impl GitLab<'_> {
         };
         let base_url = service_base.filter(|_| service_endpoint).map(|url| {
             let url = url.trim();
-            if url.starts_with("http://") || url.starts_with("https://") { normalize_base(url) } else { normalize_base(&format!("https://{url}")) }
+            if url.starts_with("http://") || url.starts_with("https://") {
+                normalize_base(url)
+            } else {
+                normalize_base(&format!("https://{url}"))
+            }
         });
         Ok(Connection { token, base_url, headers, service_endpoint })
     }
@@ -466,8 +469,10 @@ mod tests {
         assert_eq!(root_namespace_id(&json!({"id": 7, "full_path": "grp"})).as_deref(), Some("7"));
         assert_eq!(root_namespace_id(&json!({"namespace": {"id": 9, "root_namespace": {"id": 3}}})).as_deref(), Some("3"));
         assert_eq!(
-            explicit_root_namespace_id(&json!({"namespace": {"id": "gid://gitlab/Group/9", "rootAncestor": {"id": "gid://gitlab/Group/1"}}}))
-                .as_deref(),
+            explicit_root_namespace_id(
+                &json!({"namespace": {"id": "gid://gitlab/Group/9", "rootAncestor": {"id": "gid://gitlab/Group/1"}}})
+            )
+            .as_deref(),
             Some("gid://gitlab/Group/1")
         );
         assert_eq!(explicit_root_namespace_id(&json!({"namespace": {"id": 9}})), None);

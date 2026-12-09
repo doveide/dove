@@ -126,7 +126,12 @@ impl TasksList {
                             1 => "1 file".to_string(),
                             n => format!("{n} files"),
                         })))
-                        .child(div().text_size(px(12.)).text_color(t.text_muted).child(SharedString::from(format!("+{} −{}", task.added, task.removed))))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(t.text_muted)
+                                .child(SharedString::from(format!("+{} −{}", task.added, task.removed))),
+                        )
                         .child(div().flex_1())
                         .child(
                             Btn::new(SharedString::from(format!("review-{}", task.session.entity_id())), "Review")
@@ -136,7 +141,8 @@ impl TasksList {
                 );
             }
             _ if task.queued => {
-                column = column.child(div().text_size(px(12.)).text_color(t.text_muted).child(crate::ai::queue::label_of(&task.session, cx)));
+                column =
+                    column.child(div().text_size(px(12.)).text_color(t.text_muted).child(crate::ai::queue::label_of(&task.session, cx)));
             }
             _ if tasks::budget::holds(&task.session, cx) => {
                 column = column.child(div().text_size(px(12.)).text_color(t.text_muted).child("Paused · budget reached"));
@@ -144,7 +150,8 @@ impl TasksList {
             // A request it waits on shows under the default arm.
             _ if task.alone && task.column == Column::Working && task.request.is_none() => {
                 let s = task.session.read(cx);
-                column = column.child(div().text_size(px(12.)).text_color(t.text_muted).child(tasks::alone_line(s.items(), |id| s.running_for(id))));
+                column = column
+                    .child(div().text_size(px(12.)).text_color(t.text_muted).child(tasks::alone_line(s.items(), |id| s.running_for(id))));
             }
             _ if task.answer && !task.alone => {
                 column = column.child(div().text_size(px(12.)).text_color(t.text_muted).child("Answering · no agents"));
@@ -159,7 +166,9 @@ impl TasksList {
                 let shown = task
                     .agents
                     .iter()
-                    .filter(|agent| asker.as_deref() != Some(&*agent.name) && !(task.request.is_some() && agent.activity.as_ref() == "needs you"))
+                    .filter(|agent| {
+                        asker.as_deref() != Some(&*agent.name) && !(task.request.is_some() && agent.activity.as_ref() == "needs you")
+                    })
                     .take(room);
                 for agent in shown {
                     column = column.child(
@@ -240,7 +249,9 @@ impl TasksList {
         let offers: Vec<&Offer> = request.offers.iter().filter(|offer| offer.answer != Some(Answer::AlwaysAllow)).collect();
         let answer = |offer: &Offer, cx: &mut Context<Self>| {
             let (session, id, offer) = (task.session.clone(), request.id.clone(), offer.clone());
-            let button = Btn::new(SharedString::from(format!("{}-{}-{}", offer.label, task.session.entity_id(), request.id)), offer.label.clone()).compact();
+            let button =
+                Btn::new(SharedString::from(format!("{}-{}-{}", offer.label, task.session.entity_id(), request.id)), offer.label.clone())
+                    .compact();
             let button = if offer.primary { button.primary() } else { button };
             if offer.does == Does::Open {
                 button.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open(session.clone(), window, cx)))
@@ -266,7 +277,13 @@ impl TasksList {
             .bg(with_alpha(t.yellow, 0x12))
             .border_1()
             .border_color(with_alpha(t.yellow, 0x47))
-            .child(div().text_size(px(12.)).line_height(px(15.)).text_color(if paused_card { t.yellow } else { t.text_secondary }).child(SharedString::from(what)))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(15.))
+                    .text_color(if paused_card { t.yellow } else { t.text_secondary })
+                    .child(SharedString::from(what)),
+            )
             .children(parts.command.map(|command| {
                 div()
                     .w_full()
@@ -324,7 +341,7 @@ impl TasksList {
                 match offer.does {
                     Does::Open => {
                         let _ = list.update(cx, |list, cx| list.open(session.clone(), window, cx));
-                    },
+                    }
                     Does::Send(_) => {
                         // Always allow opens its menu in the task, to pick
                         // how far it goes.
@@ -333,7 +350,7 @@ impl TasksList {
                         } else {
                             tasks::offers::send(&session, &request, &offer, cx);
                         }
-                    },
+                    }
                 }
             }
         };
@@ -435,7 +452,15 @@ impl TasksList {
             .line_height(px(16.))
             .pb(px(4.))
             .px(px(8.))
-            .child(div().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(task.title.clone()))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text)
+                    .child(task.title.clone()),
+            )
             .when(current, |this| this.child(div().flex_none().text_size(px(11.5)).text_color(t.blue).child("you're in it")))
             .child(div().flex_1())
             .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(SharedString::from(right)));
@@ -459,7 +484,14 @@ impl TasksList {
                 .px(px(8.))
                 .rounded(px(6.))
                 .child(role_icon(agent.role, if agent.role == Role::Worker { 13. } else { 15. }, t))
-                .child(div().flex_none().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(SharedString::from(agent.name.clone())))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text)
+                        .child(SharedString::from(agent.name.clone())),
+                )
                 .child(div().min_w_0().truncate().text_size(px(12.)).text_color(ink).child(activity))
                 .child(div().flex_1())
                 .child(div().flex_none().size(px(6.)).rounded_full().bg(dot))
@@ -513,9 +545,17 @@ impl TasksList {
             .rounded(px(8.))
             .cursor_pointer()
             .hover(move |this| this.bg(hover))
-            .child(div().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(task.title.clone()))
+            .child(
+                div().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(task.title.clone()),
+            )
             .child(div().flex_none().text_size(px(12.)).text_color(t.text_muted).child(SharedString::from(files)))
-            .child(div().flex_none().text_size(px(12.)).text_color(t.text_muted).child(SharedString::from(format!("+{} −{}", task.added, task.removed))))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(12.))
+                    .text_color(t.text_muted)
+                    .child(SharedString::from(format!("+{} −{}", task.added, task.removed))),
+            )
             .child(div().flex_1())
             .child(
                 Btn::new(SharedString::from(format!("review-{}", task.session.entity_id())), "Review")
@@ -531,7 +571,13 @@ impl TasksList {
     /// wait with nothing at work: cut off when dove closed, held for their
     /// Start), then tasks at work (those asking among them), ready to
     /// review, done today.
-    fn roomy_rows(&self, all: &[TaskSummary], current: Option<&Entity<AgentSession>>, t: &Tokens, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn roomy_rows(
+        &self,
+        all: &[TaskSummary],
+        current: Option<&Entity<AgentSession>>,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let mut rows = Vec::new();
         let asking: Vec<(&TaskSummary, &tasks::Request)> = all.iter().filter_map(|task| Some((task, task.request.as_ref()?))).collect();
         let waiting: Vec<&TaskSummary> = all.iter().filter(|task| waits_idle(task)).collect();
@@ -586,14 +632,7 @@ fn section(label: String, color: Hsla, clear: Option<AnyElement>) -> AnyElement 
 
 /// The roomy list's section heading (5001), padded 14,4,6,4.
 fn roomy_section(label: String, color: Hsla) -> AnyElement {
-    h_flex()
-        .w_full()
-        .gap(px(6.))
-        .pt(px(14.))
-        .px(px(4.))
-        .pb(px(6.))
-        .child(crate::kit::section_label(label, color))
-        .into_any_element()
+    h_flex().w_full().gap(px(6.)).pt(px(14.)).px(px(4.)).pb(px(6.)).child(crate::kit::section_label(label, color)).into_any_element()
 }
 
 /// Whether `task` waits on you with nothing at work and no request: cut off
@@ -632,11 +671,8 @@ impl Render for TasksList {
         let mut rows: Vec<AnyElement> = if roomy { self.roomy_rows(&shown, current.as_ref(), &t, cx) } else { Vec::new() };
         for column in Column::ALL.into_iter().filter(|_| !roomy) {
             let in_column: Vec<&TaskSummary> = shown.iter().filter(|task| task.column == column).collect();
-            let (today_done, earlier): (Vec<&TaskSummary>, Vec<&TaskSummary>) = if column == Column::Done {
-                in_column.into_iter().partition(|task| today(task))
-            } else {
-                (in_column, Vec::new())
-            };
+            let (today_done, earlier): (Vec<&TaskSummary>, Vec<&TaskSummary>) =
+                if column == Column::Done { in_column.into_iter().partition(|task| today(task)) } else { (in_column, Vec::new()) };
             if today_done.is_empty() && earlier.is_empty() {
                 continue;
             }
@@ -686,7 +722,12 @@ impl Render for TasksList {
                             .gap(px(6.))
                             .p(px(10.))
                             .cursor_pointer()
-                            .child(div().text_size(px(12.)).text_color(t.blue).child(SharedString::from(format!("Show {} earlier tasks", earlier.len()))))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(t.blue)
+                                    .child(SharedString::from(format!("Show {} earlier tasks", earlier.len()))),
+                            )
                             .child(Icon::new(IconName::ChevronRight).size(px(12.)).text_color(t.blue))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.show_earlier = true;
@@ -699,38 +740,40 @@ impl Render for TasksList {
         }
         v_flex()
             .size_full()
-            .when(!roomy, |this| this.child(
-                div().w_full().flex_none().pt(px(8.)).px(px(10.)).pb(px(2.)).child(
-                    h_flex()
-                        .w_full()
-                        .h(px(28.))
-                        .gap(px(7.))
-                        .pl(px(9.))
-                        .pr(px(10.))
-                        .rounded(px(7.))
-                        .bg(t.veil(0x0d))
-                        .border_1()
-                        .border_color(t.veil(0x14))
-                        .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted))
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                Input::new(&self.search)
-                                    .appearance(false)
-                                    .text_size(px(12.5)),
+            .when(!roomy, |this| {
+                this.child(
+                    div().w_full().flex_none().pt(px(8.)).px(px(10.)).pb(px(2.)).child(
+                        h_flex()
+                            .w_full()
+                            .h(px(28.))
+                            .gap(px(7.))
+                            .pl(px(9.))
+                            .pr(px(10.))
+                            .rounded(px(7.))
+                            .bg(t.veil(0x0d))
+                            .border_1()
+                            .border_color(t.veil(0x14))
+                            .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted))
+                            .child(div().flex_1().min_w_0().child(Input::new(&self.search).appearance(false).text_size(px(12.5))))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(11.5))
+                                    .text_color(t.text_faint)
+                                    .child(SharedString::from(format!("{total} total"))),
                             ),
-                        )
-                        .child(div().flex_none().text_size(px(11.5)).text_color(t.text_faint).child(SharedString::from(format!("{total} total")))),
-                ),
-            ))
+                    ),
+                )
+            })
             .child(
-                div()
-                    .id("tasks-list")
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .child(v_flex().w_full().gap(px(2.)).when(roomy, |this| this.px(px(10.)).pb(px(6.))).when(!roomy, |this| this.px(px(8.)).pb(px(8.))).children(rows)),
+                div().id("tasks-list").flex_1().min_h_0().w_full().overflow_y_scroll().track_scroll(&self.scroll).child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(2.))
+                        .when(roomy, |this| this.px(px(10.)).pb(px(6.)))
+                        .when(!roomy, |this| this.px(px(8.)).pb(px(8.)))
+                        .children(rows),
+                ),
             )
     }
 }

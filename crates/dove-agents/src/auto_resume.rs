@@ -38,8 +38,8 @@ impl AutoResumed {
     /// A turn of `session` ended.
     pub fn clear(&self, session: &str) {
         match fs::remove_file(self.path(session)) {
-            Ok(()) => {},
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => log::warn!("can't clear session {session}'s auto-resume mark: {error}"),
         }
     }

@@ -290,20 +290,9 @@ impl ProfilePanel {
     fn render_modes(&self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let t = tokens(cx);
         let id = cx.entity_id().as_u64();
-        h_flex()
-            .flex_none()
-            .gap(px(2.))
-            .p(px(2.))
-            .rounded(px(8.))
-            .bg(t.well_bg)
-            .children(Mode::ALL.into_iter().enumerate().map(|(ix, option)| {
-                let on = ease(
-                    ease_id("profile-mode", id * 8 + ix as u64),
-                    if option == mode { 1. } else { 0. },
-                    SELECT_EASE,
-                    window,
-                    cx,
-                );
+        h_flex().flex_none().gap(px(2.)).p(px(2.)).rounded(px(8.)).bg(t.well_bg).children(Mode::ALL.into_iter().enumerate().map(
+            |(ix, option)| {
+                let on = ease(ease_id("profile-mode", id * 8 + ix as u64), if option == mode { 1. } else { 0. }, SELECT_EASE, window, cx);
                 let store = self.store.clone();
                 div()
                     .id(("profile-mode", ix))
@@ -318,7 +307,8 @@ impl ProfilePanel {
                     .hover(|style| style.text_color(t.text_secondary))
                     .child(option.label())
                     .on_click(move |_, _, cx| store.update(cx, |store, cx| store.set_mode(option, cx)))
-            }))
+            },
+        ))
     }
 
     // Body states.
@@ -327,45 +317,18 @@ impl ProfilePanel {
     fn sweep(&self, fraction: Option<f32>, width: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let t = tokens(cx);
         let id = cx.entity_id().as_u64();
-        let bar = div()
-            .relative()
-            .flex_none()
-            .w(px(width))
-            .h(px(6.))
-            .rounded(px(3.))
-            .bg(t.border)
-            .overflow_hidden();
+        let bar = div().relative().flex_none().w(px(width)).h(px(6.)).rounded(px(3.)).bg(t.border).overflow_hidden();
         match fraction {
             Some(fraction) => {
                 let fill = ease(ease_id("profile-progress", id), fraction, SELECT_EASE, window, cx);
-                bar.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .h_full()
-                        .w(px(width * fill))
-                        .rounded(px(3.))
-                        .bg(t.accent),
-                )
+                bar.child(div().absolute().left_0().top_0().h_full().w(px(width * fill)).rounded(px(3.)).bg(t.accent))
             }
             None if cx.reduce_motion() => bar.child(div().absolute().inset_0().bg(t.accent.opacity(0.35))),
-            None => bar.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .h_full()
-                    .w(px(SWEEP_WIDTH))
-                    .rounded(px(3.))
-                    .bg(t.accent)
-                    .with_animation(
-                        ElementId::NamedInteger("profile-sweep".into(), id),
-                        Animation::new(motion::duration(SWEEP_PERIOD, cx).max(SWEEP_PERIOD / 2))
-                            .repeat()
-                            .with_easing(ease_in_out),
-                        move |sweep, p| sweep.left(px(-SWEEP_WIDTH + (width + SWEEP_WIDTH) * p)),
-                    ),
-            ),
+            None => bar.child(div().absolute().top_0().h_full().w(px(SWEEP_WIDTH)).rounded(px(3.)).bg(t.accent).with_animation(
+                ElementId::NamedInteger("profile-sweep".into(), id),
+                Animation::new(motion::duration(SWEEP_PERIOD, cx).max(SWEEP_PERIOD / 2)).repeat().with_easing(ease_in_out),
+                move |sweep, p| sweep.left(px(-SWEEP_WIDTH + (width + SWEEP_WIDTH) * p)),
+            )),
         }
     }
 
@@ -399,17 +362,10 @@ impl ProfilePanel {
             .p(px(16.))
             .child(tile(IconName::Flame, t.accent))
             .child(div().text_size(t.row_size).text_color(t.text_secondary).child(format!("Profile {name}")))
-            .child(
-                div()
-                    .max_w(px(460.))
-                    .text_center()
-                    .text_size(px(12.))
-                    .text_color(t.text_muted)
-                    .child(
-                        "CPU samples from samply for native code in any language, py-spy for Python, \
+            .child(div().max_w(px(460.)).text_center().text_size(px(12.)).text_color(t.text_muted).child(
+                "CPU samples from samply for native code in any language, py-spy for Python, \
                          dotnet-trace for .NET and Go's own profiler, installed when first needed.",
-                    ),
-            )
+            ))
             .child(
                 h_flex()
                     .flex_wrap()
@@ -420,20 +376,14 @@ impl ProfilePanel {
                         Self::action("profile-run", run_label, true, &t)
                             .on_click(cx.listener(|this, _, _, cx| this.request(Request::Run, cx))),
                     )
-                    .child(Self::action("profile-tests", "Profile tests", false, &t).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            let dir = this.root(cx);
-                            this.request(Request::Tests { dir }, cx);
-                        },
-                    )))
-                    .child(
-                        Self::action("profile-attach", "Attach to process…", false, &t).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                let root = this.root(cx);
-                                super::pick_process(root, cx);
-                            },
-                        )),
-                    )
+                    .child(Self::action("profile-tests", "Profile tests", false, &t).on_click(cx.listener(|this, _, _, cx| {
+                        let dir = this.root(cx);
+                        this.request(Request::Tests { dir }, cx);
+                    })))
+                    .child(Self::action("profile-attach", "Attach to process…", false, &t).on_click(cx.listener(|this, _, _, cx| {
+                        let root = this.root(cx);
+                        super::pick_process(root, cx);
+                    })))
                     .child(
                         Self::action("profile-open", "Open profile…", false, &t)
                             .on_click(cx.listener(|this, _, _, cx| this.open_profile_file(false, cx))),
@@ -461,12 +411,7 @@ impl ProfilePanel {
             .justify_center()
             .gap(px(10.))
             .p(px(16.))
-            .child(
-                h_flex()
-                    .gap(px(10.))
-                    .child(tile(icon, color))
-                    .child(div().text_size(t.row_size).text_color(t.text).child(title)),
-            )
+            .child(h_flex().gap(px(10.)).child(tile(icon, color)).child(div().text_size(t.row_size).text_color(t.text).child(title)))
             .children(progress)
             .children(detail.map(|detail| {
                 div()
@@ -519,17 +464,11 @@ impl ProfilePanel {
                 let progress = self.sweep(None, 260., window, cx);
                 let cancel = Self::action("profile-cancel", "Cancel", false, &t)
                     .on_click(cx.listener(|this, _, _, cx| this.store.update(cx, |store, cx| store.cancel(cx))));
-                self.render_status(IconName::Hammer, t.accent, label, None, Some(progress), vec![cancel], cx)
-                    .into_any_element()
+                self.render_status(IconName::Hammer, t.accent, label, None, Some(progress), vec![cancel], cx).into_any_element()
             }
-            Phase::Recording {
-                label,
-                backend,
-                started,
-                awaiting_approval,
-                processing,
-                until_stopped,
-            } => self.render_recording(label, backend, started, awaiting_approval, processing, until_stopped, window, cx),
+            Phase::Recording { label, backend, started, awaiting_approval, processing, until_stopped } => {
+                self.render_recording(label, backend, started, awaiting_approval, processing, until_stopped, window, cx)
+            }
             Phase::Loading { path } => {
                 let progress = self.sweep(None, 260., window, cx);
                 let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
@@ -544,13 +483,9 @@ impl ProfilePanel {
                 )
                 .into_any_element()
             }
-            Phase::Failed {
-                title,
-                guidance,
-                permission,
-                missing,
-                help,
-            } => self.render_failed(title, guidance, permission, missing, help, cx),
+            Phase::Failed { title, guidance, permission, missing, help } => {
+                self.render_failed(title, guidance, permission, missing, help, cx)
+            }
             Phase::Ready => self.render_profile(window, cx),
         }
     }
@@ -637,11 +572,7 @@ impl ProfilePanel {
                     .child(dot)
                     .child(div().text_size(t.row_size).text_color(t.text).child(format!("Recording {label}")))
                     .child(
-                        div()
-                            .font_family(t.mono_font.clone())
-                            .text_size(px(12.))
-                            .text_color(t.text_muted)
-                            .child(format!("{elapsed:.1} s")),
+                        div().font_family(t.mono_font.clone()).text_size(px(12.)).text_color(t.text_muted).child(format!("{elapsed:.1} s")),
                     ),
             )
             .child(div().text_size(px(12.)).text_color(t.text_secondary).child(detail))
@@ -705,11 +636,7 @@ impl ProfilePanel {
             Self::action("profile-back", "Back", false, &t)
                 .on_click(cx.listener(|this, _, _, cx| this.store.update(cx, |store, cx| store.dismiss(cx)))),
         );
-        let (icon, color) = if permission {
-            (IconName::ShieldAlert, t.warning)
-        } else {
-            (IconName::CircleX, t.danger)
-        };
+        let (icon, color) = if permission { (IconName::ShieldAlert, t.warning) } else { (IconName::CircleX, t.danger) };
         let output = (!lines.is_empty()).then(|| self.render_output(&lines, &t, cx));
         // Centred; in a short pane the output box gives up its height first.
         v_flex()
@@ -789,11 +716,7 @@ impl ProfilePanel {
             .gap(px(6.))
             .items_center()
             .cursor_pointer()
-            .child(
-                Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight })
-                    .size(px(12.))
-                    .text_color(t.text_muted),
-            )
+            .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.)).text_color(t.text_muted))
             .child(div().text_size(px(12.)).text_color(t.text_secondary).child("Recorder output"))
             .child(div().text_size(px(11.5)).text_color(t.text_muted).child(count))
             .child(div().flex_1())
@@ -823,13 +746,7 @@ impl ProfilePanel {
                 .text_color(t.text_muted)
                 .children(shown.iter().cloned().map(|line| div().whitespace_nowrap().child(line)))
         });
-        v_flex()
-            .w_full()
-            .min_h_0()
-            .rounded(px(8.))
-            .bg(t.well_bg)
-            .child(header.flex_none())
-            .children(body)
+        v_flex().w_full().min_h_0().rounded(px(8.)).bg(t.well_bg).child(header.flex_none()).children(body)
     }
 
     /// The process picker, and a Go service's pprof endpoint.
@@ -867,46 +784,30 @@ impl ProfilePanel {
             .px(px(PAD))
             .py(px(10.))
             .child(
-                h_flex()
-                    .gap(px(8.))
-                    .child(div().flex_1().child(field(&self.filter, IconName::Search)))
-                    .child(
-                        Self::action("profile-picker-back", "Back", false, &t)
-                            .on_click(cx.listener(|this, _, _, cx| this.store.update(cx, |store, cx| store.dismiss(cx)))),
-                    ),
+                h_flex().gap(px(8.)).child(div().flex_1().child(field(&self.filter, IconName::Search))).child(
+                    Self::action("profile-picker-back", "Back", false, &t)
+                        .on_click(cx.listener(|this, _, _, cx| this.store.update(cx, |store, cx| store.dismiss(cx)))),
+                ),
             )
             .child(
                 h_flex()
                     .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(12.))
-                            .text_color(t.text_muted)
-                            .child("Go service (net/http/pprof)"),
-                    )
+                    .child(div().flex_none().text_size(px(12.)).text_color(t.text_muted).child("Go service (net/http/pprof)"))
                     .child(div().flex_1().child(field(&self.endpoint, IconName::Plug)))
-                    .child(
-                        Self::action("profile-pprof", format!("Record {} s", super::PPROF_SECONDS), false, &t).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                let endpoint = this.endpoint.read(cx).value().trim().to_string();
-                                if !endpoint.is_empty() {
-                                    this.request(Request::Pprof { endpoint }, cx);
-                                }
-                            }),
-                        ),
-                    ),
+                    .child(Self::action("profile-pprof", format!("Record {} s", super::PPROF_SECONDS), false, &t).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            let endpoint = this.endpoint.read(cx).value().trim().to_string();
+                            if !endpoint.is_empty() {
+                                this.request(Request::Pprof { endpoint }, cx);
+                            }
+                        },
+                    ))),
             )
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(t.text_muted)
-                    .child(if loading {
-                        SharedString::new_static("Listing processes…")
-                    } else {
-                        format!("{count} processes · samply attaches to native code; Python processes use py-spy").into()
-                    }),
-            )
+            .child(div().text_size(px(11.5)).text_color(t.text_muted).child(if loading {
+                SharedString::new_static("Listing processes…")
+            } else {
+                format!("{count} processes · samply attaches to native code; Python processes use py-spy").into()
+            }))
             .child(
                 uniform_list(
                     "profile-processes",
@@ -946,12 +847,7 @@ impl ProfilePanel {
             )
             .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).child(name.clone()))
             .children(memory.map(|memory| {
-                div()
-                    .flex_none()
-                    .font_family(t.mono_font.clone())
-                    .text_size(px(11.5))
-                    .text_color(t.text_muted)
-                    .child(memory)
+                div().flex_none().font_family(t.mono_font.clone()).text_size(px(11.5)).text_color(t.text_muted).child(memory)
             }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.request(Request::Attach { pid, name: name.clone() }, cx);
@@ -964,12 +860,7 @@ impl ProfilePanel {
     fn render_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let store = self.store.read(cx);
         let (Some(loaded), Some(view)) = (store.loaded.clone(), store.view.clone()) else {
-            return v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .child(self.sweep(None, 200., window, cx))
-                .into_any_element();
+            return v_flex().size_full().items_center().justify_center().child(self.sweep(None, 200., window, cx)).into_any_element();
         };
         let mode = store.mode;
         let t = tokens(cx);
@@ -991,16 +882,10 @@ impl ProfilePanel {
                 .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted))
                 .child(div().flex_1().min_w_0().child(Input::new(&self.search).small().appearance(false)))
                 .when(!store.search.trim().is_empty(), |this| {
-                    this.child(
-                        div()
-                            .flex_none()
-                            .text_size(px(11.5))
-                            .text_color(t.text_muted)
-                            .child(format!(
-                                "{count} functions · {} of samples",
-                                analysis::format_percent(if total > 0. { matched / total } else { 0. })
-                            )),
-                    )
+                    this.child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(format!(
+                        "{count} functions · {} of samples",
+                        analysis::format_percent(if total > 0. { matched / total } else { 0. })
+                    )))
                 })
         });
         let body = match mode {
@@ -1027,19 +912,15 @@ impl ProfilePanel {
             .child(tile(IconName::GitCompare, t.accent))
             .child(div().text_size(t.row_size).text_color(t.text_secondary).child("Nothing to compare with yet"))
             .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(t.text_muted)
-                    .child("Record again to compare with this run, or pick another profile."),
+                div().text_size(px(12.)).text_color(t.text_muted).child("Record again to compare with this run, or pick another profile."),
             )
             .child(
                 h_flex()
                     .gap(px(6.))
                     .when(self.store.read(cx).can_record_again(), |this| {
                         this.child(
-                            Self::action("profile-diff-again", "Record again", true, &t).on_click(cx.listener(
-                                |this, _, _, cx| this.store.update(cx, |store, cx| store.record_again(cx)),
-                            )),
+                            Self::action("profile-diff-again", "Record again", true, &t)
+                                .on_click(cx.listener(|this, _, _, cx| this.store.update(cx, |store, cx| store.record_again(cx)))),
                         )
                     })
                     .child(
@@ -1055,21 +936,23 @@ impl ProfilePanel {
         let id = cx.entity_id().as_u64();
         let row = div().flex_none().mx(px(PAD)).h(px(TIMELINE)).mb(px(6.)).relative();
         if loaded.timeline.is_empty() {
-            return row.flex().items_center().child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(t.text_muted)
-                    .child(format!("{} profiles carry no sample times: no timeline", source_label(&loaded.profile))),
-            ).into_any_element();
+            return row
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(t.text_muted)
+                        .child(format!("{} profiles carry no sample times: no timeline", source_label(&loaded.profile))),
+                )
+                .into_any_element();
         }
         let duration = loaded.profile.duration;
         let range = self.store.read(cx).range;
         // The selection in view: the one being dragged, else the store's.
         let (sel_x, sel_w, shown) = match (self.drag, range) {
             (Some((a, b)), _) => (a.min(b), (a - b).abs(), 1.),
-            (None, Some((start, end))) if duration > 0. => {
-                ((start / duration) as f32, ((end - start) / duration) as f32, 1.)
-            }
+            (None, Some((start, end))) if duration > 0. => ((start / duration) as f32, ((end - start) / duration) as f32, 1.),
             _ => (0., 1., 0.),
         };
         let sel_x = ease(ease_id("profile-sel-x", id), sel_x, SELECT_EASE, window, cx);
@@ -1154,8 +1037,7 @@ impl ProfilePanel {
                         return;
                     };
                     // A click (no drag) clears the range.
-                    let range = ((a - b).abs() > 0.004)
-                        .then(|| (f64::from(a.min(b)) * duration, f64::from(a.max(b)) * duration));
+                    let range = ((a - b).abs() > 0.004).then(|| (f64::from(a.min(b)) * duration, f64::from(a.max(b)) * duration));
                     this.popover = None;
                     this.store.update(cx, |store, cx| store.set_range(range, cx));
                     cx.notify();
@@ -1182,11 +1064,7 @@ impl ProfilePanel {
         let searching = !store.search.trim().is_empty();
         let tree = &view.tree;
         let width = self.graph.get().map_or(0., |bounds| f32::from(bounds.size.width) - 2. * PAD).max(0.);
-        let bars = if width > 0. {
-            analysis::flame_bars(tree, focus, f64::from(MIN_BAR / width))
-        } else {
-            Vec::new()
-        };
+        let bars = if width > 0. { analysis::flame_bars(tree, focus, f64::from(MIN_BAR / width)) } else { Vec::new() };
         let depth = bars.iter().map(|bar| bar.depth).max().unwrap_or(0);
         // The zoom glides: the view of the unzoomed graph eases to the focus.
         let (fx, fw) = tree.span(focus);
@@ -1223,12 +1101,7 @@ impl ProfilePanel {
             };
             let color = match (mode, node.func) {
                 (Mode::Diff, Some(func)) => {
-                    let delta = view
-                        .diff
-                        .as_ref()
-                        .and_then(|diff| diff.get(&profile.funcs[func as usize].name))
-                        .copied()
-                        .unwrap_or(0.);
+                    let delta = view.diff.as_ref().and_then(|diff| diff.get(&profile.funcs[func as usize].name)).copied().unwrap_or(0.);
                     diff_color(delta, diff_scale.unwrap_or(0.), &t)
                 }
                 (_, func) => bar_color(&profile, func, hot, &t),
@@ -1276,10 +1149,7 @@ impl ProfilePanel {
                         this.store.update(cx, |store, cx| store.select(func, cx));
                         // Under the bar's left end.
                         let origin = graph.get().map_or(point(px(0.), px(0.)), |bounds| bounds.origin);
-                        let position = point(
-                            origin.x + px(left.max(PAD)),
-                            origin.y + px(row_ix as f32 * ROW + BAR + 6.),
-                        );
+                        let position = point(origin.x + px(left.max(PAD)), origin.y + px(row_ix as f32 * ROW + BAR + 6.));
                         this.popover = func.map(|_| Popover { node: node_id, position });
                         cx.notify();
                     })),
@@ -1293,14 +1163,7 @@ impl ProfilePanel {
             .size_full()
             .overflow_y_scroll()
             .child(bounds_probe(self.graph.clone()))
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .h(px(rows as f32 * ROW + 8.))
-                    .overflow_hidden()
-                    .children(children),
-            )
+            .child(div().relative().w_full().h(px(rows as f32 * ROW + 8.)).overflow_hidden().children(children))
             .children(popover.and_then(|(node, position)| self.render_popover(node, position, view, cx)))
     }
 
@@ -1315,9 +1178,8 @@ impl ProfilePanel {
         let func = &profile.funcs[func_id as usize];
         let total = view.weights.total.max(1.);
         let stat = view.stat(func_id);
-        let (self_share, total_share, samples) = stat.map_or((0., 0., 0), |stat| {
-            (stat.self_weight / total, stat.total / total, stat.samples)
-        });
+        let (self_share, total_share, samples) =
+            stat.map_or((0., 0., 0), |stat| (stat.self_weight / total, stat.total / total, stat.samples));
         let time = stat.map_or(0., |stat| stat.total);
         let location = source_location(store, func_id);
         let module = func.module.map(|module| profile.modules[module as usize].name.clone());
@@ -1330,11 +1192,7 @@ impl ProfilePanel {
             place.push(module);
         }
         if let Some(diff) = view.diff.as_ref().and_then(|diff| diff.get(&func.name)) {
-            place.push(format!(
-                "{}{} vs the previous run",
-                if *diff >= 0. { "+" } else { "−" },
-                analysis::format_percent(diff.abs())
-            ));
+            place.push(format!("{}{} vs the previous run", if *diff >= 0. { "+" } else { "−" }, analysis::format_percent(diff.abs())));
         }
         let has_source = location.is_some();
         let card = v_flex()
@@ -1373,13 +1231,7 @@ impl ProfilePanel {
                     .child(div().text_color(t.text_muted).child(format!("{} samples", super::short_count(u64::from(samples))))),
             )
             .when(!place.is_empty(), |this| {
-                this.child(
-                    div()
-                        .text_size(px(12.5))
-                        .text_color(t.text_secondary)
-                        .whitespace_normal()
-                        .child(place.join(" · ")),
-                )
+                this.child(div().text_size(px(12.5)).text_color(t.text_secondary).whitespace_normal().child(place.join(" · ")))
             })
             .child(
                 h_flex()
@@ -1441,16 +1293,10 @@ impl ProfilePanel {
                             })),
                     ),
             )
-            .with_spring(
-                ("profile-popover-in", node as u64),
-                SpringAnimation::new(motion::spring_pop()).to(1f32).from(0f32),
-                |card, p| card.opacity(p.clamp(0., 1.)).mt(px((1. - p) * -6.)),
-            );
-        Some(
-            deferred(anchored().position(position).snap_to_window_with_margin(px(8.)).child(card))
-                .with_priority(1)
-                .into_any_element(),
-        )
+            .with_spring(("profile-popover-in", node as u64), SpringAnimation::new(motion::spring_pop()).to(1f32).from(0f32), |card, p| {
+                card.opacity(p.clamp(0., 1.)).mt(px((1. - p) * -6.))
+            });
+        Some(deferred(anchored().position(position).snap_to_window_with_margin(px(8.)).child(card)).with_priority(1).into_any_element())
     }
 
     /// The call tree as a table, top down or bottom up.
@@ -1519,23 +1365,18 @@ impl ProfilePanel {
             .child(div().w(px(72.)).text_right().child("time"));
         let profile = loaded.profile.clone();
         let view = view.clone();
-        v_flex()
-            .size_full()
-            .child(header)
-            .child(
-                uniform_list(
-                    "profile-top",
-                    count,
-                    cx.processor(move |this, range: Range<usize>, _, cx| {
-                        range
-                            .map(|ix| this.render_top_row(&profile, &view, bottom_up, rows[ix], selected, cx))
-                            .collect::<Vec<_>>()
-                    }),
-                )
-                .flex_1()
-                .px(px(PAD - 8.))
-                .track_scroll(&self.top_scroll),
+        v_flex().size_full().child(header).child(
+            uniform_list(
+                "profile-top",
+                count,
+                cx.processor(move |this, range: Range<usize>, _, cx| {
+                    range.map(|ix| this.render_top_row(&profile, &view, bottom_up, rows[ix], selected, cx)).collect::<Vec<_>>()
+                }),
             )
+            .flex_1()
+            .px(px(PAD - 8.))
+            .track_scroll(&self.top_scroll),
+        )
     }
 
     fn render_top_row(
@@ -1570,14 +1411,13 @@ impl ProfilePanel {
                     .min_w_0()
                     .gap(px(4.))
                     .pl(px((n.depth.saturating_sub(1)) as f32 * 14.))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(14.))
-                            .when(has_children, |this| {
-                                this.child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.)).text_color(t.text_muted))
-                            }),
-                    )
+                    .child(div().flex_none().w(px(14.)).when(has_children, |this| {
+                        this.child(
+                            Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight })
+                                .size(px(12.))
+                                .text_color(t.text_muted),
+                        )
+                    }))
                     .child(
                         div()
                             .min_w_0()
@@ -1592,10 +1432,9 @@ impl ProfilePanel {
             .child(mono_cell(analysis::format_percent(n.self_weight / total), 56., t.text_muted, &t))
             .child(mono_cell(analysis::format_time(n.total), 72., t.text_muted, &t))
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                if (event.click_count() >= 2 || has_children)
-                    && !this.expanded.remove(&node) {
-                        this.expanded.insert(node);
-                    }
+                if (event.click_count() >= 2 || has_children) && !this.expanded.remove(&node) {
+                    this.expanded.insert(node);
+                }
                 this.store.update(cx, |store, cx| store.select(Some(func), cx));
                 cx.notify();
             }))
@@ -1604,25 +1443,13 @@ impl ProfilePanel {
 }
 
 fn mono_cell(text: String, width: f32, color: Hsla, t: &Tokens) -> Div {
-    div()
-        .flex_none()
-        .w(px(width))
-        .text_right()
-        .font_family(t.mono_font.clone())
-        .text_size(px(11.5))
-        .text_color(color)
-        .child(text)
+    div().flex_none().w(px(width)).text_right().font_family(t.mono_font.clone()).text_size(px(11.5)).text_color(color).child(text)
 }
 
 /// `el` with a border `width` pixels wide on every side.
 fn border_width<E: Styled>(mut el: E, width: f32) -> E {
     let width: AbsoluteLength = px(width).into();
-    el.style().border_widths = EdgesRefinement {
-        top: Some(width),
-        right: Some(width),
-        bottom: Some(width),
-        left: Some(width),
-    };
+    el.style().border_widths = EdgesRefinement { top: Some(width), right: Some(width), bottom: Some(width), left: Some(width) };
     el
 }
 
@@ -1690,10 +1517,8 @@ fn agent_prompt(store: &Profiler, func: u32) -> Option<String> {
         }
     }
     // Who calls it, heaviest first.
-    if let Some(node) = view.bottom_up.nodes[ROOT as usize]
-        .children
-        .iter()
-        .find(|child| view.bottom_up.nodes[**child as usize].func == Some(func))
+    if let Some(node) =
+        view.bottom_up.nodes[ROOT as usize].children.iter().find(|child| view.bottom_up.nodes[**child as usize].func == Some(func))
     {
         let callers: Vec<String> = view.bottom_up.nodes[*node as usize]
             .children
@@ -1732,9 +1557,7 @@ fn package_key(profile: &Profile, func: u32) -> String {
     if let Some((head, _)) = name.split_once('.') {
         return head.to_owned();
     }
-    f.module
-        .map(|module| profile.modules[module as usize].name.clone())
-        .unwrap_or_else(|| name.to_owned())
+    f.module.map(|module| profile.modules[module as usize].name.clone()).unwrap_or_else(|| name.to_owned())
 }
 
 /// Runtimes, the OS and system libraries: drawn in the quiet colour.
@@ -1742,8 +1565,21 @@ fn is_system(profile: &Profile, func: u32) -> bool {
     let f = &profile.funcs[func as usize];
     let name = f.name.as_str();
     const PREFIXES: &[&str] = &[
-        "runtime.", "syscall.", "internal/", "std::", "core::", "alloc::", "__", "_start", "Rtl", "Nt", "Zw", "Ki",
-        "BaseThreadInitThunk", "<unknown>", "0x",
+        "runtime.",
+        "syscall.",
+        "internal/",
+        "std::",
+        "core::",
+        "alloc::",
+        "__",
+        "_start",
+        "Rtl",
+        "Nt",
+        "Zw",
+        "Ki",
+        "BaseThreadInitThunk",
+        "<unknown>",
+        "0x",
     ];
     if PREFIXES.iter().any(|prefix| name.starts_with(prefix)) {
         return true;
@@ -1753,9 +1589,24 @@ fn is_system(profile: &Profile, func: u32) -> bool {
     };
     let module_name = module.name.to_ascii_lowercase();
     const MODULES: &[&str] = &[
-        "ntdll.dll", "kernel32.dll", "kernelbase.dll", "ntoskrnl.exe", "ucrtbase.dll", "vcruntime140.dll", "msvcp140.dll",
-        "libc.so.6", "libm.so.6", "libpthread.so.0", "libgcc_s.so.1", "libstdc++.so.6", "libsystem_kernel.dylib",
-        "libsystem_c.dylib", "libdyld.dylib", "dyld", "[vdso]", "[kernel.kallsyms]",
+        "ntdll.dll",
+        "kernel32.dll",
+        "kernelbase.dll",
+        "ntoskrnl.exe",
+        "ucrtbase.dll",
+        "vcruntime140.dll",
+        "msvcp140.dll",
+        "libc.so.6",
+        "libm.so.6",
+        "libpthread.so.0",
+        "libgcc_s.so.1",
+        "libstdc++.so.6",
+        "libsystem_kernel.dylib",
+        "libsystem_c.dylib",
+        "libdyld.dylib",
+        "dyld",
+        "[vdso]",
+        "[kernel.kallsyms]",
     ];
     MODULES.iter().any(|known| module_name == *known)
         || module_name.starts_with("ld-linux")
@@ -1819,22 +1670,14 @@ impl Panel for ProfilePanel {
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let meta = self.store.read(cx).meta();
-        h_flex()
-            .gap(px(8.))
-            .min_w_0()
-            .child(tile(IconName::Flame, t.accent))
-            .child(div().flex_none().child("Profile"))
-            .when_some(meta, |this, meta| {
+        h_flex().gap(px(8.)).min_w_0().child(tile(IconName::Flame, t.accent)).child(div().flex_none().child("Profile")).when_some(
+            meta,
+            |this, meta| {
                 this.child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::NORMAL)
-                        .text_color(t.text_muted)
-                        .child(meta),
+                    div().min_w_0().truncate().text_size(px(12.)).font_weight(FontWeight::NORMAL).text_color(t.text_muted).child(meta),
                 )
-            })
+            },
+        )
     }
 
     /// The view switch, and Record again (Stop while recording).
@@ -1859,9 +1702,7 @@ impl Panel for ProfilePanel {
                 Self::header_button("profile-again", &t)
                     .child(div().size(px(8.)).rounded_full().bg(t.danger))
                     .child("Record again")
-                    .when_some(again_tip, |this, tip| {
-                        this.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                    })
+                    .when_some(again_tip, |this, tip| this.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.popover = None;
                         this.store.update(cx, |store, cx| store.record_again(cx));
@@ -1870,12 +1711,7 @@ impl Panel for ProfilePanel {
         } else {
             None
         };
-        Some(
-            h_flex()
-                .gap(px(8.))
-                .when(has_profile, |this| this.child(self.render_modes(mode, window, cx)))
-                .children(action),
-        )
+        Some(h_flex().gap(px(8.)).when(has_profile, |this| this.child(self.render_modes(mode, window, cx))).children(action))
     }
 
     fn dropdown_menu(&mut self, menu: PopupMenu, _: &mut Window, cx: &mut Context<Self>) -> PopupMenu {
@@ -1886,9 +1722,7 @@ impl Panel for ProfilePanel {
         let ranged = store.range.is_some();
         let item = |label: &'static str, icon: IconName, run: fn(&mut ProfilePanel, &mut Window, &mut Context<ProfilePanel>)| {
             let this = this.clone();
-            PopupMenuItem::new(label)
-                .icon(icon)
-                .on_click(move |_, window, cx| this.update(cx, |panel, cx| run(panel, window, cx)))
+            PopupMenuItem::new(label).icon(icon).on_click(move |_, window, cx| this.update(cx, |panel, cx| run(panel, window, cx)))
         };
         menu.item(item("Profile the run configuration", IconName::Play, |this, _, cx| this.request(Request::Run, cx)))
             .item(item("Profile tests", IconName::FlaskConical, |this, _, cx| {
@@ -1902,7 +1736,10 @@ impl Panel for ProfilePanel {
             .item(item("Open profile…", IconName::FolderOpen, |this, _, cx| this.open_profile_file(false, cx)))
             .separator()
             .item(item("Find function…", IconName::Search, |this, window, cx| this.toggle_search(window, cx)).disabled(!has_profile))
-            .item(item("Compare with a profile…", IconName::GitCompare, |this, _, cx| this.open_profile_file(true, cx)).disabled(!has_profile))
+            .item(
+                item("Compare with a profile…", IconName::GitCompare, |this, _, cx| this.open_profile_file(true, cx))
+                    .disabled(!has_profile),
+            )
             .item(
                 item("Zoom out", IconName::ZoomOut, |this, _, cx| {
                     this.store.update(cx, |store, cx| {

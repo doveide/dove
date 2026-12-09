@@ -20,11 +20,8 @@ pub const BEHAVIOUR: PackDef = PackDef {
     name: "Behaviour",
     description: "Loops, the same failure again, edits that go back and forth, no progress, spend spikes, weakened tests, edits out of scope.",
 };
-pub const DEEPSEEK: PackDef = PackDef {
-    id: "deepseek",
-    name: "DeepSeek",
-    description: "DeepSeek models repeating calls and dropping their plan.",
-};
+pub const DEEPSEEK: PackDef =
+    PackDef { id: "deepseek", name: "DeepSeek", description: "DeepSeek models repeating calls and dropping their plan." };
 pub const TOOL_TEXT: PackDef = PackDef {
     id: "tool-text",
     name: "Tool calls",

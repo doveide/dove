@@ -4,10 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use dove_llm::{
-    Api, AssistantMessage, Compat, Content, Json, Message, Model, Pricing, StopReason, ToolResultMessage, Usage,
-    UserMessage,
-};
+use dove_llm::{Api, AssistantMessage, Compat, Content, Json, Message, Model, Pricing, StopReason, ToolResultMessage, Usage, UserMessage};
 
 use super::{Entry, EntryBody};
 

@@ -178,11 +178,7 @@ fn zones(
     let over_bar = cx.try_global::<OverBar>().and_then(|over| over.0) == Some(node);
     // "Esc cancels" once, in the group the tab came from.
     let source = cx.try_global::<TabDrag>().and_then(|drag| drag.0) == Some(node);
-    let below = if group.active_panel().is_some_and(|panel| panel.view().downcast::<FilePanel>().is_ok()) {
-        BREADCRUMB
-    } else {
-        px(0.)
-    };
+    let below = if group.active_panel().is_some_and(|panel| panel.view().downcast::<FilePanel>().is_ok()) { BREADCRUMB } else { px(0.) };
 
     let preview = current.map(|zone| {
         let [left, top, right, bottom] = zone.region();
@@ -207,13 +203,7 @@ fn zones(
                     .border_2()
                     .border_color(t.blue)
                     .child(Icon::new(icon).size(px(15.)).text_color(t.text))
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.text)
-                            .child(label),
-                    ),
+                    .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(label)),
             );
         div().absolute().top(below).bottom_0().left_0().right_0().child(space)
     });
@@ -285,13 +275,7 @@ fn zones(
                     .py(px(4.))
                     .rounded(px(6.))
                     .bg(t.tooltip_bg)
-                    .child(
-                        div()
-                            .font_family(t.mono_font.clone())
-                            .text_size(px(11.))
-                            .text_color(t.text_muted)
-                            .child("Esc"),
-                    )
+                    .child(div().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child("Esc"))
                     .child(div().text_size(px(11.5)).text_color(t.text).child("cancels")),
             )
         })
@@ -426,10 +410,7 @@ impl Render for GhostTab {
                 .shadow(vec![Tokens::drop_shadow(&t, 8., 20., 0xa0)])
                 .child(div().text_size(px(12.5)).child(self.name.clone()))
         };
-        div()
-            .pl(self.grabbed.x + GHOST_FROM_POINTER)
-            .pt(self.grabbed.y + GHOST_FROM_POINTER)
-            .child(ghost)
+        div().pl(self.grabbed.x + GHOST_FROM_POINTER).pt(self.grabbed.y + GHOST_FROM_POINTER).child(ghost)
     }
 }
 

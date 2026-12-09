@@ -20,6 +20,8 @@ pub mod protocol;
 #[cfg(frame_tap)]
 mod record;
 
+#[cfg(automation)]
+use dove_os::ipc::{Endpoint, Stream};
 use std::{
     collections::VecDeque,
     sync::{
@@ -35,8 +37,6 @@ use std::{
     thread,
     time::Duration,
 };
-#[cfg(automation)]
-use dove_os::ipc::{Endpoint, Stream};
 
 use gpui_kit::*;
 #[cfg(automation)]
@@ -153,11 +153,8 @@ pub fn start(window: &Window, cx: &mut App) {
         let capture = CaptureTarget::new();
         let dock_capture = CaptureTarget::new();
         let driving_capture = CaptureTarget::new();
-        let captures =
-            Captures { main: capture.clone(), dock: dock_capture.clone(), driving: driving_capture.clone() };
-        let spawned = thread::Builder::new()
-            .name("dove-automation".into())
-            .spawn(move || listen(&endpoint, &jobs, &captures));
+        let captures = Captures { main: capture.clone(), dock: dock_capture.clone(), driving: driving_capture.clone() };
+        let spawned = thread::Builder::new().name("dove-automation".into()).spawn(move || listen(&endpoint, &jobs, &captures));
         if let Err(error) = spawned {
             eprintln!("dove: can't start the automation server: {error}");
             return;
@@ -176,16 +173,16 @@ pub fn start(window: &Window, cx: &mut App) {
                             match target {
                                 Target::Main | Target::Project(_) => {
                                     let _ = with_window(handle, cx, |window, _| capture.set_window(window, None, true));
-                                },
+                                }
                                 Target::Dock => {
                                     let _ = with_window(handle, cx, |window, _| dock_capture.set_window(window, None, true));
-                                },
+                                }
                                 _ => {
                                     let _ = with_window(handle, cx, |window, _| driving_capture.set_window(window, None, true));
-                                },
+                                }
                             }
                             Ok(json!({ "settled": settle(handle, cx).await }))
-                        },
+                        }
                         Err(error) => Err(error),
                     },
                     #[cfg(frame_tap)]
@@ -196,7 +193,7 @@ pub fn start(window: &Window, cx: &mut App) {
                             }
                         });
                         Ok(Value::Null)
-                    },
+                    }
                 };
                 let _ = job.reply.send(result);
             }
@@ -225,9 +222,9 @@ fn target_window(target: Target, main: AnyWindowHandle, cx: &mut AsyncApp) -> Re
         cx.update(|cx| DrivingIndicator::window(which, cx)).ok_or_else(|| format!("the {what} isn't showing"))
     };
     match target {
-        Target::Main | Target::Project(_) => cx.update(|cx| {
-            project_window(target, crate::projects::front_window(cx), main, &crate::projects::project_windows(cx))
-        }),
+        Target::Main | Target::Project(_) => {
+            cx.update(|cx| project_window(target, crate::projects::front_window(cx), main, &crate::projects::project_windows(cx)))
+        }
         Target::Dock => cx
             .update(|cx| DesktopDock::window(cx))
             .ok_or_else(|| "the desktop dock isn't open (its Show setting is Off, or nothing made it show)".to_owned()),
@@ -272,14 +269,12 @@ fn listen(endpoint: &Endpoint, jobs: &smol::channel::Sender<Job>, captures: &Cap
         match listener.accept() {
             Ok(client) => {
                 let (jobs, captures) = (jobs.clone(), captures.clone());
-                let _ = thread::Builder::new()
-                    .name("dove-automation-client".into())
-                    .spawn(move || serve(&client, &jobs, &captures));
-            },
+                let _ = thread::Builder::new().name("dove-automation-client".into()).spawn(move || serve(&client, &jobs, &captures));
+            }
             Err(error) => {
                 eprintln!("dove: automation endpoint {}: {error}", endpoint.path().display());
                 thread::sleep(Duration::from_secs(1));
-            },
+            }
         }
     }
 }
@@ -303,7 +298,7 @@ fn serve(file: &Stream, jobs: &smol::channel::Sender<Job>, captures: &Captures) 
                     return;
                 }
                 continue;
-            },
+            }
         };
         let result = match command {
             Command::Quit => {
@@ -312,11 +307,11 @@ fn serve(file: &Stream, jobs: &smol::channel::Sender<Job>, captures: &Captures) 
                 let _ = file.drain();
                 let _ = on_ui(jobs, Work::Run(Target::Main, Command::Quit));
                 return;
-            },
+            }
             Command::Wait { ms } => {
                 thread::sleep(Duration::from_millis(ms));
                 Ok(Value::Null)
-            },
+            }
             // `PrintWindow` waits for the UI thread to paint: capture here.
             Command::Screenshot { path } => {
                 let capture = match window {
@@ -325,7 +320,7 @@ fn serve(file: &Stream, jobs: &smol::channel::Sender<Job>, captures: &Captures) 
                     _ => &captures.driving,
                 };
                 screenshot(&path, window, jobs, capture)
-            },
+            }
             // Takes the frames off the UI thread, for as long as it runs:
             // this connection waits; others go on driving the window.
             #[cfg(frame_tap)]
@@ -340,30 +335,28 @@ fn serve(file: &Stream, jobs: &smol::channel::Sender<Job>, captures: &Captures) 
                             let _ = on_ui(&jobs, Work::RefreshAll);
                         }
                     });
-                    captures
-                        .main
-                        .window()
-                        .ok_or_else(|| "dove's window isn't available to record".to_owned())
-                        .and_then(|window| {
-                            let hwnd = window.0;
-                            record::record(
-                                hwnd,
-                                &dir,
-                                fps,
-                                seconds,
-                                move || {
-                                    let _ = on_ui(&jobs, Work::Settle(target));
-                                },
-                                refresh,
-                            )
-                        })
-                },
+                    captures.main.window().ok_or_else(|| "dove's window isn't available to record".to_owned()).and_then(|window| {
+                        let hwnd = window.0;
+                        record::record(
+                            hwnd,
+                            &dir,
+                            fps,
+                            seconds,
+                            move || {
+                                let _ = on_ui(&jobs, Work::Settle(target));
+                            },
+                            refresh,
+                        )
+                    })
+                }
                 _ => Err("`record` records a project window (and with `others` the rest)".into()),
             },
             #[cfg(frame_tap)]
             Command::RecordStop => Ok(record::stop()),
             #[cfg(not(frame_tap))]
-            Command::Record { .. } | Command::RecordStop => Err("`record` works on Windows only: it needs GPUI's frame tap, which only its Windows platform has".into()),
+            Command::Record { .. } | Command::RecordStop => {
+                Err("`record` works on Windows only: it needs GPUI's frame tap, which only its Windows platform has".into())
+            }
             command => on_ui(jobs, Work::Run(window, command)),
         };
         if !write(protocol::response(id.as_ref(), result)) {
@@ -413,13 +406,8 @@ fn screenshot(path: &Path, target: Target, jobs: &smol::channel::Sender<Job>, ca
 }
 
 #[cfg(automation)]
-fn with_window<R>(
-    handle: AnyWindowHandle,
-    cx: &mut AsyncApp,
-    update: impl FnOnce(&mut Window, &mut App) -> R,
-) -> Result<R, String> {
-    cx.update_window(handle, |_, window, cx| update(window, cx))
-        .map_err(|_| "dove's window is closed".to_owned())
+fn with_window<R>(handle: AnyWindowHandle, cx: &mut AsyncApp, update: impl FnOnce(&mut Window, &mut App) -> R) -> Result<R, String> {
+    cx.update_window(handle, |_, window, cx| update(window, cx)).map_err(|_| "dove's window is closed".to_owned())
 }
 
 /// Wait until the window has drawn a frame after everything dispatched so
@@ -468,23 +456,14 @@ fn press(window: &mut Window, keystroke: Keystroke, cx: &mut App) -> bool {
 }
 
 #[cfg(automation)]
-fn mouse_move(
-    window: &mut Window,
-    position: Point<Pixels>,
-    pressed_button: Option<MouseButton>,
-    modifiers: Modifiers,
-    cx: &mut App,
-) {
+fn mouse_move(window: &mut Window, position: Point<Pixels>, pressed_button: Option<MouseButton>, modifiers: Modifiers, cx: &mut App) {
     set_modifiers(window, modifiers, cx);
     window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button, modifiers }), cx);
 }
 
 #[cfg(automation)]
 fn mouse_down(window: &mut Window, position: Point<Pixels>, button: MouseButton, modifiers: Modifiers, click_count: usize, cx: &mut App) {
-    window.dispatch_event(
-        PlatformInput::MouseDown(MouseDownEvent { button, position, modifiers, click_count, first_mouse: false }),
-        cx,
-    );
+    window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button, position, modifiers, click_count, first_mouse: false }), cx);
 }
 
 #[cfg(automation)]
@@ -517,7 +496,7 @@ async fn run(command: Command, handle: AnyWindowHandle, cx: &mut AsyncApp) -> Re
                 settled &= settle(handle, cx).await;
             }
             Ok(json!({ "handled": handled, "settled": settled }))
-        },
+        }
         Command::Type { text } => {
             let mut typed = 0;
             let mut settled = true;
@@ -532,7 +511,7 @@ async fn run(command: Command, handle: AnyWindowHandle, cx: &mut AsyncApp) -> Re
             }
             settled &= settle(handle, cx).await;
             Ok(json!({ "typed": typed, "settled": settled }))
-        },
+        }
         Command::Click { x, y, button, count, modifiers } => {
             let modifiers = protocol::parse_modifiers(&modifiers)?;
             let position = position(handle, cx, x, y)?;
@@ -549,13 +528,13 @@ async fn run(command: Command, handle: AnyWindowHandle, cx: &mut AsyncApp) -> Re
             }
             with_window(handle, cx, |window, cx| set_modifiers(window, Modifiers::none(), cx))?;
             Ok(json!({ "settled": settled }))
-        },
+        }
         Command::Move { x, y, modifiers } => {
             let modifiers = protocol::parse_modifiers(&modifiers)?;
             let position = position(handle, cx, x, y)?;
             with_window(handle, cx, |window, cx| mouse_move(window, position, None, modifiers, cx))?;
             Ok(json!({ "settled": settle(handle, cx).await }))
-        },
+        }
         Command::Drag { from, to, steps, button, modifiers, hold } => {
             let modifiers = protocol::parse_modifiers(&modifiers)?;
             let (from_x, from_y) = from.xy();
@@ -583,7 +562,7 @@ async fn run(command: Command, handle: AnyWindowHandle, cx: &mut AsyncApp) -> Re
             })?;
             settled &= settle(handle, cx).await;
             Ok(json!({ "settled": settled }))
-        },
+        }
         Command::Release { x, y, button } => {
             let position = position(handle, cx, x, y)?;
             with_window(handle, cx, |window, cx| {
@@ -591,7 +570,7 @@ async fn run(command: Command, handle: AnyWindowHandle, cx: &mut AsyncApp) -> Re
                 set_modifiers(window, Modifiers::none(), cx);
             })?;
             Ok(json!({ "settled": settle(handle, cx).await }))
-        },
+        }
         Command::Scroll { x, y, dx, dy, modifiers } => {
             let modifiers = protocol::parse_modifiers(&modifiers)?;
             let position = position(handle, cx, x, y)?;
@@ -600,15 +579,12 @@ async fn run(command: Command, handle: AnyWindowHandle, cx: &mut AsyncApp) -> Re
             with_window(handle, cx, |window, cx| {
                 // A wheel turned toward the user (down) reports negative lines.
                 let delta = ScrollDelta::Lines(point(-dx, -dy));
-                window.dispatch_event(
-                    PlatformInput::Scroll(ScrollEvent { position, delta, modifiers, ..Default::default() }),
-                    cx,
-                );
+                window.dispatch_event(PlatformInput::Scroll(ScrollEvent { position, delta, modifiers, ..Default::default() }), cx);
                 set_modifiers(window, Modifiers::none(), cx);
             })?;
             settled &= settle(handle, cx).await;
             Ok(json!({ "settled": settled }))
-        },
+        }
         Command::Drop { x, y, paths } => {
             let position = position(handle, cx, x, y)?;
             let paths: Vec<PathBuf> = paths.into_iter().map(|path| std::path::absolute(&path).unwrap_or(path)).collect();
@@ -623,7 +599,7 @@ async fn run(command: Command, handle: AnyWindowHandle, cx: &mut AsyncApp) -> Re
             })?;
             settled &= settle(handle, cx).await;
             Ok(json!({ "settled": settled }))
-        },
+        }
         Command::Action { name, data } => {
             let action = cx.update(|cx| cx.build_action(&name, data)).map_err(|error| error.to_string())?;
             let available = with_window(handle, cx, |window, cx| {
@@ -632,21 +608,21 @@ async fn run(command: Command, handle: AnyWindowHandle, cx: &mut AsyncApp) -> Re
                 available
             })?;
             Ok(json!({ "available": available, "settled": settle(handle, cx).await }))
-        },
+        }
         Command::State => with_window(handle, cx, |window, cx| state(window, cx)),
         Command::Stats => Ok(cx.update(|cx| stats(handle, cx))),
         Command::Active { active } => {
             with_window(handle, cx, |window, cx| window.set_active_status(active, cx))?;
             Ok(json!({ "settled": settle(handle, cx).await }))
-        },
+        }
         Command::Panic => cx.update(|_| panic!("automation: a forced test panic")),
         Command::Quit => {
             cx.update(|cx| cx.quit());
             Ok(Value::Null)
-        },
+        }
         Command::Wait { .. } | Command::Screenshot { .. } | Command::Record { .. } | Command::RecordStop => {
             Err("handled off the UI thread".into())
-        },
+        }
     }
 }
 
@@ -809,6 +785,9 @@ mod tests {
         assert_eq!(project_window(Target::Main, Some(30), 10, &[20]), Ok(20), "closed ones are skipped");
         assert_eq!(project_window(Target::Project(0), Some(20), 10, &windows), Ok(10));
         assert_eq!(project_window(Target::Project(1), None, 10, &windows), Ok(20));
-        assert_eq!(project_window(Target::Project(2), None, 10, &windows), Err("there is no project window 2: 2 are open (0 to 1)".to_owned()));
+        assert_eq!(
+            project_window(Target::Project(2), None, 10, &windows),
+            Err("there is no project window 2: 2 are open (0 to 1)".to_owned())
+        );
     }
 }

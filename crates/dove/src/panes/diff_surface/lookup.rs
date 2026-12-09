@@ -239,7 +239,9 @@ impl DiffSurface {
         // The file asked about longest ago makes room.
         if self.lookup.files.len() >= HELD_FILES {
             let open = self.lookup.shown.as_ref().map(|name| name.file);
-            if let Some(oldest) = self.lookup.files.iter().filter(|(file, _)| Some(**file) != open).min_by_key(|(_, held)| held.used).map(|(file, _)| *file) {
+            if let Some(oldest) =
+                self.lookup.files.iter().filter(|(file, _)| Some(**file) != open).min_by_key(|(_, held)| held.used).map(|(file, _)| *file)
+            {
                 self.lookup.files.remove(&oldest);
             }
         }
@@ -271,8 +273,11 @@ impl DiffSurface {
                 None => Held::Unavailable(NO_SERVER),
                 Some(doc) => {
                     let doc = Rc::new(doc);
-                    let place = self.set.read(cx).file(id).map_or_else(|| path.to_string_lossy().into_owned(), |file| file.display.to_string());
-                    let card = cx.new(|cx| HoverCard::placed(place, language_for(&path), rope.clone(), Some(doc.clone()), host.workspace.clone(), window, cx));
+                    let place =
+                        self.set.read(cx).file(id).map_or_else(|| path.to_string_lossy().into_owned(), |file| file.display.to_string());
+                    let card = cx.new(|cx| {
+                        HoverCard::placed(place, language_for(&path), rope.clone(), Some(doc.clone()), host.workspace.clone(), window, cx)
+                    });
                     let events = cx.subscribe_in(&card, window, move |this, _, event: &HoverCardEvent, window, cx| match event {
                         HoverCardEvent::Dismissed => {
                             this.lookup.shown = None;
@@ -339,12 +344,17 @@ impl DiffSurface {
         let Some(HeldFile { held: Held::Ready { rope, card, .. }, .. }) = self.lookup.files.get(&name.file) else {
             return;
         };
-        let (Some(start), Some(line_len)) = (self.line_start(name.file, name.line), self.state(name.file).and_then(|state| state.data.as_ref()).map(|data| data.line(Side::New, name.line).len())) else {
+        let (Some(start), Some(line_len)) = (
+            self.line_start(name.file, name.line),
+            self.state(name.file).and_then(|state| state.data.as_ref()).map(|data| data.line(Side::New, name.line).len()),
+        ) else {
             return;
         };
         // What the server says the name is, when that is on this line.
         let said = hover.range.map(|range| rope.position_to_offset(&range.start)..rope.position_to_offset(&range.end));
-        let symbol = said.filter(|range| range.start >= start && range.end <= start + line_len && range.start < range.end).unwrap_or(start + name.range.start..start + name.range.end);
+        let symbol = said
+            .filter(|range| range.start >= start && range.end <= start + line_len && range.start < range.end)
+            .unwrap_or(start + name.range.start..start + name.range.end);
         let shown = Name { range: symbol.start - start..symbol.end - start, ..name };
         let Some(bounds) = self.name_bounds(&shown) else {
             return;
@@ -360,7 +370,8 @@ impl DiffSurface {
         let data = self.files[place].data.as_ref()?;
         let row = self.row_of(data, Side::New, name.line);
         let shown = self.shown.iter().find(|shown| shown.place == place && shown.row == row)?;
-        let cell = shown.cells.iter().flatten().find(|cell| cell.side == Side::New && cell.line == name.line && cell.tone != Tone::Filler)?;
+        let cell =
+            shown.cells.iter().flatten().find(|cell| cell.side == Side::New && cell.line == name.line && cell.tone != Tone::Filler)?;
         let source = data.line(Side::New, name.line);
         let range = display_offset(source, name.range.start)..display_offset(source, name.range.end);
         let (display_row, x, width) = cell.shape.as_ref()?.spans(&range).next()?;
@@ -402,7 +413,11 @@ impl DiffSurface {
             Side::New => Some(caret),
             Side::Old => self.state(caret.file).and_then(|state| state.data.as_ref()).and_then(|data| {
                 let row = data.diff.row(data.diff.row_of(Side::Old, caret.line));
-                (row.kind == dove_diff::RowKind::Context && !row.ignored).then_some(row.new).flatten().map(|line| Caret { side: Side::New, line, ..caret })
+                (row.kind == dove_diff::RowKind::Context && !row.ignored).then_some(row.new).flatten().map(|line| Caret {
+                    side: Side::New,
+                    line,
+                    ..caret
+                })
             }),
         };
         let Some(caret) = caret else {
@@ -444,7 +459,11 @@ impl DiffSurface {
         self.lookup.going = Some(cx.spawn(async move |this, cx| {
             let found = request.await;
             let _ = this.update(cx, |_, cx| {
-                let place = found.as_ref().ok().and_then(|links| links.first()).and_then(|link| Some((dove_lsp::uri_to_path(&link.target_uri)?, link.target_selection_range.start)));
+                let place = found
+                    .as_ref()
+                    .ok()
+                    .and_then(|links| links.first())
+                    .and_then(|link| Some((dove_lsp::uri_to_path(&link.target_uri)?, link.target_selection_range.start)));
                 cx.emit(match (place, found) {
                     (Some((path, start)), _) => SurfaceEvent::Open { path, line: start.line + 1, column: start.character + 1 },
                     (None, Ok(_)) => SurfaceEvent::Notice(NO_DEFINITION.into()),
@@ -468,14 +487,20 @@ mod tests {
         let name = Name { file: FileId::for_test(1), line: 27, range: 4..14 };
         // The pointer rests on a name of a file no card exists for yet:
         // the wait runs, then the file is opened at its server.
-        let mut lookup = Lookup { target: Some(name.clone()), asking: Some(Task::ready(())), pending: Some(Pending::Hover(name.clone())), ..Lookup::default() };
+        let mut lookup = Lookup {
+            target: Some(name.clone()),
+            asking: Some(Task::ready(())),
+            pending: Some(Pending::Hover(name.clone())),
+            ..Lookup::default()
+        };
         lookup.give_up_hover();
         assert!(lookup.target.is_none() && lookup.asking.is_none() && lookup.pending.is_none());
 
         // F12 asked for a definition in a file that is being opened: that
         // is not a hover, and still goes there.
         let caret = Caret { file: FileId::for_test(1), side: Side::New, line: 27, offset: 6 };
-        let mut lookup = Lookup { target: Some(name), asking: Some(Task::ready(())), pending: Some(Pending::Definition(caret)), ..Lookup::default() };
+        let mut lookup =
+            Lookup { target: Some(name), asking: Some(Task::ready(())), pending: Some(Pending::Definition(caret)), ..Lookup::default() };
         lookup.give_up_hover();
         assert!(lookup.target.is_none() && lookup.asking.is_none());
         assert!(matches!(lookup.pending, Some(Pending::Definition(_))));

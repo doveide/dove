@@ -57,7 +57,10 @@ fn spend(t: u64, node: &str, usd: f64) -> Stamped {
 /// The design's run #21: Analyst ran twice, Reverser asked it three times,
 /// the check said no then yes, and the tests failed.
 fn failed_run() -> RunRecord {
-    let said = |t, from: &str, to: &str, said, body: &str| Stamped { t, ev: Ev::Said { from: from.into(), to: to.into(), said, body: body.into() } };
+    let said = |t, from: &str, to: &str, said, body: &str| Stamped {
+        t,
+        ev: Ev::Said { from: from.into(), to: to.into(), said, body: body.into() },
+    };
     let events = vec![
         node(0, "t", Mark::Done, None),
         wire(0, "w1", "", ""),
@@ -84,7 +87,10 @@ fn failed_run() -> RunRecord {
         node(435_000, "e", Mark::Done, Some("yes")),
         wire(435_000, "w5", "yes", ""),
         node(435_000, "c", Mark::Running, None),
-        Stamped { t: 600_000, ev: Ev::Wire { wire: "w6".into(), label: "".into(), text: String::new(), files: vec!["a.rs".into(), "b.rs".into()] } },
+        Stamped {
+            t: 600_000,
+            ev: Ev::Wire { wire: "w6".into(), label: "".into(), text: String::new(), files: vec!["a.rs".into(), "b.rs".into()] },
+        },
         spend(600_000, "c", 0.24),
         node(600_000, "c", Mark::Done, None),
         node(616_000, "x", Mark::Failed, Some("2 of 14 failed")),
@@ -150,7 +156,8 @@ fn replay_moments_and_frames_follow_the_clock() {
     assert_eq!(looping.lit, [("w4".to_owned(), "no".to_owned())]);
     assert_eq!(run.frame(410_000).back, None, "the loop's glow ends once its target finished again");
 
-    let question = run.events.iter().position(|stamped| matches!(&stamped.ev, Ev::Said { body, .. } if body.contains("0x1400A000"))).unwrap();
+    let question =
+        run.events.iter().position(|stamped| matches!(&stamped.ev, Ev::Said { body, .. } if body.contains("0x1400A000"))).unwrap();
     let exchange = run.exchange(question);
     assert_eq!(exchange.len(), 2);
     assert_eq!(exchange[1].2, "256 dwords");
@@ -164,7 +171,20 @@ fn live_and_cut_off_runs_read_differently() {
     assert_eq!(run.status(true), Status::Running);
     assert_eq!(run.status(false), Status::Stopped, "dove closed under it");
     assert_eq!(run.ended_text(false).0, "Stopped when dove closed at Reverser");
-    run.events.push(Stamped { t: 70_000, ev: Ev::AskedYou { node: "e".into(), question: "Right?".into(), approval: String::new(), shows: Vec::new(), back_to: Vec::new(), next: None, answers: crate::AskAnswers::default(), choices: Vec::new(), wait_mins: None } });
+    run.events.push(Stamped {
+        t: 70_000,
+        ev: Ev::AskedYou {
+            node: "e".into(),
+            question: "Right?".into(),
+            approval: String::new(),
+            shows: Vec::new(),
+            back_to: Vec::new(),
+            next: None,
+            answers: crate::AskAnswers::default(),
+            choices: Vec::new(),
+            wait_mins: None,
+        },
+    });
     run.events.push(node(70_000, "e", Mark::NeedsYou, None));
     assert_eq!(run.ended_text(true), ("Waiting for you at Branch".to_owned(), Tone::Needs));
     run.events.push(Stamped { t: 80_000, ev: Ev::Answered { node: "e".into(), answer: "stopped".into(), note: None } });
@@ -263,7 +283,10 @@ fn numbers_read_as_the_design() {
 
 #[test]
 fn a_message_costs_its_nodes_spend_since_its_last_one() {
-    let said = |t, body: &str| Stamped { t, ev: Ev::Said { from: "reverser".into(), to: "analyst".into(), said: Said::Question, body: body.into() } };
+    let said = |t, body: &str| Stamped {
+        t,
+        ev: Ev::Said { from: "reverser".into(), to: "analyst".into(), said: Said::Question, body: body.into() },
+    };
     let run = RunRecord {
         head: head("run-1", 1_000),
         events: vec![
@@ -302,7 +325,8 @@ fn runs_starting_at_once_get_different_numbers() {
     let store = RunStore::open(&dir);
     let numbers: Vec<u32> = std::thread::scope(|scope| {
         let store = &store;
-        let started: Vec<_> = (0..16).map(|n| scope.spawn(move || store.begin(head(&format!("run{n}"), DAY_MS)).unwrap().head.number)).collect();
+        let started: Vec<_> =
+            (0..16).map(|n| scope.spawn(move || store.begin(head(&format!("run{n}"), DAY_MS)).unwrap().head.number)).collect();
         started.into_iter().map(|run| run.join().unwrap()).collect()
     });
     let mut sorted = numbers.clone();

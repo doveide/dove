@@ -98,11 +98,7 @@ pub struct RunCommand {
 impl RunOptions {
     /// The selected configuration, else the first.
     pub fn config(&self, selection: &Selection) -> Option<&Config> {
-        selection
-            .config
-            .as_ref()
-            .and_then(|name| self.configs.iter().find(|config| &config.name == name))
-            .or_else(|| self.configs.first())
+        selection.config.as_ref().and_then(|name| self.configs.iter().find(|config| &config.name == name)).or_else(|| self.configs.first())
     }
 
     /// The selected target, else the one named like the project, else the
@@ -128,17 +124,12 @@ impl RunOptions {
     /// What to build for `selection`: its configuration, and its target when
     /// `with_target` (Run builds only what it runs).
     pub fn scope(&self, selection: &Selection, with_target: bool) -> Scope {
-        Scope {
-            config: self.config(selection).cloned(),
-            target: if with_target { self.target(selection).cloned() } else { None },
-        }
+        Scope { config: self.config(selection).cloned(), target: if with_target { self.target(selection).cloned() } else { None } }
     }
 
     /// How to start the selected target of `project` once it is built.
     pub fn run_command(&self, project: &Project, selection: &Selection) -> Result<RunCommand, String> {
-        let target = self
-            .target(selection)
-            .ok_or_else(|| format!("{} builds no executable to run", self.name))?;
+        let target = self.target(selection).ok_or_else(|| format!("{} builds no executable to run", self.name))?;
         let config = self.config(selection);
         let program = match &target.kind {
             TargetKind::Artifacts(artifacts) => config
@@ -151,9 +142,7 @@ impl RunOptions {
                     Some("Release") => "release",
                     _ => "debug",
                 };
-                target_dir
-                    .join(profile)
-                    .join(format!("{}{}", target.name, std::env::consts::EXE_SUFFIX))
+                target_dir.join(profile).join(format!("{}{}", target.name, std::env::consts::EXE_SUFFIX))
             }
             TargetKind::Go { package } => {
                 return Ok(RunCommand {
@@ -163,11 +152,7 @@ impl RunOptions {
                 });
             }
         };
-        Ok(RunCommand {
-            program,
-            args: Vec::new(),
-            cwd: project.root.clone(),
-        })
+        Ok(RunCommand { program, args: Vec::new(), cwd: project.root.clone() })
     }
 }
 
@@ -209,26 +194,16 @@ impl Project {
 }
 
 fn folder_name(root: &Path) -> String {
-    root.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| root.to_string_lossy().into_owned())
+    root.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| root.to_string_lossy().into_owned())
 }
 
 /// The output of a tool, when it ran and succeeded.
 fn output(program: &Path, args: &[&str], cwd: &Path) -> Option<String> {
     let mut command = Command::new(program);
-    command
-        .args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    command.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     dove_os::spawn::quiet(&mut command);
     let output = command.output().ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// "x64", "arm64" or "x86" for the ways compilers and systems spell them.
@@ -286,10 +261,7 @@ fn cmake_toolchain(dir: &Path) -> (Option<String>, Option<String>) {
         .map(|entry| entry.path())
         .filter(|path| {
             path.is_dir()
-                && path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with(|c: char| c.is_ascii_digit()))
+                && path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with(|c: char| c.is_ascii_digit()))
         })
         .max()
     else {
@@ -328,9 +300,7 @@ fn latest_index(reply: &Path) -> Option<PathBuf> {
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("index-") && name.ends_with(".json"))
+            path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("index-") && name.ends_with(".json"))
         })
         .max()
 }
@@ -365,18 +335,11 @@ fn cmake_codemodel(dir: &Path) -> Vec<(String, Vec<(String, PathBuf)>)> {
     let Some(index) = index.and_then(|index| read_json(&index)) else {
         return Vec::new();
     };
-    let Some(model) = index
-        .pointer("/reply/codemodel-v2/jsonFile")
-        .and_then(Value::as_str)
-        .and_then(|file| read_json(&reply.join(file)))
+    let Some(model) = index.pointer("/reply/codemodel-v2/jsonFile").and_then(Value::as_str).and_then(|file| read_json(&reply.join(file)))
     else {
         return Vec::new();
     };
-    let top = model
-        .pointer("/paths/build")
-        .and_then(Value::as_str)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| dir.to_path_buf());
+    let top = model.pointer("/paths/build").and_then(Value::as_str).map(PathBuf::from).unwrap_or_else(|| dir.to_path_buf());
     let configurations = model.get("configurations").and_then(Value::as_array);
     configurations
         .into_iter()
@@ -470,15 +433,9 @@ fn cmake_options(root: &Path) -> RunOptions {
             let config = if multi_config { configuration } else { names[0].clone() };
             for (name, path) in targets {
                 match options.targets.iter_mut().find(|target| target.name == name) {
-                    Some(Target {
-                        kind: TargetKind::Artifacts(artifacts),
-                        ..
-                    }) => artifacts.push((config.clone(), path)),
+                    Some(Target { kind: TargetKind::Artifacts(artifacts), .. }) => artifacts.push((config.clone(), path)),
                     Some(_) => {}
-                    None => options.targets.push(Target {
-                        name,
-                        kind: TargetKind::Artifacts(vec![(config.clone(), path)]),
-                    }),
+                    None => options.targets.push(Target { name, kind: TargetKind::Artifacts(vec![(config.clone(), path)]) }),
                 }
             }
         }
@@ -509,11 +466,7 @@ fn cargo_options(root: &Path) -> RunOptions {
         .and_then(|cargo| output(&cargo, &["metadata", "--no-deps", "--format-version", "1"], root))
         .and_then(|text| serde_json::from_str::<Value>(&text).ok());
     if let Some(metadata) = metadata {
-        let target_dir = metadata
-            .get("target_directory")
-            .and_then(Value::as_str)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| root.join("target"));
+        let target_dir = metadata.get("target_directory").and_then(Value::as_str).map(PathBuf::from).unwrap_or_else(|| root.join("target"));
         let mut packages: Vec<&Value> = metadata.get("packages").and_then(Value::as_array).into_iter().flatten().collect();
         let root_dir = crate::paths::canonical(root);
         let is_root = |package: &Value| {
@@ -533,10 +486,8 @@ fn cargo_options(root: &Path) -> RunOptions {
                 continue;
             };
             for target in package.get("targets").and_then(Value::as_array).into_iter().flatten() {
-                let is_bin = target
-                    .get("kind")
-                    .and_then(Value::as_array)
-                    .is_some_and(|kinds| kinds.iter().any(|kind| kind.as_str() == Some("bin")));
+                let is_bin =
+                    target.get("kind").and_then(Value::as_array).is_some_and(|kinds| kinds.iter().any(|kind| kind.as_str() == Some("bin")));
                 let Some(name) = target.get("name").and_then(Value::as_str).filter(|_| is_bin) else {
                     continue;
                 };
@@ -545,10 +496,7 @@ fn cargo_options(root: &Path) -> RunOptions {
                 }
                 options.targets.push(Target {
                     name: name.to_owned(),
-                    kind: TargetKind::Cargo {
-                        package: package_name.to_owned(),
-                        target_dir: target_dir.clone(),
-                    },
+                    kind: TargetKind::Cargo { package: package_name.to_owned(), target_dir: target_dir.clone() },
                 });
             }
         }
@@ -558,13 +506,7 @@ fn cargo_options(root: &Path) -> RunOptions {
     options.arch = arch;
     options.configs = ["Debug", "Release"]
         .into_iter()
-        .map(|name| Config {
-            name: name.to_owned(),
-            build_dir: None,
-            multi_config: false,
-            compiler: None,
-            arch: None,
-        })
+        .map(|name| Config { name: name.to_owned(), build_dir: None, multi_config: false, compiler: None, arch: None })
         .collect();
     options
 }
@@ -584,18 +526,12 @@ fn go_options(root: &Path) -> RunOptions {
         for dir in dirs.lines().map(str::trim).filter(|dir| !dir.is_empty()) {
             let dir = Path::new(dir);
             let rel = relative(root, dir);
-            let (name, package) = if rel.is_empty() || rel == "." {
-                (options.name.clone(), ".".to_owned())
-            } else {
-                (folder_name(dir), format!("./{rel}"))
-            };
+            let (name, package) =
+                if rel.is_empty() || rel == "." { (options.name.clone(), ".".to_owned()) } else { (folder_name(dir), format!("./{rel}")) };
             if name.is_empty() || options.targets.iter().any(|target| target.name == name) {
                 continue;
             }
-            options.targets.push(Target {
-                name,
-                kind: TargetKind::Go { package },
-            });
+            options.targets.push(Target { name, kind: TargetKind::Go { package } });
         }
     }
     if let Some(env) = output(&go, &["env", "GOVERSION", "GOARCH"], root) {
@@ -650,8 +586,7 @@ mod tests {
             "set(CMAKE_CXX_COMPILER_ID \"Clang\")\nset(CMAKE_CXX_COMPILER_VERSION \"19.1.0\")\nset(CMAKE_CXX_COMPILER_ARCHITECTURE_ID \"x64\")\n",
         )
         .expect("temp file");
-        std::fs::write(reply.join("index-2026.json"), r#"{"reply":{"codemodel-v2":{"jsonFile":"codemodel.json"}}}"#)
-            .expect("temp file");
+        std::fs::write(reply.join("index-2026.json"), r#"{"reply":{"codemodel-v2":{"jsonFile":"codemodel.json"}}}"#).expect("temp file");
         let top = dir.to_string_lossy().replace('\\', "/");
         std::fs::write(
             reply.join("codemodel.json"),
@@ -661,11 +596,8 @@ mod tests {
         )
         .expect("temp file");
         let exe = format!("bin/{}", dove_os::paths::exe("kestrel"));
-        std::fs::write(
-            reply.join("t1.json"),
-            format!(r#"{{"name":"kestrel","type":"EXECUTABLE","artifacts":[{{"path":"{exe}"}}]}}"#),
-        )
-        .expect("temp file");
+        std::fs::write(reply.join("t1.json"), format!(r#"{{"name":"kestrel","type":"EXECUTABLE","artifacts":[{{"path":"{exe}"}}]}}"#))
+            .expect("temp file");
         std::fs::write(reply.join("t2.json"), r#"{"name":"core","type":"STATIC_LIBRARY","artifacts":[{"path":"core.lib"}]}"#)
             .expect("temp file");
 
@@ -675,10 +607,7 @@ mod tests {
         assert_eq!(options.configs.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Debug"]);
         let selection = Selection::default();
         assert_eq!(options.toolchain(&selection), (Some("clang 19"), Some("x64")));
-        let project = Project {
-            root: root.clone(),
-            system: System::CMake { build_dir: Some(dir.clone()) },
-        };
+        let project = Project { root: root.clone(), system: System::CMake { build_dir: Some(dir.clone()) } };
         let run = options.run_command(&project, &selection).expect("a run command");
         assert_eq!(run.program, PathBuf::from(&top).join(exe));
         assert_eq!(run.cwd, root);

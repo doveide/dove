@@ -141,7 +141,9 @@ mod words;
 mod tests;
 
 pub use compose::Picks;
-pub use diff::{Block, BlockId, Diff, DiffOptions, Fold, Hunk, Pair, Row, RowKind, Rows, Side, SideKind, SideRow, SideRows, Summary, Whitespace};
+pub use diff::{
+    Block, BlockId, Diff, DiffOptions, Fold, Hunk, Pair, Row, RowKind, Rows, Side, SideKind, SideRow, SideRows, Summary, Whitespace,
+};
 pub use file::{Generated, as_text, generated, is_binary};
 pub use lines::{LineEnding, LineIndex};
 pub use map::{LineMapping, RangeMapping};

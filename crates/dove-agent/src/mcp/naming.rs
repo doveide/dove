@@ -27,7 +27,7 @@ pub fn server_title(server: &str) -> String {
         _ => {
             let mut chars = base.chars();
             chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
-        },
+        }
     }
 }
 
@@ -58,10 +58,8 @@ pub fn tool_words(tool: &str) -> String {
     if words.is_empty() {
         return tool.to_owned();
     }
-    let words: Vec<String> = words
-        .into_iter()
-        .map(|word| if word.chars().skip(1).any(char::is_uppercase) { word } else { word.to_lowercase() })
-        .collect();
+    let words: Vec<String> =
+        words.into_iter().map(|word| if word.chars().skip(1).any(char::is_uppercase) { word } else { word.to_lowercase() }).collect();
     words.join(" ")
 }
 

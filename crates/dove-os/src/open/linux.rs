@@ -46,7 +46,8 @@ fn terminal() -> Option<(PathBuf, &'static [&'static str])> {
 }
 
 fn open(title: &str, program: &Path, args: &[String]) -> Result<(Script, std::process::Child)> {
-    let (terminal, flags) = terminal().ok_or(Error::Unsupported("a terminal emulator (x-terminal-emulator, GNOME Terminal, Ptyxis, Konsole, xterm...)"))?;
+    let (terminal, flags) =
+        terminal().ok_or(Error::Unsupported("a terminal emulator (x-terminal-emulator, GNOME Terminal, Ptyxis, Konsole, xterm...)"))?;
     let script = Script::write(title, program, args, ".sh")?;
     let launcher = Command::new(&terminal)
         .args(flags)

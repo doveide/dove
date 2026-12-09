@@ -99,20 +99,13 @@ pub fn kbd(keys: impl Into<SharedString>, t: &Tokens) -> Div {
 /// A field's frame: 32 tall, the input colour, blue while focused, red
 /// while what it holds is refused.
 pub fn field_frame(focused: bool, error: bool, t: &Tokens) -> Div {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(7.))
-        .h(px(32.))
-        .px(px(10.))
-        .rounded(px(7.))
-        .bg(t.input_bg)
-        .map(|this| match (error, focused) {
+    div().flex().flex_none().items_center().gap(px(7.)).h(px(32.)).px(px(10.)).rounded(px(7.)).bg(t.input_bg).map(|this| {
+        match (error, focused) {
             (true, _) => this.border(px(1.5)).border_color(t.red),
             (false, true) => this.border(px(1.5)).border_color(t.blue),
             _ => this.border_1().border_color(t.veil(0x1a)),
-        })
+        }
+    })
 }
 
 /// A field's label above it ("Link", "Save to").
@@ -149,12 +142,23 @@ pub fn card(id: impl Into<ElementId>, width: f32, t: &Tokens) -> Stateful<Div> {
 }
 
 /// A dialog's head: its icon, title and × (52 tall, a hairline under it).
-pub fn head(icon: Option<AnyElement>, title: impl Into<SharedString>, on_close: impl Fn(&mut Window, &mut App) + 'static, t: &Tokens) -> Div {
+pub fn head(
+    icon: Option<AnyElement>,
+    title: impl Into<SharedString>,
+    on_close: impl Fn(&mut Window, &mut App) + 'static,
+    t: &Tokens,
+) -> Div {
     head_with(icon, title, None, on_close, t)
 }
 
 /// [`head`] with a tag after the title ("found VS Code and Cursor").
-pub fn head_with(icon: Option<AnyElement>, title: impl Into<SharedString>, tag: Option<AnyElement>, on_close: impl Fn(&mut Window, &mut App) + 'static, t: &Tokens) -> Div {
+pub fn head_with(
+    icon: Option<AnyElement>,
+    title: impl Into<SharedString>,
+    tag: Option<AnyElement>,
+    on_close: impl Fn(&mut Window, &mut App) + 'static,
+    t: &Tokens,
+) -> Div {
     div()
         .flex()
         .flex_none()
@@ -166,7 +170,16 @@ pub fn head_with(icon: Option<AnyElement>, title: impl Into<SharedString>, tag: 
         .border_b_1()
         .border_color(t.veil(0x0f))
         .children(icon)
-        .child(div().min_w_0().truncate().text_size(px(15.)).line_height(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title.into()))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(15.))
+                .line_height(px(18.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.text)
+                .child(title.into()),
+        )
         .children(tag)
         .child(div().flex_1())
         .child(
@@ -191,7 +204,17 @@ pub fn body() -> Div {
 /// A dialog's foot: a hairline over it, its note on the left and its
 /// buttons on the right.
 pub fn foot(t: &Tokens) -> Div {
-    div().flex().flex_none().items_center().gap(px(8.)).pt(px(12.)).pb(px(12.)).pl(px(20.)).pr(px(16.)).border_t_1().border_color(t.veil(0x12))
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(8.))
+        .pt(px(12.))
+        .pb(px(12.))
+        .pl(px(20.))
+        .pr(px(16.))
+        .border_t_1()
+        .border_color(t.veil(0x12))
 }
 
 /// A foot's note ("Opens when done").
@@ -227,7 +250,14 @@ pub fn scrim(id: impl Into<ElementId>, dialog: impl IntoElement, on_dismiss: imp
 
 /// A toast at the bottom of the window: an icon, what happened, and its
 /// buttons.
-pub fn toast(id: impl Into<ElementId>, icon: IconName, icon_color: Hsla, text: impl Into<SharedString>, detail: Option<SharedString>, t: &Tokens) -> Stateful<Div> {
+pub fn toast(
+    id: impl Into<ElementId>,
+    icon: IconName,
+    icon_color: Hsla,
+    text: impl Into<SharedString>,
+    detail: Option<SharedString>,
+    t: &Tokens,
+) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -252,7 +282,9 @@ pub fn toast(id: impl Into<ElementId>, icon: IconName, icon_color: Hsla, text: i
                 .gap(px(2.))
                 .min_w_0()
                 .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child(text.into()))
-                .when_some(detail, |this, detail| this.child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(detail))),
+                .when_some(detail, |this, detail| {
+                    this.child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(detail))
+                }),
         )
 }
 

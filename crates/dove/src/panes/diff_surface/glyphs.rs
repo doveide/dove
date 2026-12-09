@@ -175,7 +175,13 @@ impl Glyphs {
         };
         let colors = colors
             .iter()
-            .map(|run| DecorationRun { len: run.len as u32, color: run.color, background_color: None, underline: None, strikethrough: None })
+            .map(|run| DecorationRun {
+                len: run.len as u32,
+                color: run.color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            })
             .collect();
         Some(Laid::Built { layout, colors })
     }
@@ -186,6 +192,13 @@ fn same(a: Pixels, b: Pixels) -> bool {
 }
 
 fn shape(font: &Font, size: Pixels, text: &str, window: &mut Window) -> ShapedLine {
-    let run = TextRun { len: text.len(), font: font.clone(), color: Hsla::default(), background_color: None, underline: None, strikethrough: None };
+    let run = TextRun {
+        len: text.len(),
+        font: font.clone(),
+        color: Hsla::default(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
     window.text_system().shape_line(SharedString::from(text.to_owned()), size, &[run], None)
 }

@@ -188,13 +188,7 @@ mod tests {
     use super::*;
 
     fn var(name: &str, value: &str, type_: &str, reference: i64) -> Variable {
-        Variable {
-            name: name.into(),
-            value: value.into(),
-            type_: Some(type_.into()),
-            variables_reference: reference,
-            ..Default::default()
-        }
+        Variable { name: name.into(), value: value.into(), type_: Some(type_.into()), variables_reference: reference, ..Default::default() }
     }
 
     #[test]
@@ -221,10 +215,13 @@ mod tests {
     fn structs_read_from_their_children() {
         let children = |reference: i64| -> Option<&'static [Variable]> {
             use std::sync::LazyLock;
-            static DURATION: LazyLock<Vec<Variable>> = LazyLock::new(|| vec![var("secs", "0", "unsigned __int64", 0), var("nanos", "core::time::Nanoseconds", "core::time::Nanoseconds", 5)]);
+            static DURATION: LazyLock<Vec<Variable>> = LazyLock::new(|| {
+                vec![var("secs", "0", "unsigned __int64", 0), var("nanos", "core::time::Nanoseconds", "core::time::Nanoseconds", 5)]
+            });
             static NANOS: LazyLock<Vec<Variable>> = LazyLock::new(|| vec![var("__0", "150000000", "unsigned int", 0)]);
             static STREAM: LazyLock<Vec<Variable>> = LazyLock::new(|| vec![var("pending", "3", "unsigned int", 0)]);
-            static SETTINGS: LazyLock<Vec<Variable>> = LazyLock::new(|| vec![var("gutter", "dove_git::settings::GutterSettings", "dove_git::settings::GutterSettings", 4)]);
+            static SETTINGS: LazyLock<Vec<Variable>> =
+                LazyLock::new(|| vec![var("gutter", "dove_git::settings::GutterSettings", "dove_git::settings::GutterSettings", 4)]);
             match reference {
                 1 => Some(DURATION.as_slice()),
                 5 => Some(NANOS.as_slice()),

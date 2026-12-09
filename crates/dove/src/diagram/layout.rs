@@ -222,9 +222,16 @@ pub enum WireKind {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cap {
     /// A chevron with its tip at `tip`, pointing along `dir` (a unit vector).
-    Arrow { tip: Pt, dir: Pt },
-    Circle { center: Pt },
-    Cross { center: Pt },
+    Arrow {
+        tip: Pt,
+        dir: Pt,
+    },
+    Circle {
+        center: Pt,
+    },
+    Cross {
+        center: Pt,
+    },
 }
 
 /// A stroked path of cubic segments.
@@ -282,12 +289,7 @@ impl Scene {
             min = pt(min.x.min(p.x), min.y.min(p.y));
             max = pt(max.x.max(p.x), max.y.max(p.y));
         };
-        let rects = self
-            .frames
-            .iter()
-            .map(|f| f.rect)
-            .chain(self.nodes.iter().map(|n| n.rect))
-            .chain(self.texts.iter().map(|t| t.rect));
+        let rects = self.frames.iter().map(|f| f.rect).chain(self.nodes.iter().map(|n| n.rect)).chain(self.texts.iter().map(|t| t.rect));
         for r in rects {
             grow(pt(r.x, r.y));
             grow(pt(r.right(), r.bottom()));
@@ -344,11 +346,7 @@ impl Scene {
 /// Height of a node's text: the title and its captions.
 fn block_height(captions: usize) -> f32 {
     let title = TextRole::NodeTitle.line_height();
-    if captions == 0 {
-        title
-    } else {
-        title + CAPTION_GAP + captions as f32 * TextRole::NodeCaption.line_height()
-    }
+    if captions == 0 { title } else { title + CAPTION_GAP + captions as f32 * TextRole::NodeCaption.line_height() }
 }
 
 /// Outer size of a node whose text block is `tw` by `th`.
@@ -374,9 +372,7 @@ fn shape_size(shape: Shape, tw: f32, th: f32) -> (f32, f32) {
         }
         Shape::Hexagon => (w + h / 2., h),
         Shape::Asymmetric => (w + h / 4., h),
-        Shape::Parallelogram | Shape::ParallelogramAlt | Shape::Trapezoid | Shape::TrapezoidAlt => {
-            (w + 2. * slant(h), h)
-        }
+        Shape::Parallelogram | Shape::ParallelogramAlt | Shape::Trapezoid | Shape::TrapezoidAlt => (w + 2. * slant(h), h),
     }
 }
 
@@ -464,13 +460,7 @@ fn route(src: Rect, tgt: Rect, mids: &[Pt], f: Pt, start: Head, end: Head, style
     points.push(first);
     points.extend_from_slice(mids);
     points.push(last);
-    Wire {
-        kind: WireKind::Edge,
-        style,
-        start: first,
-        segments: smooth(&points, f),
-        caps: head_a.into_iter().chain(head_b).collect(),
-    }
+    Wire { kind: WireKind::Edge, style, start: first, segments: smooth(&points, f), caps: head_a.into_iter().chain(head_b).collect() }
 }
 
 fn label_rect(anchor: Pt, w: f32, h: f32, horizontal: bool) -> Rect {
@@ -482,13 +472,7 @@ fn label_rect(anchor: Pt, w: f32, h: f32, horizontal: bool) -> Rect {
 }
 
 fn edge_label(texts: &mut Vec<Text>, rect: Rect, label: &str) {
-    texts.push(Text {
-        rect,
-        text: label.to_string().into(),
-        role: TextRole::EdgeLabel,
-        accent: false,
-        align: Align::Center,
-    });
+    texts.push(Text { rect, text: label.to_string().into(), role: TextRole::EdgeLabel, accent: false, align: Align::Center });
 }
 
 // ---------------------------------------------------------------------------
@@ -580,11 +564,8 @@ fn layered(sizes: &[(f32, f32)], loop_extra: &[f32], edges: &[LEdge], dir: Direc
     }
     // (source, target, span) along the layout direction; ranks step by two so
     // the odd layers between them can carry edge labels.
-    let dag: Vec<(usize, usize, usize)> = edges
-        .iter()
-        .zip(&reversed)
-        .map(|(e, &r)| if r { (e.b, e.a, 2 * e.minlen) } else { (e.a, e.b, 2 * e.minlen) })
-        .collect();
+    let dag: Vec<(usize, usize, usize)> =
+        edges.iter().zip(&reversed).map(|(e, &r)| if r { (e.b, e.a, 2 * e.minlen) } else { (e.a, e.b, 2 * e.minlen) }).collect();
 
     // 2. Longest-path ranking.
     let mut succ: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
@@ -610,9 +591,10 @@ fn layered(sizes: &[(f32, f32)], loop_extra: &[f32], edges: &[LEdge], dir: Direc
     // Pull sources down next to their nearest successor.
     for &v in topo.iter().rev() {
         if sources[v]
-            && let Some(r) = succ[v].iter().map(|&(t, len)| rank[t] - len).min() {
-                rank[v] = r;
-            }
+            && let Some(r) = succ[v].iter().map(|&(t, len)| rank[t] - len).min()
+        {
+            rank[v] = r;
+        }
     }
     let low = rank.iter().copied().min().unwrap_or(0);
     rank.iter_mut().for_each(|r| *r -= low);
@@ -698,11 +680,7 @@ fn layered(sizes: &[(f32, f32)], loop_extra: &[f32], edges: &[LEdge], dir: Direc
                 .iter()
                 .map(|&v| {
                     let nb = &refs[v];
-                    let key = if nb.is_empty() {
-                        pos[v] as f32
-                    } else {
-                        nb.iter().map(|&u| pos[u] as f32).sum::<f32>() / nb.len() as f32
-                    };
+                    let key = if nb.is_empty() { pos[v] as f32 } else { nb.iter().map(|&u| pos[u] as f32).sum::<f32>() / nb.len() as f32 };
                     (key, v)
                 })
                 .collect();
@@ -834,8 +812,7 @@ fn layered(sizes: &[(f32, f32)], loop_extra: &[f32], edges: &[LEdge], dir: Direc
 fn crossings(layers: &[Vec<usize>], down: &[Vec<usize>], pos: &[usize]) -> usize {
     let mut total = 0;
     for layer in layers {
-        let pairs: Vec<(usize, usize)> =
-            layer.iter().flat_map(|&u| down[u].iter().map(move |&v| (pos[u], pos[v]))).collect();
+        let pairs: Vec<(usize, usize)> = layer.iter().flat_map(|&u| down[u].iter().map(move |&v| (pos[u], pos[v]))).collect();
         for (i, a) in pairs.iter().enumerate() {
             for b in &pairs[i + 1..] {
                 if (a.0 < b.0 && a.1 > b.1) || (a.0 > b.0 && a.1 < b.1) {
@@ -963,9 +940,8 @@ pub fn flowchart(chart: &Flowchart, m: &dyn Measure) -> Scene {
         Item::Node(n) => slot_node[n],
         Item::Cluster(s) => slot_cluster[s],
     };
-    let label_size = |label: &Option<String>| {
-        label.as_deref().map(|l| (m.width(l, TextRole::EdgeLabel).ceil(), TextRole::EdgeLabel.line_height()))
-    };
+    let label_size =
+        |label: &Option<String>| label.as_deref().map(|l| (m.width(l, TextRole::EdgeLabel).ceil(), TextRole::EdgeLabel.line_height()));
 
     let mut level_edges: Vec<Vec<LEdge>> = (0..levels).map(|_| Vec::new()).collect();
     let mut loop_extra: Vec<Vec<f32>> = items.iter().map(|level| vec![0.; level.len()]).collect();
@@ -1101,9 +1077,8 @@ pub fn flowchart(chart: &Flowchart, m: &dyn Measure) -> Scene {
                 }
                 let f = if reversed { -f } else { f };
                 let wire = route(rect_of(edge.from), rect_of(edge.to), &mids, f, edge.start, edge.end, edge.style);
-                let at = label.zip(result.labels[k]).map(|((w, h), anchor)| {
-                    label_rect(origin[level] + anchor, w, h, dirs[level].horizontal())
-                });
+                let at =
+                    label.zip(result.labels[k]).map(|((w, h), anchor)| label_rect(origin[level] + anchor, w, h, dirs[level].horizontal()));
                 (wire, at)
             }
             Placement::Direct(level) => {
@@ -1191,7 +1166,14 @@ pub fn sequence(seq: &Sequence, m: &dyn Measure) -> Scene {
     let widths: Vec<f32> = seq
         .participants
         .iter()
-        .map(|p| shape_size(if p.actor { Shape::Stadium } else { Shape::Rect }, lines_w(&p.label, TextRole::NodeTitle), TextRole::NodeTitle.line_height()).0)
+        .map(|p| {
+            shape_size(
+                if p.actor { Shape::Stadium } else { Shape::Rect },
+                lines_w(&p.label, TextRole::NodeTitle),
+                TextRole::NodeTitle.line_height(),
+            )
+            .0
+        })
         .collect();
 
     // Columns: wide enough for the boxes, then for every label between them.
@@ -1311,11 +1293,7 @@ pub fn sequence(seq: &Sequence, m: &dyn Measure) -> Scene {
                         kind: WireKind::Message,
                         style: *style,
                         start: line_start,
-                        segments: vec![[
-                            pt(x + SELF_REACH, line_start.y),
-                            pt(x + SELF_REACH, line_end.y),
-                            line_end,
-                        ]],
+                        segments: vec![[pt(x + SELF_REACH, line_start.y), pt(x + SELF_REACH, line_end.y), line_end]],
                         caps: cap_a.into_iter().chain(cap_b).collect(),
                     });
                     touch(&mut blocks, x - ACTIVATION_W, x + (8. + w).max(SELF_REACH));

@@ -338,9 +338,7 @@ fn decode_component(text: &str) -> String {
     let mut index = 0;
     while index < bytes.len() {
         let byte = bytes[index];
-        let escaped = (byte == b'%')
-            .then(|| Some(hex(*bytes.get(index + 1)?)? << 4 | hex(*bytes.get(index + 2)?)?))
-            .flatten();
+        let escaped = (byte == b'%').then(|| Some(hex(*bytes.get(index + 1)?)? << 4 | hex(*bytes.get(index + 2)?)?)).flatten();
         match (byte, escaped) {
             (_, Some(decoded)) => {
                 out.push(decoded);
@@ -513,13 +511,7 @@ fn native_receiver(callback: &CallbackSpec, redirect_uri: &str, ui: &dyn LoginUi
     }
 }
 
-fn wait_native(
-    receiver: &dove_os::ipc::scheme::Receiver,
-    redirect_uri: &str,
-    state: &str,
-    done: &AtomicBool,
-    tx: &mpsc::Sender<Outcome>,
-) {
+fn wait_native(receiver: &dove_os::ipc::scheme::Receiver, redirect_uri: &str, state: &str, done: &AtomicBool, tx: &mpsc::Sender<Outcome>) {
     while !done.load(Ordering::SeqCst) {
         // The desktop may deliver a redirect from an earlier login. Keep waiting.
         if let Some(outcome) = receiver.take().and_then(|url| parse_native_callback(&url, redirect_uri, state)) {
@@ -564,9 +556,7 @@ fn paste_loop(ui: &dyn LoginUi, instructions: &str, state: &str, done: &AtomicBo
             return;
         };
         match parse_callback_input(&input) {
-            Some((code, pasted_state))
-                if state.is_empty() || pasted_state.as_deref().is_none_or(|pasted| pasted == state) =>
-            {
+            Some((code, pasted_state)) if state.is_empty() || pasted_state.as_deref().is_none_or(|pasted| pasted == state) => {
                 let _ = tx.send(Outcome::Code { code, state: pasted_state.unwrap_or_default() });
                 return;
             }
@@ -722,11 +712,8 @@ pub(crate) fn exchange(flow: &OAuthFlow, code: &str, redirect_uri: &str, verifie
 /// Refresh `stored`; identity the response omits is kept from `stored`.
 pub(crate) fn refresh(flow: &OAuthFlow, stored: &OAuthCredentials) -> anyhow::Result<OAuthCredentials> {
     anyhow::ensure!(!stored.refresh.is_empty(), "the {} login has no refresh token; sign in again", flow.provider);
-    let mut params = vec![
-        ("grant_type", "refresh_token"),
-        ("client_id", flow.client_id.as_str()),
-        ("refresh_token", stored.refresh.as_str()),
-    ];
+    let mut params =
+        vec![("grant_type", "refresh_token"), ("client_id", flow.client_id.as_str()), ("refresh_token", stored.refresh.as_str())];
     params.extend(flow.client_secret.iter().map(|secret| ("client_secret", secret.as_str())));
     params.extend(flow.resource_params.iter().map(|(key, value)| (key.as_str(), value.as_str())));
     let body = post_token(flow, &params, "token refresh")?;
@@ -782,9 +769,8 @@ fn map_credentials(flow: &OAuthFlow, body: &Json, previous: Option<&OAuthCredent
     };
     let mut credentials = previous.cloned().unwrap_or_default();
     credentials.access = access;
-    credentials.refresh = string_at(body, Some("refresh_token"))
-        .or_else(|| previous.map(|previous| previous.refresh.clone()))
-        .unwrap_or_default();
+    credentials.refresh =
+        string_at(body, Some("refresh_token")).or_else(|| previous.map(|previous| previous.refresh.clone())).unwrap_or_default();
     credentials.expires = now_ms() + (seconds * 1000.0) as i64;
     Ok(credentials)
 }
@@ -816,10 +802,7 @@ mod tests {
             parse("ZCODE://zai-auth/callback?authCode=a%2Bb&state=current"),
             Some(Outcome::Code { code, state }) if code == "a+b" && state == "current"
         ));
-        assert!(matches!(
-            parse("zcode://zai-auth/callback?error=denied&state=current"),
-            Some(Outcome::Denied(_))
-        ));
+        assert!(matches!(parse("zcode://zai-auth/callback?error=denied&state=current"), Some(Outcome::Denied(_))));
     }
 
     #[test]
@@ -845,10 +828,7 @@ mod tests {
     #[test]
     fn pasted_input_forms() {
         let parse = |text: &str| parse_callback_input(text);
-        assert_eq!(
-            parse("http://localhost:54545/callback?code=abc&state=xyz"),
-            Some(("abc".into(), Some("xyz".into())))
-        );
+        assert_eq!(parse("http://localhost:54545/callback?code=abc&state=xyz"), Some(("abc".into(), Some("xyz".into()))));
         assert_eq!(parse("?code=abc&state=xyz"), Some(("abc".into(), Some("xyz".into()))));
         assert_eq!(parse(" abc#xyz "), Some(("abc".into(), Some("xyz".into()))));
         assert_eq!(parse("abc"), Some(("abc".into(), None)));

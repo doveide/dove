@@ -33,7 +33,8 @@ pub fn conflicts(my_base: &str, mine: &str, their_base: &str, theirs: &str) -> V
     // Their changes in my base's lines: through the bases' own diff when
     // they differ, so upstream changes between them count for neither side.
     let bases = (my_base != their_base).then(|| Diff::new(&their_base, &my_base, &options));
-    let mut changes: Vec<Change> = my_diff.blocks().iter().map(|block| Change { ours: true, base: block.old.clone(), out: block.new.clone() }).collect();
+    let mut changes: Vec<Change> =
+        my_diff.blocks().iter().map(|block| Change { ours: true, base: block.old.clone(), out: block.new.clone() }).collect();
     changes.extend(their_diff.blocks().iter().map(|block| Change {
         ours: false,
         base: bases.as_ref().map_or_else(|| block.old.clone(), |bases| to_my_base(bases.blocks(), &block.old)),
@@ -100,18 +101,16 @@ fn to_my_base(blocks: &[Block], range: &Range<usize>) -> Range<usize> {
     // Lines added (or removed) before `line` of their base, by changes that
     // end at or before it.
     let shift = |line: usize| -> isize {
-        blocks
-            .iter()
-            .take_while(|block| block.old.end <= line)
-            .map(|block| block.new.len() as isize - block.old.len() as isize)
-            .sum()
+        blocks.iter().take_while(|block| block.old.end <= line).map(|block| block.new.len() as isize - block.old.len() as isize).sum()
     };
     let moved = |line: usize| line.saturating_add_signed(shift(line));
     if range.is_empty() {
         let at = range.start;
         // An insertion inside lines the bases don't share, or where the
         // other base inserted: the whole difference.
-        if let Some(block) = blocks.iter().find(|block| (block.old.start < at && at < block.old.end) || (block.old.is_empty() && block.old.start == at)) {
+        if let Some(block) =
+            blocks.iter().find(|block| (block.old.start < at && at < block.old.end) || (block.old.is_empty() && block.old.start == at))
+        {
             return block.new.clone();
         }
         let at = moved(at);
@@ -161,10 +160,7 @@ mod tests {
         let mine = set(&base, 4, "mine");
         let theirs = set(&base, 4, "theirs");
         let found = conflicts(&text(&base), &text(&mine), &text(&base), &text(&theirs));
-        assert_eq!(
-            found,
-            vec![Region { ours: 4..5, theirs: 4..5, ours_text: "mine\n".into(), theirs_text: "theirs\n".into() }]
-        );
+        assert_eq!(found, vec![Region { ours: 4..5, theirs: 4..5, ours_text: "mine\n".into(), theirs_text: "theirs\n".into() }]);
     }
 
     #[test]

@@ -137,7 +137,15 @@ pub fn paint_wire(wire: &WireShape, origin: Point<Pixels>, view: &Viewport, f: &
 
 /// The ghost wire of a drag; `dashed` while the search of what takes it is
 /// open (and always for "can ask").
-pub fn paint_ghost(path: &WirePath, look: WireLook, dashed: bool, origin: Point<Pixels>, view: &Viewport, f: &FlowTokens, window: &mut Window) {
+pub fn paint_ghost(
+    path: &WirePath,
+    look: WireLook,
+    dashed: bool,
+    origin: Point<Pixels>,
+    view: &Viewport,
+    f: &FlowTokens,
+    window: &mut Window,
+) {
     let color = look_color(look, f).opacity(0.85);
     let dashed = (dashed || look == WireLook::Ask).then(|| dash(view.zoom));
     stroke(path, origin, view, wire_width(view.zoom), dashed, color, window);
@@ -159,13 +167,7 @@ pub fn paint_marquee(rect: Rect, origin: Point<Pixels>, view: &Viewport, f: &Flo
 pub fn paint_dashed_outline(rect: Rect, origin: Point<Pixels>, view: &Viewport, color: Hsla, window: &mut Window) {
     let z = view.zoom;
     let r = geometry::RADIUS;
-    let corners = [
-        [rect.x, rect.y],
-        [rect.right(), rect.y],
-        [rect.right(), rect.bottom()],
-        [rect.x, rect.bottom()],
-        [rect.x, rect.y],
-    ];
+    let corners = [[rect.x, rect.y], [rect.right(), rect.y], [rect.right(), rect.bottom()], [rect.x, rect.bottom()], [rect.x, rect.y]];
     let mut points: Vec<Pos> = vec![[rect.x + r, rect.y]];
     points.extend_from_slice(&corners[1..]);
     points.push([rect.x + r, rect.y]);

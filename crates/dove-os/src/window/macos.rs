@@ -14,9 +14,9 @@ use core_foundation::{
 use core_graphics::{
     geometry::{CGPoint, CGRect, CGSize},
     window::{
-        copy_window_info, create_image, kCGNullWindowID, kCGWindowBounds, kCGWindowImageBestResolution,
-        kCGWindowImageBoundsIgnoreFraming, kCGWindowIsOnscreen, kCGWindowLayer, kCGWindowListExcludeDesktopElements,
-        kCGWindowListOptionIncludingWindow, kCGWindowListOptionOnScreenOnly, kCGWindowName, kCGWindowOwnerPID,
+        copy_window_info, create_image, kCGNullWindowID, kCGWindowBounds, kCGWindowImageBestResolution, kCGWindowImageBoundsIgnoreFraming,
+        kCGWindowIsOnscreen, kCGWindowLayer, kCGWindowListExcludeDesktopElements, kCGWindowListOptionIncludingWindow,
+        kCGWindowListOptionOnScreenOnly, kCGWindowName, kCGWindowOwnerPID,
     },
 };
 use objc2::{class, msg_send, runtime::AnyObject};
@@ -81,12 +81,7 @@ fn primary_height() -> f64 {
 
 /// A Cocoa rectangle (bottom-left origin) in desktop units.
 fn from_cocoa(rect: NSRect, height: f64) -> Rect {
-    Rect::new(
-        rect.origin.x as f32,
-        (height - rect.origin.y - rect.size.height) as f32,
-        rect.size.width as f32,
-        rect.size.height as f32,
-    )
+    Rect::new(rect.origin.x as f32, (height - rect.origin.y - rect.size.height) as f32, rect.size.width as f32, rect.size.height as f32)
 }
 
 /// A rectangle in desktop units as Cocoa's (bottom-left origin).

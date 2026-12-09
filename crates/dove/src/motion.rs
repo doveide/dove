@@ -215,12 +215,7 @@ impl Flip {
     /// The offset (old − new) the item with `key` is currently drawn at;
     /// zero when it is settled or unknown.
     pub fn offset(&self, key: &ElementId) -> Point<Pixels> {
-        self.state
-            .borrow()
-            .items
-            .get(key)
-            .map(|item| item.current)
-            .unwrap_or_default()
+        self.state.borrow().items.get(key).map(|item| item.current).unwrap_or_default()
     }
 
     /// Forget an item, e.g. when it leaves the list.
@@ -272,13 +267,7 @@ impl Flip {
     /// unique within this `Flip`.
     pub fn animate(&self, key: impl Into<ElementId>, element: impl IntoElement, cx: &App) -> AnyElement {
         let key: ElementId = key.into();
-        let (from, generation) = self
-            .state
-            .borrow()
-            .items
-            .get(&key)
-            .map(|item| (item.from, item.generation))
-            .unwrap_or_default();
+        let (from, generation) = self.state.borrow().items.get(&key).map(|item| (item.from, item.generation)).unwrap_or_default();
         let reduce_motion = cx.reduce_motion();
 
         let recorder = {

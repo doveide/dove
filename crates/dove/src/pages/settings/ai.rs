@@ -21,11 +21,8 @@ pub const PAGE: PageDef = PageDef {
     settings: SETTINGS,
 };
 
-const EFFORT: &[Choice] = &[
-    Choice::new(Def::Str("low"), "Low"),
-    Choice::new(Def::Str("medium"), "Medium"),
-    Choice::new(Def::Str("high"), "High"),
-];
+const EFFORT: &[Choice] =
+    &[Choice::new(Def::Str("low"), "Low"), Choice::new(Def::Str("medium"), "Medium"), Choice::new(Def::Str("high"), "High")];
 
 const ROUTING: &[Choice] = &[
     Choice::new(Def::Str("inherit"), "Same model").desc("Agents an agent starts run on its model unless their role has one."),
@@ -53,9 +50,16 @@ pub const SETTINGS: &[Setting] = &[
     Setting::new("ai.providers", Page::Ai, PROVIDERS, "Providers", Def::Null, Control::Block(providers::card))
         .words("anthropic openai google gemini openrouter ollama groq mistral api key sign in login disconnect environment"),
     Setting::new("ai.providers.note", Page::Ai, PROVIDERS, "", Def::Null, Control::NoteWith(providers::note)),
-    Setting::new(ids::STARRED, Page::Ai, "Starred models", "Shown first in every model picker", Def::Strs(&[]), Control::Custom(ui::starred_chips))
-        .desc("Star a model from any picker to add it here.")
-        .words("favourite favorite star models"),
+    Setting::new(
+        ids::STARRED,
+        Page::Ai,
+        "Starred models",
+        "Shown first in every model picker",
+        Def::Strs(&[]),
+        Control::Custom(ui::starred_chips),
+    )
+    .desc("Star a model from any picker to add it here.")
+    .words("favourite favorite star models"),
     Setting::new("ai.model.chat", Page::Ai, WHO, "Chat and new tasks", Def::Null, Control::Custom(ui::chat_model))
         .desc("Used when you ask AI or start a task.")
         .words("model lead default"),
@@ -74,10 +78,17 @@ pub const SETTINGS: &[Setting] = &[
         .desc("Higher effort thinks longer before answering. Costs more.")
         .words("thinking reasoning effort")
         .on_change(sync_agent_config),
-    Setting::new(ids::NEVER_SEND, Page::Ai, "What gets sent", "Never send these files", Def::Strs(&[".env", "*.pem", "secrets/"]), Control::Chips { add: "*.key" })
-        .desc("Agents can't read, search or attach matched files. Commands an agent runs can still open them.")
-        .words("privacy secrets ignore exclude")
-        .on_change(sync_agent_config),
+    Setting::new(
+        ids::NEVER_SEND,
+        Page::Ai,
+        "What gets sent",
+        "Never send these files",
+        Def::Strs(&[".env", "*.pem", "secrets/"]),
+        Control::Chips { add: "*.key" },
+    )
+    .desc("Agents can't read, search or attach matched files. Commands an agent runs can still open them.")
+    .words("privacy secrets ignore exclude")
+    .on_change(sync_agent_config),
     Setting::new(ids::FILE_LIST, Page::Ai, "What gets sent", "Send the project's file list", Def::Bool(true), Control::Toggle)
         .desc("Helps AI find things. Only names, not contents.")
         .words("privacy digest files tree")
@@ -92,14 +103,22 @@ pub const SETTINGS: &[Setting] = &[
     ),
     Setting::new(ids::PROVIDER_BUDGETS, Page::Ai, PROVIDERS, "Budgets per provider", Def::Null, Control::Note("")).when(never_shown),
     Setting::new(ids::DISCONNECTED, Page::Ai, PROVIDERS, "Disconnected providers", Def::Strs(&[]), Control::Note("")).when(never_shown),
-    Setting::new(ids::ENV_CONNECTED, Page::Ai, PROVIDERS, "Providers connected from the environment", Def::Strs(&[]), Control::Note("")).when(never_shown),
+    Setting::new(ids::ENV_CONNECTED, Page::Ai, PROVIDERS, "Providers connected from the environment", Def::Strs(&[]), Control::Note(""))
+        .when(never_shown),
     Setting::new(ids::SHOWN, Page::Ai, PROVIDERS, "Models shown in pickers", Def::Null, Control::Note("")).when(never_shown),
     Setting::new(ids::ROUTING, Page::Ai, "Advanced", "Roles without a model", Def::Str("inherit"), Control::Segmented(ROUTING))
         .words("routing mixed inherit roles")
         .on_change(sync_agent_config),
-    Setting::new(ids::LEAD_EFFORT, Page::Ai, "Advanced", "The lead's effort while it hands work out", Def::Str("medium"), Control::Select(LEAD_EFFORT))
-        .words("thinking lead effort")
-        .on_change(sync_agent_config),
+    Setting::new(
+        ids::LEAD_EFFORT,
+        Page::Ai,
+        "Advanced",
+        "The lead's effort while it hands work out",
+        Def::Str("medium"),
+        Control::Select(LEAD_EFFORT),
+    )
+    .words("thinking lead effort")
+    .on_change(sync_agent_config),
     Setting::new(ids::HEADS_UP, Page::Ai, "Advanced", "Heads-up before using the computer", Def::Bool(true), Control::Toggle)
         .desc("Before an agent first clicks or types in a window, it says so and waits a moment.")
         .words("computer use mouse keyboard")

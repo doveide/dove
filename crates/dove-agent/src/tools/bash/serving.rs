@@ -42,7 +42,8 @@ const MAX_LINE: usize = 400;
 /// `127.0.0.1:8000`, `[::]:3000`, `0.0.0.0:80`, a bare `:8080`, `port
 /// 8080`.
 static PORT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]|\[::\]|^|[\s(]):(\d{2,5})\b|\bport\s+(\d{2,5})\b").expect("valid port pattern")
+    Regex::new(r"(?i)(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]|\[::\]|^|[\s(]):(\d{2,5})\b|\bport\s+(\d{2,5})\b")
+        .expect("valid port pattern")
 });
 
 /// What a command printed that says it may be a server, read line by line
@@ -123,7 +124,10 @@ mod tests {
     #[test]
     fn servers_banners_are_ready_lines() {
         for (banner, port) in [
-            ("  \u{1b}[32m➜\u{1b}[39m  \u{1b}[1mLocal\u{1b}[22m:   \u{1b}[36mhttp://localhost:\u{1b}[1m4173\u{1b}[22m/\u{1b}[39m\n", Some(4173)),
+            (
+                "  \u{1b}[32m➜\u{1b}[39m  \u{1b}[1mLocal\u{1b}[22m:   \u{1b}[36mhttp://localhost:\u{1b}[1m4173\u{1b}[22m/\u{1b}[39m\n",
+                Some(4173),
+            ),
             ("   - Local:        http://localhost:3000\n", Some(3000)),
             ("Serving HTTP on 0.0.0.0 port 8000 (http://0.0.0.0:8000/) ...\n", Some(8000)),
             (" * Running on http://127.0.0.1:5000\n", Some(5000)),

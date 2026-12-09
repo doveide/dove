@@ -37,11 +37,12 @@ use std::{
 
 use dove_agent::isolation::{self, HeldMerge, MergeMode};
 use dove_agents::{Attachment, Command, Status, Subagent};
-use gpui_kit::component::{
-    Icon, h_flex,
-    dock::{PanelState, panel_handle, register_panel},
-};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::{
+    Icon,
+    dock::{PanelState, panel_handle, register_panel},
+    h_flex,
+};
 use gpui_kit::*;
 
 use crate::{
@@ -207,13 +208,7 @@ impl Orchestration {
 
     /// The held changes as the queue counts them.
     pub(crate) fn held_summary(&self) -> Vec<Held> {
-        self.held
-            .iter()
-            .map(|held| Held {
-                worker: held.worker.as_str().into(),
-                clean: held.clean,
-            })
-            .collect()
+        self.held.iter().map(|held| Held { worker: held.worker.as_str().into(), clean: held.clean }).collect()
     }
 
     pub fn is_busy(&self, worker: &str) -> bool {
@@ -565,8 +560,7 @@ pub fn run_session(root: &Path, cx: &App) -> Option<Entity<AgentSession>> {
     let in_project = crate::tasks::in_project(root);
     let in_project = |session: &Entity<AgentSession>| in_project(session.read(cx).cwd());
     let shown = crate::panes::agents_panel::shown_session(cx);
-    pick_run(AgentStore::read_global(cx).sessions(), shown.as_ref(), in_project, |session| session.read(cx).last_activity())
-        .cloned()
+    pick_run(AgentStore::read_global(cx).sessions(), shown.as_ref(), in_project, |session| session.read(cx).last_activity()).cloned()
 }
 
 /// [`run_session`]'s choice among `sessions`: `shown` when it is the
@@ -609,12 +603,7 @@ pub(crate) fn dump(name: &'static str) -> PanelState {
 }
 
 /// Remove `panel` from the dock once the current update is through.
-pub(crate) fn remove_later<P: gpui_kit::component::dock::Panel>(
-    deps: &PaneDeps,
-    panel: Entity<P>,
-    window: &mut Window,
-    cx: &mut App,
-) {
+pub(crate) fn remove_later<P: gpui_kit::component::dock::Panel>(deps: &PaneDeps, panel: Entity<P>, window: &mut Window, cx: &mut App) {
     let workspace = deps.workspace.clone();
     window.defer(cx, move |window, cx| {
         let _ = workspace.update(cx, |workspace, cx| workspace.remove_panel(panel, window, cx));
@@ -660,24 +649,9 @@ pub(crate) fn header_title(icon: IconName, name: &'static str, meta: Option<Shar
         .min_w_0()
         .overflow_hidden()
         .child(header_tile(icon, t))
-        .child(
-            div()
-                .flex_none()
-                .whitespace_nowrap()
-                .text_size(px(13.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.text)
-                .child(name),
-        )
+        .child(div().flex_none().whitespace_nowrap().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(name))
         .children(meta.map(|meta| {
-            div()
-                .min_w_0()
-                .overflow_hidden()
-                .text_ellipsis()
-                .whitespace_nowrap()
-                .text_size(px(12.))
-                .text_color(t.text_muted)
-                .child(meta)
+            div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_size(px(12.)).text_color(t.text_muted).child(meta)
         }))
 }
 

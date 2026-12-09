@@ -88,7 +88,9 @@ pub fn read(root: &Path, partly: &[String], file: Option<(&str, Option<u32>)>, h
         incoming_count,
         blocks: partly.iter().filter_map(|path| Some((path.clone(), staged_blocks(root, path)?))).collect(),
         unborn,
-        done: sync::branches(root).map(|branches| branches.local.into_iter().filter(|branch| branch.merged).map(|branch| branch.name).collect()).unwrap_or_default(),
+        done: sync::branches(root)
+            .map(|branches| branches.local.into_iter().filter(|branch| branch.merged).map(|branch| branch.name).collect())
+            .unwrap_or_default(),
     })
 }
 
@@ -125,7 +127,10 @@ mod tests {
         git(&root, &["init", "-q", "-b", "main"]);
         std::fs::write(root.join("a.txt"), "a\n").unwrap();
         git(&root, &["add", "a.txt"]);
-        git(&root, &["-c", "user.name=Dove Test", "-c", "user.email=dove@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "one"]);
+        git(
+            &root,
+            &["-c", "user.name=Dove Test", "-c", "user.email=dove@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "one"],
+        );
         let snapshot = read(&root, &[], None, HISTORY).unwrap();
         let _ = std::fs::remove_dir_all(&root);
         assert!(!snapshot.remote);

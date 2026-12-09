@@ -400,16 +400,16 @@ impl Budget {
                             meter.lock().task_limits.insert(node.clone(), more);
                             meter.changed.notify_all();
                             TaskBudget::Continue(more)
-                        },
+                        }
                         _ => TaskBudget::Stop,
                     };
-                },
-                Ok(_) => {},
-                Err(mpsc::RecvTimeoutError::Timeout) if !abort.is_aborted() => {},
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) if !abort.is_aborted() => {}
                 Err(_) => {
                     desk.withdraw(&id);
                     return TaskBudget::Stop;
-                },
+                }
             }
         }
     }
@@ -478,7 +478,8 @@ impl Meter {
                     state.asking = None;
                 }
                 let (picked, typed) = parse_ask_reply(&option);
-                let raised = typed.and_then(|typed| typed.trim().trim_start_matches('$').parse::<f64>().ok()).filter(|raised| *raised > 0.0);
+                let raised =
+                    typed.and_then(|typed| typed.trim().trim_start_matches('$').parse::<f64>().ok()).filter(|raised| *raised > 0.0);
                 match (picked.first().copied(), raised) {
                     (Some(ALLOW_MORE), _) => budget.set_limit(Some(limit + allow)),
                     (Some(RAISE_LIMIT), Some(raised)) => budget.set_limit(Some(raised)),

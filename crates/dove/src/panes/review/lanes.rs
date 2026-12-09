@@ -102,7 +102,10 @@ impl LaneIndex {
             if marker_line(&span.range) == line && look.marker.is_none_or(|(_, marker)| urgency(span.marker) < urgency(marker)) {
                 look.marker = Some((span.thread, span.marker));
             }
-            if span.range.len() > 1 && span.range.contains(&line) && look.bar.is_none_or(|(marker, ..)| urgency(span.marker) < urgency(marker)) {
+            if span.range.len() > 1
+                && span.range.contains(&line)
+                && look.bar.is_none_or(|(marker, ..)| urgency(span.marker) < urgency(marker))
+            {
                 look.bar = Some((span.marker, span.range.start == line, span.range.end == line + 1));
             }
         }

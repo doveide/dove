@@ -212,7 +212,11 @@ impl Block {
         };
         let old_to = self.pairs.get(before).map_or(self.old.end, |pair| pair.old);
         let offset = at - first;
-        if offset < old_to - old_from { (Some(old_from + offset), None, None) } else { (None, Some(new_from + offset - (old_to - old_from)), None) }
+        if offset < old_to - old_from {
+            (Some(old_from + offset), None, None)
+        } else {
+            (None, Some(new_from + offset - (old_to - old_from)), None)
+        }
     }
 
     /// The side-by-side row, counted from the block's first, that shows
@@ -381,7 +385,8 @@ impl Diff {
             removed: 0,
             approximate,
         };
-        let is_blank = |text: &str, lines: &LineIndex, range: &Range<usize>| range.clone().all(|line| lines.line(text, line).trim().is_empty());
+        let is_blank =
+            |text: &str, lines: &LineIndex, range: &Range<usize>| range.clone().all(|line| lines.line(text, line).trim().is_empty());
         let mut occurrences: HashMap<u64, u32> = HashMap::new();
         let mut pairing = true;
         let (mut old_at, mut new_at) = (0, 0);
@@ -399,7 +404,11 @@ impl Diff {
                 pairing = false;
                 diff.approximate = true;
             }
-            let pairs = if pairing { pair_lines(old, &diff.old_lines, old_range.clone(), new, &diff.new_lines, new_range.clone()) } else { Vec::new() };
+            let pairs = if pairing {
+                pair_lines(old, &diff.old_lines, old_range.clone(), new, &diff.new_lines, new_range.clone())
+            } else {
+                Vec::new()
+            };
             let content = block_content(old, &diff.old_lines, &old_range, new, &diff.new_lines, &new_range);
             let occurrence = occurrences.entry(content).or_default();
             let id = BlockId { content, occurrence: *occurrence };
@@ -728,7 +737,14 @@ impl Diff {
                     (Some(_), None) => SideKind::Removed,
                     _ => SideKind::Added,
                 };
-                SideRow { kind, old, new, block: Some(block), whitespace_only: pair.is_some_and(|pair| pair.whitespace_only), ignored: false }
+                SideRow {
+                    kind,
+                    old,
+                    new,
+                    block: Some(block),
+                    whitespace_only: pair.is_some_and(|pair| pair.whitespace_only),
+                    ignored: false,
+                }
             }
             SegmentKind::IgnoredBlank => {
                 let removed = offset < segment.old_len;
@@ -747,7 +763,14 @@ impl Diff {
 
 /// A hash of a block's removed and added line contents. Line endings are
 /// left out, so normalising them does not change a block's identity.
-fn block_content(old: &str, old_lines: &LineIndex, old_range: &Range<usize>, new: &str, new_lines: &LineIndex, new_range: &Range<usize>) -> u64 {
+fn block_content(
+    old: &str,
+    old_lines: &LineIndex,
+    old_range: &Range<usize>,
+    new: &str,
+    new_lines: &LineIndex,
+    new_range: &Range<usize>,
+) -> u64 {
     // 0xFF and 0xFE never occur in UTF-8, so they separate lines and sides
     // without ambiguity.
     let mut hash = 0;

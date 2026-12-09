@@ -232,7 +232,13 @@ impl ChangesView {
     }
 
     /// The menu of what there is to compare.
-    fn source_menu(facts: MenuFacts, mut menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>, weak: WeakEntity<Self>) -> PopupMenu {
+    fn source_menu(
+        facts: MenuFacts,
+        mut menu: PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+        weak: WeakEntity<Self>,
+    ) -> PopupMenu {
         let MenuFacts { root, repository, counts: (staged, unstaged), git, current, agent } = facts;
         let is = |source: &Source| current.as_ref() == Some(source);
         let open = |source: Source| {
@@ -252,7 +258,10 @@ impl ChangesView {
             );
             if staged > 0 || is(&Source::Staged) {
                 menu = menu.item(
-                    noted("Staged", files_label(staged)).icon(source_icon(Some(&Source::Staged))).checked(is(&Source::Staged)).on_click(open(Source::Staged)),
+                    noted("Staged", files_label(staged))
+                        .icon(source_icon(Some(&Source::Staged)))
+                        .checked(is(&Source::Staged))
+                        .on_click(open(Source::Staged)),
                 );
             }
             let branches: Vec<String> = git.against_trunk().into_iter().map(str::to_owned).collect();
@@ -279,9 +288,11 @@ impl ChangesView {
                         for branch in &others {
                             let source = Source::Branch { head: branch.clone(), base: trunk.clone() };
                             let weak = weak.clone();
-                            menu = menu.item(PopupMenuItem::new(branch.clone()).checked(current.as_ref() == Some(&source)).on_click(move |_, window, cx| {
-                                let _ = weak.update(cx, |this, cx| this.open_source(source.clone(), window, cx));
-                            }));
+                            menu = menu.item(PopupMenuItem::new(branch.clone()).checked(current.as_ref() == Some(&source)).on_click(
+                                move |_, window, cx| {
+                                    let _ = weak.update(cx, |this, cx| this.open_source(source.clone(), window, cx));
+                                },
+                            ));
                         }
                         menu
                     });
@@ -289,18 +300,26 @@ impl ChangesView {
             }
             if !git.commits.is_empty() {
                 let (weak, current, commits) = (weak.clone(), current.clone(), git.commits.clone());
-                menu = menu.submenu_with_icon(Some(Icon::new(IconName::GitCommitHorizontal)), "A commit", window, cx, move |mut menu, _, _| {
-                    menu = menu.min_w(px(320.)).max_w(px(480.)).max_h(px(420.)).scrollable(true);
-                    for commit in &commits {
-                        let shown = matches!(&current, Some(Source::Commit { id }) if same_commit(id, &commit.id));
-                        let source = Source::Commit { id: commit.id.clone() };
-                        let weak = weak.clone();
-                        menu = menu.item(PopupMenuItem::new(commit_label(&commit.id, &commit.summary)).checked(shown).on_click(move |_, window, cx| {
-                            let _ = weak.update(cx, |this, cx| this.open_source(source.clone(), window, cx));
-                        }));
-                    }
-                    menu
-                });
+                menu = menu.submenu_with_icon(
+                    Some(Icon::new(IconName::GitCommitHorizontal)),
+                    "A commit",
+                    window,
+                    cx,
+                    move |mut menu, _, _| {
+                        menu = menu.min_w(px(320.)).max_w(px(480.)).max_h(px(420.)).scrollable(true);
+                        for commit in &commits {
+                            let shown = matches!(&current, Some(Source::Commit { id }) if same_commit(id, &commit.id));
+                            let source = Source::Commit { id: commit.id.clone() };
+                            let weak = weak.clone();
+                            menu = menu.item(PopupMenuItem::new(commit_label(&commit.id, &commit.summary)).checked(shown).on_click(
+                                move |_, window, cx| {
+                                    let _ = weak.update(cx, |this, cx| this.open_source(source.clone(), window, cx));
+                                },
+                            ));
+                        }
+                        menu
+                    },
+                );
             }
             let form = weak.clone();
             menu = menu.item(
@@ -321,16 +340,24 @@ impl ChangesView {
                 let weak = weak.clone();
                 // "Flock and its workers’ change", "Worker1’s change".
                 let mark = if source.label.ends_with('s') { "\u{2019}" } else { "\u{2019}s" };
-                menu = menu.item(noted(format!("{}{mark} change", source.label), edits).icon(IconName::Bot).checked(shown).on_click(move |_, window, cx| {
-                    let _ = weak.update(cx, |this, cx| this.open_agent(&source, window, cx));
-                }));
+                menu = menu.item(noted(format!("{}{mark} change", source.label), edits).icon(IconName::Bot).checked(shown).on_click(
+                    move |_, window, cx| {
+                        let _ = weak.update(cx, |this, cx| this.open_agent(&source, window, cx));
+                    },
+                ));
             }
         }
         menu
     }
 
     /// The menu of an agent's edits: all of them, or from one to another.
-    fn range_menu(mut menu: PopupMenu, range: EditRange, window: &mut Window, cx: &mut Context<PopupMenu>, weak: WeakEntity<Self>) -> PopupMenu {
+    fn range_menu(
+        mut menu: PopupMenu,
+        range: EditRange,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+        weak: WeakEntity<Self>,
+    ) -> PopupMenu {
         let pick = move |weak: &WeakEntity<Self>, first: usize, last: usize| {
             let weak = weak.clone();
             move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -342,9 +369,13 @@ impl ChangesView {
         };
         let whole = range.first == 1 && range.last == range.total;
         menu = menu.min_w(px(200.)).item(
-            PopupMenuItem::new(if range.total == 1 { "The one edit".to_string() } else { format!("All {} edits", count_label(range.total)) })
-                .checked(whole)
-                .on_click(pick(&weak, 1, range.total)),
+            PopupMenuItem::new(if range.total == 1 {
+                "The one edit".to_string()
+            } else {
+                format!("All {} edits", count_label(range.total))
+            })
+            .checked(whole)
+            .on_click(pick(&weak, 1, range.total)),
         );
         if range.total < 2 {
             return menu;
@@ -503,21 +534,28 @@ impl ChangesView {
         // only while the chips fit beside them in full, and where even the
         // icons leave too little room the source's name is cut short. The
         // bar is as wide as the rows under it.
-        let range_label = range.map(|range| if range.first == range.last { format!("Edit {}", range.first) } else { format!("Edits {}\u{2013}{}", range.first, range.last) });
+        let range_label = range.map(|range| {
+            if range.first == range.last { format!("Edit {}", range.first) } else { format!("Edits {}\u{2013}{}", range.first, range.last) }
+        });
         let range_width = range_label.as_ref().map_or(0., |label| chip_content(label, false) + CHIP_PADDING + 8.);
         let wanted = chip_content(&title, true) + CHIP_PADDING + range_width;
         let room = surface.width() - BAR_FIXED;
         // Before the rows were first drawn their width is not known.
         let narrow = surface.width() > 0. && room - CONTROLS_LABELLED < wanted;
         let controls = if narrow { CONTROLS_ICONS } else { CONTROLS_LABELLED };
-        let source_max = if surface.width() > 0. { (room - controls - range_width - CHIP_PADDING).clamp(CHIP_MIN, CHIP_MAX) } else { CHIP_MAX };
+        let source_max =
+            if surface.width() > 0. { (room - controls - range_width - CHIP_PADDING).clamp(CHIP_MIN, CHIP_MAX) } else { CHIP_MAX };
 
         let left = match &self.form {
             Some(form) => self.form_row(form, &t, cx),
             None => {
                 let source = self.source.as_ref().map(|open| &open.source);
                 // A name cut short is said in full in the tooltip.
-                let tip: SharedString = if chip_content(&title, true) > source_max { format!("{title} \u{b7} Compare something else").into() } else { "Compare something else".into() };
+                let tip: SharedString = if chip_content(&title, true) > source_max {
+                    format!("{title} \u{b7} Compare something else").into()
+                } else {
+                    "Compare something else".into()
+                };
                 let source_chip = chip("changes-source", Some(source_icon(source)), title, source_max, &t)
                     .tooltip(tip)
                     .dropdown_menu(Self::source_menu_builder(weak.clone()))
@@ -525,7 +563,10 @@ impl ChangesView {
                 let range_chip = range.zip(range_label).map(|(range, label)| {
                     let menu = weak.clone();
                     chip("changes-range", None, label.into(), CHIP_MAX, &t)
-                        .tooltip(format!("Of {}", if range.total == 1 { "1 edit".to_string() } else { format!("{} edits", count_label(range.total)) }))
+                        .tooltip(format!(
+                            "Of {}",
+                            if range.total == 1 { "1 edit".to_string() } else { format!("{} edits", count_label(range.total)) }
+                        ))
                         .dropdown_menu(move |popup, window, cx| Self::range_menu(popup, range, window, cx, menu.clone()))
                         .anchor(Anchor::TopLeft)
                 });
@@ -568,8 +609,9 @@ impl ChangesView {
         let wrap = toggle("changes-wrap", IconName::TextWrap, "Wrap", "Wrap long lines (W)", wraps, narrow, &t)
             .on_click(move |_, _, cx| surface.update(cx, |surface, cx| surface.set_wrap(!wraps, cx)));
         let surface = self.surface.clone();
-        let whitespace = toggle("changes-whitespace", IconName::Space, "Hide whitespace", "Leave out changes of spaces alone (H)", hides, narrow, &t)
-            .on_click(move |_, _, cx| surface.update(cx, |surface, cx| surface.set_hide_whitespace(!hides, cx)));
+        let whitespace =
+            toggle("changes-whitespace", IconName::Space, "Hide whitespace", "Leave out changes of spaces alone (H)", hides, narrow, &t)
+                .on_click(move |_, _, cx| surface.update(cx, |surface, cx| surface.set_hide_whitespace(!hides, cx)));
         let surface = self.surface.clone();
         let folds = if all_open {
             toggle("changes-folds", IconName::FoldVertical, "Fold all", "Fold the unchanged lines again (Shift X)", false, narrow, &t)

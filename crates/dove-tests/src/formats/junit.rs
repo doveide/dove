@@ -127,12 +127,7 @@ fn case(node: roxmltree::Node<'_, '_>, suite: &str, base: &Path) -> JunitCase {
         } else {
             format!("{message}\n{text}")
         };
-        Failure {
-            message,
-            expected,
-            actual,
-            location,
-        }
+        Failure { message, expected, actual, location }
     });
     JunitCase {
         suite: suite.to_owned(),
@@ -160,9 +155,8 @@ pub(crate) fn text_location(text: &str, base: &Path) -> Option<Location> {
 }
 
 fn line_location(line: &str, base: &Path) -> Option<Location> {
-    static PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^((?:[A-Za-z]:)?[^\s:][^:]*?\.[A-Za-z0-9_+]+):(\d+)(?::(\d+))?(?::|\s|$)").expect("valid regex")
-    });
+    static PATTERN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^((?:[A-Za-z]:)?[^\s:][^:]*?\.[A-Za-z0-9_+]+):(\d+)(?::(\d+))?(?::|\s|$)").expect("valid regex"));
     let captures = PATTERN.captures(line.trim_end())?;
     let line = captures[2].parse().ok()?;
     let col = captures.get(3).and_then(|col| col.as_str().parse().ok()).unwrap_or(0);
@@ -174,31 +168,25 @@ fn line_location(line: &str, base: &Path) -> Option<Location> {
 /// (vitest's) `expected Y to be X`, pytest's `assert Y == X`, and
 /// `Expected: X` / `Received: Y` (or `Actual:`, `But was:`) lines.
 pub(crate) fn assertion_values(text: &str) -> Option<(String, String)> {
-    static JUNIT: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"expected:\s*<(.*?)>\s*but was:\s*<(.*?)>").expect("valid regex"));
+    static JUNIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"expected:\s*<(.*?)>\s*but was:\s*<(.*?)>").expect("valid regex"));
     static CHAI: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"(?m)^(?:\w*Error: )?expected (.+?) to (?:be|equal|deeply equal|strictly equal|eql|deep equal|loosely equal) (.+?)(?: // Object\.is equality)?\s*$",
         )
         .expect("valid regex")
     });
-    static PYTEST: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?m)^(?:E\s+)?(?:AssertionError: )?assert (.+?)\s*$").expect("valid regex")
-    });
-    static EXPECTED: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?m)^\s*Expected(?: value)?:?\s+(.+?)\s*$").expect("valid regex"));
-    static ACTUAL: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?m)^\s*(?:Received(?: value)?|Actual|But was):?\s+(.+?)\s*$").expect("valid regex")
-    });
+    static PYTEST: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^(?:E\s+)?(?:AssertionError: )?assert (.+?)\s*$").expect("valid regex"));
+    static EXPECTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^\s*Expected(?: value)?:?\s+(.+?)\s*$").expect("valid regex"));
+    static ACTUAL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^\s*(?:Received(?: value)?|Actual|But was):?\s+(.+?)\s*$").expect("valid regex"));
     if let Some(captures) = JUNIT.captures(text) {
         return Some((captures[1].to_owned(), captures[2].to_owned()));
     }
     if let Some(captures) = CHAI.captures(text) {
         return Some((captures[2].to_owned(), captures[1].to_owned()));
     }
-    if let Some((actual, expected)) =
-        PYTEST.captures_iter(text).find_map(|captures| split_equality(captures.get(1)?.as_str()))
-    {
+    if let Some((actual, expected)) = PYTEST.captures_iter(text).find_map(|captures| split_equality(captures.get(1)?.as_str())) {
         return Some((expected.to_owned(), actual.to_owned()));
     }
     let expected = EXPECTED.captures(text)?;
@@ -368,14 +356,8 @@ mod tests {
         assert_eq!(assertion_values("AssertionError: assert 9976 == 10000"), pair("10000", "9976"));
         assert_eq!(assertion_values("E       assert 'a == b' == 'c'"), pair("'c'", "'a == b'"));
         assert_eq!(assertion_values("E       assert [1, 2] == [1, 3]\nE         At index 1"), pair("[1, 3]", "[1, 2]"));
-        assert_eq!(
-            assertion_values("AssertionError: expected 9976 to be 10000 // Object.is equality"),
-            pair("10000", "9976")
-        );
-        assert_eq!(
-            assertion_values("expect(received).toBe(expected)\n\nExpected: 10000\nReceived: 9976"),
-            pair("10000", "9976")
-        );
+        assert_eq!(assertion_values("AssertionError: expected 9976 to be 10000 // Object.is equality"), pair("10000", "9976"));
+        assert_eq!(assertion_values("expect(received).toBe(expected)\n\nExpected: 10000\nReceived: 9976"), pair("10000", "9976"));
         assert_eq!(assertion_values("  Expected: 3\n  But was:  4"), pair("3", "4"));
         assert_eq!(assertion_values("assert not ready"), None);
     }

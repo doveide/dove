@@ -198,10 +198,12 @@ pub fn left_rail(tab: SidebarTab, open: bool, t: &Tokens) -> impl IntoElement {
         }))
         .child(div().flex_1())
         .child(
-            rail_button("narrow-rail-pin", IconName::PanelLeft, 15., false, "Keep the sidebar open beside the editor".into(), t).on_click(|_, window, cx| {
-                cx.stop_propagation();
-                with_workspace(window, cx, |workspace, window, cx| workspace.pin_sidebar(window, cx));
-            }),
+            rail_button("narrow-rail-pin", IconName::PanelLeft, 15., false, "Keep the sidebar open beside the editor".into(), t).on_click(
+                |_, window, cx| {
+                    cx.stop_propagation();
+                    with_workspace(window, cx, |workspace, window, cx| workspace.pin_sidebar(window, cx));
+                },
+            ),
         )
 }
 
@@ -212,7 +214,12 @@ pub fn agents_rail(root: &std::path::Path, open: bool, cx: &App) -> impl IntoEle
     let t = crate::theme::tokens(cx);
     let (_, needs) = tasks::counts_of(Some(root), cx);
     let roles: Vec<(Role, SharedString)> = crate::panes::agents_panel::shown_task(cx)
-        .map(|task| task.agents.iter().map(|agent| (agent.role, SharedString::from(format!("{}: {}", agent.role.label(), agent.activity)))).collect())
+        .map(|task| {
+            task.agents
+                .iter()
+                .map(|agent| (agent.role, SharedString::from(format!("{}: {}", agent.role.label(), agent.activity))))
+                .collect()
+        })
         .unwrap_or_default();
     let open_panel = |_: &ClickEvent, window: &mut Window, cx: &mut App| {
         cx.stop_propagation();
@@ -233,8 +240,15 @@ pub fn agents_rail(root: &std::path::Path, open: bool, cx: &App) -> impl IntoEle
         .role(gpui_kit::accesskit::Role::Toolbar)
         .aria_label("Agents")
         .child(
-            rail_button("narrow-rail-agents", IconName::Bot, 19., open, if open { "Close the agents panel" } else { "Agents panel" }.into(), &t)
-                .on_click(open_panel),
+            rail_button(
+                "narrow-rail-agents",
+                IconName::Bot,
+                19.,
+                open,
+                if open { "Close the agents panel" } else { "Agents panel" }.into(),
+                &t,
+            )
+            .on_click(open_panel),
         )
         .when(needs > 0, |this| {
             this.child(
@@ -347,7 +361,10 @@ mod tests {
         assert_eq!(about_1280, Fit::default(), "about 1280: the panes get narrower, nothing moves");
         let about_1100 = Fit::for_width(px(1180.));
         assert!(about_1100.sidebar_rail && !about_1100.agents_rail, "about 1100: only Files becomes a rail");
-        assert!(about_1100.board_tabs && about_1100.short_field && !about_1100.compact_bar, "about 1100: the field is its icon and keys, the branch stays");
+        assert!(
+            about_1100.board_tabs && about_1100.short_field && !about_1100.compact_bar,
+            "about 1100: the field is its icon and keys, the branch stays"
+        );
         let frame = Fit::for_width(px(1024.));
         assert!(frame.sidebar_rail && frame.agents_rail && frame.compact_bar, "the 1024 × 700 frame: both rails, the short field");
         assert!(!frame.icon_tabs, "1024 still names the view tabs");

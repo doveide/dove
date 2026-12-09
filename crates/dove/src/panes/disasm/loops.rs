@@ -52,20 +52,18 @@ impl LoopPanel {
             cx.emit(PanelEvent::LayoutChanged);
             cx.notify();
         })];
-        Self {
-            session,
-            focus_handle: cx.focus_handle(),
-            _subscriptions: subscriptions,
-        }
+        Self { session, focus_handle: cx.focus_handle(), _subscriptions: subscriptions }
     }
 
     /// The five cards for `analysis` of the loop `insns`.
     fn cards(&self, analysis: &Analysis, session: &Disasm, t: &Tokens) -> Vec<Card> {
         let facts = &analysis.facts;
         let bottleneck = analysis.bottleneck();
-        let compared = session.compare.as_ref().and_then(|(_, state)| state.ready()).and_then(|compared| {
-            Some((compared.label.clone(), compared.analysis.clone()?))
-        });
+        let compared = session
+            .compare
+            .as_ref()
+            .and_then(|(_, state)| state.ready())
+            .and_then(|compared| Some((compared.label.clone(), compared.analysis.clone()?)));
         let arch = session.listing.as_ref().map_or(dove_disasm::Arch::Other, |listing| listing.arch);
         let dash: SharedString = "—".into();
 
@@ -107,19 +105,15 @@ impl LoopPanel {
             }
         });
 
-        let mut mix = vec![
-            format!("{} branch", facts.branches),
-            format!("{} load", facts.loads),
-        ];
+        let mut mix = vec![format!("{} branch", facts.branches), format!("{} load", facts.loads)];
         if facts.stores > 0 {
             mix.push(format!("{} store", facts.stores));
         }
         if facts.calls > 0 {
             mix.push(format!("{} call", facts.calls));
         }
-        let compared_count = compared
-            .as_ref()
-            .map(|(label, other)| -> SharedString { format!("{label}: {}", other.facts.instructions).into() });
+        let compared_count =
+            compared.as_ref().map(|(label, other)| -> SharedString { format!("{label}: {}", other.facts.instructions).into() });
 
         let host = isa::host_simd(arch);
         let width = |analysis: &Analysis| -> (String, bool) {
@@ -132,35 +126,25 @@ impl LoopPanel {
         let vector_detail: SharedString = match (facts.vector, host) {
             (Some(simd), Some((name, bits))) if simd.bits < bits => format!("{name} available").into(),
             (Some(simd), _) => match simd.element {
-                Some(element) => format!(
-                    "{} × {element}-bit {}",
-                    simd.bits / element,
-                    if simd.float { "floats" } else { "ints" }
-                )
-                .into(),
+                Some(element) => format!("{} × {element}-bit {}", simd.bits / element, if simd.float { "floats" } else { "ints" }).into(),
                 None => "scalable vectors".into(),
             },
             (None, Some((name, _))) => format!("{name} available").into(),
             (None, None) => "no vector instructions".into(),
         };
-        let compared_vector = compared
-            .as_ref()
-            .map(|(label, other)| -> SharedString { format!("{label}: {}", width(other).0).into() });
+        let compared_vector = compared.as_ref().map(|(label, other)| -> SharedString { format!("{label}: {}", width(other).0).into() });
 
         let (bottleneck_value, bottleneck_detail): (SharedString, SharedString) = match (&analysis.mca, &bottleneck) {
             (None, _) => (dash.clone(), "needs llvm-mca".into()),
-            (_, Bottleneck::Dependency { chain, cycles, .. }) => (
-                "dependency".into(),
-                format!("{chain}, {cycles} cycle{}", if *cycles == 1 { "" } else { "s" }).into(),
-            ),
-            (_, Bottleneck::Ports { busiest }) => (
-                "ports".into(),
-                if busiest.is_empty() { "execution ports busy".into() } else { busiest.clone().into() },
-            ),
-            (Some(report), Bottleneck::Throughput) => (
-                "front end".into(),
-                format!("{} cycles per block", trim(report.block_rthroughput)).into(),
-            ),
+            (_, Bottleneck::Dependency { chain, cycles, .. }) => {
+                ("dependency".into(), format!("{chain}, {cycles} cycle{}", if *cycles == 1 { "" } else { "s" }).into())
+            }
+            (_, Bottleneck::Ports { busiest }) => {
+                ("ports".into(), if busiest.is_empty() { "execution ports busy".into() } else { busiest.clone().into() })
+            }
+            (Some(report), Bottleneck::Throughput) => {
+                ("front end".into(), format!("{} cycles per block", trim(report.block_rthroughput)).into())
+            }
             (_, Bottleneck::None) => ("none".into(), "llvm-mca sees no bottleneck".into()),
         };
         let compared_bottleneck = compared.as_ref().map(|(label, other)| -> SharedString {
@@ -202,13 +186,7 @@ impl LoopPanel {
                 detail: vector_detail,
                 compared: compared_vector,
             },
-            Card {
-                label: "Bottleneck",
-                value: bottleneck_value,
-                color: t.text,
-                detail: bottleneck_detail,
-                compared: compared_bottleneck,
-            },
+            Card { label: "Bottleneck", value: bottleneck_value, color: t.text, detail: bottleneck_detail, compared: compared_bottleneck },
         ]
     }
 
@@ -223,28 +201,9 @@ impl LoopPanel {
             .bg(t.well_bg)
             .border_1()
             .border_color(t.border)
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.text_muted)
-                    .child(card.label),
-            )
-            .child(
-                div()
-                    .text_size(px(22.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(card.color)
-                    .truncate()
-                    .child(card.value),
-            )
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(t.text_secondary)
-                    .truncate()
-                    .child(card.detail),
-            )
+            .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.text_muted).child(card.label))
+            .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).text_color(card.color).truncate().child(card.value))
+            .child(div().text_size(px(11.5)).text_color(t.text_secondary).truncate().child(card.detail))
             .when_some(card.compared, |this, compared| {
                 this.child(
                     h_flex()
@@ -284,15 +243,12 @@ impl LoopPanel {
                 .child(Spinner::new().xsmall().color(t.accent))
                 .child(format!("Installing {}… {elapsed}s", install.plan.what))
                 .child(
-                    div()
-                        .font_family(t.mono_font.clone())
-                        .text_size(px(11.))
-                        .text_color(t.text_muted)
-                        .child(install.plan.display.clone()),
+                    div().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child(install.plan.display.clone()),
                 )
-                .child(chip_button("loops-install-cancel", IconName::X, "Cancel", t).on_click(move |_, _, cx| {
-                    handle.update(cx, |session, cx| session.cancel_install(cx))
-                }))
+                .child(
+                    chip_button("loops-install-cancel", IconName::X, "Cancel", t)
+                        .on_click(move |_, _, cx| handle.update(cx, |session, cx| session.cancel_install(cx))),
+                )
                 .into_any_element();
         }
         let error = session.install.as_ref().and_then(|install| install.error.clone());
@@ -349,14 +305,10 @@ impl Panel for LoopPanel {
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let session = self.session.read(cx);
-        let meta: Option<SharedString> = session.loop_insns().map(|(_, label)| {
-            match session.analysis() {
-                Some(analysis) if analysis.mca.is_some() => {
-                    format!("llvm-mca · {label} · {} iterations", analysis.iterations).into()
-                }
-                _ if tools::find(Tool::Mca).is_none() => format!("static · {label}").into(),
-                _ => format!("llvm-mca · {label}").into(),
-            }
+        let meta: Option<SharedString> = session.loop_insns().map(|(_, label)| match session.analysis() {
+            Some(analysis) if analysis.mca.is_some() => format!("llvm-mca · {label} · {} iterations", analysis.iterations).into(),
+            _ if tools::find(Tool::Mca).is_none() => format!("static · {label}").into(),
+            _ => format!("llvm-mca · {label}").into(),
         });
         h_flex()
             .gap(px(8.))
@@ -373,13 +325,7 @@ impl Panel for LoopPanel {
             )
             .child("Loop analysis")
             .when_some(meta, |this, meta| {
-                this.child(
-                    div()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::NORMAL)
-                        .text_color(t.text_muted)
-                        .child(meta),
-                )
+                this.child(div().text_size(px(12.)).font_weight(FontWeight::NORMAL).text_color(t.text_muted).child(meta))
             })
     }
 
@@ -410,14 +356,7 @@ impl Panel for LoopPanel {
             h_flex()
                 .gap(px(8.))
                 .when_some(failed, |this, message| {
-                    this.child(
-                        div()
-                            .max_w(px(320.))
-                            .truncate()
-                            .text_size(px(12.))
-                            .text_color(t.danger)
-                            .child(message),
-                    )
+                    this.child(div().max_w(px(320.)).truncate().text_size(px(12.)).text_color(t.danger).child(message))
                 })
                 .child(
                     chip_button("loops-compare", IconName::GitCompare, label, &t)
@@ -444,17 +383,12 @@ impl Panel for LoopPanel {
         }
         let has_compare = session.compare.is_some();
         let handle = self.session.clone();
-        menu.item(
-            PopupMenuItem::new("Clear comparison")
-                .icon(IconName::X)
-                .disabled(!has_compare)
-                .on_click(move |_, _, cx| {
-                    handle.update(cx, |session, cx| {
-                        session.compare = None;
-                        cx.notify();
-                    })
-                }),
-        )
+        menu.item(PopupMenuItem::new("Clear comparison").icon(IconName::X).disabled(!has_compare).on_click(move |_, _, cx| {
+            handle.update(cx, |session, cx| {
+                session.compare = None;
+                cx.notify();
+            })
+        }))
     }
 
     fn zoom_control(&self, _: &App) -> Option<PanelControl> {
@@ -474,26 +408,28 @@ impl Render for LoopPanel {
         let body = match (&session.status, session.listing.as_ref()) {
             (Status::Ready, Some(listing)) => match (session.loop_insns(), session.analysis()) {
                 (None, _) => Self::message(IconName::Info, format!("No loops in {}", listing.function.name), &t),
-                (Some(_), None) if session.analysis_loading() => {
-                    h_flex()
-                        .size_full()
-                        .justify_center()
-                        .gap(px(8.))
-                        .text_size(px(12.5))
-                        .text_color(t.text_muted)
-                        .child(Spinner::new().xsmall().color(t.text_muted))
-                        .child("Simulating the loop with llvm-mca…")
-                        .into_any_element()
-                }
+                (Some(_), None) if session.analysis_loading() => h_flex()
+                    .size_full()
+                    .justify_center()
+                    .gap(px(8.))
+                    .text_size(px(12.5))
+                    .text_color(t.text_muted)
+                    .child(Spinner::new().xsmall().color(t.text_muted))
+                    .child("Simulating the loop with llvm-mca…")
+                    .into_any_element(),
                 (Some(_), None) => Self::message(IconName::Info, "Select an instruction in a loop", &t),
                 (Some(_), Some(analysis)) => {
                     let cards = self.cards(analysis, session, &t);
                     v_flex()
                         .size_full()
                         .gap(px(10.))
-                        .child(h_flex().w_full().gap(px(10.)).items_start().children(
-                            cards.into_iter().map(|card| Self::render_card(card, &t)),
-                        ))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap(px(10.))
+                                .items_start()
+                                .children(cards.into_iter().map(|card| Self::render_card(card, &t))),
+                        )
                         .when(analysis.mca.is_none(), |this| this.child(self.render_mca_missing(&t, cx)))
                         .when_some(
                             session
@@ -502,12 +438,7 @@ impl Render for LoopPanel {
                                 .and_then(|(_, state)| state.ready())
                                 .and_then(|compared| Some((compared.label.clone(), compared.note.clone()?))),
                             |this, (label, note)| {
-                                this.child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(t.text_muted)
-                                        .child(format!("{label}: {note}")),
-                                )
+                                this.child(div().text_size(px(12.)).text_color(t.text_muted).child(format!("{label}: {note}")))
                             },
                         )
                         .into_any_element()

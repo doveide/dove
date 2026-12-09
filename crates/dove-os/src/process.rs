@@ -261,9 +261,15 @@ pub enum Ended {
     Code(i32),
     /// Windows: an NTSTATUS in the error or debugger range (an access
     /// violation, a stack overflow), with its meaning when known.
-    Crash { status: u32, name: Option<&'static str> },
+    Crash {
+        status: u32,
+        name: Option<&'static str>,
+    },
     /// Unix: killed by a signal, with its name when known.
-    Signal { number: i32, name: Option<&'static str> },
+    Signal {
+        number: i32,
+        name: Option<&'static str>,
+    },
     /// No code and no signal.
     Unknown,
 }
@@ -540,7 +546,8 @@ fn parse_identity(text: &str) -> Option<Identity> {
         rest = &rest[end..];
     }
     let command = rest.trim();
-    (!command.is_empty() && started.iter().all(|word| !word.is_empty())).then(|| Identity { started: started.join(" "), command: command.to_owned() })
+    (!command.is_empty() && started.iter().all(|word| !word.is_empty()))
+        .then(|| Identity { started: started.join(" "), command: command.to_owned() })
 }
 
 /// The process listening on `port` in `netstat -ano` output, IPv4 or IPv6.
@@ -657,10 +664,13 @@ mod tests {
     fn reads_tasklist() {
         let text = "\"System Idle Process\",\"0\",\"Services\",\"0\",\"8 K\"\r\n\
                     \"api.exe\",\"4312\",\"Console\",\"1\",\"123,456 K\"\r\n";
-        assert_eq!(parse_tasklist(text), [
-            Process { pid: 0, name: "System Idle Process".into(), memory_kb: Some(8) },
-            Process { pid: 4312, name: "api.exe".into(), memory_kb: Some(123_456) },
-        ]);
+        assert_eq!(
+            parse_tasklist(text),
+            [
+                Process { pid: 0, name: "System Idle Process".into(), memory_kb: Some(8) },
+                Process { pid: 4312, name: "api.exe".into(), memory_kb: Some(123_456) },
+            ]
+        );
     }
 
     #[test]
@@ -768,11 +778,7 @@ Active Connections
     fn a_census_follows_what_the_tree_starts_and_ends() {
         use std::{process::Stdio, time::Instant};
         let mut command = Command::new("sh");
-        command
-            .args(["-c", "sleep 1; sleep 30 & sleep 30 & wait"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        command.args(["-c", "sleep 1; sleep 30 & sleep 30 & wait"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         let mut child = ProcessTree::prepare(&mut command).spawn().unwrap();
         let tree = ProcessTree::adopt(&child).unwrap();
         let until = |what: &str, done: &dyn Fn(&Census) -> bool| {
@@ -906,8 +912,7 @@ Active Connections
         };
         let (mut master, mut slave) = (-1, -1);
         // SAFETY: two out-pointers; no name, settings or size asked for.
-        let opened =
-            unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
+        let opened = unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
         assert_eq!(opened, 0, "{}", io::Error::last_os_error());
         // SAFETY: both were just opened, and nothing else owns them.
         let (master, slave) = unsafe { (std::fs::File::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };

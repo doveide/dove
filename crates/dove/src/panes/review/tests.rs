@@ -8,8 +8,8 @@ use dove_agents::{Command, CompactionEvent, Event, Item, Status};
 use dove_review::Side as ReviewSide;
 use gpui_test::TestAppContext;
 
-use super::*;
 use super::link::{revive_request, send_to_worker};
+use super::*;
 use crate::{
     agents::tests::{end, feed, live_session},
     changes::{Who, edits::tests::edit},
@@ -252,7 +252,10 @@ fn any_view_stops_the_agent_working_on_a_thread() {
     cx.update(|cx| send(&other, id, cx));
     cx.run_until_parked();
     // The agent takes the message up and starts on it.
-    let text = sent(&commands).into_iter().find_map(|command| command.strip_prefix("prompt ").map(str::to_owned)).expect("the comment went out as a prompt");
+    let text = sent(&commands)
+        .into_iter()
+        .find_map(|command| command.strip_prefix("prompt ").map(str::to_owned))
+        .expect("the comment went out as a prompt");
     cx.update(|cx| {
         let asked = Item::User { id: "u1".into(), text, attachments: Vec::new() };
         let working = Item::Assistant { id: "a1".into(), text: "Looking.".into() };
@@ -347,7 +350,10 @@ fn a_review_for_a_worker_that_finished_goes_through_its_lead() {
     cx.update(|cx| send_to_worker(&session, &worker, "Why a clamp?".into(), Vec::new(), cx));
     cx.update(|cx| feed(&session, vec![Event::Status(Status::Working)], cx));
     cx.update(|cx| send_to_worker(&session, &worker, "And here?".into(), Vec::new(), cx));
-    assert_eq!(sent(&commands), [format!("prompt {}", revive_request("Server", "Why a clamp?")), format!("steer {}", revive_request("Server", "And here?"))]);
+    assert_eq!(
+        sent(&commands),
+        [format!("prompt {}", revive_request("Server", "Why a clamp?")), format!("steer {}", revive_request("Server", "And here?"))]
+    );
 }
 
 /// "Show full" on an earlier edit opens a view of that edit alone on the
@@ -374,7 +380,9 @@ fn a_view_of_an_earlier_edit_leaves_the_threads_where_they_are() {
             view.edit(cx, |review| {
                 for line in [0, 1] {
                     let id = review.next_id();
-                    review.start_draft(id, Anchor::capture("src/a.rs", ReviewSide::New, line..line + 1, now_text, 2), to.clone(), now()).unwrap();
+                    review
+                        .start_draft(id, Anchor::capture("src/a.rs", ReviewSide::New, line..line + 1, now_text, 2), to.clone(), now())
+                        .unwrap();
                     review.edit_body(id, "Why?").unwrap();
                     review.add_to_review(id).unwrap();
                 }

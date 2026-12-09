@@ -15,13 +15,13 @@ mod guards;
 mod tools;
 
 pub use card::{
-    BuildCard, BuildJob, BuildState, CardDiagnostic, DebugCard, DebugState, EditCard, EditCardFile, EditHunk, Frame, Local,
-    LspCard, McpArgument, McpCard, McpHit, Place, Reference, RenamedFile, ServiceCard, ServiceState, Severity, SourceLine, TestFailure, ToolCard, WebCard,
-    WebSource,
+    BuildCard, BuildJob, BuildState, CardDiagnostic, DebugCard, DebugState, EditCard, EditCardFile, EditHunk, Frame, Local, LspCard,
+    McpArgument, McpCard, McpHit, Place, Reference, RenamedFile, ServiceCard, ServiceState, Severity, SourceLine, TestFailure, ToolCard,
+    WebCard, WebSource,
 };
 pub use flow::{BudgetState, ChosenBy, FlowChoice, FlowEvent, NodePath, NodeState, Pulse, RunId, RunOutcome, TriggerPayload};
 pub use guards::{
-    AlsoFired, CorrectionKind, DroppedPartial, Detector, GUARD_CHANGE, GUARD_CONTINUE, GUARD_STOP, GuardAnswer, GuardFiring, GuardId,
+    AlsoFired, CorrectionKind, Detector, DroppedPartial, GUARD_CHANGE, GUARD_CONTINUE, GUARD_STOP, GuardAnswer, GuardFiring, GuardId,
     GuardKind, GuardOrigin, GuardProblem, GuardResponse, GuardSource, GuardStats, GuardStream, GuardSuggestion, GuardTrigger,
     SuggestionStatus,
 };
@@ -118,11 +118,7 @@ impl Attachment {
     /// An attachment of `path`, its mime type guessed from the extension.
     pub fn from_path(path: impl Into<PathBuf>) -> Attachment {
         let path = path.into();
-        let extension = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .map(str::to_ascii_lowercase)
-            .unwrap_or_default();
+        let extension = path.extension().and_then(|extension| extension.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
         let mime = mime_for_extension(&extension);
         let kind = if mime.starts_with("image/") { AttachmentKind::Image } else { AttachmentKind::File };
         Attachment { path, mime: mime.into(), kind }
@@ -151,10 +147,8 @@ pub fn mime_for_extension(extension: &str) -> &'static str {
         "csv" => "text/csv",
         "xml" => "application/xml",
         "zip" => "application/zip",
-        "txt" | "log" | "rs" | "toml" | "yaml" | "yml" | "js" | "ts" | "tsx" | "jsx" | "py" | "go" | "c" | "h"
-        | "cpp" | "hpp" | "cc" | "java" | "kt" | "swift" | "rb" | "sh" | "ps1" | "lua" | "sql" | "ini" | "cfg" => {
-            "text/plain"
-        }
+        "txt" | "log" | "rs" | "toml" | "yaml" | "yml" | "js" | "ts" | "tsx" | "jsx" | "py" | "go" | "c" | "h" | "cpp" | "hpp" | "cc"
+        | "java" | "kt" | "swift" | "rb" | "sh" | "ps1" | "lua" | "sql" | "ini" | "cfg" => "text/plain",
         _ => "application/octet-stream",
     }
 }
@@ -190,13 +184,30 @@ pub struct EffortInfo {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub enum Item {
-    User { id: ItemId, text: String, attachments: Vec<Attachment> },
+    User {
+        id: ItemId,
+        text: String,
+        attachments: Vec<Attachment>,
+    },
     /// Markdown; grows while streaming.
-    Assistant { id: ItemId, text: String },
-    Thinking { id: ItemId, text: String },
+    Assistant {
+        id: ItemId,
+        text: String,
+    },
+    Thinking {
+        id: ItemId,
+        text: String,
+    },
     Tool(ToolCall),
-    Plan { id: ItemId, entries: Vec<PlanEntry> },
-    Notice { id: ItemId, level: NoticeLevel, text: String },
+    Plan {
+        id: ItemId,
+        entries: Vec<PlanEntry>,
+    },
+    Notice {
+        id: ItemId,
+        level: NoticeLevel,
+        text: String,
+    },
     /// An image shown in the chat: a screenshot, a file the agent showed, or
     /// a generated image. `width`/`height` are its pixel size.
     Image {
@@ -542,15 +553,26 @@ pub struct BoardTask {
 pub enum Command {
     /// A new message. Sent while a turn runs, it is queued and runs as a
     /// follow-up after the turn, never interrupting it.
-    Prompt { text: String, attachments: Vec<Attachment> },
+    Prompt {
+        text: String,
+        attachments: Vec<Attachment>,
+    },
     /// Redirect a running turn, delivered at the next step boundary. Idle,
     /// it is a prompt.
-    Steer { text: String, attachments: Vec<Attachment> },
+    Steer {
+        text: String,
+        attachments: Vec<Attachment>,
+    },
     /// Compact the context now.
     Compact,
     Cancel,
-    Respond { approval: Arc<str>, option: Arc<str> },
-    SetModel { model: Arc<str> },
+    Respond {
+        approval: Arc<str>,
+        option: Arc<str>,
+    },
+    SetModel {
+        model: Arc<str>,
+    },
     /// Rewind to just before the `user_index`th user message of the session
     /// (0-based, counting every [`Item::User`] in the transcript, sent by dove
     /// or replayed), dropping it and everything after it from the agent's
@@ -558,60 +580,99 @@ pub enum Command {
     /// [`Item::Notice`] when the agent can't (no rewind, cancelled, unknown).
     /// `files_undone`: the user put back the files the dropped part changed;
     /// otherwise the agent is told they stay as that part left them.
-    Rewind { user_index: usize, files_undone: bool },
+    Rewind {
+        user_index: usize,
+        files_undone: bool,
+    },
     /// Set the reasoning effort by name (`"low"`, `"high"`, ...); `None`
     /// turns thinking off.
-    SetThinking { level: Option<Arc<str>> },
+    SetThinking {
+        level: Option<Arc<str>>,
+    },
     /// Whether messages from other agents may wake the session when it is
     /// idle (on by default).
-    SetWake { wake: bool },
+    SetWake {
+        wake: bool,
+    },
     /// How the session's agents ask before acting, for this session only
     /// (`approvals.mode`'s names: `ask`, `write`, `yolo`); `None` follows
     /// the config again. Every agent of the session decides by it from its
     /// next call, and the session keeps it: resumed, it runs on it again
     /// ([`Event::ApprovalMode`]).
-    SetApprovalMode { mode: Option<Arc<str>> },
+    SetApprovalMode {
+        mode: Option<Arc<str>>,
+    },
     /// The user answers a Flock agent's question to the lead (an
     /// `ask_agent`, `question` being its `AgentMessage` id), as the lead;
     /// the asker unblocks. The bus carries text: each attachment goes as
     /// a path mention the agent opens with `read` (images too).
-    Answer { question: Arc<str>, text: String, attachments: Vec<Attachment> },
+    Answer {
+        question: Arc<str>,
+        text: String,
+        attachments: Vec<Attachment>,
+    },
     /// The user writes to a Flock agent (`to`: its name, or a `#channel`)
     /// as the lead; it reads it at its next step, or wakes for it.
     /// Attachments go as for [`Command::Answer`].
-    Message { to: Arc<str>, text: String, attachments: Vec<Attachment> },
+    Message {
+        to: Arc<str>,
+        text: String,
+        attachments: Vec<Attachment>,
+    },
     /// The user stops Flock worker `name`'s turn (Stop while it drove the
     /// computer): it ends at once, and the result its lead reads is
     /// `reason`. Like any stopped agent it can be resumed later.
-    StopWorker { name: Arc<str>, reason: String },
+    StopWorker {
+        name: Arc<str>,
+        reason: String,
+    },
     /// The user stops one running tool call (Stop under a running command):
     /// item `item` of agent `agent` (a Flock worker's name, `None` for the
     /// session's own agent). What it started is killed, its result says
     /// the user stopped it, and the turn goes on.
-    StopCall { agent: Option<Arc<str>>, item: ItemId },
+    StopCall {
+        agent: Option<Arc<str>>,
+        item: ItemId,
+    },
     /// Pause (`held`) or resume Flock agent `agent`, or every agent of the
     /// session, the lead too (`None`). A paused agent stops before its next
     /// request to the model (a tool already running finishes) and waits
     /// there with its context as it was; resumed, it goes on from there.
     /// Resuming every agent resumes those paused one by one too, but never
     /// what the spending limit holds ([`Command::HoldForBudget`]).
-    Hold { agent: Option<Arc<str>>, held: bool },
+    Hold {
+        agent: Option<Arc<str>>,
+        held: bool,
+    },
     /// Hold (`held`) or let go every agent of the session for the spending
     /// limit, as [`Command::Hold`] does for the user, and apart from it: an
     /// agent waits while either holds it.
-    HoldForBudget { held: bool },
+    HoldForBudget {
+        held: bool,
+    },
     /// Run the session on another flow from its next prompt; the chat keeps
     /// its history. Refused with a notice while a turn runs.
-    SetFlow { flow: FlowChoice },
+    SetFlow {
+        flow: FlowChoice,
+    },
     /// A non-prompt trigger fired (`trigger`: its node): the session runs the
     /// flow from it.
-    Fire { trigger: NodePath, payload: TriggerPayload },
+    Fire {
+        trigger: NodePath,
+        payload: TriggerPayload,
+    },
     /// The user's answer to a paused run (or a change while it runs): its
     /// budget becomes `limit_usd` (`None`: no limit) and paused agents go on.
-    SetRunBudget { run: RunId, limit_usd: Option<f64> },
+    SetRunBudget {
+        run: RunId,
+        limit_usd: Option<f64>,
+    },
     /// The user's answer to a guard's pause ([`GuardFiring::pause`] is the
     /// approval id). `Respond` with a `guard-*` option works too.
-    GuardAnswer { approval: Arc<str>, answer: GuardAnswer },
+    GuardAnswer {
+        approval: Arc<str>,
+        answer: GuardAnswer,
+    },
     /// Take up what dove's closing cut off ([`Status::Interrupted`]): the
     /// agents that were running go on from their saved transcripts, and so
     /// does the session's own turn. One command for the session and every
@@ -635,13 +696,21 @@ pub enum Event {
     Held(bool),
     ItemAdded(Item),
     /// Append to the text of an `Assistant`/`Thinking` item (streaming).
-    TextDelta { id: ItemId, delta: String },
+    TextDelta {
+        id: ItemId,
+        delta: String,
+    },
     /// Replace an item (tool progress, plan changes, final text).
     ItemUpdated(Item),
     ApprovalRequested(Approval),
-    ApprovalResolved { id: Arc<str> },
+    ApprovalResolved {
+        id: Arc<str>,
+    },
     Usage(Usage),
-    Models { current: Option<Arc<str>>, available: Vec<ModelInfo> },
+    Models {
+        current: Option<Arc<str>>,
+        available: Vec<ModelInfo>,
+    },
     /// The session's effort, at start and when it changes (an Auto
     /// session going to high).
     Effort(EffortInfo),
@@ -650,7 +719,10 @@ pub enum Event {
     /// The agent rewound to just before the `user_index`th user message: the
     /// UI drops that user item and everything after it, and puts `text` (the
     /// message) back in the composer.
-    Rewound { user_index: usize, text: String },
+    Rewound {
+        user_index: usize,
+        text: String,
+    },
     /// The loop has a user message it does not run now; a UI that showed
     /// the message as on its way says what became of it.
     Deferred(Deferred),
@@ -667,23 +739,34 @@ pub enum Event {
         reply_to: Option<Arc<str>>,
     },
     /// The run's shared task board after a change.
-    TaskBoard { tasks: Vec<BoardTask> },
+    TaskBoard {
+        tasks: Vec<BoardTask>,
+    },
     /// A Flock worker's file change: its `edit`/`write`/
     /// `delete`/`move` tool call, on every status update, with the diff.
     /// `agent` is the worker's name. `held`: made in the worker's own copy
     /// of the project and kept there for the user's review (`merge:
     /// "review"`), so not in the lead's tree until the user merges it.
-    WorkerTool { agent: Arc<str>, call: ToolCall, held: bool },
+    WorkerTool {
+        agent: Arc<str>,
+        call: ToolCall,
+        held: bool,
+    },
     /// An isolated Flock worker finished and its change did not reach the
     /// lead's tree (held for review, a conflict, unfinished, a failed
     /// merge): none of its edits are in the tree.
-    WorkerUnmerged { agent: Arc<str> },
+    WorkerUnmerged {
+        agent: Arc<str>,
+    },
     /// One event of a Flock worker's own transcript, for
     /// watching it: its `ItemAdded`, `ItemUpdated`, `TextDelta`, `Status`,
     /// `Usage` and `ApprovalRequested`/`ApprovalResolved`. `agent` is the
     /// worker's unique name (its `Subagent::id`/`name`); item ids are
     /// unique within that worker. Nested workers are reported the same way.
-    Worker { agent: Arc<str>, event: Box<Event> },
+    Worker {
+        agent: Arc<str>,
+        event: Box<Event>,
+    },
     /// The id of the session in dove's session store, once it
     /// exists: at start for a resumed session, else when the first message
     /// is saved. What `StartOptions::resume` and `worker_transcript` take.
@@ -712,7 +795,10 @@ pub enum Event {
     /// it is never saved on its own.
     GuardSuggestion(GuardSuggestion),
     /// The session ended; no more events follow.
-    Exited { code: Option<i32>, error: Option<String> },
+    Exited {
+        code: Option<i32>,
+        error: Option<String>,
+    },
 }
 
 /// What the loop does with a user message it does not run now.
@@ -732,16 +818,29 @@ pub enum Deferred {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub enum CompactionEvent {
     /// Summarizing `turns` earlier turns.
-    Started { turns: usize },
+    Started {
+        turns: usize,
+    },
     /// The notes are being written: `written` tokens of the `expected` a
     /// compaction's notes usually come to, condensing `messages` messages.
     /// Sent when the writing starts and as the notes stream in.
-    Progress { messages: usize, written: u64, expected: u64 },
+    Progress {
+        messages: usize,
+        written: u64,
+        expected: u64,
+    },
     /// Done: the context went from `before` to `after` tokens, the last
     /// `kept_turns` turns stayed verbatim and `summary` (markdown) replaced
     /// the rest.
-    Done { before: u64, after: u64, kept_turns: usize, summary: String },
-    Failed { error: String },
+    Done {
+        before: u64,
+        after: u64,
+        kept_turns: usize,
+        summary: String,
+    },
+    Failed {
+        error: String,
+    },
 }
 
 /// Options for starting a session.
@@ -765,18 +864,13 @@ pub struct Session {
 
 impl Session {
     /// Used by the runtime: the pair its thread holds is the mirror image.
-    pub fn new(
-        commands: smol::channel::Sender<Command>,
-        events: smol::channel::Receiver<Event>,
-    ) -> Self {
+    pub fn new(commands: smol::channel::Sender<Command>, events: smol::channel::Receiver<Event>) -> Self {
         Self { commands, events }
     }
 
     /// Queue a command. Fails only once the session is gone.
     pub fn send(&self, command: Command) -> anyhow::Result<()> {
-        self.commands
-            .try_send(command)
-            .map_err(|_| anyhow::anyhow!("agent session has ended"))
+        self.commands.try_send(command).map_err(|_| anyhow::anyhow!("agent session has ended"))
     }
 
     /// Updates from the session, in order. Await `recv()` on an executor.

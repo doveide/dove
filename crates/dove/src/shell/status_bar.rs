@@ -7,7 +7,10 @@
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, tooltip::{ManagedTooltipExt as _, Tooltip}};
+use gpui_kit::component::{
+    Icon,
+    tooltip::{ManagedTooltipExt as _, Tooltip},
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -226,7 +229,9 @@ impl RenderOnce for StatusBar {
                         .flex_none()
                         .items_center()
                         .gap(px(6.))
-                        .when(!fit.compact_bar, |this| this.py(px(2.)).px(px(8.)).rounded(px(6.)).bg(t.veil(0x0d)).hover(move |this| this.bg(hover)))
+                        .when(!fit.compact_bar, |this| {
+                            this.py(px(2.)).px(px(8.)).rounded(px(6.)).bg(t.veil(0x0d)).hover(move |this| this.bg(hover))
+                        })
                         .when(fit.compact_bar, |this| this.gap(px(5.)))
                         .when(working > 0, |this| {
                             this.child(kit::dot(t.green)).child(div().text_color(t.text_secondary).child(if fit.compact_bar {
@@ -326,9 +331,7 @@ impl RenderOnce for StatusBar {
             })
             .children(extras)
             .child(div().flex_1())
-            .when_some(cursor, |this, cursor| {
-                this.child(plain("status-cursor", Popup::GoToLine, cursor, info, &anchors.cursor, &t))
-            })
+            .when_some(cursor, |this, cursor| this.child(plain("status-cursor", Popup::GoToLine, cursor, info, &anchors.cursor, &t)))
             .when_some(debug, |this, (text, paused)| {
                 this.child(div().flex_none().text_color(if paused { t.yellow } else { t.text_muted }).child(text))
             })
@@ -348,9 +351,7 @@ impl RenderOnce for StatusBar {
                         .child(div().text_color(if on { t.text } else { t.text_muted }).child(words)),
                 )
             })
-            .when_some(indent, |this, indent| {
-                this.child(plain("status-indent", Popup::Indent, indent, info, &anchors.indent, &t))
-            })
+            .when_some(indent, |this, indent| this.child(plain("status-indent", Popup::Indent, indent, info, &anchors.indent, &t)))
             // Today's spend (sheet 156515): its popover lists the tasks
             // that cost the most.
             .when_some(crate::spending::popover::status_text(cx), |this, spent| {
@@ -366,9 +367,7 @@ impl RenderOnce for StatusBar {
                         .child(div().text_color(t.text).child(spent)),
                 )
             })
-            .when_some(encoding, |this, encoding| {
-                this.child(div().flex_none().text_color(t.text_muted).child(encoding))
-            })
+            .when_some(encoding, |this, encoding| this.child(div().flex_none().text_color(t.text_muted).child(encoding)))
             .when_some(language, |this, language| {
                 this.child(plain("status-language", Popup::Language, language, info, &anchors.language, &t))
             })

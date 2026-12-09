@@ -98,7 +98,8 @@ pub fn price(
     match mine {
         Some(price) if price.free => (0., true, false),
         Some(price) if mine_first || record.cost <= 0. => {
-            let cost = (record.input + record.cache_write) as f64 * price.input / 1e6 + record.output as f64 * price.output / 1e6
+            let cost = (record.input + record.cache_write) as f64 * price.input / 1e6
+                + record.output as f64 * price.output / 1e6
                 + record.cache_read as f64 * price.input / 10. / 1e6;
             (cost, false, false)
         }
@@ -177,7 +178,8 @@ pub fn refresh(cx: &mut App) {
         .iter()
         .map(|session| (session.entity_id(), live_cost(session.read(cx))))
         .collect();
-    let read = cx.background_executor().spawn(async move { dove_agents::native::sessions().and_then(|sessions| sessions.usage_since(from)) });
+    let read =
+        cx.background_executor().spawn(async move { dove_agents::native::sessions().and_then(|sessions| sessions.usage_since(from)) });
     cx.spawn(async move |cx| match read.await {
         Ok(records) => cx.update(|cx| {
             let prices = prices(cx);
@@ -407,8 +409,11 @@ pub fn month_total(cx: &App) -> Option<f64> {
 /// How many models answered on `day` with no price known: their answers
 /// count as $0, so today's total and the daily limit leave them out.
 pub fn unpriced(uses: &[Use], day: NaiveDate) -> usize {
-    let models: HashSet<(&str, &str)> =
-        uses.iter().filter(|used| used.unknown && used.at.date_naive() == day).map(|used| (used.provider.as_str(), used.model.as_str())).collect();
+    let models: HashSet<(&str, &str)> = uses
+        .iter()
+        .filter(|used| used.unknown && used.at.date_naive() == day)
+        .map(|used| (used.provider.as_str(), used.model.as_str()))
+        .collect();
     models.len()
 }
 
@@ -619,9 +624,10 @@ pub fn check_tasks(cx: &mut App) {
         decide(&task.session, |decided| decided.told = true, cx);
         let session = task.session.clone();
         let open = move |window: &mut Window, cx: &mut App| crate::panes::agents_panel::open_task(session.clone(), window, cx);
-        let mut notice = Notice::new(Kind::Spending, format!("spend:task:{key}"), format!("{} reached its {} limit", task.title, usd_short(limit)))
-            .detail(if pauses(cx) { "Paused before its next step" } else { "It goes on, as Settings says" })
-            .open(open.clone());
+        let mut notice =
+            Notice::new(Kind::Spending, format!("spend:task:{key}"), format!("{} reached its {} limit", task.title, usd_short(limit)))
+                .detail(if pauses(cx) { "Paused before its next step" } else { "It goes on, as Settings says" })
+                .open(open.clone());
         if pauses(cx) {
             let session = task.session.clone();
             notice = notice.primary("Let it go on", move |_, cx| crate::tasks::budget::go_on(&session, cx)).action("Open", open);
@@ -706,7 +712,12 @@ mod tests {
 
     #[test]
     fn days_weeks_and_months_add_up() {
-        let uses = [used(2, "a", None, "opus", 1.), used(9, "b", None, "opus", 2.), used(10, "b", None, "opus", 0.5), used(10, "c", None, "opus", 0.25)];
+        let uses = [
+            used(2, "a", None, "opus", 1.),
+            used(9, "b", None, "opus", 2.),
+            used(10, "b", None, "opus", 0.5),
+            used(10, "c", None, "opus", 0.25),
+        ];
         let today = NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
         let days = days(&uses, today, 30);
         assert_eq!(days.len(), 30);
@@ -723,7 +734,8 @@ mod tests {
 
     #[test]
     fn where_it_went_groups_by_model_flow_and_project() {
-        let uses = [used(3, "a", None, "opus", 1.), used(4, "b", Some("Reverse a function"), "sonnet", 3.), used(5, "c", None, "opus", 1.5)];
+        let uses =
+            [used(3, "a", None, "opus", 1.), used(4, "b", Some("Reverse a function"), "sonnet", 3.), used(5, "c", None, "opus", 1.5)];
         let today = NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
         let models = breakdown(&uses, today, By::Models);
         assert_eq!(models.iter().map(|line| (line.name.as_str(), line.cost)).collect::<Vec<_>>(), [("sonnet", 3.), ("opus", 2.5)]);
@@ -736,7 +748,12 @@ mod tests {
 
     #[test]
     fn todays_tasks_list_the_costliest_first() {
-        let uses = [used(10, "a", None, "opus", 0.5), used(10, "b", Some("f"), "opus", 1.1), used(10, "a", None, "opus", 0.3), used(9, "c", None, "opus", 9.)];
+        let uses = [
+            used(10, "a", None, "opus", 0.5),
+            used(10, "b", Some("f"), "opus", 1.1),
+            used(10, "a", None, "opus", 0.3),
+            used(9, "c", None, "opus", 9.),
+        ];
         let today = NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
         let tasks = tasks_today(&uses, today);
         assert_eq!(tasks.iter().map(|(task, _, flow, _)| (task.as_str(), *flow)).collect::<Vec<_>>(), [("b", true), ("a", false)]);

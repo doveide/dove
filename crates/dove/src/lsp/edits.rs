@@ -68,18 +68,9 @@ pub(super) fn merged(text: &str, edits: &[(Range<usize>, &str)]) -> Option<(Rang
     if after == text {
         return None;
     }
-    let prefix = text
-        .char_indices()
-        .zip(after.chars())
-        .find(|((_, a), b)| a != b)
-        .map_or(text.len().min(after.len()), |((at, _), _)| at);
-    let suffix: usize = text[prefix..]
-        .chars()
-        .rev()
-        .zip(after[prefix..].chars().rev())
-        .take_while(|(a, b)| a == b)
-        .map(|(a, _)| a.len_utf8())
-        .sum();
+    let prefix = text.char_indices().zip(after.chars()).find(|((_, a), b)| a != b).map_or(text.len().min(after.len()), |((at, _), _)| at);
+    let suffix: usize =
+        text[prefix..].chars().rev().zip(after[prefix..].chars().rev()).take_while(|(a, b)| a == b).map(|(a, _)| a.len_utf8()).sum();
     Some((prefix..text.len() - suffix, after[prefix..after.len() - suffix].to_owned()))
 }
 
@@ -103,11 +94,7 @@ pub(super) fn moved(text: &str, offset: usize, edits: &[(Range<usize>, &str)]) -
 }
 
 /// A server's `edits` as byte ranges in `rope`.
-pub(super) fn byte_edits<'a>(
-    rope: &Rope,
-    edits: &'a [lsp::TextEdit],
-    encoding: PositionEncoding,
-) -> Vec<(Range<usize>, &'a str)> {
+pub(super) fn byte_edits<'a>(rope: &Rope, edits: &'a [lsp::TextEdit], encoding: PositionEncoding) -> Vec<(Range<usize>, &'a str)> {
     edits
         .iter()
         .map(|edit| {
@@ -216,15 +203,8 @@ mod tests {
         let text = "fn main() {\nlet a = 1;\n      let b = 2;\n}\n";
         // As a formatter answers: several edits, each in the original text,
         // here last first and with one in the middle.
-        let edits = [
-            edit((2, 0), (2, 6), "    "),
-            edit((0, 0), (0, 0), "// formatted\n"),
-            edit((1, 0), (1, 0), "    "),
-        ];
-        assert_eq!(
-            format(text, &edits, PositionEncoding::Utf16),
-            "// formatted\nfn main() {\n    let a = 1;\n    let b = 2;\n}\n"
-        );
+        let edits = [edit((2, 0), (2, 6), "    "), edit((0, 0), (0, 0), "// formatted\n"), edit((1, 0), (1, 0), "    ")];
+        assert_eq!(format(text, &edits, PositionEncoding::Utf16), "// formatted\nfn main() {\n    let a = 1;\n    let b = 2;\n}\n");
         // The same edits in document order give the same text.
         let mut ordered = edits.to_vec();
         ordered.sort_by_key(|edit| edit.range.start);
@@ -334,10 +314,7 @@ mod tests {
         assert_eq!(rename_position(&rope, &target, PositionEncoding::Utf16), lsp::Position::new(1, 4));
 
         // A placeholder is the name, whatever the text says.
-        let prepared = lsp::PrepareRenameResponse::RangeWithPlaceholder {
-            range: range((1, 4), (1, 13)),
-            placeholder: "sum".into(),
-        };
+        let prepared = lsp::PrepareRenameResponse::RangeWithPlaceholder { range: range((1, 4), (1, 13)), placeholder: "sum".into() };
         let target = rename_target(&rope, cursor, PositionEncoding::Utf16, Some(Some(prepared))).unwrap();
         assert_eq!(target, RenameTarget { range: symbol.clone(), name: "sum".into() });
 

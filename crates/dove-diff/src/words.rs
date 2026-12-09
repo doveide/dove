@@ -131,7 +131,8 @@ pub fn emphasize(old: &str, new: &str) -> Emphasis {
             && is_word(&new[b.clone()])
         {
             let (inner_old, inner_new) = refine(&old[a.clone()], &new[b.clone()]);
-            let (inner_old, inner_new) = (a.start + inner_old.start..a.start + inner_old.end, b.start + inner_new.start..b.start + inner_new.end);
+            let (inner_old, inner_new) =
+                (a.start + inner_old.start..a.start + inner_old.end, b.start + inner_new.start..b.start + inner_new.end);
             marked += characters(old, inner_old.clone()) + characters(new, inner_new.clone());
             push(&mut old_ranges, old, inner_old);
             push(&mut new_ranges, new, inner_new);
@@ -178,7 +179,12 @@ fn push(ranges: &mut Vec<Range<usize>>, line: &str, range: Range<usize>) {
 /// The whitespace that differs between two lines whose words and punctuation
 /// are the same: the gaps before, between and after the tokens, compared one
 /// by one.
-fn whitespace_changes(old: &str, old_tokens: &[Range<usize>], new: &str, new_tokens: &[Range<usize>]) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+fn whitespace_changes(
+    old: &str,
+    old_tokens: &[Range<usize>],
+    new: &str,
+    new_tokens: &[Range<usize>],
+) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
     let gap = |line: &str, tokens: &[Range<usize>], at: usize| {
         let start = if at == 0 { 0 } else { tokens[at - 1].end };
         let end = tokens.get(at).map_or(line.len(), |token| token.start);
@@ -331,10 +337,8 @@ mod tests {
 
     #[test]
     fn the_same_holds_inside_indented_lines() {
-        let (_, old, new) = marked(
-            "    const style = getTokenStyleObject(token);",
-            "        const style = token.htmlStyle ?? getTokenStyleObject(token);",
-        );
+        let (_, old, new) =
+            marked("    const style = getTokenStyleObject(token);", "        const style = token.htmlStyle ?? getTokenStyleObject(token);");
         assert_eq!((old, new), (vec![], vec!["token.htmlStyle ??"]));
     }
 

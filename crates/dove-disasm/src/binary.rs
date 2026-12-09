@@ -134,8 +134,7 @@ impl Binary {
     /// llvm-cxxfilt to demangle symbol names when it is installed.
     pub fn open(path: &Path) -> Result<Binary, String> {
         let data = std::fs::read(path).map_err(|err| format!("Could not read {}: {err}", path.display()))?;
-        let file = object::File::parse(&*data)
-            .map_err(|err| format!("{} is not a native binary: {err}", path.display()))?;
+        let file = object::File::parse(&*data).map_err(|err| format!("{} is not a native binary: {err}", path.display()))?;
         let arch = arch_of(file.architecture());
         let format = match file.format() {
             object::BinaryFormat::Pe => Format::Pe,
@@ -153,9 +152,7 @@ impl Binary {
             Ok(Some(info)) => find_pdb(path, &String::from_utf8_lossy(info.path())),
             _ => None,
         };
-        let has_dwarf = file
-            .section_by_name(".debug_line")
-            .is_some_and(|section| section.size() > 0);
+        let has_dwarf = file.section_by_name(".debug_line").is_some_and(|section| section.size() > 0);
         let debug = if has_dwarf {
             DebugInfo::Dwarf(path.to_path_buf())
         } else if let Some(pdb) = pdb {
@@ -268,12 +265,7 @@ fn symbol_functions(file: &object::File) -> Vec<Function> {
             return None;
         }
         let name = symbol.name().ok().filter(|name| !name.is_empty())?;
-        Some(Function {
-            name: name.to_owned(),
-            symbol: Some(name.to_owned()),
-            addr: symbol.address(),
-            size: symbol.size(),
-        })
+        Some(Function { name: name.to_owned(), symbol: Some(name.to_owned()), addr: symbol.address(), size: symbol.size() })
     };
     let mut functions: Vec<Function> = file.symbols().filter_map(function_of).collect();
     if functions.is_empty() {
@@ -284,12 +276,7 @@ fn symbol_functions(file: &object::File) -> Vec<Function> {
     {
         for export in exports {
             let name = String::from_utf8_lossy(export.name()).into_owned();
-            functions.push(Function {
-                name: name.clone(),
-                symbol: Some(name),
-                addr: export.address(),
-                size: 0,
-            });
+            functions.push(Function { name: name.clone(), symbol: Some(name), addr: export.address(), size: 0 });
         }
     }
     functions
@@ -311,10 +298,7 @@ fn finish_functions(functions: &mut Vec<Function>, sections: &[Range<u64>]) {
     let starts: Vec<u64> = functions.iter().map(|function| function.addr).collect();
     for (ix, function) in functions.iter_mut().enumerate() {
         let next = starts.get(ix + 1).copied();
-        let section_end = sections
-            .iter()
-            .find(|section| section.contains(&function.addr))
-            .map(|section| section.end);
+        let section_end = sections.iter().find(|section| section.contains(&function.addr)).map(|section| section.end);
         let limit = match (next, section_end) {
             (Some(next), Some(end)) => next.min(end),
             (Some(next), None) => next,
@@ -330,11 +314,7 @@ fn finish_functions(functions: &mut Vec<Function>, sections: &[Range<u64>]) {
 /// Add the PDB's procedures: their names (already readable) replace the
 /// symbol table's at the same address, keeping the mangled symbol.
 fn merge_functions(functions: &mut Vec<Function>, procedures: Vec<Function>) {
-    let mut by_addr: HashMap<u64, usize> = functions
-        .iter()
-        .enumerate()
-        .map(|(ix, function)| (function.addr, ix))
-        .collect();
+    let mut by_addr: HashMap<u64, usize> = functions.iter().enumerate().map(|(ix, function)| (function.addr, ix)).collect();
     for procedure in procedures {
         match by_addr.get(&procedure.addr) {
             Some(&ix) => {
@@ -398,10 +378,7 @@ fn find_pdb(binary: &Path, named: &str) -> Option<PathBuf> {
     if named.is_file() {
         return Some(named);
     }
-    let file_name = named
-        .file_name()
-        .map(PathBuf::from)
-        .or_else(|| Some(PathBuf::from(binary.file_stem()?).with_extension("pdb")))?;
+    let file_name = named.file_name().map(PathBuf::from).or_else(|| Some(PathBuf::from(binary.file_stem()?).with_extension("pdb")))?;
     let beside = binary.parent()?.join(file_name);
     beside.is_file().then_some(beside)
 }
@@ -461,11 +438,7 @@ type Sections<'data> = gimli::DwarfSections<Cow<'data, [u8]>>;
 fn dwarf_lines(path: &Path, query: LineQuery) -> Result<LineMap, String> {
     let data = std::fs::read(path).map_err(|err| err.to_string())?;
     let file = object::File::parse(&*data).map_err(|err| err.to_string())?;
-    let endian = if file.is_little_endian() {
-        gimli::RunTimeEndian::Little
-    } else {
-        gimli::RunTimeEndian::Big
-    };
+    let endian = if file.is_little_endian() { gimli::RunTimeEndian::Little } else { gimli::RunTimeEndian::Big };
     let sections: Sections = gimli::DwarfSections::load(|id| -> Result<Cow<[u8]>, gimli::Error> {
         Ok(match file.section_by_name(id.name()) {
             Some(section) => section.uncompressed_data().unwrap_or(Cow::Borrowed(&[][..])),
@@ -494,9 +467,10 @@ fn dwarf_lines(path: &Path, query: LineQuery) -> Result<LineMap, String> {
         if let LineQuery::File(wanted) = &query {
             // Skip programs that don't name the file at all.
             let header = program.header();
-            let mentions = header.file_names().iter().any(|entry| {
-                file_entry_path(&dwarf, &unit, header, entry).is_some_and(|path| same_file(&normalize(&path), wanted))
-            });
+            let mentions = header
+                .file_names()
+                .iter()
+                .any(|entry| file_entry_path(&dwarf, &unit, header, entry).is_some_and(|path| same_file(&normalize(&path), wanted)));
             if !mentions {
                 continue;
             }
@@ -508,7 +482,10 @@ fn dwarf_lines(path: &Path, query: LineQuery) -> Result<LineMap, String> {
             let addr = row.address();
             if row.end_sequence() {
                 if let LineQuery::Range(range) = &query {
-                    if !pushed_start && addr > range.start && let Some((file, line)) = before {
+                    if !pushed_start
+                        && addr > range.start
+                        && let Some((file, line)) = before
+                    {
                         map.rows.push((range.start, file, line));
                     }
                     if range.contains(&addr) {
@@ -523,13 +500,9 @@ fn dwarf_lines(path: &Path, query: LineQuery) -> Result<LineMap, String> {
             let file = match file_ids.get(&index) {
                 Some(id) => *id,
                 None => {
-                    let path = header
-                        .file(index)
-                        .and_then(|entry| file_entry_path(&dwarf, &unit, header, entry));
+                    let path = header.file(index).and_then(|entry| file_entry_path(&dwarf, &unit, header, entry));
                     let id = match (path, &query) {
-                        (Some(path), LineQuery::File(wanted)) => {
-                            same_file(&normalize(&path), wanted).then(|| map.file_index(path))
-                        }
+                        (Some(path), LineQuery::File(wanted)) => same_file(&normalize(&path), wanted).then(|| map.file_index(path)),
                         (Some(path), LineQuery::Range(_)) => Some(map.file_index(path)),
                         (None, _) => None,
                     };
@@ -545,7 +518,9 @@ fn dwarf_lines(path: &Path, query: LineQuery) -> Result<LineMap, String> {
                         before = Some(entry);
                     } else if addr < range.end {
                         if !pushed_start {
-                            if addr > range.start && let Some((file, line)) = before {
+                            if addr > range.start
+                                && let Some((file, line)) = before
+                            {
                                 map.rows.push((range.start, file, line));
                             }
                             pushed_start = true;
@@ -655,12 +630,7 @@ fn pdb_procedures(path: &Path, image_base: u64) -> Result<Vec<Function>, String>
                 let addr = image_base + u64::from(rva.0);
                 if !procedures.iter().any(|procedure| procedure.addr == addr) {
                     let mangled = public.name.to_string().into_owned();
-                    procedures.push(Function {
-                        name: mangled.clone(),
-                        symbol: Some(mangled),
-                        addr,
-                        size: 0,
-                    });
+                    procedures.push(Function { name: mangled.clone(), symbol: Some(mangled), addr, size: 0 });
                 }
             }
         }
@@ -761,10 +731,7 @@ mod tests {
 
     #[test]
     fn line_lookup_takes_the_row_at_or_before() {
-        let map = LineMap::from_rows(
-            vec![PathBuf::from("/src/a.c")],
-            vec![(0x10, 0, 3), (0x18, 0, 4), (0x20, u32::MAX, 0), (0x30, 0, 9)],
-        );
+        let map = LineMap::from_rows(vec![PathBuf::from("/src/a.c")], vec![(0x10, 0, 3), (0x18, 0, 4), (0x20, u32::MAX, 0), (0x30, 0, 9)]);
         assert_eq!(map.at(0x0f), None);
         assert_eq!(map.at(0x10), Some((0, 3)));
         assert_eq!(map.at(0x1f), Some((0, 4)));
@@ -776,10 +743,7 @@ mod tests {
     fn picks_the_tightest_function_around_a_line() {
         // Function 0 spans lines 1..=40 (it inlines from far away), function
         // 1 spans 10..=15.
-        let map = LineMap::from_rows(
-            vec![PathBuf::from("/src/a.c")],
-            vec![(0x100, 0, 1), (0x110, 0, 40), (0x200, 0, 10), (0x210, 0, 15)],
-        );
+        let map = LineMap::from_rows(vec![PathBuf::from("/src/a.c")], vec![(0x100, 0, 1), (0x110, 0, 40), (0x200, 0, 10), (0x210, 0, 15)]);
         let function_at = |addr: u64| Some(if addr < 0x200 { 0 } else { 1 });
         assert_eq!(pick_function(&map, function_at, 12), Some(1));
         assert_eq!(pick_function(&map, function_at, 30), Some(0));

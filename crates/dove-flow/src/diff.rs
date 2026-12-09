@@ -130,7 +130,7 @@ pub fn model_label(selector: &str) -> String {
             Some(last) if numeric && last.chars().last().is_some_and(|c| c.is_ascii_digit()) => {
                 last.push('.');
                 last.push_str(part);
-            },
+            }
             _ => words.push(word(part)),
         }
     }
@@ -145,7 +145,7 @@ fn word(part: &str) -> String {
         _ => {
             let mut chars = part.chars();
             chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
-        },
+        }
     }
 }
 
@@ -182,7 +182,8 @@ pub fn node_title(node: &Node) -> String {
 /// A node kind's own name ("On task", "Ask me"), from its tag, so kinds
 /// added later still read.
 fn kind_title(kind: &NodeKind) -> String {
-    let tag = serde_json::to_value(kind).ok().and_then(|value| value.get("kind").and_then(Json::as_str).map(str::to_owned)).unwrap_or_default();
+    let tag =
+        serde_json::to_value(kind).ok().and_then(|value| value.get("kind").and_then(Json::as_str).map(str::to_owned)).unwrap_or_default();
     match tag.as_str() {
         "onPrompt" => "On task".into(),
         "onPrComment" => "On PR comment".into(),
@@ -276,21 +277,25 @@ pub fn diff(old: &Flow, new: &Flow, model_name: &dyn Fn(&str) -> String) -> Flow
             None => {
                 out.nodes.insert(node.id.clone(), Mark::Added);
                 added.push(Change::new(Mark::Added, format!("Added {}", node_title(node)), what_it_does(node)));
-            },
+            }
             Some(before) => {
                 let lines = node_changes(before, node, model_name);
                 if !lines.is_empty() {
                     out.nodes.insert(node.id.clone(), Mark::Changed);
                     changed.extend(lines);
                 }
-            },
+            }
         }
     }
     for node in &old.graph.nodes {
         if !new_nodes.contains_key(&node.id) {
             out.nodes.insert(node.id.clone(), Mark::Removed);
             let does = what_it_does(node);
-            removed.push(Change::new(Mark::Removed, format!("Removed {}", node_title(node)), if does.is_empty() { does } else { format!("it {does}") }));
+            removed.push(Change::new(
+                Mark::Removed,
+                format!("Removed {}", node_title(node)),
+                if does.is_empty() { does } else { format!("it {does}") },
+            ));
         }
     }
 
@@ -315,7 +320,7 @@ pub fn diff(old: &Flow, new: &Flow, model_name: &dyn Fn(&str) -> String) -> Flow
             None => {
                 wires.insert(key.clone(), Mark::Added);
                 wire_added.push(wire_change(Mark::Added, wire, &from, &to, &carried_in(&new_nodes, wire)));
-            },
+            }
             Some(before) if wire_json(before) != wire_json(wire) => {
                 wires.insert(key.clone(), Mark::Changed);
                 let mut line = wire_change(Mark::Changed, wire, &from, &to, &carried_in(&new_nodes, wire));
@@ -326,8 +331,8 @@ pub fn diff(old: &Flow, new: &Flow, model_name: &dyn Fn(&str) -> String) -> Flow
                     _ => line.detail,
                 };
                 wire_changed.push(line);
-            },
-            Some(_) => {},
+            }
+            Some(_) => {}
         }
     }
     for (key, wire) in &old_wires {
@@ -397,7 +402,11 @@ fn port_words(port: &str) -> String {
 /// What a wire from `node`'s `port` carries: an agent's result by the name
 /// it returns ("explanation"), else the port in words.
 fn carried(node: Option<&Node>, port: &str) -> String {
-    let returns = node.and_then(|node| node.kind.agent()).and_then(|agent| agent.returns.as_ref()).map(|returns| returns.name.trim()).filter(|name| !name.is_empty());
+    let returns = node
+        .and_then(|node| node.kind.agent())
+        .and_then(|agent| agent.returns.as_ref())
+        .map(|returns| returns.name.trim())
+        .filter(|name| !name.is_empty());
     match returns {
         Some(name) if port == "result" => name.to_owned(),
         _ => port_words(port),
@@ -445,15 +454,20 @@ fn node_changes(old: &Node, new: &Node, model_name: &dyn Fn(&str) -> String) -> 
     match (&old.kind, &new.kind) {
         (NodeKind::Agent(a) | NodeKind::TeamLead(a), NodeKind::Agent(b) | NodeKind::TeamLead(b)) => {
             out.extend(agent_changes(&node_title(old), &name, a, b, model_name));
-        },
+        }
         (NodeKind::RunCommand { command: a, .. }, NodeKind::RunCommand { command: b, .. }) if a != b => {
             out.push(changed(format!("{name} runs {b}"), format!("was {a}")));
-        },
+        }
         (NodeKind::RunTests { filter: a, .. }, NodeKind::RunTests { filter: b, .. }) if a != b => {
-            let says = |filter: &Option<String>| filter.as_deref().map_or_else(|| "every test".to_owned(), |filter| format!("tests matching {filter}"));
+            let says = |filter: &Option<String>| {
+                filter.as_deref().map_or_else(|| "every test".to_owned(), |filter| format!("tests matching {filter}"))
+            };
             out.push(changed(format!("{name} runs {}", says(b)), format!("was {}", says(a))));
-        },
-        (NodeKind::Branch { condition: Condition::Judge { question: qa, model: ma } }, NodeKind::Branch { condition: Condition::Judge { question: qb, model: mb } }) => {
+        }
+        (
+            NodeKind::Branch { condition: Condition::Judge { question: qa, model: ma } },
+            NodeKind::Branch { condition: Condition::Judge { question: qb, model: mb } },
+        ) => {
             if qa != qb {
                 out.push(changed(format!("{name} asks “{qb}”"), format!("was “{qa}”")));
             }
@@ -462,11 +476,11 @@ fn node_changes(old: &Node, new: &Node, model_name: &dyn Fn(&str) -> String) -> 
                 let says = |model: &str| model_name(if model.trim().is_empty() { "@runner" } else { model });
                 out.push(changed(format!("{name} uses {}", says(mb)), format!("was {}", says(ma))));
             }
-        },
+        }
         (NodeKind::AskMeFirst { question: a, .. }, NodeKind::AskMeFirst { question: b, .. }) if a != b => {
             out.push(changed(format!("{name} asks “{b}”"), format!("was “{a}”")));
-        },
-        _ => {},
+        }
+        _ => {}
     }
     // Anything else (a title, a field a later kind adds) still shows.
     if out.is_empty() {

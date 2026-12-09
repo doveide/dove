@@ -20,8 +20,7 @@ use std::{
 };
 
 pub use backend::{
-    EditCapture, FileDiagnostics, FileReport, Language, LspBackend, OpenDoc, Published, Pushed, Ready, Server, install, installed,
-    root_for,
+    EditCapture, FileDiagnostics, FileReport, Language, LspBackend, OpenDoc, Published, Pushed, Ready, Server, install, installed, root_for,
 };
 use dove_agent_model::{CardDiagnostic, Diff, LspCard, Place, Reference, RenamedFile, Severity, ToolCard};
 use dove_llm::{Json, ToolSpec};
@@ -272,10 +271,7 @@ impl<'a> Call<'a> {
             match get()? {
                 Ready::Ready(value) => return Ok(value),
                 Ready::Starting(status) if self.expired() => {
-                    return Err(format!(
-                        "{status} (waited {}s). Try again in a moment, or pass a longer `timeout`.",
-                        self.timeout
-                    ));
+                    return Err(format!("{status} (waited {}s). Try again in a moment, or pass a longer `timeout`.", self.timeout));
                 }
                 Ready::Starting(_) => self.sleep(POLL)?,
             }
@@ -359,15 +355,17 @@ impl<'a> Call<'a> {
 
     /// The file of a location and its 0-based `line`, trimmed (`None` when
     /// the file can't be read); files are read once per call.
-    fn line_text(files: &mut HashMap<PathBuf, Option<String>>, doc: &OpenDoc, uri: &lsp::Uri, line: u32) -> Option<(PathBuf, Option<String>)> {
+    fn line_text(
+        files: &mut HashMap<PathBuf, Option<String>>,
+        doc: &OpenDoc,
+        uri: &lsp::Uri,
+        line: u32,
+    ) -> Option<(PathBuf, Option<String>)> {
         let path = uri_to_path(uri)?;
         let text = if same_path(&path, &doc.path) {
             Some(doc.text.as_str())
         } else {
-            files
-                .entry(path.clone())
-                .or_insert_with(|| std::fs::read_to_string(&path).ok())
-                .as_deref()
+            files.entry(path.clone()).or_insert_with(|| std::fs::read_to_string(&path).ok()).as_deref()
         };
         let line = text.map(|text| line_of(text, line as usize).trim().to_owned());
         Some((path, line))
@@ -496,7 +494,9 @@ impl<'a> Call<'a> {
                 let text = text::hover_text(&hover.contents, HOVER_MAX);
                 Ok(if text.is_empty() { format!("{} has nothing to say about `{name}`.", doc.server.name) } else { text })
             }
-            None => Ok(format!("{} has nothing to say about `{name}` at {}:{}.", doc.server.name, self.display(&doc.path), located.line + 1)),
+            None => {
+                Ok(format!("{} has nothing to say about `{name}` at {}:{}.", doc.server.name, self.display(&doc.path), located.line + 1))
+            }
         }
     }
 
@@ -578,7 +578,10 @@ impl<'a> Call<'a> {
     }
 
     fn workspace_symbols(&mut self, args: &Json) -> Result<String, String> {
-        let query = util::str_arg(args, "query").map(str::trim).filter(|query| !query.is_empty()).ok_or("`query` is required for workspace_symbols.")?;
+        let query = util::str_arg(args, "query")
+            .map(str::trim)
+            .filter(|query| !query.is_empty())
+            .ok_or("`query` is required for workspace_symbols.")?;
         let server = self.project_server(Some(args).filter(|args| util::str_arg(args, "path").is_some()))?;
         // rust-analyzer looks for types only unless the query ends in `#`.
         let sent = if server.name.contains("rust-analyzer") && !query.contains('#') { format!("{query}#") } else { query.to_owned() };
@@ -617,7 +620,8 @@ impl<'a> Call<'a> {
             let place = at
                 .and_then(|(uri, line)| uri_to_path(&uri).map(|path| format!("{}:{}", self.display(&path), line + 1)))
                 .unwrap_or_default();
-            let container = container.filter(|container| !container.is_empty()).map(|container| format!(" (in {container})")).unwrap_or_default();
+            let container =
+                container.filter(|container| !container.is_empty()).map(|container| format!(" (in {container})")).unwrap_or_default();
             let _ = writeln!(out, "{kind} {name}{container} — {place}");
         }
         Ok(out.trim_end().to_owned())
@@ -670,7 +674,13 @@ impl<'a> Call<'a> {
             format!("{shown}: {} ({}).", if checks { "no problems" } else { "nothing reported" }, doc.server.name)
         } else {
             sort_rows(&mut rows);
-            format!("{shown}: {} ({}){}:\n{}", counts(&rows), doc.server.name, cut_note(rows.len().min(self.limit), rows.len()), render_rows(&rows, self.limit))
+            format!(
+                "{shown}: {} ({}){}:\n{}",
+                counts(&rows),
+                doc.server.name,
+                cut_note(rows.len().min(self.limit), rows.len()),
+                render_rows(&rows, self.limit)
+            )
         };
         // A build that stopped early (a dependency that doesn't compile)
         // checks nothing here: say where its errors are.
@@ -743,7 +753,11 @@ impl<'a> Call<'a> {
             names
         };
         let mut out = if rows.is_empty() {
-            format!("{} in the workspace ({}).", if server.client.trouble().is_none() { "No problems" } else { "Nothing reported" }, server.name)
+            format!(
+                "{} in the workspace ({}).",
+                if server.client.trouble().is_none() { "No problems" } else { "Nothing reported" },
+                server.name
+            )
         } else {
             sort_rows(&mut rows);
             format!(
@@ -782,11 +796,8 @@ impl<'a> Call<'a> {
             edits: applied.edits as u32,
             files: applied.files.clone(),
         });
-        let head = format!(
-            "Renamed `{name}` to `{new_name}`: {} in {}.",
-            plural("edit", applied.edits),
-            plural("file", applied.diffs.len())
-        );
+        let head =
+            format!("Renamed `{name}` to `{new_name}`: {} in {}.", plural("edit", applied.edits), plural("file", applied.diffs.len()));
         Ok(applied.output(head))
     }
 
@@ -846,7 +857,8 @@ impl<'a> Call<'a> {
             Ok(number) => number.checked_sub(1).and_then(|ix| actions.get(ix)),
             Err(_) => {
                 let wanted = apply.to_lowercase();
-                let matching: Vec<&lsp::CodeAction> = actions.iter().filter(|action| action.title.to_lowercase().contains(&wanted)).collect();
+                let matching: Vec<&lsp::CodeAction> =
+                    actions.iter().filter(|action| action.title.to_lowercase().contains(&wanted)).collect();
                 if matching.len() > 1 {
                     return Err(format!("`{apply}` matches {} actions; pass the number.", matching.len()));
                 }
@@ -854,10 +866,7 @@ impl<'a> Call<'a> {
             }
         };
         let Some(action) = picked.cloned() else {
-            return Err(format!(
-                "No code action `{apply}` at {at}; there are {}. List them by calling without `apply`.",
-                actions.len()
-            ));
+            return Err(format!("No code action `{apply}` at {at}; there are {}. List them by calling without `apply`.", actions.len()));
         };
         // An action sent without its edit gets it from `codeAction/resolve`.
         let action = if action.edit.is_none() && server.info.resolves_code_actions() {
@@ -1081,12 +1090,7 @@ impl Applied {
         let mut output = util::ok(body);
         let locations = self.diffs.iter().map(|diff| diff.path.clone()).collect();
         let mut diffs = self.diffs.into_iter();
-        output.details = ToolDetails {
-            diff: diffs.next(),
-            more_diffs: diffs.collect(),
-            locations,
-            ..ToolDetails::default()
-        };
+        output.details = ToolDetails { diff: diffs.next(), more_diffs: diffs.collect(), locations, ..ToolDetails::default() };
         output
     }
 }
@@ -1119,7 +1123,8 @@ pub(crate) fn workspace_root(cwd: &Path, path: &Path) -> PathBuf {
     if path.starts_with(cwd) {
         return cwd.to_path_buf();
     }
-    const MARKERS: [&str; 7] = [".git", "Cargo.toml", "go.mod", "package.json", "pyproject.toml", "compile_commands.json", "CMakeLists.txt"];
+    const MARKERS: [&str; 7] =
+        [".git", "Cargo.toml", "go.mod", "package.json", "pyproject.toml", "compile_commands.json", "CMakeLists.txt"];
     path.ancestors()
         .skip(1)
         .find(|dir| MARKERS.iter().any(|marker| dir.join(marker).exists()))

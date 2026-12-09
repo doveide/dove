@@ -83,12 +83,8 @@ pub fn installs(cx: &mut App) -> Entity<Installs> {
     if let Some(global) = cx.try_global::<InstallsGlobal>() {
         return global.0.clone();
     }
-    let dont_ask = Settings::load()
-        .language_servers
-        .into_iter()
-        .filter(|(_, settings)| settings.dont_ask)
-        .map(|(language, _)| language)
-        .collect();
+    let dont_ask =
+        Settings::load().language_servers.into_iter().filter(|(_, settings)| settings.dont_ask).map(|(language, _)| language).collect();
     let installs = cx.new(|_| Installs { jobs: HashMap::new(), dismissed: HashSet::new(), dont_ask });
     cx.set_global(InstallsGlobal(installs.clone()));
     installs
@@ -156,7 +152,8 @@ impl Installs {
         self.run(folder.clone(), verb, cx, move |progress, cancel| {
             let which = dove_os::paths::find_program;
             let machine = Machine::current(&which);
-            let plan = install::plan(registry(), server, &machine).map_err(|blocked| format!("{} can't be installed: {blocked}", server.id))?;
+            let plan =
+                install::plan(registry(), server, &machine).map_err(|blocked| format!("{} can't be installed: {blocked}", server.id))?;
             install::execute(&plan, server, &Http, progress, cancel).map_err(|err| format!("{err:#}"))?;
             install::prune(&plan.servers, &plan.name, &plan.version);
             Ok(plan.servers.join(&plan.name))
@@ -290,12 +287,7 @@ impl Installs {
         });
         self.jobs.insert(
             folder,
-            Job::Running {
-                verb,
-                progress: Progress { message: "starting…".to_owned(), fraction: None },
-                cancel,
-                _task: task,
-            },
+            Job::Running { verb, progress: Progress { message: "starting…".to_owned(), fraction: None }, cancel, _task: task },
         );
         cx.notify();
     }
@@ -366,7 +358,9 @@ pub fn survey() -> (Vec<LanguageRow>, NodeRow) {
                 Some((server, found, version))
             });
             let update = found.as_ref().and_then(|(server, found, version)| match &found.origin {
-                locate::Origin::Managed { .. } => server.pinned_version().filter(|pinned| Some(*pinned) != version.as_deref()).map(str::to_owned),
+                locate::Origin::Managed { .. } => {
+                    server.pinned_version().filter(|pinned| Some(*pinned) != version.as_deref()).map(str::to_owned)
+                }
                 _ => None,
             });
             let offer = super::offer(language, &machine);

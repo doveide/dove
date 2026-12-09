@@ -45,7 +45,10 @@ impl Kind for Mcp {
     }
 
     fn claims(&self, call: &ToolCall) -> bool {
-        call.title.starts_with("mcp__") || matches!(call.card, Some(ToolCard::Mcp(_))) || tool_is(call, "mcp_search") || tool_is(call, "mcp_describe")
+        call.title.starts_with("mcp__")
+            || matches!(call.card, Some(ToolCard::Mcp(_)))
+            || tool_is(call, "mcp_search")
+            || tool_is(call, "mcp_describe")
     }
 
     fn step(&self, call: &ToolCall, mut step: Step) -> Step {
@@ -159,11 +162,15 @@ fn what(call: &ToolCall) -> What {
             let name = if head.starts_with("mcp__") { head.to_string() } else { mcp_tool_name(server, mcp_name) };
             return What::Call { server: server.clone(), mcp_name: mcp_name.clone(), name };
         }
-        Some(ToolCard::Mcp(McpCard::Search { query, .. })) => return What::Search { query: Some(query.clone()).filter(|query| !query.is_empty()) },
+        Some(ToolCard::Mcp(McpCard::Search { query, .. })) => {
+            return What::Search { query: Some(query.clone()).filter(|query| !query.is_empty()) };
+        }
         _ => {}
     }
     if tool_is(call, "mcp_search") {
-        return What::Search { query: call.title.split_once(": ").map(|(_, query)| query.trim().to_string()).filter(|query| !query.is_empty()) };
+        return What::Search {
+            query: call.title.split_once(": ").map(|(_, query)| query.trim().to_string()).filter(|query| !query.is_empty()),
+        };
     }
     if tool_is(call, "mcp_describe") {
         return What::Describe;
@@ -261,7 +268,16 @@ fn call_view(call: &ToolCall, step: &Step, name: &str, body: &Body) -> AnyElemen
                 .w_full()
                 .items_start()
                 .gap(px(8.))
-                .child(div().flex_none().w(px(52.)).truncate().text_size(px(11.)).line_height(px(16.)).text_color(t.text_muted).child(SharedString::from(argument.name.clone())))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(52.))
+                        .truncate()
+                        .text_size(px(11.))
+                        .line_height(px(16.))
+                        .text_color(t.text_muted)
+                        .child(SharedString::from(argument.name.clone())),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -275,7 +291,14 @@ fn call_view(call: &ToolCall, step: &Step, name: &str, body: &Body) -> AnyElemen
         }))
         .children(back.map(|line| result_line(line, failed, t)))
         .when(signs_in, |this| this.child(settings_link(body.at.id("mcp-settings"), t)))
-        .child(div().font_family(t.mono_font.clone()).text_size(px(10.5)).line_height(px(14.)).text_color(t.text_faint).child(SharedString::from(name.to_string())))
+        .child(
+            div()
+                .font_family(t.mono_font.clone())
+                .text_size(px(10.5))
+                .line_height(px(14.))
+                .text_color(t.text_faint)
+                .child(SharedString::from(name.to_string())),
+        )
         .into_any_element()
 }
 
@@ -347,7 +370,9 @@ fn hits_view(hits: &[dove_agents::McpHit], picked: Option<&str>, body: &Body) ->
                 )
                 .child(div().min_w_0().truncate().text_color(t.text_muted).child(SharedString::from(tool_words(&hit.mcp_name))))
         }))
-        .when(more > 0, |this| this.child(div().pl(px(22.)).text_size(px(11.)).text_color(t.text_muted).child(SharedString::from(format!("and {more} more")))))
+        .when(more > 0, |this| {
+            this.child(div().pl(px(22.)).text_size(px(11.)).text_color(t.text_muted).child(SharedString::from(format!("and {more} more"))))
+        })
         .into_any_element()
 }
 
@@ -376,28 +401,48 @@ mod tests {
     }
 
     fn github(tool: &str) -> McpCard {
-        McpCard::Call { server: "github".into(), mcp_name: tool.into(), arguments: vec![McpArgument { name: "repo".into(), value: "doveide/dove".into() }], signed_in: false }
+        McpCard::Call {
+            server: "github".into(),
+            mcp_name: tool.into(),
+            arguments: vec![McpArgument { name: "repo".into(), value: "doveide/dove".into() }],
+            signed_in: false,
+        }
     }
 
     #[test]
     fn a_call_reads_by_its_server_and_tool() {
         let called = call("mcp__github_create_issue", Some(github("create_issue")));
-        assert_eq!(what(&called), What::Call { server: "github".into(), mcp_name: "create_issue".into(), name: "mcp__github_create_issue".into() });
+        assert_eq!(
+            what(&called),
+            What::Call { server: "github".into(), mcp_name: "create_issue".into(), name: "mcp__github_create_issue".into() }
+        );
         // Through the gateway, read back: its title is the gateway's.
         let gateway = call("mcp_call", Some(github("create_issue")));
         assert!(Mcp.claims(&gateway));
-        assert_eq!(what(&gateway), What::Call { server: "github".into(), mcp_name: "create_issue".into(), name: "mcp__github_create_issue".into() });
+        assert_eq!(
+            what(&gateway),
+            What::Call { server: "github".into(), mcp_name: "create_issue".into(), name: "mcp__github_create_issue".into() }
+        );
         // A server whose name has two parts keeps them with its card...
-        let postgres = McpCard::Call { server: "postgres_dev".into(), mcp_name: "run_query".into(), arguments: Vec::new(), signed_in: false };
-        assert!(matches!(what(&call("mcp__postgres_dev_run_query: select 1", Some(postgres))), What::Call { server, .. } if server == "postgres_dev"));
+        let postgres =
+            McpCard::Call { server: "postgres_dev".into(), mcp_name: "run_query".into(), arguments: Vec::new(), signed_in: false };
+        assert!(
+            matches!(what(&call("mcp__postgres_dev_run_query: select 1", Some(postgres))), What::Call { server, .. } if server == "postgres_dev")
+        );
         // ...and without one, the name's first part is the best guess.
-        assert_eq!(what(&call("mcp__linear_create_issue", None)), What::Call { server: "linear".into(), mcp_name: "create_issue".into(), name: "mcp__linear_create_issue".into() });
+        assert_eq!(
+            what(&call("mcp__linear_create_issue", None)),
+            What::Call { server: "linear".into(), mcp_name: "create_issue".into(), name: "mcp__linear_create_issue".into() }
+        );
     }
 
     #[test]
     fn lookups_say_what_they_looked_for() {
         assert_eq!(what(&call("mcp_search: create issue", None)), What::Search { query: Some("create issue".into()) });
-        assert_eq!(what(&call("mcp_search", Some(McpCard::Search { query: String::new(), hits: Vec::new() }))), What::Search { query: None });
+        assert_eq!(
+            what(&call("mcp_search", Some(McpCard::Search { query: String::new(), hits: Vec::new() }))),
+            What::Search { query: None }
+        );
         assert_eq!(what(&call("mcp_describe", None)), What::Describe);
         assert!(!Mcp.claims(&call("mcp_call", None)), "a bare gateway call names nothing");
     }
@@ -418,7 +463,10 @@ mod tests {
     #[test]
     fn a_result_is_its_first_line_and_a_failure_its_reason() {
         assert_eq!(result("\n  Created #482\nhttps://github.com/x/y/issues/482", false).as_deref(), Some("Created #482"));
-        assert_eq!(result("MCP tool `create_issue` on `linear`: the server needs sign-in (Settings › MCP)", true).as_deref(), Some("The server needs sign-in (Settings › MCP)"));
+        assert_eq!(
+            result("MCP tool `create_issue` on `linear`: the server needs sign-in (Settings › MCP)", true).as_deref(),
+            Some("The server needs sign-in (Settings › MCP)")
+        );
         assert_eq!(result("  \n", false), None);
         let long = result(&"word ".repeat(100), false).unwrap();
         assert_eq!((long.chars().count(), long.ends_with('…')), (RESULT_CHARS + 1, true));
@@ -431,7 +479,11 @@ mod tests {
     fn a_folded_server_says_its_tool_or_how_many() {
         assert_eq!(fold_note(&["create_issue".into()], 3), "create issue 3 times");
         assert_eq!(fold_note(&["create_issue".into(), "add_label".into()], 3), "2 tools");
-        let calls = [call("mcp__github_create_issue", Some(github("create_issue"))), call("mcp__linear_create_issue", None), call("mcp__github_add_label", Some(github("add_label")))];
+        let calls = [
+            call("mcp__github_create_issue", Some(github("create_issue"))),
+            call("mcp__linear_create_issue", None),
+            call("mcp__github_add_label", Some(github("add_label"))),
+        ];
         let refs: Vec<&ToolCall> = calls.iter().collect();
         assert_eq!(Mcp.tally(&refs).as_deref(), Some("used GitHub and Linear"));
         assert_eq!(Mcp.tally(&[&call("mcp_search: x", None)]).as_deref(), Some("looked for a tool"));

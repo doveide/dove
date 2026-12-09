@@ -74,10 +74,7 @@ impl Tool for WebTool {
 
     fn tier(&self, args: &Json) -> ToolTier {
         let local = util::bool_arg(args, "local") == Some(true);
-        ToolTier {
-            tier: Tier::Read,
-            override_reason: local.then(|| "Fetches from this machine or the local network".to_owned()),
-        }
+        ToolTier { tier: Tier::Read, override_reason: local.then(|| "Fetches from this machine or the local network".to_owned()) }
     }
 
     fn run(&self, args: Json, cx: &ToolCx) -> ToolOutput {
@@ -127,9 +124,10 @@ fn search_card(query: &str, answer: &SearchAnswer, model: &str) -> ToolCard {
 /// The first sentence or so of a page's readable text: its first line of
 /// prose (not a heading, a list mark, a table or code), cut short.
 fn quote_of(text: &str) -> Option<String> {
-    let line = text.lines().map(str::trim).find(|line| {
-        line.len() > 20 && !line.starts_with(['#', '|', '`', '-', '*', '>', '[', '!', '{', '<']) && line.contains(' ')
-    })?;
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| line.len() > 20 && !line.starts_with(['#', '|', '`', '-', '*', '>', '[', '!', '{', '<']) && line.contains(' '))?;
     let end = line.find(". ").map_or(line.len(), |at| at + 1);
     let (quote, cut) = util::truncate_chars(&line[..end], QUOTE_CHARS);
     Some(if cut { format!("{quote}…") } else { quote.into_owned() })

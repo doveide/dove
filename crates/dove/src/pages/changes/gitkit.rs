@@ -130,18 +130,16 @@ impl Who {
 /// The small segmented filter of the sheet's panels (All / Agents /
 /// People, Mine / To review / All, Conversation / Files / Checks): 12px
 /// labels, the picked one filled.
-pub fn seg(id: impl Into<ElementId>, labels: &[SharedString], picked: usize, t: &Tokens, on_pick: impl Fn(usize, &mut Window, &mut App) + 'static) -> Stateful<Div> {
+pub fn seg(
+    id: impl Into<ElementId>,
+    labels: &[SharedString],
+    picked: usize,
+    t: &Tokens,
+    on_pick: impl Fn(usize, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
     let on_pick = Rc::new(on_pick);
-    div()
-        .id(id)
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(2.))
-        .p(px(2.))
-        .rounded(px(7.))
-        .bg(t.veil(0x0f))
-        .children(labels.iter().enumerate().map(|(ix, label)| {
+    div().id(id).flex().flex_none().items_center().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)).children(
+        labels.iter().enumerate().map(|(ix, label)| {
             let on = ix == picked;
             let on_pick = on_pick.clone();
             div()
@@ -161,7 +159,8 @@ pub fn seg(id: impl Into<ElementId>, labels: &[SharedString], picked: usize, t: 
                 .when(!on, |this| this.text_color(t.text_secondary).hover(|this| this.text_color(t.text)))
                 .on_click(move |_, window, cx| on_pick(ix, window, cx))
                 .child(label.clone())
-        }))
+        }),
+    )
 }
 
 /// How a line of code is marked in a snippet.

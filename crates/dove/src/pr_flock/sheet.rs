@@ -286,7 +286,11 @@ impl PrSheet {
 
     fn set_branch(&mut self, into: bool, branch: String, cx: &mut Context<Self>) {
         if let Some(form) = self.form.as_mut() {
-            if into { form.into = branch } else { form.from = branch }
+            if into {
+                form.into = branch
+            } else {
+                form.from = branch
+            }
             form.error = None;
             cx.notify();
         }
@@ -326,7 +330,17 @@ impl PrSheet {
                     .w_full()
                     .gap(px(9.))
                     .child(Icon::new(IconName::GitBranch).size(px(14.)).text_color(t.text_muted).flex_none())
-                    .child(div().flex_1().min_w_0().truncate().text_left().font_family(t.mono_font.clone()).text_size(px(13.)).text_color(t.text).child(SharedString::from(current)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_left()
+                            .font_family(t.mono_font.clone())
+                            .text_size(px(13.))
+                            .text_color(t.text)
+                            .child(SharedString::from(current)),
+                    )
                     .child(Icon::new(IconName::ChevronDown).size(px(13.)).text_color(t.text_muted).flex_none()),
             )
             .dropdown_menu(move |mut menu: PopupMenu, _, _| {
@@ -350,12 +364,11 @@ impl PrSheet {
         let title_focused = form.title.read(cx).focus_handle(cx).is_focused(window);
         let description_focused = form.description.read(cx).focus_handle(cx).is_focused(window);
         let field = |focused: bool| {
-            div()
-                .w_full()
-                .rounded(px(8.))
-                .bg(t.text.opacity(0.03))
-                .border_1()
-                .border_color(if focused { t.accent } else { t.border_strong })
+            div().w_full().rounded(px(8.)).bg(t.text.opacity(0.03)).border_1().border_color(if focused {
+                t.accent
+            } else {
+                t.border_strong
+            })
         };
         let draft = form.draft;
         let knob_travel = TOGGLE_W - KNOB - 4.;
@@ -434,9 +447,10 @@ impl PrSheet {
                 }
                 for login in &suggestions {
                     let (weak, login) = (weak.clone(), login.clone());
-                    menu = menu.item(PopupMenuItem::new(login.clone()).checked(chosen_logins.contains(&login)).on_click(move |_, _, cx| {
-                        let _ = weak.update(cx, |this, cx| this.toggle_reviewer(login.clone(), cx));
-                    }));
+                    menu =
+                        menu.item(PopupMenuItem::new(login.clone()).checked(chosen_logins.contains(&login)).on_click(move |_, _, cx| {
+                            let _ = weak.update(cx, |this, cx| this.toggle_reviewer(login.clone(), cx));
+                        }));
                 }
                 menu
             });
@@ -471,19 +485,14 @@ impl PrSheet {
 
         let description = v_flex()
             .gap(px(8.))
-            .child(
-                h_flex()
-                    .gap(px(14.))
-                    .child(Self::label("Description", t))
-                    .when(form.by_flock, |this| {
-                        this.child(
-                            h_flex()
-                                .gap(px(6.))
-                                .child(Icon::new(IconName::Sparkles).size(px(12.)).text_color(t.purple))
-                                .child(div().text_size(px(12.5)).text_color(t.text_muted).child("Written from the task's run")),
-                        )
-                    }),
-            )
+            .child(h_flex().gap(px(14.)).child(Self::label("Description", t)).when(form.by_flock, |this| {
+                this.child(
+                    h_flex()
+                        .gap(px(6.))
+                        .child(Icon::new(IconName::Sparkles).size(px(12.)).text_color(t.purple))
+                        .child(div().text_size(px(12.5)).text_color(t.text_muted).child("Written from the task's run")),
+                )
+            }))
             .child(
                 field(description_focused)
                     .px(px(8.))
@@ -560,16 +569,8 @@ impl PrSheet {
                     .hover(move |this| this.bg(primary_hover))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.submit(window, cx)))
             });
-        let footer = h_flex()
-            .w_full()
-            .h(px(64.))
-            .px(px(PAD))
-            .gap(px(12.))
-            .border_t_1()
-            .border_color(t.border)
-            .child(note)
-            .child(cancel)
-            .child(open);
+        let footer =
+            h_flex().w_full().h(px(64.)).px(px(PAD)).gap(px(12.)).border_t_1().border_color(t.border).child(note).child(cancel).child(open);
 
         v_flex().w_full().child(header).child(body).child(footer).into_any_element()
     }
@@ -632,7 +633,9 @@ impl Render for PrSheet {
                 }
             }))
             .child(div().id("pr-sheet-scrim").absolute().inset_0().bg(t.scrim).when(open, |scrim| {
-                scrim.occlude().on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, window, cx| this.dismiss(window, cx)))
+                scrim
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, window, cx| this.dismiss(window, cx)))
             }))
             .child(div().absolute().inset_0().flex().items_center().justify_center().child(sheet));
         match (open, fade_in.is_zero(), fade_out.is_zero()) {

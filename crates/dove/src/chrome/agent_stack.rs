@@ -127,13 +127,7 @@ impl AgentStack {
             }
             AgentStoreEvent::Activity(id) => {
                 this.pulse_generation += 1;
-                this.pulses.insert(
-                    *id,
-                    Pulse {
-                        generation: this.pulse_generation,
-                        at: Instant::now(),
-                    },
-                );
+                this.pulses.insert(*id, Pulse { generation: this.pulse_generation, at: Instant::now() });
                 cx.notify();
             }
             AgentStoreEvent::ChatDeleted => {}
@@ -161,12 +155,9 @@ impl AgentStack {
 
     fn observe_sessions(&mut self, cx: &mut Context<Self>) {
         let sessions: Vec<Entity<AgentSession>> = self.store.read(cx).sessions().to_vec();
-        self.observed
-            .retain(|id, _| sessions.iter().any(|session| session.entity_id() == *id));
+        self.observed.retain(|id, _| sessions.iter().any(|session| session.entity_id() == *id));
         for session in sessions {
-            self.observed
-                .entry(session.entity_id())
-                .or_insert_with(|| cx.observe(&session, |_, _, cx| cx.notify()));
+            self.observed.entry(session.entity_id()).or_insert_with(|| cx.observe(&session, |_, _, cx| cx.notify()));
         }
     }
 
@@ -183,41 +174,20 @@ impl AgentStack {
     }
 
     fn render_plus(&self, visible: bool, tick: Duration, now: Instant, t: &Tokens) -> AnyElement {
-        let count = if visible {
-            self.overflow
-        } else {
-            self.plus_hidden.map_or(self.overflow, |(_, count)| count)
-        };
-        let rolling = self.count_generation > 0
-            && !tick.is_zero()
-            && self
-                .count_changed_at
-                .is_some_and(|at| now.duration_since(at) < tick);
+        let count = if visible { self.overflow } else { self.plus_hidden.map_or(self.overflow, |(_, count)| count) };
+        let rolling = self.count_generation > 0 && !tick.is_zero() && self.count_changed_at.is_some_and(|at| now.duration_since(at) < tick);
         // Up when the count grows, down when it shrinks.
         let dir = if count >= self.count_prev { 1. } else { -1. };
         let label = |count: usize| {
-            div()
-                .absolute()
-                .left_0()
-                .top_0()
-                .w_full()
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(plus_label(count))
+            div().absolute().left_0().top_0().w_full().h_full().flex().items_center().justify_center().child(plus_label(count))
         };
         let generation = self.count_generation;
         let current = if rolling {
             label(count)
-                .with_animation(
-                    ElementId::NamedInteger("agent-stack-count-in".into(), generation),
-                    Animation::new(tick),
-                    move |el, p| {
-                        let eased = ease_out_cubic(p);
-                        el.top(px(COUNT_SHIFT * dir * (1. - eased))).opacity(eased)
-                    },
-                )
+                .with_animation(ElementId::NamedInteger("agent-stack-count-in".into(), generation), Animation::new(tick), move |el, p| {
+                    let eased = ease_out_cubic(p);
+                    el.top(px(COUNT_SHIFT * dir * (1. - eased))).opacity(eased)
+                })
                 .into_any_element()
         } else {
             label(count).into_any_element()
@@ -250,9 +220,7 @@ impl AgentStack {
             .children(previous)
             .with_spring(
                 "agent-stack-plus",
-                SpringAnimation::new(motion::spring_move())
-                    .to(if visible { 1f32 } else { 0f32 })
-                    .from(0f32),
+                SpringAnimation::new(motion::spring_move()).to(if visible { 1f32 } else { 0f32 }).from(0f32),
                 |el, p| el.opacity(p.clamp(0., 1.)),
             )
             .into_any_element()
@@ -272,15 +240,10 @@ impl Render for AgentStack {
             let store = self.store.read(cx);
             let sessions = store.sessions();
             let count = sessions.len();
-            let needs_you = sessions
-                .iter()
-                .any(|session| session.read(cx).needs_you());
+            let needs_you = sessions.iter().any(|session| session.read(cx).needs_you());
             let visible = &sessions[..count.min(MAX_LOGOS)];
-            let same_ids = visible.len() == self.shown.len()
-                && visible
-                    .iter()
-                    .zip(&self.shown)
-                    .all(|(session, logo)| session.entity_id() == logo.id);
+            let same_ids =
+                visible.len() == self.shown.len() && visible.iter().zip(&self.shown).all(|(session, logo)| session.entity_id() == logo.id);
             let mut left = Vec::new();
             if same_ids {
                 for (session, logo) in visible.iter().zip(&mut self.shown) {
@@ -294,11 +257,7 @@ impl Render for AgentStack {
                     .iter()
                     .map(|session| {
                         let session_ref = session.read(cx);
-                        Logo {
-                            id: session.entity_id(),
-                            info: session_ref.info().clone(),
-                            status: session_ref.status().clone(),
-                        }
+                        Logo { id: session.entity_id(), info: session_ref.info().clone(), status: session_ref.status().clone() }
                     })
                     .collect();
                 for (slot, logo) in std::mem::take(&mut self.shown).into_iter().enumerate() {
@@ -317,11 +276,8 @@ impl Render for AgentStack {
             prune_after = Some(leave);
         }
         let shown = &self.shown;
-        self.leaving.retain(|leaving| {
-            now.duration_since(leaving.since) < leave && !shown.iter().any(|logo| logo.id == leaving.logo.id)
-        });
-        self.pulses
-            .retain(|id, pulse| now.duration_since(pulse.at) < pulse_length && shown.iter().any(|logo| logo.id == *id));
+        self.leaving.retain(|leaving| now.duration_since(leaving.since) < leave && !shown.iter().any(|logo| logo.id == leaving.logo.id));
+        self.pulses.retain(|id, pulse| now.duration_since(pulse.at) < pulse_length && shown.iter().any(|logo| logo.id == *id));
 
         let overflow = count.saturating_sub(MAX_LOGOS);
         if overflow != self.overflow {
@@ -340,10 +296,7 @@ impl Render for AgentStack {
             }
             self.overflow = overflow;
         }
-        if self
-            .plus_hidden
-            .is_some_and(|(at, _)| now.duration_since(at) >= leave)
-        {
+        if self.plus_hidden.is_some_and(|(at, _)| now.duration_since(at) >= leave) {
             self.plus_hidden = None;
         }
         if let Some(after) = prune_after {
@@ -353,11 +306,7 @@ impl Render for AgentStack {
         let plus_visible = overflow > 0;
         let plus_x = slot_x(MAX_LOGOS);
         let slots = self.shown.len() + usize::from(plus_visible);
-        let width = if slots == 0 {
-            0.
-        } else {
-            (slots - 1) as f32 * STEP + LOGO
-        };
+        let width = if slots == 0 { 0. } else { (slots - 1) as f32 * STEP + LOGO };
 
         // Back to front: leaving logos under everything, then the `+N`
         // circle, then the visible slots from last to first so slot 1 is on top.
@@ -374,35 +323,23 @@ impl Render for AgentStack {
             // A logo entering while others overflow comes out of the `+N`
             // circle; otherwise it fades in where it lands.
             let from = if plus_visible { plus_x } else { x };
-            let pulse = (!pulse_length.is_zero())
-                .then(|| self.pulses.get(&logo.id).map(|pulse| (pulse.generation, pulse_length)))
-                .flatten();
+            let pulse =
+                (!pulse_length.is_zero()).then(|| self.pulses.get(&logo.id).map(|pulse| (pulse.generation, pulse_length))).flatten();
             layers.push(stack_logo(logo, x, from, true, pulse, &t));
         }
 
-        let stack = div()
-            .relative()
-            .flex_none()
-            .h(px(LOGO))
-            .children(layers)
-            .with_spring(
-                "agent-stack-width",
-                SpringAnimation::new(motion::spring_move()).to(px(width)),
-                |stack, width| stack.w(width),
-            );
+        let stack = div().relative().flex_none().h(px(LOGO)).children(layers).with_spring(
+            "agent-stack-width",
+            SpringAnimation::new(motion::spring_move()).to(px(width)),
+            |stack, width| stack.w(width),
+        );
 
         // The amber dot, plus the extra right padding the pill has with it.
         let needs_dot = div()
             .flex_none()
             .h(px(NEEDS_DOT))
             .overflow_hidden()
-            .child(
-                div()
-                    .ml(px(NEEDS_GAP))
-                    .size(px(NEEDS_DOT))
-                    .rounded_full()
-                    .bg(t.warning),
-            )
+            .child(div().ml(px(NEEDS_GAP)).size(px(NEEDS_DOT)).rounded_full().bg(t.warning))
             .with_spring(
                 "agent-stack-needs-you",
                 SpringAnimation::new(motion::spring_move()).to(if needs_you { 1f32 } else { 0f32 }),
@@ -475,11 +412,9 @@ impl Render for AgentStack {
             .shadow(vec![t.agent_stack_shadow.clone()])
             .child(stack)
             .child(needs_dot)
-            .with_spring(
-                "agent-stack-pill-hover",
-                SpringAnimation::new(motion::spring_move()).to(self.hovered),
-                move |chip, phase| chip.bg(phase.interpolate_clamped(rest, lit)),
-            )
+            .with_spring("agent-stack-pill-hover", SpringAnimation::new(motion::spring_move()).to(self.hovered), move |chip, phase| {
+                chip.bg(phase.interpolate_clamped(rest, lit))
+            })
             .into_any_element()
     }
 }
@@ -489,11 +424,7 @@ impl AgentStack {
     /// the stack laid out in `bounds`. Slot 1 is drawn on top.
     fn logo_at(&self, bounds: Bounds<Pixels>, position: Point<Pixels>) -> Option<EntityId> {
         let x = f32::from(position.x - bounds.left()) - PILL_PAD;
-        self.shown
-            .iter()
-            .enumerate()
-            .find(|(slot, _)| (slot_x(*slot)..slot_x(*slot) + LOGO).contains(&x))
-            .map(|(_, logo)| logo.id)
+        self.shown.iter().enumerate().find(|(slot, _)| (slot_x(*slot)..slot_x(*slot) + LOGO).contains(&x)).map(|(_, logo)| logo.id)
     }
 }
 
@@ -503,58 +434,32 @@ fn slot_x(slot: usize) -> f32 {
 
 /// One logo of the stack, ringed in the pill's colour, sprung to `x` (from
 /// `from_x` when it first appears) and faded to `shown`.
-fn stack_logo(
-    logo: &Logo,
-    x: f32,
-    from_x: f32,
-    shown: bool,
-    pulse: Option<(u64, Duration)>,
-    t: &Tokens,
-) -> AnyElement {
+fn stack_logo(logo: &Logo, x: f32, from_x: f32, shown: bool, pulse: Option<(u64, Duration)>, t: &Tokens) -> AnyElement {
     let color = status_color(&logo.status, t);
     let ring = pulse.map(|(generation, length)| {
-        div()
-            .absolute()
-            .rounded_full()
-            .border_2()
-            .border_color(color)
-            .with_animation(
-                ElementId::NamedInteger("agent-stack-pulse".into(), generation),
-                Animation::new(length),
-                move |ring, p| {
-                    let spread = PULSE_SPREAD * ease_out_cubic(p);
-                    ring.top(px(-spread))
-                        .left(px(-spread))
-                        .size(px(LOGO + 2. * spread))
-                        .border_color(color.opacity(1. - p))
-                },
-            )
+        div().absolute().rounded_full().border_2().border_color(color).with_animation(
+            ElementId::NamedInteger("agent-stack-pulse".into(), generation),
+            Animation::new(length),
+            move |ring, p| {
+                let spread = PULSE_SPREAD * ease_out_cubic(p);
+                ring.top(px(-spread)).left(px(-spread)).size(px(LOGO + 2. * spread)).border_color(color.opacity(1. - p))
+            },
+        )
     });
     div()
         .absolute()
         .top_0()
         .size(px(LOGO))
-        .child(
-            div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_full()
-                .bg(t.agent_stack_ring)
-                .child(agent_logo(&logo.info, px(LOGO - 2. * LOGO_RING), t)),
-        )
+        .child(div().size_full().flex().items_center().justify_center().rounded_full().bg(t.agent_stack_ring).child(agent_logo(
+            &logo.info,
+            px(LOGO - 2. * LOGO_RING),
+            t,
+        )))
         .children(ring)
-        .with_spring(
-            ("agent-stack-x", logo.id),
-            SpringAnimation::new(motion::spring_move()).to(px(x)).from(px(from_x)),
-            |el, x| el.left(x),
-        )
+        .with_spring(("agent-stack-x", logo.id), SpringAnimation::new(motion::spring_move()).to(px(x)).from(px(from_x)), |el, x| el.left(x))
         .with_spring(
             ("agent-stack-shown", logo.id),
-            SpringAnimation::new(motion::spring_move())
-                .to(if shown { 1f32 } else { 0f32 })
-                .from(0f32),
+            SpringAnimation::new(motion::spring_move()).to(if shown { 1f32 } else { 0f32 }).from(0f32),
             |el, p| el.map_element(|el| el.opacity(p.clamp(0., 1.))),
         )
         .into_any_element()
@@ -562,12 +467,8 @@ fn stack_logo(
 
 /// `+N` without allocating per frame.
 fn plus_label(count: usize) -> SharedString {
-    static LABELS: LazyLock<Vec<SharedString>> =
-        LazyLock::new(|| (0..100).map(|n| SharedString::from(format!("+{n}"))).collect());
-    LABELS
-        .get(count)
-        .cloned()
-        .unwrap_or_else(|| SharedString::new_static("+99"))
+    static LABELS: LazyLock<Vec<SharedString>> = LazyLock::new(|| (0..100).map(|n| SharedString::from(format!("+{n}"))).collect());
+    LABELS.get(count).cloned().unwrap_or_else(|| SharedString::new_static("+99"))
 }
 
 // Shared by the agents popover, the agents manager and agent settings.
@@ -649,12 +550,7 @@ pub fn flock_tile(size: Pixels, radius: Pixels, t: &Tokens) -> Div {
 
 fn flock_base(size: Pixels, t: &Tokens) -> Div {
     let mark = if size <= px(FLOCK_SMALL) { "brand/flock-mark-small.svg" } else { "brand/flock-mark.svg" };
-    div()
-        .flex_none()
-        .size(size)
-        .overflow_hidden()
-        .bg(t.flock_tile)
-        .child(svg().path(mark).size(size).text_color(t.flock_mark))
+    div().flex_none().size(size).overflow_hidden().bg(t.flock_tile).child(svg().path(mark).size(size).text_color(t.flock_mark))
 }
 
 /// "Flock" → "F", "Code Review" → "CR".
@@ -671,11 +567,7 @@ fn initials(name: &str) -> SharedString {
 /// A session's status colour: amber whenever it waits on you (an approval
 /// can be pending while the backend still reports `Working`).
 pub fn session_color(session: &AgentSession, t: &Tokens) -> Hsla {
-    if session.needs_you() {
-        t.warning
-    } else {
-        status_color(session.status(), t)
-    }
+    if session.needs_you() { t.warning } else { status_color(session.status(), t) }
 }
 
 /// The status pill's word: what a working agent is doing right now
@@ -697,9 +589,7 @@ pub fn activity_label(session: &AgentSession) -> &'static str {
             // The live tool is near the end of the transcript.
             let items = session.items();
             let running = items.iter().rev().take(16).find_map(|item| match item {
-                Item::Tool(call) if matches!(call.status, ToolStatus::Pending | ToolStatus::Running) => {
-                    Some(call.kind)
-                }
+                Item::Tool(call) if matches!(call.status, ToolStatus::Pending | ToolStatus::Running) => Some(call.kind),
                 _ => None,
             });
             match running {
@@ -734,12 +624,8 @@ pub fn activity_line(session: &AgentSession) -> SharedString {
     }
     match session.items().last() {
         Some(Item::Tool(call)) => clip_line(&call.title),
-        Some(Item::User { text, .. }) if crate::panes::agent::turns::is_injected(text) => {
-            SharedString::new_static("reading messages…")
-        }
-        Some(Item::Assistant { text, .. } | Item::User { text, .. } | Item::Notice { text, .. }) => {
-            clip_line(text)
-        }
+        Some(Item::User { text, .. }) if crate::panes::agent::turns::is_injected(text) => SharedString::new_static("reading messages…"),
+        Some(Item::Assistant { text, .. } | Item::User { text, .. } | Item::Notice { text, .. }) => clip_line(text),
         Some(Item::Thinking { .. }) => SharedString::new_static("thinking…"),
         Some(Item::Image { path, caption, .. }) => match caption {
             Some(caption) => clip_line(caption),
@@ -760,16 +646,8 @@ pub fn activity_line(session: &AgentSession) -> SharedString {
 
 /// The last non-empty line of `text`, at most 120 characters.
 fn clip_line(text: &str) -> SharedString {
-    let line = text
-        .trim_end()
-        .rsplit('\n')
-        .next()
-        .unwrap_or_default()
-        .trim();
-    let line = line
-        .char_indices()
-        .nth(120)
-        .map_or(line, |(end, _)| &line[..end]);
+    let line = text.trim_end().rsplit('\n').next().unwrap_or_default().trim();
+    let line = line.char_indices().nth(120).map_or(line, |(end, _)| &line[..end]);
     SharedString::from(line.to_string())
 }
 
@@ -820,13 +698,7 @@ pub fn status_pill(label: &'static str, color: Hsla, t: &Tokens) -> Div {
         .rounded(px(20.))
         .bg(color.opacity(0.133))
         .child(div().flex_none().size(px(6.)).rounded_full().bg(color))
-        .child(
-            div()
-                .text_size(t.chip_size)
-                .whitespace_nowrap()
-                .text_color(color)
-                .child(label),
-        )
+        .child(div().text_size(t.chip_size).whitespace_nowrap().text_color(color).child(label))
 }
 
 /// A 4px bar of how much of the context window is used, eased to its value.
@@ -841,17 +713,11 @@ pub fn context_bar(id: impl Into<ElementId>, fraction: Option<f32>, width: f32, 
         .rounded(px(2.))
         .bg(t.border)
         .overflow_hidden()
-        .child(
-            div()
-                .h_full()
-                .rounded_full()
-                .bg(fill)
-                .with_spring(
-                    id,
-                    SpringAnimation::new(motion::spring_move()).to(px(width * fraction)),
-                    |bar, width| bar.w(width),
-                ),
-        )
+        .child(div().h_full().rounded_full().bg(fill).with_spring(
+            id,
+            SpringAnimation::new(motion::spring_move()).to(px(width * fraction)),
+            |bar, width| bar.w(width),
+        ))
         .into_any_element()
 }
 
@@ -897,13 +763,7 @@ pub fn agent_button(
         .text_color(fg)
         .when_some(icon, |button, icon| button.child(Icon::new(icon).size(px(13.)).text_color(fg)))
         .child(Into::<SharedString>::into(label))
-        .map(|button| {
-            if enabled {
-                button.cursor_pointer().hover(move |style| style.bg(hover))
-            } else {
-                button.opacity(0.45)
-            }
-        })
+        .map(|button| if enabled { button.cursor_pointer().hover(move |style| style.bg(hover)) } else { button.opacity(0.45) })
 }
 
 pub(crate) fn ease_out_cubic(t: f32) -> f32 {

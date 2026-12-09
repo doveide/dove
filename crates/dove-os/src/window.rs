@@ -256,8 +256,7 @@ pub fn set_icon_theme(light: bool) -> Result<()> {
 
 /// Wayland's answer to every window call.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const WAYLAND: Error =
-    Error::Unsupported("Wayland lets no app place, stack, shape or capture windows; run dove in an X11 session");
+const WAYLAND: Error = Error::Unsupported("Wayland lets no app place, stack, shape or capture windows; run dove in an X11 session");
 
 /// `shapes` as rectangles covering the pixels they fill (the centre of a
 /// pixel inside a shape, a polygon by the nonzero rule), rows of equal spans
@@ -303,7 +302,7 @@ fn bounds(shape: &Shape) -> (i32, i32) {
             let top = points.iter().map(|point| point.1).fold(f32::INFINITY, f32::min);
             let bottom = points.iter().map(|point| point.1).fold(f32::NEG_INFINITY, f32::max);
             if points.len() < 3 { (0, 0) } else { (top.floor() as i32, bottom.ceil() as i32) }
-        },
+        }
     }
 }
 
@@ -331,7 +330,7 @@ fn row_spans(shape: &Shape, centre: f32) -> Vec<(i32, i32)> {
             };
             let inset = radius - (radius * radius - dy * dy).max(0.).sqrt();
             columns(rect.x + inset, rect.right() - inset).into_iter().collect()
-        },
+        }
         Shape::Polygon(points) => {
             // Crossings of the row with each edge, with the edge's direction.
             let mut crossings: Vec<(f32, i32)> = Vec::new();
@@ -356,7 +355,7 @@ fn row_spans(shape: &Shape, centre: f32) -> Vec<(i32, i32)> {
                 }
             }
             spans
-        },
+        }
     }
 }
 

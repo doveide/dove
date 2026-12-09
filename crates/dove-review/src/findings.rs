@@ -117,7 +117,15 @@ impl Review {
             let (path, range) = issue.location();
             let anchor = match file(path) {
                 Some(text) => Anchor::capture(path, Side::New, range, text, edit),
-                None => Anchor { path: path.to_owned(), side: Side::New, range, text: String::new(), before: Vec::new(), after: Vec::new(), edit },
+                None => Anchor {
+                    path: path.to_owned(),
+                    side: Side::New,
+                    range,
+                    text: String::new(),
+                    before: Vec::new(),
+                    after: Vec::new(),
+                    edit,
+                },
             };
             let (problem, fix) = (issue.problem.trim(), issue.fix.trim());
             let body = if fix.is_empty() { problem.to_owned() } else { format!("{problem}\n\n{fix}") };

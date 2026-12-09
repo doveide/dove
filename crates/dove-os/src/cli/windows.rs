@@ -21,8 +21,8 @@ const ENVIRONMENT: &str = "Environment";
 pub(super) fn install(_name: &str) -> Result<Option<Installed>> {
     let exe = std::env::current_exe()?;
     let dir = exe.parent().ok_or(Error::Unsupported("a program without a folder"))?.to_path_buf();
-    let on_path = std::env::var_os("PATH")
-        .is_some_and(|path| std::env::split_paths(&path).any(|entry| crate::paths::same_path(&entry, &dir)));
+    let on_path =
+        std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|entry| crate::paths::same_path(&entry, &dir)));
     if !on_path {
         let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey_with_flags(ENVIRONMENT, KEY_READ | KEY_WRITE)?;
         let (path, vtype) = match key.get_raw_value("Path") {

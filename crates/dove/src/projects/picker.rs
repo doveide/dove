@@ -32,7 +32,10 @@ pub const WIDTH: Pixels = px(380.);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pick {
     /// Show an open project, or open a recent one here.
-    Project { root: PathBuf, open: Option<usize> },
+    Project {
+        root: PathBuf,
+        open: Option<usize>,
+    },
     /// A project open in another window: that window comes to the front,
     /// showing it.
     Window(PathBuf),
@@ -175,7 +178,8 @@ pub fn listing(query: &str, window: &Window, cx: &App) -> Listing {
         .map(|status| {
             let is_shown = status.open.is_some() && status.open == shown;
             let elsewhere = status.open.is_none() && other_windows.iter().any(|root| dove_os::paths::same_path(root, &status.root));
-            let opened = shell.recent.iter().find(|recent| dove_os::paths::same_path(&recent.path, &status.root)).map(|recent| recent.opened);
+            let opened =
+                shell.recent.iter().find(|recent| dove_os::paths::same_path(&recent.path, &status.root)).map(|recent| recent.opened);
             Entry {
                 root: status.root.clone(),
                 name: status.name.clone(),
@@ -189,9 +193,10 @@ pub fn listing(query: &str, window: &Window, cx: &App) -> Listing {
             }
         })
         .collect();
-    let cloning = shell.clones.iter().map(super::clone::CloneJob::view).map(|CloneView { name, phase, progress }| {
-        (name, SharedString::from(format!("{phase} · {}%", (progress * 100.).round() as u32)))
-    });
+    let cloning =
+        shell.clones.iter().map(super::clone::CloneJob::view).map(|CloneView { name, phase, progress }| {
+            (name, SharedString::from(format!("{phase} · {}%", (progress * 100.).round() as u32)))
+        });
     filter(entries, query, cloning.collect())
 }
 
@@ -406,9 +411,7 @@ fn project_row(
                                 .text_color(t.text)
                                 .child(entry.name.clone()),
                         )
-                        .when(entry.shown, |this| {
-                            this.child(div().flex_none().text_size(px(11.)).text_color(t.blue).child("this window"))
-                        })
+                        .when(entry.shown, |this| this.child(div().flex_none().text_size(px(11.)).text_color(t.blue).child("this window")))
                         .when(entry.elsewhere, |this| {
                             this.child(div().flex_none().text_size(px(11.)).text_color(t.text_muted).child("in another window"))
                         }),
@@ -525,8 +528,8 @@ fn item_row(
 mod tests {
     use super::*;
     // Not gpui's `test` (the glob brings it): the standard one.
-    use std::prelude::rust_2024::test;
     use crate::projects::status::ProjectStatus;
+    use std::prelude::rust_2024::test;
 
     fn status(open: Option<usize>, needs_you: usize, running: usize) -> ProjectStatus {
         ProjectStatus {

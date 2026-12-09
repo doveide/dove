@@ -84,20 +84,20 @@ impl Drift {
                     } else {
                         scratch_work = true;
                     }
-                },
+                }
                 "bash" => {
                     let command = args.get("command").and_then(Json::as_str).unwrap_or_default();
                     match bash::check_outcome(command, &text(result), result.is_error) {
                         Some(passed) => self.checks = Some(passed),
                         None => scratch_work |= waiting::idle_seconds(command).is_some_and(|slept| slept > 0.0),
                     }
-                },
+                }
                 "build" => self.checks = Some(!result.is_error),
                 "service" => match service::op_of(args) {
                     "logs" | "wait" | "list" => scratch_work = true,
                     _ => counts = false,
                 },
-                "read" | "search" | "files" | "plan" => {},
+                "read" | "search" | "files" | "plan" => {}
                 _ => counts = false,
             }
         }

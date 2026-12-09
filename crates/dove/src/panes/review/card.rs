@@ -125,7 +125,15 @@ pub(crate) fn hint(key: &'static str, color: Hsla, t: &Tokens) -> Div {
 }
 
 /// A footer action: 26 high, in one of four tones, or disabled.
-pub(crate) fn action(id: impl Into<ElementId>, icon: Option<IconName>, label: impl Into<SharedString>, key: Option<&'static str>, tone: Tone, enabled: bool, t: &Tokens) -> Stateful<Div> {
+pub(crate) fn action(
+    id: impl Into<ElementId>,
+    icon: Option<IconName>,
+    label: impl Into<SharedString>,
+    key: Option<&'static str>,
+    tone: Tone,
+    enabled: bool,
+    t: &Tokens,
+) -> Stateful<Div> {
     let (fill, hover, ink, hint_ink) = match tone {
         Tone::Ghost => (None, t.text.opacity(0.06), t.text_secondary, t.text_muted),
         Tone::Neutral => (Some(t.text.opacity(0.05)), t.text.opacity(0.09), t.text, t.text_muted),
@@ -167,7 +175,14 @@ pub(crate) fn badge(id: impl Into<ElementId>, count: usize, to_check: bool, t: &
         .text_color(color)
         .child(Icon::new(IconName::MessagesSquare).size(px(12.)))
         .child(count.to_string())
-        .tooltip(move |window, cx| Tooltip::new(if count == 1 { "1 comment thread: show it".to_string() } else { format!("{count} comment threads: show the first") }).build(window, cx))
+        .tooltip(move |window, cx| {
+            Tooltip::new(if count == 1 {
+                "1 comment thread: show it".to_string()
+            } else {
+                format!("{count} comment threads: show the first")
+            })
+            .build(window, cx)
+        })
 }
 
 /// A comment's text: markdown with inline code alone, so `code` is in the
@@ -183,7 +198,14 @@ fn body_text(text: &str, t: &Tokens) -> StyledText {
         }
         let code = index % 2 == 1;
         shown.push_str(part);
-        runs.push(TextRun { len: part.len(), font: if code { mono.clone() } else { ui.clone() }, color: t.text, background_color: None, underline: None, strikethrough: None });
+        runs.push(TextRun {
+            len: part.len(),
+            font: if code { mono.clone() } else { ui.clone() },
+            color: t.text,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
     }
     StyledText::new(shown).with_runs(runs)
 }
@@ -240,26 +262,24 @@ fn comment_view(comment: &Comment, pill: Option<Div>, flock: bool, t: &Tokens) -
         Author::User => "You".to_string(),
         Author::Agent(agent) => agent.name.clone(),
     };
-    h_flex()
-        .items_start()
-        .gap(px(10.))
-        .child(avatar(&comment.author, flock, 20., t))
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap(px(4.))
-                .child(
-                    h_flex()
-                        .h(px(20.))
-                        .gap(px(8.))
-                        .child(div().font_weight(FontWeight::MEDIUM).text_size(px(12.5)).text_color(t.text).child(name))
-                        .child(div().text_size(px(11.5)).text_color(t.text_muted).child(ago(comment.time)))
-                        .child(div().flex_1())
-                        .children(pill),
-                )
-                .when(!comment.body.trim().is_empty(), |this| this.child(div().text_size(px(13.)).line_height(px(19.)).child(body_text(comment.body.trim(), t)))),
-        )
+    h_flex().items_start().gap(px(10.)).child(avatar(&comment.author, flock, 20., t)).child(
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(px(4.))
+            .child(
+                h_flex()
+                    .h(px(20.))
+                    .gap(px(8.))
+                    .child(div().font_weight(FontWeight::MEDIUM).text_size(px(12.5)).text_color(t.text).child(name))
+                    .child(div().text_size(px(11.5)).text_color(t.text_muted).child(ago(comment.time)))
+                    .child(div().flex_1())
+                    .children(pill),
+            )
+            .when(!comment.body.trim().is_empty(), |this| {
+                this.child(div().text_size(px(13.)).line_height(px(19.)).child(body_text(comment.body.trim(), t)))
+            }),
+    )
 }
 
 /// `−3 +1`: the lines a suggestion replaces and the lines it puts there.
@@ -296,7 +316,14 @@ fn suggestion_rows(text: &str, live: bool, t: &Tokens) -> Div {
 }
 
 /// The small block button: Apply, Undo, Show.
-fn block_button(id: impl Into<ElementId>, icon: Option<IconName>, label: &'static str, key: Option<&'static str>, enabled: bool, t: &Tokens) -> Stateful<Div> {
+fn block_button(
+    id: impl Into<ElementId>,
+    icon: Option<IconName>,
+    label: &'static str,
+    key: Option<&'static str>,
+    enabled: bool,
+    t: &Tokens,
+) -> Stateful<Div> {
     let hover = t.text.opacity(0.12);
     h_flex()
         .id(id)
@@ -358,8 +385,11 @@ impl ReviewThreads {
         // little room (a narrow diff): then no elbow, the card is under its
         // marker.
         let narrow = cell_width - code - CARD_MARGIN < CARD_NARROWEST;
-        let (card_x, card_width) =
-            if narrow { (cell_x + CARD_INSET, (cell_width - 2. * CARD_INSET).max(0.)) } else { (cell_x + code, (cell_width - code - CARD_MARGIN).min(CARD_WIDTH)) };
+        let (card_x, card_width) = if narrow {
+            (cell_x + CARD_INSET, (cell_width - 2. * CARD_INSET).max(0.))
+        } else {
+            (cell_x + code, (cell_width - code - CARD_MARGIN).min(CARD_WIDTH))
+        };
         let lane_x = cell_x + MARKER_CENTRE;
         let one_line = self.one_line(&thread);
         let (_, color) = super::lanes::marker_face(thread.marker(), &t);
@@ -380,7 +410,11 @@ impl ReviewThreads {
             self.full_card(&thread, window, cx)
         };
         let body = match flash.filter(|flash| *flash > 0.) {
-            Some(flash) => div().relative().child(body).child(div().absolute().inset_0().rounded(px(if one_line { 8. } else { 12. })).bg(t.accent_tint.opacity(flash))).into_any_element(),
+            Some(flash) => div()
+                .relative()
+                .child(body)
+                .child(div().absolute().inset_0().rounded(px(if one_line { 8. } else { 12. })).bg(t.accent_tint.opacity(flash)))
+                .into_any_element(),
             None => body,
         };
         let elbow = if one_line { ELBOW_LINE } else { ELBOW_CARD };
@@ -468,20 +502,55 @@ impl ReviewThreads {
             .child(
                 self.footer(&t)
                     .child(
-                        action(("review-suggest", id.0), Some(IconName::Replace), if roomy { "Suggest" } else { "" }, roomy.then_some("Alt S"), Tone::Ghost, thread.own_suggestion().is_none(), &t)
-                            .when(!roomy, |this| this.tooltip(|window, cx| Tooltip::new("Suggest a change to the lines (Alt S)").build(window, cx)))
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.suggest(window, cx))),
+                        action(
+                            ("review-suggest", id.0),
+                            Some(IconName::Replace),
+                            if roomy { "Suggest" } else { "" },
+                            roomy.then_some("Alt S"),
+                            Tone::Ghost,
+                            thread.own_suggestion().is_none(),
+                            &t,
+                        )
+                        .when(!roomy, |this| {
+                            this.tooltip(|window, cx| Tooltip::new("Suggest a change to the lines (Alt S)").build(window, cx))
+                        })
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.suggest(window, cx))),
                     )
                     .child(div().flex_1())
                     .child(
-                        action(("review-send-now", id.0), None, "Send now", roomy.then_some(concat!(crate::actions::secondary_name!(), " Enter")), Tone::Neutral, !empty, &t)
-                            .when(!roomy, |this| this.tooltip(|window, cx| Tooltip::new(concat!("Send it to the agent now (", crate::actions::secondary_name!(), " Enter)")).build(window, cx)))
-                            .when(!empty, |this| this.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.send_now(id, window, cx)))),
+                        action(
+                            ("review-send-now", id.0),
+                            None,
+                            "Send now",
+                            roomy.then_some(concat!(crate::actions::secondary_name!(), " Enter")),
+                            Tone::Neutral,
+                            !empty,
+                            &t,
+                        )
+                        .when(!roomy, |this| {
+                            this.tooltip(|window, cx| {
+                                Tooltip::new(concat!("Send it to the agent now (", crate::actions::secondary_name!(), " Enter)"))
+                                    .build(window, cx)
+                            })
+                        })
+                        .when(!empty, |this| {
+                            this.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.send_now(id, window, cx)))
+                        }),
                     )
                     .child(
-                        action(("review-add", id.0), None, if roomy { "Add to review" } else { "Add" }, roomy.then_some("Enter"), Tone::Primary, !empty, &t)
-                            .when(!roomy, |this| this.tooltip(|window, cx| Tooltip::new("Add to the review (Enter)").build(window, cx)))
-                            .when(!empty, |this| this.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.add_to_review(id, window, cx)))),
+                        action(
+                            ("review-add", id.0),
+                            None,
+                            if roomy { "Add to review" } else { "Add" },
+                            roomy.then_some("Enter"),
+                            Tone::Primary,
+                            !empty,
+                            &t,
+                        )
+                        .when(!roomy, |this| this.tooltip(|window, cx| Tooltip::new("Add to the review (Enter)").build(window, cx)))
+                        .when(!empty, |this| {
+                            this.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.add_to_review(id, window, cx)))
+                        }),
                     ),
             )
             .into_any_element()
@@ -526,7 +595,13 @@ impl ReviewThreads {
     }
 
     /// A suggestion and what can be done with it: Apply, Undo, or why not.
-    fn suggestion_block(&mut self, thread: &Thread, input: Option<Entity<gpui_kit::component::input::TextareaState>>, t: &Tokens, cx: &mut Context<Self>) -> Div {
+    fn suggestion_block(
+        &mut self,
+        thread: &Thread,
+        input: Option<Entity<gpui_kit::component::input::TextareaState>>,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let id = thread.id;
         let check = self.check(id, cx);
         let replacement = thread.own_suggestion().map(|suggestion| suggestion.text.clone()).unwrap_or_default();
@@ -544,22 +619,37 @@ impl ReviewThreads {
                 let header = h_flex()
                     .child(Icon::new(IconName::CircleCheck).size(px(12.)).text_color(t.status_done))
                     .child(div().text_color(t.status_done).child("Applied by you"))
-                    .child(div().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child(format!("{} \u{2192} {}", line_label(&was), line_label(&thread.anchor.range))))
+                    .child(div().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child(format!(
+                        "{} \u{2192} {}",
+                        line_label(&was),
+                        line_label(&thread.anchor.range)
+                    )))
                     .child(div().flex_1())
                     .child(change_counts(removed, added, t))
                     .child(
                         block_button(("review-undo-apply", id.0), Some(IconName::Undo2), "Undo", None, can_undo, t)
                             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                            .when(can_undo, |this| this.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.undo_apply(id, window, cx)))),
+                            .when(can_undo, |this| {
+                                this.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.undo_apply(id, window, cx)))
+                            }),
                     );
                 (true, header)
             }
             ApplyCheck::Changed(_) => {
-                let changed = thread.outdated.as_ref().map_or_else(|| "changed since".to_string(), |outdated| format!("changed in edit {}", outdated.edit));
+                let changed = thread
+                    .outdated
+                    .as_ref()
+                    .map_or_else(|| "changed since".to_string(), |outdated| format!("changed in edit {}", outdated.edit));
                 let header = h_flex()
                     .child(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.warning))
                     .child(div().text_color(t.warning).child("Can't apply"))
-                    .child(div().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child(line_label(&thread.anchor.range)))
+                    .child(
+                        div()
+                            .font_family(t.mono_font.clone())
+                            .text_size(px(11.))
+                            .text_color(t.text_muted)
+                            .child(line_label(&thread.anchor.range)),
+                    )
                     .child(div().text_color(t.text_muted).child(changed))
                     .child(div().flex_1());
                 (false, header)
@@ -574,13 +664,29 @@ impl ReviewThreads {
                     .child(Icon::new(IconName::Replace).size(px(12.)).text_color(t.text_muted))
                     .child(div().text_color(t.text_secondary).child("Suggestion"))
                     .child(div().text_color(t.text_muted).child("replaces"))
-                    .child(div().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_secondary).child(line_label(&thread.anchor.range)))
+                    .child(
+                        div()
+                            .font_family(t.mono_font.clone())
+                            .text_size(px(11.))
+                            .text_color(t.text_secondary)
+                            .child(line_label(&thread.anchor.range)),
+                    )
                     .child(div().flex_1())
                     .child(change_counts(removed, added, t))
                     .child(
-                        block_button(("review-apply", id.0), None, "Apply", Some(concat!(crate::actions::secondary_name!(), " Alt Enter")), ready, t)
-                            .tooltip(move |window, cx| Tooltip::new(why.clone().unwrap_or_else(|| "Write it into the file yourself, as your own edit".into())).build(window, cx))
-                            .when(ready, |this| this.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.apply(id, window, cx)))),
+                        block_button(
+                            ("review-apply", id.0),
+                            None,
+                            "Apply",
+                            Some(concat!(crate::actions::secondary_name!(), " Alt Enter")),
+                            ready,
+                            t,
+                        )
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(why.clone().unwrap_or_else(|| "Write it into the file yourself, as your own edit".into()))
+                                .build(window, cx)
+                        })
+                        .when(ready, |this| this.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.apply(id, window, cx)))),
                     )
                     .when(editing, |this| {
                         this.child(
@@ -606,7 +712,13 @@ impl ReviewThreads {
                 .bg(t.git_added.opacity(0.1))
                 .py(px(2.))
                 .child(div().flex_none().w(px(3.)).h(px(17.)).ml(px(8.)).rounded(px(1.5)).bg(t.git_added))
-                .child(div().flex_1().min_w_0().pl(px(9.)).child(Textarea::new(&input).appearance(false).xsmall().font_family(t.mono_font.clone()).text_size(px(12.5))))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .pl(px(9.))
+                        .child(Textarea::new(&input).appearance(false).xsmall().font_family(t.mono_font.clone()).text_size(px(12.5))),
+                )
                 .into_any_element(),
             None => suggestion_rows(&replacement, live, t).into_any_element(),
         };
@@ -628,8 +740,16 @@ impl ReviewThreads {
             // A finding names its lines and says what it is.
             ThreadState::Finding => h_flex()
                 .gap(px(6.))
-                .child(div().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child(line_label(&thread.anchor.range)))
-                .child(div().px(px(6.)).rounded(px(5.)).bg(t.text.opacity(0.06)).text_size(px(11.)).text_color(t.text_muted).child("finding"))
+                .child(
+                    div()
+                        .font_family(t.mono_font.clone())
+                        .text_size(px(11.))
+                        .text_color(t.text_muted)
+                        .child(line_label(&thread.anchor.range)),
+                )
+                .child(
+                    div().px(px(6.)).rounded(px(5.)).bg(t.text.opacity(0.06)).text_size(px(11.)).text_color(t.text_muted).child("finding"),
+                )
                 .child(pill),
             _ => pill,
         });
@@ -640,7 +760,11 @@ impl ReviewThreads {
         // The edits that answered sit under the agent's last answer, not
         // under a reply of yours that came after it.
         if let Some(followup) = self.followup(thread, &t, cx) {
-            let answer = thread.comments.iter().rposition(|comment| !matches!(comment.author, Author::User)).unwrap_or(thread.comments.len().saturating_sub(1));
+            let answer = thread
+                .comments
+                .iter()
+                .rposition(|comment| !matches!(comment.author, Author::User))
+                .unwrap_or(thread.comments.len().saturating_sub(1));
             rest.insert(answer.min(rest.len()), div().pl(px(30.)).child(followup));
         }
         let working = (thread.state == ThreadState::Working).then(|| self.working_line(thread, &t, cx)).flatten();
@@ -661,19 +785,26 @@ impl ReviewThreads {
                         .text_color(t.text_muted)
                         .child(Icon::new(IconName::FileClock).size(px(12.)))
                         .child("Written on")
-                        .child(div().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_secondary).child(line_label(&if outdated.written_on.is_empty() {
-                            // Saved before the lines were kept: where it sits.
-                            thread.anchor.range.start..thread.anchor.range.start + thread.anchor.lines().len().max(1)
-                        } else {
-                            outdated.written_on.clone()
-                        })))
+                        .child(div().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_secondary).child(line_label(
+                            &if outdated.written_on.is_empty() {
+                                // Saved before the lines were kept: where it sits.
+                                thread.anchor.range.start..thread.anchor.range.start + thread.anchor.lines().len().max(1)
+                            } else {
+                                outdated.written_on.clone()
+                            },
+                        )))
                         .child(format!("before edit {} changed it", outdated.edit)),
                 )
-                .child(
-                    v_flex().pb(px(6.)).children(thread.anchor.text.split('\n').map(|line| {
-                        div().h(px(19.)).px(px(10.)).truncate().font_family(t.mono_font.clone()).text_size(px(12.)).text_color(t.text_muted).child(line.replace('\t', "    "))
-                    })),
-                )
+                .child(v_flex().pb(px(6.)).children(thread.anchor.text.split('\n').map(|line| {
+                    div()
+                        .h(px(19.))
+                        .px(px(10.))
+                        .truncate()
+                        .font_family(t.mono_font.clone())
+                        .text_size(px(12.))
+                        .text_color(t.text_muted)
+                        .child(line.replace('\t', "    "))
+                })))
         });
         let footer = self.card_footer(thread, &t, window, cx);
         let mut frame = if thread.state == ThreadState::Working {
@@ -751,7 +882,13 @@ impl ReviewThreads {
                     .gap(px(6.))
                     .child(div().text_color(t.text_secondary).child(name))
                     .child(div().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.git_added).child(format!("+{added}")))
-                    .child(div().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.git_deleted).child(format!("\u{2212}{removed}"))),
+                    .child(
+                        div()
+                            .font_family(t.mono_font.clone())
+                            .text_size(px(11.))
+                            .text_color(t.git_deleted)
+                            .child(format!("\u{2212}{removed}")),
+                    ),
             );
         }
         row = row.child(div().flex_1());
@@ -808,7 +945,14 @@ impl ReviewThreads {
                 .child(div().flex_none().font_weight(FontWeight::MEDIUM).text_size(px(12.5)).child(agent.name.clone()))
                 .child(dots)
                 .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.text_secondary).child(activity))
-                .children(since.map(|since| div().flex_none().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child(super::bar::clock(since))))
+                .children(since.map(|since| {
+                    div()
+                        .flex_none()
+                        .font_family(t.mono_font.clone())
+                        .text_size(px(11.))
+                        .text_color(t.text_muted)
+                        .child(super::bar::clock(since))
+                }))
                 .when(stoppable, |this| {
                     this.child(
                         action(("review-stop", id.0), Some(IconName::Square), "Stop", None, Tone::Neutral, true, t)
@@ -824,7 +968,8 @@ impl ReviewThreads {
     fn reply_row(&mut self, thread: &Thread, resolvable: bool, t: &Tokens, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let id = thread.id;
         let input = self.reply_field(id, reply_placeholder(thread), window, cx);
-        let tip: SharedString = if resolvable { "Close the thread: the answer is right".into() } else { "Resolve once the agent has answered".into() };
+        let tip: SharedString =
+            if resolvable { "Close the thread: the answer is right".into() } else { "Resolve once the agent has answered".into() };
         h_flex()
             .min_h(px(36.))
             .pl(px(12.))
@@ -886,8 +1031,16 @@ impl ReviewThreads {
                 Some(
                     self.footer(t)
                         .child(
-                            action(("review-send-finding", id.0), Some(IconName::Send), format!("Send to {}", to.name), None, Tone::Tinted, true, t)
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.send_finding(id, cx))),
+                            action(
+                                ("review-send-finding", id.0),
+                                Some(IconName::Send),
+                                format!("Send to {}", to.name),
+                                None,
+                                Tone::Tinted,
+                                true,
+                                t,
+                            )
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.send_finding(id, cx))),
                         )
                         .child(
                             action(("review-add-finding", id.0), Some(IconName::Plus), "Add to review", None, Tone::Ghost, true, t)
@@ -909,7 +1062,8 @@ impl ReviewThreads {
             ThreadState::Applied => {
                 let applied = thread.applied.as_ref()?;
                 let file = thread.anchor.path.rsplit('/').next().unwrap_or(&thread.anchor.path).to_string();
-                let told = thread.addressed_to.as_ref().map_or_else(String::new, |agent| format!("{} is told with your next review", agent.name));
+                let told =
+                    thread.addressed_to.as_ref().map_or_else(String::new, |agent| format!("{} is told with your next review", agent.name));
                 Some(
                     self.footer(t)
                         .px(px(14.))
@@ -918,7 +1072,11 @@ impl ReviewThreads {
                         .child(div().font_weight(FontWeight::MEDIUM).child(format!("Edit {} \u{b7} you", applied.edit)))
                         .child(div().text_color(t.text_secondary).child(file))
                         .child(change_counts(applied.was.len(), thread.anchor.range.len(), t))
-                        .when(!told.is_empty(), |this| this.child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(format!("\u{b7} {told}")))),
+                        .when(!told.is_empty(), |this| {
+                            this.child(
+                                div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(format!("\u{b7} {told}")),
+                            )
+                        }),
                 )
             }
             ThreadState::Draft => None,
@@ -957,7 +1115,14 @@ impl ReviewThreads {
             .child(div().flex_1().min_w_0().truncate().text_color(t.text_secondary).child(text));
         let row = match thread.state {
             ThreadState::Draft => row
-                .child(div().flex_none().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child(line_label(&thread.anchor.range)))
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(t.mono_font.clone())
+                        .text_size(px(11.))
+                        .text_color(t.text_muted)
+                        .child(line_label(&thread.anchor.range)),
+                )
                 .child(
                     div()
                         .id(("review-continue", id.0))
@@ -989,26 +1154,36 @@ impl ReviewThreads {
             ThreadState::Applied => {
                 let was = thread.applied.as_ref().map_or_else(|| thread.anchor.range.clone(), |applied| applied.was.clone());
                 let can_undo = matches!(self.check(id, cx), ApplyCheck::Applied(Ok(())));
-                row.child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(format!("You replaced {}", line_label(&was))))
-                    .child(
-                        div()
-                            .id(("review-line-undo", id.0))
-                            .flex_none()
-                            .px(px(4.))
-                            .text_color(if can_undo { t.text_secondary } else { t.line_number })
-                            .when(can_undo, |this| {
-                                this.cursor_pointer().hover(|style| style.text_color(t.text)).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                row.child(
+                    div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(format!("You replaced {}", line_label(&was))),
+                )
+                .child(
+                    div()
+                        .id(("review-line-undo", id.0))
+                        .flex_none()
+                        .px(px(4.))
+                        .text_color(if can_undo { t.text_secondary } else { t.line_number })
+                        .when(can_undo, |this| {
+                            this.cursor_pointer().hover(|style| style.text_color(t.text)).on_click(cx.listener(
+                                move |this, _: &ClickEvent, window, cx| {
                                     cx.stop_propagation();
                                     this.undo_apply(id, window, cx);
-                                }))
-                            })
-                            .child("Undo"),
-                    )
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_thread(id, window, cx)))
+                                },
+                            ))
+                        })
+                        .child("Undo"),
+                )
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_thread(id, window, cx)))
             }
             _ => row
-                .when(replies > 0, |this| this.child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(if replies == 1 { "1 reply".to_string() } else { format!("{replies} replies") })))
+                .when(replies > 0, |this| {
+                    this.child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(if replies == 1 {
+                        "1 reply".to_string()
+                    } else {
+                        format!("{replies} replies")
+                    }))
+                })
                 .child(Icon::new(IconName::ChevronDown).size(px(12.)).text_color(t.text_muted))
                 .cursor_pointer()
                 .hover(|style| style.bg(t.text.opacity(0.05)))

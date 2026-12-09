@@ -28,14 +28,8 @@ pub enum AdapterId {
 }
 
 impl AdapterId {
-    pub const ALL: [AdapterId; 6] = [
-        AdapterId::LldbDap,
-        AdapterId::CodeLldb,
-        AdapterId::Delve,
-        AdapterId::Debugpy,
-        AdapterId::JsDebug,
-        AdapterId::Netcoredbg,
-    ];
+    pub const ALL: [AdapterId; 6] =
+        [AdapterId::LldbDap, AdapterId::CodeLldb, AdapterId::Delve, AdapterId::Debugpy, AdapterId::JsDebug, AdapterId::Netcoredbg];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -152,9 +146,7 @@ impl Language {
     /// The adapters that debug it, the preferred first.
     pub fn adapters(self) -> &'static [AdapterId] {
         match self {
-            Language::C | Language::Cpp | Language::Rust | Language::Zig | Language::Swift => {
-                &[AdapterId::LldbDap, AdapterId::CodeLldb]
-            }
+            Language::C | Language::Cpp | Language::Rust | Language::Zig | Language::Swift => &[AdapterId::LldbDap, AdapterId::CodeLldb],
             Language::Go => &[AdapterId::Delve],
             Language::Python => &[AdapterId::Debugpy],
             Language::JavaScript | Language::TypeScript => &[AdapterId::JsDebug],
@@ -200,13 +192,10 @@ pub fn find(id: AdapterId) -> Option<AdapterCommand> {
 /// can), for the UI to offer.
 pub fn preferred(language: Language) -> Result<AdapterCommand, AdapterId> {
     let candidates = language.adapters();
-    candidates.iter().find_map(|&id| find(id)).ok_or_else(|| {
-        candidates
-            .iter()
-            .copied()
-            .find(|&id| crate::install::installable(id))
-            .unwrap_or(candidates[0])
-    })
+    candidates
+        .iter()
+        .find_map(|&id| find(id))
+        .ok_or_else(|| candidates.iter().copied().find(|&id| crate::install::installable(id)).unwrap_or(candidates[0]))
 }
 
 /// Where detection looks, and how it asks tools: the machine's own in
@@ -248,10 +237,7 @@ pub(crate) fn run_tool(program: &Path, args: &[&str]) -> Option<String> {
     command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     dove_os::spawn::quiet(&mut command);
     let output = command.output().ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 pub(crate) fn find_in(id: AdapterId, env: &Env) -> Option<AdapterCommand> {
@@ -266,20 +252,12 @@ pub(crate) fn find_in(id: AdapterId, env: &Env) -> Option<AdapterCommand> {
         AdapterId::LldbDap => find_lldb_dap(env).map(|program| command(program, &[], Connect::Stdio)),
         AdapterId::CodeLldb => {
             let program = env.adapters.as_ref()?.join("codelldb").join("extension").join("adapter").join(exe("codelldb"));
-            program
-                .is_file()
-                .then(|| command(program, &["--port", "{port}"], Connect::Tcp))
+            program.is_file().then(|| command(program, &["--port", "{port}"], Connect::Tcp))
         }
         AdapterId::Delve => find_dlv(env).map(|program| command(program, &["dap", "--listen", "127.0.0.1:{port}"], Connect::Tcp)),
         AdapterId::Debugpy => find_debugpy(env),
         AdapterId::JsDebug => {
-            let server = env
-                .adapters
-                .as_ref()?
-                .join("js-debug")
-                .join("js-debug")
-                .join("src")
-                .join("dapDebugServer.js");
+            let server = env.adapters.as_ref()?.join("js-debug").join("js-debug").join("src").join("dapDebugServer.js");
             if !server.is_file() {
                 return None;
             }
@@ -289,9 +267,7 @@ pub(crate) fn find_in(id: AdapterId, env: &Env) -> Option<AdapterCommand> {
         }
         AdapterId::Netcoredbg => env
             .which("netcoredbg")
-            .or_else(|| {
-                find_file(&env.adapters.as_ref()?.join("netcoredbg"), &exe("netcoredbg"), 3)
-            })
+            .or_else(|| find_file(&env.adapters.as_ref()?.join("netcoredbg"), &exe("netcoredbg"), 3))
             .map(|program| command(program, &["--interpreter=vscode"], Connect::Stdio)),
     }
 }
@@ -318,11 +294,7 @@ fn find_lldb_dap(env: &Env) -> Option<PathBuf> {
             .filter_map(Result::ok)
             .filter_map(|entry| {
                 let name = entry.file_name().into_string().ok()?;
-                let version = ["lldb-dap-", "lldb-vscode-"]
-                    .iter()
-                    .find_map(|prefix| name.strip_prefix(prefix))?
-                    .parse::<u32>()
-                    .ok()?;
+                let version = ["lldb-dap-", "lldb-vscode-"].iter().find_map(|prefix| name.strip_prefix(prefix))?.parse::<u32>().ok()?;
                 entry.path().is_file().then(|| (version, entry.path()))
             })
             .max_by_key(|(version, _)| *version)
@@ -337,16 +309,9 @@ fn find_dlv(env: &Env) -> Option<PathBuf> {
     if let Some(found) = env.gobin.as_deref().and_then(|dir| dove_os::paths::which_in("dlv", [dir])) {
         return Some(found);
     }
-    let gopath = env
-        .which("go")
-        .and_then(|go| (env.run)(&go, &["env", "GOPATH"]))
-        .into_iter()
-        .flat_map(|paths| {
-            std::env::split_paths(paths.trim())
-                .filter(|dir| !dir.as_os_str().is_empty())
-                .map(|dir| dir.join("bin"))
-                .collect::<Vec<_>>()
-        });
+    let gopath = env.which("go").and_then(|go| (env.run)(&go, &["env", "GOPATH"])).into_iter().flat_map(|paths| {
+        std::env::split_paths(paths.trim()).filter(|dir| !dir.as_os_str().is_empty()).map(|dir| dir.join("bin")).collect::<Vec<_>>()
+    });
     let home = env.home.iter().map(|home| home.join("go").join("bin"));
     gopath.chain(home).find_map(|dir| dove_os::paths::which_in("dlv", [dir]))
 }
@@ -405,12 +370,8 @@ fn find_file(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
     if depth == 0 {
         return None;
     }
-    let mut subdirs: Vec<PathBuf> = std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .collect();
+    let mut subdirs: Vec<PathBuf> =
+        std::fs::read_dir(dir).ok()?.filter_map(Result::ok).map(|entry| entry.path()).filter(|path| path.is_dir()).collect();
     subdirs.sort();
     subdirs.iter().find_map(|subdir| find_file(subdir, name, depth - 1))
 }
@@ -463,13 +424,7 @@ mod tests {
     }
 
     fn env<'a>(root: &Path, run: &'a dyn Fn(&Path, &[&str]) -> Option<String>) -> Env<'a> {
-        Env {
-            dirs: vec![root.join("bin")],
-            home: Some(root.join("home")),
-            adapters: Some(root.join("adapters")),
-            gobin: None,
-            run,
-        }
+        Env { dirs: vec![root.join("bin")], home: Some(root.join("home")), adapters: Some(root.join("adapters")), gobin: None, run }
     }
 
     #[test]

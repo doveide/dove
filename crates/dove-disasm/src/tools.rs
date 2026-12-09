@@ -70,10 +70,7 @@ fn search(name: &str) -> Option<PathBuf> {
             return Some(path);
         }
     }
-    install_dirs()
-        .into_iter()
-        .map(|dir| dir.join(dove_os::paths::exe(name)))
-        .find(|path| path.is_file())
+    install_dirs().into_iter().map(|dir| dir.join(dove_os::paths::exe(name))).find(|path| path.is_file())
 }
 
 /// Folders that hold LLVM tools outside `PATH`, in the order to try them:
@@ -84,14 +81,15 @@ fn install_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     // rustup's `llvm-tools` component.
     if let Some(sysroot) = rust_sysroot()
-        && let Ok(entries) = std::fs::read_dir(sysroot.join("lib").join("rustlib")) {
-            for entry in entries.flatten() {
-                let bin = entry.path().join("bin");
-                if bin.join(dove_os::paths::exe("llvm-objdump")).is_file() {
-                    dirs.push(bin);
-                }
+        && let Ok(entries) = std::fs::read_dir(sysroot.join("lib").join("rustlib"))
+    {
+        for entry in entries.flatten() {
+            let bin = entry.path().join("bin");
+            if bin.join(dove_os::paths::exe("llvm-objdump")).is_file() {
+                dirs.push(bin);
             }
         }
+    }
     let arch = if cfg!(target_arch = "aarch64") { "ARM64" } else { "x64" };
     for root in dove_os::paths::app_roots() {
         dirs.push(root.join("LLVM").join("bin"));
@@ -139,25 +137,14 @@ fn llvm_version(bin: &Path) -> u32 {
 
 fn read_dirs(dir: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| path.is_dir())
-                .collect()
-        })
+        .map(|entries| entries.flatten().map(|entry| entry.path()).filter(|path| path.is_dir()).collect())
         .unwrap_or_default()
 }
 
 /// rustc's sysroot, where rustup's `llvm-tools` component installs.
 static SYSROOT: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
     let rustc = dove_os::paths::find_program("rustc")?;
-    let output = process::run(
-        process::hidden(rustc).args(["--print", "sysroot"]),
-        None,
-        &Cancel::new(),
-    )
-    .ok()?;
+    let output = process::run(process::hidden(rustc).args(["--print", "sysroot"]), None, &Cancel::new()).ok()?;
     output.success.then(|| PathBuf::from(output.stdout.trim()))
 });
 

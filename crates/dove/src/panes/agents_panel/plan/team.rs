@@ -104,9 +104,12 @@ fn doing(worker: &AgentSession) -> Option<(String, bool)> {
         Object::Nothing if call.kind == dove_agents::ToolKind::Execute => steps::subject(call),
         Object::Nothing => String::new(),
         Object::Files(paths) => paths.iter().map(|path| steps::file_name(path)).collect::<Vec<_>>().join(", "),
-        Object::Code(text) | Object::Note(text) | Object::Struck(text) | Object::Name(text) | Object::Place(text) | Object::Agent { name: text, .. } => {
-            text.to_string()
-        }
+        Object::Code(text)
+        | Object::Note(text)
+        | Object::Struck(text)
+        | Object::Name(text)
+        | Object::Place(text)
+        | Object::Agent { name: text, .. } => text.to_string(),
     };
     let verb = super::super::chat::lowercase_first(&step.verb);
     Some((if what.is_empty() { verb } else { format!("{verb} {what}") }, waits))
@@ -153,22 +156,33 @@ impl TaskView {
         let started = session.subagents().iter().filter(|agent| agent.parent.is_none()).count();
         let done = steps.iter().filter(|step| step.finished).count();
         let total = steps.len();
-        let rows: Vec<(usize, StepView)> = steps.into_iter().enumerate().filter(|(_, step)| step.agent.is_some() || step.role.is_some()).collect();
+        let rows: Vec<(usize, StepView)> =
+            steps.into_iter().enumerate().filter(|(_, step)| step.agent.is_some() || step.role.is_some()).collect();
         let finished = !rows.is_empty()
             && rows.iter().all(|(_, row)| row.agent.is_some() && row.request.is_none())
-            && session.subagents().iter().filter(|agent| agent.parent.is_none()).all(|agent| matches!(agent.status, Status::Done | Status::Exited | Status::Failed(_)));
+            && session
+                .subagents()
+                .iter()
+                .filter(|agent| agent.parent.is_none())
+                .all(|agent| matches!(agent.status, Status::Done | Status::Exited | Status::Failed(_)));
         let key = self.session.entity_id();
         let opened = cx.try_global::<Opened>().is_some_and(|opened| opened.0.contains(&key));
         if finished && !opened {
             let stopped = session.subagents().iter().filter(|agent| agent.parent.is_none() && tasks::aborted(&agent.status)).count();
             return self.render_team_folded(started, stopped, t, cx);
         }
-        let workers: Vec<Option<Entity<AgentSession>>> =
-            rows.iter()
-                .map(|(_, row)| row.agent.as_ref().and_then(|agent| tasks::find_agent(session.subagents(), agent)).and_then(|agent| session.worker_session(&agent.name).cloned()))
-                .collect();
+        let workers: Vec<Option<Entity<AgentSession>>> = rows
+            .iter()
+            .map(|(_, row)| {
+                row.agent
+                    .as_ref()
+                    .and_then(|agent| tasks::find_agent(session.subagents(), agent))
+                    .and_then(|agent| session.worker_session(&agent.name).cloned())
+            })
+            .collect();
         let paused = matches!(session.status(), Status::Interrupted) || !tasks::paused(&self.session, cx).is_empty();
-        let lines: Vec<(String, bool)> = rows.iter().zip(&workers).map(|((_, row), worker)| what(row, worker.as_ref().map(|worker| worker.read(cx)))).collect();
+        let lines: Vec<(String, bool)> =
+            rows.iter().zip(&workers).map(|((_, row), worker)| what(row, worker.as_ref().map(|worker| worker.read(cx)))).collect();
         let tally = tally(rows.iter().zip(&lines).map(|((_, row), (_, waits))| (&row.standing, *waits)));
         let keyboard = window.last_input_was_keyboard();
         let title = if started == 1 { "Started 1 agent".to_string() } else { format!("Started {started} agents") };
@@ -181,7 +195,15 @@ impl TaskView {
             .py(px(7.))
             .px(px(9.))
             .child(Icon::new(IconName::Users).size(px(15.)).text_color(t.text_secondary))
-            .child(div().flex_none().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(SharedString::from(title)))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(12.))
+                    .line_height(px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text)
+                    .child(SharedString::from(title)),
+            )
             .child(div().flex_1())
             .when(!tally.is_empty(), |this| this.child(quiet_pill(tally, t)))
             .child(
@@ -229,7 +251,13 @@ impl TaskView {
             .bg(t.shade(0x24))
             .border_t_1()
             .border_color(t.veil(0x0f))
-            .child(div().flex_none().text_size(px(11.)).text_color(t.text_muted).child(SharedString::from(format!("{done} of {total} steps done"))))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(11.))
+                    .text_color(t.text_muted)
+                    .child(SharedString::from(format!("{done} of {total} steps done"))),
+            )
             .child(div().flex_1())
             .child(
                 div()
@@ -259,7 +287,16 @@ impl TaskView {
     /// One agent's row: its mark, name, what it does, its pill (and, hovered,
     /// its step's ⋯ beside it), and its request under it.
     #[allow(clippy::too_many_arguments)] // Why: one row of the design's team card; each part is drawn as given.
-    fn render_team_row(&mut self, ix: usize, row: StepView, line: String, waits: bool, keyboard: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    fn render_team_row(
+        &mut self,
+        ix: usize,
+        row: StepView,
+        line: String,
+        waits: bool,
+        keyboard: bool,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let hovered = self.step_hovered == Some(ix);
         let menu_open = self.step_menu == Some(ix);
         let (label, hue) = pill(&row.standing, row.role, waits, t);
@@ -291,7 +328,13 @@ impl TaskView {
         let row_hover = t.veil(0x0d);
         v_flex()
             .id(("plan-step", ix))
-            .map(|this| if agent.is_some() { this.control(accesskit::Role::Button, name, t) } else { this.role(accesskit::Role::ListItem).aria_label(name) })
+            .map(|this| {
+                if agent.is_some() {
+                    this.control(accesskit::Role::Button, name, t)
+                } else {
+                    this.role(accesskit::Role::ListItem).aria_label(name)
+                }
+            })
             .w_full()
             .gap(px(6.))
             .rounded(px(5.))
@@ -309,7 +352,13 @@ impl TaskView {
             )
             .children(request.map(|request| div().w_full().pl(px(20.)).pb(px(4.)).child(request)))
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                let now = if *hovered { Some(ix) } else if this.step_hovered == Some(ix) { None } else { this.step_hovered };
+                let now = if *hovered {
+                    Some(ix)
+                } else if this.step_hovered == Some(ix) {
+                    None
+                } else {
+                    this.step_hovered
+                };
                 if this.step_hovered != now {
                     this.step_hovered = now;
                     cx.notify();
@@ -327,7 +376,8 @@ impl TaskView {
     /// when the task's stop cut them off): a click opens the card again.
     fn render_team_folded(&self, started: usize, stopped: usize, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let session = self.session.read(cx);
-        let workers: Vec<&AgentSession> = session.subagents().iter().filter_map(|agent| session.worker_session(&agent.name)).map(|worker| worker.read(cx)).collect();
+        let workers: Vec<&AgentSession> =
+            session.subagents().iter().filter_map(|agent| session.worker_session(&agent.name)).map(|worker| worker.read(cx)).collect();
         let mut transcripts: Vec<&[Item]> = vec![session.items()];
         transcripts.extend(workers.iter().map(|worker| worker.items()));
         let mut rest = Vec::new();
@@ -368,11 +418,11 @@ impl TaskView {
         let weak = cx.weak_entity();
         let (pause, edit) = (weak.clone(), weak);
         let items = vec![
-            MenuItem::new(if paused { "Resume all" } else { "Pause all" }).icon(if paused { IconName::Play } else { IconName::Pause }).on_select(move |window, cx| {
-                pause
-                    .update(cx, |this, cx| if paused { this.resume_all(window, cx) } else { this.pause_all(cx) })
-                    .ok();
-            }),
+            MenuItem::new(if paused { "Resume all" } else { "Pause all" })
+                .icon(if paused { IconName::Play } else { IconName::Pause })
+                .on_select(move |window, cx| {
+                    pause.update(cx, |this, cx| if paused { this.resume_all(window, cx) } else { this.pause_all(cx) }).ok();
+                }),
             MenuItem::new("Edit plan").icon(IconName::ListChecks).on_select(move |window, cx| {
                 edit.update(cx, |this, cx| this.edit_plan(window, cx)).ok();
             }),
@@ -453,7 +503,11 @@ mod tests {
         assert_eq!(stand(&rows, &[false; 3]), "2 working · 1 waiting");
         // One at work that waits for an answer counts as waiting.
         assert_eq!(stand(&rows, &[false, true, false]), "1 working · 2 waiting");
-        let rows = vec![row(Standing::NeedsYou, Some(Role::Worker)), row(Standing::DoneChanged(3, 1), Some(Role::Worker)), row(Standing::Done, Some(Role::Tester))];
+        let rows = vec![
+            row(Standing::NeedsYou, Some(Role::Worker)),
+            row(Standing::DoneChanged(3, 1), Some(Role::Worker)),
+            row(Standing::Done, Some(Role::Tester)),
+        ];
         assert_eq!(stand(&rows, &[false; 3]), "1 needs you · 2 done");
         assert_eq!(what(&row(Standing::After(Role::Worker), Some(Role::Reviewer)), None), ("waiting for Worker".into(), false));
         assert_eq!(what(&row(Standing::DoneChanged(18, 2), Some(Role::Worker)), None), ("+18 −2".into(), false));
@@ -462,7 +516,19 @@ mod tests {
     #[test]
     fn the_messages_count_what_agents_said_to_each_other() {
         let call = |title: &str| {
-            Item::Tool(ToolCall { id: title.into(), kind: ToolKind::Other, title: title.into(), status: ToolStatus::Done, output: String::new(), locations: Vec::new(), diff: None, duration: None, card: None, input: None, exit: None })
+            Item::Tool(ToolCall {
+                id: title.into(),
+                kind: ToolKind::Other,
+                title: title.into(),
+                status: ToolStatus::Done,
+                output: String::new(),
+                locations: Vec::new(),
+                diff: None,
+                duration: None,
+                card: None,
+                input: None,
+                exit: None,
+            })
         };
         let lead = vec![call("message: Worker"), call("read: a.rs")];
         let worker = vec![call("ask_agent: Reviewer: ok?"), call("answer"), call("inbox")];

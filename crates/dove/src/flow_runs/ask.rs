@@ -69,7 +69,11 @@ pub struct AskInfo {
 
 /// The question `approval_id` asks, from `run`'s record.
 pub fn info(run: &RunRecord, approval_id: &str) -> Option<AskInfo> {
-    let (ix, stamped) = run.events.iter().enumerate().find(|(_, stamped)| matches!(&stamped.ev, Ev::AskedYou { approval, .. } if approval == approval_id))?;
+    let (ix, stamped) = run
+        .events
+        .iter()
+        .enumerate()
+        .find(|(_, stamped)| matches!(&stamped.ev, Ev::AskedYou { approval, .. } if approval == approval_id))?;
     let Ev::AskedYou { node, question, shows, back_to, next, answers, choices, wait_mins, .. } = &stamped.ev else { return None };
     let timed_out = run.events[ix..].iter().find_map(|later| match &later.ev {
         Ev::Paused { node: at, reason, .. } if at == node => Some(reason.clone()),
@@ -102,7 +106,8 @@ pub fn waiting(since_ms: i64, now_ms: i64) -> String {
 
 /// The first `max` paragraphs of a shown input and whether more follow.
 pub fn preview(text: &str, max: usize) -> (Vec<String>, bool) {
-    let paragraphs: Vec<String> = text.split("\n\n").map(|p| p.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|p| !p.is_empty()).collect();
+    let paragraphs: Vec<String> =
+        text.split("\n\n").map(|p| p.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|p| !p.is_empty()).collect();
     let more = paragraphs.len() > max;
     (paragraphs.into_iter().take(max).collect(), more)
 }
@@ -214,7 +219,15 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, window: &mut Wi
                 .child(div().flex_1())
                 .child(div().text_size(px(11.5)).text_color(t.text_muted).child(waiting(asked_at, now))),
         )
-        .child(div().w_full().text_size(px(14.)).line_height(px(20.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(info.question.clone()));
+        .child(
+            div()
+                .w_full()
+                .text_size(px(14.))
+                .line_height(px(20.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text)
+                .child(info.question.clone()),
+        );
 
     if changing {
         return Some(match change_form(session, &id, &ui, &run, &info, target, &t, cx) {
@@ -226,39 +239,55 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, window: &mut Wi
     // What it asks about: one input in full (Choices: each answer side by side).
     match info.answers {
         AskAnswers::Choices if info.shows.len() >= 2 => {
-            let row = h_flex().w_full().gap(px(8.)).items_start().children(info.shows.iter().enumerate().take(info.choices.len().max(2)).map(|(ix, shown)| {
-                let selected = picked == Some(ix);
-                let ui = ui.clone();
-                let from = shown.from.as_deref().map(|node| (name(&run, node), super::find(flow.as_ref(), node).and_then(|node| node.kind.agent()).map(|agent| model_name(&agent.model))));
-                v_flex()
-                    .id(("ask-answer", ix))
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(5.))
-                    .p(px(9.))
-                    .rounded(px(8.))
-                    .bg(t.input_bg)
-                    .border_1()
-                    .border_color(if selected { t.blue } else { t.veil(0x14) })
-                    .cursor_pointer()
-                    .on_click(move |_, _, cx| {
-                        ui.update(cx, |ui, cx| {
-                            ui.picked = Some(ix);
-                            cx.notify();
+            let row = h_flex().w_full().gap(px(8.)).items_start().children(
+                info.shows.iter().enumerate().take(info.choices.len().max(2)).map(|(ix, shown)| {
+                    let selected = picked == Some(ix);
+                    let ui = ui.clone();
+                    let from = shown.from.as_deref().map(|node| {
+                        (
+                            name(&run, node),
+                            super::find(flow.as_ref(), node).and_then(|node| node.kind.agent()).map(|agent| model_name(&agent.model)),
+                        )
+                    });
+                    v_flex()
+                        .id(("ask-answer", ix))
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(5.))
+                        .p(px(9.))
+                        .rounded(px(8.))
+                        .bg(t.input_bg)
+                        .border_1()
+                        .border_color(if selected { t.blue } else { t.veil(0x14) })
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| {
+                            ui.update(cx, |ui, cx| {
+                                ui.picked = Some(ix);
+                                cx.notify();
+                            })
                         })
-                    })
-                    .child(
-                        h_flex()
-                            .gap(px(6.))
-                            .child(dot(t.blue).size(px(6.)))
-                            .child(div().text_size(px(11.5)).text_color(t.text).child(shown.port.clone()))
-                            .child(div().flex_1())
-                            .children(from.and_then(|(_, model)| model).map(|model| div().text_size(px(11.)).text_color(t.text_muted).child(model))),
-                    )
-                    .child(div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(runs::excerpt(&shown.text, 160)))
-            }));
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .child(dot(t.blue).size(px(6.)))
+                                .child(div().text_size(px(11.5)).text_color(t.text).child(shown.port.clone()))
+                                .child(div().flex_1())
+                                .children(
+                                    from.and_then(|(_, model)| model)
+                                        .map(|model| div().text_size(px(11.)).text_color(t.text_muted).child(model)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .line_height(px(17.))
+                                .text_color(t.text_secondary)
+                                .child(runs::excerpt(&shown.text, 160)),
+                        )
+                }),
+            );
             body = body.child(row);
-        },
+        }
         _ => {
             if let Some(shown) = info.shows.first() {
                 body = body.child(shown_box(&ui, &run, shown, show_all, flow.as_ref(), &t));
@@ -280,19 +309,31 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, window: &mut Wi
                                 .rounded(px(4.))
                                 .bg(t.veil(0x0f))
                                 .child(dot(t.flow.pin_text).size(px(6.)))
-                                .child(div().text_size(px(11.)).text_color(t.text).child(format!("{} · {}", shown.port, runs::lines(&shown.text))))
+                                .child(div().text_size(px(11.)).text_color(t.text).child(format!(
+                                    "{} · {}",
+                                    shown.port,
+                                    runs::lines(&shown.text)
+                                )))
                         })),
                 );
             }
-        },
+        }
     }
 
     if info.answers == AskAnswers::Typed {
         let typed = ui.read(cx).typed.clone();
         body = body.child(
-            div().w_full().h(px(30.)).px(px(8.)).rounded(px(6.)).bg(t.input_bg).border_1().border_color(t.blue).flex().items_center().child(
-                Input::new(&typed).appearance(false).px_0().py_0().text_size(px(12.)),
-            ),
+            div()
+                .w_full()
+                .h(px(30.))
+                .px(px(8.))
+                .rounded(px(6.))
+                .bg(t.input_bg)
+                .border_1()
+                .border_color(t.blue)
+                .flex()
+                .items_center()
+                .child(Input::new(&typed).appearance(false).px_0().py_0().text_size(px(12.))),
         );
         if !info.choices.is_empty() {
             body = body.child(h_flex().w_full().flex_wrap().gap(px(6.)).children(info.choices.iter().enumerate().map(|(ix, choice)| {
@@ -339,8 +380,13 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, window: &mut Wi
                     })
                 };
                 let (session, id) = (session.clone(), id.clone());
-                row.child(change).child(Btn::new("ask-approve", "Approve").primary().tall().on_click(move |_, _, cx| respond(&session, &id, "approve", None, cx)))
-            },
+                row.child(change).child(
+                    Btn::new("ask-approve", "Approve")
+                        .primary()
+                        .tall()
+                        .on_click(move |_, _, cx| respond(&session, &id, "approve", None, cx)),
+                )
+            }
             AskAnswers::Choices => {
                 let neither = {
                     let ui = ui.clone();
@@ -361,7 +407,7 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, window: &mut Wi
                         .when(ix == picked || (count == 1), Btn::primary)
                         .on_click(move |_, _, cx| respond(&session, &id, &format!("choice:{ix}"), None, cx))
                 }))
-            },
+            }
             AskAnswers::Typed => {
                 let (session, id, typed) = (session.clone(), id.clone(), ui.read(cx).typed.clone());
                 row.child(Btn::new("ask-answer", "Answer").primary().tall().on_click(move |_, _, cx| {
@@ -370,7 +416,7 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, window: &mut Wi
                         respond(&session, &id, "typed", Some(&text), cx);
                     }
                 }))
-            },
+            }
         }
         .into_any_element()
     };
@@ -389,7 +435,10 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, window: &mut Wi
 /// The step Change… sends back to unless you pick another: the one the
 /// shown input came from, else the last that ran.
 fn default_target(info: &AskInfo) -> Option<String> {
-    info.shows.iter().find_map(|shown| shown.from.clone().filter(|from| info.back_to.contains(from))).or_else(|| info.back_to.last().cloned())
+    info.shows
+        .iter()
+        .find_map(|shown| shown.from.clone().filter(|from| info.back_to.contains(from)))
+        .or_else(|| info.back_to.last().cloned())
 }
 
 /// What a shown input's step calls it ("explanation"), else the pin it came
@@ -409,12 +458,18 @@ pub(super) fn shown_name(shown: &Shown, flow: Option<&dove_flow::Flow>) -> Strin
 /// The input an Ask me node shows, its first paragraphs (Show all: every one).
 fn shown_box(ui: &Entity<AskUi>, run: &RunRecord, shown: &Shown, show_all: bool, flow: Option<&dove_flow::Flow>, t: &Tokens) -> Div {
     let from = shown.from.as_deref().map(|node| {
-        let model = super::find(flow, node).and_then(|node| node.kind.agent()).map(|agent| model_name(&agent.model)).filter(|model| !model.is_empty());
+        let model = super::find(flow, node)
+            .and_then(|node| node.kind.agent())
+            .map(|agent| model_name(&agent.model))
+            .filter(|model| !model.is_empty());
         let who = name(run, node);
-        (node_hue(flow, node, t), match model {
-            Some(model) => format!("from {who} · {model}"),
-            None => format!("from {who}"),
-        })
+        (
+            node_hue(flow, node, t),
+            match model {
+                Some(model) => format!("from {who} · {model}"),
+                None => format!("from {who}"),
+            },
+        )
     });
     let label = shown_name(shown, flow);
     let (paragraphs, more) = if show_all { (preview(&shown.text, usize::MAX).0, false) } else { preview(&shown.text, 3) };
@@ -435,7 +490,11 @@ fn shown_box(ui: &Entity<AskUi>, run: &RunRecord, shown: &Shown, show_all: bool,
                 .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.flow.pin_text).child(label))
                 .children(from.map(|(_, line)| div().text_size(px(11.)).text_color(t.text_muted).child(line))),
         )
-        .children(paragraphs.into_iter().map(|paragraph| div().w_full().text_size(px(12.)).line_height(px(17.)).text_color(t.text).child(paragraph)))
+        .children(
+            paragraphs
+                .into_iter()
+                .map(|paragraph| div().w_full().text_size(px(12.)).line_height(px(17.)).text_color(t.text).child(paragraph)),
+        )
         .when(more, |this| {
             this.child(
                 div()
@@ -469,14 +528,19 @@ fn change_form(
     let note = ui.read(cx).note.clone();
     let flow = run.flow();
     let target_name = target.as_deref().map(|node| name(run, node)).unwrap_or_else(|| "the last step".into());
-    let cost = target.as_deref().and_then(|node| run.steps().into_iter().find(|step| step.node == node)).map(|step| step.cost).filter(|cost| *cost > 0.);
+    let cost = target
+        .as_deref()
+        .and_then(|node| run.steps().into_iter().find(|step| step.node == node))
+        .map(|step| step.cost)
+        .filter(|cost| *cost > 0.);
     let cycle = {
         let (ui, back_to, target) = (ui.clone(), info.back_to.clone(), target.clone());
         move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
             if back_to.is_empty() {
                 return;
             }
-            let at = target.as_ref().and_then(|target| back_to.iter().position(|node| node == target)).map_or(0, |at| (at + 1) % back_to.len());
+            let at =
+                target.as_ref().and_then(|target| back_to.iter().position(|node| node == target)).map_or(0, |at| (at + 1) % back_to.len());
             let next = back_to[at].clone();
             ui.update(cx, |ui, cx| {
                 ui.target = Some(next);
@@ -545,7 +609,9 @@ fn change_form(
                             .child(Icon::new(IconName::ChevronDown).size(px(12.)).text_color(t.text_muted)),
                     )
                     .child(div().flex_1())
-                    .children(cost.map(|cost| div().text_size(px(11.5)).text_color(t.text_muted).child(format!("about {}", runs::money(cost))))),
+                    .children(
+                        cost.map(|cost| div().text_size(px(11.5)).text_color(t.text_muted).child(format!("about {}", runs::money(cost)))),
+                    ),
             )
             .child(
                 h_flex()
@@ -568,11 +634,20 @@ fn change_form(
 
 /// Stop: asked once. What was done so far stays in the task.
 fn stop_confirm(session: &Entity<AgentSession>, id: &Arc<str>, run: &RunRecord, info: &AskInfo, ui: &Entity<AskUi>, t: &Tokens) -> Div {
-    let done: Vec<String> = run.steps().into_iter().filter(|step| step.mark == runs::Mark::Done && step.kind == runs::StepKind::Agent).map(|step| format!("{}'s", step.name)).collect();
+    let done: Vec<String> = run
+        .steps()
+        .into_iter()
+        .filter(|step| step.mark == runs::Mark::Done && step.kind == runs::StepKind::Agent)
+        .map(|step| format!("{}'s", step.name))
+        .collect();
     let kept = match done.as_slice() {
         [] => "What was done so far stays in the task.".to_owned(),
         [one] => format!("{one} work stays in the task, so you can pick it up later."),
-        many => format!("{} and {} work stays in the task, so you can pick it up later.", many[..many.len() - 1].join(", "), many[many.len() - 1]),
+        many => format!(
+            "{} and {} work stays in the task, so you can pick it up later.",
+            many[..many.len() - 1].join(", "),
+            many[many.len() - 1]
+        ),
     };
     let next = info.next.as_deref().map(|node| format!(" {} won't start.", name(run, node))).unwrap_or_default();
     let keep = {
@@ -602,7 +677,9 @@ fn stop_confirm(session: &Entity<AgentSession>, id: &Arc<str>, run: &RunRecord, 
                 .gap(px(6.))
                 .child(div().flex_1())
                 .child(Btn::new("ask-keep-waiting", "Keep waiting").tall().on_click(keep))
-                .child(Btn::new("ask-stop-run", "Stop").primary().tall().on_click(move |_, _, cx| respond(&session, &id, "decline", None, cx))),
+                .child(
+                    Btn::new("ask-stop-run", "Stop").primary().tall().on_click(move |_, _, cx| respond(&session, &id, "decline", None, cx)),
+                ),
         )
 }
 
@@ -637,10 +714,23 @@ fn timed_out_card(session: &Entity<AgentSession>, id: &Arc<str>, info: &AskInfo,
                 .child(Icon::new(IconName::Clock).size(px(14.)).text_color(t.text_secondary))
                 .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(format!("Stopped: {why}"))),
         )
-        .child(div().w_full().text_size(px(13.5)).line_height(px(19.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(info.question.clone()))
-        .child(div().w_full().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_secondary).child(format!(
-            "This Ask me node is set to stop after {wait}. Nothing was lost and nothing ran while it waited."
-        )))
+        .child(
+            div()
+                .w_full()
+                .text_size(px(13.5))
+                .line_height(px(19.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text)
+                .child(info.question.clone()),
+        )
+        .child(
+            div()
+                .w_full()
+                .text_size(px(11.5))
+                .line_height(px(16.))
+                .text_color(t.text_secondary)
+                .child(format!("This Ask me node is set to stop after {wait}. Nothing was lost and nothing ran while it waited.")),
+        )
         .child(
             h_flex()
                 .w_full()
@@ -668,11 +758,10 @@ impl Global for Folded {}
 /// panel, whatever task is open there, a flow's question from another
 /// task, with Open task, Change… and Approve. The arrow folds it to one line.
 pub fn panel_strip(open: Option<&Entity<AgentSession>>, cx: &mut App) -> Option<AnyElement> {
-    let (session, approval) = crate::agents::AgentStore::read_global(cx)
-        .sessions()
-        .iter()
-        .filter(|session| open != Some(*session))
-        .find_map(|session| session.read(cx).approvals().find(|approval| is_ask(&approval.id)).map(|approval| (session.clone(), approval.clone())))?;
+    let (session, approval) =
+        crate::agents::AgentStore::read_global(cx).sessions().iter().filter(|session| open != Some(*session)).find_map(|session| {
+            session.read(cx).approvals().find(|approval| is_ask(&approval.id)).map(|approval| (session.clone(), approval.clone()))
+        })?;
     let run = super::record(run_of(&approval.id)?, cx)?;
     let info = info(&run, &approval.id)?;
     let t = tokens(cx);
@@ -696,7 +785,16 @@ pub fn panel_strip(open: Option<&Entity<AgentSession>>, cx: &mut App) -> Option<
         .cursor_pointer()
         .on_click(fold)
         .child(dot(t.yellow).size(px(6.)))
-        .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(format!("{task} asks you")))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text)
+                .child(format!("{task} asks you")),
+        )
         .child(Icon::new(if folded { IconName::ChevronDown } else { IconName::ChevronUp }).size(px(11.)).text_color(t.text_muted));
     let mut strip = v_flex()
         .flex_none()
@@ -727,19 +825,22 @@ pub fn panel_strip(open: Option<&Entity<AgentSession>>, cx: &mut App) -> Option<
             crate::panes::agents_panel::open_task(session.clone(), window, cx);
         }
     };
-    let buttons = h_flex().w_full().gap(px(6.)).child(Btn::new("panel-ask-open", "Open task").on_click(open_task.clone())).child(div().flex_1());
+    let buttons =
+        h_flex().w_full().gap(px(6.)).child(Btn::new("panel-ask-open", "Open task").on_click(open_task.clone())).child(div().flex_1());
     let buttons = match info.answers {
         AskAnswers::ApproveChange => {
             let (session, id) = (session.clone(), id.clone());
-            buttons
-                .child(Btn::new("panel-ask-change", "Change…").on_click(change))
-                .child(Btn::new("panel-ask-approve", "Approve").primary().on_click(move |_, _, cx| respond(&session, &id, "approve", None, cx)))
-        },
+            buttons.child(Btn::new("panel-ask-change", "Change…").on_click(change)).child(
+                Btn::new("panel-ask-approve", "Approve").primary().on_click(move |_, _, cx| respond(&session, &id, "approve", None, cx)),
+            )
+        }
         _ => buttons.child(Btn::new("panel-ask-answer", "Answer").primary().on_click(open_task)),
     };
     strip = strip
         .child(div().w_full().text_size(px(12.5)).line_height(px(18.)).text_color(t.text).child(info.question.clone()))
-        .children(shown.map(|shown| div().w_full().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).line_clamp(2).child(shown)))
+        .children(
+            shown.map(|shown| div().w_full().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).line_clamp(2).child(shown)),
+        )
         .child(buttons);
     Some(strip.into_any_element())
 }
@@ -780,14 +881,9 @@ pub fn board_section(session: &Entity<AgentSession>, approval: &Approval, spent:
             .pt(px(9.))
             .border_t_1()
             .border_color(t.veil(0x12))
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_start()
-                    .gap(px(6.))
-                    .child(div().mt(px(6.)).child(dot(t.yellow).size(px(6.))))
-                    .child(div().flex_1().min_w_0().text_size(px(12.)).line_height(px(17.)).text_color(t.text).child(short_question(&info.question))),
-            )
+            .child(h_flex().w_full().items_start().gap(px(6.)).child(div().mt(px(6.)).child(dot(t.yellow).size(px(6.)))).child(
+                div().flex_1().min_w_0().text_size(px(12.)).line_height(px(17.)).text_color(t.text).child(short_question(&info.question)),
+            ))
             .child(
                 h_flex()
                     .w_full()

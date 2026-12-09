@@ -12,17 +12,12 @@
 //! lines back to the file. Both act on the same set the agents panel and the
 //! Changes page read, so the others follow.
 
-use std::{
-    collections::HashMap,
-    ops::Range,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, ops::Range, sync::Arc, time::Duration};
 
 use dove_diff::{Diff, DiffOptions, LineMapping, Picks, RangeMapping, Side};
 use gpui_kit::component::input::{
-    EditorState, GutterDecoration, GutterDecorationCollection, LineBackground, LineBackgroundCollection, LineGap,
-    OverviewRulerDecoration, OverviewRulerDecorationCollection, OverviewRulerLane, RopeExt as _,
+    EditorState, GutterDecoration, GutterDecorationCollection, LineBackground, LineBackgroundCollection, LineGap, OverviewRulerDecoration,
+    OverviewRulerDecorationCollection, OverviewRulerLane, RopeExt as _,
 };
 
 use gpui_kit::*;
@@ -31,8 +26,8 @@ use super::FilePanel;
 use crate::{
     agents::AgentSession,
     changes::{Act, ChangeSet, ChangeSetEvent, FileId, Part, SideText},
-    kit::{Btn, Role, role_icon},
     chrome::hover_card::AgentNote,
+    kit::{Btn, Role, role_icon},
     project::NoticeLevel,
     tasks,
     theme::{Tokens, tokens, with_alpha},
@@ -213,15 +208,7 @@ impl AgentChanges {
         });
         let store = crate::agents::AgentStore::global(cx);
         let store = cx.observe(&store, |this, _, cx| this.agent_changes.schedule(cx));
-        Self {
-            hunks: Vec::new(),
-            gutter,
-            backgrounds,
-            ruler,
-            watched: HashMap::new(),
-            placing: Task::ready(()),
-            _store: store,
-        }
+        Self { hunks: Vec::new(), gutter, backgrounds, ruler, watched: HashMap::new(), placing: Task::ready(()), _store: store }
     }
 
     pub fn hunks(&self) -> &[AgentHunk] {
@@ -312,9 +299,8 @@ impl FilePanel {
         }
         let buffer: Arc<str> = self.editor.read(cx).text().to_string().into();
         let inputs: Vec<(Arc<str>, Arc<str>)> = sources.iter().map(|source| (source.old.clone(), source.new.clone())).collect();
-        let placing = cx.background_executor().spawn(async move {
-            inputs.iter().map(|(old, new)| place(old, new, &buffer)).collect::<Vec<_>>()
-        });
+        let placing =
+            cx.background_executor().spawn(async move { inputs.iter().map(|(old, new)| place(old, new, &buffer)).collect::<Vec<_>>() });
         let previous = std::mem::replace(&mut self.agent_changes.placing, Task::ready(()));
         self.agent_changes.placing = cx.spawn(async move |this, cx| {
             previous.await;
@@ -495,14 +481,8 @@ impl FilePanel {
         let Some(hunk) = self.agent_changes.hunks.get(ix).cloned() else {
             return;
         };
-        let files: Vec<FileId> = hunk
-            .set
-            .read(cx)
-            .files()
-            .iter()
-            .filter(|file| file.agents.contains(&hunk.agent))
-            .map(|file| file.id)
-            .collect();
+        let files: Vec<FileId> =
+            hunk.set.read(cx).files().iter().filter(|file| file.agents.contains(&hunk.agent)).map(|file| file.id).collect();
         for file in files {
             let set = hunk.set.clone();
             let task = if keep {
@@ -529,9 +509,10 @@ impl FilePanel {
     /// The files `ix`'s agent changed in its task, for "Keep all of
     /// Worker's changes  3 files".
     pub(super) fn agent_file_count(&self, ix: usize, cx: &App) -> usize {
-        self.agent_changes.hunks.get(ix).map_or(0, |hunk| {
-            hunk.set.read(cx).files().iter().filter(|file| file.agents.contains(&hunk.agent)).count()
-        })
+        self.agent_changes
+            .hunks
+            .get(ix)
+            .map_or(0, |hunk| hunk.set.read(cx).files().iter().filter(|file| file.agents.contains(&hunk.agent)).count())
     }
 
     /// The agent's change on 0-based `line` as the hover card names it:
@@ -592,9 +573,18 @@ fn render_hunk(ix: usize, hunk: &AgentHunk, panel: WeakEntity<FilePanel>, cx: &m
                 .child(Btn::new(("hunk-undo", ix), "Undo").small().on_click(move |_, window, cx| {
                     let _ = undo.update(cx, |this, cx| this.undo_agent_hunk(ix, window, cx));
                 }))
-                .child(Btn::new(("hunk-keep", ix), "Keep").small().primary().kbd(crate::palette::keys_in(&crate::actions::KeepChanges, &[crate::actions::FILE_CONTEXT, "Input"], cx).unwrap_or_default()).on_click(move |_, window, cx| {
-                    let _ = keep.update(cx, |this, cx| this.keep_agent_hunk(ix, window, cx));
-                })),
+                .child(
+                    Btn::new(("hunk-keep", ix), "Keep")
+                        .small()
+                        .primary()
+                        .kbd(
+                            crate::palette::keys_in(&crate::actions::KeepChanges, &[crate::actions::FILE_CONTEXT, "Input"], cx)
+                                .unwrap_or_default(),
+                        )
+                        .on_click(move |_, window, cx| {
+                            let _ = keep.update(cx, |this, cx| this.keep_agent_hunk(ix, window, cx));
+                        }),
+                ),
         )
         .children(hunk.placed.removed.iter().map(|line| removed_line(line, line_height, &t)))
         .on_mouse_down(MouseButton::Right, move |event, window, cx| {

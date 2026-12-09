@@ -135,7 +135,8 @@ fn the_prompt_labels_each_file_with_its_path() {
     let inputs = crate::prompt::PromptInputs::discover(&cwd, None, &w.path("home"), &w.path("agent"));
     let project = crate::prompt::build_system_prompt(&inputs).remove(1);
     // The prompt writes paths with `/` on every platform.
-    let personal = format!("<file path=\"{}\">\npersonal\n</file>", w.path("agent").join("AGENTS.md").display().to_string().replace('\\', "/"));
+    let personal =
+        format!("<file path=\"{}\">\npersonal\n</file>", w.path("agent").join("AGENTS.md").display().to_string().replace('\\', "/"));
     let rule = "<file path=\".dove/rules/style.md\">\nstyle\n</file>".to_owned();
     let (at_personal, at_rule) = (project.find(&personal), project.find(&rule));
     assert!(at_personal.is_some() && at_rule.is_some(), "{project}");
@@ -178,7 +179,10 @@ fn imports_nest_four_levels_and_never_repeat() {
 #[test]
 fn comments_for_maintainers_are_left_out() {
     let w = World::new();
-    w.write("home/code/repo/AGENTS.md", "Keep.\n<!-- maintainers only -->\n<!--\nlong\n-->\n```\n<!-- code -->\n```\nInline <!-- stays -->\n");
+    w.write(
+        "home/code/repo/AGENTS.md",
+        "Keep.\n<!-- maintainers only -->\n<!--\nlong\n-->\n```\n<!-- code -->\n```\nInline <!-- stays -->\n",
+    );
     let content = &w.found("home/code/repo")[0].content;
     assert_eq!(content, "Keep.\n```\n<!-- code -->\n```\nInline <!-- stays -->\n");
 }

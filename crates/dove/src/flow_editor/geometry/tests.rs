@@ -176,7 +176,12 @@ fn rounded_corners_keep_the_path_joined() {
 
 #[test]
 fn a_node_whose_server_isnt_installed_says_so_and_offers_one_that_is() {
-    let kind = NodeKind::McpTool { title: "Decompiler".into(), server: "ghidra".into(), tool: "decompile_function".into(), args: Default::default() };
+    let kind = NodeKind::McpTool {
+        title: "Decompiler".into(),
+        server: "ghidra".into(),
+        tool: "decompile_function".into(),
+        args: Default::default(),
+    };
     assert_eq!(missing_server(&kind, &["ida".to_owned()]), Some("ghidra"));
     assert_eq!(missing_server(&kind, &["ghidra".to_owned()]), None);
     let analyst = reverse().graph.node(&NodeId::new("analyst")).unwrap().kind.clone();

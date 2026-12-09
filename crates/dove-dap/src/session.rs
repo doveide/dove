@@ -23,10 +23,8 @@ use crate::{
     client::{Client, ClientError, ClientEvent, REQUEST_TIMEOUT},
     launch::{LaunchConfig, RequestKind},
     protocol::{
-        Breakpoint, Capabilities, DataBreakpoint, DataBreakpointInfo, EvaluateResponse, ExceptionInfoResponse,
-        FunctionBreakpoint, Scope, SetVariableResponse, Source, SourceBreakpoint, StackFrame, StartDebuggingArguments,
-        Thread, Variable,
-        parse_body,
+        Breakpoint, Capabilities, DataBreakpoint, DataBreakpointInfo, EvaluateResponse, ExceptionInfoResponse, FunctionBreakpoint, Scope,
+        SetVariableResponse, Source, SourceBreakpoint, StackFrame, StartDebuggingArguments, Thread, Variable, parse_body,
     },
 };
 
@@ -99,20 +97,13 @@ impl SessionEvent {
                 "exited" => SessionEvent::Exited(parse_body(&event.body)),
                 "terminated" => SessionEvent::Terminated(parse_body(&event.body)),
                 "process" => SessionEvent::Process(parse_body(&event.body)),
-                "capabilities" => SessionEvent::Capabilities(
-                    event
-                        .body
-                        .get("capabilities")
-                        .map(parse_body)
-                        .unwrap_or_default(),
-                ),
+                "capabilities" => SessionEvent::Capabilities(event.body.get("capabilities").map(parse_body).unwrap_or_default()),
                 "invalidated" => SessionEvent::Invalidated,
                 _ => SessionEvent::Other(event.event),
             },
-            ClientEvent::Request(request) if request.command == "startDebugging" => SessionEvent::StartDebugging {
-                arguments: parse_body(&request.arguments),
-                request,
-            },
+            ClientEvent::Request(request) if request.command == "startDebugging" => {
+                SessionEvent::StartDebugging { arguments: parse_body(&request.arguments), request }
+            }
             ClientEvent::Request(request) => SessionEvent::Request(request),
             ClientEvent::Log(line) => SessionEvent::Log(line),
             ClientEvent::Closed(reason) => SessionEvent::Closed(reason),
@@ -177,20 +168,12 @@ impl Session {
     /// connection to the same adapter, launched or attached with the
     /// configuration it gave.
     pub async fn start_child(&self, arguments: StartDebuggingArguments, options: &StartOptions) -> Result<Started, ClientError> {
-        let address = self
-            .client
-            .address()
-            .ok_or_else(|| ClientError::Io("this adapter cannot start child sessions".into()))?;
+        let address = self.client.address().ok_or_else(|| ClientError::Io("this adapter cannot start child sessions".into()))?;
         let adapter = self.client.adapter();
         let client = Arc::new(smol::unblock(move || Client::connect(adapter, address)).await?);
         let request = if arguments.request == "attach" { "attach" } else { "launch" };
         let mut config = self.config.clone();
-        config.name = arguments
-            .configuration
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or(config.name);
+        config.name = arguments.configuration.get("name").and_then(Value::as_str).map(str::to_owned).unwrap_or(config.name);
         Self::handshake(client, config, request, arguments.configuration, options).await
     }
 
@@ -211,10 +194,9 @@ impl Session {
         }
         // `initialized` comes before or after the launch response depending
         // on the adapter; a failed launch never sends it.
-        let first = smol::future::or(
-            async { First::Initialized(client.initialized(LAUNCH_TIMEOUT).await) },
-            async { First::Launched(launch.as_mut().await) },
-        )
+        let first = smol::future::or(async { First::Initialized(client.initialized(LAUNCH_TIMEOUT).await) }, async {
+            First::Launched(launch.as_mut().await)
+        })
         .await;
         let launched = match first {
             First::Initialized(result) => {
@@ -227,12 +209,7 @@ impl Session {
                 Some(())
             }
         };
-        let session = Session {
-            client,
-            capabilities,
-            config,
-            events,
-        };
+        let session = Session { client, capabilities, config, events };
         let mut breakpoints = Vec::with_capacity(options.breakpoints.len());
         for (path, lines) in &options.breakpoints {
             let set = match session.set_breakpoints(path, lines).await {
@@ -312,12 +289,7 @@ impl Session {
 
     /// The exception filters the adapter turns on by default.
     pub fn default_exception_filters(&self) -> Vec<String> {
-        self.capabilities
-            .exception_breakpoint_filters
-            .iter()
-            .filter(|filter| filter.default)
-            .map(|filter| filter.filter.clone())
-            .collect()
+        self.capabilities.exception_breakpoint_filters.iter().filter(|filter| filter.default).map(|filter| filter.filter.clone()).collect()
     }
 
     /// Set the breakpoints of `path` (replacing its previous ones).
@@ -325,14 +297,8 @@ impl Session {
         let breakpoints: Vec<SourceBreakpoint> = breakpoints
             .iter()
             .map(|breakpoint| SourceBreakpoint {
-                condition: breakpoint
-                    .condition
-                    .clone()
-                    .filter(|_| self.capabilities.supports_conditional_breakpoints),
-                hit_condition: breakpoint
-                    .hit_condition
-                    .clone()
-                    .filter(|_| self.capabilities.supports_hit_conditional_breakpoints),
+                condition: breakpoint.condition.clone().filter(|_| self.capabilities.supports_conditional_breakpoints),
+                hit_condition: breakpoint.hit_condition.clone().filter(|_| self.capabilities.supports_hit_conditional_breakpoints),
                 log_message: breakpoint.log_message.clone().filter(|_| self.capabilities.supports_log_points),
                 ..breakpoint.clone()
             })
@@ -356,18 +322,12 @@ impl Session {
     }
 
     pub async fn set_function_breakpoints(&self, breakpoints: &[FunctionBreakpoint]) -> Result<Vec<Breakpoint>, ClientError> {
-        let body = self
-            .client
-            .request("setFunctionBreakpoints", json!({ "breakpoints": breakpoints }))
-            .await?;
+        let body = self.client.request("setFunctionBreakpoints", json!({ "breakpoints": breakpoints })).await?;
         Ok(parse_list(&body, "breakpoints"))
     }
 
     pub async fn set_exception_breakpoints(&self, filters: &[String]) -> Result<(), ClientError> {
-        self.client
-            .request("setExceptionBreakpoints", json!({ "filters": filters }))
-            .await
-            .map(drop)
+        self.client.request("setExceptionBreakpoints", json!({ "filters": filters })).await.map(drop)
     }
 
     /// Whether the adapter can stop when a value changes (data
@@ -392,10 +352,7 @@ impl Session {
 
     /// Set the data breakpoints (replacing the previous ones).
     pub async fn set_data_breakpoints(&self, breakpoints: &[DataBreakpoint]) -> Result<Vec<Breakpoint>, ClientError> {
-        let body = self
-            .client
-            .request("setDataBreakpoints", json!({ "breakpoints": breakpoints }))
-            .await?;
+        let body = self.client.request("setDataBreakpoints", json!({ "breakpoints": breakpoints })).await?;
         Ok(parse_list(&body, "breakpoints"))
     }
 
@@ -406,33 +363,18 @@ impl Session {
     /// The top `levels` frames of `thread` (0: all) and how many there
     /// are in all, when the adapter says.
     pub async fn stack_trace(&self, thread: i64, levels: u32) -> Result<(Vec<StackFrame>, Option<u32>), ClientError> {
-        let body = self
-            .client
-            .request(
-                "stackTrace",
-                json!({ "threadId": thread, "startFrame": 0, "levels": levels }),
-            )
-            .await?;
+        let body = self.client.request("stackTrace", json!({ "threadId": thread, "startFrame": 0, "levels": levels })).await?;
         let total = body.get("totalFrames").and_then(Value::as_u64).map(|n| n as u32);
         Ok((parse_list(&body, "stackFrames"), total))
     }
 
     pub async fn scopes(&self, frame: i64) -> Result<Vec<Scope>, ClientError> {
-        Ok(parse_list(
-            &self.client.request("scopes", json!({ "frameId": frame })).await?,
-            "scopes",
-        ))
+        Ok(parse_list(&self.client.request("scopes", json!({ "frameId": frame })).await?, "scopes"))
     }
 
     /// The children of a variables reference.
     pub async fn variables(&self, reference: i64) -> Result<Vec<Variable>, ClientError> {
-        Ok(parse_list(
-            &self
-                .client
-                .request("variables", json!({ "variablesReference": reference }))
-                .await?,
-            "variables",
-        ))
+        Ok(parse_list(&self.client.request("variables", json!({ "variablesReference": reference })).await?, "variables"))
     }
 
     /// Evaluate `expression` in `frame` (the top frame when `None`).
@@ -445,24 +387,13 @@ impl Session {
         }
         match self.client.request("evaluate", arguments).await {
             Ok(body) => Ok(parse_body(&body)),
-            Err(ClientError::Failed { command, message }) => Err(ClientError::Failed {
-                command,
-                message: expression_error(&message),
-            }),
+            Err(ClientError::Failed { command, message }) => Err(ClientError::Failed { command, message: expression_error(&message) }),
             Err(err) => Err(err),
         }
     }
 
     pub async fn set_variable(&self, reference: i64, name: &str, value: &str) -> Result<SetVariableResponse, ClientError> {
-        Ok(parse_body(
-            &self
-                .client
-                .request(
-                    "setVariable",
-                    json!({ "variablesReference": reference, "name": name, "value": value }),
-                )
-                .await?,
-        ))
+        Ok(parse_body(&self.client.request("setVariable", json!({ "variablesReference": reference, "name": name, "value": value })).await?))
     }
 
     /// Resume `thread`. Returns whether every thread resumed (the adapter's
@@ -474,24 +405,15 @@ impl Session {
 
     /// Step over one line, or one instruction.
     pub async fn step_over(&self, thread: i64, granularity: Granularity) -> Result<(), ClientError> {
-        self.client
-            .request("next", self.step_arguments(thread, granularity))
-            .await
-            .map(drop)
+        self.client.request("next", self.step_arguments(thread, granularity)).await.map(drop)
     }
 
     pub async fn step_in(&self, thread: i64, granularity: Granularity) -> Result<(), ClientError> {
-        self.client
-            .request("stepIn", self.step_arguments(thread, granularity))
-            .await
-            .map(drop)
+        self.client.request("stepIn", self.step_arguments(thread, granularity)).await.map(drop)
     }
 
     pub async fn step_out(&self, thread: i64) -> Result<(), ClientError> {
-        self.client
-            .request("stepOut", self.step_arguments(thread, Granularity::Line))
-            .await
-            .map(drop)
+        self.client.request("stepOut", self.step_arguments(thread, Granularity::Line)).await.map(drop)
     }
 
     fn step_arguments(&self, thread: i64, granularity: Granularity) -> Value {
@@ -511,20 +433,13 @@ impl Session {
 
     /// Why `thread` stopped on an exception.
     pub async fn exception_info(&self, thread: i64) -> Result<ExceptionInfoResponse, ClientError> {
-        Ok(parse_body(
-            &self.client.request("exceptionInfo", json!({ "threadId": thread })).await?,
-        ))
+        Ok(parse_body(&self.client.request("exceptionInfo", json!({ "threadId": thread })).await?))
     }
 
     /// The text of a source that has no file (`sourceReference`).
     pub async fn source(&self, source: &Source) -> Result<String, ClientError> {
-        let body = self
-            .client
-            .request(
-                "source",
-                json!({ "source": source, "sourceReference": source.source_reference.unwrap_or(0) }),
-            )
-            .await?;
+        let body =
+            self.client.request("source", json!({ "source": source, "sourceReference": source.source_reference.unwrap_or(0) })).await?;
         Ok(body.get("content").and_then(Value::as_str).unwrap_or_default().to_owned())
     }
 
@@ -535,11 +450,7 @@ impl Session {
     }
 
     pub async fn restart(&self) -> Result<(), ClientError> {
-        self.client
-            .send("restart", json!({ "arguments": self.config.arguments() }))?
-            .wait(LAUNCH_TIMEOUT)
-            .await
-            .map(drop)
+        self.client.send("restart", json!({ "arguments": self.config.arguments() }))?.wait(LAUNCH_TIMEOUT).await.map(drop)
     }
 
     /// End the session: ask the program to end (`terminate`, when the
@@ -553,10 +464,7 @@ impl Session {
         {
             let _ = pending.wait(Duration::from_secs(2)).await;
         }
-        if let Ok(pending) = self
-            .client
-            .send("disconnect", json!({ "terminateDebuggee": launched, "restart": false }))
-        {
+        if let Ok(pending) = self.client.send("disconnect", json!({ "terminateDebuggee": launched, "restart": false })) {
             let _ = pending.wait(Duration::from_secs(5)).await;
         }
         self.client.kill();
@@ -630,10 +538,7 @@ fn strip_expression_place(line: &str) -> &str {
 
 /// The array under `key` of a response body, each element defaulted.
 fn parse_list<T: for<'de> serde::Deserialize<'de> + Default>(body: &Value, key: &str) -> Vec<T> {
-    body.get(key)
-        .and_then(Value::as_array)
-        .map(|items| items.iter().map(parse_body).collect())
-        .unwrap_or_default()
+    body.get(key).and_then(Value::as_array).map(|items| items.iter().map(parse_body).collect()).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -666,18 +571,12 @@ mod tests {
         }));
         let SessionEvent::Capabilities(capabilities) = capabilities else { panic!() };
         assert!(capabilities.supports_restart_request);
-        assert_eq!(
-            SessionEvent::from_client(ClientEvent::Closed(None)),
-            SessionEvent::Closed(None)
-        );
+        assert_eq!(SessionEvent::from_client(ClientEvent::Closed(None)), SessionEvent::Closed(None));
     }
 
     #[test]
     fn list_bodies_parse_each_item() {
-        let threads: Vec<Thread> = parse_list(
-            &json!({"threads": [{"id": 1, "name": "main"}, {"id": 18}]}),
-            "threads",
-        );
+        let threads: Vec<Thread> = parse_list(&json!({"threads": [{"id": 1, "name": "main"}, {"id": 18}]}), "threads");
         assert_eq!(threads.len(), 2);
         assert_eq!(threads[1].name, "");
         let none: Vec<Thread> = parse_list(&json!({}), "threads");

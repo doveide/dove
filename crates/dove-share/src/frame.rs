@@ -21,9 +21,17 @@ pub(crate) type Bytes = Arc<[u8]>;
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub(crate) enum Frame {
-    Hello { protocol: u32, info: PeerInfo },
-    Welcome { host: PeerInfo, peers: Vec<PeerInfo> },
-    Denied { reason: String },
+    Hello {
+        protocol: u32,
+        info: PeerInfo,
+    },
+    Welcome {
+        host: PeerInfo,
+        peers: Vec<PeerInfo>,
+    },
+    Denied {
+        reason: String,
+    },
     /// `from` is stamped by the host; what a guest puts there is ignored.
     Payload {
         #[serde(default)]
@@ -32,11 +40,22 @@ pub(crate) enum Frame {
         to: Option<PeerId>,
         payload: Value,
     },
-    PeerJoined { info: PeerInfo },
-    PeerLeft { peer: PeerId, reason: String },
-    Ping { nonce: u64 },
-    Pong { nonce: u64 },
-    Bye { reason: String },
+    PeerJoined {
+        info: PeerInfo,
+    },
+    PeerLeft {
+        peer: PeerId,
+        reason: String,
+    },
+    Ping {
+        nonce: u64,
+    },
+    Pong {
+        nonce: u64,
+    },
+    Bye {
+        reason: String,
+    },
 }
 
 /// [`Frame::Payload`] by reference, so a payload is encoded without a copy.
@@ -108,9 +127,7 @@ pub(crate) fn hello(body: &[u8]) -> Result<PeerInfo, String> {
     }
     let protocol = value.get("protocol").and_then(Value::as_u64).unwrap_or(0);
     if protocol != u64::from(PROTOCOL) {
-        return Err(format!(
-            "The host's dove speaks Live Share protocol {PROTOCOL} and yours speaks {protocol}. Update the older dove."
-        ));
+        return Err(format!("The host's dove speaks Live Share protocol {PROTOCOL} and yours speaks {protocol}. Update the older dove."));
     }
     match serde_json::from_value::<Frame>(value) {
         Ok(Frame::Hello { info, .. }) => Ok(info),

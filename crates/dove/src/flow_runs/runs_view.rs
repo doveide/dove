@@ -11,11 +11,7 @@
 //! picked; while a run replays, [`RunsView::header_title`] and
 //! [`RunsView::header_right`] say which.
 
-use std::{
-    collections::HashMap,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use dove_agents::{FlowChoice, TriggerPayload};
 use dove_flow::{
@@ -160,7 +156,9 @@ impl RunsView {
     }
 
     fn loaded_runs(&mut self, runs: Vec<RunRecord>, cx: &mut Context<Self>) {
-        let changed = !self.loaded || runs.len() != self.runs.len() || runs.iter().zip(&self.runs).any(|(new, old)| new.events.len() != old.events.len() || new.head.id != old.head.id);
+        let changed = !self.loaded
+            || runs.len() != self.runs.len()
+            || runs.iter().zip(&self.runs).any(|(new, old)| new.events.len() != old.events.len() || new.head.id != old.head.id);
         self.loaded = true;
         if changed {
             self.runs = runs.into_iter().map(Arc::new).collect();
@@ -189,7 +187,7 @@ impl RunsView {
             super::replay::ReplayEvent::RunAgain { run, node } => {
                 this.again = Some(Again { run: run.clone(), node: node.clone(), model: None, save: false });
                 cx.notify();
-            },
+            }
         })
         .detach();
         self.replay = Some(replay);
@@ -260,10 +258,13 @@ impl RunsView {
                     1 => format!("keeps {}", steps[0].name),
                     n => format!("keeps {n} steps"),
                 };
-                item(&step.name, Box::new(move |view, _, cx| {
-                    view.again = Some(Again { run: run.clone(), node: node.clone(), model: None, save: false });
-                    cx.notify();
-                }))
+                item(
+                    &step.name,
+                    Box::new(move |view, _, cx| {
+                        view.again = Some(Again { run: run.clone(), node: node.clone(), model: None, save: false });
+                        cx.notify();
+                    }),
+                )
                 .detail(keeps)
             })
             .collect();
@@ -276,47 +277,66 @@ impl RunsView {
             {
                 let closed = session.as_deref().is_none_or(|id| super::session_of(id, cx).is_none());
                 let session = session.clone();
-                item("Open the task", Box::new(move |_, window, cx| {
-                    if let Some(session) = session.as_deref().and_then(|id| super::session_of(id, cx)) {
-                        super::open_task(session, window, cx);
-                    }
-                }))
+                item(
+                    "Open the task",
+                    Box::new(move |_, window, cx| {
+                        if let Some(session) = session.as_deref().and_then(|id| super::session_of(id, cx)) {
+                            super::open_task(session, window, cx);
+                        }
+                    }),
+                )
                 .icon(IconName::ListChecks)
                 .disabled(closed)
             },
             MenuItem::separator(),
             {
                 let run = run.clone();
-                item("Run again with the same request", Box::new(move |_, window, cx| same_request(&run, window, cx))).icon(IconName::RefreshCw)
+                item("Run again with the same request", Box::new(move |_, window, cx| same_request(&run, window, cx)))
+                    .icon(IconName::RefreshCw)
             },
             MenuItem::new("Run again from a step").icon(IconName::RotateCcw).submenu(from).submenu_width(200.),
             {
                 let id = run.head.id.clone();
-                item("Compare with…", Box::new(move |view, _, cx| {
-                    view.comparing = Some(id.clone());
-                    cx.notify();
-                }))
+                item(
+                    "Compare with…",
+                    Box::new(move |view, _, cx| {
+                        view.comparing = Some(id.clone());
+                        cx.notify();
+                    }),
+                )
                 .icon(IconName::Columns2)
             },
             MenuItem::separator(),
             {
                 let run = run.clone();
-                item("Copy a summary", Box::new(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(run.summary(&when(run.head.started_at)))))).icon(IconName::Copy)
+                item(
+                    "Copy a summary",
+                    Box::new(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(run.summary(&when(run.head.started_at))))),
+                )
+                .icon(IconName::Copy)
             },
             {
                 let run = run.clone();
-                item("Delete this run", Box::new(move |view, window, cx| {
-                    // A run still going (one waiting on Ask me) keeps its file: its question is drawn from it.
-                    if super::live_runs(cx).contains_key(&run.head.id) {
-                        crate::workspace::notify(window, cx, crate::project::NoticeLevel::Info, "This run is still going. Stop it first, then delete it.".to_owned());
-                        return;
-                    }
-                    if let Some(store) = super::store() {
-                        let _ = store.delete(&run.head.flow, &run.head.id);
-                    }
-                    view.runs.retain(|found| found.head.id != run.head.id);
-                    cx.notify();
-                }))
+                item(
+                    "Delete this run",
+                    Box::new(move |view, window, cx| {
+                        // A run still going (one waiting on Ask me) keeps its file: its question is drawn from it.
+                        if super::live_runs(cx).contains_key(&run.head.id) {
+                            crate::workspace::notify(
+                                window,
+                                cx,
+                                crate::project::NoticeLevel::Info,
+                                "This run is still going. Stop it first, then delete it.".to_owned(),
+                            );
+                            return;
+                        }
+                        if let Some(store) = super::store() {
+                            let _ = store.delete(&run.head.flow, &run.head.id);
+                        }
+                        view.runs.retain(|found| found.head.id != run.head.id);
+                        cx.notify();
+                    }),
+                )
                 .icon(IconName::Trash)
                 .danger()
             },
@@ -400,13 +420,23 @@ impl RunsView {
             .child(match top {
                 Some((name, share, model)) => {
                     let model = super::model_name(&model);
-                    tile(format!("{name} {}%", (share * 100.).round()), if model.is_empty() { "of the cost".into() } else { format!("of the cost · {model}") }, top_hue.unwrap_or(t.text))
-                },
+                    tile(
+                        format!("{name} {}%", (share * 100.).round()),
+                        if model.is_empty() { "of the cost".into() } else { format!("of the cost · {model}") },
+                        top_hue.unwrap_or(t.text),
+                    )
+                }
                 None => tile("—".into(), "of the cost".into(), t.text),
             })
     }
 
-    fn render_filters(&self, runs: &[Arc<RunRecord>], live: &HashMap<String, Entity<crate::agents::AgentSession>>, t: &Tokens, cx: &mut Context<Self>) -> Div {
+    fn render_filters(
+        &self,
+        runs: &[Arc<RunRecord>],
+        live: &HashMap<String, Entity<crate::agents::AgentSession>>,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let now = chrono::Utc::now().timestamp_millis();
         let in_range: Vec<&Arc<RunRecord>> = runs.iter().filter(|run| self.range.contains(run, now, day_start_ms())).collect();
         let selected = Filter::ALL.iter().position(|filter| *filter == self.filter);
@@ -427,7 +457,9 @@ impl RunsView {
             .w_full()
             .gap(px(10.))
             .child(seg)
-            .when(self.filter == Filter::Tries, |this| this.child(div().text_size(px(11.5)).text_color(t.text_muted).child("Tries run on a copy of your files")))
+            .when(self.filter == Filter::Tries, |this| {
+                this.child(div().text_size(px(11.5)).text_color(t.text_muted).child("Tries run on a copy of your files"))
+            })
             .child(div().flex_1())
             .child(
                 h_flex()
@@ -506,14 +538,30 @@ impl RunsView {
                 }),
             )
             .child(cell(22.).child(icon))
-            .child(cell(40.).child(div().text_size(px(12.)).font_family(crate::theme::MONO_FONT).text_color(t.text_muted).child(format!("#{}", run.head.number))))
+            .child(
+                cell(40.).child(
+                    div()
+                        .text_size(px(12.))
+                        .font_family(crate::theme::MONO_FONT)
+                        .text_color(t.text_muted)
+                        .child(format!("#{}", run.head.number)),
+                ),
+            )
             .child(
                 cell(330.).min_w_0().child(
                     h_flex()
                         .min_w_0()
                         .gap(px(6.))
                         .when(run.head.try_run, |this| {
-                            this.child(div().px(px(5.)).rounded(px(4.)).bg(with_alpha(t.blue, 0x29)).text_size(px(10.5)).text_color(t.blue).child("try"))
+                            this.child(
+                                div()
+                                    .px(px(5.))
+                                    .rounded(px(4.))
+                                    .bg(with_alpha(t.blue, 0x29))
+                                    .text_size(px(10.5))
+                                    .text_color(t.blue)
+                                    .child("try"),
+                            )
                         })
                         .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).child(run.head.asked.clone())),
                 ),
@@ -521,7 +569,11 @@ impl RunsView {
             .child(cell(118.).child(div().text_size(px(12.)).text_color(t.text_secondary).child(when(run.head.started_at))))
             .child(right(72.).child(div().text_size(px(12.)).text_color(t.text_secondary).child(runs::took(run.took_ms(), live))))
             .child(right(62.).child(div().text_size(px(12.)).text_color(t.text).child(runs::money(run.cost()))))
-            .child(cell(268.).min_w_0().child(div().min_w_0().truncate().text_size(px(12.)).text_color(tone_color(tone, status, t)).child(ended)))
+            .child(
+                cell(268.)
+                    .min_w_0()
+                    .child(div().min_w_0().truncate().text_size(px(12.)).text_color(tone_color(tone, status, t)).child(ended)),
+            )
             .child(
                 cell(92.).child(
                     h_flex()
@@ -533,7 +585,13 @@ impl RunsView {
             .into_any_element()
     }
 
-    fn render_table(&self, rows: &[Arc<RunRecord>], live: &HashMap<String, Entity<crate::agents::AgentSession>>, t: &Tokens, cx: &mut Context<Self>) -> Div {
+    fn render_table(
+        &self,
+        rows: &[Arc<RunRecord>],
+        live: &HashMap<String, Entity<crate::agents::AgentSession>>,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let head = |label: &str, width: f32, end: bool| {
             div()
                 .flex_none()
@@ -577,7 +635,10 @@ impl RunsView {
         let flow = run.flow();
         let steps: Vec<runs::Step> = run.steps().into_iter().filter(|step| step.kind != StepKind::Report).collect();
         let story = run.story();
-        let again_node = run.at_node().filter(|_| matches!(status, Status::Failed | Status::Stopped | Status::Paused)).or_else(|| steps.iter().rev().find(|step| step.kind == StepKind::Agent).map(|step| step.node.clone()));
+        let again_node = run
+            .at_node()
+            .filter(|_| matches!(status, Status::Failed | Status::Stopped | Status::Paused))
+            .or_else(|| steps.iter().rev().find(|step| step.kind == StepKind::Agent).map(|step| step.node.clone()));
         let again_name = again_node.as_deref().map(|node| run.name(&run.names(), node));
         let session = run.session().and_then(|id| super::session_of(&id, cx));
         let head = v_flex()
@@ -591,7 +652,13 @@ impl RunsView {
                 h_flex()
                     .gap(px(7.))
                     .child(status_icon(status, t))
-                    .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(format!("Run #{}", run.head.number)))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text)
+                            .child(format!("Run #{}", run.head.number)),
+                    )
                     .child(div().text_size(px(12.)).text_color(tone_color(tone, status, t)).child(short)),
             )
             .child(div().w_full().text_size(px(12.5)).text_color(t.text_secondary).child(run.head.asked.clone()))
@@ -631,9 +698,18 @@ impl RunsView {
                     })
                     .child(crate::kit::dot(node_hue(flow.as_ref(), &step.node, t)).size(px(7.)))
                     .child(div().text_size(px(12.5)).text_color(t.text).child(step.name.clone()))
-                    .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(if bad { t.red } else { t.text_muted }).child(step.note.clone()))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(if bad { t.red } else { t.text_muted })
+                            .child(step.note.clone()),
+                    )
                     .child(div().flex_1())
-                    .when(step.cost > 0., |this| this.child(div().text_size(px(11.5)).text_color(t.text_secondary).child(runs::money(step.cost))))
+                    .when(step.cost > 0., |this| {
+                        this.child(div().text_size(px(11.5)).text_color(t.text_secondary).child(runs::money(step.cost)))
+                    })
             }));
         let what = (!story.is_empty()).then(|| {
             v_flex()
@@ -671,22 +747,19 @@ impl RunsView {
                         .bg(t.blue)
                         .cursor_pointer()
                         .child(Icon::new(IconName::Play).size(px(15.)).text_color(gpui::white()))
-                        .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(gpui::white()).child("Replay this run"))
+                        .child(
+                            div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(gpui::white()).child("Replay this run"),
+                        )
                         .on_click(cx.listener(move |this, _, _, cx| this.start_replay(replay_run.clone(), cx))),
                 ),
             )
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap(px(8.))
-                    .children(again)
-                    .child(div().flex_1())
-                    .child(Btn::new("detail-open-task", "Open task").disabled(session.is_none()).on_click(move |_, window, cx| {
-                        if let Some(session) = session.clone() {
-                            super::open_task(session, window, cx);
-                        }
-                    })),
-            );
+            .child(h_flex().w_full().gap(px(8.)).children(again).child(div().flex_1()).child(
+                Btn::new("detail-open-task", "Open task").disabled(session.is_none()).on_click(move |_, window, cx| {
+                    if let Some(session) = session.clone() {
+                        super::open_task(session, window, cx);
+                    }
+                }),
+            ));
         v_flex()
             .id("run-detail")
             .w(px(320.))
@@ -743,7 +816,13 @@ impl RunsView {
                     .bg(t.blue)
                     .cursor_pointer()
                     .child(Icon::new(IconName::Play).size(px(13.)).text_color(gpui::white()))
-                    .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(gpui::white()).child("Try it with a sample request"))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(gpui::white())
+                            .child("Try it with a sample request"),
+                    )
                     .on_click(move |_, window, cx| try_sample(&flow, window, cx)),
             )
             .into_any_element()
@@ -759,17 +838,14 @@ impl RunsView {
         let names = a.names();
         let head_cell = |run: &Arc<RunRecord>| {
             let status = run.status(false);
-            h_flex()
-                .flex_1()
-                .min_w_0()
-                .gap(px(6.))
-                .child(status_icon(status, t))
-                .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(format!(
+            h_flex().flex_1().min_w_0().gap(px(6.)).child(status_icon(status, t)).child(
+                div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(format!(
                     "#{} · {} · {}",
                     run.head.number,
                     runs::money(run.cost()),
                     runs::took(run.took_ms(), false)
-                )))
+                )),
+            )
         };
         let line = || h_flex().w_full().h(px(34.)).flex_none().px(px(12.)).gap(px(10.)).border_b_1().border_color(t.veil(0x0f));
         let card = v_flex()
@@ -792,7 +868,13 @@ impl RunsView {
             .children(rows.into_iter().map(|row| {
                 let node = names.iter().find(|(_, name)| **name == row.name).map(|(node, _)| node.clone()).unwrap_or_default();
                 let cell = |text: String, tone: Tone| {
-                    div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(if tone == Tone::Bad { t.red } else { t.text_secondary }).child(text)
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(if tone == Tone::Bad { t.red } else { t.text_secondary })
+                        .child(text)
                 };
                 line()
                     .when(row.differs, |this| this.bg(with_alpha(t.yellow, 0x0f)))
@@ -837,13 +919,16 @@ impl RunsView {
         let flow = run.flow();
         let name = run.name(&names, &again.node);
         let kept = runs::kept_before(run, &again.node);
-        let current = super::find(flow.as_ref(), &again.node).and_then(|node| node.kind.agent()).map(|agent| agent.model.clone()).unwrap_or_default();
+        let current =
+            super::find(flow.as_ref(), &again.node).and_then(|node| node.kind.agent()).map(|agent| agent.model.clone()).unwrap_or_default();
         let picked = again.model.as_deref().map(super::model_name);
         let cost = run.steps().into_iter().find(|step| step.node == again.node).map(|step| step.cost).filter(|cost| *cost > 0.);
         let is_agent = super::find(flow.as_ref(), &again.node).is_some_and(|node| node.kind.agent().is_some());
         let model_label = picked.clone().unwrap_or_else(|| super::model_name(&current));
-        let in_use: Option<Arc<str>> =
-            again.model.clone().or_else(|| (!current.is_empty()).then(|| crate::flow_editor::geometry::strip_effort(current.trim()).into()));
+        let in_use: Option<Arc<str>> = again
+            .model
+            .clone()
+            .or_else(|| (!current.is_empty()).then(|| crate::flow_editor::geometry::strip_effort(current.trim()).into()));
         let card = v_flex()
             .w(px(316.))
             .gap(px(10.))
@@ -858,7 +943,13 @@ impl RunsView {
                     .w_full()
                     .gap(px(7.))
                     .child(Icon::new(IconName::RotateCcw).size(px(13.)).text_color(t.text))
-                    .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(format!("Run #{} again from {name}", run.head.number)))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text)
+                            .child(format!("Run #{} again from {name}", run.head.number)),
+                    )
                     .child(div().flex_1())
                     .child(
                         div()
@@ -922,16 +1013,23 @@ impl RunsView {
                                     });
                                 })),
                         )
-                        .when(picked.is_some() && !current.is_empty(), |this| this.child(div().text_size(px(11.)).text_color(t.text_muted).child(format!("was {}", super::model_name(&current)))))
+                        .when(picked.is_some() && !current.is_empty(), |this| {
+                            this.child(
+                                div().text_size(px(11.)).text_color(t.text_muted).child(format!("was {}", super::model_name(&current))),
+                            )
+                        })
                         .child(div().flex_1())
-                        .children(cost.map(|cost| div().text_size(px(11.)).text_color(t.text_muted).child(format!("about {}", runs::money(cost))))),
+                        .children(
+                            cost.map(|cost| {
+                                div().text_size(px(11.)).text_color(t.text_muted).child(format!("about {}", runs::money(cost)))
+                            }),
+                        ),
                 )
             })
             .child(
-                h_flex()
-                    .gap(px(6.))
-                    .child(Icon::new(IconName::Lock).size(px(12.)).text_color(t.text_muted))
-                    .child(div().text_size(px(11.)).text_color(t.text_muted).child("Runs on a copy. Your files change only if you keep it.")),
+                h_flex().gap(px(6.)).child(Icon::new(IconName::Lock).size(px(12.)).text_color(t.text_muted)).child(
+                    div().text_size(px(11.)).text_color(t.text_muted).child("Runs on a copy. Your files change only if you keep it."),
+                ),
             )
             .child(
                 h_flex()
@@ -944,15 +1042,12 @@ impl RunsView {
                                 .id("again-save")
                                 .gap(px(6.))
                                 .cursor_pointer()
+                                .child(div().size(px(13.)).rounded(px(3.)).border_1().border_color(t.veil(0x33)).when(save, |this| {
+                                    this.bg(t.blue).child(Icon::new(IconName::Check).size(px(11.)).text_color(gpui::white()))
+                                }))
                                 .child(
-                                    div()
-                                        .size(px(13.))
-                                        .rounded(px(3.))
-                                        .border_1()
-                                        .border_color(t.veil(0x33))
-                                        .when(save, |this| this.bg(t.blue).child(Icon::new(IconName::Check).size(px(11.)).text_color(gpui::white()))),
+                                    div().text_size(px(11.)).text_color(t.text_secondary).child(format!("Save {model_label} to the flow")),
                                 )
-                                .child(div().text_size(px(11.)).text_color(t.text_secondary).child(format!("Save {model_label} to the flow")))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(again) = &mut this.again {
                                         again.save = !again.save;
@@ -966,12 +1061,14 @@ impl RunsView {
                         this.again = None;
                         cx.notify();
                     })))
-                    .child(Btn::new("again-run", "Run").icon(IconName::Play).primary().small().on_click(cx.listener(|this, _, window, cx| {
-                        if let Some(again) = this.again.take() {
-                            run_again(&again.run, &again.node, again.model.clone(), again.save, window, cx);
-                        }
-                        cx.notify();
-                    }))),
+                    .child(Btn::new("again-run", "Run").icon(IconName::Play).primary().small().on_click(cx.listener(
+                        |this, _, window, cx| {
+                            if let Some(again) = this.again.take() {
+                                run_again(&again.run, &again.node, again.model.clone(), again.save, window, cx);
+                            }
+                            cx.notify();
+                        },
+                    ))),
             );
         overlay(card, t)
     }
@@ -1035,7 +1132,12 @@ impl Render for RunsView {
                 h_flex()
                     .w_full()
                     .gap(px(8.))
-                    .child(div().text_size(px(11.5)).text_color(t.text_muted).child(format!("Runs are kept for {} days on this computer.", runs::KEEP_DAYS)))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(t.text_muted)
+                            .child(format!("Runs are kept for {} days on this computer.", runs::KEEP_DAYS)),
+                    )
                     .child(div().flex_1())
                     .when(more > 0, |this| {
                         this.child(
@@ -1069,14 +1171,14 @@ impl Render for RunsView {
                     if let Some(run) = this.selected.as_ref().and_then(|id| this.runs.iter().find(|run| run.head.id == *id)).cloned() {
                         this.start_replay(run, cx);
                     }
-                },
+                }
                 "escape" => {
                     this.compare = None;
                     this.again = None;
                     this.comparing = None;
                     cx.notify();
-                },
-                _ => {},
+                }
+                _ => {}
             }))
             .child(list)
             .children(detail)
@@ -1089,16 +1191,7 @@ impl Render for RunsView {
 
 /// A card in the middle of the tab, over the list.
 fn overlay(card: Div, _t: &Tokens) -> AnyElement {
-    div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(card.occlude())
-        .into_any_element()
+    div().absolute().top_0().left_0().size_full().flex().items_center().justify_center().child(card.occlude()).into_any_element()
 }
 
 fn lower_first(text: &str) -> String {
@@ -1147,10 +1240,14 @@ fn same_request(run: &RunRecord, window: &mut Window, cx: &mut App) {
     let choice = match flow_choice(&run.head.flow, cx) {
         FlowChoice::Saved(id) if run.head.try_run => FlowChoice::TestRun { flow: id, post: false, file: None },
         // A project flow's try is a try too.
-        FlowChoice::File(path) if run.head.try_run => FlowChoice::TestRun { flow: run.head.flow.as_str().into(), post: false, file: Some(path) },
+        FlowChoice::File(path) if run.head.try_run => {
+            FlowChoice::TestRun { flow: run.head.flow.as_str().into(), post: false, file: Some(path) }
+        }
         other => other,
     };
-    if let Some(session) = crate::tasks::start_on_flow(run.head.asked.clone(), Vec::new(), crate::tasks::StartOptions::default(), Some(choice), window, cx) {
+    if let Some(session) =
+        crate::tasks::start_on_flow(run.head.asked.clone(), Vec::new(), crate::tasks::StartOptions::default(), Some(choice), window, cx)
+    {
         super::open_task(session, window, cx);
     }
 }
@@ -1165,7 +1262,9 @@ fn try_sample(flow: &FlowId, window: &mut Window, cx: &mut App) {
         FlowChoice::File(path) => FlowChoice::TestRun { flow: flow.as_str().into(), post: false, file: Some(path) },
         other => other,
     };
-    if let Some(session) = crate::tasks::start_on_flow(SAMPLE_REQUEST.to_owned(), Vec::new(), crate::tasks::StartOptions::default(), Some(choice), window, cx) {
+    if let Some(session) =
+        crate::tasks::start_on_flow(SAMPLE_REQUEST.to_owned(), Vec::new(), crate::tasks::StartOptions::default(), Some(choice), window, cx)
+    {
         super::open_task(session, window, cx);
     }
 }
@@ -1194,7 +1293,10 @@ fn free_branch(root: &std::path::Path, branch: &str) -> String {
         dove_os::spawn::quiet(&mut command);
         command.output().is_ok_and(|out| out.status.success())
     };
-    (1..100).map(|n| if n == 1 { branch.to_owned() } else { format!("{branch}-{n}") }).find(|name| !taken(name)).unwrap_or_else(|| branch.to_owned())
+    (1..100)
+        .map(|n| if n == 1 { branch.to_owned() } else { format!("{branch}-{n}") })
+        .find(|name| !taken(name))
+        .unwrap_or_else(|| branch.to_owned())
 }
 
 /// "Run again from a step": a task in a worktree of its own (a copy of the
@@ -1219,7 +1321,12 @@ fn run_again(run: &Arc<RunRecord>, node: &str, model: Option<Arc<str>>, save: bo
     }
     let Some(root) = cx.try_global::<crate::panes::PaneDeps>().map(|deps| deps.project.read(cx).root().to_path_buf()) else { return };
     let Some(trigger) = run.flow().as_ref().and_then(again_trigger) else {
-        crate::workspace::notify(window, cx, crate::project::NoticeLevel::Error, "This flow has nothing to start it from: add a trigger.".to_owned());
+        crate::workspace::notify(
+            window,
+            cx,
+            crate::project::NoticeLevel::Error,
+            "This flow has nothing to start it from: add a trigger.".to_owned(),
+        );
         return;
     };
     let name = run.name(&run.names(), node);
@@ -1230,10 +1337,13 @@ fn run_again(run: &Arc<RunRecord>, node: &str, model: Option<Arc<str>>, save: bo
         files: Vec::new(),
         data: Some(serde_json::json!({ "againFrom": { "run": run.head.id, "node": node, "model": model.as_deref() } })),
     };
-    let made = cx.background_executor().spawn({
-        let branch = branch.clone();
-        async move { crate::shell::branches::create_worktree(&root, &free_branch(&root, &branch), &crate::shell::branches::task_trees(&root)) }
-    });
+    let made =
+        cx.background_executor().spawn({
+            let branch = branch.clone();
+            async move {
+                crate::shell::branches::create_worktree(&root, &free_branch(&root, &branch), &crate::shell::branches::task_trees(&root))
+            }
+        });
     window
         .spawn(cx, async move |cx| {
             let made = made.await;
@@ -1248,8 +1358,10 @@ fn run_again(run: &Arc<RunRecord>, node: &str, model: Option<Arc<str>>, save: bo
                     let session = store.update(cx, |store, cx| store.start_with_flow(&info, tree.path, choice, cx));
                     session.update(cx, |session, cx| session.fire(trigger.as_str().into(), payload, cx));
                     super::open_task(session, window, cx);
-                },
-                Err(error) => crate::workspace::notify(window, cx, crate::project::NoticeLevel::Error, format!("Couldn't start {branch}: {error}")),
+                }
+                Err(error) => {
+                    crate::workspace::notify(window, cx, crate::project::NoticeLevel::Error, format!("Couldn't start {branch}: {error}"))
+                }
             });
         })
         .detach();
@@ -1296,7 +1408,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dove-run-again-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success(), "git {args:?}");
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success(), "git {args:?}")
+        };
         git(&["init", "-q"]);
         git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "start"]);
         assert_eq!(free_branch(&dir, "flow-run-21-again-coder"), "flow-run-21-again-coder");

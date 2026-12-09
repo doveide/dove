@@ -78,9 +78,10 @@ pub fn open(path: PathBuf, window: &mut Window, cx: &mut App) {
             let (path, models, read) = work.await;
             let _ = cx.update(|window, cx| match read {
                 Ok(read) => {
-                    let view = cx.new(|_| MergeView { path, picks: vec![Side::Yours; read.merge.conflicts.len()], read, models, graphs: false });
+                    let view =
+                        cx.new(|_| MergeView { path, picks: vec![Side::Yours; read.merge.conflicts.len()], read, models, graphs: false });
                     dialog::show(view.into(), 560., 160., window, cx);
-                },
+                }
                 Err(error) => notify(window, cx, NoticeLevel::Error, format!("The merge can't open: {error}")),
             });
         })
@@ -103,7 +104,7 @@ impl MergeView {
             Err(error) => {
                 notify(window, cx, NoticeLevel::Error, format!("The merge isn't a flow: {error}"));
                 return;
-            },
+            }
         };
         let saved = dove_flow::project::save_noted(&self.path, &merged, Some("Merged by you")).map_err(|error| error.to_string());
         match saved {
@@ -112,7 +113,7 @@ impl MergeView {
                 dialog::close(cx);
                 crate::flow_triggers::FlowLibrary::refresh_global(cx);
                 notify(window, cx, NoticeLevel::Info, format!("Merged {}. Commit it to finish the merge.", merged.name));
-            },
+            }
             Err(error) => notify(window, cx, NoticeLevel::Error, format!("The merge couldn't be saved: {error}")),
         }
     }
@@ -153,7 +154,13 @@ impl Render for MergeView {
                         .min_w_0()
                         .gap(px(2.))
                         .child(div().text_size(px(12.5)).text_color(t.text).child(conflict.title.clone()))
-                        .child(div().truncate().text_size(px(11.)).text_color(t.text_muted).child(format!("yours: {}   ·   {theirs}'s: {}", conflict.yours, conflict.theirs))),
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(t.text_muted)
+                                .child(format!("yours: {}   ·   {theirs}'s: {}", conflict.yours, conflict.theirs)),
+                        ),
                 )
                 .child(
                     div()
@@ -168,10 +175,12 @@ impl Render for MergeView {
                             this.picks[ix] = Side::Yours;
                             cx.notify();
                         })))
-                        .child(option("merge-theirs", format!("{theirs}'s"), Side::Theirs, self).on_click(cx.listener(move |this, _, _, cx| {
-                            this.picks[ix] = Side::Theirs;
-                            cx.notify();
-                        }))),
+                        .child(option("merge-theirs", format!("{theirs}'s"), Side::Theirs, self).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.picks[ix] = Side::Theirs;
+                                cx.notify();
+                            },
+                        ))),
                 )
         });
         let graphs = self.graphs.then(|| {
@@ -206,8 +215,15 @@ impl Render for MergeView {
                     .flex_col()
                     .gap(px(12.))
                     .p(px(16.))
-                    .child(div().text_size(px(12.)).text_color(t.text_secondary).child("Pick a side for each change. Changes only one of you made are already in."))
-                    .when(self.read.merge.conflicts.is_empty(), |this| this.child(div().text_size(px(12.)).text_color(t.text_muted).child("Nothing left to pick: save the merge.")))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(t.text_secondary)
+                            .child("Pick a side for each change. Changes only one of you made are already in."),
+                    )
+                    .when(self.read.merge.conflicts.is_empty(), |this| {
+                        this.child(div().text_size(px(12.)).text_color(t.text_muted).child("Nothing left to pick: save the merge."))
+                    })
                     .child(div().flex().flex_col().rounded(px(8.)).border_1().border_color(t.veil(0x14)).children(rows))
                     .children(graphs),
             )
@@ -220,13 +236,19 @@ impl Render for MergeView {
                     .px(px(16.))
                     .border_t_1()
                     .border_color(t.veil(0x12))
-                    .child(button("merge-graphs", if self.graphs { "Hide the graphs" } else { "See both as graphs" }, Look::Outline, &t).on_click(cx.listener(|this, _, _, cx| {
-                        this.graphs = !this.graphs;
-                        cx.notify();
-                    })))
+                    .child(
+                        button("merge-graphs", if self.graphs { "Hide the graphs" } else { "See both as graphs" }, Look::Outline, &t)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.graphs = !this.graphs;
+                                cx.notify();
+                            })),
+                    )
                     .child(div().flex_1())
                     .child(button("merge-cancel", "Cancel", Look::Outline, &t).on_click(|_, _, cx| dialog::close(cx)))
-                    .child(button("merge-save", "Save the merge", Look::Light, &t).on_click(cx.listener(|this, _, window, cx| this.save(window, cx)))),
+                    .child(
+                        button("merge-save", "Save the merge", Look::Light, &t)
+                            .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+                    ),
             )
     }
 }

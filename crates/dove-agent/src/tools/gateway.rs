@@ -40,11 +40,7 @@ pub const CORE: [&str; 9] = ["read", "write", "edit", "bash", "search", "files",
 /// same for all its agents) as the agent's own tool, shown with the
 /// list's schema, or refused when it has none; then `tools` and `tool`
 /// over the rest of `own`; then `tail` (a subagent's `yield`).
-pub(crate) fn layout(
-    listed: &[ToolSpec],
-    own: Vec<Arc<dyn Tool>>,
-    tail: Option<Arc<dyn Tool>>,
-) -> (Vec<Arc<dyn Tool>>, Arc<Gateway>) {
+pub(crate) fn layout(listed: &[ToolSpec], own: Vec<Arc<dyn Tool>>, tail: Option<Arc<dyn Tool>>) -> (Vec<Arc<dyn Tool>>, Arc<Gateway>) {
     let mut on_demand = own;
     let mut direct: Vec<Arc<dyn Tool>> = Vec::with_capacity(listed.len() + 3);
     let mut refused = Vec::new();
@@ -53,11 +49,11 @@ pub(crate) fn layout(
             Some(at) => {
                 let tool = on_demand.remove(at);
                 if tool.spec() == *spec { tool } else { Arc::new(Presented { spec: spec.clone(), inner: tool }) }
-            },
+            }
             None => {
                 refused.push(spec.name.clone());
                 Arc::new(Refused { spec: spec.clone(), note: refusal(&spec.name) })
-            },
+            }
         };
         direct.push(tool);
     }
@@ -208,9 +204,7 @@ impl Gateway {
 
     fn find_any(&self, name: &str) -> Option<Arc<dyn Tool>> {
         let name = current_name(name.trim());
-        self.find(name).or_else(|| {
-            self.direct.iter().find(|tool| tool.spec().name == name && !matches!(name, LIST | RUN)).cloned()
-        })
+        self.find(name).or_else(|| self.direct.iter().find(|tool| tool.spec().name == name && !matches!(name, LIST | RUN)).cloned())
     }
 
     /// The tool a `tool` call runs, its name and its arguments; else what
@@ -231,9 +225,9 @@ impl Gateway {
             LIST => {
                 let inner = if inner.is_object() { inner } else { json!({}) };
                 return Ok((Arc::new(ListTool(self.clone())), LIST.into(), inner));
-            },
+            }
             RUN if inner != *args => return self.resolve(&inner),
-            _ => {},
+            _ => {}
         }
         let Some(tool) = self.find_any(name) else {
             return Err(format!(
@@ -246,11 +240,7 @@ impl Gateway {
             return Ok((tool, spec.name, inner));
         }
         if !inner.is_object() {
-            return Err(format!(
-                "`args` must be an object of `{}`'s arguments. Its parameters: {}",
-                spec.name,
-                compact(&spec.parameters)
-            ));
+            return Err(format!("`args` must be an object of `{}`'s arguments. Its parameters: {}", spec.name, compact(&spec.parameters)));
         }
         let missing: Vec<&str> = spec.parameters["required"]
             .as_array()
@@ -286,7 +276,7 @@ impl Gateway {
                     .collect();
                 scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
                 scored.into_iter().map(|(_, spec)| spec).collect()
-            },
+            }
         };
         if shown.is_empty() {
             return format!("No on-demand tool matches. All of them: {}.", self.listing());
@@ -306,18 +296,9 @@ impl Gateway {
             };
             let spec = tool.spec();
             self.learn(&spec.name);
-            out.push_str(&format!(
-                "## {}\n{}\nParameters: {}\n\n",
-                spec.name,
-                spec.description.trim(),
-                compact(&spec.parameters)
-            ));
+            out.push_str(&format!("## {}\n{}\nParameters: {}\n\n", spec.name, spec.description.trim(), compact(&spec.parameters)));
         }
-        Ok(format!(
-            "{}Run with `tool`: {{\"name\": \"{}\", \"args\": {{…}}}}.",
-            out,
-            names.first().map_or("", String::as_str)
-        ))
+        Ok(format!("{}Run with `tool`: {{\"name\": \"{}\", \"args\": {{…}}}}.", out, names.first().map_or("", String::as_str)))
     }
 }
 
@@ -434,12 +415,12 @@ impl Tool for RunTool {
                     }
                 }
                 output
-            },
+            }
             Err(error) => {
                 let mut output = util::err(error);
                 output.details.error_kind = Some("bad_args");
                 output
-            },
+            }
         }
     }
 }
@@ -512,7 +493,10 @@ mod tests {
         let harness = Harness::new();
         let unknown = harness.run(run.as_ref(), json!({ "name": "screenshot" }));
         let text = harness.text(&unknown);
-        assert!(unknown.is_error && text.contains("There is no tool `screenshot` for this agent. On demand: show_image, lsp, browser"), "{text}");
+        assert!(
+            unknown.is_error && text.contains("There is no tool `screenshot` for this agent. On demand: show_image, lsp, browser"),
+            "{text}"
+        );
         let missing = harness.text(&harness.run(run.as_ref(), json!({ "name": "web" })));
         assert!(missing.starts_with("`web` needs `op` in `args`. Its parameters: {"), "{missing}");
         let unnamed = harness.text(&harness.run(run.as_ref(), json!({ "args": {} })));
@@ -585,7 +569,10 @@ mod tests {
         rebuilt.carry_taught(&gateway);
         assert!(rebuilt.teach(&rebuilt.find("web").unwrap().spec()).is_none());
         let browser = rebuilt.teach(&rebuilt.find("browser").unwrap().spec()).unwrap();
-        assert!(browser.contains("steps: several ops in one call") && browser.contains("\nArguments: dy, ") && browser.contains(" steps, "), "{browser}");
+        assert!(
+            browser.contains("steps: several ops in one call") && browser.contains("\nArguments: dy, ") && browser.contains(" steps, "),
+            "{browser}"
+        );
     }
 
     #[test]

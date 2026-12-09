@@ -53,7 +53,13 @@ fn spent(item: usize, facts: &Facts) -> Option<Duration> {
 
 /// "Thought 6 times".
 pub(super) fn group(steps: &[&Step]) -> GroupLine {
-    GroupLine { icon: IconName::Sparkles, verb: "Thought".into(), object: Object::Note(times(steps.len()).into()), counts: None, end: group_end(steps) }
+    GroupLine {
+        icon: IconName::Sparkles,
+        verb: "Thought".into(),
+        object: Object::Note(times(steps.len()).into()),
+        counts: None,
+        end: group_end(steps),
+    }
 }
 
 /// Opened: the whole thought, selectable once its text is made
@@ -68,13 +74,18 @@ pub(super) fn body(text: &str, step: &Step, body: &Body, state: Option<&Entity<T
     let column = column.text_color(t.text_secondary);
     match state {
         Some(state) => column.child(TextView::new(state).selectable(true)).into_any_element(),
-        None => column.children(paragraphs(text).into_iter().map(|paragraph| div().child(SharedString::from(paragraph)))).into_any_element(),
+        None => {
+            column.children(paragraphs(text).into_iter().map(|paragraph| div().child(SharedString::from(paragraph)))).into_any_element()
+        }
     }
 }
 
 /// The text a thought's view shows: its paragraphs, a blank line apart.
 pub(super) fn paragraphs(text: &str) -> Vec<String> {
-    text.split("\n\n").map(|paragraph| paragraph.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|paragraph| !paragraph.is_empty()).collect()
+    text.split("\n\n")
+        .map(|paragraph| paragraph.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|paragraph| !paragraph.is_empty())
+        .collect()
 }
 
 /// Make the selectable text of an opened thought.

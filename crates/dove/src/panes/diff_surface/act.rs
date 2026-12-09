@@ -54,7 +54,9 @@ fn act_face(act: Act) -> (&'static str, IconName, &'static str) {
 /// and its icon.
 pub(crate) fn file_act_face(act: Act) -> (&'static str, &'static str, IconName) {
     match act {
-        Act::Keep => ("Keep this file's changes", concat!("Keep every change (", crate::actions::secondary_name!(), " Y)"), IconName::Check),
+        Act::Keep => {
+            ("Keep this file's changes", concat!("Keep every change (", crate::actions::secondary_name!(), " Y)"), IconName::Check)
+        }
         Act::Undo => ("Undo this file", "Undo every file", IconName::Undo2),
         Act::Stage => ("Stage this file", "Stage every file", IconName::Plus),
         Act::Unstage => ("Unstage this file", "Unstage every file", IconName::Minus),
@@ -75,11 +77,24 @@ pub(crate) fn glass_bar(id: impl Into<ElementId>, t: &Tokens) -> Stateful<Div> {
         .bg(t.popover_bg)
         .border_1()
         .border_color(t.glass_border)
-        .shadow(vec![BoxShadow { color: t.shadow.opacity(0.5), offset: point(px(0.), px(4.)), blur_radius: px(12.), spread_radius: px(0.), inset: false }])
+        .shadow(vec![BoxShadow {
+            color: t.shadow.opacity(0.5),
+            offset: point(px(0.), px(4.)),
+            blur_radius: px(12.),
+            spread_radius: px(0.),
+            inset: false,
+        }])
 }
 
 /// A button of a glass bar. `tinted`: the accepting action.
-pub(crate) fn bar_button(id: impl Into<ElementId>, icon: IconName, label: impl Into<SharedString>, key: Option<&'static str>, tinted: bool, t: &Tokens) -> Stateful<Div> {
+pub(crate) fn bar_button(
+    id: impl Into<ElementId>,
+    icon: IconName,
+    label: impl Into<SharedString>,
+    key: Option<&'static str>,
+    tinted: bool,
+    t: &Tokens,
+) -> Stateful<Div> {
     let hover = if tinted { t.accent.opacity(0.24) } else { t.text.opacity(0.08) };
     h_flex()
         .id(id)
@@ -324,7 +339,11 @@ impl DiffSurface {
         let task = match act {
             Act::Keep => {
                 if let Some(place) = self.place(id) {
-                    let blocks: Vec<BlockId> = self.files[place].data.as_ref().map(|data| data.diff.blocks().iter().map(|block| block.id).collect()).unwrap_or_default();
+                    let blocks: Vec<BlockId> = self.files[place]
+                        .data
+                        .as_ref()
+                        .map(|data| data.diff.blocks().iter().map(|block| block.id).collect())
+                        .unwrap_or_default();
                     self.set_kept(place, &blocks, true, cx);
                 }
                 return;
@@ -482,7 +501,8 @@ impl DiffSurface {
         if actions == Actions::None {
             return placed;
         }
-        let targets: Vec<(FileId, BlockId)> = self.hover_block.into_iter().chain(self.current.filter(|current| Some(*current) != self.hover_block)).collect();
+        let targets: Vec<(FileId, BlockId)> =
+            self.hover_block.into_iter().chain(self.current.filter(|current| Some(*current) != self.hover_block)).collect();
         // While lines are picked the selection's bar speaks for them.
         if !self.span().is_some_and(|span| span.lines) {
             for (id, block) in &targets {
@@ -512,7 +532,10 @@ impl DiffSurface {
             let Some(block) = block.map(|block| &data.diff.blocks()[block]) else {
                 continue;
             };
-            if self.block_rows(block).start != row.row || state.marks.get(&block.id) != Some(&Mark::Kept) || targets.contains(&(state.id, block.id)) {
+            if self.block_rows(block).start != row.row
+                || state.marks.get(&block.id) != Some(&Mark::Kept)
+                || targets.contains(&(state.id, block.id))
+            {
                 continue;
             }
             let pill = h_flex()
@@ -603,12 +626,14 @@ impl DiffSurface {
                         .child(Icon::new(IconName::Check).size(px(12.)).text_color(t.status_done))
                         .child("Kept"),
                 );
-                buttons.push(bar_button(("diff-change-unkeep", key), IconName::RotateCcw, "Unkeep", Some("Shift Y"), false, t).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    if let Some(place) = this.place(id) {
-                        this.set_kept(place, &[block], false, cx);
-                    }
-                })));
+                buttons.push(bar_button(("diff-change-unkeep", key), IconName::RotateCcw, "Unkeep", Some("Shift Y"), false, t).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(place) = this.place(id) {
+                            this.set_kept(place, &[block], false, cx);
+                        }
+                    }),
+                ));
                 continue;
             }
             // A file that is acted on whole says so; keeping is always the
@@ -618,20 +643,24 @@ impl DiffSurface {
                 0 => "diff-change-first",
                 _ => "diff-change-second",
             };
-            buttons.push(bar_button((name, key), icon, label, Some(hint), order == 0, t).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-                this.act_on_change(id, block, act, cx);
-            })));
+            buttons.push(bar_button((name, key), icon, label, Some(hint), order == 0, t).on_click(cx.listener(
+                move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.act_on_change(id, block, act, cx);
+                },
+            )));
         }
         // A comment on the change: on its new lines, or on the old ones of
         // a change that only removes.
         if self.host.is_some() {
             let found = &data.diff.blocks()[index];
             let (side, lines) = if found.new.is_empty() { (Side::Old, found.old.clone()) } else { (Side::New, found.new.clone()) };
-            buttons.push(bar_button(("diff-change-comment", key), IconName::MessageSquarePlus, "Comment", Some("C"), false, t).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-                cx.emit(SurfaceEvent::Comment { file: id, side, lines: lines.clone() });
-            })));
+            buttons.push(bar_button(("diff-change-comment", key), IconName::MessageSquarePlus, "Comment", Some("C"), false, t).on_click(
+                cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(SurfaceEvent::Comment { file: id, side, lines: lines.clone() });
+                }),
+            ));
         }
         buttons
     }

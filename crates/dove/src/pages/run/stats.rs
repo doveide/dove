@@ -31,20 +31,14 @@ pub struct Sampler {
 
 impl Sampler {
     pub fn new(pid: u32) -> Self {
-        Self {
-            pid,
-            system: Mutex::new(System::new()),
-        }
+        Self { pid, system: Mutex::new(System::new()) }
     }
 
     /// Read the process now; `None` once it is gone. Blocking.
     pub fn read(&self) -> Option<Reading> {
         let mut system = self.system.lock().unwrap_or_else(|err| err.into_inner());
         let pid = Pid::from_u32(self.pid);
-        system.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&[pid]),
-            ProcessRefreshKind::new().with_cpu().with_memory(),
-        );
+        system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), ProcessRefreshKind::new().with_cpu().with_memory());
         let process = system.process(pid)?;
         Some(Reading {
             cpu: process.cpu_usage().max(0.),
@@ -96,22 +90,14 @@ pub fn spark_points(values: &[f32], width: f32, height: f32, floor: f32) -> Vec<
     let span = (top - low).max(f32::EPSILON);
     let step = width / (SAMPLES - 1) as f32;
     let start = width - step * (values.len() - 1) as f32;
-    values
-        .iter()
-        .enumerate()
-        .map(|(ix, value)| (start + step * ix as f32, height - (value - low) / span * height))
-        .collect()
+    values.iter().enumerate().map(|(ix, value)| (start + step * ix as f32, height - (value - low) / span * height)).collect()
 }
 
 /// "412 MB", "1.2 GB".
 pub fn memory_label(bytes: u64) -> String {
     const MB: f64 = 1024. * 1024.;
     let mb = bytes as f64 / MB;
-    if mb >= 1024. {
-        format!("{:.1} GB", mb / 1024.)
-    } else {
-        format!("{} MB", mb.round() as u64)
-    }
+    if mb >= 1024. { format!("{:.1} GB", mb / 1024.) } else { format!("{} MB", mb.round() as u64) }
 }
 
 #[cfg(test)]

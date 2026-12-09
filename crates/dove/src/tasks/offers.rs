@@ -85,7 +85,8 @@ pub fn offers(approval: &Approval) -> Vec<Offer> {
         Waits::Permission => {
             // A command of more lines than a row shows is answered in its
             // task, where it shows whole: here Deny or Open.
-            let whole = super::request_parts(&approval.title, approval.detail.as_deref()).command.is_none_or(|command| !command.contains('\n'));
+            let whole =
+                super::request_parts(&approval.title, approval.detail.as_deref()).command.is_none_or(|command| !command.contains('\n'));
             let allow = option_for(approval, Answer::Allow).filter(|_| whole);
             let always = option_for(approval, Answer::AlwaysAllow).filter(|always| whole && Some(always) != allow.as_ref());
             // Another runtime's grant (no card of ours) says itself what it allows.
@@ -93,17 +94,25 @@ pub fn offers(approval: &Approval) -> Vec<Offer> {
                 Some(option) if approval.request.is_none() => option.label.clone().into(),
                 _ => "Always allow".into(),
             };
-            let mut offers: Vec<Offer> = [(Answer::Deny, "Deny".into(), option_for(approval, Answer::Deny)), (Answer::AlwaysAllow, always_label, always), (Answer::Allow, "Allow".into(), allow)]
-                .into_iter()
-                .filter_map(|(answer, label, option)| Some(Offer { label, does: Does::Send(option?), primary: answer == Answer::Allow, answer: Some(answer) }))
-                .collect();
+            let mut offers: Vec<Offer> = [
+                (Answer::Deny, "Deny".into(), option_for(approval, Answer::Deny)),
+                (Answer::AlwaysAllow, always_label, always),
+                (Answer::Allow, "Allow".into(), allow),
+            ]
+            .into_iter()
+            .filter_map(|(answer, label, option)| {
+                Some(Offer { label, does: Does::Send(option?), primary: answer == Answer::Allow, answer: Some(answer) })
+            })
+            .collect();
             if !whole || offers.is_empty() {
                 offers.push(Offer::open());
             }
             offers
-        },
+        }
         Waits::Guard => card_answers(approval),
-        Waits::Pause if matches!(crate::flow_runs::trouble::facts(approval).get("kind").map(String::as_str), Some("tool" | "stuck")) => card_answers(approval),
+        Waits::Pause if matches!(crate::flow_runs::trouble::facts(approval).get("kind").map(String::as_str), Some("tool" | "stuck")) => {
+            card_answers(approval)
+        }
         Waits::Pause | Waits::Question => vec![Offer::open()],
     }
 }
@@ -121,7 +130,12 @@ fn card_answers(approval: &Approval) -> Vec<Offer> {
     });
     answers
         .into_iter()
-        .map(|option| Offer { label: option.label.clone().into(), does: Does::Send(option.id.clone()), primary: matches!(option.kind, AllowOnce | AllowAlways), answer: None })
+        .map(|option| Offer {
+            label: option.label.clone().into(),
+            does: Does::Send(option.id.clone()),
+            primary: matches!(option.kind, AllowOnce | AllowAlways),
+            answer: None,
+        })
         .collect()
 }
 
@@ -143,10 +157,16 @@ pub fn send(session: &Entity<AgentSession>, approval: &Arc<str>, offer: &Offer, 
 pub fn paused(waits: Waits, title: &str, detail: Option<&str>) -> Option<String> {
     match waits {
         Waits::Guard => Some(format!("Paused: {}", crate::approvals::guard_pause(title).unwrap_or(title))),
-        Waits::Pause => Some(match detail.and_then(|detail| detail.lines().next()).map(str::trim).filter(|reason| !reason.is_empty() && !reason.starts_with("kind=")) {
-            Some(reason) => format!("Paused: {reason}"),
-            None => title.to_owned(),
-        }),
+        Waits::Pause => Some(
+            match detail
+                .and_then(|detail| detail.lines().next())
+                .map(str::trim)
+                .filter(|reason| !reason.is_empty() && !reason.starts_with("kind="))
+            {
+                Some(reason) => format!("Paused: {reason}"),
+                None => title.to_owned(),
+            },
+        ),
         Waits::Permission | Waits::Question => None,
     }
 }
@@ -164,7 +184,10 @@ mod tests {
             title: title.into(),
             detail: detail.map(str::to_owned),
             tool: None,
-            options: options.iter().map(|(id, label, kind)| ApprovalOption { id: (*id).into(), label: (*label).into(), kind: *kind }).collect(),
+            options: options
+                .iter()
+                .map(|(id, label, kind)| ApprovalOption { id: (*id).into(), label: (*label).into(), kind: *kind })
+                .collect(),
             request: None,
         }
     }
@@ -188,10 +211,18 @@ mod tests {
             "a1",
             "$ cargo bench",
             None,
-            &[("allow-once", "Allow once", ApprovalKind::AllowOnce), ("allow-always", "Allow bash for the rest of this session", ApprovalKind::AllowAlways), ("reject-once", "Deny", ApprovalKind::RejectOnce)],
+            &[
+                ("allow-once", "Allow once", ApprovalKind::AllowOnce),
+                ("allow-always", "Allow bash for the rest of this session", ApprovalKind::AllowAlways),
+                ("reject-once", "Deny", ApprovalKind::RejectOnce),
+            ],
         );
         // With no card of ours, the runtime's grant says what it allows.
-        let expected = vec![("Deny", Some("reject-once"), false), ("Allow bash for the rest of this session", Some("allow-always"), false), ("Allow", Some("allow-once"), true)];
+        let expected = vec![
+            ("Deny", Some("reject-once"), false),
+            ("Allow bash for the rest of this session", Some("allow-always"), false),
+            ("Allow", Some("allow-once"), true),
+        ];
         assert_eq!(Waits::of(&call), Waits::Permission);
         assert_eq!(shown(&offers(&call)), expected);
         // With its card, Always allow (its menu says how far); a dangerous
@@ -208,10 +239,21 @@ mod tests {
             "Worker1-guard-3",
             "[Worker1] Guard · Same failing command: same failing command ×3",
             Some("It ran the same failing command 3 times."),
-            &[(GUARD_CONTINUE, "Continue", ApprovalKind::AllowOnce), (GUARD_CHANGE, "Change approach", ApprovalKind::Choice), (GUARD_STOP, "Stop", ApprovalKind::RejectOnce)],
+            &[
+                (GUARD_CONTINUE, "Continue", ApprovalKind::AllowOnce),
+                (GUARD_CHANGE, "Change approach", ApprovalKind::Choice),
+                (GUARD_STOP, "Stop", ApprovalKind::RejectOnce),
+            ],
         );
         assert_eq!(Waits::of(&guard), Waits::Guard);
-        assert_eq!(shown(&offers(&guard)), vec![("Stop", Some(GUARD_STOP), false), ("Change approach", Some(GUARD_CHANGE), false), ("Continue", Some(GUARD_CONTINUE), true)]);
+        assert_eq!(
+            shown(&offers(&guard)),
+            vec![
+                ("Stop", Some(GUARD_STOP), false),
+                ("Change approach", Some(GUARD_CHANGE), false),
+                ("Continue", Some(GUARD_CONTINUE), true)
+            ]
+        );
         assert!(offers(&guard).iter().all(|offer| offer.answer.is_none()));
         assert_eq!(paused(Waits::Guard, &guard.title, guard.detail.as_deref()).as_deref(), Some("Paused: same failing command ×3"));
     }
@@ -231,7 +273,11 @@ mod tests {
             "pause-stuck-4",
             "The agent changed gutter.rs 4 times and the same test still fails.",
             Some("looks stuck\nFAILED gutter::debounce\nkind=stuck;who=;file=gutter.rs;edits=4"),
-            &[("hint", "Send hint", ApprovalKind::Typed), ("more", "3 more tries", ApprovalKind::Choice), ("stop", "Stop", ApprovalKind::RejectOnce)],
+            &[
+                ("hint", "Send hint", ApprovalKind::Typed),
+                ("more", "3 more tries", ApprovalKind::Choice),
+                ("stop", "Stop", ApprovalKind::RejectOnce),
+            ],
         );
         assert_eq!(shown(&offers(&stuck)), vec![("Stop", Some("stop"), false), ("3 more tries", Some("more"), false)]);
         // A key that stopped working: its answers need the card.
@@ -239,10 +285,19 @@ mod tests {
             "pause-1",
             "Anthropic says the key is no longer valid.",
             Some("Anthropic key not valid\n401 · invalid x-api-key\nkind=key;who=Reverser"),
-            &[("via:openrouter/opus", "Use Opus 5.5 through OpenRouter", ApprovalKind::AllowOnce), ("key", "Update the Anthropic key", ApprovalKind::Choice), ("stop", "Stop and keep what's done", ApprovalKind::RejectOnce)],
+            &[
+                ("via:openrouter/opus", "Use Opus 5.5 through OpenRouter", ApprovalKind::AllowOnce),
+                ("key", "Update the Anthropic key", ApprovalKind::Choice),
+                ("stop", "Stop and keep what's done", ApprovalKind::RejectOnce),
+            ],
         );
         assert_eq!(shown(&offers(&key)), vec![("Open", None, false)]);
-        let budget = approval("flow-budget-run-1-0193", "‘Triage’ reached its $5.00 limit for a run.", None, &[("flow-budget-allow", "Allow $2.00 more, this run only", ApprovalKind::Choice)]);
+        let budget = approval(
+            "flow-budget-run-1-0193",
+            "‘Triage’ reached its $5.00 limit for a run.",
+            None,
+            &[("flow-budget-allow", "Allow $2.00 more, this run only", ApprovalKind::Choice)],
+        );
         assert_eq!(shown(&offers(&budget)), vec![("Open", None, false)]);
     }
 
@@ -257,7 +312,11 @@ mod tests {
             "flow-ask-run1-0193",
             "Go on with the flow?",
             None,
-            &[("approve", "Approve", ApprovalKind::AllowOnce), ("change", "Change…", ApprovalKind::Typed), ("decline", "Stop", ApprovalKind::RejectOnce)],
+            &[
+                ("approve", "Approve", ApprovalKind::AllowOnce),
+                ("change", "Change…", ApprovalKind::Typed),
+                ("decline", "Stop", ApprovalKind::RejectOnce),
+            ],
         );
         assert_eq!(shown(&offers(&flow)), vec![("Open", None, false)]);
         assert_eq!(paused(Waits::Question, &flow.title, None), None);

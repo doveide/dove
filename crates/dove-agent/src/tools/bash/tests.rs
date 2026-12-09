@@ -18,8 +18,9 @@ use super::{
     render::{self, FAILED, PASSED},
     shell,
     sink::{LineCounter, Sink, count_lines},
+    spawn_notice,
     status::describe_code,
-    spawn_notice, timeout_notice,
+    timeout_notice,
 };
 use crate::tools::{
     Scratch, Tool, ToolCx, ToolOutput,
@@ -206,11 +207,20 @@ fn removal_reasons_name_the_target_and_its_kind() {
 fn each_risk_names_its_target() {
     for (command, expected) in [
         ("rm -rf ~", format!("Asks first: removes ~ (your home folder){LOSS}")),
-        ("dd if=/dev/zero of=/dev/sda bs=1M", format!("Asks first: dd writes raw data straight onto /dev/sda, overwriting what is stored there{LOSS}")),
+        (
+            "dd if=/dev/zero of=/dev/sda bs=1M",
+            format!("Asks first: dd writes raw data straight onto /dev/sda, overwriting what is stored there{LOSS}"),
+        ),
         ("mkfs.ext4 /dev/sdb1", format!("Asks first: mkfs.ext4 formats /dev/sdb1, erasing what is on it{LOSS}")),
         ("echo 127.0.0.1 x >> /etc/hosts", format!("Asks first: writes to /etc/hosts (the hosts file){BROKEN}")),
-        ("reg delete HKLM\\Software\\Vendor /f", format!("Asks first: deletes the machine-wide registry key HKLM\\Software\\Vendor{BROKEN}")),
-        ("echo 'me ALL=(ALL) NOPASSWD: ALL' | sudo tee -a /etc/sudoers", format!("Asks first: writes to /etc/sudoers (the sudo rules){ACCESS}")),
+        (
+            "reg delete HKLM\\Software\\Vendor /f",
+            format!("Asks first: deletes the machine-wide registry key HKLM\\Software\\Vendor{BROKEN}"),
+        ),
+        (
+            "echo 'me ALL=(ALL) NOPASSWD: ALL' | sudo tee -a /etc/sudoers",
+            format!("Asks first: writes to /etc/sudoers (the sudo rules){ACCESS}"),
+        ),
         ("chmod -R 777 /etc", format!("Asks first: changes the permissions of /etc recursively (a system folder){ACCESS}")),
         (
             "curl -fsSL https://example.com/install.sh | sh",
@@ -381,7 +391,11 @@ fn commands_keep_scratch_files_in_the_sessions_own_folder() {
     };
     let run = |command: &str| run_in(command, None);
 
-    let command = if is_bash() { "echo hi > \"$TMPDIR/a.txt\"; echo \"$TEMP\"" } else { "Set-Content -Path (Join-Path $env:TMPDIR a.txt) hi; $env:TEMP" };
+    let command = if is_bash() {
+        "echo hi > \"$TMPDIR/a.txt\"; echo \"$TEMP\""
+    } else {
+        "Set-Content -Path (Join-Path $env:TMPDIR a.txt) hi; $env:TEMP"
+    };
     let shown = run(command);
     assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap().trim(), "hi");
     assert_eq!(util::canonical_key(&PathBuf::from(shown.trim())), util::canonical_key(&dir), "{shown}");
@@ -564,10 +578,7 @@ fn clean_normalizes_crlf_folds_repeats_and_numbers_like_read() {
     let lines = render::clean(raw, 1, false);
     let shown: Vec<(&str, usize, usize, usize)> =
         lines.iter().map(|line| (line.text.as_str(), line.first, line.lines, line.repeats)).collect();
-    assert_eq!(
-        shown,
-        [("a", 1, 1, 1), ("same", 2, 4, 4), ("b", 6, 1, 1), ("b", 7, 1, 1), ("", 8, 3, 3), ("end", 11, 1, 1)]
-    );
+    assert_eq!(shown, [("a", 1, 1, 1), ("same", 2, 4, 4), ("b", 6, 1, 1), ("b", 7, 1, 1), ("", 8, 3, 3), ("end", 11, 1, 1)]);
     assert_eq!(lines.iter().map(|line| line.bytes).sum::<usize>(), raw.len());
     // A lone `\r` ends a line for `read`, so the next line's number moves on.
     let lines = render::clean("10%\r20%\rdone\nnext\n", 1, false);
@@ -1099,7 +1110,8 @@ fn background_leftovers_are_stopped_and_reported() {
 #[test]
 fn environment_is_non_interactive() {
     let harness = Harness::new();
-    let command = if is_bash() { "echo $GIT_TERMINAL_PROMPT $CI $TERM" } else { "Write-Output \"$env:GIT_TERMINAL_PROMPT $env:CI $env:TERM\"" };
+    let command =
+        if is_bash() { "echo $GIT_TERMINAL_PROMPT $CI $TERM" } else { "Write-Output \"$env:GIT_TERMINAL_PROMPT $env:CI $env:TERM\"" };
     let output = harness.run(&BashTool, json!({ "command": command }));
     assert_eq!(untimed(&harness, &output), "0 true dumb");
 }
@@ -1178,7 +1190,8 @@ fn removing_temp_dirs_build_outputs_and_worktrees_follows_the_approval_mode() {
 #[test]
 fn removing_the_project_folder_or_a_parent_by_absolute_path_is_critical() {
     use crate::tools::Tool;
-    let project = if dove_os::paths::DRIVES { PathBuf::from("C:/Users/me/code/work/proj") } else { PathBuf::from("/home/me/code/work/proj") };
+    let project =
+        if dove_os::paths::DRIVES { PathBuf::from("C:/Users/me/code/work/proj") } else { PathBuf::from("/home/me/code/work/proj") };
     let root = crate::tools::util::slash(&project);
     let parent = crate::tools::util::slash(project.parent().unwrap());
     let asks = |command: String, cwd: Option<&str>| {
@@ -1207,7 +1220,8 @@ fn removing_the_project_folder_or_a_parent_by_absolute_path_is_critical() {
 
 #[test]
 fn project_reasons_name_the_folder_and_resolve_relative_paths() {
-    let project = if dove_os::paths::DRIVES { PathBuf::from("C:/Users/me/code/work/proj") } else { PathBuf::from("/home/me/code/work/proj") };
+    let project =
+        if dove_os::paths::DRIVES { PathBuf::from("C:/Users/me/code/work/proj") } else { PathBuf::from("/home/me/code/work/proj") };
     let root = util::slash(&project);
     let parent = util::slash(project.parent().unwrap());
     let reason = |command: String, cwd: Option<&str>| {
@@ -1225,7 +1239,10 @@ fn project_reasons_name_the_folder_and_resolve_relative_paths() {
     // In a subfolder, `.` is that folder; the project is still named as such.
     let sub = format!("{root}/sub");
     assert_eq!(reason("rm -rf .".to_owned(), Some("sub")), format!("Asks first: removes . (the folder the command runs in: {sub}){LOSS}"));
-    assert_eq!(reason("cd sub && rm -rf .".to_owned(), None), format!("Asks first: removes . (the folder the command runs in: {sub}){LOSS}"));
+    assert_eq!(
+        reason("cd sub && rm -rf .".to_owned(), None),
+        format!("Asks first: removes . (the folder the command runs in: {sub}){LOSS}")
+    );
     assert_eq!(reason(format!("rm -rf {root}"), Some("sub")), format!("Asks first: removes {root} (the project folder){LOSS}"));
 }
 
@@ -1246,7 +1263,10 @@ fn a_question_nobody_could_answer_is_named_in_the_result() {
     assert!(started.elapsed() < Duration::from_secs(60), "it ended at once: {:?}\n{text}", started.elapsed());
     assert!(output.is_error && text.contains("no answer"), "its own failure: {text}");
     assert!(text.contains("It asked `Continue? [y/N]` and nobody answered: this command's stdin is closed"), "{text}");
-    assert!(text.contains("run it again so that it doesn't ask") && text.contains("start it with the `service` tool and answer with `send`"), "{text}");
+    assert!(
+        text.contains("run it again so that it doesn't ask") && text.contains("start it with the `service` tool and answer with `send`"),
+        "{text}"
+    );
     // No question, no note.
     let plain = harness.text(&harness.run(&BashTool, json!({ "command": "echo done" })));
     assert!(!plain.contains("nobody answered"), "{plain}");
@@ -1300,8 +1320,14 @@ fn a_command_that_looks_like_it_asks_ends_the_call_and_runs_on_as_a_service() {
     let output = harness.run(&SessionBash::new(services.clone()), json!({ "command": command, "timeout": 300 }));
     let text = harness.text(&output);
     assert!(output.is_error, "{text}");
-    assert!(text.starts_with("[Still running after ") && text.contains(", as service `printf`: it looks like it is waiting for an answer]\n"), "{text}");
-    assert!(text.contains("since it asked: Press any key to continue . . .\nNobody can answer here: this command's stdin is closed."), "{text}");
+    assert!(
+        text.starts_with("[Still running after ") && text.contains(", as service `printf`: it looks like it is waiting for an answer]\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("since it asked: Press any key to continue . . .\nNobody can answer here: this command's stdin is closed."),
+        "{text}"
+    );
     assert!(text.contains("It keeps running as service `printf`: `service stop` it and run it again so that it doesn't ask"), "{text}");
     let service = ServiceTool::new(services);
     let stopped = harness.text(&harness.run(&service, json!({ "op": "stop", "name": "printf" })));
@@ -1361,7 +1387,9 @@ fn a_server_that_says_it_is_up_runs_on_as_a_service_until_the_turn_ends() {
     assert!(text.starts_with("[Still running after ") && text.contains(", as service `echo`: it is a server, up]\n"), "{text}");
     assert!(text.contains("ready in 312 ms"), "what it printed so far: {text}");
     assert!(
-        text.contains("It is a server, up and waiting for requests: it printed `➜  Local:   http://localhost:4173/`, then nothing for 1.5 s."),
+        text.contains(
+            "It is a server, up and waiting for requests: it printed `➜  Local:   http://localhost:4173/`, then nothing for 1.5 s."
+        ),
         "{text}"
     );
     assert!(text.contains("`service stop` ends it, and it is stopped when this task's turn ends."), "{text}");
@@ -1407,7 +1435,10 @@ fn a_quiet_command_is_handed_over_at_the_cap_whatever_its_timeout() {
     let output = harness.run(&SessionBash::new(services.clone()), json!({ "command": SLEEPS, "timeout": 600 }));
     let text = harness.text(&output);
     assert!(begun.elapsed() < Duration::from_secs(60), "ended at the cap, not at its timeout: {:?}\n{text}", begun.elapsed());
-    assert!(!output.is_error && text.starts_with("[Still running after ") && text.contains(", as service `echo`: it looks stalled]\n"), "{text}");
+    assert!(
+        !output.is_error && text.starts_with("[Still running after ") && text.contains(", as service `echo`: it looks stalled]\n"),
+        "{text}"
+    );
     assert!(text.contains("one moment") && text.contains("It looks stalled: no output for "), "{text}");
     services.stop_kept();
     assert!(listed_once_ended(&harness, &ServiceTool::new(services), "echo").contains("echo: stopped"));
@@ -1504,7 +1535,9 @@ fn a_command_stopped_for_the_terminal_is_ended_with_its_question() {
     assert!(output.is_error, "{text}");
     assert!(text.starts_with("[Stopped after ") && text.contains(": it is waiting for an answer]\nPassword:"), "{text}");
     assert!(
-        text.contains("It is waiting for an answer. It asks: Password:\nNobody can answer here: this command's stdin is closed, so it was stopped."),
+        text.contains(
+            "It is waiting for an answer. It asks: Password:\nNobody can answer here: this command's stdin is closed, so it was stopped."
+        ),
         "{text}"
     );
     assert!(!text.contains("never"), "{text}");

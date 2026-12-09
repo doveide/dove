@@ -118,11 +118,7 @@ impl YieldTool {
             if result.is_some() || part.is_some() {
                 return Err("Send `failed` on its own: it reports the assignment as not done.".into());
             }
-            let why = failed
-                .as_str()
-                .map(str::trim)
-                .filter(|why| !why.is_empty())
-                .ok_or("`failed` must say why, as text.")?;
+            let why = failed.as_str().map(str::trim).filter(|why| !why.is_empty()).ok_or("`failed` must say why, as text.")?;
             return Ok((Yielded::Error(why.to_owned()), "Reported as failed.".into()));
         }
         if let Some(part) = part {
@@ -281,13 +277,13 @@ fn check_at(schema: &Json, value: &Json, path: &str, problems: &mut Vec<String>)
                                 true => format!("{at}: not allowed"),
                                 false => format!("{at}: not allowed (fields: {})", allowed.join(", ")),
                             });
-                        },
+                        }
                         Some(sub @ Json::Object(_)) => check_at(sub, item, &at, problems),
-                        _ => {},
+                        _ => {}
                     },
                 }
             }
-        },
+        }
         Json::Array(items) => {
             let count = |key: &str| schema.get(key).and_then(Json::as_u64);
             if let Some(min) = count("minItems")
@@ -305,8 +301,8 @@ fn check_at(schema: &Json, value: &Json, path: &str, problems: &mut Vec<String>)
                     check_at(sub, item, &format!("{path}[{index}]"), problems);
                 }
             }
-        },
-        _ => {},
+        }
+        _ => {}
     }
 }
 
@@ -348,7 +344,7 @@ fn shown(value: &Json) -> String {
         Json::String(text) if text.chars().count() > SHOWN_CHARS => {
             let cut: String = text.chars().take(SHOWN_CHARS).collect();
             format!("{}…\"", Json::String(cut).to_string().trim_end_matches('"'))
-        },
+        }
         Json::Object(_) => "an object".into(),
         Json::Array(_) => "an array".into(),
         scalar => scalar.to_string(),
@@ -400,7 +396,8 @@ mod tests {
         let free = YieldTool::new(None);
         assert_eq!(call(&free, json!({ "result": "found it" })).0, Some(Yielded::Data(json!("found it"))));
         let tool = YieldTool::new(Some(schema()));
-        let good = json!({ "summary": "ok", "verdict": "pass", "files": [{ "path": "a.rs", "line": 3 }, { "path": "b.rs", "line": null }] });
+        let good =
+            json!({ "summary": "ok", "verdict": "pass", "files": [{ "path": "a.rs", "line": 3 }, { "path": "b.rs", "line": null }] });
         let (yielded, text) = call(&tool, json!({ "result": good }));
         assert_eq!(yielded, Some(Yielded::Data(good.clone())), "{text}");
         // The same JSON sent inside a string is taken as the JSON.
@@ -460,10 +457,7 @@ mod tests {
         assert_eq!(yielded, Some(Yielded::Section { labels: vec!["findings".into()], data: None }));
         assert!(text.contains("`findings`") && text.contains("Keep working"), "{text}");
         let (yielded, _) = call(&tool, json!({ "part": ["api", "ui"], "result": "both looked at" }));
-        assert_eq!(
-            yielded,
-            Some(Yielded::Section { labels: vec!["api".into(), "ui".into()], data: Some(json!("both looked at")) })
-        );
+        assert_eq!(yielded, Some(Yielded::Section { labels: vec!["api".into(), "ui".into()], data: Some(json!("both looked at")) }));
         let (yielded, _) = call(&tool, json!({ "part": [] }));
         assert_eq!(yielded, None);
     }

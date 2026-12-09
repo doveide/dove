@@ -30,13 +30,7 @@ pub(crate) fn hint(keys: Option<&'static str>, text: impl Into<SharedString>, ta
         .border_color(t.veil(0x1a))
         .whitespace_nowrap()
         .when_some(keys, |this, keys| {
-            this.child(
-                div()
-                    .font_family(t.mono_font.clone())
-                    .text_size(px(10.5))
-                    .text_color(t.text_secondary)
-                    .child(keys),
-            )
+            this.child(div().font_family(t.mono_font.clone()).text_size(px(10.5)).text_color(t.text_secondary).child(keys))
         })
         .child(div().text_size(px(11.5)).text_color(ink).child(text.into()))
         .when_some(tail, |this, tail| this.child(div().text_size(px(11.5)).text_color(t.text_muted).child(tail)))
@@ -52,43 +46,28 @@ pub(crate) fn ask_footer(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
     let label: SharedString = label.into();
-    div()
-        .flex_none()
-        .w_full()
-        .pt(px(8.))
-        .px(px(10.))
-        .pb(px(10.))
-        .border_t_1()
-        .border_color(t.veil(0x0f))
-        .child(
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .gap(px(7.))
-                .pt(px(6.))
-                .pb(px(6.))
-                .pl(px(9.))
-                .pr(px(10.))
-                .rounded(px(7.))
-                .border_1()
-                .border_color(with_alpha(t.purple, 0x59))
-                .cursor_pointer()
-                .hover(|this| this.bg(with_alpha(t.purple, 0x14)))
-                .on_click(on_click)
-                .control(accesskit::Role::Button, label.clone(), t)
-                .aria_keyshortcuts(keys.clone())
-                .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple))
-                .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.purple).child(label))
-                .child(
-                    div()
-                        .flex_none()
-                        .font_family(t.mono_font.clone())
-                        .text_size(px(10.5))
-                        .text_color(t.text_muted)
-                        .child(keys),
-                ),
-        )
+    div().flex_none().w_full().pt(px(8.)).px(px(10.)).pb(px(10.)).border_t_1().border_color(t.veil(0x0f)).child(
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .pt(px(6.))
+            .pb(px(6.))
+            .pl(px(9.))
+            .pr(px(10.))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(with_alpha(t.purple, 0x59))
+            .cursor_pointer()
+            .hover(|this| this.bg(with_alpha(t.purple, 0x14)))
+            .on_click(on_click)
+            .control(accesskit::Role::Button, label.clone(), t)
+            .aria_keyshortcuts(keys.clone())
+            .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple))
+            .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.purple).child(label))
+            .child(div().flex_none().font_family(t.mono_font.clone()).text_size(px(10.5)).text_color(t.text_muted).child(keys)),
+    )
 }
 
 /// A small outlined button of an empty state ("New file", "Include
@@ -195,34 +174,9 @@ pub(crate) fn centred_state(
         .gap(px(10.))
         .px(px(20.))
         .py(px(28.))
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .size(px(40.))
-                .rounded(px(12.))
-                .bg(t.veil(0x0f))
-                .child(icon),
-        )
-        .child(
-            div()
-                .text_size(px(13.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(t.text)
-                .text_center()
-                .child(title.into()),
-        )
-        .child(
-            div()
-                .w(px(220.))
-                .text_size(px(12.5))
-                .line_height(px(18.))
-                .text_color(t.text_muted)
-                .text_center()
-                .child(body.into()),
-        )
+        .child(div().flex().flex_none().items_center().justify_center().size(px(40.)).rounded(px(12.)).bg(t.veil(0x0f)).child(icon))
+        .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).text_center().child(title.into()))
+        .child(div().w(px(220.)).text_size(px(12.5)).line_height(px(18.)).text_color(t.text_muted).text_center().child(body.into()))
         .children(below)
 }
 
@@ -235,13 +189,7 @@ pub(crate) fn progress_bar(done: f32, height: f32, rounded: bool, t: &Tokens) ->
         .when(rounded, |this| this.rounded(px(2.)))
         .bg(t.veil(if rounded { 0x1a } else { 0x14 }))
         .overflow_hidden()
-        .child(
-            div()
-                .h_full()
-                .w(relative(done.clamp(0., 1.)))
-                .when(rounded, |this| this.rounded(px(2.)))
-                .bg(t.blue),
-        )
+        .child(div().h_full().w(relative(done.clamp(0., 1.))).when(rounded, |this| this.rounded(px(2.))).bg(t.blue))
 }
 
 /// A skeleton row: a 14×12 icon block (`#ffffff12`) and a 9px bar `width`

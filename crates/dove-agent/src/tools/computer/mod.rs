@@ -25,8 +25,8 @@ mod ops;
 use std::sync::Mutex;
 
 use dove_llm::{Json, ToolSpec};
-use dove_os::desktop::{self, Monitor, Node, Window};
 pub use dove_os::desktop::Rect;
+use dove_os::desktop::{self, Monitor, Node, Window};
 use serde_json::json;
 
 pub use self::dialog::{Button, Picture};
@@ -219,14 +219,14 @@ pub(crate) fn step_of(op: &str, args: &Json) -> String {
                 _ => "Click",
             };
             with(verb, place())
-        },
+        }
         "move" => with("Point", place().map(|place| if place.starts_with("at ") { place } else { format!("at {place}") })),
         "drag" => {
             let to = match args.get("to") {
                 Some(Json::String(spec)) => Some(element_label(spec)),
                 Some(Json::Array(point)) if point.len() == 2 => {
                     Some(format!("{},{}", point[0].as_f64().unwrap_or(0.).round(), point[1].as_f64().unwrap_or(0.).round()))
-                },
+                }
                 _ => None,
             };
             let from = place().map(|from| from.trim_start_matches("at ").to_owned());
@@ -234,7 +234,7 @@ pub(crate) fn step_of(op: &str, args: &Json) -> String {
                 (Some(from), Some(to)) => format!("Drag {from} to {to}"),
                 (from, _) => with("Drag", from),
             }
-        },
+        }
         "scroll" => {
             let (dx, dy) = (args.get("dx").and_then(Json::as_i64).unwrap_or(0), args.get("dy").and_then(Json::as_i64).unwrap_or(0));
             let way = match (dy.signum(), dx.signum()) {
@@ -249,11 +249,11 @@ pub(crate) fn step_of(op: &str, args: &Json) -> String {
                 Some(element) => format!("{verb} in {element}"),
                 None => verb,
             }
-        },
+        }
         "type" => {
             let text = util::str_arg(args, "text").unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
             format!("Type “{}”", clip(&text, 40))
-        },
+        }
         "key" => with("Press", Some(keys_label(util::str_arg(args, "keys").unwrap_or_default())).filter(|keys| !keys.is_empty())),
         "clipboard_get" => "Read the clipboard".into(),
         "clipboard_set" => "Set the clipboard".into(),
@@ -330,10 +330,7 @@ fn process_stem(process: &str) -> &str {
 /// process name matches; dove's windows never match by text.
 pub(crate) fn match_window<'a>(query: &Json, windows: &'a [Window]) -> Result<&'a Window, String> {
     if let Some(id) = window_id(query) {
-        return windows
-            .iter()
-            .find(|window| window.id == id)
-            .ok_or_else(|| format!("No window {id}; list them with op `windows`."));
+        return windows.iter().find(|window| window.id == id).ok_or_else(|| format!("No window {id}; list them with op `windows`."));
     }
     let text = query.as_str().map(str::trim).unwrap_or_default();
     if text.is_empty() {
@@ -341,27 +338,23 @@ pub(crate) fn match_window<'a>(query: &Json, windows: &'a [Window]) -> Result<&'
     }
     let needle = text.to_lowercase();
     let candidates: Vec<&Window> = windows.iter().filter(|window| window.visible && !window.title.is_empty()).collect();
-    let tiers: [&dyn Fn(&Window) -> bool; 3] = [
-        &|window| window.title.to_lowercase() == needle,
-        &|window| window.title.to_lowercase().contains(&needle),
-        &|window| process_stem(&window.process.to_lowercase()) == process_stem(&needle),
-    ];
+    let tiers: [&dyn Fn(&Window) -> bool; 3] =
+        [&|window| window.title.to_lowercase() == needle, &|window| window.title.to_lowercase().contains(&needle), &|window| {
+            process_stem(&window.process.to_lowercase()) == process_stem(&needle)
+        }];
     for matches in tiers {
         let found: Vec<&Window> = candidates.iter().copied().filter(|window| matches(window)).collect();
         let (dove, others): (Vec<&Window>, Vec<&Window>) = found.into_iter().partition(|window| window.dove);
         match others.as_slice() {
             [one] => return Ok(one),
             [] if !dove.is_empty() => {
-                return Err(format!(
-                    "\"{}\" is dove's own window; to act on it pass its id ({}).",
-                    dove[0].title, dove[0].id
-                ));
-            },
+                return Err(format!("\"{}\" is dove's own window; to act on it pass its id ({}).", dove[0].title, dove[0].id));
+            }
             [] => continue,
             many => {
                 let list: Vec<String> = many.iter().take(8).map(|window| format!("{} \"{}\"", window.id, window.title)).collect();
                 return Err(format!("\"{text}\" matches {} windows; pass one id: {}.", many.len(), list.join(", ")));
-            },
+            }
         }
     }
     Err(format!("No visible window matches \"{text}\"; list them with op `windows`."))
@@ -538,10 +531,7 @@ pub(crate) fn find_by_name<'a, E>(root: &'a Node<E>, name: &str, role: Option<&s
     let role_ok = |node: &Node<E>| role.is_none_or(|role| node.role.eq_ignore_ascii_case(role.trim()));
     let exact: Vec<&Node<E>> = all.iter().copied().filter(|node| role_ok(node) && node.name.to_lowercase() == needle).collect();
     let found = if exact.is_empty() {
-        all.iter()
-            .copied()
-            .filter(|node| role_ok(node) && !needle.is_empty() && node.name.to_lowercase().contains(&needle))
-            .collect()
+        all.iter().copied().filter(|node| role_ok(node) && !needle.is_empty() && node.name.to_lowercase().contains(&needle)).collect()
     } else {
         exact
     };
@@ -553,12 +543,8 @@ pub(crate) fn find_by_name<'a, E>(root: &'a Node<E>, name: &str, role: Option<&s
         )),
         many => {
             let list: Vec<String> = many.iter().take(6).map(|node| format!("{} \"{}\"", node.role, node.name)).collect();
-            Err(format!(
-                "\"{name}\" matches {} elements ({}); pass `role`, or an id from op `tree`.",
-                many.len(),
-                list.join(", ")
-            ))
-        },
+            Err(format!("\"{name}\" matches {} elements ({}); pass `role`, or an id from op `tree`.", many.len(), list.join(", ")))
+        }
     }
 }
 
@@ -680,7 +666,11 @@ mod tests {
             "Window",
             "App",
             r,
-            vec![node("Button", "Save", r, Vec::new(), 2), node("MenuItem", "Save as…", r, Vec::new(), 3), node("Button", "Close", r, Vec::new(), 4)],
+            vec![
+                node("Button", "Save", r, Vec::new(), 2),
+                node("MenuItem", "Save as…", r, Vec::new(), 3),
+                node("Button", "Close", r, Vec::new(), 4),
+            ],
             1,
         );
         assert_eq!(find_by_name(&root, "save", None).unwrap().element, 2, "exact beats partial");

@@ -172,7 +172,9 @@ fn report_output(report: &str) -> &str {
 /// A session lead's name on the bus: `Flock`, or `Flock-2`… beside other
 /// sessions.
 fn is_lead_name(name: &str) -> bool {
-    name.strip_prefix("Flock").is_some_and(|rest| rest.is_empty() || rest.strip_prefix('-').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+    name.strip_prefix("Flock").is_some_and(|rest| {
+        rest.is_empty() || rest.strip_prefix('-').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 /// `path`'s state as the try shows it. A node with no agent of its own is
@@ -228,14 +230,24 @@ fn carried_tokens(task: &str, from: &str) -> Option<String> {
 }
 
 impl Trying {
-    pub fn new(doc: Entity<FlowDoc>, canvas: Entity<FlowCanvas>, cwd: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        doc: Entity<FlowDoc>,
+        canvas: Entity<FlowCanvas>,
+        cwd: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let flow = doc.read(cx).flow();
         let id = flow.id.clone();
         // Not the flow's own description (what Build with AI was asked): the
         // flow's first agent would take that as its job.
         let summary = flow.summary.clone();
         let request = cx.new(|cx| {
-            TextareaState::new(window, cx).auto_grow(2, 4).submit_on_enter(true).placeholder("What to try it with").default_value(crate::flow_runs::runs_view::SAMPLE_REQUEST)
+            TextareaState::new(window, cx)
+                .auto_grow(2, 4)
+                .submit_on_enter(true)
+                .placeholder("What to try it with")
+                .default_value(crate::flow_runs::runs_view::SAMPLE_REQUEST)
         });
         let subscriptions = vec![cx.subscribe_in(&request, window, |this, _, event: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { .. } = event {
@@ -320,7 +332,8 @@ impl Trying {
             Some(Place::Project(path)) if doc.ai().is_none() => Some(path),
             _ => {
                 let file = agent_dir.join("tries").join(format!("{}.dove-flow", flow.id));
-                let written = std::fs::create_dir_all(file.parent().unwrap_or(&agent_dir)).and_then(|()| dove_flow::store::write_atomic(&file, dove_flow::to_json(&flow).as_bytes()));
+                let written = std::fs::create_dir_all(file.parent().unwrap_or(&agent_dir))
+                    .and_then(|()| dove_flow::store::write_atomic(&file, dove_flow::to_json(&flow).as_bytes()));
                 if let Err(err) = written {
                     cx.emit(TryingEvent::Notice(format!("The flow couldn't be written for its try: {err}").into()));
                     return;
@@ -339,7 +352,12 @@ impl Trying {
         self.changes = Changes::Unknown;
         self.times.clear();
         self.fed = None;
-        let trigger = flow.graph.nodes.iter().find(|node| node.kind.is_trigger()).map(|node| (node.id.clone(), matches!(node.kind, NodeKind::OnPrompt)));
+        let trigger = flow
+            .graph
+            .nodes
+            .iter()
+            .find(|node| node.kind.is_trigger())
+            .map(|node| (node.id.clone(), matches!(node.kind, NodeKind::OnPrompt)));
         let git = in_repo(&root);
         // Beside the project's task worktrees: the try is one of its tasks
         // ([`crate::tasks`] lists those), on the board and in All tasks.
@@ -349,7 +367,11 @@ impl Trying {
             // it (a project opened at a subfolder of one).
             let copy = if git {
                 let root = root.clone();
-                Some(cx.background_executor().spawn(async move { repo_of(&root).and_then(|(top, inside)| Ok((make_copy(&top, &copies)?, top, inside))) }).await)
+                Some(
+                    cx.background_executor()
+                        .spawn(async move { repo_of(&root).and_then(|(top, inside)| Ok((make_copy(&top, &copies)?, top, inside))) })
+                        .await,
+                )
             } else {
                 None
             };
@@ -428,7 +450,11 @@ impl Trying {
             let flow = self.doc.read(cx).flow();
             let graph = &flow.graph;
             let overlay = view.run.as_ref().map(|run| run_view::overlay(run, Some(graph), Instant::now()));
-            let states: Vec<(Arc<str>, NodeState)> = view.run.as_ref().map(|run| run.nodes.iter().map(|(path, node)| (path.clone(), node.state.clone())).collect()).unwrap_or_default();
+            let states: Vec<(Arc<str>, NodeState)> = view
+                .run
+                .as_ref()
+                .map(|run| run.nodes.iter().map(|(path, node)| (path.clone(), node.state.clone())).collect())
+                .unwrap_or_default();
             let finished = view.run.as_ref().is_some_and(|run| run.finished.is_some());
             // What each wire carried ("212 lines"), with how big that was for
             // the node it reached ("212 lines, about 2K tokens", the pin tip's
@@ -444,11 +470,14 @@ impl Trying {
                             let id = WireId::new(pulse.wire.as_ref());
                             let size = graph.wires.iter().find(|wire| wire.id == id).and_then(|wire| {
                                 let from = graph.node(&wire.from.node)?;
-                                let sub = session.subagents().iter().rev().find(|sub| sub.node.as_deref() == Some(wire.to.node.as_str()))?;
+                                let sub =
+                                    session.subagents().iter().rev().find(|sub| sub.node.as_deref() == Some(wire.to.node.as_str()))?;
                                 carried_tokens(&sub.task, &geometry::node_title(&flow.swarms, from))
                             });
                             let label = match size {
-                                Some(size) if pulse.label.ends_with("line") || pulse.label.ends_with("lines") => format!("{}, {size}", pulse.label),
+                                Some(size) if pulse.label.ends_with("line") || pulse.label.ends_with("lines") => {
+                                    format!("{}, {size}", pulse.label)
+                                }
                                 _ => pulse.label.clone(),
                             };
                             (id, label)
@@ -593,7 +622,16 @@ impl Trying {
         let session = self.session.as_ref()?.read(cx);
         let path = node.id.as_str();
         let sub = session.subagents().iter().rev().find(|sub| sub.node.as_deref() == Some(path));
-        let state = shown_state(session, path, session.flow().and_then(|view| view.run.as_ref()).and_then(|run| run.nodes.get(path)).map(|node| node.state.clone()).unwrap_or(NodeState::Queued));
+        let state = shown_state(
+            session,
+            path,
+            session
+                .flow()
+                .and_then(|view| view.run.as_ref())
+                .and_then(|run| run.nodes.get(path))
+                .map(|node| node.state.clone())
+                .unwrap_or(NodeState::Queued),
+        );
         let name = geometry::node_title(&flow.swarms, node);
         let color = hue(geometry::node_color(node), t);
         let selector = sub.and_then(|sub| sub.model.as_deref().map(str::to_owned)).or_else(|| models::node_model(&node.kind));
@@ -620,16 +658,32 @@ impl Trying {
             .py(px(12.))
             .border_b_1()
             .border_color(t.veil(0x0f))
-            .child(div().flex_none().size(px(30.)).rounded(px(8.)).bg(with_alpha(color, 0x2e)).flex().items_center().justify_center().child(Icon::new(node_icon(node)).size(px(14.)).text_color(color)))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(30.))
+                    .rounded(px(8.))
+                    .bg(with_alpha(color, 0x2e))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Icon::new(node_icon(node)).size(px(14.)).text_color(color)),
+            )
             .child(
                 v_flex()
                     .gap(px(2.))
-                    .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(format!("{name} · this run")))
+                    .child(
+                        div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(format!("{name} · this run")),
+                    )
                     .child(
                         h_flex()
                             .gap(px(6.))
-                            .when(logo.is_some() || !model.is_empty(), |row| row.child(super::node_card::model_glyph(logo, 12., if live { t.blue } else { t.text_muted })))
-                            .child(div().text_size(px(11.5)).text_color(if live { t.blue } else { t.text_muted }).child(sub_line.join(" · "))),
+                            .when(logo.is_some() || !model.is_empty(), |row| {
+                                row.child(super::node_card::model_glyph(logo, 12., if live { t.blue } else { t.text_muted }))
+                            })
+                            .child(
+                                div().text_size(px(11.5)).text_color(if live { t.blue } else { t.text_muted }).child(sub_line.join(" · ")),
+                            ),
                     ),
             );
         let mut panel = v_flex().w_full().child(head);
@@ -669,7 +723,9 @@ impl Trying {
                                 .when(!heading, |line| line.font_family(t.mono_font.clone()).text_color(t.text))
                                 .child(line.to_owned())
                         }))
-                        .when(more, |block| block.child(div().font_family(t.mono_font.clone()).text_size(px(10.5)).text_color(t.text_muted).child("…"))),
+                        .when(more, |block| {
+                            block.child(div().font_family(t.mono_font.clone()).text_size(px(10.5)).text_color(t.text_muted).child("…"))
+                        }),
                 ),
             );
             // Whom it talked to.
@@ -682,18 +738,26 @@ impl Trying {
                 // worker: `Flock` on the bus (`Flock-2`… beside other sessions).
                 let entry = other_sub.is_none()
                     && flow.graph.wires.iter().any(|wire| {
-                        wire.kind == WireKind::RunsNext && wire.to.node == asked.id && flow.graph.node(&wire.from.node).is_some_and(|from| from.kind.is_trigger())
+                        wire.kind == WireKind::RunsNext
+                            && wire.to.node == asked.id
+                            && flow.graph.node(&wire.from.node).is_some_and(|from| from.kind.is_trigger())
                     });
-                let lead = entry.then(|| session.messages().iter().flat_map(|message| [&*message.from, &*message.to]).find(|name| is_lead_name(name))).flatten();
-                let names: Vec<&str> = std::iter::once(sub.name.as_str()).chain(other_sub.map(|other| other.name.as_str())).chain(lead).collect();
+                let lead = entry
+                    .then(|| session.messages().iter().flat_map(|message| [&*message.from, &*message.to]).find(|name| is_lead_name(name)))
+                    .flatten();
+                let names: Vec<&str> =
+                    std::iter::once(sub.name.as_str()).chain(other_sub.map(|other| other.name.as_str())).chain(lead).collect();
                 // Their questions and answers; a finished one's report is "What it handed in".
                 let messages: Vec<_> = session
                     .messages()
                     .iter()
                     .filter(|message| matches!(message.kind, MessageKind::Question | MessageKind::Answer | MessageKind::Message))
-                    .filter(|message| names.contains(&&*message.from) && names.iter().any(|name| message.to.split(", ").any(|to| to == *name)))
+                    .filter(|message| {
+                        names.contains(&&*message.from) && names.iter().any(|name| message.to.split(", ").any(|to| to == *name))
+                    })
                     .collect();
-                let asked_count = messages.iter().filter(|message| &*message.from == sub.name.as_str() && message.kind == MessageKind::Question).count();
+                let asked_count =
+                    messages.iter().filter(|message| &*message.from == sub.name.as_str() && message.kind == MessageKind::Question).count();
                 let max = ask.ask.as_ref().map_or(3, |ask| ask.max);
                 let mut section = ui::section(format!("Talked to {other}"), Some(ui::muted(format!("{asked_count} of up to {max}"), t)), t);
                 if messages.is_empty() {
@@ -701,12 +765,27 @@ impl Trying {
                 }
                 for message in messages.iter().rev().take(6).rev() {
                     let mine = &*message.from == sub.name.as_str();
-                    let who = if mine { name.clone() } else { format!("{other}{}", other_sub.and_then(|other| other.model.as_deref()).map(|model| format!(" · {}", models::label(model).0)).unwrap_or_default()) };
+                    let who = if mine {
+                        name.clone()
+                    } else {
+                        format!(
+                            "{other}{}",
+                            other_sub
+                                .and_then(|other| other.model.as_deref())
+                                .map(|model| format!(" · {}", models::label(model).0))
+                                .unwrap_or_default()
+                        )
+                    };
                     let dot = if mine { color } else { hue(geometry::node_color(asked), t) };
                     section = section.child(
                         v_flex()
                             .gap(px(3.))
-                            .child(h_flex().gap(px(6.)).child(ui::dot(dot)).child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(who)))
+                            .child(
+                                h_flex()
+                                    .gap(px(6.))
+                                    .child(ui::dot(dot))
+                                    .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(who)),
+                            )
                             .child(div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(message.body.clone())),
                     );
                 }
@@ -723,7 +802,13 @@ impl Trying {
             let (title, doing) = match handed {
                 Some(report) => ("What it handed in", report),
                 // The hand-in tool's own name means nothing to a user.
-                None => ("What it's writing", sub.activity.clone().filter(|_| !yielded).unwrap_or_else(|| if live { "Thinking…".to_owned() } else { word.to_owned() })),
+                None => (
+                    "What it's writing",
+                    sub.activity
+                        .clone()
+                        .filter(|_| !yielded)
+                        .unwrap_or_else(|| if live { "Thinking…".to_owned() } else { word.to_owned() }),
+                ),
             };
             panel = panel.child(
                 ui::section(title, live.then(|| crate::kit::spinner(13., t.blue).into_any_element()), t)
@@ -741,7 +826,8 @@ impl Trying {
                 NodeState::Running => "The task's own agent does this step, in the task's chat.".to_owned(),
                 NodeState::Idle | NodeState::Queued => "It hasn't started yet.".to_owned(),
             };
-            panel = panel.child(ui::section("This run", None, t).border_b_0().child(div().text_size(px(12.)).text_color(t.text_muted).child(text)));
+            panel = panel
+                .child(ui::section("This run", None, t).border_b_0().child(div().text_size(px(12.)).text_color(t.text_muted).child(text)));
         }
         Some(panel.into_any_element())
     }
@@ -775,7 +861,10 @@ impl Render for Trying {
             })
         };
         let rows: Vec<&Node> = order.iter().filter_map(|id| flow.graph.node(id)).filter(|node| !node.kind.is_trigger()).collect();
-        let at = rows.iter().position(|node| matches!(state_of(&node.id), Some(NodeState::Running | NodeState::NeedsYou | NodeState::Waiting))).map(|ix| ix + 1);
+        let at = rows
+            .iter()
+            .position(|node| matches!(state_of(&node.id), Some(NodeState::Running | NodeState::NeedsYou | NodeState::Waiting)))
+            .map(|ix| ix + 1);
         let count = flow.graph.nodes.len();
         let progress = match (at, self.running(), self.finished) {
             (_, _, true) => "done".to_owned(),
@@ -809,10 +898,23 @@ impl Render for Trying {
                     .when(selected.as_ref() == Some(&node.id), |row| row.bg(with_alpha(t.blue, 0x1a)))
                     .child(div().flex_none().size(px(14.)).flex().items_center().justify_center().child(icon))
                     .child(ui::dot(hue(geometry::node_color(node), &t)))
-                    .child(div().text_size(px(12.5)).text_color(if reached { t.text } else { t.text_muted }).child(geometry::node_title(&flow.swarms, node)))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(if reached { t.text } else { t.text_muted })
+                            .child(geometry::node_title(&flow.swarms, node)),
+                    )
                     .child(div().flex_1())
                     .children(self.took(node.id.as_str()).map(|took| div().text_size(px(11.5)).text_color(t.text_muted).child(took)))
-                    .child(div().w(px(40.)).flex().justify_end().text_size(px(11.5)).text_color(t.text_secondary).children(spend.map(ui::money)))
+                    .child(
+                        div()
+                            .w(px(40.))
+                            .flex()
+                            .justify_end()
+                            .text_size(px(11.5))
+                            .text_color(t.text_secondary)
+                            .children(spend.map(ui::money)),
+                    )
                     .on_click(move |_, _, cx| doc.update(cx, |doc, cx| doc.select(Selection::node(id.clone()), cx))),
             );
         }
@@ -835,19 +937,35 @@ impl Render for Trying {
             (Changes::Some(files), true) => Some(
                 v_flex()
                     .gap(px(7.))
-                    .child(div().text_size(px(12.5)).text_color(t.text).child(if *files == 1 { "It changed 1 file in its copy.".to_owned() } else { format!("It changed {files} files in its copy.") }))
+                    .child(div().text_size(px(12.5)).text_color(t.text).child(if *files == 1 {
+                        "It changed 1 file in its copy.".to_owned()
+                    } else {
+                        format!("It changed {files} files in its copy.")
+                    }))
                     .child(
                         h_flex()
                             .gap(px(6.))
-                            .child(ui::outline("flow-try-throw", "Throw away", None, &t).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.throw_away(cx))))
+                            .child(
+                                ui::outline("flow-try-throw", "Throw away", None, &t)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.throw_away(cx))),
+                            )
                             .child(div().flex_1())
-                            .child(ui::white("flow-try-keep", "Keep the changes", None, &t).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.keep(cx)))),
+                            .child(
+                                ui::white("flow-try-keep", "Keep the changes", None, &t)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.keep(cx))),
+                            ),
                     )
                     .into_any_element(),
             ),
-            (Changes::None, true) => Some(div().text_size(px(12.)).text_color(t.text_muted).child("It changed no files.").into_any_element()),
-            (Changes::Kept, _) => Some(div().text_size(px(12.)).text_color(t.green).child("Its changes are in your project now.").into_any_element()),
-            (Changes::Thrown, _) => Some(div().text_size(px(12.)).text_color(t.text_muted).child("Its changes were thrown away.").into_any_element()),
+            (Changes::None, true) => {
+                Some(div().text_size(px(12.)).text_color(t.text_muted).child("It changed no files.").into_any_element())
+            }
+            (Changes::Kept, _) => {
+                Some(div().text_size(px(12.)).text_color(t.green).child("Its changes are in your project now.").into_any_element())
+            }
+            (Changes::Thrown, _) => {
+                Some(div().text_size(px(12.)).text_color(t.text_muted).child("Its changes were thrown away.").into_any_element())
+            }
             _ => None,
         };
         let earlier = self.earlier;
@@ -888,10 +1006,21 @@ impl Render for Trying {
                     .child(
                         v_flex()
                             .gap(px(6.))
-                            .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.text_secondary).child("Try it with"))
+                            .child(
+                                div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.text_secondary).child("Try it with"),
+                            )
                             // The textarea pads its words itself (12 across, 8 down): the box adds
                             // nothing across and 1 down, about the design's 10.
-                            .child(div().w_full().py(px(1.)).rounded(px(8.)).bg(t.input_bg).border_1().border_color(t.veil(0x1a)).child(Textarea::new(&self.request).appearance(false).text_size(px(12.5))))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .py(px(1.))
+                                    .rounded(px(8.))
+                                    .bg(t.input_bg)
+                                    .border_1()
+                                    .border_color(t.veil(0x1a))
+                                    .child(Textarea::new(&self.request).appearance(false).text_size(px(12.5))),
+                            )
                             .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(note)),
                     )
                     .child(steps)

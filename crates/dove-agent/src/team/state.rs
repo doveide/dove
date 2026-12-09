@@ -112,7 +112,7 @@ impl Team {
             Some(teammate) => teammate.person = person,
             None => {
                 inner.people.insert(person.id.clone(), Teammate { person, work: None, agents: Vec::new() });
-            },
+            }
         }
         drop(inner);
         self.changed();
@@ -144,7 +144,11 @@ impl Team {
 
     /// The teammate whose agents are `@<handle>/…` (case-insensitive).
     pub fn person_by_handle(&self, handle: &str) -> Option<Person> {
-        self.lock().people.values().find(|teammate| teammate.person.handle.eq_ignore_ascii_case(handle)).map(|teammate| teammate.person.clone())
+        self.lock()
+            .people
+            .values()
+            .find(|teammate| teammate.person.handle.eq_ignore_ascii_case(handle))
+            .map(|teammate| teammate.person.clone())
     }
 
     /// What changing `path` (repo-relative, `/`-separated) from `current`
@@ -184,7 +188,7 @@ impl Team {
                             return None;
                         }
                         new
-                    },
+                    }
                 };
                 Some(overlap(path, teammate, file, regions))
             })
@@ -200,7 +204,9 @@ impl Team {
         for teammate in people.iter().filter(|teammate| same_repo(Some(&mine), teammate.work.as_deref())) {
             let Some(work) = teammate.work.as_deref() else { continue };
             for file in &mine.files {
-                let Some(theirs) = work.file(&file.path).or_else(|| file.old_path.as_deref().and_then(|old| work.file(old))) else { continue };
+                let Some(theirs) = work.file(&file.path).or_else(|| file.old_path.as_deref().and_then(|old| work.file(old))) else {
+                    continue;
+                };
                 let mine = (Version::of(file.base.as_ref()), Version::of(file.current.as_ref()));
                 let regions = match state(mine.0, mine.1, (Version::of(theirs.base.as_ref()), Version::of(theirs.current.as_ref()))) {
                     State::Clear => continue,
@@ -264,7 +270,7 @@ impl<'a> Version<'a> {
             (Version::Absent, Version::Absent) => false,
             (Version::Text(a), Version::Text(b)) => {
                 a != b && ((!a.contains('\r') && !b.contains('\r')) || a.replace("\r\n", "\n") != b.replace("\r\n", "\n"))
-            },
+            }
             (Version::Opaque(a), Version::Opaque(b)) => a != b,
             (Version::Text(text), Version::Opaque(other)) | (Version::Opaque(other), Version::Text(text)) => hash(text) != other,
             _ => true,
@@ -289,7 +295,7 @@ fn state(my_base: Version, mine: Version, (their_base, theirs): (Version, Versio
     match (mine, theirs) {
         (Version::Absent, Version::Absent) => return State::Clear,
         (Version::Absent, _) | (_, Version::Absent) => return State::Whole,
-        _ => {},
+        _ => {}
     }
     if [my_base, mine, their_base, theirs].iter().any(|version| matches!(version, Version::Opaque(_))) {
         return State::Whole;
@@ -457,10 +463,7 @@ mod tests {
         let base = lines(20);
         let theirs = set(&base, 10, "theirs");
         let team = team_with("p1", work("github.com/a/b", vec![change("src/a.rs", Some(&base), Some(&theirs))]));
-        team.set_agents(
-            "p1",
-            vec![agent("Flock", true, "lead the work", &[]), agent("Worker1", false, "add CSV import", &["src/a.rs"])],
-        );
+        team.set_agents("p1", vec![agent("Flock", true, "lead the work", &[]), agent("Worker1", false, "add CSV import", &["src/a.rs"])]);
         team.set_mine(work("github.com/a/b", Vec::new()));
 
         let found = team.overlaps("src/a.rs", Some(&base), Some(&set(&base, 10, "mine")));
@@ -549,7 +552,13 @@ mod tests {
     #[test]
     fn binary_files_both_changed_overlap_whole() {
         let binary = |byte: u8| FileText { hash: u64::from(byte), text: None };
-        let theirs = FileChange { path: "img.png".into(), old_path: None, kind: ChangeKind::Modified, base: Some(binary(1)), current: Some(binary(2)) };
+        let theirs = FileChange {
+            path: "img.png".into(),
+            old_path: None,
+            kind: ChangeKind::Modified,
+            base: Some(binary(1)),
+            current: Some(binary(2)),
+        };
         let team = team_with("p1", work("github.com/a/b", vec![theirs.clone()]));
         team.set_mine(work("github.com/a/b", vec![FileChange { current: Some(binary(3)), ..theirs }]));
         let all = team.conflicts();

@@ -86,12 +86,10 @@ pub fn classify(model: &Model) -> Option<Class> {
                 return None;
             };
             (Family::Claude, tier, dated)
-        },
+        }
         "gpt" => {
-            const EXCLUDED: [&str; 12] = [
-                "pro", "realtime", "audio", "image", "search", "transcribe", "tts", "latest", "oss", "spark", "astra",
-                "chat",
-            ];
+            const EXCLUDED: [&str; 12] =
+                ["pro", "realtime", "audio", "image", "search", "transcribe", "tts", "latest", "oss", "spark", "astra", "chat"];
             if EXCLUDED.iter().any(|word| has(word)) || version.is_empty() {
                 return None;
             }
@@ -103,10 +101,9 @@ pub fn classify(model: &Model) -> Option<Class> {
                 Tier::Strong
             };
             (Family::Gpt, tier, dated || has("preview"))
-        },
+        }
         "gemini" => {
-            const EXCLUDED: [&str; 9] =
-                ["image", "live", "computer", "customtools", "latest", "tts", "embedding", "audio", "robotics"];
+            const EXCLUDED: [&str; 9] = ["image", "live", "computer", "customtools", "latest", "tts", "embedding", "audio", "robotics"];
             if EXCLUDED.iter().any(|word| has(word)) || version.is_empty() {
                 return None;
             }
@@ -120,7 +117,7 @@ pub fn classify(model: &Model) -> Option<Class> {
                 return None;
             };
             (Family::Gemini, tier, dated || has("preview") || has("exp"))
-        },
+        }
         _ => return None,
     };
     Some(Class { family, tier, version, pinned })
@@ -149,25 +146,21 @@ pub fn derive_role(role: &str, available: &[Model], anchor: Option<&Model>) -> O
         Tier::Mid => [Tier::Mid, Tier::Strong, Tier::Light],
         Tier::Light => [Tier::Light, Tier::Mid, Tier::Strong],
     };
-    let classes: Vec<(&Model, Class)> =
-        available.iter().filter_map(|model| classify(model).map(|class| (model, class))).collect();
+    let classes: Vec<(&Model, Class)> = available.iter().filter_map(|model| classify(model).map(|class| (model, class))).collect();
     let anchor_family = anchor.and_then(classify).map(|class| class.family);
     let families = anchor_family.into_iter().chain(FAMILIES.into_iter().filter(|family| Some(*family) != anchor_family));
     for family in families {
         for tier in tiers {
-            let best = classes
-                .iter()
-                .filter(|(_, class)| class.family == family && class.tier == tier)
-                .max_by(|(a, ac), (b, bc)| {
-                    let anchored = |model: &Model| anchor.is_some_and(|anchor| anchor.provider == model.provider);
-                    ac.version
-                        .cmp(&bc.version)
-                        .then(anchored(a).cmp(&anchored(b)))
-                        .then(provider_rank(&b.provider).cmp(&provider_rank(&a.provider)))
-                        .then(bc.pinned.cmp(&ac.pinned))
-                        .then(b.id.len().cmp(&a.id.len()))
-                        .then(b.id.cmp(&a.id))
-                });
+            let best = classes.iter().filter(|(_, class)| class.family == family && class.tier == tier).max_by(|(a, ac), (b, bc)| {
+                let anchored = |model: &Model| anchor.is_some_and(|anchor| anchor.provider == model.provider);
+                ac.version
+                    .cmp(&bc.version)
+                    .then(anchored(a).cmp(&anchored(b)))
+                    .then(provider_rank(&b.provider).cmp(&provider_rank(&a.provider)))
+                    .then(bc.pinned.cmp(&ac.pinned))
+                    .then(b.id.len().cmp(&a.id.len()))
+                    .then(b.id.cmp(&a.id))
+            });
             if let Some((model, _)) = best {
                 return Some((*model).clone());
             }

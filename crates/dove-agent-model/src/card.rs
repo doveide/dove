@@ -196,13 +196,19 @@ pub enum ServiceState {
     NotReady,
     /// Running, and waiting for a person: for what, in a word or two
     /// (`input`, `a click`). The last line of its log is what it asks.
-    Waiting { on: String },
+    Waiting {
+        on: String,
+    },
     /// Running, with no output and no work for a long time.
     Stalled,
     /// Running and answering its port, with an error: the status of the
     /// first page it served (a 5xx).
-    ServesError { status: u16 },
-    Exited { code: Option<i32> },
+    ServesError {
+        status: u16,
+    },
+    Exited {
+        code: Option<i32>,
+    },
     Stopped,
 }
 
@@ -528,22 +534,25 @@ mod tests {
         let other = edit("src/a.rs", "let n = items.len();", "let n = items.len() + 1;");
         assert_ne!(card.lineage(), other.lineage(), "two edits are two words");
         assert_eq!(card.lineage(), card.clone().lineage());
-        assert_ne!(card.lineage(), ToolCard::Build(BuildCard {
-            job: BuildJob::Build,
-            command: String::new(),
-            state: BuildState::Passed,
-            passed: 0,
-            failed: 0,
-            skipped: 0,
-            failures: Vec::new(),
-            diagnostics: Vec::new(),
-            errors: 0,
-            warnings: 0,
-            duration: None,
-            watched: false,
-            tests: None,
-        })
-        .lineage());
+        assert_ne!(
+            card.lineage(),
+            ToolCard::Build(BuildCard {
+                job: BuildJob::Build,
+                command: String::new(),
+                state: BuildState::Passed,
+                passed: 0,
+                failed: 0,
+                skipped: 0,
+                failures: Vec::new(),
+                diagnostics: Vec::new(),
+                errors: 0,
+                warnings: 0,
+                duration: None,
+                watched: false,
+                tests: None,
+            })
+            .lineage()
+        );
     }
 
     #[test]

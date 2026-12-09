@@ -9,7 +9,10 @@
 //! linked however they came about: [`FilePanel::new_view_of`], or a layout
 //! restored with the file open twice.
 
-use std::{collections::HashMap, path::{Path, PathBuf}};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use gpui_kit::component::input::Rope;
 use gpui_kit::*;
@@ -53,14 +56,7 @@ impl FilePanel {
         let (deps, path, rendered, text, saved, cursor) = {
             let source = source.read(cx);
             let editor = source.editor.read(cx);
-            (
-                source.deps.clone(),
-                source.path.clone(),
-                source.rendered,
-                editor.text().clone(),
-                source.saved.clone(),
-                editor.cursor(),
-            )
+            (source.deps.clone(), source.path.clone(), source.rendered, editor.text().clone(), source.saved.clone(), editor.cursor())
         };
         let mut this = Self::new(deps, path, rendered, window, cx);
         if this.syncs() {

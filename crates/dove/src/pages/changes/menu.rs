@@ -8,7 +8,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::ChangesPage;
-use crate::{kit::Control as _, theme::{Tokens, tokens}};
+use crate::{
+    kit::Control as _,
+    theme::{Tokens, tokens},
+};
 
 type Run = Box<dyn Fn(&mut ChangesPage, Point<Pixels>, &mut Window, &mut Context<ChangesPage>)>;
 
@@ -27,7 +30,10 @@ pub struct Item {
 }
 
 impl Item {
-    pub fn new(label: impl Into<SharedString>, run: impl Fn(&mut ChangesPage, Point<Pixels>, &mut Window, &mut Context<ChangesPage>) + 'static) -> Self {
+    pub fn new(
+        label: impl Into<SharedString>,
+        run: impl Fn(&mut ChangesPage, Point<Pixels>, &mut Window, &mut Context<ChangesPage>) + 'static,
+    ) -> Self {
         Self { icon: None, label: label.into(), note: None, keys: None, color: None, checked: false, submenu: false, run: Box::new(run) }
     }
 
@@ -128,7 +134,14 @@ impl ChangesPage {
                         .text_size(px(12.5))
                         .text_color(color)
                         .when_some(item.icon, |this, (icon, size)| {
-                            this.child(div().flex().flex_none().w(px(size)).justify_center().child(Icon::new(icon).size(px(size)).text_color(color)))
+                            this.child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .w(px(size))
+                                    .justify_center()
+                                    .child(Icon::new(icon).size(px(size)).text_color(color)),
+                            )
                         })
                         .when(icons && item.icon.is_none(), |this| this.child(div().flex_none().w(px(14.))))
                         .child(div().flex_none().whitespace_nowrap().child(item.label.clone()))
@@ -138,7 +151,9 @@ impl ChangesPage {
                         .child(div().flex_1())
                         .when(item.checked, |this| this.child(Icon::new(IconName::Check).size(px(14.)).text_color(t.blue)))
                         .when_some(item.keys.clone(), |this, keys| {
-                            this.child(div().flex_none().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child(keys))
+                            this.child(
+                                div().flex_none().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child(keys),
+                            )
                         })
                         .when(item.submenu, |this| this.child(Icon::new(IconName::ChevronRight).size(px(12.)).text_color(t.text_muted)))
                         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -153,15 +168,9 @@ impl ChangesPage {
             });
         }
         Some(
-            deferred(
-                anchored().position(at).snap_to_window_with_margin(px(8.)).child(
-                    div()
-                        .id("changes-menu")
-                        .occlude()
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_menu(cx)))
-                        .child(list),
-                ),
-            )
+            deferred(anchored().position(at).snap_to_window_with_margin(px(8.)).child(
+                div().id("changes-menu").occlude().on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_menu(cx))).child(list),
+            ))
             .with_priority(1)
             .into_any_element(),
         )

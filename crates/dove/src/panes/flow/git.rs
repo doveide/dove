@@ -82,27 +82,11 @@ pub fn parse_refs(out: &str) -> Vec<RefRow> {
             let tip = fields.next()?.to_string();
             let upstream = fields.next().filter(|value| !value.is_empty()).map(str::to_string);
             let track = fields.next().unwrap_or_default();
-            let date = fields
-                .next()
-                .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-                .map(|date| date.with_timezone(&Utc));
+            let date = fields.next().and_then(|value| DateTime::parse_from_rfc3339(value).ok()).map(|date| date.with_timezone(&Utc));
             let author = fields.next().unwrap_or_default().to_string();
-            let email = fields
-                .next()
-                .unwrap_or_default()
-                .trim_matches(['<', '>'])
-                .to_string();
+            let email = fields.next().unwrap_or_default().trim_matches(['<', '>']).to_string();
             let subject = fields.next().unwrap_or_default().to_string();
-            (!name.is_empty()).then_some(RefRow {
-                name,
-                tip,
-                upstream,
-                gone: track.contains("gone"),
-                date,
-                author,
-                email,
-                subject,
-            })
+            (!name.is_empty()).then_some(RefRow { name, tip, upstream, gone: track.contains("gone"), date, author, email, subject })
         })
         .collect()
 }
@@ -143,10 +127,7 @@ pub fn parse_log(out: &str) -> Vec<Commit> {
             let short = fields.next()?.to_string();
             let subject = fields.next()?.to_string();
             let author = fields.next().unwrap_or_default().to_string();
-            let date = fields
-                .next()
-                .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-                .map(|date| date.with_timezone(&Utc));
+            let date = fields.next().and_then(|value| DateTime::parse_from_rfc3339(value).ok()).map(|date| date.with_timezone(&Utc));
             (!short.is_empty()).then_some(Commit { short, subject, author, date })
         })
         .collect()
@@ -157,9 +138,7 @@ pub fn parse_log(out: &str) -> Vec<Commit> {
 pub fn reflog_has_work(out: &str) -> bool {
     out.lines().any(|line| {
         let line = line.trim_start();
-        ["commit", "merge", "rebase", "pull", "cherry-pick", "reset"]
-            .iter()
-            .any(|kind| line.starts_with(kind))
+        ["commit", "merge", "rebase", "pull", "cherry-pick", "reset"].iter().any(|kind| line.starts_with(kind))
     })
 }
 
@@ -185,20 +164,12 @@ pub fn pick_default(origin_head: Option<&str>, github: Option<&str>, names: &[St
 pub fn load(root: &Path, github_default: Option<&str>) -> Result<LocalRepo> {
     let rows = parse_refs(&git(root, &["for-each-ref", "--sort=-committerdate", REF_FORMAT, "refs/heads"])?);
     let names: Vec<String> = rows.iter().map(|row| row.name.clone()).collect();
-    let current = git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
-        .ok()
-        .map(|name| name.trim().to_string())
-        .filter(|name| !name.is_empty());
+    let current =
+        git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok().map(|name| name.trim().to_string()).filter(|name| !name.is_empty());
     let origin_head = git(root, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]).ok();
     let default_branch = pick_default(origin_head.as_deref(), github_default, &names, current.as_deref());
-    let default_tip = rows
-        .iter()
-        .find(|row| row.name == default_branch)
-        .map(|row| row.tip.clone())
-        .unwrap_or_default();
-    let worktrees = git(root, &["worktree", "list", "--porcelain"])
-        .map(|out| parse_worktrees(&out))
-        .unwrap_or_default();
+    let default_tip = rows.iter().find(|row| row.name == default_branch).map(|row| row.tip.clone()).unwrap_or_default();
+    let worktrees = git(root, &["worktree", "list", "--porcelain"]).map(|out| parse_worktrees(&out)).unwrap_or_default();
     let merged: Vec<String> = git(root, &["branch", "--merged", &default_branch, "--format=%(refname:short)"])
         .map(|out| out.lines().map(str::to_string).collect())
         .unwrap_or_default();
@@ -207,14 +178,9 @@ pub fn load(root: &Path, github_default: Option<&str>) -> Result<LocalRepo> {
     // Old branches past the first 40 stay off the board.
     for row in rows.into_iter().filter(|row| row.name != default_branch).take(40) {
         let range = format!("{default_branch}...{}", row.name);
-        let (behind, ahead) = git(root, &["rev-list", "--left-right", "--count", &range])
-            .ok()
-            .and_then(|out| parse_left_right(&out))
-            .unwrap_or_default();
-        let worktree = worktrees
-            .iter()
-            .find(|(_, branch)| branch.as_deref() == Some(row.name.as_str()))
-            .map(|(path, _)| path.clone());
+        let (behind, ahead) =
+            git(root, &["rev-list", "--left-right", "--count", &range]).ok().and_then(|out| parse_left_right(&out)).unwrap_or_default();
+        let worktree = worktrees.iter().find(|(_, branch)| branch.as_deref() == Some(row.name.as_str())).map(|(path, _)| path.clone());
         // Work left uncommitted in the worktree it is checked out in (a
         // task's) is merged nowhere.
         let merged = ahead == 0
@@ -225,9 +191,7 @@ pub fn load(root: &Path, github_default: Option<&str>) -> Result<LocalRepo> {
                     .is_ok_and(|out| reflog_has_work(&out)))
             && worktree.as_deref().is_none_or(|tree| dove_git::worktree::uncommitted(tree) == 0);
         let files = if ahead > 0 {
-            git(root, &["diff", "--name-only", &range])
-                .map(|out| out.lines().take(200).map(str::to_string).collect())
-                .unwrap_or_default()
+            git(root, &["diff", "--name-only", &range]).map(|out| out.lines().take(200).map(str::to_string).collect()).unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -247,12 +211,8 @@ pub fn load(root: &Path, github_default: Option<&str>) -> Result<LocalRepo> {
             files,
         });
     }
-    let config = |key: &str| {
-        git(root, &["config", "--get", key])
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-    };
+    let config =
+        |key: &str| git(root, &["config", "--get", key]).ok().map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
     let remotes = git(root, &["remote", "-v"]).unwrap_or_default();
     let remote = remotes
         .lines()
@@ -276,9 +236,7 @@ pub fn load(root: &Path, github_default: Option<&str>) -> Result<LocalRepo> {
 pub fn commits(root: &Path, base: &str, branch: &str, limit: usize) -> Vec<Commit> {
     let limit = format!("-n{limit}");
     let range = if base == branch { branch.to_string() } else { format!("{base}..{branch}") };
-    git(root, &["log", LOG_FORMAT, &limit, &range])
-        .map(|out| parse_log(&out))
-        .unwrap_or_default()
+    git(root, &["log", LOG_FORMAT, &limit, &range]).map(|out| parse_log(&out)).unwrap_or_default()
 }
 
 /// Create `name` from `base` and check it out (keeping uncommitted changes,
@@ -332,9 +290,7 @@ pub fn is_valid_branch_name(name: &str) -> bool {
         && !name.contains("..")
         && !name.contains("//")
         && !name.contains("@{")
-        && !name
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\'))
+        && !name.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\'))
 }
 
 #[cfg(test)]
@@ -373,7 +329,9 @@ mod tests {
             ]
         );
 
-        let log = parse_log("a41c09e\0render: flush the queue at kMaxBatch\0Wren\x002026-11-09T10:00:00+01:00\n77e2b10\0render: collect\0Wren\0bad-date\n");
+        let log = parse_log(
+            "a41c09e\0render: flush the queue at kMaxBatch\0Wren\x002026-11-09T10:00:00+01:00\n77e2b10\0render: collect\0Wren\0bad-date\n",
+        );
         assert_eq!(log.len(), 2);
         assert_eq!(log[0].short, "a41c09e");
         assert!(log[0].date.is_some());

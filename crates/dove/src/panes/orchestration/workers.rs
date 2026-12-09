@@ -75,13 +75,7 @@ impl WorkersPanel {
             let session = orchestration.read(cx).session().clone();
             subscriptions.push(cx.observe(&session, |_, _, cx| cx.notify()));
         }
-        Self {
-            deps,
-            orchestration,
-            focus_handle: cx.focus_handle(),
-            scroll: ScrollHandle::new(),
-            _subscriptions: subscriptions,
-        }
+        Self { deps, orchestration, focus_handle: cx.focus_handle(), scroll: ScrollHandle::new(), _subscriptions: subscriptions }
     }
 
     fn open_worker(&self, name: Arc<str>, window: &mut Window, cx: &mut Context<Self>) {
@@ -225,20 +219,9 @@ impl WorkersPanel {
                     .text_color(t.text_secondary)
                     .child(card.task.clone()),
             )
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap(px(6.))
-                    .child(Icon::new(branch.0).size(px(12.)).text_color(t.text_muted))
-                    .child(
-                        div()
-                            .font_family(t.mono_font.clone())
-                            .text_size(px(11.))
-                            .line_height(px(14.))
-                            .text_color(t.text_muted)
-                            .child(branch.1),
-                    ),
-            )
+            .child(h_flex().w_full().gap(px(6.)).child(Icon::new(branch.0).size(px(12.)).text_color(t.text_muted)).child(
+                div().font_family(t.mono_font.clone()).text_size(px(11.)).line_height(px(14.)).text_color(t.text_muted).child(branch.1),
+            ))
             .child(progress_bar(key, card.progress, phase_color(card.phase, t), t, window, cx))
             .when(footer, |this| {
                 this.child(
@@ -257,12 +240,11 @@ impl WorkersPanel {
     }
 
     fn render_list(&self, cards: &[Card], t: &Tokens, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        v_flex().w_full().gap(px(8.)).p(px(10.)).children(
-            cards
-                .iter()
-                .map(|card| self.render_card(card, None, true, t, window, cx).w_full())
-                .collect::<Vec<_>>(),
-        )
+        v_flex()
+            .w_full()
+            .gap(px(8.))
+            .p(px(10.))
+            .children(cards.iter().map(|card| self.render_card(card, None, true, t, window, cx).w_full()).collect::<Vec<_>>())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -276,10 +258,7 @@ impl WorkersPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let heights: Vec<f32> = cards
-            .iter()
-            .map(|card| if card.phase.running() { CARD_H } else { CARD_H_DONE })
-            .collect();
+        let heights: Vec<f32> = cards.iter().map(|card| if card.phase.running() { CARD_H } else { CARD_H_DONE }).collect();
         let layout = model::graph_layout(&heights, width, min_height);
         let mid = |(x, y): (f32, f32), h: f32| (x, y + h / 2.);
         let plan_out = mid((layout.plan.0 + NODE_W, layout.plan.1), NODE_H);
@@ -328,11 +307,7 @@ impl WorkersPanel {
         for ((card, pos), height) in cards.iter().zip(&layout.cards).zip(&heights) {
             let footer = card.phase.running();
             graph = graph.child(
-                self.render_card(card, Some(*height), footer, t, window, cx)
-                    .absolute()
-                    .left(px(pos.0))
-                    .top(px(pos.1))
-                    .w(px(CARD_W)),
+                self.render_card(card, Some(*height), footer, t, window, cx).absolute().left(px(pos.0)).top(px(pos.1)).w(px(CARD_W)),
             );
         }
         graph
@@ -345,11 +320,8 @@ impl WorkersPanel {
         let running = cards.iter().any(|card| card.phase.running());
         let grid = t.border;
         let ticks = timeline.ticks.clone();
-        let axis = h_flex()
-            .w_full()
-            .h(px(22.))
-            .child(div().flex_none().w(px(NAME_W)))
-            .child(div().flex_1().h_full().relative().children(ticks.iter().map(|(at, tick)| {
+        let axis = h_flex().w_full().h(px(22.)).child(div().flex_none().w(px(NAME_W))).child(div().flex_1().h_full().relative().children(
+            ticks.iter().map(|(at, tick)| {
                 div()
                     .absolute()
                     .left(relative(*at))
@@ -359,7 +331,8 @@ impl WorkersPanel {
                     .text_size(px(10.5))
                     .text_color(t.text_muted)
                     .child(SharedString::from(model::tick_label(*tick)))
-            })));
+            }),
+        ));
         let rows = cards.iter().zip(&timeline.bars).zip(&spans).map(|((card, (start, end)), (from, to))| {
             let color = phase_color(card.phase, t);
             let name = card.name.clone();
@@ -375,32 +348,24 @@ impl WorkersPanel {
                 .hover(move |style| style.bg(hover))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_worker(name.clone(), window, cx)))
                 .child(
-                    h_flex()
-                        .flex_none()
-                        .w(px(NAME_W))
-                        .gap(px(7.))
-                        .pl(px(6.))
-                        .child(flock_logo(px(16.), t))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .font_family(t.mono_font.clone())
-                                .text_size(px(12.))
-                                .text_color(t.text)
-                                .child(SharedString::from(card.name.to_string())),
-                        ),
+                    h_flex().flex_none().w(px(NAME_W)).gap(px(7.)).pl(px(6.)).child(flock_logo(px(16.), t)).child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .font_family(t.mono_font.clone())
+                            .text_size(px(12.))
+                            .text_color(t.text)
+                            .child(SharedString::from(card.name.to_string())),
+                    ),
                 )
                 .child(
                     div()
                         .flex_1()
                         .h_full()
                         .relative()
-                        .children(ticks.iter().map(|(at, _)| {
-                            div().absolute().left(relative(*at)).top_0().bottom_0().w(px(1.)).bg(grid)
-                        }))
+                        .children(ticks.iter().map(|(at, _)| div().absolute().left(relative(*at)).top_0().bottom_0().w(px(1.)).bg(grid)))
                         .child(
                             h_flex()
                                 .absolute()
@@ -425,24 +390,21 @@ impl WorkersPanel {
                         ),
                 )
         });
-        let now_line = running.then(|| {
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .right(px(0.))
-                .w(px(1.5))
-                .bg(t.accent.opacity(0.7))
-        });
+        let now_line = running.then(|| div().absolute().top_0().bottom_0().right(px(0.)).w(px(1.5)).bg(t.accent.opacity(0.7)));
         let total = model::clock_label(timeline.total);
         v_flex()
             .w_full()
             .p(px(10.))
             .gap(px(2.))
             .child(axis)
-            .child(v_flex().w_full().relative().gap(px(2.)).children(rows.collect::<Vec<_>>()).child(
-                h_flex().absolute().top_0().bottom_0().left(px(NAME_W)).right_0().children(now_line),
-            ))
+            .child(
+                v_flex()
+                    .w_full()
+                    .relative()
+                    .gap(px(2.))
+                    .children(rows.collect::<Vec<_>>())
+                    .child(h_flex().absolute().top_0().bottom_0().left(px(NAME_W)).right_0().children(now_line)),
+            )
             .child(
                 div()
                     .pt(px(6.))
@@ -458,8 +420,8 @@ impl WorkersPanel {
     fn render_segments(&self, view: WorkerView, t: &Tokens, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let segments = [(WorkerView::Graph, "Graph"), (WorkerView::List, "List"), (WorkerView::Timeline, "Timeline")];
         let entity = cx.entity_id().as_u64();
-        h_flex().flex_none().gap(px(2.)).p(px(2.)).rounded(px(8.)).bg(t.well_bg).children(
-            segments.into_iter().enumerate().map(|(ix, (target, label))| {
+        h_flex().flex_none().gap(px(2.)).p(px(2.)).rounded(px(8.)).bg(t.well_bg).children(segments.into_iter().enumerate().map(
+            |(ix, (target, label))| {
                 let on = ease(
                     ease_id("orchestration-segment", entity * 4 + ix as u64),
                     if view == target { 1. } else { 0. },
@@ -484,8 +446,8 @@ impl WorkersPanel {
                             orchestration.update(cx, |orchestration, cx| orchestration.set_view(target, cx));
                         }
                     }))
-            }),
-        )
+            },
+        ))
     }
 }
 
@@ -593,9 +555,7 @@ fn progress_bar(key: u64, progress: Progress, color: Hsla, t: &Tokens, window: &
     match progress {
         Progress::Fraction(fraction) => {
             let shown = ease(ease_id("orchestration-progress", key), fraction.clamp(0., 1.), SELECT_EASE * 2, window, cx);
-            track
-                .child(div().absolute().left_0().top_0().h_full().w(relative(shown)).rounded(px(2.)).bg(color))
-                .into_any_element()
+            track.child(div().absolute().left_0().top_0().h_full().w(relative(shown)).rounded(px(2.)).bg(color)).into_any_element()
         }
         Progress::Busy => {
             let cycle = motion::duration(SWEEP, cx);
@@ -698,12 +658,7 @@ impl BasePanel for WorkersPanel {
         self.orchestration.is_some()
     }
 
-    fn on_added_to(
-        &mut self,
-        _: WeakEntity<gpui_kit::component::dock::TabGroup>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_added_to(&mut self, _: WeakEntity<gpui_kit::component::dock::TabGroup>, window: &mut Window, cx: &mut Context<Self>) {
         if self.orchestration.is_none() {
             remove_later(&self.deps, cx.entity(), window, cx);
         }
@@ -747,12 +702,8 @@ impl Panel for WorkersPanel {
 impl Render for WorkersPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
-        let root = div()
-            .id("orchestration-workers")
-            .track_focus(&self.focus_handle)
-            .size_full()
-            .font_family(t.ui_font.clone())
-            .text_color(t.text);
+        let root =
+            div().id("orchestration-workers").track_focus(&self.focus_handle).size_full().font_family(t.ui_font.clone()).text_color(t.text);
         let Some(orchestration) = self.orchestration.clone() else {
             return root;
         };
@@ -794,11 +745,9 @@ impl Render for WorkersPanel {
         let body = if fade.is_zero() {
             body.into_any_element()
         } else {
-            body.with_animation(
-                ElementId::NamedInteger("orchestration-view".into(), view as u64),
-                Animation::new(fade),
-                |body, t| body.opacity(t),
-            )
+            body.with_animation(ElementId::NamedInteger("orchestration-view".into(), view as u64), Animation::new(fade), |body, t| {
+                body.opacity(t)
+            })
             .into_any_element()
         };
         root.child(

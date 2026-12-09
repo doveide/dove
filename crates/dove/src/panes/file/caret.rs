@@ -258,7 +258,14 @@ impl FilePanel {
                             .items_center()
                             .gap(px(7.))
                             .child(role_icon(at.role, 13., t))
-                            .child(div().flex_none().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(at.role.label()))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text)
+                                    .child(at.role.label()),
+                            )
                             .child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.text_muted).child(activity))
                             .child(div().flex_1())
                             .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(ago)),
@@ -276,15 +283,14 @@ impl FilePanel {
                     .pb(px(8.))
                     .px(px(12.))
                     .bg(t.shade(0x26))
-                    .child(
-                        action("agent-follow", IconName::Eye, 15., if following { "Following" } else { "Follow" }, t.text)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.caret.following = !this.caret.following;
-                                this.caret.followed = None;
-                                this.follow_agent(cx);
-                                cx.notify();
-                            })),
-                    )
+                    .child(action("agent-follow", IconName::Eye, 15., if following { "Following" } else { "Follow" }, t.text).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.caret.following = !this.caret.following;
+                            this.caret.followed = None;
+                            this.follow_agent(cx);
+                            cx.notify();
+                        }),
+                    ))
                     .child(
                         action(
                             "agent-pause",
@@ -302,21 +308,15 @@ impl FilePanel {
                         }),
                     )
                     .child(div().flex_1())
-                    .child(
-                        div()
-                            .id("agent-open-chat")
-                            .cursor_pointer()
-                            .text_size(px(12.))
-                            .text_color(t.blue)
-                            .child("Open chat")
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                let (session, agent) = (chat_session.clone(), chat_agent.clone());
-                                let workspace = this.deps.workspace.clone();
-                                window.defer(cx, move |window, cx| {
-                                    let _ = workspace.update(cx, |workspace, cx| workspace.open_agent_chat(session, Some(agent), window, cx));
-                                });
-                            })),
-                    ),
+                    .child(div().id("agent-open-chat").cursor_pointer().text_size(px(12.)).text_color(t.blue).child("Open chat").on_click(
+                        cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            let (session, agent) = (chat_session.clone(), chat_agent.clone());
+                            let workspace = this.deps.workspace.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = workspace.update(cx, |workspace, cx| workspace.open_agent_chat(session, Some(agent), window, cx));
+                            });
+                        }),
+                    )),
             )
             .into_any_element()
     }
@@ -341,7 +341,10 @@ mod tests {
 
     #[test]
     fn the_step_is_the_one_after_those_done() {
-        assert_eq!(step_line(1, 4, "Add gutter.debounce_ms and wire it in").as_deref(), Some("Step 2 of 4 · Add gutter.debounce_ms and wire it in"));
+        assert_eq!(
+            step_line(1, 4, "Add gutter.debounce_ms and wire it in").as_deref(),
+            Some("Step 2 of 4 · Add gutter.debounce_ms and wire it in")
+        );
         assert_eq!(step_line(4, 4, "").as_deref(), Some("Step 4 of 4"));
         assert_eq!(step_line(0, 0, "Fix it\nmore").as_deref(), Some("Fix it"));
         assert_eq!(step_line(0, 0, " "), None);

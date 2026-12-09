@@ -264,10 +264,7 @@ pub fn sync_agent_config(cx: &mut App) {
 }
 
 fn read_config(dir: &Path) -> Value {
-    std::fs::read_to_string(dir.join("config.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or(Value::Null)
+    std::fs::read_to_string(dir.join("config.json")).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or(Value::Null)
 }
 
 fn pointer<'a>(value: &'a Value, path: &[&str]) -> Option<&'a Value> {
@@ -408,7 +405,7 @@ mod tests {
 
     #[test]
     fn an_older_doves_ask_still_asks_before_edits() {
-        use dove_agent::{ApprovalMode, ApprovalPolicy, ToolTier, approval::Decision, permissions::Rules, Tier};
+        use dove_agent::{ApprovalMode, ApprovalPolicy, Tier, ToolTier, approval::Decision, permissions::Rules};
         // What dove 0.1.2 saved for "Ask before edits and commands".
         let mut config = json!({"approvals": {"mode": "ask"}, "thinking": "medium"});
         carry_old_ask(&mut config);

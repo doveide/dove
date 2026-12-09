@@ -94,11 +94,7 @@ pub fn home_of(pane: TypeId) -> ViewKind {
         ViewKind::Settings
     } else if is(&[TypeId::of::<FlowPanel>(), TypeId::of::<FlowCardPanel>()]) {
         ViewKind::Flow
-    } else if is(&[
-        TypeId::of::<ProfilePanel>(),
-        TypeId::of::<TopFunctionsPanel>(),
-        TypeId::of::<HotSourcePanel>(),
-    ]) {
+    } else if is(&[TypeId::of::<ProfilePanel>(), TypeId::of::<TopFunctionsPanel>(), TypeId::of::<HotSourcePanel>()]) {
         ViewKind::Profiler
     } else if is(&[TypeId::of::<LeadPanel>(), TypeId::of::<WorkersPanel>(), TypeId::of::<NeedsPanel>()]) {
         ViewKind::Orchestration
@@ -138,10 +134,7 @@ pub struct Views<S> {
 impl<S> Views<S> {
     /// Only Code, shown.
     pub fn new(code: S) -> Self {
-        Self {
-            current: ViewKind::Code,
-            open: vec![(ViewKind::Code, code)],
-        }
+        Self { current: ViewKind::Code, open: vec![(ViewKind::Code, code)] }
     }
 
     /// The shown view.
@@ -281,8 +274,8 @@ mod tests {
         assert_eq!(home_of(TypeId::of::<NeedsPanel>()), ViewKind::Orchestration);
         // Their frames show these inside the code layout.
         use crate::panes::{
-            debug::panel::DebugPanel, disasm::asm::AsmPanel, file::FilePanel, problems::ProblemsPanel,
-            terminal::TerminalPanel, tests::explorer::TestsPanel,
+            debug::panel::DebugPanel, disasm::asm::AsmPanel, file::FilePanel, problems::ProblemsPanel, terminal::TerminalPanel,
+            tests::explorer::TestsPanel,
         };
         for pane in [
             TypeId::of::<FilePanel>(),

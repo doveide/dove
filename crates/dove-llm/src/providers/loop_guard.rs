@@ -197,8 +197,7 @@ impl LoopDetector {
         let unseen = words.iter().filter(|word| !prior.contains(word)).count();
         let novelty = if prior.is_empty() { 1.0 } else { unseen as f64 / words.len() as f64 };
 
-        let anchors: HashSet<String> =
-            CONCRETE_ANCHOR.find_iter(&segment).map(|m| m.as_str().replace('`', "").to_lowercase()).collect();
+        let anchors: HashSet<String> = CONCRETE_ANCHOR.find_iter(&segment).map(|m| m.as_str().replace('`', "").to_lowercase()).collect();
         let new_anchor = anchors.iter().any(|anchor| self.anchor_window.iter().all(|seen| !seen.contains(anchor)));
 
         if novelty <= LEX_STALL_NOVELTY_FLOOR && !new_anchor {

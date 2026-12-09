@@ -159,11 +159,7 @@ pub(crate) fn login(cx: &LoginContext<'_>) -> anyhow::Result<LoginOutcome> {
 
 /// The login with the callback port and account resolution injectable
 /// (tests point the account at a local server).
-pub(crate) fn login_on(
-    ui: &dyn LoginUi,
-    port: u16,
-    account: impl FnOnce(&str) -> anyhow::Result<String>,
-) -> anyhow::Result<LoginOutcome> {
+pub(crate) fn login_on(ui: &dyn LoginUi, port: u16, account: impl FnOnce(&str) -> anyhow::Result<String>) -> anyhow::Result<LoginOutcome> {
     let answer = ask(ui, LoginPrompt::new("Enter your Snowflake account identifier or URL").placeholder("myorg-myaccount"))?;
     let account_url = account(&answer)?;
     let pkce = Pkce::new();
@@ -198,8 +194,7 @@ pub(crate) fn login_on(
                 ],
             )?;
             let (access, refresh, expires) = parse_tokens(status, body, "exchange")?;
-            let mut credentials =
-                OAuthCredentials { access, refresh: refresh.unwrap_or_default(), expires, ..OAuthCredentials::default() };
+            let mut credentials = OAuthCredentials { access, refresh: refresh.unwrap_or_default(), expires, ..OAuthCredentials::default() };
             credentials.extra.insert("enterpriseUrl".to_owned(), Json::String(account_url.clone()));
             Ok(credentials)
         },

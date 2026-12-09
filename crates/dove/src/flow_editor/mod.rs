@@ -17,9 +17,11 @@
 //! a loop's limit, "can ask", a problem's Fix, a comment's title, the
 //! model picker.
 
+mod ai;
 pub mod canvas;
 pub mod doc;
 pub mod edit;
+mod flow_tab;
 pub mod geometry;
 pub mod inspector;
 pub mod models;
@@ -28,8 +30,6 @@ pub mod paint;
 pub mod palette;
 pub mod preview;
 pub mod run_view;
-mod ai;
-mod flow_tab;
 mod teams;
 mod trying;
 mod ui;
@@ -43,8 +43,8 @@ use dove_flow::{
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, Sizable as _, h_flex,
-    tooltip::{ManagedTooltipExt as _, Tooltip},
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    tooltip::{ManagedTooltipExt as _, Tooltip},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -73,7 +73,9 @@ use crate::{
 #[derive(Clone, Debug)]
 pub enum FlowEditorEvent {
     /// Closed (‹ Flows, or another page took the view).
-    Closed { back_to_settings: bool },
+    Closed {
+        back_to_settings: bool,
+    },
     /// "Connect DeepSeek…", "Add MCP server": Settings › AI or › Tools.
     OpenProviders,
     OpenMcpSettings,
@@ -397,7 +399,10 @@ impl FlowEditor {
             this.open_now(flow, None, None, cwd, window, cx);
             this.deleted = deleted;
             if deleted.is_some() {
-                this.show_notice(format!("“{name}” was deleted. This is the flow as the run ran it: Restore flow brings it back.").into(), cx);
+                this.show_notice(
+                    format!("“{name}” was deleted. This is the flow as the run ran it: Restore flow brings it back.").into(),
+                    cx,
+                );
             }
         });
     }
@@ -408,7 +413,9 @@ impl FlowEditor {
         if !self.open {
             return false;
         }
-        let Some(session) = self.session.as_mut().filter(|session| session.doc.read(cx).place().is_none() && session.doc.read(cx).flow().id == *id) else {
+        let Some(session) =
+            self.session.as_mut().filter(|session| session.doc.read(cx).place().is_none() && session.doc.read(cx).flow().id == *id)
+        else {
             return false;
         };
         if crate::flow_runs::runs_view::wants_runs(id, cx) {
@@ -439,7 +446,12 @@ impl FlowEditor {
     /// AI's change not kept, a flow not saved yet, a try's changes still in
     /// its copy) is asked about first: Keep keeps it, Discard drops it,
     /// Cancel stays.
-    fn leave_then(&mut self, window: &mut Window, cx: &mut Context<Self>, then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static) {
+    fn leave_then(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
         let unkept = self.unkept(cx);
         if unkept.is_empty() {
             then(self, window, cx);
@@ -457,7 +469,9 @@ impl FlowEditor {
                 Some(0) => {
                     // The try's changes first: applying them can fail, and
                     // then nothing is left.
-                    let keep = this.update(cx, |this, cx| this.session.as_ref().and_then(|session| session.trying.clone()).and_then(|trying| trying.read(cx).keep_task(cx)));
+                    let keep = this.update(cx, |this, cx| {
+                        this.session.as_ref().and_then(|session| session.trying.clone()).and_then(|trying| trying.read(cx).keep_task(cx))
+                    });
                     if let Ok(Some(keep)) = keep {
                         let kept = keep.await;
                         let _ = this.update(cx, |this, cx| match kept {
@@ -468,7 +482,15 @@ impl FlowEditor {
                             }
                             Err(err) => this.show_notice(format!("The try's changes couldn't be applied: {err}").into(), cx),
                         });
-                        if this.update(cx, |this, cx| this.session.as_ref().and_then(|session| session.trying.as_ref()).is_some_and(|trying| trying.read(cx).unkept().is_some())).unwrap_or(true) {
+                        if this
+                            .update(cx, |this, cx| {
+                                this.session
+                                    .as_ref()
+                                    .and_then(|session| session.trying.as_ref())
+                                    .is_some_and(|trying| trying.read(cx).unkept().is_some())
+                            })
+                            .unwrap_or(true)
+                        {
                             return;
                         }
                     }
@@ -678,7 +700,8 @@ impl FlowEditor {
         let flow = session.doc.read(cx).flow().clone();
         let project = if self.deleted == Some(false) { None } else { self.cwd.clone() };
         let result = match project {
-            Some(root) => dove_flow::project::adopt(&root, &flow).and_then(|path| session.doc.update(cx, |doc, cx| doc.set_place(Place::Project(path), cx))),
+            Some(root) => dove_flow::project::adopt(&root, &flow)
+                .and_then(|path| session.doc.update(cx, |doc, cx| doc.set_place(Place::Project(path), cx))),
             None => match dove_agents::native::agent_dir() {
                 Some(dir) => {
                     let store = Arc::new(FlowStore::open(&dir));
@@ -729,7 +752,12 @@ impl FlowEditor {
     /// Select what the first error points at (its team entered) and scroll it into view.
     fn reveal_problem(&mut self, cx: &mut Context<Self>) {
         let Some(session) = &self.session else { return };
-        let target = session.doc.read(cx).problems().find(|problem| problem.severity == dove_flow::Severity::Error).and_then(|problem| problem.at.first().cloned());
+        let target = session
+            .doc
+            .read(cx)
+            .problems()
+            .find(|problem| problem.severity == dove_flow::Severity::Error)
+            .and_then(|problem| problem.at.first().cloned());
         let Some(target) = target else { return };
         if !session.doc.update(cx, |doc, cx| doc.reveal(&target, cx)) {
             return;
@@ -802,7 +830,15 @@ impl FlowEditor {
 
     /// "Add a node" at `screen`, from pin `from` when a drag let go or
     /// `connect` (C on a focused pin: the inputs already there that take it).
-    fn open_search(&mut self, screen: Point<Pixels>, world: geometry::Pos, from: Option<PortRef>, connect: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_search(
+        &mut self,
+        screen: Point<Pixels>,
+        world: geometry::Pos,
+        from: Option<PortRef>,
+        connect: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session) = &self.session else { return };
         let doc = session.doc.read(cx);
         let swarms = doc.flow().swarms.clone();
@@ -831,7 +867,9 @@ impl FlowEditor {
                                 from_label.clone()
                             } else {
                                 // As the card writes it ("question" for a check's value).
-                                Some(geometry::port_label(&node.kind, &input)).filter(|label| !label.is_empty()).unwrap_or_else(|| input.id.to_string())
+                                Some(geometry::port_label(&node.kind, &input))
+                                    .filter(|label| !label.is_empty())
+                                    .unwrap_or_else(|| input.id.to_string())
                             };
                             Existing {
                                 port: PortRef { node: node.id.clone(), port: input.id.clone() },
@@ -992,12 +1030,27 @@ impl FlowEditor {
         let dispatch = |action: Box<dyn Action>| move |window: &mut Window, cx: &mut App| window.dispatch_action(action.boxed_clone(), cx);
         let mut items = Vec::new();
         if count > 1 {
-            items.push(MenuItem::new("Collapse into a team").kbd(crate::palette::keys_for(&crate::actions::FlowMakeSwarm, cx).unwrap_or_default()).icon(IconName::Bot).on_select(dispatch(Box::new(crate::actions::FlowMakeSwarm))));
+            items.push(
+                MenuItem::new("Collapse into a team")
+                    .kbd(crate::palette::keys_for(&crate::actions::FlowMakeSwarm, cx).unwrap_or_default())
+                    .icon(IconName::Bot)
+                    .on_select(dispatch(Box::new(crate::actions::FlowMakeSwarm))),
+            );
             {
                 let canvas = canvas.clone();
-                items.push(MenuItem::new("Add a comment around").kbd("C").icon(IconName::FileText).on_select(move |_, cx| canvas.update(cx, |canvas, cx| canvas.comment_around_selection(cx))));
+                items.push(
+                    MenuItem::new("Add a comment around")
+                        .kbd("C")
+                        .icon(IconName::FileText)
+                        .on_select(move |_, cx| canvas.update(cx, |canvas, cx| canvas.comment_around_selection(cx))),
+                );
             }
-            items.push(MenuItem::new(format!("Duplicate {count} nodes")).kbd(crate::palette::keys_for(&crate::actions::FlowDuplicate, cx).unwrap_or_default()).icon(IconName::Copy).on_select(dispatch(Box::new(crate::actions::FlowDuplicate))));
+            items.push(
+                MenuItem::new(format!("Duplicate {count} nodes"))
+                    .kbd(crate::palette::keys_for(&crate::actions::FlowDuplicate, cx).unwrap_or_default())
+                    .icon(IconName::Copy)
+                    .on_select(dispatch(Box::new(crate::actions::FlowDuplicate))),
+            );
             items.push(MenuItem::separator());
             {
                 let (ai, this) = (ai.clone(), this.clone());
@@ -1010,7 +1063,13 @@ impl FlowEditor {
                 }));
             }
             items.push(MenuItem::separator());
-            items.push(MenuItem::new(format!("Delete {count} nodes")).kbd(crate::palette::keys_for(&crate::actions::FlowDelete, cx).unwrap_or_default()).icon(IconName::Trash).danger().on_select(dispatch(Box::new(crate::actions::FlowDelete))));
+            items.push(
+                MenuItem::new(format!("Delete {count} nodes"))
+                    .kbd(crate::palette::keys_for(&crate::actions::FlowDelete, cx).unwrap_or_default())
+                    .icon(IconName::Trash)
+                    .danger()
+                    .on_select(dispatch(Box::new(crate::actions::FlowDelete))),
+            );
         } else {
             let Some(node) = selection.single_node().and_then(|id| doc.read(cx).node(id)).cloned() else { return };
             let id = node.id.clone();
@@ -1025,7 +1084,11 @@ impl FlowEditor {
             }
             if let Some(model) = models::node_model(&node.kind) {
                 let current = geometry::strip_effort(model.trim()).to_owned();
-                items.push(MenuItem::new("Change model…").logo(models::label(&current).1).on_select(pick_from_menu(this.clone(), id.clone(), at)));
+                items.push(MenuItem::new("Change model…").logo(models::label(&current).1).on_select(pick_from_menu(
+                    this.clone(),
+                    id.clone(),
+                    at,
+                )));
             }
             if matches!(node.kind, NodeKind::Swarm { .. }) {
                 let (doc, id) = (doc.clone(), id.clone());
@@ -1034,10 +1097,24 @@ impl FlowEditor {
                         doc.enter(&id, cx);
                     });
                 }));
-                items.push(MenuItem::new("Take apart").kbd(crate::palette::keys_for(&crate::actions::FlowUngroup, cx).unwrap_or_default()).on_select(dispatch(Box::new(crate::actions::FlowUngroup))));
+                items.push(
+                    MenuItem::new("Take apart")
+                        .kbd(crate::palette::keys_for(&crate::actions::FlowUngroup, cx).unwrap_or_default())
+                        .on_select(dispatch(Box::new(crate::actions::FlowUngroup))),
+                );
             }
-            items.push(MenuItem::new("Duplicate").kbd(crate::palette::keys_for(&crate::actions::FlowDuplicate, cx).unwrap_or_default()).icon(IconName::Copy).on_select(dispatch(Box::new(crate::actions::FlowDuplicate))));
-            items.push(MenuItem::new("Collapse into a team").kbd(crate::palette::keys_for(&crate::actions::FlowMakeSwarm, cx).unwrap_or_default()).icon(IconName::Bot).on_select(dispatch(Box::new(crate::actions::FlowMakeSwarm))));
+            items.push(
+                MenuItem::new("Duplicate")
+                    .kbd(crate::palette::keys_for(&crate::actions::FlowDuplicate, cx).unwrap_or_default())
+                    .icon(IconName::Copy)
+                    .on_select(dispatch(Box::new(crate::actions::FlowDuplicate))),
+            );
+            items.push(
+                MenuItem::new("Collapse into a team")
+                    .kbd(crate::palette::keys_for(&crate::actions::FlowMakeSwarm, cx).unwrap_or_default())
+                    .icon(IconName::Bot)
+                    .on_select(dispatch(Box::new(crate::actions::FlowMakeSwarm))),
+            );
             {
                 let (doc, id) = (doc.clone(), id.clone());
                 let off = node.off;
@@ -1060,7 +1137,13 @@ impl FlowEditor {
                 }));
             }
             items.push(MenuItem::separator());
-            items.push(MenuItem::new("Delete").kbd(crate::palette::keys_for(&crate::actions::FlowDelete, cx).unwrap_or_default()).icon(IconName::Trash).danger().on_select(dispatch(Box::new(crate::actions::FlowDelete))));
+            items.push(
+                MenuItem::new("Delete")
+                    .kbd(crate::palette::keys_for(&crate::actions::FlowDelete, cx).unwrap_or_default())
+                    .icon(IconName::Trash)
+                    .danger()
+                    .on_select(dispatch(Box::new(crate::actions::FlowDelete))),
+            );
         }
         self.show_menu(items, at, 260., window, cx);
     }
@@ -1090,11 +1173,17 @@ impl FlowEditor {
             }
             if !model.connected {
                 let this = this.clone();
-                items.push(MenuItem::new(format!("Connect {}…", models::provider_name(&model.provider))).icon(IconName::Plus).on_select(move |_, cx| {
-                    let _ = this.update(cx, |_, cx| cx.emit(FlowEditorEvent::OpenProviders));
-                }));
+                items.push(MenuItem::new(format!("Connect {}…", models::provider_name(&model.provider))).icon(IconName::Plus).on_select(
+                    move |_, cx| {
+                        let _ = this.update(cx, |_, cx| cx.emit(FlowEditorEvent::OpenProviders));
+                    },
+                ));
             }
-            items.push(MenuItem::new("Pick another model…").icon(IconName::Sparkles).on_select(pick_from_menu(this.clone(), node.clone(), at)));
+            items.push(MenuItem::new("Pick another model…").icon(IconName::Sparkles).on_select(pick_from_menu(
+                this.clone(),
+                node.clone(),
+                at,
+            )));
         }
         // MCP servers missing, signed out or waiting (C03–C05).
         let mcp = doc.read(cx).node_problems(&node).iter().any(|problem| matches!(problem.code, "C03" | "C04" | "C05"));
@@ -1150,15 +1239,20 @@ impl FlowEditor {
             let (doc, node) = (doc.clone(), node.clone());
             items.push(MenuItem::new(label).checked(on).on_select(move |_, cx| {
                 doc.update(cx, |doc, cx| {
-                    doc.update_node(&node, None, |kind| {
-                        if let NodeKind::Agent(agent) | NodeKind::TeamLead(agent) = kind {
-                            if on {
-                                agent.tools.builtin.remove(&builtin);
-                            } else {
-                                agent.tools.builtin.insert(builtin);
+                    doc.update_node(
+                        &node,
+                        None,
+                        |kind| {
+                            if let NodeKind::Agent(agent) | NodeKind::TeamLead(agent) = kind {
+                                if on {
+                                    agent.tools.builtin.remove(&builtin);
+                                } else {
+                                    agent.tools.builtin.insert(builtin);
+                                }
                             }
-                        }
-                    }, cx)
+                        },
+                        cx,
+                    )
                 })
             }));
         }
@@ -1171,11 +1265,16 @@ impl FlowEditor {
             let (doc, node) = (doc.clone(), node.clone());
             items.push(MenuItem::new("All, and ones added later").checked(all).on_select(move |_, cx| {
                 doc.update(cx, |doc, cx| {
-                    doc.update_node(&node, None, |kind| {
-                        if let NodeKind::Agent(agent) | NodeKind::TeamLead(agent) = kind {
-                            agent.tools.mcp = if all { McpGrants::Some(Default::default()) } else { McpGrants::All };
-                        }
-                    }, cx)
+                    doc.update_node(
+                        &node,
+                        None,
+                        |kind| {
+                            if let NodeKind::Agent(agent) | NodeKind::TeamLead(agent) = kind {
+                                agent.tools.mcp = if all { McpGrants::Some(Default::default()) } else { McpGrants::All };
+                            }
+                        },
+                        cx,
+                    )
                 })
             }));
         }
@@ -1187,20 +1286,25 @@ impl FlowEditor {
             let (doc, node, all) = (doc.clone(), node.clone(), servers.clone());
             items.push(MenuItem::new(geometry::title_case(&server)).checked(on).on_select(move |_, cx| {
                 doc.update(cx, |doc, cx| {
-                    doc.update_node(&node, None, |kind| {
-                        if let NodeKind::Agent(agent) | NodeKind::TeamLead(agent) = kind {
-                            let mut grants = match &agent.tools.mcp {
-                                McpGrants::All => all.iter().map(|name| (name.clone(), McpGrant::All)).collect(),
-                                McpGrants::Some(grants) => grants.clone(),
-                            };
-                            if on {
-                                grants.remove(&server);
-                            } else {
-                                grants.insert(server.clone(), McpGrant::All);
+                    doc.update_node(
+                        &node,
+                        None,
+                        |kind| {
+                            if let NodeKind::Agent(agent) | NodeKind::TeamLead(agent) = kind {
+                                let mut grants = match &agent.tools.mcp {
+                                    McpGrants::All => all.iter().map(|name| (name.clone(), McpGrant::All)).collect(),
+                                    McpGrants::Some(grants) => grants.clone(),
+                                };
+                                if on {
+                                    grants.remove(&server);
+                                } else {
+                                    grants.insert(server.clone(), McpGrant::All);
+                                }
+                                agent.tools.mcp = McpGrants::Some(grants);
                             }
-                            agent.tools.mcp = McpGrants::Some(grants);
-                        }
-                    }, cx)
+                        },
+                        cx,
+                    )
                 })
             }));
         }
@@ -1232,10 +1336,12 @@ impl FlowEditor {
                 let label = if port.label.is_empty() { port.id.to_string() } else { port.label.clone() };
                 let wire = Wire::new(WireId::new(""), kind, from, PortRef { node: node.clone(), port: input.id.clone() });
                 let doc = doc.clone();
-                items.push(MenuItem::new(label).detail(format!("from {}", geometry::node_title(&swarms, other))).on_select(move |_, cx| {
-                    let wire = wire.clone();
-                    doc.update(cx, |doc, cx| doc.connect(wire, None, cx));
-                }));
+                items.push(MenuItem::new(label).detail(format!("from {}", geometry::node_title(&swarms, other))).on_select(
+                    move |_, cx| {
+                        let wire = wire.clone();
+                        doc.update(cx, |doc, cx| doc.connect(wire, None, cx));
+                    },
+                ));
             }
         }
         if items.is_empty() {
@@ -1253,7 +1359,8 @@ impl FlowEditor {
         });
         // A new "can ask" says what for first.
         let fresh = ask && purpose_text.is_empty();
-        let purpose = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 3).placeholder("what it can ask for").default_value(purpose_text));
+        let purpose =
+            cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 3).placeholder("what it can ask for").default_value(purpose_text));
         if fresh {
             purpose.update(cx, |purpose, cx| purpose.focus(window, cx));
         }
@@ -1276,7 +1383,8 @@ impl FlowEditor {
     fn open_comment(&mut self, id: String, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = &self.session else { return };
         let doc = session.doc.clone();
-        let text = doc.read(cx).graph().comments.iter().find(|comment| comment.id == id).map(|comment| comment.text.clone()).unwrap_or_default();
+        let text =
+            doc.read(cx).graph().comments.iter().find(|comment| comment.id == id).map(|comment| comment.text.clone()).unwrap_or_default();
         let title = cx.new(|cx| InputState::new(window, cx).placeholder("Title").default_value(text));
         title.update(cx, |title, cx| title.focus(window, cx));
         let subscription = cx.subscribe(&title, move |this, state, event: &InputEvent, cx| match event {
@@ -1361,7 +1469,15 @@ impl FlowEditor {
                 move |style| style.bg(hover)
             })
             .child(Icon::new(IconName::ChevronLeft).size(px(12.)).text_color(t.text))
-            .child(div().text_size(px(12.)).text_color(t.text).child(if replaying { "Runs" } else if inside { "Flow" } else if template { "Templates" } else { "Flows" }))
+            .child(div().text_size(px(12.)).text_color(t.text).child(if replaying {
+                "Runs"
+            } else if inside {
+                "Flow"
+            } else if template {
+                "Templates"
+            } else {
+                "Flows"
+            }))
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 if replaying {
                     if let Some(runs) = this.session.as_ref().and_then(|session| session.runs.clone()) {
@@ -1387,15 +1503,18 @@ impl FlowEditor {
         } else {
             (IconName::GitFork, t.orange)
         };
-        let tile = div()
-            .flex_none()
-            .size(px(28.))
-            .rounded(px(8.))
-            .bg(with_alpha(tile_color, 0x2e))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(Icon::new(tile_icon).size(px(if inside { 19. } else if template { 15. } else { 13. })).text_color(tile_color));
+        let tile =
+            div().flex_none().size(px(28.)).rounded(px(8.)).bg(with_alpha(tile_color, 0x2e)).flex().items_center().justify_center().child(
+                Icon::new(tile_icon)
+                    .size(px(if inside {
+                        19.
+                    } else if template {
+                        15.
+                    } else {
+                        13.
+                    }))
+                    .text_color(tile_color),
+            );
 
         let title: AnyElement = match replay_title {
             Some(title) => title,
@@ -1436,14 +1555,24 @@ impl FlowEditor {
                     .min_w_0()
                     .gap(px(1.))
                     .child(crumb)
-                    .child(div().truncate().text_size(px(11.5)).text_color(t.text_muted).child(format!("A team inside the flow. Double-clicked from the {from} node.")))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(t.text_muted)
+                            .child(format!("A team inside the flow. Double-clicked from the {from} node.")),
+                    )
                     .into_any_element()
             }
             None => v_flex()
                 .min_w_0()
                 .gap(px(1.))
                 .child(div().truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(flow.name.clone()))
-                .child(div().truncate().text_size(px(11.5)).text_color(t.text_muted).child(if template { "Your copy of a Dove template".to_owned() } else { flow.summary.clone() }))
+                .child(div().truncate().text_size(px(11.5)).text_color(t.text_muted).child(if template {
+                    "Your copy of a Dove template".to_owned()
+                } else {
+                    flow.summary.clone()
+                }))
                 .into_any_element(),
         };
 
@@ -1461,7 +1590,11 @@ impl FlowEditor {
         let state: SharedString = if running {
             "Trying with a sample request".into()
         } else if errors > 0 {
-            if errors == 1 { "1 problem · Try it is off until it's fixed".into() } else { format!("{errors} problems · Try it is off until they're fixed").into() }
+            if errors == 1 {
+                "1 problem · Try it is off until it's fixed".into()
+            } else {
+                format!("{errors} problems · Try it is off until they're fixed").into()
+            }
         } else if let Some(ai) = doc.ai() {
             match ai.nodes.len() + usize::from(ai.nodes.is_empty()) {
                 1 => "1 change to keep".into(),
@@ -1500,18 +1633,23 @@ impl FlowEditor {
             None => h_flex()
                 .gap(px(10.))
                 .when(template, |row| {
-                    row.child(ui::outline("flow-discard", "Discard", None, t).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.back_to_flows(false, window, cx))))
+                    row.child(
+                        ui::outline("flow-discard", "Discard", None, t)
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.back_to_flows(false, window, cx))),
+                    )
                 })
-                .child(if self.deleted.is_some() {
-                    ui::blue("flow-save", "Restore flow", t)
-                } else if template {
-                    ui::blue("flow-save", "Save flow", t)
-                } else {
-                    ui::outline("flow-save", "Save flow", Some(IconName::Save), t)
-                }
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.save_flow(cx);
-                })))
+                .child(
+                    if self.deleted.is_some() {
+                        ui::blue("flow-save", "Restore flow", t)
+                    } else if template {
+                        ui::blue("flow-save", "Save flow", t)
+                    } else {
+                        ui::outline("flow-save", "Save flow", Some(IconName::Save), t)
+                    }
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.save_flow(cx);
+                    })),
+                )
                 .into_any_element(),
         };
 
@@ -1521,7 +1659,17 @@ impl FlowEditor {
         } else {
             format!("about {} a run", ui::money(flow_cost))
         };
-        let cost = div().flex_none().h(px(21.)).px(px(9.)).flex().items_center().rounded(px(6.)).bg(t.veil(0x0d)).text_size(px(12.)).text_color(t.text_secondary).child(cost_text);
+        let cost = div()
+            .flex_none()
+            .h(px(21.))
+            .px(px(9.))
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .bg(t.veil(0x0d))
+            .text_size(px(12.))
+            .text_color(t.text_secondary)
+            .child(cost_text);
 
         let start_ix = flow.graph.nodes.iter().find_map(|node| start_index(&node.kind)).unwrap_or(0);
         let starts = (!inside).then(|| {
@@ -1564,12 +1712,16 @@ impl FlowEditor {
         } else {
             ui::white("flow-try", "Try it", Some(IconName::Play), t)
                 .when(errors > 0, |button| button.opacity(0.5))
-                .managed_tooltip(move |window, cx| Tooltip::new(if errors > 0 { "Fix the flow's problem first" } else { "Run it on a copy of your files" }).build(window, cx))
+                .managed_tooltip(move |window, cx| {
+                    Tooltip::new(if errors > 0 { "Fix the flow's problem first" } else { "Run it on a copy of your files" })
+                        .build(window, cx)
+                })
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.try_it(window, cx)))
                 .into_any_element()
         };
 
-        let right: Option<AnyElement> = session.runs.as_ref().filter(|_| self.mode == Mode::Runs).and_then(|runs| runs.read(cx).header_right(cx));
+        let right: Option<AnyElement> =
+            session.runs.as_ref().filter(|_| self.mode == Mode::Runs).and_then(|runs| runs.read(cx).header_right(cx));
         let _ = window;
         h_flex()
             .id("flow-header")
@@ -1660,7 +1812,14 @@ impl FlowEditor {
             Left::Nodes => self.palette.clone().into_any_element(),
             Left::Flow => session.flow_tab.clone().into_any_element(),
         };
-        v_flex().flex_none().w(px(LEFT_W)).h_full().bg(t.chrome_bg).child(tabs).child(div().flex_1().min_h_0().child(body)).into_any_element()
+        v_flex()
+            .flex_none()
+            .w(px(LEFT_W))
+            .h_full()
+            .bg(t.chrome_bg)
+            .child(tabs)
+            .child(div().flex_1().min_h_0().child(body))
+            .into_any_element()
     }
 
     fn render_right(&self, session: &Session, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
@@ -1669,7 +1828,15 @@ impl FlowEditor {
             if let Some(node) = doc.selection().single_node().and_then(|id| doc.node(id)).cloned()
                 && let Some(panel) = trying.read(cx).node_panel(&node, doc.flow(), t, cx)
             {
-                return div().id("flow-run-details").flex_none().w(px(ui::RIGHT_W)).h_full().bg(t.chrome_bg).overflow_y_scroll().child(panel).into_any_element();
+                return div()
+                    .id("flow-run-details")
+                    .flex_none()
+                    .w(px(ui::RIGHT_W))
+                    .h_full()
+                    .bg(t.chrome_bg)
+                    .overflow_y_scroll()
+                    .child(panel)
+                    .into_any_element();
             }
         }
         session.inspector.clone().into_any_element()
@@ -1681,9 +1848,9 @@ impl FlowEditor {
         // under its pill, a loop's above its wire, a comment's under its title.
         let (card, place) = match self.popover.as_ref()? {
             Popover::Comment { at, title, .. } => (
-                ui::floating("flow-comment-title", 260., t).p(px(10.)).child(
-                    ui::field_box(t).h(px(28.)).child(Input::new(title).appearance(false).px_0().py_0().text_size(px(12.5))),
-                ),
+                ui::floating("flow-comment-title", 260., t)
+                    .p(px(10.))
+                    .child(ui::field_box(t).h(px(28.)).child(Input::new(title).appearance(false).px_0().py_0().text_size(px(12.5)))),
                 point(at.x, at.y + px(8.)),
             ),
             Popover::Wire { wire, at, purpose, .. } => {
@@ -1714,7 +1881,9 @@ impl FlowEditor {
                         let id = wire.id.clone();
                         cx.listener(move |this, _: &ClickEvent, _, cx| {
                             doc.update(cx, |doc, cx| {
-                                if let Some(edit) = edit::Edit::remove(doc.flow(), doc.scope(), &BTreeSet::new(), &BTreeSet::from([id.clone()])) {
+                                if let Some(edit) =
+                                    edit::Edit::remove(doc.flow(), doc.scope(), &BTreeSet::new(), &BTreeSet::from([id.clone()]))
+                                {
                                     doc.apply(edit, cx);
                                 }
                             });
@@ -1724,64 +1893,67 @@ impl FlowEditor {
                     };
                     let dot = |id: &NodeId| graph.node(id).map_or(t.text_muted, |node| node_card::hue(geometry::node_color(node), t));
                     let purpose_focused = Focusable::focus_handle(purpose.read(cx), cx).is_focused(window);
-                    let card = ui::floating("flow-ask", 320., t)
-                        .p(px(14.))
-                        .child(
-                            v_flex()
-                                .gap(px(10.))
-                                .child(
-                                    h_flex()
-                                        .gap(px(6.))
-                                        .child(ui::dot(dot(&wire.from.node)))
-                                        .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(asker))
-                                        .child(div().text_size(px(12.)).text_color(t.text_muted).child("can ask"))
-                                        .child(ui::dot(dot(&wire.to.node)))
-                                        .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(asked.clone())),
-                                )
-                                .child(
-                                    v_flex()
-                                        .gap(px(6.))
-                                        .child(div().text_size(px(11.5)).text_color(t.text_secondary).child("What for"))
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .px(px(5.))
-                                                .py(px(6.))
-                                                .rounded(px(7.))
-                                                .bg(t.input_bg)
-                                                .border_1()
-                                                .border_color(if purpose_focused { t.accent } else { t.veil(0x1a) })
-                                                .child(Textarea::new(purpose).appearance(false).xsmall().text_size(px(12.5))),
-                                        ),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap(px(8.))
-                                        .child(div().text_size(px(12.5)).text_color(t.text).child("At most"))
-                                        .child(ui::stepper("flow-ask-max", max.to_string(), "times", t, move |up, _, cx| {
-                                            let next = if up { max.saturating_add(1).min(20) } else { max.saturating_sub(1).max(1) };
-                                            step(&move |ask: &mut dove_flow::model::Ask| ask.max = next, cx)
-                                        }))
-                                        .child(div().flex_1())
-                                        .child(crate::pages::settings::kit::toggle("flow-ask-both", both, t, move |on, _, cx| {
-                                            flip(&move |ask: &mut dove_flow::model::Ask| ask.both_ways = on, cx)
-                                        }))
-                                        .child(div().text_size(px(12.5)).text_color(t.text).child("Both ways")),
-                                )
-                                .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(format!(
-                                    "{asked} answers with its own model and tools. Each question is shown in the run."
-                                )))
-                                .child(
-                                    h_flex()
-                                        .gap(px(6.))
-                                        .child(div().flex_1())
-                                        .child(ui::outline("flow-ask-remove", "Remove", None, t).on_click(remove))
-                                        .child(ui::white("flow-ask-done", "Done", None, t).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    let card = ui::floating("flow-ask", 320., t).p(px(14.)).child(
+                        v_flex()
+                            .gap(px(10.))
+                            .child(
+                                h_flex()
+                                    .gap(px(6.))
+                                    .child(ui::dot(dot(&wire.from.node)))
+                                    .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(asker))
+                                    .child(div().text_size(px(12.)).text_color(t.text_muted).child("can ask"))
+                                    .child(ui::dot(dot(&wire.to.node)))
+                                    .child(
+                                        div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(asked.clone()),
+                                    ),
+                            )
+                            .child(
+                                v_flex().gap(px(6.)).child(div().text_size(px(11.5)).text_color(t.text_secondary).child("What for")).child(
+                                    div()
+                                        .w_full()
+                                        .px(px(5.))
+                                        .py(px(6.))
+                                        .rounded(px(7.))
+                                        .bg(t.input_bg)
+                                        .border_1()
+                                        .border_color(if purpose_focused { t.accent } else { t.veil(0x1a) })
+                                        .child(Textarea::new(purpose).appearance(false).xsmall().text_size(px(12.5))),
+                                ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap(px(8.))
+                                    .child(div().text_size(px(12.5)).text_color(t.text).child("At most"))
+                                    .child(ui::stepper("flow-ask-max", max.to_string(), "times", t, move |up, _, cx| {
+                                        let next = if up { max.saturating_add(1).min(20) } else { max.saturating_sub(1).max(1) };
+                                        step(&move |ask: &mut dove_flow::model::Ask| ask.max = next, cx)
+                                    }))
+                                    .child(div().flex_1())
+                                    .child(crate::pages::settings::kit::toggle("flow-ask-both", both, t, move |on, _, cx| {
+                                        flip(&move |ask: &mut dove_flow::model::Ask| ask.both_ways = on, cx)
+                                    }))
+                                    .child(div().text_size(px(12.5)).text_color(t.text).child("Both ways")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .line_height(px(16.))
+                                    .text_color(t.text_muted)
+                                    .child(format!("{asked} answers with its own model and tools. Each question is shown in the run.")),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap(px(6.))
+                                    .child(div().flex_1())
+                                    .child(ui::outline("flow-ask-remove", "Remove", None, t).on_click(remove))
+                                    .child(ui::white("flow-ask-done", "Done", None, t).on_click(cx.listener(
+                                        |this, _: &ClickEvent, _, cx| {
                                             this.popover = None;
                                             cx.notify();
-                                        }))),
-                                ),
-                        );
+                                        },
+                                    ))),
+                            ),
+                    );
                     (card, point(at.x - px(8.), at.y + px(18.)))
                 } else {
                     let back_to = name(&wire.to.node);
@@ -1799,31 +1971,48 @@ impl FlowEditor {
                     let after_select = {
                         let doc = doc_entity.clone();
                         let wire = wire.clone();
-                        ui::select("flow-loop-after", if after == AfterLimit::GoOn { "Go on anyway" } else { "Stop and tell me" }, None, t).on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                            let items = [(AfterLimit::StopAndTell, "Stop and tell me"), (AfterLimit::GoOn, "Go on anyway")]
-                                .into_iter()
-                                .map(|(choice, label)| {
-                                    let doc = doc.clone();
-                                    let wire = wire.clone();
-                                    MenuItem::new(label).checked(choice == after).on_select(move |_, cx| {
-                                        let after = Wire { after_limit: choice, ..wire.clone() };
-                                        doc.update(cx, |doc, cx| doc.put_wire(after, cx));
+                        ui::select("flow-loop-after", if after == AfterLimit::GoOn { "Go on anyway" } else { "Stop and tell me" }, None, t)
+                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                let items = [(AfterLimit::StopAndTell, "Stop and tell me"), (AfterLimit::GoOn, "Go on anyway")]
+                                    .into_iter()
+                                    .map(|(choice, label)| {
+                                        let doc = doc.clone();
+                                        let wire = wire.clone();
+                                        MenuItem::new(label).checked(choice == after).on_select(move |_, cx| {
+                                            let after = Wire { after_limit: choice, ..wire.clone() };
+                                            doc.update(cx, |doc, cx| doc.put_wire(after, cx));
+                                        })
                                     })
-                                })
-                                .collect();
-                            this.show_menu(items, event.position(), 200., window, cx);
-                        }))
+                                    .collect();
+                                this.show_menu(items, event.position(), 200., window, cx);
+                            }))
                     };
                     let label = |text: &'static str| div().w(px(62.)).flex_none().text_size(px(12.5)).text_color(t.text).child(text);
                     let card = ui::floating("flow-loop", 300., t).p(px(14.)).child(
                         v_flex()
                             .gap(px(10.))
-                            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(format!("Going back to {back_to}")))
-                            .child(h_flex().gap(px(8.)).child(label("At most")).child(ui::stepper("flow-loop-times", times.to_string(), "times", t, step)))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text)
+                                    .child(format!("Going back to {back_to}")),
+                            )
+                            .child(h_flex().gap(px(8.)).child(label("At most")).child(ui::stepper(
+                                "flow-loop-times",
+                                times.to_string(),
+                                "times",
+                                t,
+                                step,
+                            )))
                             .child(h_flex().gap(px(8.)).child(label("After that")).child(after_select))
-                            .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(format!(
-                                "Each time, {back_to} also gets what {from} said was missing."
-                            ))),
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .line_height(px(16.))
+                                    .text_color(t.text_muted)
+                                    .child(format!("Each time, {back_to} also gets what {from} said was missing.")),
+                            ),
                     );
                     (card, point(at.x - px(35.), at.y - px(117.)))
                 }
@@ -1957,11 +2146,16 @@ fn close_picker(cx: &mut App) {
 /// Set `node`'s model (an agent's keeps its effort apart; a check's judge).
 fn set_model(doc: &mut FlowDoc, node: &NodeId, selector: &str, cx: &mut Context<FlowDoc>) {
     let selector = selector.to_owned();
-    doc.update_node(node, None, |kind| match kind {
-        NodeKind::Agent(agent) | NodeKind::TeamLead(agent) => agent.model = selector,
-        NodeKind::Branch { condition: dove_flow::model::Condition::Judge { model, .. } } => *model = selector,
-        _ => {}
-    }, cx);
+    doc.update_node(
+        node,
+        None,
+        |kind| match kind {
+            NodeKind::Agent(agent) | NodeKind::TeamLead(agent) => agent.model = selector,
+            NodeKind::Branch { condition: dove_flow::model::Condition::Judge { model, .. } } => *model = selector,
+            _ => {}
+        },
+        cx,
+    );
 }
 
 /// What the team shown costs about a run (its nodes' share).
@@ -1980,7 +2174,9 @@ fn environment_signature(flow: &Flow) -> String {
     for graph in graphs {
         for node in &graph.nodes {
             let part = match &node.kind {
-                NodeKind::Agent(agent) | NodeKind::TeamLead(agent) => serde_json::json!([node.id.as_str(), agent.model, agent.effort, agent.tools.mcp]),
+                NodeKind::Agent(agent) | NodeKind::TeamLead(agent) => {
+                    serde_json::json!([node.id.as_str(), agent.model, agent.effort, agent.tools.mcp])
+                }
                 NodeKind::McpTool { server, tool, .. } => serde_json::json!([node.id.as_str(), server, tool]),
                 NodeKind::ReportToYou(report) => serde_json::json!([node.id.as_str(), report.destinations]),
                 _ => continue,
@@ -2034,7 +2230,13 @@ impl Render for FlowEditor {
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .bg(if ai { with_alpha(t.purple, 0x2e) } else if open { t.veil(0x1a) } else { t.veil(0x0a) })
+                        .bg(if ai {
+                            with_alpha(t.purple, 0x2e)
+                        } else if open {
+                            t.veil(0x1a)
+                        } else {
+                            t.veil(0x0a)
+                        })
                         .child(Icon::new(icon).size(px(if ai { 13. } else { 15. })).text_color(if ai { t.purple } else { t.text }))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.drawer = if this.drawer == Some(which) { None } else { Some(which) };

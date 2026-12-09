@@ -75,12 +75,7 @@ pub struct NotifyOn {
 
 impl Default for NotifyOn {
     fn default() -> Self {
-        Self {
-            needs_you: true,
-            done: true,
-            failed: true,
-            every_edit: false,
-        }
+        Self { needs_you: true, done: true, failed: true, every_edit: false }
     }
 }
 
@@ -172,11 +167,7 @@ impl DockSettings {
     /// The opacity one step up (`up`) or down, within range.
     pub fn stepped_opacity(&self, up: bool) -> u8 {
         let value = self.opacity.clamp(OPACITY_MIN, OPACITY_MAX);
-        if up {
-            value.saturating_add(OPACITY_STEP).min(OPACITY_MAX)
-        } else {
-            value.saturating_sub(OPACITY_STEP).max(OPACITY_MIN)
-        }
+        if up { value.saturating_add(OPACITY_STEP).min(OPACITY_MAX) } else { value.saturating_sub(OPACITY_STEP).max(OPACITY_MIN) }
     }
 }
 
@@ -198,17 +189,15 @@ fn lenient_true<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::E
 
 fn lenient_opacity<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?;
-    Ok(value
-        .as_u64()
-        .map_or(80, |value| value.clamp(u64::from(OPACITY_MIN), u64::from(OPACITY_MAX)) as u8))
+    Ok(value.as_u64().map_or(80, |value| value.clamp(u64::from(OPACITY_MIN), u64::from(OPACITY_MAX)) as u8))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     // `gpui_kit::*` brings gpui's `test` macro; keep the built-in one.
-    use core::prelude::v1::test;
     use crate::desktop_dock::snap::SnapPoint;
+    use core::prelude::v1::test;
 
     #[test]
     fn unknown_values_fall_back_without_losing_the_rest() {

@@ -58,11 +58,7 @@ enum Report {
 
 impl CloneJob {
     pub fn view(&self) -> CloneView {
-        CloneView {
-            name: self.name.clone(),
-            phase: model::phase_label(&self.stats.phase).into(),
-            progress: self.stats.progress,
-        }
+        CloneView { name: self.name.clone(), phase: model::phase_label(&self.stats.phase).into(), progress: self.stats.progress }
     }
 
     /// Start `git clone --progress url dest` (`full`: the whole history,
@@ -70,11 +66,7 @@ impl CloneJob {
     /// first looked at); the shell hears of its progress and its end.
     pub fn start(url: String, dest: PathBuf, full: bool, window: &mut Window, cx: &mut Context<ProjectShell>) -> Self {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let name: SharedString = dest
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| url.clone())
-            .into();
+        let name: SharedString = dest.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| url.clone()).into();
         let title: SharedString = model::github_slug(&url).map_or_else(|| name.clone(), SharedString::from);
         let (sender, reports) = smol::channel::unbounded::<Report>();
         let child: Arc<Mutex<Option<Child>>> = Arc::default();
@@ -213,7 +205,8 @@ fn discard(dest: &Path, created: bool) {
     let Ok(entries) = std::fs::read_dir(dest) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
-        let _ = if entry.file_type().is_ok_and(|kind| kind.is_dir()) { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+        let _ =
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
     }
 }
 
@@ -223,7 +216,15 @@ fn discard(dest: &Path, created: bool) {
 /// reports nothing), then the checkout. Stops early once `cancelled`. When
 /// a step after the first fails, what git wrote goes, as a failed
 /// `git clone` leaves nothing behind.
-fn partial(git: &Path, url: &str, dest: &Path, created: bool, slot: &Mutex<Option<Child>>, cancelled: &AtomicBool, reports: &smol::channel::Sender<Report>) -> Result<(), CloneError> {
+fn partial(
+    git: &Path,
+    url: &str,
+    dest: &Path,
+    created: bool,
+    slot: &Mutex<Option<Child>>,
+    cancelled: &AtomicBool,
+    reports: &smol::channel::Sender<Report>,
+) -> Result<(), CloneError> {
     let mut clone = git_command(git);
     clone.args(["clone", "--progress", "--filter=blob:none", "--no-checkout", "--"]).arg(url).arg(dest);
     step(clone, None, (0., 0.3), slot, reports)?;
@@ -241,10 +242,26 @@ fn partial(git: &Path, url: &str, dest: &Path, created: bool, slot: &Mutex<Optio
 
 /// The partial clone's last steps: fetch `blobs` (HEAD's files), then
 /// check HEAD out.
-fn files(git: &Path, dest: &Path, blobs: Vec<u8>, slot: &Mutex<Option<Child>>, cancelled: &AtomicBool, reports: &smol::channel::Sender<Report>) -> Result<(), CloneError> {
+fn files(
+    git: &Path,
+    dest: &Path,
+    blobs: Vec<u8>,
+    slot: &Mutex<Option<Child>>,
+    cancelled: &AtomicBool,
+    reports: &smol::channel::Sender<Report>,
+) -> Result<(), CloneError> {
     if !blobs.is_empty() {
         let mut fetch = git_command(git);
-        fetch.arg("-C").arg(dest).args(["fetch", "--progress", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", "--filter=blob:none", "--stdin", "origin"]);
+        fetch.arg("-C").arg(dest).args([
+            "fetch",
+            "--progress",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--recurse-submodules=no",
+            "--filter=blob:none",
+            "--stdin",
+            "origin",
+        ]);
         step(fetch, Some(blobs), (0.3, 0.65), slot, reports)?;
         if cancelled.load(Ordering::Relaxed) {
             return Ok(());
@@ -267,14 +284,19 @@ fn head_blobs(git: &Path, dest: &Path) -> Option<Vec<u8>> {
 /// Run one git command of the clone: its progress lines are reported with
 /// the whole clone's progress put at `base + span * progress`; its stdin
 /// is `input`. Its last lines when it fails.
-fn step(mut command: Command, input: Option<Vec<u8>>, (base, span): (f32, f32), slot: &Mutex<Option<Child>>, reports: &smol::channel::Sender<Report>) -> Result<(), CloneError> {
-    command
-        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+fn step(
+    mut command: Command,
+    input: Option<Vec<u8>>,
+    (base, span): (f32, f32),
+    slot: &Mutex<Option<Child>>,
+    reports: &smol::channel::Sender<Report>,
+) -> Result<(), CloneError> {
+    command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::null()).stderr(Stdio::piped());
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err(CloneError { said: "git isn't installed (or not on PATH).".into() }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CloneError { said: "git isn't installed (or not on PATH).".into() });
+        }
         Err(err) => return Err(CloneError { said: format!("Could not run git: {err}") }),
     };
     let mut stderr = child.stderr.take().expect("piped stderr");

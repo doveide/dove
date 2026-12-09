@@ -38,10 +38,7 @@ pub(super) fn collect(current: &Rope, offset: usize, others: &[Rope]) -> Vec<Str
             continue;
         }
         let distance = if word_end < caret { caret - word_end } else { at - caret };
-        nearest
-            .entry(word)
-            .and_modify(|best| *best = (*best).min(distance))
-            .or_insert(distance);
+        nearest.entry(word).and_modify(|best| *best = (*best).min(distance)).or_insert(distance);
     }
     if let Some(typed) = typed {
         nearest.remove(typed);

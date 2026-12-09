@@ -47,9 +47,21 @@ pub const PAGE: PageDef = PageDef {
 
 const PRESETS: &[Choice] = &[
     Choice::new(Def::Str("Dove"), "Dove").desc("dove's own shortcuts."),
-    Choice::new(Def::Str("VsCode"), "VS Code").desc(concat!("F1 commands, ", secondary_name!(), "+Shift+E files, ", secondary_name!(), "+J terminal, on top of dove's.")),
-    Choice::new(Def::Str("JetBrains"), "JetBrains")
-        .desc(concat!(secondary_name!(), "+Shift+A actions, ", secondary_name!(), "+Shift+N files, Alt+1 project, ", secondary_name!(), "+K commit, Shift+F10 run.")),
+    Choice::new(Def::Str("VsCode"), "VS Code").desc(concat!(
+        "F1 commands, ",
+        secondary_name!(),
+        "+Shift+E files, ",
+        secondary_name!(),
+        "+J terminal, on top of dove's."
+    )),
+    Choice::new(Def::Str("JetBrains"), "JetBrains").desc(concat!(
+        secondary_name!(),
+        "+Shift+A actions, ",
+        secondary_name!(),
+        "+Shift+N files, Alt+1 project, ",
+        secondary_name!(),
+        "+K commit, Shift+F10 run."
+    )),
     Choice::new(Def::Str("Vim"), "Vim").desc("Ctrl+W then v / s / q / o to split, close and zoom in files."),
 ];
 
@@ -86,7 +98,12 @@ enum Detail {
 
 impl Entry {
     fn new(group: &'static str, label: &str, detail: Option<&str>, action: impl Action) -> Self {
-        Self { group, label: label.to_string().into(), detail: Detail::Fixed(detail.map(|detail| detail.to_string().into())), action: Box::new(action) }
+        Self {
+            group,
+            label: label.to_string().into(),
+            detail: Detail::Fixed(detail.map(|detail| detail.to_string().into())),
+            action: Box::new(action),
+        }
     }
 
     fn name(&self) -> &'static str {
@@ -181,7 +198,12 @@ fn catalogue(cx: &App) -> Vec<Entry> {
         if entries.iter().any(|entry| entry.name() == name) || keymap::is_alias(name) || cx.build_action(name, None).is_err() {
             continue;
         }
-        entries.push(Entry { group: group_for(&*command.action, command.group), label: command.label.clone(), detail: Detail::FromKeys, action: command.action.boxed_clone() });
+        entries.push(Entry {
+            group: group_for(&*command.action, command.group),
+            label: command.label.clone(),
+            detail: Detail::FromKeys,
+            action: command.action.boxed_clone(),
+        });
     }
     entries
 }
@@ -216,21 +238,32 @@ fn shown<'a>(entries: &'a [Entry], overrides: &Overrides, cx: &App) -> Vec<Shown
             let chips = match &binding {
                 Some(binding) => binding.keystrokes().iter().flat_map(|keystroke| Kbd::parts(keystroke.inner())).collect(),
                 // A Ctrl K chord (Format selection) has no binding.
-                None => crate::palette::keys_for(&*entry.action, cx).map(|keys| keys.split(' ').map(|part| SharedString::from(part.to_string())).collect()).unwrap_or_default(),
+                None => crate::palette::keys_for(&*entry.action, cx)
+                    .map(|keys| keys.split(' ').map(|part| SharedString::from(part.to_string())).collect())
+                    .unwrap_or_default(),
             };
             let context = binding.as_ref().and_then(|binding| binding.predicate()).map(|predicate| predicate.to_string());
             let detail = match &entry.detail {
                 Detail::Fixed(detail) => detail.clone(),
                 Detail::FromKeys => context.as_deref().and_then(context_words).map(SharedString::from),
             };
-            Shown { entry, keys: binding.as_ref().map(|binding| keymap::keys_of(binding, cx)), chips, context, detail, changed: overrides.contains_key(entry.name()) }
+            Shown {
+                entry,
+                keys: binding.as_ref().map(|binding| keymap::keys_of(binding, cx)),
+                chips,
+                context,
+                detail,
+                changed: overrides.contains_key(entry.name()),
+            }
         })
         .collect()
 }
 
 /// The other entry with `keys` where `context` holds too, if any.
 fn holder<'a>(shown: &'a [Shown<'a>], name: &str, keys: &str, context: Option<&str>) -> Option<&'a Shown<'a>> {
-    shown.iter().find(|other| other.entry.name() != name && other.keys.as_deref() == Some(keys) && keymap::contexts_overlap(context, other.context.as_deref()))
+    shown.iter().find(|other| {
+        other.entry.name() != name && other.keys.as_deref() == Some(keys) && keymap::contexts_overlap(context, other.context.as_deref())
+    })
 }
 
 /// Whether `shown` matches `query`: keys in a row of its shortcut ("ctrl
@@ -446,7 +479,8 @@ fn intercept(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
 
 /// One key chip: `conflict` draws it in yellow.
 fn chip(text: SharedString, conflict: bool, t: &Tokens) -> Div {
-    let (fill, line, ink) = if conflict { (with_alpha(t.yellow, 0x24), with_alpha(t.yellow, 0x80), t.yellow) } else { (t.veil(0x14), t.veil(0x1a), t.text) };
+    let (fill, line, ink) =
+        if conflict { (with_alpha(t.yellow, 0x24), with_alpha(t.yellow, 0x80), t.yellow) } else { (t.veil(0x14), t.veil(0x1a), t.text) };
     div()
         .flex()
         .flex_none()
@@ -491,10 +525,15 @@ fn record_box(pending: Option<&Pending>, window: &Window, cx: &App) -> Div {
         Some(pending) => base.child(chips(&Kbd::parts(&pending.keystroke), true, &t)),
         None => {
             let held = window.modifiers();
-            let names: Vec<&str> = [(held.control, "Ctrl"), (held.alt, "Alt"), (held.shift, "Shift"), (held.platform, if cfg!(target_os = "macos") { "Cmd" } else { "Win" })]
-                .into_iter()
-                .filter_map(|(on, name)| on.then_some(name))
-                .collect();
+            let names: Vec<&str> = [
+                (held.control, "Ctrl"),
+                (held.alt, "Alt"),
+                (held.shift, "Shift"),
+                (held.platform, if cfg!(target_os = "macos") { "Cmd" } else { "Win" }),
+            ]
+            .into_iter()
+            .filter_map(|(on, name)| on.then_some(name))
+            .collect();
             base.child(div().size(px(7.)).rounded_full().bg(t.red))
                 .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_muted).child("Press keys"))
                 .children(names.into_iter().map(|name| {
@@ -515,7 +554,14 @@ fn record_box(pending: Option<&Pending>, window: &Window, cx: &App) -> Div {
 }
 
 /// One action's row.
-fn entry_row(shown: &Shown, all: &[Shown], recording: Option<&'static str>, pending: Option<&Pending>, window: &Window, cx: &App) -> AnyElement {
+fn entry_row(
+    shown: &Shown,
+    all: &[Shown],
+    recording: Option<&'static str>,
+    pending: Option<&Pending>,
+    window: &Window,
+    cx: &App,
+) -> AnyElement {
     let t = tokens(cx);
     let name = shown.entry.name();
     let label: SharedString = shown.entry.label.clone();
@@ -526,7 +572,11 @@ fn entry_row(shown: &Shown, all: &[Shown], recording: Option<&'static str>, pend
                 let use_label = format!("Use it for {label}");
                 let take = pending.clone();
                 let (warning, after, take_label) = match &pending.other {
-                    Some((_, other_label)) => (format!("{keys_words} is already {other_label}."), format!("{other_label} would then have no shortcut."), use_label),
+                    Some((_, other_label)) => (
+                        format!("{keys_words} is already {other_label}."),
+                        format!("{other_label} would then have no shortcut."),
+                        use_label,
+                    ),
                     None => (
                         format!("{keys_words} alone would run {label} everywhere, even while you type."),
                         format!("Add Ctrl, Alt or {}, or pick a function key.", if cfg!(target_os = "macos") { "Cmd" } else { "Win" }),
@@ -572,13 +622,21 @@ fn entry_row(shown: &Shown, all: &[Shown], recording: Option<&'static str>, pend
                     .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(after))
                     .into_any_element()
             }
-            None => div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_muted).child("Esc cancels · Backspace removes the shortcut").into_any_element(),
+            None => div()
+                .text_size(px(12.))
+                .line_height(px(15.))
+                .text_color(t.text_muted)
+                .child("Esc cancels · Backspace removes the shortcut")
+                .into_any_element(),
         };
         return div()
             .id(ElementId::Name(format!("keys-rec-{name}").into()))
             .bg(with_alpha(t.blue, 0x0f))
             .on_mouse_down_out(|_, _, cx| stop_recording(cx))
-            .child(kit::row(div().flex().flex_col().gap(px(3.)).child(kit::label(label, &t)).child(under), Some(record_box(pending, window, cx).into_any_element())))
+            .child(kit::row(
+                div().flex().flex_col().gap(px(3.)).child(kit::label(label, &t)).child(under),
+                Some(record_box(pending, window, cx).into_any_element()),
+            ))
             .into_any_element();
     }
     let conflict = shown
@@ -604,7 +662,11 @@ fn entry_row(shown: &Shown, all: &[Shown], recording: Option<&'static str>, pend
             )
         })
         .when(shown.changed, |this| {
-            this.child(kit::link(ElementId::Name(format!("keys-reset-{name}").into()), "Reset", 11.5, &t, move |_, cx| reset(name, cx)).invisible().group_hover(group.clone(), |this| this.visible()))
+            this.child(
+                kit::link(ElementId::Name(format!("keys-reset-{name}").into()), "Reset", 11.5, &t, move |_, cx| reset(name, cx))
+                    .invisible()
+                    .group_hover(group.clone(), |this| this.visible()),
+            )
         });
     let detail = shown.detail.clone();
     let keys: AnyElement = if shown.chips.is_empty() {
@@ -619,7 +681,12 @@ fn entry_row(shown: &Shown, all: &[Shown], recording: Option<&'static str>, pend
         .hover(|this| this.bg(t.veil(0x05)))
         .on_click(move |_, window, cx| start_recording(name, window, cx))
         .child(kit::row(
-            div().flex().flex_col().gap(px(3.)).child(label_line).when_some(detail, |this, detail| this.child(kit::description(detail, &t))),
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(label_line)
+                .when_some(detail, |this, detail| this.child(kit::description(detail, &t))),
             Some(keys),
         ))
         .into_any_element()
@@ -628,7 +695,8 @@ fn entry_row(shown: &Shown, all: &[Shown], recording: Option<&'static str>, pend
 /// The search, "Start from" and "Only changed".
 fn tools(search: &Entity<InputState>, only_changed: bool, t: &Tokens, cx: &App) -> Div {
     let preset = store::value(PRESET_ID, None);
-    let on_pick: kit::OnPick = Rc::new(|value: Value, _: bool, _: &mut Window, cx: &mut App| store::set(PRESET_ID, &Scope::User, Some(value), cx));
+    let on_pick: kit::OnPick =
+        Rc::new(|value: Value, _: bool, _: &mut Window, cx: &mut App| store::set(PRESET_ID, &Scope::User, Some(value), cx));
     div()
         .flex()
         .items_center()
@@ -697,7 +765,8 @@ fn render(row: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
         // Found by the search: the preset as a row (the kit gives it the
         // row's padding), with its list.
         let preset = store::value(PRESET_ID, None);
-        let on_pick: kit::OnPick = Rc::new(|value: Value, _: bool, _: &mut Window, cx: &mut App| store::set(PRESET_ID, &Scope::User, Some(value), cx));
+        let on_pick: kit::OnPick =
+            Rc::new(|value: Value, _: bool, _: &mut Window, cx: &mut App| store::set(PRESET_ID, &Scope::User, Some(value), cx));
         return div()
             .flex()
             .items_center()
@@ -741,7 +810,11 @@ fn render(row: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
         }
     }
     let empty = sections.is_empty().then(|| {
-        let words = if only_changed && query.is_empty() { "You haven't changed a shortcut." } else { "No action matches. Try other words or keys." };
+        let words = if only_changed && query.is_empty() {
+            "You haven't changed a shortcut."
+        } else {
+            "No action matches. Try other words or keys."
+        };
         div().px(px(4.)).text_size(px(13.)).line_height(px(19.)).text_color(t.text_muted).child(words)
     });
     div()
@@ -790,7 +863,14 @@ mod tests {
     }
 
     fn shown_with<'a>(entry: &'a Entry, chips: [&str; 2]) -> Shown<'a> {
-        Shown { entry, keys: None, chips: chips.iter().map(|chip| SharedString::from(chip.to_string())).collect(), context: None, detail: None, changed: false }
+        Shown {
+            entry,
+            keys: None,
+            chips: chips.iter().map(|chip| SharedString::from(chip.to_string())).collect(),
+            context: None,
+            detail: None,
+            changed: false,
+        }
     }
 
     #[test]

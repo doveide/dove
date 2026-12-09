@@ -36,7 +36,10 @@ fn a_small_file_is_shown_whole_with_its_version() {
     h.write_file("src/main.rs", text);
     let (body, error) = read(&h, json!({ "path": "src/main.rs" }));
     assert!(!error);
-    assert_eq!(body, format!("   1 | fn main() {{\n   2 |     println!(\"hi\");\n   3 | }}\nlines 1–3 of 3 · {}", file_version(text.as_bytes())));
+    assert_eq!(
+        body,
+        format!("   1 | fn main() {{\n   2 |     println!(\"hi\");\n   3 | }}\nlines 1–3 of 3 · {}", file_version(text.as_bytes()))
+    );
 }
 
 #[test]
@@ -196,7 +199,13 @@ fn several_files_read_in_one_call_each_under_its_header() {
     let (body, error) = read(&h, json!({ "path": "a.txt", "paths": [{ "path": "src/b.txt", "offset": 9 }, "missing.txt"] }));
     assert!(!error, "{body}");
     let b = format!("   9 | line 9\n  10 | line 10\nlines 9–10 of 10 · {}", file_version(numbered(10).as_bytes()));
-    assert!(body.starts_with(&format!("== a.txt ==\n   1 | alpha\nlines 1 of 1 · {}\n\n== src/b.txt ==\n{b}\n\n== missing.txt ==\n", file_version(b"alpha\n"))), "{body}");
+    assert!(
+        body.starts_with(&format!(
+            "== a.txt ==\n   1 | alpha\nlines 1 of 1 · {}\n\n== src/b.txt ==\n{b}\n\n== missing.txt ==\n",
+            file_version(b"alpha\n")
+        )),
+        "{body}"
+    );
     assert!(body.ends_with("== missing.txt ==\nmissing.txt: not found."), "{body}");
     let (body, error) = read(&h, json!({ "paths": ["nope.txt", { "offset": 2 }] }));
     assert!(error && body.contains("== paths[1] ==\n`path` is required"), "{body}");

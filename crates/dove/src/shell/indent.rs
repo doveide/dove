@@ -116,8 +116,24 @@ pub struct Language {
 
 /// Every language the editor highlights, plus plain text.
 pub const LANGUAGES: [&str; 18] = [
-    "rust", "typescript", "tsx", "javascript", "python", "json", "toml", "markdown", "yaml", "bash", "css", "html",
-    "make", "go", "c", "cpp", "cmake", "text",
+    "rust",
+    "typescript",
+    "tsx",
+    "javascript",
+    "python",
+    "json",
+    "toml",
+    "markdown",
+    "yaml",
+    "bash",
+    "css",
+    "html",
+    "make",
+    "go",
+    "c",
+    "cpp",
+    "cmake",
+    "text",
 ];
 
 pub fn language(id: &str) -> Language {

@@ -4,7 +4,7 @@
 
 use std::time::Instant;
 
-use dove_agents::{ApprovalKind, AgentInfo};
+use dove_agents::{AgentInfo, ApprovalKind};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -84,13 +84,7 @@ pub fn project_badge(status: &ProjectStatus, t: &Tokens) -> Option<(usize, Hsla)
 pub fn tile_with_badge(status: &ProjectStatus, size: f32, badge_size: f32, rim: Hsla, t: &Tokens) -> Div {
     let mut holder = div().relative().flex_none().size(px(size)).child(tile(status, size, t));
     if let Some((count, color)) = project_badge(status, t) {
-        holder = holder.child(
-            div()
-                .absolute()
-                .left(px(size - 11.))
-                .top(px(-6.))
-                .child(badge(count, color, badge_size, rim, t)),
-        );
+        holder = holder.child(div().absolute().left(px(size - 11.)).top(px(-6.)).child(badge(count, color, badge_size, rim, t)));
     }
     holder
 }
@@ -136,11 +130,7 @@ pub fn ring_row(agents: &[AgentRow], size: f32, logo: f32, cx: &App, t: &Tokens)
     let reduce = cx.reduce_motion();
     let mut row = div().flex().flex_none().items_center();
     for (ix, agent) in agents.iter().take(3).enumerate() {
-        let started = agent
-            .session
-            .read(cx)
-            .turn_started()
-            .unwrap_or_else(|| agent.session.read(cx).started_at());
+        let started = agent.session.read(cx).turn_started().unwrap_or_else(|| agent.session.read(cx).started_at());
         row = row.child(
             ringed(&agent.info, size, logo, sweep(agent, reduce, started), state_color(agent.state, t), t)
                 .when(ix > 0, |el| el.ml(px(-6.))),
@@ -148,26 +138,19 @@ pub fn ring_row(agents: &[AgentRow], size: f32, logo: f32, cx: &App, t: &Tokens)
     }
     if agents.len() > 3 {
         row = row.child(
-            div()
-                .flex_none()
-                .size(px(size))
-                .ml(px(-6.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .size(px(logo))
-                        .rounded_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(t.raised_bg)
-                        .text_color(t.text_secondary)
-                        .text_size(px(10.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(format!("+{}", agents.len() - 3)),
-                ),
+            div().flex_none().size(px(size)).ml(px(-6.)).flex().items_center().justify_center().child(
+                div()
+                    .size(px(logo))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(t.raised_bg)
+                    .text_color(t.text_secondary)
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!("+{}", agents.len() - 3)),
+            ),
         );
     }
     row
@@ -206,23 +189,16 @@ pub fn button(
 /// reject once).
 pub fn respond(row: &AgentRow, kind: ApprovalKind, cx: &mut App) {
     let Some(approval) = row.approval.as_ref() else { return };
-    let option = approval
-        .options
-        .iter()
-        .find(|option| option.kind == kind)
-        .or_else(|| match kind {
-            ApprovalKind::RejectOnce => approval.options.iter().find(|option| option.kind == ApprovalKind::RejectAlways),
-            _ => None,
-        });
+    let option = approval.options.iter().find(|option| option.kind == kind).or_else(|| match kind {
+        ApprovalKind::RejectOnce => approval.options.iter().find(|option| option.kind == ApprovalKind::RejectAlways),
+        _ => None,
+    });
     let Some(option) = option else { return };
     let (approval_id, option_id) = (approval.id.clone(), option.id.clone());
-    row.session
-        .update(cx, |session, cx| session.respond(approval_id, option_id, cx));
+    row.session.update(cx, |session, cx| session.respond(approval_id, option_id, cx));
 }
 
 /// Whether the agent offers `kind` for its open question.
 pub fn offers(row: &AgentRow, kind: ApprovalKind) -> bool {
-    row.approval
-        .as_ref()
-        .is_some_and(|approval| approval.options.iter().any(|option| option.kind == kind))
+    row.approval.as_ref().is_some_and(|approval| approval.options.iter().any(|option| option.kind == kind))
 }

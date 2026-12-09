@@ -266,15 +266,8 @@ impl Tokens {
         if is("Cargo.lock") || is("poetry.lock") {
             return (FileGlyph::Brand(ICON_TOML), Some(ft.toml));
         }
-        let extension = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .unwrap_or_default();
-        let ext = |candidates: &[&str]| {
-            candidates
-                .iter()
-                .any(|candidate| extension.eq_ignore_ascii_case(candidate))
-        };
+        let extension = path.extension().and_then(|extension| extension.to_str()).unwrap_or_default();
+        let ext = |candidates: &[&str]| candidates.iter().any(|candidate| extension.eq_ignore_ascii_case(candidate));
         if ext(&["rs"]) {
             (FileGlyph::Brand(ICON_RUST), Some(ft.rust))
         } else if ext(&["toml"]) {
@@ -609,21 +602,12 @@ fn hexa(value: u32) -> Hsla {
 
 /// A drop shadow `x y blur` in `color`, as the design's CSS writes them.
 fn shadow(x: f32, y: f32, blur: f32, color: Hsla) -> BoxShadow {
-    BoxShadow {
-        color,
-        offset: point(px(x), px(y)),
-        blur_radius: px(blur),
-        spread_radius: px(0.),
-        inset: false,
-    }
+    BoxShadow { color, offset: point(px(x), px(y)), blur_radius: px(blur), spread_radius: px(0.), inset: false }
 }
 
 /// A 1px ring around a surface (`0 0 0 1px`).
 fn ring(color: Hsla) -> BoxShadow {
-    BoxShadow {
-        spread_radius: px(1.),
-        ..shadow(0., 0., 0., color)
-    }
+    BoxShadow { spread_radius: px(1.), ..shadow(0., 0., 0., color) }
 }
 
 impl Tokens {
@@ -1296,13 +1280,7 @@ impl Tokens {
 fn css(color: Hsla) -> String {
     let rgba = color.to_rgb();
     let channel = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
-    format!(
-        "#{:02x}{:02x}{:02x}{:02x}",
-        channel(rgba.r),
-        channel(rgba.g),
-        channel(rgba.b),
-        channel(rgba.a)
-    )
+    format!("#{:02x}{:02x}{:02x}{:02x}", channel(rgba.r), channel(rgba.g), channel(rgba.b), channel(rgba.a))
 }
 
 struct ActiveTokens(Rc<Tokens>);
@@ -1445,8 +1423,7 @@ impl Look {
             tokens.mono_font = self.code_font.trim().to_owned().into();
         }
         let size = if self.code_size.is_finite() && self.code_size > 0. { self.code_size.clamp(8., 32.) } else { 12.5 };
-        let line_height =
-            if self.line_height.is_finite() && self.line_height > 0. { self.line_height.clamp(1., 3.) } else { 1.6 };
+        let line_height = if self.line_height.is_finite() && self.line_height > 0. { self.line_height.clamp(1., 3.) } else { 1.6 };
         tokens.mono_size = px(size);
         tokens.line_number_size = px(size - 1.);
         tokens.editor_line_height = px((size * line_height).round());
@@ -1512,10 +1489,7 @@ pub fn init(id: ThemeId, cx: &mut App) {
     register(cx);
     // The first tooltip waits a moment; moving on to a neighbour within the
     // grace period switches to its tooltip at once.
-    TooltipDefaults::new()
-        .with_show_delay(TOOLTIP_DELAY)
-        .with_grace_period(TOOLTIP_GRACE)
-        .install(cx);
+    TooltipDefaults::new().with_show_delay(TOOLTIP_DELAY).with_grace_period(TOOLTIP_GRACE).install(cx);
     apply(id, cx);
 }
 

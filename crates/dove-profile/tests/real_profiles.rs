@@ -48,9 +48,12 @@ fn samply_profile_finds_the_hot_function() {
     let weights = StackWeights::new(&profile, &Filter::default());
     let tree = CallTree::top_down(&profile, &weights);
     let main = tree.nodes.iter().position(|node| node.func.is_some_and(|f| profile.funcs[f as usize].name == "main")).unwrap();
-    assert!(tree.nodes[main].children.iter().any(|child| {
-        tree.nodes[*child as usize].func.is_some_and(|f| profile.funcs[f as usize].name == name)
-    }));
+    assert!(
+        tree.nodes[main]
+            .children
+            .iter()
+            .any(|child| { tree.nodes[*child as usize].func.is_some_and(|f| profile.funcs[f as usize].name == name) })
+    );
     assert_eq!(timeline(&profile, 50, None).len(), 50);
 }
 
@@ -81,23 +84,13 @@ fn records_a_real_profile_with_samply() {
     let dir = std::env::temp_dir().join(format!("dove-profile-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let exe = dir.join(dove_os::paths::exe("hot"));
-    let status = Command::new("rustc")
-        .args(["-O", "-g", "-o"])
-        .arg(&exe)
-        .arg(fixture("hot.rs"))
-        .status()
-        .expect("rustc runs");
+    let status = Command::new("rustc").args(["-O", "-g", "-o"]).arg(&exe).arg(fixture("hot.rs")).status().expect("rustc runs");
     assert!(status.success());
 
     let samply = Tool::Samply.find().unwrap_or_else(|| {
-        tools::install(Tool::Samply, &|progress| eprintln!("{progress:?}"), &AtomicBool::new(false))
-            .expect("samply installs")
+        tools::install(Tool::Samply, &|progress| eprintln!("{progress:?}"), &AtomicBool::new(false)).expect("samply installs")
     });
-    let target = Target::Launch {
-        program: exe.clone(),
-        args: Vec::new(),
-        cwd: dir.clone(),
-    };
+    let target = Target::Launch { program: exe.clone(), args: Vec::new(), cwd: dir.clone() };
     let recording = record::start(&target, Backend::Samply, Some(&samply), &dir).expect("samply starts");
     let path = loop {
         match recording.events.recv_timeout(Duration::from_secs(300)).expect("samply reports") {

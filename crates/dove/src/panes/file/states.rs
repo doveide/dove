@@ -261,12 +261,19 @@ impl FilePanel {
             )
             .child(
                 actions()
-                    .child(outline_button("file-open-system", "Open with system app", &t).on_click(move |_, _, cx| cx.open_with_system(&path)))
-                    .child(outline_button("file-show-hex", "Show as hex", &t).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.show_as_hex(window, cx)))),
+                    .child(
+                        outline_button("file-open-system", "Open with system app", &t).on_click(move |_, _, cx| cx.open_with_system(&path)),
+                    )
+                    .child(
+                        outline_button("file-show-hex", "Show as hex", &t)
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.show_as_hex(window, cx))),
+                    ),
             ),
             None => empty_state(IconName::FileX, format!("{} can't be opened", self.name), error.to_string(), &t).child(
-                actions()
-                    .child(outline_button("file-try-again", "Try again", &t).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.try_again(window, cx)))),
+                actions().child(
+                    outline_button("file-try-again", "Try again", &t)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.try_again(window, cx))),
+                ),
             ),
         };
         Some(centered(&self.focus_handle).child(body).into_any_element())
@@ -285,7 +292,13 @@ impl FilePanel {
                     .items_center()
                     .w(px(300.))
                     .gap(px(8.))
-                    .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(format!("Opening {}", self.name)))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text)
+                            .child(format!("Opening {}", self.name)),
+                    )
                     .child(
                         div()
                             .w(px(240.))
@@ -342,23 +355,13 @@ impl FilePanel {
     /// The tab's icon while the file is being read: a turning 13px loader
     /// circle (76810 "Opening build.log"). The editor tab bar draws it.
     pub(crate) fn loading_icon(&self, t: &Tokens) -> Option<AnyElement> {
-        self.loading.as_ref().map(|_| {
-            crate::kit::spinner(13., t.text_secondary).into_any_element()
-        })
+        self.loading.as_ref().map(|_| crate::kit::spinner(13., t.text_secondary).into_any_element())
     }
 }
 
 /// The body, its content centred a little above the middle.
 fn centered(focus: &FocusHandle) -> Stateful<Div> {
-    div()
-        .id("file-state")
-        .track_focus(focus)
-        .size_full()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .pb(px(30.))
+    div().id("file-state").track_focus(focus).size_full().flex().flex_col().items_center().justify_center().pb(px(30.))
 }
 
 /// An icon in its 40px tile, a title and a line under it.

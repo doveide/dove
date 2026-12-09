@@ -11,11 +11,11 @@ use std::{
     thread,
 };
 
-use dove_os::paths::same_path;
 use dove_lsp::{
-    ApplyEditRequest, Backoff, Client, Event, LanguageServer, ServerConfig, ServerInfo, ServerState, lsp_types as lsp,
-    path_to_uri, uri_to_path,
+    ApplyEditRequest, Backoff, Client, Event, LanguageServer, ServerConfig, ServerInfo, ServerState, lsp_types as lsp, path_to_uri,
+    uri_to_path,
 };
+use dove_os::paths::same_path;
 
 /// A language dove runs a server for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -451,9 +451,7 @@ impl Standalone {
             return Ok(running.clone());
         }
         let programs = language.programs();
-        let Some(((name, _, args), program)) =
-            programs.iter().find_map(|entry| find_program(entry.1).map(|path| (entry, path)))
-        else {
+        let Some(((name, _, args), program)) = programs.iter().find_map(|entry| find_program(entry.1).map(|path| (entry, path))) else {
             let names: Vec<&str> = programs.iter().map(|(_, program, _)| *program).collect();
             return Err(format!("No language server for {} is installed ({} not found on PATH).", language.name(), names.join(" or ")));
         };
@@ -474,14 +472,7 @@ impl Standalone {
             backoff: Backoff::default(),
         };
         let (server, events) = LanguageServer::start(config).map_err(|error| format!("Can't start {name}: {error}"))?;
-        let running = Arc::new(Running {
-            id: servers.len(),
-            language,
-            root: root.to_path_buf(),
-            name,
-            server,
-            state: Mutex::default(),
-        });
+        let running = Arc::new(Running { id: servers.len(), language, root: root.to_path_buf(), name, server, state: Mutex::default() });
         let listener = running.clone();
         thread::Builder::new()
             .name(format!("lsp-tool-{name}"))
@@ -549,11 +540,7 @@ impl LspBackend for Standalone {
             let state = running.lock();
             generation += state.generation;
             for (path, diagnostics) in state.diagnostics.values() {
-                files.push(FileDiagnostics {
-                    path: path.clone(),
-                    server: running.name.to_owned(),
-                    diagnostics: diagnostics.clone(),
-                });
+                files.push(FileDiagnostics { path: path.clone(), server: running.name.to_owned(), diagnostics: diagnostics.clone() });
             }
         }
         Published { generation, files }
@@ -594,7 +581,10 @@ impl LspBackend for Standalone {
 }
 
 pub(super) fn no_server_for(path: &Path) -> String {
-    format!("No language server covers {} (dove runs clangd, rust-analyzer, gopls, typescript-language-server and pyright).", path.display())
+    format!(
+        "No language server covers {} (dove runs clangd, rust-analyzer, gopls, typescript-language-server and pyright).",
+        path.display()
+    )
 }
 
 /// Where `program` is installed: on `PATH`, then the usual install folders

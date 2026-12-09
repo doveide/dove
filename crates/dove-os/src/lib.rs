@@ -8,23 +8,23 @@
 
 use std::{ffi::OsStr, fmt};
 
-pub mod spawn;
-pub mod cli;
-pub mod process;
-pub mod paths;
-pub mod shells;
-pub mod trash;
-pub mod open;
-pub mod secrets;
-pub mod notify;
-pub mod tray;
 pub mod badge;
-pub mod sound;
-pub mod ipc;
-pub mod window;
+pub mod cli;
 pub mod desktop;
 #[cfg(all(unix, any(target_os = "linux", test)))]
 mod icon_file;
+pub mod ipc;
+pub mod notify;
+pub mod open;
+pub mod paths;
+pub mod process;
+pub mod secrets;
+pub mod shells;
+pub mod sound;
+pub mod spawn;
+pub mod trash;
+pub mod tray;
+pub mod window;
 
 /// Why an OS primitive didn't happen.
 #[derive(Debug)]

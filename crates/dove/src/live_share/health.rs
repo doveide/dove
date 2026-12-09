@@ -95,10 +95,7 @@ pub(crate) fn checks(my_version: &str, mine: Option<&WorkState>, facts: &Facts) 
         (_, None) => Check::new(Mark::Waiting, "Hasn't shared their work yet"),
         (None, Some(_)) => Check::new(Mark::Waiting, "Your work isn't collected yet"),
         (Some(mine), Some(theirs)) if mine.repo.same_repo(&theirs.repo) => Check::new(Mark::Ok, "Same repository"),
-        (Some(_), Some(_)) => Check::new(
-            Mark::Warn,
-            format!("Another repository: conflicts with {}'s changes aren't checked", facts.name),
-        ),
+        (Some(_), Some(_)) => Check::new(Mark::Warn, format!("Another repository: conflicts with {}'s changes aren't checked", facts.name)),
     });
     checks.push(if facts.version == my_version {
         Check::new(Mark::Ok, format!("dove {}, as yours", facts.version))
@@ -127,13 +124,8 @@ pub(crate) fn checks(my_version: &str, mine: Option<&WorkState>, facts: &Facts) 
     checks.push(match facts.reached {
         None => Check::new(Mark::Waiting, "Checking their agents…"),
         Some(None) => Check::new(Mark::Warn, "Their agents didn't answer"),
-        Some(Some(rtt)) if facts.agents == 0 => {
-            Check::new(Mark::Ok, format!("Reachable ({} ms), no agents running", rtt.as_millis()))
-        }
-        Some(Some(rtt)) => Check::new(
-            Mark::Ok,
-            format!("{} reachable, {} ms", count(facts.agents, "agent", "agents"), rtt.as_millis()),
-        ),
+        Some(Some(rtt)) if facts.agents == 0 => Check::new(Mark::Ok, format!("Reachable ({} ms), no agents running", rtt.as_millis())),
+        Some(Some(rtt)) => Check::new(Mark::Ok, format!("{} reachable, {} ms", count(facts.agents, "agent", "agents"), rtt.as_millis())),
     });
     checks.push(match facts.conflicts {
         0 => Check::new(Mark::Ok, "No conflicts predicted"),

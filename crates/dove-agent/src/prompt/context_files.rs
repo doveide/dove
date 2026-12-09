@@ -51,11 +51,7 @@ pub struct ContextFile {
 /// `path` without `.` and `..`, spelled as given when it has none (the
 /// prompt shows files' paths as the caller spelled them).
 fn resolved(path: &Path) -> PathBuf {
-    if path.components().any(|part| matches!(part, Component::CurDir | Component::ParentDir)) {
-        lexical(path)
-    } else {
-        path.to_path_buf()
-    }
+    if path.components().any(|part| matches!(part, Component::CurDir | Component::ParentDir)) { lexical(path) } else { path.to_path_buf() }
 }
 
 /// `path` with `.` and `..` resolved lexically.

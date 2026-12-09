@@ -75,7 +75,8 @@ pub(crate) fn coding_plan_with(ui: &dyn LoginUi, validator: &Validator<'_>) -> a
     };
     ui.open_url(auth_url);
     ui.progress(instructions);
-    let key = ask_required(ui, Prompt::new("Paste your Alibaba Coding Plan API key").placeholder("sk-...").secret(), "An API key is required")?;
+    let key =
+        ask_required(ui, Prompt::new("Paste your Alibaba Coding Plan API key").placeholder("sk-...").secret(), "An API key is required")?;
     ui.progress("Validating API key...");
     if choice == "3" {
         (validator.models)("Alibaba Coding Plan", &key, &format!("{base_url}/models"))?;
@@ -137,15 +138,14 @@ pub(crate) fn token_plan_with(ui: &dyn LoginUi, validator: &Validator<'_>) -> an
         .allow_empty(),
     )?;
     let cookie = cookie.trim();
-    let cookie = cookie
-        .get(..7)
-        .filter(|prefix| prefix.eq_ignore_ascii_case("cookie:"))
-        .map_or(cookie, |_| cookie[7..].trim());
-    let well_formed = cookie.split(';').any(|segment| {
-        segment.split_once('=').is_some_and(|(name, value)| !name.trim().is_empty() && !value.trim().is_empty())
-    });
+    let cookie = cookie.get(..7).filter(|prefix| prefix.eq_ignore_ascii_case("cookie:")).map_or(cookie, |_| cookie[7..].trim());
+    let well_formed = cookie
+        .split(';')
+        .any(|segment| segment.split_once('=').is_some_and(|(name, value)| !name.trim().is_empty() && !value.trim().is_empty()));
     if !cookie.is_empty() && !well_formed {
-        bail!("Invalid QwenCloud Cookie header. Copy the complete Cookie request header from the {host} usage request, not a single cookie value.");
+        bail!(
+            "Invalid QwenCloud Cookie header. Copy the complete Cookie request header from the {host} usage request, not a single cookie value."
+        );
     }
     // International logins keep the bare (or cookie) form; only another
     // region is stored, so it overrides the catalog base URL.

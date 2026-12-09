@@ -53,7 +53,10 @@ pub(crate) enum End {
     /// It is a server, up and waiting for requests: it printed `said` (or
     /// a process of it listens on `port`), then nothing for a while. It
     /// runs on ([`Ran::live`]), unless it couldn't be kept.
-    Serving { said: Option<String>, port: Option<u16> },
+    Serving {
+        said: Option<String>,
+        port: Option<u16>,
+    },
     Aborted,
 }
 

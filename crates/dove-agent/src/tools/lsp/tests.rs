@@ -69,7 +69,9 @@ fn serve(reader: impl Read, mut writer: impl Write, a: String, b: String) {
                 { "uri": b, "range": range(0, 7, 12) },
                 { "uri": a, "range": range(0, 7, 12) },
             ]),
-            "textDocument/hover" => json!({ "contents": { "kind": "markdown", "value": "```rust\npub fn greet()\n```\n\n---\nSays hello." } }),
+            "textDocument/hover" => {
+                json!({ "contents": { "kind": "markdown", "value": "```rust\npub fn greet()\n```\n\n---\nSays hello." } })
+            }
             "textDocument/rename" => {
                 let new = message["params"]["newName"].as_str().unwrap_or_default().to_owned();
                 json!({ "changes": {
@@ -84,9 +86,12 @@ fn serve(reader: impl Read, mut writer: impl Write, a: String, b: String) {
             "workspace/executeCommand" => {
                 // The edit comes as a request of the server's own, answered
                 // before the command is.
-                write_message(&mut writer, &json!({ "jsonrpc": "2.0", "id": 900, "method": "workspace/applyEdit", "params": {
+                write_message(
+                    &mut writer,
+                    &json!({ "jsonrpc": "2.0", "id": 900, "method": "workspace/applyEdit", "params": {
                     "edit": { "changes": { a.clone(): [{ "range": range(0, 0, 0), "newText": "// fixed\n" }] } }
-                } }));
+                } }),
+                );
                 let applied = loop {
                     let Some(answer) = read_message(&mut reader) else { return };
                     if answer.get("id") == Some(&json!(900)) {
@@ -122,9 +127,10 @@ impl Fake {
         thread::spawn(move || {
             while let Ok(event) = received.recv_blocking() {
                 if let Event::ApplyEdit(request) = event
-                    && let Some(capture) = forward.lock().unwrap().as_ref() {
-                        let _ = capture.try_send(request);
-                    }
+                    && let Some(capture) = forward.lock().unwrap().as_ref()
+                {
+                    let _ = capture.try_send(request);
+                }
             }
         });
         Self { server: Server { id: 0, name: "fake".into(), client, info }, capture, saved: Mutex::new(0) }
@@ -154,7 +160,10 @@ impl LspBackend for Fake {
             message: "cannot find function `greet`".into(),
             ..Default::default()
         };
-        Published { generation: 1, files: vec![FileDiagnostics { path: root.join("a.rs"), server: "fake".into(), diagnostics: vec![diagnostic] }] }
+        Published {
+            generation: 1,
+            files: vec![FileDiagnostics { path: root.join("a.rs"), server: "fake".into(), diagnostics: vec![diagnostic] }],
+        }
     }
 
     fn capture_edits(&self, _server: &Server) -> EditCapture {
@@ -238,7 +247,8 @@ fn definitions_and_references_read_as_file_line_text() {
 #[test]
 fn renames_edit_every_file_with_a_diff_each() {
     let (harness, fake) = setup();
-    let output = call(&harness, &fake, json!({ "op": "rename", "path": "a.rs", "line": 2, "symbol": "greet", "new_name": "hello" })).unwrap();
+    let output =
+        call(&harness, &fake, json!({ "op": "rename", "path": "a.rs", "line": 2, "symbol": "greet", "new_name": "hello" })).unwrap();
     let body = text(&output);
     assert!(body.starts_with("Renamed `greet` to `hello`: 4 edits in 2 files.\na.rs · v"), "{body}");
     assert!(body.contains(": 2 edits (lines 1, 2)"), "{body}");
@@ -264,9 +274,13 @@ fn code_actions_list_then_apply_through_edits_and_commands() {
     let (harness, fake) = setup();
     let args = json!({ "op": "code_actions", "path": "a.rs", "line": 2, "symbol": "greet" });
     let listed = call(&harness, &fake, args).unwrap();
-    assert_eq!(text(&listed), "Code actions at a.rs:2 (apply one with `apply`: its number):\n1. Fix it (quickfix, preferred)\n2. Add a comment (refactor)");
+    assert_eq!(
+        text(&listed),
+        "Code actions at a.rs:2 (apply one with `apply`: its number):\n1. Fix it (quickfix, preferred)\n2. Add a comment (refactor)"
+    );
     // The command's edit arrives as the server's own request.
-    let applied = call(&harness, &fake, json!({ "op": "code_actions", "path": "a.rs", "line": 2, "symbol": "greet", "apply": "1" })).unwrap();
+    let applied =
+        call(&harness, &fake, json!({ "op": "code_actions", "path": "a.rs", "line": 2, "symbol": "greet", "apply": "1" })).unwrap();
     assert!(text(&applied).starts_with("Applied “Fix it”: 1 edit in 1 file."), "{}", text(&applied));
     assert!(harness.read_file("a.rs").starts_with("// fixed\r\nuse b::greet;"));
     let applied = call(&harness, &fake, json!({ "op": "code_actions", "path": "a.rs", "line": 3, "symbol": "greet", "apply": 2 })).unwrap();
@@ -300,7 +314,10 @@ fn diagnostics_save_then_list_by_line() {
 fn live_rust_analyzer() {
     let harness = Harness::new();
     harness.write_file("Cargo.toml", "[package]\nname = \"live\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
-    harness.write_file("src/main.rs", "mod util;\n\nfn main() {\n    let total = util::double(2) + util::double(3);\n    println!(\"{total}\");\n}\n");
+    harness.write_file(
+        "src/main.rs",
+        "mod util;\n\nfn main() {\n    let total = util::double(2) + util::double(3);\n    println!(\"{total}\");\n}\n",
+    );
     harness.write_file("src/util.rs", "pub fn double(value: u32) -> u32 {\n    value * 2\n}\n");
     let run = |args: Json| {
         let output = harness.run(&LspTool, args.clone());

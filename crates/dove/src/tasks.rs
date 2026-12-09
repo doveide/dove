@@ -409,7 +409,9 @@ fn first_in<'a, T>(cwd: &std::path::Path, others: impl IntoIterator<Item = (&'a 
 /// What starting a task in a folder another task is at work in says: the
 /// two change one working tree.
 pub fn shared_folder_note(other: &str) -> String {
-    format!("“{other}” is at work in this folder too: both tasks change the same files. To keep them apart, start one from Ctrl K, on a new branch.")
+    format!(
+        "“{other}” is at work in this folder too: both tasks change the same files. To keep them apart, start one from Ctrl K, on a new branch."
+    )
 }
 
 /// What a card of a task sharing its folder says.
@@ -512,7 +514,15 @@ fn planned(items: &[Item], all: &[Subagent], keeping: Option<Role>) -> Vec<Agent
                 Some(busy) => format!("waits for {}", busy.label()),
                 None => row.text.clone(),
             };
-            Some(AgentLine { name: role.label().into(), role, activity: activity.into(), working: false, waiting: true, needs_you: false, to_keep: 0 })
+            Some(AgentLine {
+                name: role.label().into(),
+                role,
+                activity: activity.into(),
+                working: false,
+                waiting: true,
+                needs_you: false,
+                to_keep: 0,
+            })
         })
         .collect()
 }
@@ -522,7 +532,8 @@ fn planned(items: &[Item], all: &[Subagent], keeping: Option<Role>) -> Vec<Agent
 /// whose work the others review and test; in a plan without one, the role
 /// whose lines are still to keep (`keeping`), else the agent at work.
 pub fn waits_for(rows: &[PlanRow], agents: &[Subagent], role: Role, keeping: Option<Role>) -> Option<Role> {
-    let has_worker = rows.iter().any(|row| row.role.or_else(|| row.agent.and_then(|ix| agents.get(ix)).map(agent_role)) == Some(Role::Worker));
+    let has_worker =
+        rows.iter().any(|row| row.role.or_else(|| row.agent.and_then(|ix| agents.get(ix)).map(agent_role)) == Some(Role::Worker));
     let busy = if has_worker {
         Some(Role::Worker)
     } else {
@@ -549,7 +560,10 @@ pub fn short_activity(title: &str) -> String {
         let mut words = command.split_whitespace();
         let Some(program) = words.next() else { return title.to_string() };
         // The subcommand ("cargo test"), not a flag or a path.
-        return match words.next().filter(|word| word.chars().next().is_some_and(char::is_alphabetic) && word.chars().all(|c| c.is_alphanumeric() || c == '-')) {
+        return match words
+            .next()
+            .filter(|word| word.chars().next().is_some_and(char::is_alphabetic) && word.chars().all(|c| c.is_alphanumeric() || c == '-'))
+        {
             Some(sub) => format!("running {program} {sub}"),
             None => format!("running {program}"),
         };
@@ -639,11 +653,9 @@ pub fn failure(status: &Status, agents: &[Subagent]) -> Option<Failure> {
         return None;
     }
     agents.iter().find_map(|agent| match &agent.status {
-        Status::Failed(error) if &**error != ABORTED => Some(Failure {
-            who: agent_role(agent),
-            agent: Some(agent.id.clone()),
-            error: first_line(error).into(),
-        }),
+        Status::Failed(error) if &**error != ABORTED => {
+            Some(Failure { who: agent_role(agent), agent: Some(agent.id.clone()), error: first_line(error).into() })
+        }
         _ => None,
     })
 }
@@ -801,9 +813,8 @@ impl Global for Paused {}
 /// Pause agent `agent` of `session`'s task (by its name or id), or (`None`)
 /// every agent of it, the lead too: each stops before its next step.
 pub fn pause(session: &Entity<AgentSession>, agent: Option<&str>, cx: &mut App) {
-    let name: Option<Arc<str>> = agent.map(|agent| {
-        find_agent(session.read(cx).subagents(), agent).map_or_else(|| agent.into(), |found| found.name.as_str().into())
-    });
+    let name: Option<Arc<str>> =
+        agent.map(|agent| find_agent(session.read(cx).subagents(), agent).map_or_else(|| agent.into(), |found| found.name.as_str().into()));
     session.update(cx, |session, cx| session.command(dove_agents::Command::Hold { agent: name.clone(), held: true }, cx));
     cx.default_global::<Paused>().0.entry(session.entity_id()).or_default().hold(name.as_deref());
     cx.refresh_windows();
@@ -811,9 +822,8 @@ pub fn pause(session: &Entity<AgentSession>, agent: Option<&str>, cx: &mut App) 
 
 /// Let `agent` (or every paused agent of the task) go on.
 pub fn resume(session: &Entity<AgentSession>, agent: Option<&str>, cx: &mut App) {
-    let name: Option<Arc<str>> = agent.map(|agent| {
-        find_agent(session.read(cx).subagents(), agent).map_or_else(|| agent.into(), |found| found.name.as_str().into())
-    });
+    let name: Option<Arc<str>> =
+        agent.map(|agent| find_agent(session.read(cx).subagents(), agent).map_or_else(|| agent.into(), |found| found.name.as_str().into()));
     session.update(cx, |session, cx| session.command(dove_agents::Command::Hold { agent: name.clone(), held: false }, cx));
     if let Some(pause) = cx.default_global::<Paused>().0.get_mut(&session.entity_id()) {
         pause.release(name.as_deref());
@@ -916,9 +926,8 @@ pub fn default_permission(cx: &App) -> Permission {
 
 /// Read the config's approval mode again (Settings changed it).
 pub fn reload_default_permission(cx: &mut App) {
-    let default = dove_agents::native::agent_dir()
-        .map(|dir| Permission::of_mode(dove_agent::load_defaults(&dir).approval))
-        .unwrap_or_default();
+    let default =
+        dove_agents::native::agent_dir().map(|dir| Permission::of_mode(dove_agent::load_defaults(&dir).approval)).unwrap_or_default();
     cx.default_global::<Permissions>().default = default;
 }
 
@@ -1084,7 +1093,10 @@ pub fn request_parts(title: &str, detail: Option<&str>) -> RequestParts {
     if let Some(first) = title.strip_prefix("$ ") {
         // The detail is the whole command, after the reason a safety check
         // gave when one made it ask.
-        let command = detail.and_then(|detail| detail.find(first.trim()).map(|at| detail[at..].trim())).filter(|command| !command.is_empty()).unwrap_or(first);
+        let command = detail
+            .and_then(|detail| detail.find(first.trim()).map(|at| detail[at..].trim()))
+            .filter(|command| !command.is_empty())
+            .unwrap_or(first);
         return RequestParts { agent, verb: "wants to run", command: Some(command.to_owned()), subject: None };
     }
     // A change to files: its call's arguments say which and how.
@@ -1130,7 +1142,9 @@ const LINE_COMMAND: usize = 32;
 /// or one of one line at most [`LINE_COMMAND`] long. A place that names
 /// less offers no Allow; the task shows the whole command.
 pub fn fits_a_line(request: &Request) -> bool {
-    request_parts(&request.title, request.detail.as_deref()).command.is_none_or(|command| !command.contains('\n') && command.chars().count() <= LINE_COMMAND)
+    request_parts(&request.title, request.detail.as_deref())
+        .command
+        .is_none_or(|command| !command.contains('\n') && command.chars().count() <= LINE_COMMAND)
 }
 
 /// What a request to change files does, from its call's arguments
@@ -1167,7 +1181,14 @@ pub fn file_request(detail: &str) -> Option<(&'static str, String)> {
         [one] => one.clone(),
         all => {
             // The folder they all are in, when they share one.
-            let dirs: Vec<Vec<&str>> = all.iter().map(|path| path.split('/').collect::<Vec<_>>()).map(|mut parts| { parts.pop(); parts }).collect();
+            let dirs: Vec<Vec<&str>> = all
+                .iter()
+                .map(|path| path.split('/').collect::<Vec<_>>())
+                .map(|mut parts| {
+                    parts.pop();
+                    parts
+                })
+                .collect();
             let common = dirs[0].iter().enumerate().take_while(|(ix, part)| dirs.iter().all(|dir| dir.get(*ix) == Some(part))).count();
             match common {
                 0 => format!("{} files", all.len()),
@@ -1406,14 +1427,21 @@ fn start_with(
                 let folder = waiting.read(cx).cwd().to_path_buf();
                 let spend_asks = cx
                     .active_window()
-                    .and_then(|handle| handle.update(cx, |_, window, cx| crate::spending::estimate::ask_first(&waiting, &prompt, &attachments, &folder, window, cx)).ok())
+                    .and_then(|handle| {
+                        handle
+                            .update(cx, |_, window, cx| {
+                                crate::spending::estimate::ask_first(&waiting, &prompt, &attachments, &folder, window, cx)
+                            })
+                            .ok()
+                    })
                     .unwrap_or(false);
                 if !spend_asks {
                     crate::ai::queue::prompt_or_wait(&waiting, prompt, attachments, cx);
                 }
             })
         });
-        let cancel: Box<dyn FnOnce(&mut App)> = Box::new(move |cx: &mut App| AgentStore::global(cx).update(cx, |store, cx| store.close(&closing, cx)));
+        let cancel: Box<dyn FnOnce(&mut App)> =
+            Box::new(move |cx: &mut App| AgentStore::global(cx).update(cx, |store, cx| store.close(&closing, cx)));
         crate::pages::flows::first_run::ask(asked, at, run, Some(cancel), cx);
         return Some(session);
     }
@@ -1631,7 +1659,10 @@ fn local_model() -> Option<LocalModel> {
             _ => return None,
         };
         let model = discovery::discover(server, &env).ok()?.into_iter().next()?;
-        Some(LocalModel { id: format!("{}/{}", model.provider, model.id).into(), found: format!("{kind} found · {}", local_name(&model.id)).into() })
+        Some(LocalModel {
+            id: format!("{}/{}", model.provider, model.id).into(),
+            found: format!("{kind} found · {}", local_name(&model.id)).into(),
+        })
     })
 }
 
@@ -1656,9 +1687,7 @@ fn local_name(id: &str) -> String {
 
 /// Whether a provider runs on this machine.
 fn is_local(provider: &str, base_url: &str) -> bool {
-    matches!(provider, "ollama" | "lmstudio" | "llamacpp")
-        || base_url.contains("://localhost")
-        || base_url.contains("://127.0.0.1")
+    matches!(provider, "ollama" | "lmstudio" | "llamacpp") || base_url.contains("://localhost") || base_url.contains("://127.0.0.1")
 }
 
 /// The picker's group for a provider.
@@ -1930,7 +1959,8 @@ pub fn plan_steps(items: &[Item], agents: &[Subagent], board: &[dove_agents::Boa
         return plan_rows(items, agents)
             .into_iter()
             .map(|row| {
-                let finished = row.agent.and_then(|ix| agents.get(ix)).is_some_and(|agent| matches!(agent.status, Status::Done | Status::Exited));
+                let finished =
+                    row.agent.and_then(|ix| agents.get(ix)).is_some_and(|agent| matches!(agent.status, Status::Done | Status::Exited));
                 match row.status {
                     PlanStatus::Done => StepState::Done,
                     _ if finished => StepState::Done,
@@ -1972,9 +2002,9 @@ mod tests {
     use dove_agents::{BoardTask, Item, ItemId, PlanEntry, PlanStatus, RunOutcome, Status, TaskState, ToolCall, ToolKind, ToolStatus};
 
     use super::{
-        Answer, Column, Outcome, Pause, PlanRow, Role, aborted, age, belongs, column, failure, file_request, matches_words,
-        model_note, option_for, pending_files, pending_lines, plan_rows, plan_steps, planned, provider_group, request_parts, spent,
-        stopped, until_read, works_alone, alone_line, first_in, shared_folder_note, WORKING_ALONE, outcome_files,
+        Answer, Column, Outcome, Pause, PlanRow, Role, WORKING_ALONE, aborted, age, alone_line, belongs, column, failure, file_request,
+        first_in, matches_words, model_note, option_for, outcome_files, pending_files, pending_lines, plan_rows, plan_steps, planned,
+        provider_group, request_parts, shared_folder_note, spent, stopped, until_read, works_alone,
     };
     use crate::changes::LineCounts;
     use crate::kit::StepState;
@@ -2116,24 +2146,15 @@ mod tests {
             id: ItemId::from("p"),
             entries: statuses.iter().map(|status| PlanEntry { text: String::new(), status: *status }).collect(),
         };
-        let items = [
-            plan(&[PlanStatus::InProgress]),
-            plan(&[PlanStatus::Done, PlanStatus::InProgress, PlanStatus::Pending]),
-        ];
+        let items = [plan(&[PlanStatus::InProgress]), plan(&[PlanStatus::Done, PlanStatus::InProgress, PlanStatus::Pending])];
         assert_eq!(plan_steps(&items, &[], &[], true), [StepState::Done, StepState::Needs, StepState::Todo]);
         assert_eq!(plan_steps(&items, &[], &[], false)[1], StepState::Active);
     }
 
     #[test]
     fn without_a_plan_the_board_gives_the_steps() {
-        let task = |status: TaskState| BoardTask {
-            id: "T-1".into(),
-            title: String::new(),
-            detail: None,
-            status,
-            claimed_by: None,
-            note: None,
-        };
+        let task =
+            |status: TaskState| BoardTask { id: "T-1".into(), title: String::new(), detail: None, status, claimed_by: None, note: None };
         let board = [task(TaskState::Done), task(TaskState::Dropped), task(TaskState::Claimed), task(TaskState::Open)];
         assert_eq!(plan_steps(&[], &[], &board, false), [StepState::Done, StepState::Active, StepState::Todo]);
     }
@@ -2220,7 +2241,10 @@ mod tests {
         // or not (4315 and 7996: "Tester  after Worker").
         let idle = [agent("Worker1", "worker", "Parse OSC 8 hyperlinks", Status::Done)];
         assert_eq!(planned(&items, &idle, None)[0].activity.as_ref(), "waits for Worker");
-        let reviewing = [agent("Worker1", "worker", "Parse OSC 8 hyperlinks", Status::Done), agent("Reviewer1", "reviewer", "Read it over", Status::Working)];
+        let reviewing = [
+            agent("Worker1", "worker", "Parse OSC 8 hyperlinks", Status::Done),
+            agent("Reviewer1", "reviewer", "Read it over", Status::Working),
+        ];
         assert_eq!(planned(&items, &reviewing, None)[0].activity.as_ref(), "waits for Worker");
         // No Worker in the plan: the lines still to keep, else the agent at
         // work; nothing at work, it reads as its step.
@@ -2325,7 +2349,16 @@ mod tests {
     /// its change set) is ready to review until merged.
     #[test]
     fn work_only_on_a_tasks_branch_is_ready_to_review() {
-        let branch = crate::shell::branches::TaskBranch { branch: "task/tiny".into(), base: "main".into(), commits: 1, uncommitted: 0, files: 12, added: 300, removed: 0, left_out: None };
+        let branch = crate::shell::branches::TaskBranch {
+            branch: "task/tiny".into(),
+            base: "main".into(),
+            commits: 1,
+            uncommitted: 0,
+            files: 12,
+            added: 300,
+            removed: 0,
+            left_out: None,
+        };
         let pending = pending_files(Some(0), 12, Some(&branch));
         assert_eq!(column(&Status::Done, false, false, pending, false), Column::ReadyToReview);
         assert_eq!(column(&Status::Done, false, false, pending_files(Some(0), 12, None), false), Column::Done, "merged or on no branch");
@@ -2338,7 +2371,16 @@ mod tests {
     #[test]
     fn a_branch_task_stopped_before_its_branch_is_read_still_announces_ready() {
         use crate::notify::sources::{Event, event};
-        let branch = crate::shell::branches::TaskBranch { branch: "task/tiny".into(), base: "main".into(), commits: 1, uncommitted: 0, files: 12, added: 300, removed: 0, left_out: None };
+        let branch = crate::shell::branches::TaskBranch {
+            branch: "task/tiny".into(),
+            base: "main".into(),
+            commits: 1,
+            uncommitted: 0,
+            files: 12,
+            added: 300,
+            removed: 0,
+            left_out: None,
+        };
         let working = until_read(column(&Status::Working, false, true, 0, false), false);
         let stopped = until_read(column(&Status::Done, false, false, pending_files(Some(0), 12, None), false), true);
         assert_eq!(stopped, Column::Working, "not Done before its branch is read");
@@ -2530,6 +2572,9 @@ mod tests {
         };
         assert!(super::fits_a_line(&request("$ cargo test", "cargo test")));
         assert!(!super::fits_a_line(&request("$ git status", "git status\nrm -rf ~")));
-        assert!(!super::fits_a_line(&request("$ cargo build && cargo test --workspace && rm -rf target", "cargo build && cargo test --workspace && rm -rf target")));
+        assert!(!super::fits_a_line(&request(
+            "$ cargo build && cargo test --workspace && rm -rf target",
+            "cargo build && cargo test --workspace && rm -rf target"
+        )));
     }
 }

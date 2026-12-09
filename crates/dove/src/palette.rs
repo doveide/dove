@@ -139,9 +139,7 @@ fn chord_name(key: &str) -> SharedString {
 /// The keys menus print for `action`: its Ctrl K chord, else its binding
 /// ("Ctrl Shift B"). None when it has neither.
 pub fn keys_for(action: &dyn Action, cx: &App) -> Option<SharedString> {
-    if let Some((key, _)) =
-        CHORDS.iter().find(|(_, chord)| matches!(chord, Chord::Action(make) if make().partial_eq(action)))
-    {
+    if let Some((key, _)) = CHORDS.iter().find(|(_, chord)| matches!(chord, Chord::Action(make) if make().partial_eq(action))) {
         return Some(chord_name(key));
     }
     let keymap = cx.key_bindings();
@@ -271,10 +269,8 @@ fn is_sentence(text: &str) -> bool {
     if words.len() < 3 {
         return false;
     }
-    let plain = words
-        .iter()
-        .filter(|word| word.chars().all(|c| c.is_alphabetic() || matches!(c, '\'' | ',' | '.' | '?' | '!' | '-')))
-        .count();
+    let plain =
+        words.iter().filter(|word| word.chars().all(|c| c.is_alphabetic() || matches!(c, '\'' | ',' | '.' | '?' | '!' | '-'))).count();
     plain * 3 >= words.len() * 2
 }
 
@@ -284,9 +280,9 @@ fn is_sentence(text: &str) -> bool {
 fn names_a_file(query: &str, files: &[String]) -> bool {
     let words: Vec<&str> = query.split_whitespace().collect();
     !words.is_empty()
-        && files.iter().any(|file| {
-            words.iter().all(|word| file.as_bytes().windows(word.len()).any(|part| part.eq_ignore_ascii_case(word.as_bytes())))
-        })
+        && files
+            .iter()
+            .any(|file| words.iter().all(|word| file.as_bytes().windows(word.len()).any(|part| part.eq_ignore_ascii_case(word.as_bytes()))))
 }
 
 /// [`kind_of`] in the field as opened: in the file finder (`finder`), or
@@ -320,8 +316,8 @@ fn files_found<'a>(
 /// not the commonest.
 fn keywords(text: &str) -> Vec<String> {
     const COMMON: [&str; 16] = [
-        "make", "that", "this", "with", "from", "their", "them", "they", "have", "when", "what", "into", "about",
-        "should", "would", "could",
+        "make", "that", "this", "with", "from", "their", "them", "they", "have", "when", "what", "into", "about", "should", "would",
+        "could",
     ];
     let mut words: Vec<String> = text
         .split(|c: char| !c.is_alphanumeric() && c != '_')
@@ -430,7 +426,19 @@ struct Row {
 
 impl Row {
     fn new(glyph: Glyph, label: impl Into<SharedString>, run: Run) -> Self {
-        Row { glyph, label: label.into(), ai: false, detail: None, keys: None, allow: None, disabled: false, run, tag: None, mono: false, dot: false }
+        Row {
+            glyph,
+            label: label.into(),
+            ai: false,
+            detail: None,
+            keys: None,
+            allow: None,
+            disabled: false,
+            run,
+            tag: None,
+            mono: false,
+            dot: false,
+        }
     }
 }
 
@@ -642,12 +650,7 @@ impl Palette {
         self.line_disk.take();
         self.find_package(cx);
         self.find_tests(cx);
-        self.start = Start {
-            project: None,
-            new_branch: true,
-            permission: tasks::default_permission(cx),
-            model: tasks::default_model(cx),
-        };
+        self.start = Start { project: None, new_branch: true, permission: tasks::default_permission(cx), model: tasks::default_model(cx) };
         self.chip = None;
         self.symbols.clear();
         self.declared.clear();
@@ -718,8 +721,7 @@ impl Palette {
     /// right after Ctrl K ([`CHORDS`]) run theirs.
     pub fn input_element(&self, cx: &App) -> AnyElement {
         let t = tokens(cx);
-        let (up, down, tab, escape, keys) =
-            (self.this.clone(), self.this.clone(), self.this.clone(), self.this.clone(), self.this.clone());
+        let (up, down, tab, escape, keys) = (self.this.clone(), self.this.clone(), self.this.clone(), self.this.clone(), self.this.clone());
         div()
             .id("dove-ctrl-k-input")
             .key_context(KEY_CONTEXT)
@@ -798,7 +800,9 @@ impl Palette {
                 )
             })
             // The field's padding is the bar's: none of the input's own.
-            .child(div().flex_1().min_w_0().child(Input::new(&self.input).aria_label("Search files, run a command, or ask AI").appearance(false).px_0().text_size(px(12.5))))
+            .child(div().flex_1().min_w_0().child(
+                Input::new(&self.input).aria_label("Search files, run a command, or ask AI").appearance(false).px_0().text_size(px(12.5)),
+            ))
             .into_any_element()
     }
 
@@ -988,7 +992,11 @@ impl Palette {
             }
             // No server finds names: the project's text, where it declares them.
             let declared = match more::declaration_matcher(&query) {
-                Some(re) => cx.background_executor().spawn(async move { more::declarations(&root, &files, &re, PREFIX_ROWS, &Arc::default()) }).await,
+                Some(re) => {
+                    cx.background_executor()
+                        .spawn(async move { more::declarations(&root, &files, &re, PREFIX_ROWS, &Arc::default()) })
+                        .await
+                }
                 None => Vec::new(),
             };
             let _ = this.update(cx, |this, cx| this.declared_loaded(declared, query, cx));
@@ -1264,7 +1272,8 @@ impl Palette {
                     keys: None,
                     // A pause is no permission: its row opens the task.
                     // Allow beside a command only when the row names all of it.
-                    allow: (request.waits == tasks::Waits::Permission && tasks::fits_a_line(request)).then(|| (task.session.clone(), request.id.clone())),
+                    allow: (request.waits == tasks::Waits::Permission && tasks::fits_a_line(request))
+                        .then(|| (task.session.clone(), request.id.clone())),
                     disabled: false,
                     run: Run::Task(task.session.clone()),
                     tag: None,
@@ -1276,21 +1285,12 @@ impl Palette {
         // Files you had in front and tasks by their latest activity.
         let mut recent: Vec<Entry> = Vec::new();
         if let Some(context) = &self.context {
-            let files: Vec<String> = context
-                .recent
-                .iter()
-                .filter_map(|path| relative(&context.root, path))
-                .take(RECENT_ROWS)
-                .collect();
-            let mut tasks_seen = tasks
-                .iter()
-                .filter(|task| task.column != Column::Done)
-                .take(1)
-                .map(|task| {
-                    let (done, all) = task.progress();
-                    let detail = if all > 0 { format!("task · {done} of {all} steps") } else { "task".to_string() };
-                    Entry::Row(Self::task_row(task, detail))
-                });
+            let files: Vec<String> = context.recent.iter().filter_map(|path| relative(&context.root, path)).take(RECENT_ROWS).collect();
+            let mut tasks_seen = tasks.iter().filter(|task| task.column != Column::Done).take(1).map(|task| {
+                let (done, all) = task.progress();
+                let detail = if all > 0 { format!("task · {done} of {all} steps") } else { "task".to_string() };
+                Entry::Row(Self::task_row(task, detail))
+            });
             for (ix, file) in files.iter().enumerate() {
                 recent.push(Entry::Row(self.file_row(file, None)));
                 // The task you were on sits after the file you were in.
@@ -1345,8 +1345,7 @@ impl Palette {
     fn found(&self, query: &str, cx: &App) -> Vec<Entry> {
         let mut entries = vec![Entry::Row(self.ask_row(format!("Ask AI about “{query}”"), cx))];
         if let Some(context) = &self.context {
-            let contents: Vec<&(String, String)> =
-                if self.contents_query == query { self.contents.iter().collect() } else { Vec::new() };
+            let contents: Vec<&(String, String)> = if self.contents_query == query { self.contents.iter().collect() } else { Vec::new() };
             let (named, by_text) = files_found(query, &context.files, contents, self.files);
             if !named.is_empty() || !by_text.is_empty() {
                 entries.push(Entry::Section("Files".into()));
@@ -1489,7 +1488,11 @@ impl Palette {
                 None => symbol.name.clone(),
             })
             .collect();
-        let hits = fuzzy::rank_labeled(query, self.symbols.iter().zip(&keys).map(|(symbol, key)| (symbol.name.as_str(), key.as_str())), PREFIX_ROWS);
+        let hits = fuzzy::rank_labeled(
+            query,
+            self.symbols.iter().zip(&keys).map(|(symbol, key)| (symbol.name.as_str(), key.as_str())),
+            PREFIX_ROWS,
+        );
         let mut listed: Vec<usize> = hits.into_iter().map(|hit| hit.ix).collect();
         // What the servers found for this very query and dove's matching
         // would not have: theirs to judge.
@@ -1499,7 +1502,8 @@ impl Palette {
         }
         // Names the text declares, while no server finds them: best match
         // first, as the servers' would be.
-        let declared = fuzzy::rank_labeled(query, self.declared.iter().map(|declared| (declared.name.as_str(), declared.name.as_str())), PREFIX_ROWS);
+        let declared =
+            fuzzy::rank_labeled(query, self.declared.iter().map(|declared| (declared.name.as_str(), declared.name.as_str())), PREFIX_ROWS);
         let mut entries = vec![Entry::Scope(listed.len() + declared.len())];
         entries.extend(listed.into_iter().map(|ix| {
             let symbol = &self.symbols[ix];
@@ -1512,7 +1516,11 @@ impl Palette {
         entries.extend(declared.into_iter().map(|hit| {
             let declared = &self.declared[hit.ix];
             let (letters, badge) = more::badge(declared.kind);
-            let mut row = Row::new(Glyph::Badge(letters, badge), declared.name.clone(), Run::Line(declared.path.clone(), declared.line, declared.column));
+            let mut row = Row::new(
+                Glyph::Badge(letters, badge),
+                declared.name.clone(),
+                Run::Line(declared.path.clone(), declared.line, declared.column),
+            );
             row.mono = true;
             let file = declared.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
             row.detail = Some(format!("{file}:{}", declared.line).into());
@@ -1663,11 +1671,7 @@ impl Palette {
             Run::File(relative) => {
                 let path = root.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
                 let _ = workspace.update(cx, |workspace, cx| {
-                    if secondary {
-                        workspace.open_file_split(path, window, cx)
-                    } else {
-                        workspace.open_file(path, window, cx)
-                    }
+                    if secondary { workspace.open_file_split(path, window, cx) } else { workspace.open_file(path, window, cx) }
                 });
             }
             Run::Symbol(_) => {
@@ -1742,7 +1746,10 @@ impl Palette {
                     });
                 })
                 .on_click(move |event, window, cx| {
-                    let secondary = { let m = event.modifiers(); m.control || m.platform };
+                    let secondary = {
+                        let m = event.modifiers();
+                        m.control || m.platform
+                    };
                     let run = run.clone();
                     let _ = click.update(cx, |palette, cx| palette.run(run, secondary, window, cx));
                 })
@@ -1787,7 +1794,13 @@ impl Palette {
                     .flex_none()
                     .max_w(px(300.))
                     .truncate()
-                    .text_size(px(if key_row { 12. } else if row.mono { 12.5 } else { 13. }))
+                    .text_size(px(if key_row {
+                        12.
+                    } else if row.mono {
+                        12.5
+                    } else {
+                        13.
+                    }))
                     .when(row.mono, |this| this.font_family(t.mono_font.clone()))
                     .text_color(if row.disabled || key_row {
                         t.text_muted
@@ -1835,7 +1848,16 @@ impl Palette {
                         .items_center()
                         .gap(px(6.))
                         .when_some(row.tag.clone(), |this, tag| {
-                            this.child(div().px(px(5.)).rounded(px(4.)).bg(t.veil(0x0f)).text_size(px(10.5)).line_height(px(13.)).text_color(t.text_muted).child(tag))
+                            this.child(
+                                div()
+                                    .px(px(5.))
+                                    .rounded(px(4.))
+                                    .bg(t.veil(0x0f))
+                                    .text_size(px(10.5))
+                                    .line_height(px(13.))
+                                    .text_color(t.text_muted)
+                                    .child(tag),
+                            )
                         })
                         .when_some(row.keys.clone(), |this, keys| match &row.glyph {
                             // `?`'s rows: an example as typed, not keys.
@@ -1900,7 +1922,10 @@ impl Palette {
                     });
                 })
                 .on_click(move |event, window, cx| {
-                    let secondary = { let m = event.modifiers(); m.control || m.platform };
+                    let secondary = {
+                        let m = event.modifiers();
+                        m.control || m.platform
+                    };
                     let _ = click.update(cx, |palette, cx| palette.run(Run::Start, secondary, window, cx));
                 })
             })
@@ -1955,12 +1980,16 @@ impl Palette {
                         palette.chip = None;
                         cx.notify();
                     });
-                    crate::ai::picker::Request::new(MODEL_CHIP, current.or_else(|| tasks::default_model(cx))).tools().open(window, cx, move |model, _, _, cx| {
-                        let _ = this.update(cx, |palette, cx| {
-                            palette.start.model = Some(model);
-                            cx.notify();
-                        });
-                    });
+                    crate::ai::picker::Request::new(MODEL_CHIP, current.or_else(|| tasks::default_model(cx))).tools().open(
+                        window,
+                        cx,
+                        move |model, _, _, cx| {
+                            let _ = this.update(cx, |palette, cx| {
+                                palette.start.model = Some(model);
+                                cx.notify();
+                            });
+                        },
+                    );
                     return;
                 }
                 let _ = this.update(cx, |palette, cx| palette.toggle_chip(chip, window, cx));
@@ -2001,45 +2030,37 @@ impl Palette {
             .shadow(vec![Tokens::drop_shadow(&t, 14., 36., 0xb0)])
             .occlude()
             .child(canvas(move |area, _, _| bounds.set(Some(area)), |_, _, _, _| {}).absolute().size_full())
-            .child(
-                div()
-                    .id("ctrl-k-chip-choices")
-                    .flex()
-                    .flex_col()
-                    .max_h(px(240.))
-                    .overflow_y_scroll()
-                    .p(px(5.))
-                    .gap(px(1.))
-                    .children(choices.into_iter().enumerate().map(|(ix, (label, chosen, apply))| {
-                        let this = this.clone();
-                        let apply = Rc::new(apply);
-                        div()
-                            .id(("ctrl-k-chip-choice", ix))
-                            .control(accesskit::Role::MenuItem, label.clone(), &t)
-                            .aria_selected(chosen)
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(px(9.))
-                            .h(px(26.))
-                            .px(px(9.))
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .when(at == Some(ix), |this| this.bg(t.veil(0x17)))
-                            .hover(|this| this.bg(t.veil(0x17)))
-                            .on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                let apply = apply.clone();
-                                let _ = this.update(cx, |palette, cx| {
-                                    apply(&mut palette.start);
-                                    palette.close_chip(cx);
-                                    palette.input.read(cx).focus_handle(cx).focus(window, cx);
-                                });
-                            })
-                            .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).child(label))
-                            .when(chosen, |this| this.child(kit::keys("✓", None, &t)))
-                    })),
-            )
+            .child(div().id("ctrl-k-chip-choices").flex().flex_col().max_h(px(240.)).overflow_y_scroll().p(px(5.)).gap(px(1.)).children(
+                choices.into_iter().enumerate().map(|(ix, (label, chosen, apply))| {
+                    let this = this.clone();
+                    let apply = Rc::new(apply);
+                    div()
+                        .id(("ctrl-k-chip-choice", ix))
+                        .control(accesskit::Role::MenuItem, label.clone(), &t)
+                        .aria_selected(chosen)
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(9.))
+                        .h(px(26.))
+                        .px(px(9.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .when(at == Some(ix), |this| this.bg(t.veil(0x17)))
+                        .hover(|this| this.bg(t.veil(0x17)))
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            let apply = apply.clone();
+                            let _ = this.update(cx, |palette, cx| {
+                                apply(&mut palette.start);
+                                palette.close_chip(cx);
+                                palette.input.read(cx).focus_handle(cx).focus(window, cx);
+                            });
+                        })
+                        .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).child(label))
+                        .when(chosen, |this| this.child(kit::keys("✓", None, &t)))
+                }),
+            ))
             .into_any_element()
     }
 
@@ -2136,16 +2157,8 @@ impl Palette {
             Kind::FileSymbols | Kind::ProjectSymbols => vec![("Enter", "go"), ("Shift Enter", "open to the side"), ("Esc", "close")],
             Kind::Tasks => vec![("Enter", "open"), (secondary_enter, "open in Code"), ("Esc", "close")],
         };
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(12.))
-            .pt(px(7.))
-            .pb(px(8.))
-            .px(px(12.))
-            .bg(t.shade(0x2e))
-            .children(hints.into_iter().map(|(keys, label)| {
+        div().flex().flex_none().items_center().gap(px(12.)).pt(px(7.)).pb(px(8.)).px(px(12.)).bg(t.shade(0x2e)).children(
+            hints.into_iter().map(|(keys, label)| {
                 div()
                     .flex()
                     .items_center()
@@ -2162,7 +2175,8 @@ impl Palette {
                             .child(keys.to_string()),
                     )
                     .child(div().text_size(px(11.5)).text_color(t.text_muted).child(label.to_string()))
-            }))
+            }),
+        )
     }
 }
 
@@ -2205,7 +2219,8 @@ impl Render for Palette {
             .collect();
         let answer = self.answer.as_ref().filter(|answer| answer.query == query.trim()).map(|answer| self.render_answer(answer, &t));
         // Nothing to pick: why, under what the list says.
-        let listed = self.entries.iter().any(|entry| matches!(entry, Entry::Row(_) | Entry::Start | Entry::Nothing(..) | Entry::Preview(..)));
+        let listed =
+            self.entries.iter().any(|entry| matches!(entry, Entry::Row(_) | Entry::Start | Entry::Nothing(..) | Entry::Preview(..)));
         let empty = (answer.is_none() && !listed && kind != Kind::Line).then(|| {
             let text: SharedString = match kind {
                 _ if self.asking && self.prefix.is_none() => "Type a question: Enter asks AI, the answer shows here".into(),
@@ -2224,7 +2239,11 @@ impl Render for Palette {
             };
             // Over everything and kept in the window: it hangs below the
             // palette, and its rows take clicks wherever they are drawn.
-            div().absolute().top(px(6. + 57. + 2.)).left(px(left)).child(deferred(anchored().child(self.chip_menu(chip, window, cx))).with_priority(1))
+            div()
+                .absolute()
+                .top(px(6. + 57. + 2.))
+                .left(px(left))
+                .child(deferred(anchored().child(self.chip_menu(chip, window, cx))).with_priority(1))
         });
         div()
             .id("dove-ctrl-k")
@@ -2352,9 +2371,9 @@ fn start_in(root: PathBuf, prompt: String, options: StartOptions, open: bool, wi
 /// "task/pr-42-notes".
 fn branch_name(prompt: &str) -> String {
     const SKIP: [&str; 44] = [
-        "a", "an", "the", "to", "of", "in", "on", "for", "and", "or", "it", "its", "my", "our", "your", "their", "them",
-        "this", "that", "with", "from", "into", "about", "so", "be", "is", "are", "make", "write", "add", "fix", "remove",
-        "update", "change", "remember", "review", "show", "get", "let", "use", "keep", "please", "can", "should",
+        "a", "an", "the", "to", "of", "in", "on", "for", "and", "or", "it", "its", "my", "our", "your", "their", "them", "this", "that",
+        "with", "from", "into", "about", "so", "be", "is", "are", "make", "write", "add", "fix", "remove", "update", "change", "remember",
+        "review", "show", "get", "let", "use", "keep", "please", "can", "should",
     ];
     let mut units: Vec<String> = Vec::new();
     for word in prompt.split(|c: char| !c.is_ascii_alphanumeric()).filter(|word| !word.is_empty()) {
@@ -2400,7 +2419,9 @@ pub fn request_label(role: Role, request: &tasks::Request) -> String {
     let parts = tasks::request_parts(&request.title, request.detail.as_deref());
     let what = match (&parts.command, &parts.subject) {
         (Some(command), _) if tasks::fits_a_line(request) => command.clone(),
-        (Some(command), _) => format!("{}…", command.split_whitespace().take_while(|word| !word.starts_with('-')).take(2).collect::<Vec<_>>().join(" ")),
+        (Some(command), _) => {
+            format!("{}…", command.split_whitespace().take_while(|word| !word.starts_with('-')).take(2).collect::<Vec<_>>().join(" "))
+        }
         (None, Some(subject)) => subject.clone(),
         (None, None) => String::new(),
     };
@@ -2514,11 +2535,8 @@ fn symbol_detail(symbol: &Symbol, root: Option<&Path>) -> String {
 /// first. One that can't run now (it needs a project and none is open) is
 /// listed only once the query names it, after those that can.
 fn listed_commands(commands: &[CommandSpec], keys: &[String], query: &str) -> Vec<fuzzy::Hit> {
-    let mut ranked = fuzzy::rank_labeled(
-        query,
-        commands.iter().zip(keys).map(|(command, key)| (command.label.as_str(), key.as_str())),
-        usize::MAX,
-    );
+    let mut ranked =
+        fuzzy::rank_labeled(query, commands.iter().zip(keys).map(|(command, key)| (command.label.as_str(), key.as_str())), usize::MAX);
     if query.is_empty() {
         ranked.retain(|hit| commands[hit.ix].unavailable.is_none());
     } else {
@@ -2554,10 +2572,8 @@ fn note_often(command: &CommandSpec, cx: &mut App) {
 /// The commands run most (from Ctrl K), else the ones a new user reaches
 /// for: run the tests, start a task.
 fn often(commands: &[CommandSpec]) -> Vec<usize> {
-    let counts: HashMap<String, u32> = std::fs::read_to_string(often_path())
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
+    let counts: HashMap<String, u32> =
+        std::fs::read_to_string(often_path()).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
     ranked_often(commands, &counts)
 }
 
@@ -2631,7 +2647,14 @@ mod tests {
 
     #[test]
     fn a_sentence_looks_for_its_telling_words_and_names_its_branch() {
-        assert_eq!(keywords("make tabs remember their scroll position"), ["tabs", "remember", "their", "scroll", "position"].iter().filter(|w| **w != "their").map(|w| w.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            keywords("make tabs remember their scroll position"),
+            ["tabs", "remember", "their", "scroll", "position"]
+                .iter()
+                .filter(|w| **w != "their")
+                .map(|w| w.to_string())
+                .collect::<Vec<_>>()
+        );
         assert_eq!(branch_name("make tabs remember their scroll position"), "task/tabs-scroll");
         assert_eq!(branch_name("write the PR #42 review notes"), "task/pr-42-notes");
         assert_eq!(branch_name("fix the flaky watcher test"), "task/flaky-watcher");
@@ -2673,7 +2696,9 @@ mod tests {
         assert_eq!(fresh.iter().map(|ix| name(*ix)).collect::<Vec<_>>(), [actions::NewTask.name()]);
         let keys: Vec<String> = commands.iter().map(|command| command.label.to_string()).collect();
         let typed = listed_commands(&commands, &keys, "run tests");
-        assert!(typed.iter().all(|hit| commands[hit.ix].action.name() != actions::TestProject.name() || commands[hit.ix].unavailable.is_some()));
+        assert!(
+            typed.iter().all(|hit| commands[hit.ix].action.name() != actions::TestProject.name() || commands[hit.ix].unavailable.is_some())
+        );
         // Without a project it still says to open one first.
         let mut closed = actions::commands("in ~", ThemeId::Dark, true, false);
         actions::no_tests(&mut closed);
@@ -2740,11 +2765,23 @@ mod tests {
             waits: tasks::Waits::Permission,
             offers: Vec::new(),
         };
-        assert_eq!(request_label(Role::Reviewer, &request("[Reviewer1] $ cargo test -p dove-git gutter::", None)), "Reviewer wants to run cargo test -p dove-git gutter::");
-        assert_eq!(request_label(Role::Reviewer, &request("$ cargo test -p dove-git gutter:: --nocapture", None)), "Reviewer wants to run cargo test…");
-        assert_eq!(request_label(Role::Reviewer, &request("$ git status", Some("git status\nrm -rf target"))), "Reviewer wants to run git status…");
+        assert_eq!(
+            request_label(Role::Reviewer, &request("[Reviewer1] $ cargo test -p dove-git gutter::", None)),
+            "Reviewer wants to run cargo test -p dove-git gutter::"
+        );
+        assert_eq!(
+            request_label(Role::Reviewer, &request("$ cargo test -p dove-git gutter:: --nocapture", None)),
+            "Reviewer wants to run cargo test…"
+        );
+        assert_eq!(
+            request_label(Role::Reviewer, &request("$ git status", Some("git status\nrm -rf target"))),
+            "Reviewer wants to run git status…"
+        );
         assert_eq!(request_label(Role::Tester, &request("$ npm", None)), "Tester wants to run npm");
-        assert_eq!(request_label(Role::Worker, &request("[Worker2] Delete crates/dove/src/settings_v1/mod.rs", None)), "Worker wants to delete crates/dove/src/settings_v1/mod.rs");
+        assert_eq!(
+            request_label(Role::Worker, &request("[Worker2] Delete crates/dove/src/settings_v1/mod.rs", None)),
+            "Worker wants to delete crates/dove/src/settings_v1/mod.rs"
+        );
         assert_eq!(request_label(Role::Ai, &request("Which branch should I use?", None)), "AI asks: Which branch should I use?");
     }
 
@@ -2927,7 +2964,11 @@ mod tests {
             active: None,
         };
         cx.update(|window, cx| palette.update(cx, |palette, cx| palette.open(PaletteMode::All, context, window, cx)));
-        assert_eq!(cx.update(|_, cx| palette.read(cx).input.read(cx).value().to_string()), "add a PNG export button", "Ctrl K opens on the prompt again");
+        assert_eq!(
+            cx.update(|_, cx| palette.read(cx).input.read(cx).value().to_string()),
+            "add a PNG export button",
+            "Ctrl K opens on the prompt again"
+        );
     }
 
     /// The field and the palette, as the top bar shows them.
@@ -2979,7 +3020,9 @@ mod tests {
             });
             cx.run_until_parked();
         };
-        let field_focused = |cx: &mut gpui_test::VisualTestContext| cx.update(|window, cx| palette.read(cx).input.read(cx).focus_handle(cx).is_focused(window));
+        let field_focused = |cx: &mut gpui_test::VisualTestContext| {
+            cx.update(|window, cx| palette.read(cx).input.read(cx).focus_handle(cx).is_focused(window))
+        };
         // "in <project>": the keys are in the field again; Esc closes the
         // list, not the palette.
         click(&mut cx, Chip::Project);

@@ -27,10 +27,7 @@ pub(crate) fn read_message(reader: &mut impl BufRead) -> io::Result<Option<Vec<u
             return Err(invalid(format!("bad header line {header:?}")));
         };
         if name.trim().eq_ignore_ascii_case("content-length") {
-            let value: usize = value
-                .trim()
-                .parse()
-                .map_err(|_| invalid(format!("bad Content-Length {value:?}")))?;
+            let value: usize = value.trim().parse().map_err(|_| invalid(format!("bad Content-Length {value:?}")))?;
             if value > MAX_MESSAGE {
                 return Err(invalid(format!("message of {value} bytes")));
             }

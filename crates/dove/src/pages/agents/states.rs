@@ -120,28 +120,30 @@ pub fn empty_project(
                 .child("Describe something you want done. Agents plan it, work in your files, and ask before anything risky."),
         )
         .when(!ideas.is_empty(), |this| {
-            this.child(section_label("Ideas from this project", t.text_faint)).child(div().flex().items_center().gap(px(8.)).children(ideas.iter().enumerate().map(|(ix, idea)| {
-                let on_idea = on_idea.clone();
-                let text = idea.clone();
-                div()
-                    .id(("idea", ix))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .pt(px(6.))
-                    .pb(px(6.))
-                    .pl(px(10.))
-                    .pr(px(11.))
-                    .rounded(px(8.))
-                    .bg(t.raised_bg)
-                    .border_1()
-                    .border_color(t.veil(0x14))
-                    .cursor_pointer()
-                    .hover(|this| this.bg(t.raised_bg.blend(t.veil(0x08))))
-                    .child(role_icon(Role::Ai, 13., t))
-                    .child(div().text_size(px(12.5)).text_color(t.text).child(idea.clone()))
-                    .on_click(move |_, window, cx| on_idea(&text, window, cx))
-            })))
+            this.child(section_label("Ideas from this project", t.text_faint)).child(div().flex().items_center().gap(px(8.)).children(
+                ideas.iter().enumerate().map(|(ix, idea)| {
+                    let on_idea = on_idea.clone();
+                    let text = idea.clone();
+                    div()
+                        .id(("idea", ix))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .pt(px(6.))
+                        .pb(px(6.))
+                        .pl(px(10.))
+                        .pr(px(11.))
+                        .rounded(px(8.))
+                        .bg(t.raised_bg)
+                        .border_1()
+                        .border_color(t.veil(0x14))
+                        .cursor_pointer()
+                        .hover(|this| this.bg(t.raised_bg.blend(t.veil(0x08))))
+                        .child(role_icon(Role::Ai, 13., t))
+                        .child(div().text_size(px(12.5)).text_color(t.text).child(idea.clone()))
+                        .on_click(move |_, window, cx| on_idea(&text, window, cx))
+                }),
+            ))
         })
         .into_any_element()
 }
@@ -178,11 +180,20 @@ pub fn no_match(
                 .bg(t.raised_bg)
                 .border_1()
                 .border_color(t.veil(0x1a))
-                .child(div().max_w_full().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(format!("No tasks match “{query}”")))
-                .child(div().text_size(px(12.5)).text_color(t.text_muted).child(format!(
-                    "Searched titles, chats, and file names in all {total} {}.",
-                    if total == 1 { "task" } else { "tasks" }
-                )))
+                .child(
+                    div()
+                        .max_w_full()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text)
+                        .child(format!("No tasks match “{query}”")),
+                )
+                .child(
+                    div().text_size(px(12.5)).text_color(t.text_muted).child(format!(
+                        "Searched titles, chats, and file names in all {total} {}.",
+                        if total == 1 { "task" } else { "tasks" }
+                    )),
+                )
                 .child(
                     div()
                         .flex()
@@ -208,7 +219,14 @@ pub fn no_match(
                                 .cursor_pointer()
                                 .hover(|this| this.bg(with_alpha(t.purple, 0x33)))
                                 .child(Icon::new(IconName::Plus).size(px(15.)).text_color(t.purple))
-                                .child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.purple).child(format!("Start a task about {}", about(query))))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .text_color(t.purple)
+                                        .child(format!("Start a task about {}", about(query))),
+                                )
                                 .on_click(on_start),
                         ),
                 ),

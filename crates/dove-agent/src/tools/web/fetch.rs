@@ -75,9 +75,8 @@ pub fn get(raw: &str, allow_local: bool, abort: &AbortSignal) -> Result<Fetched,
             url = next;
             continue;
         }
-        let content_type = header("content-type")
-            .map(|value| value.split(';').next().unwrap_or_default().trim().to_ascii_lowercase())
-            .unwrap_or_default();
+        let content_type =
+            header("content-type").map(|value| value.split(';').next().unwrap_or_default().trim().to_ascii_lowercase()).unwrap_or_default();
         let mut body = Vec::new();
         let mut reader = response.into_body().into_reader().take(MAX_BODY as u64 + 1);
         let mut chunk = [0u8; 64 * 1024];
@@ -188,7 +187,19 @@ mod tests {
 
     #[test]
     fn only_public_http_addresses_pass() {
-        for local in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "fd00::1", "fe80::1", "::ffff:127.0.0.1"] {
+        for local in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+        ] {
             assert!(is_local(local.parse().unwrap()), "{local}");
         }
         for public in ["8.8.8.8", "1.1.1.1", "2606:4700::1111", "172.32.0.1"] {

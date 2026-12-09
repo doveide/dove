@@ -4,8 +4,9 @@
 
 use crate::{
     auth::{
-        anthropic, openai_codex,
+        anthropic,
         oauth::{OAuthCredentials, Phase},
+        openai_codex,
     },
     types::Json,
 };

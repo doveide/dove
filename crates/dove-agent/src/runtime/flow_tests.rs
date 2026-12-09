@@ -12,8 +12,8 @@ use std::{
 
 use dove_agent_model::{BudgetState, Command, Event, FlowChoice, FlowEvent, Session, StartOptions, Status};
 use dove_llm::{
-    Api, AssistantMessage, AuthKind, Catalog, Compat, Content, Context, CredentialSource, ErrorClass, Json, Message, Model,
-    Pricing, Provider, Providers, ResolvedAuth, StopReason, StreamEvent, StreamOptions, Usage,
+    Api, AssistantMessage, AuthKind, Catalog, Compat, Content, Context, CredentialSource, ErrorClass, Json, Message, Model, Pricing,
+    Provider, Providers, ResolvedAuth, StopReason, StreamEvent, StreamOptions, Usage,
 };
 use serde_json::json;
 
@@ -41,7 +41,14 @@ impl Provider for FakeProvider {
         Api::AnthropicMessages
     }
 
-    fn stream(&self, model: &Model, ctx: &Context, _: &StreamOptions, _: &ResolvedAuth, sink: &mut dyn FnMut(StreamEvent) -> ControlFlow<()>) {
+    fn stream(
+        &self,
+        model: &Model,
+        ctx: &Context,
+        _: &StreamOptions,
+        _: &ResolvedAuth,
+        sink: &mut dyn FnMut(StreamEvent) -> ControlFlow<()>,
+    ) {
         let (content, stop_reason) = if ctx.system.first().is_some_and(|system| system == TITLE_PROMPT) {
             (vec![text("<title>Flow</title>")], StopReason::Stop)
         } else {
@@ -137,7 +144,12 @@ fn scratch() -> PathBuf {
 }
 
 impl Harness {
-    fn start(dir: PathBuf, flow: Option<FlowChoice>, resume: Option<Arc<str>>, script: impl Fn(&Context) -> (Vec<Content>, StopReason) + Send + Sync + 'static) -> Self {
+    fn start(
+        dir: PathBuf,
+        flow: Option<FlowChoice>,
+        resume: Option<Arc<str>>,
+        script: impl Fn(&Context) -> (Vec<Content>, StopReason) + Send + Sync + 'static,
+    ) -> Self {
         let provider = Arc::new(FakeProvider { script: Box::new(script), requests: Mutex::new(Vec::new()) });
         let mut providers = Providers::default();
         providers.register(provider.clone());
@@ -422,7 +434,11 @@ fn a_teams_agents_hand_work_only_to_their_children_with_their_grants_and_talk_on
     assert!(research[0].1.starts_with("@Checker1 isn't someone you can talk to in this flow. You can reach: @parent"), "{}", research[0].1);
     assert!(research[0].1.contains("@Writer1") && !research[0].1.contains("@Checker1,"), "{}", research[0].1);
     assert!(!research[1].2, "a can-talk pair delivers: {}", research[1].1);
-    assert!(research[2].1.contains("@Writer1") && !research[2].1.contains("@Checker1"), "the roster lists only reachable agents: {}", research[2].1);
+    assert!(
+        research[2].1.contains("@Writer1") && !research[2].1.contains("@Checker1"),
+        "the roster lists only reachable agents: {}",
+        research[2].1
+    );
     let writer_saw = results(&h.last_of("Writer1"));
     assert!(writer_saw[0].1.contains("notes for you"), "{writer_saw:?}");
     // The Helper got its work through the one-child default.
@@ -434,11 +450,16 @@ fn a_teams_agents_hand_work_only_to_their_children_with_their_grants_and_talk_on
         .iter()
         .rev()
         .find_map(|event| match event {
-            Event::Subagents(list) => Some(list.iter().map(|agent| (agent.id.to_string(), agent.node.as_deref().map(str::to_owned))).collect()),
+            Event::Subagents(list) => {
+                Some(list.iter().map(|agent| (agent.id.to_string(), agent.node.as_deref().map(str::to_owned))).collect())
+            }
             _ => None,
         })
         .unwrap();
-    assert!(nodes.contains(&("Researcher1".into(), Some("res".into()))) && nodes.contains(&("Helper1".into(), Some("hlp".into()))), "{nodes:?}");
+    assert!(
+        nodes.contains(&("Researcher1".into(), Some("res".into()))) && nodes.contains(&("Helper1".into(), Some("hlp".into()))),
+        "{nodes:?}"
+    );
 }
 
 #[test]
@@ -477,7 +498,10 @@ fn a_resumed_chat_runs_the_flow_it_ran_even_after_the_flow_changed() {
     store.save(&mut edited).unwrap();
     let mut h = Harness::start(dir.clone(), None, Some(session), |_| say("again"));
     let loaded = h.until("the flow", |event| matches!(event, Event::Flow(FlowEvent::Loaded { .. })));
-    assert!(matches!(&loaded, Event::Flow(FlowEvent::Loaded { name, chosen_by: dove_agent_model::ChosenBy::Chat, .. }) if name == "Team"), "{loaded:?}");
+    assert!(
+        matches!(&loaded, Event::Flow(FlowEvent::Loaded { name, chosen_by: dove_agent_model::ChosenBy::Chat, .. }) if name == "Team"),
+        "{loaded:?}"
+    );
 }
 
 /// Orchestrator → Worker (copies `copies`, `budget_per_task`) and Helper
@@ -488,10 +512,8 @@ fn budget_flow(dir: &Path, budget: Option<f64>, budget_per_task: Option<f64>, co
         agent("wrk", "agent", "Worker", "Does the work.", &[], copies, budget_per_task),
         agent("hlp", "agent", "Helper", "Helps.", &[], 2, None),
     ];
-    let wires = vec![
-        wire("w1", "handsWorkTo", ("lead", "hands"), ("wrk", "task")),
-        wire("w2", "handsWorkTo", ("lead", "hands"), ("hlp", "task")),
-    ];
+    let wires =
+        vec![wire("w1", "handsWorkTo", ("lead", "hands"), ("wrk", "task")), wire("w2", "handsWorkTo", ("lead", "hands"), ("hlp", "task"))];
     flow_file(dir, "Budget", nodes, wires, json!({ "budget": budget, "maxAgents": max_agents, "maxDepth": 2 }))
 }
 
@@ -515,7 +537,8 @@ impl Harness {
         let Event::ApprovalRequested(approval) = self.until("a question", |event| matches!(event, Event::ApprovalRequested(_))) else {
             unreachable!()
         };
-        let option = approval.options.iter().find(|option| option.label == answer).unwrap_or_else(|| panic!("no `{answer}` in {approval:?}"));
+        let option =
+            approval.options.iter().find(|option| option.label == answer).unwrap_or_else(|| panic!("no `{answer}` in {approval:?}"));
         self.send(Command::Respond { approval: approval.id.clone(), option: option.id.clone() });
         approval
     }
@@ -565,7 +588,9 @@ fn a_spent_run_budget_warns_pauses_every_agent_and_goes_on_when_the_user_raises_
     h.prompt("go");
     // "Raise the flow's limit" to $5.25 (the UI saved it to the flow).
     let raise = |h: &mut Harness, to: &str| {
-        let Event::ApprovalRequested(question) = h.until("a question", |event| matches!(event, Event::ApprovalRequested(_))) else { unreachable!() };
+        let Event::ApprovalRequested(question) = h.until("a question", |event| matches!(event, Event::ApprovalRequested(_))) else {
+            unreachable!()
+        };
         h.send(Command::Respond { approval: question.id.clone(), option: dove_agent_model::ask_reply(&["flow-budget-raise"], Some(to)) });
         question
     };
@@ -637,7 +662,11 @@ fn a_copy_over_its_task_budget_asks_and_a_raise_covers_its_siblings_while_gates_
         }
     }
     assert!(most.0 <= 1 && most.1 <= 2, "at most one Worker and two agents at once: {most:?}");
-    let queued = h.seen.iter().filter(|event| matches!(event, Event::Flow(FlowEvent::Copy { state: dove_agent_model::NodeState::Queued, .. }))).count();
+    let queued = h
+        .seen
+        .iter()
+        .filter(|event| matches!(event, Event::Flow(FlowEvent::Copy { state: dove_agent_model::NodeState::Queued, .. })))
+        .count();
     assert_eq!(queued, 4, "every copy is listed as queued first");
 }
 
@@ -650,7 +679,9 @@ fn many_agents_near_the_limit_overshoot_it_by_at_most_one_request() {
     let mut h = Harness::start(dir.clone(), Some(FlowChoice::File(path)), None, workers(Json::Array(items), 3));
     h.until_idle();
     h.prompt("go");
-    let Event::ApprovalRequested(question) = h.until("the pause", |event| matches!(event, Event::ApprovalRequested(_))) else { unreachable!() };
+    let Event::ApprovalRequested(question) = h.until("the pause", |event| matches!(event, Event::ApprovalRequested(_))) else {
+        unreachable!()
+    };
     let asked_at = h.request_count();
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(h.request_count(), asked_at, "nobody asks the model while the run is paused");
@@ -678,12 +709,12 @@ fn nested(ctx: &Context) -> (Vec<Content>, StopReason) {
     match me(ctx).as_str() {
         "Flock" if done.is_empty() => {
             tool("task", json!({ "context": "", "tasks": [{ "agent": "researcher", "task": "dig", "name": "Mid" }] }))
-        },
+        }
         "Sub" if back => tool("yield", json!({ "result": "Sub went on" })),
         "Mid" if back && read("Sub went on") => tool("yield", json!({ "result": "Mid went on, with Sub's part" })),
         "Mid" if !done.iter().any(|(tool, _, _)| tool == "task") => {
             tool("task", json!({ "context": "", "tasks": [{ "task": "dig deeper", "name": "Sub" }] }))
-        },
+        }
         "Mid" | "Sub" => tool("inbox", json!({ "wait_seconds": 60 })),
         _ => say("ok"),
     }
@@ -766,7 +797,8 @@ fn a_resumed_run_counts_the_agents_that_ended_before_the_relaunch() {
     let script = |ctx: &Context| -> (Vec<Content>, StopReason) {
         let back = user_texts(ctx).iter().any(|user| user.starts_with("dove closed while you were working"));
         let done = results(ctx);
-        let read = |words: &str| user_texts(ctx).iter().any(|user| user.contains(words)) || done.iter().any(|(_, text, _)| text.contains(words));
+        let read =
+            |words: &str| user_texts(ctx).iter().any(|user| user.contains(words)) || done.iter().any(|(_, text, _)| text.contains(words));
         let ran = |name: &str| done.iter().filter(|(tool, _, _)| tool == name).count();
         match me(ctx).as_str() {
             "W1" | "W2" => tool("yield", json!({ "result": "built my part" })),
@@ -777,13 +809,18 @@ fn a_resumed_run_counts_the_agents_that_ended_before_the_relaunch() {
             "Flock" if ran("write") == 0 => {
                 let files: Vec<Json> = (0..9).map(|n| json!({ "path": format!("part{n}.c"), "content": "x = 1;\n".repeat(61) })).collect();
                 tool("write", json!({ "files": files }))
-            },
-            "Flock" if ran("task") == 0 => tool("task", json!({ "context": "", "tasks": [
+            }
+            "Flock" if ran("task") == 0 => tool(
+                "task",
+                json!({ "context": "", "tasks": [
                 { "agent": "worker", "task": "a", "name": "W1", "blocking": true },
                 { "agent": "worker", "task": "b", "name": "W2", "blocking": true },
                 { "agent": "reviewer", "task": "review it", "name": "Rev", "blocking": true },
-            ] })),
-            "Flock" if ran("task") == 1 => tool("task", json!({ "context": "", "tasks": [{ "agent": "runner", "task": "look", "name": "Hang" }] })),
+            ] }),
+            ),
+            "Flock" if ran("task") == 1 => {
+                tool("task", json!({ "context": "", "tasks": [{ "agent": "runner", "task": "look", "name": "Hang" }] }))
+            }
             "Flock" if read("Hang went on") => say("all done"),
             _ => say("waiting"),
         }
@@ -803,25 +840,38 @@ fn a_resumed_run_counts_the_agents_that_ended_before_the_relaunch() {
     second.until("the reopened session", |event| matches!(event, Event::Status(status) if *status != Status::Starting));
     second.send(Command::Resume);
     second.until("the run's end", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
-    let flow: Vec<FlowEvent> = second.seen.iter().filter_map(|event| match event {
-        Event::Flow(event) => Some(event.clone()),
-        _ => None,
-    }).collect();
-    let worker: Vec<(dove_agent_model::NodeState, Option<String>)> = flow.iter().filter_map(|event| match event {
-        FlowEvent::Node { node, state, detail, .. } if &**node == "worker" => Some((state.clone(), detail.clone())),
-        _ => None,
-    }).collect();
+    let flow: Vec<FlowEvent> = second
+        .seen
+        .iter()
+        .filter_map(|event| match event {
+            Event::Flow(event) => Some(event.clone()),
+            _ => None,
+        })
+        .collect();
+    let worker: Vec<(dove_agent_model::NodeState, Option<String>)> = flow
+        .iter()
+        .filter_map(|event| match event {
+            FlowEvent::Node { node, state, detail, .. } if &**node == "worker" => Some((state.clone(), detail.clone())),
+            _ => None,
+        })
+        .collect();
     assert_eq!(worker.last().map(|(state, _)| state), Some(&dove_agent_model::NodeState::Done), "{worker:?}");
-    let mut copies: Vec<&str> = flow.iter().filter_map(|event| match event {
-        FlowEvent::Copy { node, agent, state: dove_agent_model::NodeState::Done, .. } if &**node == "worker" => Some(&**agent),
-        _ => None,
-    }).collect();
+    let mut copies: Vec<&str> = flow
+        .iter()
+        .filter_map(|event| match event {
+            FlowEvent::Copy { node, agent, state: dove_agent_model::NodeState::Done, .. } if &**node == "worker" => Some(&**agent),
+            _ => None,
+        })
+        .collect();
     // They handed in at once: in either order.
     copies.sort_unstable();
     assert_eq!(copies, ["W1", "W2"], "both workers of the run count");
-    let reviewer_skipped = flow.iter().any(|event| matches!(event, FlowEvent::Node { node, state: dove_agent_model::NodeState::Skipped, .. } if &**node == "reviewer"));
+    let reviewer_skipped = flow
+        .iter()
+        .any(|event| matches!(event, FlowEvent::Node { node, state: dove_agent_model::NodeState::Skipped, .. } if &**node == "reviewer"));
     assert!(!reviewer_skipped, "the reviewer ran before the relaunch");
-    let reviews: Vec<String> = second.provider.requests.lock().unwrap().iter().map(me).filter(|name| !["Flock", "Hang", ""].contains(&name.as_str())).collect();
+    let reviews: Vec<String> =
+        second.provider.requests.lock().unwrap().iter().map(me).filter(|name| !["Flock", "Hang", ""].contains(&name.as_str())).collect();
     assert!(reviews.is_empty(), "nothing else started after the relaunch, no second review: {reviews:?}");
 }
 
@@ -839,7 +889,8 @@ fn a_run_resumed_twice_measures_its_change_from_where_it_first_began() {
     let script = |ctx: &Context| -> (Vec<Content>, StopReason) {
         let backs = user_texts(ctx).iter().filter(|user| user.starts_with("dove closed while you were working")).count();
         let done = results(ctx);
-        let read = |words: &str| user_texts(ctx).iter().any(|user| user.contains(words)) || done.iter().any(|(_, text, _)| text.contains(words));
+        let read =
+            |words: &str| user_texts(ctx).iter().any(|user| user.contains(words)) || done.iter().any(|(_, text, _)| text.contains(words));
         let ran = |name: &str| done.iter().filter(|(tool, _, _)| tool == name).count();
         match me(ctx).as_str() {
             "Hang" if backs >= 2 => tool("yield", json!({ "result": "Hang went on" })),
@@ -847,8 +898,10 @@ fn a_run_resumed_twice_measures_its_change_from_where_it_first_began() {
             "Flock" if ran("write") == 0 => {
                 let files: Vec<Json> = (0..5).map(|n| json!({ "path": format!("part{n}.c"), "content": "x = 1;\n".repeat(10) })).collect();
                 tool("write", json!({ "files": files }))
-            },
-            "Flock" if ran("task") == 0 => tool("task", json!({ "context": "", "tasks": [{ "agent": "runner", "task": "look", "name": "Hang" }] })),
+            }
+            "Flock" if ran("task") == 0 => {
+                tool("task", json!({ "context": "", "tasks": [{ "agent": "runner", "task": "look", "name": "Hang" }] }))
+            }
             "Flock" if read("Hang went on") && ran("write") == 1 => tool("write", json!({ "path": "after.c", "content": "y = 2;\n" })),
             "Flock" if read("Hang went on") => say("all done"),
             _ => say("waiting"),
@@ -878,19 +931,28 @@ fn a_run_resumed_twice_measures_its_change_from_where_it_first_began() {
     let mut third = Harness::start(dir, None, Some(session), script);
     third.until("the reopened session", |event| matches!(event, Event::Status(status) if *status != Status::Starting));
     third.send(Command::Resume);
-    let Event::Flow(FlowEvent::RunFinished { files, .. }) = third.until("the run's end", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. }))) else {
+    let Event::Flow(FlowEvent::RunFinished { files, .. }) =
+        third.until("the run's end", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })))
+    else {
         unreachable!()
     };
     assert_eq!(files, Some(6), "five before the relaunches and one after: {:#?}", third.seen);
-    let said: Vec<String> = third.seen.iter().filter_map(|event| match event {
-        Event::ItemAdded(dove_agent_model::Item::Notice { text, .. }) if text.starts_with("Not reviewed") => Some(text.clone()),
-        _ => None,
-    }).collect();
+    let said: Vec<String> = third
+        .seen
+        .iter()
+        .filter_map(|event| match event {
+            Event::ItemAdded(dove_agent_model::Item::Notice { text, .. }) if text.starts_with("Not reviewed") => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
     // The first lead turn's note comes back with the chat; the run's end
     // says its whole change.
     assert_eq!(
         said,
-        ["Not reviewed: 5 files, 50 lines is below the team's review bar.", "Not reviewed: 6 files, 51 lines is below the team's review bar."]
+        [
+            "Not reviewed: 5 files, 50 lines is below the team's review bar.",
+            "Not reviewed: 6 files, 51 lines is below the team's review bar."
+        ]
     );
 }
 
@@ -907,12 +969,16 @@ fn the_review_notes_come_back_when_the_chat_is_reopened() {
         let last = user_texts(ctx).pop().unwrap_or_default();
         let writes = results(ctx).iter().filter(|(tool, _, _)| tool == "write").count();
         match me(ctx).as_str() {
-            name if name.starts_with("Reviewer") => tool("yield", json!({ "result": { "verdict": "approve", "summary": "fine", "issues": [] } })),
-            "Flock" if last.contains("small") && writes == 0 => tool("write", json!({ "path": "small.c", "content": "x = 1;\n".repeat(10) })),
+            name if name.starts_with("Reviewer") => {
+                tool("yield", json!({ "result": { "verdict": "approve", "summary": "fine", "issues": [] } }))
+            }
+            "Flock" if last.contains("small") && writes == 0 => {
+                tool("write", json!({ "path": "small.c", "content": "x = 1;\n".repeat(10) }))
+            }
             "Flock" if last.contains("big") && writes == 1 => {
                 let files: Vec<Json> = (0..9).map(|n| json!({ "path": format!("part{n}.c"), "content": "x = 1;\n".repeat(61) })).collect();
                 tool("write", json!({ "files": files }))
-            },
+            }
             _ => say("done"),
         }
     };
@@ -929,7 +995,10 @@ fn the_review_notes_come_back_when_the_chat_is_reopened() {
     first.prompt("A small change.");
     first.until("the small change", |event| matches!(event, Event::Status(Status::Done)));
     first.prompt("A big change.");
-    first.until("the review", |event| matches!(event, Event::ItemAdded(dove_agent_model::Item::Notice { text, .. }) if text.starts_with("The lead changed")));
+    first.until(
+        "the review",
+        |event| matches!(event, Event::ItemAdded(dove_agent_model::Item::Notice { text, .. }) if text.starts_with("The lead changed")),
+    );
     first.until("the lead read it", |event| matches!(event, Event::Status(Status::Done)));
     let live = notes(&first.seen);
     assert_eq!(
@@ -1045,7 +1114,7 @@ fn after_a_command(ctx: &Context) -> (Vec<Content>, StopReason) {
     match me(ctx).as_str() {
         "Flock" if results(ctx).is_empty() => {
             tool("task", json!({ "context": "", "tasks": [{ "agent": "worker", "task": "dig", "name": "W" }] }))
-        },
+        }
         "W" if back => tool("yield", json!({ "result": "W went on" })),
         "W" => tool("inbox", json!({ "wait_seconds": 60 })),
         _ => say("ok"),
@@ -1137,9 +1206,10 @@ fn resuming_runs_nothing_after_the_lead_again() {
     let mut second = Harness::start(dir, None, Some(session), lead_answers);
     assert_eq!(reopened(&mut second), Status::Interrupted);
     second.send(Command::Resume);
-    let status = second.until("the resumed session's status", |event| {
-        matches!(event, Event::Status(status) if !matches!(status, Status::Working | Status::Interrupted))
-    });
+    let status = second.until(
+        "the resumed session's status",
+        |event| matches!(event, Event::Status(status) if !matches!(status, Status::Working | Status::Interrupted)),
+    );
     assert!(matches!(status, Event::Status(Status::Idle)), "the lead's part isn't done again: {status:?}");
     second.until("the run's end", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
     let said = notices(&second).join("\n");
@@ -1157,7 +1227,7 @@ fn own_copy(notes: PathBuf) -> impl Fn(&Context) -> (Vec<Content>, StopReason) +
         match (me(ctx).as_str(), back, writes) {
             ("Flock", ..) if results(ctx).is_empty() => {
                 tool("task", json!({ "context": "", "tasks": [{ "agent": "worker", "task": "write the notes", "name": "W" }] }))
-            },
+            }
             ("W", false, 0) => tool("write", json!({ "path": notes, "content": "isolated notes\n" })),
             ("W", false, _) => tool("inbox", json!({ "wait_seconds": 60 })),
             ("W", true, 1) => tool("write", json!({ "path": notes.with_file_name("more.txt"), "content": "more notes\n" })),
@@ -1359,11 +1429,11 @@ fn asks_a_finished_agent(ctx: &Context) -> (Vec<Content>, StopReason) {
     match me(ctx).as_str() {
         "Analyst1" if user_texts(ctx).last().is_some_and(|text| text.contains("asks you (question")) => {
             tool("yield", json!({ "result": "sub_1 adds its two arguments" }))
-        },
+        }
         "Analyst1" => tool("yield", json!({ "result": "pseudocode of sub_1" })),
         "Reverser1" if done.len() < 2 => {
             tool("ask_agent", json!({ "to": "Analyst1", "question": "what does sub_1 do?", "timeout_seconds": 30 }))
-        },
+        }
         "Reverser1" => tool("yield", json!({ "result": "rewritten" })),
         "Flock" => {
             let question = user_texts(ctx).last().and_then(|text| {
@@ -1373,11 +1443,11 @@ fn asks_a_finished_agent(ctx: &Context) -> (Vec<Content>, StopReason) {
             match question {
                 Some(id) if !done.iter().any(|(tool, ..)| tool == "answer") => {
                     tool("answer", json!({ "question_id": id, "text": "sub_1 adds its two arguments" }))
-                },
+                }
                 Some(_) => say("answered"),
                 None => say("pseudocode of sub_1"),
             }
-        },
+        }
         _ => say("ok"),
     }
 }
@@ -1437,7 +1507,10 @@ fn asking_an_agent_that_finished_resumes_it_for_the_answer_only() {
     let analyst = h.requests_of("Analyst1");
     assert_eq!(analyst.len(), 2, "it ran once and came back once, to answer");
     let (first, back) = (&analyst[0], &analyst[1]);
-    assert!(user_texts(back).contains(&user_texts(first)[0]) && results(back).iter().any(|(tool, _, _)| tool == "yield"), "it went on from its own transcript");
+    assert!(
+        user_texts(back).contains(&user_texts(first)[0]) && results(back).iter().any(|(tool, _, _)| tool == "yield"),
+        "it went on from its own transcript"
+    );
     assert!(user_texts(back).last().unwrap().contains("@Reverser1 asks you (question #"), "{:?}", user_texts(back));
 }
 

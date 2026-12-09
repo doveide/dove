@@ -53,10 +53,7 @@ impl ToolOutputPanel {
     /// The output of call `call` of `session`.
     pub fn new(deps: PaneDeps, session: Entity<AgentSession>, call: ItemId, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let subscription = cx.subscribe_in(&session, window, |this, _, event: &AgentSessionEvent, window, cx| {
-            if matches!(
-                event,
-                AgentSessionEvent::ItemChanged(_) | AgentSessionEvent::ItemsAdded(_) | AgentSessionEvent::ItemsRemoved(_)
-            ) {
+            if matches!(event, AgentSessionEvent::ItemChanged(_) | AgentSessionEvent::ItemsAdded(_) | AgentSessionEvent::ItemsRemoved(_)) {
                 this.sync(window, cx);
             }
         });
@@ -162,12 +159,7 @@ impl ToolOutputPanel {
 
 /// A call's tab label: its command's first line, else its title's.
 fn label_of(call: &ToolCall) -> SharedString {
-    let text = call
-        .input
-        .as_ref()
-        .and_then(|input| input.get("command"))
-        .and_then(|command| command.as_str())
-        .unwrap_or(&call.title);
+    let text = call.input.as_ref().and_then(|input| input.get("command")).and_then(|command| command.as_str()).unwrap_or(&call.title);
     let text = text.strip_prefix("$ ").unwrap_or(text);
     let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("Output");
     match line.char_indices().nth(LABEL_CHARS) {
@@ -199,11 +191,7 @@ fn artifact_file(artifacts: &Path, id: &str) -> Option<PathBuf> {
 /// them.
 pub(crate) fn typed_command(command: &str) -> String {
     let command = command.trim_end_matches(['\n', '\r']);
-    if command.contains('\n') {
-        format!("\u{1b}[200~{command}\u{1b}[201~")
-    } else {
-        command.to_owned()
-    }
+    if command.contains('\n') { format!("\u{1b}[200~{command}\u{1b}[201~") } else { command.to_owned() }
 }
 
 impl EventEmitter<PanelEvent> for ToolOutputPanel {}
@@ -224,12 +212,7 @@ impl BasePanel for ToolOutputPanel {
         self.source.is_some()
     }
 
-    fn on_added_to(
-        &mut self,
-        _: WeakEntity<gpui_kit::component::dock::TabGroup>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_added_to(&mut self, _: WeakEntity<gpui_kit::component::dock::TabGroup>, window: &mut Window, cx: &mut Context<Self>) {
         if self.source.is_none() {
             self.remove(window, cx);
         }
@@ -247,10 +230,7 @@ impl Panel for ToolOutputPanel {
 
     /// Colour and weight come from the tab.
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
-            .gap(px(7.))
-            .child(Icon::new(IconName::SquareTerminal).small())
-            .child(div().min_w_0().truncate().child(self.label.clone()))
+        h_flex().gap(px(7.)).child(Icon::new(IconName::SquareTerminal).small()).child(div().min_w_0().truncate().child(self.label.clone()))
     }
 }
 
@@ -262,14 +242,7 @@ impl Render for ToolOutputPanel {
             .track_focus(&self.focus_handle)
             .size_full()
             .pl(px(2.))
-            .child(
-                Editor::new(&self.editor)
-                    .bordered(false)
-                    .readonly(true)
-                    .xsmall()
-                    .line_height(t.editor_line_height)
-                    .h_full(),
-            )
+            .child(Editor::new(&self.editor).bordered(false).readonly(true).xsmall().line_height(t.editor_line_height).h_full())
     }
 }
 

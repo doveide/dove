@@ -35,11 +35,11 @@ use dove_os::process::{ProcessTree, Spawned};
 use serde_json::json;
 
 pub use checks::CheckRuns;
-pub(crate) use env::{keys_removed, session_command};
-pub use env::set_user_env;
-pub use shell::{Shell, ShellKind, shell};
 pub(crate) use checks::outcome as check_outcome;
 pub(crate) use critical::{command_start, shell_script};
+pub use env::set_user_env;
+pub(crate) use env::{keys_removed, session_command};
+pub use shell::{Shell, ShellKind, shell};
 
 use self::{
     render::{FAILED, PASSED, View},
@@ -351,7 +351,7 @@ impl Call {
                 let status = std::fs::read_to_string(file).unwrap_or_default();
                 let _ = std::fs::remove_file(file);
                 checks::footers(names, &status, &captured)
-            },
+            }
             _ => Vec::new(),
         };
         // A test or build run that exited passing, as the whole command,
@@ -363,10 +363,9 @@ impl Call {
             .flatten();
         let summarized = summary.is_some();
         let mut view = match summary {
-            Some(summary) => View {
-                body: format!("Passed. Its summary lines, of {} lines of output:\n{summary}", captured.lines),
-                ..View::default()
-            },
+            Some(summary) => {
+                View { body: format!("Passed. Its summary lines, of {} lines of output:\n{summary}", captured.lines), ..View::default() }
+            }
             None => render::view(&captured, if failed { FAILED } else { PASSED }),
         };
         if summarized || view.needs_artifact() {
@@ -412,7 +411,9 @@ impl Call {
             }
             // A command that succeeded got whatever answer it needed.
             End::Exited(status) => {
-                if !status.success() && let Some(question) = asked(&captured) {
+                if !status.success()
+                    && let Some(question) = asked(&captured)
+                {
                     notices.push(waiting::unanswered_note(&question, true));
                 }
             }
@@ -423,7 +424,9 @@ impl Call {
         {
             notices.push(note);
         }
-        if shell.is_git_bash() && let Some(hint) = path_conversion_hint(&self.line, &view.body) {
+        if shell.is_git_bash()
+            && let Some(hint) = path_conversion_hint(&self.line, &view.body)
+        {
             notices.push(hint);
         }
         if failed && let Some(hint) = module_hint(&self.line, &self.dir, cx.cwd, &view.body) {
@@ -439,11 +442,7 @@ impl Call {
         let mut output = ToolOutput {
             content: vec![util::text(text)],
             is_error: failed,
-            details: ToolDetails {
-                artifact: captured.artifact.clone(),
-                exit: exit_of(&ran.end, kept.is_some()),
-                ..ToolDetails::default()
-            },
+            details: ToolDetails { artifact: captured.artifact.clone(), exit: exit_of(&ran.end, kept.is_some()), ..ToolDetails::default() },
         };
         if let End::Waiting(reason) = &ran.end {
             reason.show(cx, &mut output);
@@ -455,10 +454,7 @@ impl Call {
 /// `bash-<call id>`, with anything but ASCII letters, digits, `-` and `_`
 /// replaced, so it is a valid `artifact://` id.
 fn artifact_id(call_id: &str) -> String {
-    let clean: String = call_id
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .collect();
+    let clean: String = call_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
     format!("bash-{}", if clean.is_empty() { "call" } else { &clean })
 }
 
@@ -677,18 +673,16 @@ fn path_conversion_hint(command: &str, output: &str) -> Option<String> {
 /// changed folder itself.
 fn module_hint(command: &str, dir: &Path, project: &Path, output: &str) -> Option<String> {
     let at = output.find("No module named ")? + "No module named ".len();
-    let name: String = output[at..]
-        .trim_start_matches(['\'', '"'])
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .collect();
+    let name: String =
+        output[at..].trim_start_matches(['\'', '"']).chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
     if name.is_empty() {
         return None;
     }
-    let outside = !dir.starts_with(project) || command.split([';', '&', '|', '(']).any(|part| {
-        let part = part.trim_start();
-        part.starts_with("cd ") || part.starts_with("pushd ")
-    });
+    let outside = !dir.starts_with(project)
+        || command.split([';', '&', '|', '(']).any(|part| {
+            let part = part.trim_start();
+            part.starts_with("cd ") || part.starts_with("pushd ")
+        });
     if !outside {
         return None;
     }
@@ -750,7 +744,13 @@ const DIALOG_STOPPED: &str = " A command that puts up a dialog (a message box, a
 fn description(shell: &Shell, in_session: bool) -> String {
     let kept = if in_session { KEPT } else { "" };
     let stopped = if in_session && cfg!(unix) { STOPPED } else { "" };
-    let dialog = if !waiting::watches_windows() { "" } else if in_session { DIALOG_KEPT } else { DIALOG_STOPPED };
+    let dialog = if !waiting::watches_windows() {
+        ""
+    } else if in_session {
+        DIALOG_KEPT
+    } else {
+        DIALOG_STOPPED
+    };
     let mut text = format!(
         "Run a command line in a shell and get back what it printed (stdout and stderr together, in order) and how it exited.\n\
          \n\

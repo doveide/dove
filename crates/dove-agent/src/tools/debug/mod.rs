@@ -70,8 +70,23 @@ source around the line and the locals. Then `stack`, `threads`, `vars` (a frame'
 value), `eval` (`expr` in `frame`). `output` reads the program's output, `stop` ends it.";
 
 const OPS: &[&str] = &[
-    "start", "break", "clear", "breakpoints", "exceptions", "continue", "pause", "step_over", "step_in", "step_out", "wait",
-    "threads", "stack", "vars", "eval", "output", "stop",
+    "start",
+    "break",
+    "clear",
+    "breakpoints",
+    "exceptions",
+    "continue",
+    "pause",
+    "step_over",
+    "step_in",
+    "step_out",
+    "wait",
+    "threads",
+    "stack",
+    "vars",
+    "eval",
+    "output",
+    "stop",
 ];
 
 /// The `debug` tool over `backend`; `in_dove` when it is the Debug
@@ -352,10 +367,9 @@ impl DebugTool {
                 let state = if matches!(snapshot.state, State::Starting(_)) { DebugState::Starting } else { DebugState::Running };
                 let card = self.tracker().card(state, &format!("Still {what}"));
                 self.tracker().last = Some(card);
-                let waited = if cx.abort.is_aborted() { "Interrupted".to_owned() } else { format!("After {}s", timeout.as_secs_f64().round()) };
-                return Ok(format!(
-                    "{waited} the program is still {what}: `wait` again, `pause` it, or set a breakpoint.\n{output}"
-                ));
+                let waited =
+                    if cx.abort.is_aborted() { "Interrupted".to_owned() } else { format!("After {}s", timeout.as_secs_f64().round()) };
+                return Ok(format!("{waited} the program is still {what}: `wait` again, `pause` it, or set a breakpoint.\n{output}"));
             }
             self.backend.wait((deadline - now).min(Duration::from_millis(200)));
         }
@@ -432,10 +446,7 @@ impl DebugTool {
         if let State::Paused { thread: Some(thread), .. } = &snapshot.state {
             return Ok(*thread);
         }
-        block(session.threads())?
-            .first()
-            .map(|thread| thread.id)
-            .ok_or_else(|| "The program has no threads.".to_owned())
+        block(session.threads())?.first().map(|thread| thread.id).ok_or_else(|| "The program has no threads.".to_owned())
     }
 
     /// The frame an op is about: `frame` (an index), else the one the stop
@@ -450,10 +461,7 @@ impl DebugTool {
             Some(ix) => usize::try_from(ix).map_err(|_| "frame is an index, 0 for the top frame.".to_owned())?,
             None => format::focus_frame(&frames, reason),
         };
-        let frame = frames
-            .get(ix)
-            .cloned()
-            .ok_or_else(|| format!("Thread {thread} has {} frames: frame {ix} isn't one.", frames.len()))?;
+        let frame = frames.get(ix).cloned().ok_or_else(|| format!("Thread {thread} has {} frames: frame {ix} isn't one.", frames.len()))?;
         Ok((thread, ix, frame))
     }
 
@@ -631,10 +639,8 @@ impl DebugTool {
         let known = self.backend.exception_filters();
         if let Some(filters) = strings_arg(args, "filters") {
             if !known.is_empty() {
-                let unknown: Vec<&String> = filters
-                    .iter()
-                    .filter(|filter| !known.iter().any(|(known, _)| &known.filter == *filter))
-                    .collect();
+                let unknown: Vec<&String> =
+                    filters.iter().filter(|filter| !known.iter().any(|(known, _)| &known.filter == *filter)).collect();
                 if !unknown.is_empty() {
                     let names: Vec<&str> = known.iter().map(|(filter, _)| filter.filter.as_str()).collect();
                     return Err(format!(

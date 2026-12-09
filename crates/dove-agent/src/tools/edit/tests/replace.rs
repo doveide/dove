@@ -9,7 +9,8 @@ use crate::tools::testing::Harness;
 fn an_exact_match_is_replaced() {
     let h = Harness::new();
     h.write_file("app.py", "def load(path):\n    retries = 3\n    return open(path)\n");
-    let out = edit(&h, json!({ "kind": "replace", "path": "app.py", "edits": [{ "old": "    retries = 3\n", "new": "    retries = 5\n" }] }));
+    let out =
+        edit(&h, json!({ "kind": "replace", "path": "app.py", "edits": [{ "old": "    retries = 3\n", "new": "    retries = 5\n" }] }));
     assert!(!out.is_error, "{}", text(&h, &out));
     assert_eq!(h.read_file("app.py"), "def load(path):\n    retries = 5\n    return open(path)\n");
 }
@@ -19,10 +20,7 @@ fn indentation_differences_are_forgiven_and_new_is_reindented() {
     let h = Harness::new();
     h.write_file("app.py", "class A:\n    def load(self):\n        x = 1\n        return x\n");
     // A weaker model drops the indentation of what it copies.
-    let out = edit(
-        &h,
-        json!({ "path": "app.py", "edits": [{ "old": "x = 1\nreturn x", "new": "x = 2\nif x:\n    return x" }] }),
-    );
+    let out = edit(&h, json!({ "path": "app.py", "edits": [{ "old": "x = 1\nreturn x", "new": "x = 2\nif x:\n    return x" }] }));
     assert!(!out.is_error, "{}", text(&h, &out));
     assert_eq!(h.read_file("app.py"), "class A:\n    def load(self):\n        x = 2\n        if x:\n            return x\n");
     assert!(text(&h, &out).contains("re-indented"), "{}", text(&h, &out));
@@ -89,9 +87,13 @@ fn several_pairs_land_together_or_not_at_all() {
     assert_eq!(kind(&out), "no_match");
     let body = text(&h, &out);
     assert!(body.starts_with("edits[0]: `old` is not in a.py.") && body.contains("\n\nedits[1]: `old` appears 2 times"), "{body}");
-    let out = edit(&h, json!({ "path": "a.py", "edits": [{ "old": "import re\n", "new": "import os\n" }, { "old": "def f", "new": "def h" }] }));
+    let out =
+        edit(&h, json!({ "path": "a.py", "edits": [{ "old": "import re\n", "new": "import os\n" }, { "old": "def f", "new": "def h" }] }));
     assert!(!out.is_error, "{}", text(&h, &out));
-    assert_eq!(h.read_file("a.py"), "import os\nfrom dataclasses import replace\n\nfrom .errors import X\nLIMIT_TEXT = 1\n\ndef h():\n    return LIMIT_TEXT\n");
+    assert_eq!(
+        h.read_file("a.py"),
+        "import os\nfrom dataclasses import replace\n\nfrom .errors import X\nLIMIT_TEXT = 1\n\ndef h():\n    return LIMIT_TEXT\n"
+    );
 }
 
 #[test]

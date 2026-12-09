@@ -15,10 +15,7 @@ pub fn ring(size: f32, stroke: f32, used: f32, color: Hsla, t: &Tokens) -> Div {
     let arcs = canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
-            let center = point(
-                bounds.origin.x + bounds.size.width / 2.,
-                bounds.origin.y + bounds.size.height / 2.,
-            );
+            let center = point(bounds.origin.x + bounds.size.width / 2., bounds.origin.y + bounds.size.height / 2.);
             paint_arc(window, center, radius, stroke, 0., 1., track, false);
             if used > 0. {
                 paint_arc(window, center, radius, stroke, 0., used.min(1.), color, false);
@@ -39,16 +36,7 @@ fn on_circle(center: Point<Pixels>, radius: f32, turn: f32) -> Point<Pixels> {
 /// Stroke `sweep` of the circle (0..=1) starting at `start`, with round
 /// caps when `caps`.
 #[allow(clippy::too_many_arguments)] // The arc's geometry and look, each needed.
-fn paint_arc(
-    window: &mut Window,
-    center: Point<Pixels>,
-    radius: f32,
-    stroke: f32,
-    start: f32,
-    sweep: f32,
-    color: Hsla,
-    caps: bool,
-) {
+fn paint_arc(window: &mut Window, center: Point<Pixels>, radius: f32, stroke: f32, start: f32, sweep: f32, color: Hsla, caps: bool) {
     let radii = point(px(radius), px(radius));
     let mut path = PathBuilder::stroke(px(stroke));
     path.move_to(on_circle(center, radius, start));

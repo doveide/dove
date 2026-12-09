@@ -8,9 +8,9 @@
 
 use std::{collections::HashSet, sync::Arc};
 
-use dove_agent_model::{Approval, ApprovalKind, ApprovalOption, parse_ask_reply};
 #[cfg(doc)]
 use dove_agent_model::ask_reply;
+use dove_agent_model::{Approval, ApprovalKind, ApprovalOption, parse_ask_reply};
 use dove_llm::{Json, ToolSpec};
 use serde_json::json;
 
@@ -131,10 +131,8 @@ impl AskQuestion {
     /// an unknown option, several where one is asked for, nothing at all).
     pub fn answer(&self, reply: &str) -> Option<AskAnswer> {
         let (ids, typed) = parse_ask_reply(reply);
-        let mut picked = ids
-            .iter()
-            .map(|id| id.parse::<usize>().ok().filter(|&at| at < self.options.len()))
-            .collect::<Option<Vec<usize>>>()?;
+        let mut picked =
+            ids.iter().map(|id| id.parse::<usize>().ok().filter(|&at| at < self.options.len())).collect::<Option<Vec<usize>>>()?;
         picked.sort_unstable();
         picked.dedup();
         let given = picked.len() + usize::from(typed.is_some());
@@ -187,7 +185,11 @@ fn parse_question(at: usize, question: &Json) -> Result<AskQuestion, String> {
     let text = field("text").ok_or(format!("questions[{at}] (`{id}`) needs its `text`."))?;
     let options = match question.get("options") {
         None | Some(Json::Null) => Vec::new(),
-        Some(Json::Array(options)) => options.iter().enumerate().map(|(n, option)| parse_option(n, option)).collect::<Result<_, _>>()
+        Some(Json::Array(options)) => options
+            .iter()
+            .enumerate()
+            .map(|(n, option)| parse_option(n, option))
+            .collect::<Result<_, _>>()
             .map_err(|error| format!("questions[{at}] (`{id}`): {error}"))?,
         Some(_) => return Err(format!("questions[{at}] (`{id}`): `options` must be a list.")),
     };
@@ -198,7 +200,9 @@ fn parse_question(at: usize, question: &Json) -> Result<AskQuestion, String> {
     let multiple = util::bool_arg(question, "multiple").unwrap_or(false);
     let other = util::bool_arg(question, "other").unwrap_or(true);
     if options.is_empty() && !other {
-        return Err(format!("questions[{at}] (`{id}`) has no options and no room for a written answer: add `options` or leave `other` on."));
+        return Err(format!(
+            "questions[{at}] (`{id}`) has no options and no room for a written answer: add `options` or leave `other` on."
+        ));
     }
     if options.is_empty() && multiple {
         return Err(format!("questions[{at}] (`{id}`): `multiple` needs `options`."));
@@ -292,7 +296,7 @@ impl Tool for AskTool {
             Ok(questions) => {
                 let ids: Vec<String> = questions.iter().map(|question| question.id.clone()).collect();
                 util::ok(render_answers(&ids, cx.ui.ask(questions).as_deref()))
-            },
+            }
             Err(message) => util::err(message),
         }
     }
@@ -318,12 +322,13 @@ mod tests {
     #[test]
     fn questions_parse_with_their_defaults() {
         let q = question(json!({ "id": "db", "text": "Which?", "options": [{ "label": "SQLite", "detail": "one file" }, "Redis"] }));
-        assert_eq!(q.options, [
-            AskOption { label: "SQLite".into(), detail: Some("one file".into()) },
-            AskOption { label: "Redis".into(), detail: None },
-        ]);
+        assert_eq!(
+            q.options,
+            [AskOption { label: "SQLite".into(), detail: Some("one file".into()) }, AskOption { label: "Redis".into(), detail: None },]
+        );
         assert!(!q.multiple && q.other && q.recommended.is_none(), "{q:?}");
-        let q = question(json!({ "id": "db", "text": "Which?", "options": ["a", "b"], "recommended": "b", "multiple": true, "other": false }));
+        let q =
+            question(json!({ "id": "db", "text": "Which?", "options": ["a", "b"], "recommended": "b", "multiple": true, "other": false }));
         assert!(q.multiple && !q.other && q.recommended == Some(1), "{q:?}");
         let free = question(json!({ "id": "name", "text": "What should it be called?" }));
         assert!(free.options.is_empty() && free.other);
@@ -353,12 +358,15 @@ mod tests {
         assert_eq!(dialog.title, "Which store?");
         assert_eq!(dialog.detail.as_deref(), Some("Nothing is stored yet.\nRedis: a server\nSQLite: one file"));
         let options: Vec<(&str, &str, ApprovalKind)> = dialog.options.iter().map(|o| (&*o.id, o.label.as_str(), o.kind)).collect();
-        assert_eq!(options, [
-            ("1", "Redis (recommended)", ApprovalKind::Choice),
-            ("0", "SQLite", ApprovalKind::Choice),
-            (TYPED_OPTION, "Other…", ApprovalKind::Typed),
-            (DISMISS_OPTION, "Dismiss", ApprovalKind::RejectOnce),
-        ]);
+        assert_eq!(
+            options,
+            [
+                ("1", "Redis (recommended)", ApprovalKind::Choice),
+                ("0", "SQLite", ApprovalKind::Choice),
+                (TYPED_OPTION, "Other…", ApprovalKind::Typed),
+                (DISMISS_OPTION, "Dismiss", ApprovalKind::RejectOnce),
+            ]
+        );
         let several = question(json!({ "id": "f", "text": "Which?", "options": ["a", "b"], "multiple": true, "other": false }));
         let kinds: Vec<ApprovalKind> = several.approval("x".into()).options.iter().map(|o| o.kind).collect();
         assert_eq!(kinds, [ApprovalKind::Pick, ApprovalKind::Pick, ApprovalKind::RejectOnce]);

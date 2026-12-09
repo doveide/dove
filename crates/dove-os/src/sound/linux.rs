@@ -15,11 +15,15 @@ const FILE: &str = "/usr/share/sounds/freedesktop/stereo/message-new-instant.oga
 
 pub fn notice() -> Result<()> {
     match play(Command::new("canberra-gtk-play").args(["-i", EVENT])) {
-        Err(Error::Io(error)) if error.kind() == ErrorKind::NotFound && Path::new(FILE).exists() => match play(Command::new("paplay").arg(FILE)) {
-            Err(Error::Io(error)) if error.kind() == ErrorKind::NotFound => Err(Error::Unsupported("canberra-gtk-play or paplay")),
-            played => played,
-        },
-        Err(Error::Io(error)) if error.kind() == ErrorKind::NotFound => Err(Error::Unsupported("canberra-gtk-play or the freedesktop sound theme")),
+        Err(Error::Io(error)) if error.kind() == ErrorKind::NotFound && Path::new(FILE).exists() => {
+            match play(Command::new("paplay").arg(FILE)) {
+                Err(Error::Io(error)) if error.kind() == ErrorKind::NotFound => Err(Error::Unsupported("canberra-gtk-play or paplay")),
+                played => played,
+            }
+        }
+        Err(Error::Io(error)) if error.kind() == ErrorKind::NotFound => {
+            Err(Error::Unsupported("canberra-gtk-play or the freedesktop sound theme"))
+        }
         played => played,
     }
 }

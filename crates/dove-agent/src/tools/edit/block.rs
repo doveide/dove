@@ -57,25 +57,31 @@ pub fn find(path: &Path, text: &str, lines: &[&str], symbol: &str, line: Option<
     let Some((name, qualifiers)) = parts.split_last() else { return Lookup::None(Vec::new()) };
     let mut found: Vec<Block> = all
         .iter()
-        .filter(|block| block.name == *name && block.path.len() >= qualifiers.len() && block.path[block.path.len() - qualifiers.len()..] == *qualifiers)
+        .filter(|block| {
+            block.name == *name && block.path.len() >= qualifiers.len() && block.path[block.path.len() - qualifiers.len()..] == *qualifiers
+        })
         .cloned()
         .collect();
     if found.len() > 1
         && let Some(line) = line
     {
         let exact: Vec<Block> = found.iter().filter(|block| block.first == line || block.docs == line).cloned().collect();
-        found = if exact.is_empty() { found.into_iter().filter(|block| (block.docs..=block.last).contains(&line)).collect() } else { exact };
+        found =
+            if exact.is_empty() { found.into_iter().filter(|block| (block.docs..=block.last).contains(&line)).collect() } else { exact };
         // The innermost of nested blocks that hold the line.
         found.sort_by_key(|block| block.last - block.first);
         found.truncate(1);
     }
     match found.len() {
         0 => {
-            let mut names: Vec<String> = all.iter().map(|block| {
-                let mut path = block.path.clone();
-                path.push(block.name.clone());
-                path.join("::")
-            }).collect();
+            let mut names: Vec<String> = all
+                .iter()
+                .map(|block| {
+                    let mut path = block.path.clone();
+                    path.push(block.name.clone());
+                    path.join("::")
+                })
+                .collect();
             names.dedup();
             Lookup::None(names)
         }

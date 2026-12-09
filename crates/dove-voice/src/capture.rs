@@ -17,11 +17,7 @@ pub(crate) struct Capture {
 
 /// Open the default input device and start recording into `audio`.
 /// Fatal stream errors later on end the session through `control`.
-pub(crate) fn start(
-    audio: Arc<Mutex<Vec<f32>>>,
-    events: Sender<VoiceEvent>,
-    control: Arc<Control>,
-) -> Result<Capture, String> {
+pub(crate) fn start(audio: Arc<Mutex<Vec<f32>>>, events: Sender<VoiceEvent>, control: Arc<Control>) -> Result<Capture, String> {
     let host = cpal::default_host();
     let device = host.default_input_device().ok_or_else(|| NO_MICROPHONE.to_string())?;
     let supported = device.default_input_config().map_err(|e| describe(&e))?;
@@ -111,11 +107,9 @@ const NO_MICROPHONE: &str = "No microphone found. Connect one, or choose a defau
 #[cfg(target_os = "windows")]
 const PERMISSION_DENIED: &str = "Dove isn't allowed to use the microphone. Turn on microphone access for desktop apps in Windows Settings > Privacy & security > Microphone.";
 #[cfg(target_os = "macos")]
-const PERMISSION_DENIED: &str =
-    "Dove isn't allowed to use the microphone. Allow it in System Settings > Privacy & Security > Microphone.";
+const PERMISSION_DENIED: &str = "Dove isn't allowed to use the microphone. Allow it in System Settings > Privacy & Security > Microphone.";
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-const PERMISSION_DENIED: &str =
-    "Dove isn't allowed to use the microphone. Check that your user may access audio devices.";
+const PERMISSION_DENIED: &str = "Dove isn't allowed to use the microphone. Check that your user may access audio devices.";
 
 /// A cpal error as a sentence for the composer.
 fn describe(error: &cpal::Error) -> String {

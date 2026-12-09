@@ -95,17 +95,49 @@ pub fn load(agent_dir: Option<&Path>, root: Option<&Path>, builtin: Flow) -> Loa
     let usage = |id: &FlowId| agent_dir.map_or((0, None), |dir| dove_flow::runs::usage(dir, id, now));
     let mut entries = Vec::new();
     let (runs, average) = usage(&FlowId::new(BUILTIN_ID));
-    entries.push(Entry { at: FlowRef::Builtin, name: DEFAULT_TEAM.into(), flow: Some(Arc::new(builtin)), error: None, conflicted: false, runs, average });
+    entries.push(Entry {
+        at: FlowRef::Builtin,
+        name: DEFAULT_TEAM.into(),
+        flow: Some(Arc::new(builtin)),
+        error: None,
+        conflicted: false,
+        runs,
+        average,
+    });
     if let Some(root) = root {
         for (path, flow) in project::list(root) {
             let stem = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
             let (runs, average) = flow.as_ref().map_or((0, None), |flow| usage(&flow.id));
             entries.push(match flow {
-                Ok(flow) => Entry { at: FlowRef::Project(path), name: flow.name.clone(), flow: Some(Arc::new(flow)), error: None, conflicted: false, runs, average },
+                Ok(flow) => Entry {
+                    at: FlowRef::Project(path),
+                    name: flow.name.clone(),
+                    flow: Some(Arc::new(flow)),
+                    error: None,
+                    conflicted: false,
+                    runs,
+                    average,
+                },
                 Err(error) => match yours_side(root, &path) {
                     // Both sides changed it: show yours, its card opens the merge.
-                    Some(flow) => Entry { at: FlowRef::Project(path), name: flow.name.clone(), flow: Some(Arc::new(flow)), error: None, conflicted: true, runs, average },
-                    None => Entry { at: FlowRef::Project(path), name: stem, flow: None, error: Some(error.to_string()), conflicted: false, runs, average },
+                    Some(flow) => Entry {
+                        at: FlowRef::Project(path),
+                        name: flow.name.clone(),
+                        flow: Some(Arc::new(flow)),
+                        error: None,
+                        conflicted: true,
+                        runs,
+                        average,
+                    },
+                    None => Entry {
+                        at: FlowRef::Project(path),
+                        name: stem,
+                        flow: None,
+                        error: Some(error.to_string()),
+                        conflicted: false,
+                        runs,
+                        average,
+                    },
                 },
             });
         }
@@ -222,7 +254,10 @@ pub fn provider_of(id: &str) -> &str {
 
 /// The agents of a flow (swarms' included).
 pub fn agents(flow: &Flow) -> impl Iterator<Item = &AgentNode> {
-    std::iter::once(&flow.graph).chain(flow.swarms.values().map(|swarm| &swarm.graph)).flat_map(|graph| &graph.nodes).filter_map(|node| node.kind.agent())
+    std::iter::once(&flow.graph)
+        .chain(flow.swarms.values().map(|swarm| &swarm.graph))
+        .flat_map(|graph| &graph.nodes)
+        .filter_map(|node| node.kind.agent())
 }
 
 /// Why `flow` can't run here, as the card's red line says it: "Mistral
@@ -311,7 +346,11 @@ fn is_step(kind: &NodeKind) -> bool {
     !kind.is_trigger()
         && !matches!(
             kind,
-            NodeKind::ReportToYou(_) | NodeKind::Parallel { .. } | NodeKind::WaitForAll { .. } | NodeKind::SwarmInput | NodeKind::SwarmOutput { .. }
+            NodeKind::ReportToYou(_)
+                | NodeKind::Parallel { .. }
+                | NodeKind::WaitForAll { .. }
+                | NodeKind::SwarmInput
+                | NodeKind::SwarmOutput { .. }
         )
 }
 

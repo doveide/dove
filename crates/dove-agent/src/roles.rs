@@ -218,10 +218,10 @@ pub fn save_role(agent_dir: &Path, role: &str, selector: Option<&str>) -> anyhow
         match selector.map(str::trim).filter(|selector| !selector.is_empty()) {
             Some(selector) => {
                 roles.insert(role.to_owned(), Value::String(selector.to_owned()));
-            },
+            }
             None => {
                 roles.remove(role);
-            },
+            }
         }
     })
 }
@@ -339,10 +339,10 @@ pub fn save_config_value(agent_dir: &Path, path: &[&str], value: Option<Value>) 
         match value {
             Some(value) => {
                 at.insert((*last).to_owned(), value);
-            },
+            }
             None => {
                 at.remove(*last);
-            },
+            }
         }
     })
 }
@@ -358,7 +358,7 @@ pub(crate) fn update_config(agent_dir: &Path, change: impl FnOnce(&mut Map<Strin
     let mut root = match fs::read_to_string(&path) {
         Ok(text) if !text.trim().is_empty() => {
             serde_json::from_str::<Value>(&text).with_context(|| format!("{} isn't valid JSON", path.display()))?
-        },
+        }
         Ok(_) => Value::Object(Map::new()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Object(Map::new()),
         Err(error) => return Err(error).with_context(|| format!("can't read {}", path.display())),
@@ -549,7 +549,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dove-defaults-{}-{:?}", std::process::id(), std::thread::current().id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("config.json"), r#"{"roles":{"lead":"x/y"},"approvals":{"tools":{"bash":"ask"}},"compaction":{"reserveTokens":9},"computer":{"other":1}}"#).unwrap();
+        fs::write(
+            dir.join("config.json"),
+            r#"{"roles":{"lead":"x/y"},"approvals":{"tools":{"bash":"ask"}},"compaction":{"reserveTokens":9},"computer":{"other":1}}"#,
+        )
+        .unwrap();
         assert_eq!(
             load_defaults(&dir),
             Defaults {

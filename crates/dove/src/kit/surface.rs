@@ -31,14 +31,7 @@ pub fn popover(t: &Tokens) -> Div {
 /// A text field's shell (the top bar's search, a panel's filter): a faint
 /// fill and stroke, 8px corners. The caller sets its height and children.
 pub fn field(t: &Tokens) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(9.))
-        .rounded(px(8.))
-        .bg(t.veil(0x0d))
-        .border_1()
-        .border_color(t.veil(0x14))
+    div().flex().items_center().gap(px(9.)).rounded(px(8.)).bg(t.veil(0x0d)).border_1().border_color(t.veil(0x14))
 }
 
 /// A section's caps label ("NEEDS YOU · 2", "TESTS"): semibold 10.5px.
@@ -111,12 +104,7 @@ pub fn skeleton(id: impl Into<ElementId>, width: Length, height: f32, t: &Tokens
 /// them lighter (the sidebar's icon blocks are `#ffffff12`, the Outline's
 /// bars `#ffffff0f`).
 pub fn skeleton_veiled(id: impl Into<ElementId>, width: Length, height: f32, alpha: u8, t: &Tokens, cx: &App) -> AnyElement {
-    let bar = div()
-        .flex_none()
-        .w(width)
-        .h(px(height))
-        .rounded(px((height / 2.).min(5.)))
-        .bg(t.veil(alpha));
+    let bar = div().flex_none().w(width).h(px(height)).rounded(px((height / 2.).min(5.))).bg(t.veil(alpha));
     let pulse = motion::duration(PULSE, cx);
     if pulse.is_zero() {
         return bar.into_any_element();

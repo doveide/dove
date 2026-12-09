@@ -103,9 +103,7 @@ impl ReferencesPopover {
             let editor = request.editor.read(cx);
             let rope = editor.text();
             let word = rope.word_range(request.offset).unwrap_or(request.offset..request.offset);
-            let bounds = editor
-                .range_to_bounds(&word)
-                .unwrap_or_else(|| Bounds::new(editor.input_bounds().origin, size(px(0.), px(0.))));
+            let bounds = editor.range_to_bounds(&word).unwrap_or_else(|| Bounds::new(editor.input_bounds().origin, size(px(0.), px(0.))));
             let symbol = rope.slice(word.clone()).to_string();
             (symbol, point(bounds.left() - px(10.), bounds.bottom() + px(4.)))
         };
@@ -168,9 +166,7 @@ impl ReferencesPopover {
         };
         let workspace = self.workspace.clone();
         window.defer(cx, move |window, cx| {
-            let _ = workspace.update(cx, |workspace, cx| {
-                workspace.open_file_at(reference.path, reference.line, reference.col, window, cx)
-            });
+            let _ = workspace.update(cx, |workspace, cx| workspace.open_file_at(reference.path, reference.line, reference.col, window, cx));
         });
         self.dismiss(false, cx);
     }
@@ -204,11 +200,7 @@ impl ReferencesPopover {
 
     fn render_row(&self, ix: usize, reference: &Reference, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let highlighted = self.highlight == ix;
-        let file = reference
-            .path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let file = reference.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         let folder = self.place(reference.path.parent().unwrap_or(Path::new("")));
         h_flex()
             .id(("reference-row", ix))
@@ -226,13 +218,7 @@ impl ReferencesPopover {
                     .w(px(150.))
                     .gap(px(4.))
                     .overflow_hidden()
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(12.5))
-                            .text_color(t.text)
-                            .child(format!("{file}:{}", reference.line)),
-                    )
+                    .child(div().flex_none().text_size(px(12.5)).text_color(t.text).child(format!("{file}:{}", reference.line)))
                     .child(div().min_w_0().truncate().text_size(px(11.)).text_color(t.text_muted).child(folder)),
             )
             .child(
@@ -275,13 +261,7 @@ impl Render for ReferencesPopover {
             .px(px(8.))
             .gap(px(7.))
             .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_secondary))
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.text_muted)
-                    .child(self.title),
-            )
+            .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text_muted).child(self.title))
             .child(
                 div()
                     .min_w_0()
@@ -296,11 +276,8 @@ impl Render for ReferencesPopover {
 
         let body = match &self.load {
             Load::Loaded(references) if !references.is_empty() => {
-                let rows: Vec<AnyElement> = references
-                    .iter()
-                    .enumerate()
-                    .map(|(ix, reference)| self.render_row(ix, reference, &t, cx))
-                    .collect();
+                let rows: Vec<AnyElement> =
+                    references.iter().enumerate().map(|(ix, reference)| self.render_row(ix, reference, &t, cx)).collect();
                 div()
                     .id("references-list")
                     .w_full()
@@ -339,15 +316,7 @@ impl Render for ReferencesPopover {
             .child(header)
             .child(body)
             .when_some(self.note.clone(), |popover, note| {
-                popover.child(
-                    div()
-                        .w_full()
-                        .px(px(10.))
-                        .py(px(6.))
-                        .text_size(px(11.5))
-                        .text_color(t.text_muted)
-                        .child(note),
-                )
+                popover.child(div().w_full().px(px(10.)).py(px(6.)).text_size(px(11.5)).text_color(t.text_muted).child(note))
             })
             .with_animation("references-in", Animation::new(fade), |popover, t| popover.opacity(t))
     }
@@ -404,10 +373,7 @@ mod tests {
             Some("clangd is still indexing (40/117 34%): places may be missing")
         );
         assert_eq!(indexing_note(&server(&["Indexing"], false)).as_deref(), Some("clangd is still indexing: places may be missing"));
-        assert_eq!(
-            indexing_note(&server(&[], true)).as_deref(),
-            Some("clangd is still loading the project: places may be missing")
-        );
+        assert_eq!(indexing_note(&server(&[], true)).as_deref(), Some("clangd is still loading the project: places may be missing"));
     }
 
     #[test]

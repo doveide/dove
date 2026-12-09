@@ -16,100 +16,31 @@ use gpui_kit::*;
 /// ring (`icons/providers/…`, from the FigCraft frames, drawn with `svg()` on
 /// their brand tiles or in the text colour; Gemini's star from Simple Icons).
 const BRAND: &[(&str, &[u8])] = &[
-    (
-        "brand/dove-mark-one-colour.svg",
-        include_bytes!("../../../assets/brand/dove-mark-one-colour.svg"),
-    ),
-    (
-        "brand/dove-mark-folds.svg",
-        include_bytes!("../../../assets/brand/dove-mark-folds.svg"),
-    ),
-    (
-        "brand/dove-mark-shade.svg",
-        include_bytes!("../../../assets/brand/dove-mark-shade.svg"),
-    ),
-    (
-        "brand/flock-mark.svg",
-        include_bytes!("../../../assets/brand/flock-mark.svg"),
-    ),
-    (
-        "brand/flock-mark-small.svg",
-        include_bytes!("../../../assets/brand/flock-mark-small.svg"),
-    ),
-    (
-        "icons/filetypes/rust.svg",
-        include_bytes!("../../../assets/icons/filetypes/rust.svg"),
-    ),
-    (
-        "icons/filetypes/toml.svg",
-        include_bytes!("../../../assets/icons/filetypes/toml.svg"),
-    ),
-    (
-        "icons/filetypes/markdown.svg",
-        include_bytes!("../../../assets/icons/filetypes/markdown.svg"),
-    ),
-    (
-        "icons/filetypes/git.svg",
-        include_bytes!("../../../assets/icons/filetypes/git.svg"),
-    ),
-    (
-        "icons/filetypes/c.svg",
-        include_bytes!("../../../assets/icons/filetypes/c.svg"),
-    ),
-    (
-        "icons/filetypes/cplusplus.svg",
-        include_bytes!("../../../assets/icons/filetypes/cplusplus.svg"),
-    ),
-    (
-        "icons/filetypes/go.svg",
-        include_bytes!("../../../assets/icons/filetypes/go.svg"),
-    ),
-    (
-        "icons/filetypes/cmake.svg",
-        include_bytes!("../../../assets/icons/filetypes/cmake.svg"),
-    ),
-    (
-        "icons/filetypes/python.svg",
-        include_bytes!("../../../assets/icons/filetypes/python.svg"),
-    ),
-    (
-        "icons/filetypes/typescript.svg",
-        include_bytes!("../../../assets/icons/filetypes/typescript.svg"),
-    ),
-    (
-        "icons/filetypes/zig.svg",
-        include_bytes!("../../../assets/icons/filetypes/zig.svg"),
-    ),
-    (
-        "icons/providers/openai.svg",
-        include_bytes!("../../../assets/icons/providers/openai.svg"),
-    ),
-    (
-        "icons/providers/anthropic.svg",
-        include_bytes!("../../../assets/icons/providers/anthropic.svg"),
-    ),
-    (
-        "icons/providers/openrouter.svg",
-        include_bytes!("../../../assets/icons/providers/openrouter.svg"),
-    ),
-    (
-        "icons/providers/google.svg",
-        include_bytes!("../../../assets/icons/providers/google.svg"),
-    ),
-    (
-        "icons/providers/ollama.svg",
-        include_bytes!("../../../assets/icons/providers/ollama.svg"),
-    ),
+    ("brand/dove-mark-one-colour.svg", include_bytes!("../../../assets/brand/dove-mark-one-colour.svg")),
+    ("brand/dove-mark-folds.svg", include_bytes!("../../../assets/brand/dove-mark-folds.svg")),
+    ("brand/dove-mark-shade.svg", include_bytes!("../../../assets/brand/dove-mark-shade.svg")),
+    ("brand/flock-mark.svg", include_bytes!("../../../assets/brand/flock-mark.svg")),
+    ("brand/flock-mark-small.svg", include_bytes!("../../../assets/brand/flock-mark-small.svg")),
+    ("icons/filetypes/rust.svg", include_bytes!("../../../assets/icons/filetypes/rust.svg")),
+    ("icons/filetypes/toml.svg", include_bytes!("../../../assets/icons/filetypes/toml.svg")),
+    ("icons/filetypes/markdown.svg", include_bytes!("../../../assets/icons/filetypes/markdown.svg")),
+    ("icons/filetypes/git.svg", include_bytes!("../../../assets/icons/filetypes/git.svg")),
+    ("icons/filetypes/c.svg", include_bytes!("../../../assets/icons/filetypes/c.svg")),
+    ("icons/filetypes/cplusplus.svg", include_bytes!("../../../assets/icons/filetypes/cplusplus.svg")),
+    ("icons/filetypes/go.svg", include_bytes!("../../../assets/icons/filetypes/go.svg")),
+    ("icons/filetypes/cmake.svg", include_bytes!("../../../assets/icons/filetypes/cmake.svg")),
+    ("icons/filetypes/python.svg", include_bytes!("../../../assets/icons/filetypes/python.svg")),
+    ("icons/filetypes/typescript.svg", include_bytes!("../../../assets/icons/filetypes/typescript.svg")),
+    ("icons/filetypes/zig.svg", include_bytes!("../../../assets/icons/filetypes/zig.svg")),
+    ("icons/providers/openai.svg", include_bytes!("../../../assets/icons/providers/openai.svg")),
+    ("icons/providers/anthropic.svg", include_bytes!("../../../assets/icons/providers/anthropic.svg")),
+    ("icons/providers/openrouter.svg", include_bytes!("../../../assets/icons/providers/openrouter.svg")),
+    ("icons/providers/google.svg", include_bytes!("../../../assets/icons/providers/google.svg")),
+    ("icons/providers/ollama.svg", include_bytes!("../../../assets/icons/providers/ollama.svg")),
     // The browser live view's pointer: Lucide's mouse-pointer-2 filled, and
     // its edge (drawn under it in a second colour).
-    (
-        "icons/cursor/pointer-fill.svg",
-        include_bytes!("../../../assets/icons/cursor/pointer-fill.svg"),
-    ),
-    (
-        "icons/cursor/pointer-edge.svg",
-        include_bytes!("../../../assets/icons/cursor/pointer-edge.svg"),
-    ),
+    ("icons/cursor/pointer-fill.svg", include_bytes!("../../../assets/icons/cursor/pointer-fill.svg")),
+    ("icons/cursor/pointer-edge.svg", include_bytes!("../../../assets/icons/cursor/pointer-edge.svg")),
     // The gear popover's GitHub and Discord marks and the model picker's
     // filled star (from the FigCraft frames; drawn as `Icon`s).
     ("icons/brand/github.svg", include_bytes!("../../../assets/icons/brand/github.svg")),
@@ -141,11 +72,8 @@ impl AssetSource for DoveAssets {
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        let mut names: Vec<SharedString> = BRAND
-            .iter()
-            .filter(|(name, _)| name.starts_with(path))
-            .map(|(name, _)| SharedString::from(*name))
-            .collect();
+        let mut names: Vec<SharedString> =
+            BRAND.iter().filter(|(name, _)| name.starts_with(path)).map(|(name, _)| SharedString::from(*name)).collect();
         names.extend(AllAssets.list(path)?);
         Ok(names)
     }

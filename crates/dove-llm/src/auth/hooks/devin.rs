@@ -73,8 +73,7 @@ pub fn read_cli_credentials(candidates: &[PathBuf]) -> anyhow::Result<String> {
 }
 
 fn parse_cli_credentials(text: &str, file: &Path) -> anyhow::Result<String> {
-    let parsed: toml::Table =
-        text.parse().with_context(|| format!("Devin CLI credentials at {} are not valid TOML", file.display()))?;
+    let parsed: toml::Table = text.parse().with_context(|| format!("Devin CLI credentials at {} are not valid TOML", file.display()))?;
     let key = parsed.get("windsurf_api_key").and_then(toml::Value::as_str).map(str::trim).unwrap_or_default();
     if key.is_empty() {
         bail!("Devin CLI credentials at {} have no windsurf_api_key. Run `devin auth login`, then retry.", file.display());

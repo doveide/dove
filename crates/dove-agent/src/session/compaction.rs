@@ -213,9 +213,7 @@ pub fn carry_cost(usage: &Usage, held: u64, condensed: u64, model: &Model) -> f6
 fn compaction_cost(context: u64, model: &Model, s: &CompactionSettings) -> f64 {
     let prices = &model.pricing;
     let write_price = if prices.cache_write > 0.0 { prices.cache_write } else { prices.input };
-    (context as f64 * prices.cache_read
-        + NOTES_TOKENS as f64 * prices.output
-        + (NOTES_TOKENS + s.keep_recent_tokens) as f64 * write_price)
+    (context as f64 * prices.cache_read + NOTES_TOKENS as f64 * prices.output + (NOTES_TOKENS + s.keep_recent_tokens) as f64 * write_price)
         / 1e6
 }
 
@@ -331,8 +329,7 @@ pub fn plan_compaction(branch: &[Entry], s: &CompactionSettings, model: Option<&
         items[..first_kept].iter().rposition(Item::starts_turn).unwrap_or(first_kept)
     };
     let to_summarize: Vec<Message> = items[..turn_start].iter().map(|item| item.message.clone().into_owned()).collect();
-    let turn_prefix: Vec<Message> =
-        items[turn_start..first_kept].iter().map(|item| item.message.clone().into_owned()).collect();
+    let turn_prefix: Vec<Message> = items[turn_start..first_kept].iter().map(|item| item.message.clone().into_owned()).collect();
     if to_summarize.is_empty() && turn_prefix.is_empty() {
         return None;
     }
@@ -425,17 +422,10 @@ fn turn_prefix_max_tokens(s: &CompactionSettings) -> u32 {
 /// summarize before the cut turn) and the cut turn's start (when the cut
 /// splits one). A split turn alone keeps the previous notes as they are
 /// rather than asking to rewrite them from nothing new.
-pub fn summary_requests(
-    plan: &CompactionPlan,
-    model: &Model,
-    s: &CompactionSettings,
-) -> (Option<SummaryRequest>, Option<SummaryRequest>) {
+pub fn summary_requests(plan: &CompactionPlan, model: &Model, s: &CompactionSettings) -> (Option<SummaryRequest>, Option<SummaryRequest>) {
     let request = |body: String, max_tokens: u32| SummaryRequest {
         system: vec![SUMMARIZER_PROMPT.trim().to_owned()],
-        messages: vec![Message::User(UserMessage {
-            content: vec![Content::Text { text: body, text_signature: None }],
-            timestamp: 0,
-        })],
+        messages: vec![Message::User(UserMessage { content: vec![Content::Text { text: body, text_signature: None }], timestamp: 0 })],
         max_tokens,
     };
     let history = (!plan.to_summarize.is_empty()).then(|| {
@@ -448,19 +438,14 @@ pub fn summary_requests(
                 transcript::escape(files::strip_blocks(previous).trim()),
                 UPDATE_NOTES_PROMPT.trim()
             ),
-            None => format!(
-                "<conversation>\n{}\n</conversation>\n\n{}",
-                transcript::escape(&conversation),
-                FIRST_NOTES_PROMPT.trim()
-            ),
+            None => format!("<conversation>\n{}\n</conversation>\n\n{}", transcript::escape(&conversation), FIRST_NOTES_PROMPT.trim()),
         };
         request(body, max_tokens)
     });
     let prefix = (!plan.turn_prefix.is_empty()).then(|| {
         let max_tokens = turn_prefix_max_tokens(s);
         let conversation = transcript::clamp(transcript::render(&plan.turn_prefix), model, max_tokens);
-        let body =
-            format!("<conversation>\n{}\n</conversation>\n\n{}", transcript::escape(&conversation), TURN_START_PROMPT.trim());
+        let body = format!("<conversation>\n{}\n</conversation>\n\n{}", transcript::escape(&conversation), TURN_START_PROMPT.trim());
         request(body, max_tokens)
     });
     (history, prefix)
@@ -506,11 +491,8 @@ pub(crate) fn in_place_notes(reply: &AssistantMessage) -> Option<String> {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let opens_as_notes = text
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .take(NOTES_HEADING_WITHIN)
-        .any(|line| line.trim_start().starts_with("## "));
+    let opens_as_notes =
+        text.lines().filter(|line| !line.trim().is_empty()).take(NOTES_HEADING_WITHIN).any(|line| line.trim_start().starts_with("## "));
     opens_as_notes.then_some(text)
 }
 

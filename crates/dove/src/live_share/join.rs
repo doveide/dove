@@ -112,12 +112,7 @@ impl Render for JoinOverlay {
             .bg(t.raised_bg)
             .when(self.error.is_some(), |field| field.border_1().border_color(t.danger.opacity(0.6)))
             .child(Icon::new(IconName::Link).size(px(14.)).text_color(t.text_muted))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&self.input).appearance(false).px_0().py_0().text_size(px(12.5))),
-            );
+            .child(div().flex_1().min_w_0().child(Input::new(&self.input).appearance(false).px_0().py_0().text_size(px(12.5))));
         let footer = h_flex()
             .w_full()
             .flex_none()
@@ -155,13 +150,7 @@ impl Render for JoinOverlay {
                 h_flex()
                     .gap(px(8.))
                     .child(Icon::new(IconName::Users).size(px(15.)).text_color(t.accent))
-                    .child(
-                        div()
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.text)
-                            .child("Join Live Share"),
-                    ),
+                    .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Join Live Share")),
             )
             .child(
                 div()
@@ -170,15 +159,11 @@ impl Render for JoinOverlay {
                     .child("Paste the link a teammate sent you. Open the same repository first: you share your work in it."),
             )
             .child(field)
-            .when_some(self.error.clone(), |card, error| {
-                card.child(div().text_size(px(11.5)).text_color(t.danger).child(error))
-            })
+            .when_some(self.error.clone(), |card, error| card.child(div().text_size(px(11.5)).text_color(t.danger).child(error)))
             .child(footer)
-            .with_spring(
-                "live-share-join-in",
-                SpringAnimation::new(motion::spring_pop()).to(1f32).from(0f32),
-                |card, p| card.opacity(p.clamp(0., 1.)).top(px((1. - p) * -8.)),
-            );
+            .with_spring("live-share-join-in", SpringAnimation::new(motion::spring_pop()).to(1f32).from(0f32), |card, p| {
+                card.opacity(p.clamp(0., 1.)).top(px((1. - p) * -8.))
+            });
 
         deferred(
             anchored()

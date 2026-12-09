@@ -28,8 +28,8 @@ use gpui_kit::component::{
     Icon, h_flex,
     input::{
         Enter, Escape, GutterDecoration, GutterDecorationCollection, Input, InputEvent, InputState, LineBackground,
-        LineBackgroundCollection, LineGap, OverviewRulerDecoration, OverviewRulerDecorationCollection, OverviewRulerLane,
-        RopeExt as _, TextDecoration, TextDecorationCollection,
+        LineBackgroundCollection, LineGap, OverviewRulerDecoration, OverviewRulerDecorationCollection, OverviewRulerLane, RopeExt as _,
+        TextDecoration, TextDecorationCollection,
     },
     v_flex,
 };
@@ -161,9 +161,14 @@ impl AiEdits {
 pub(crate) fn written_lines(streamed: &str) -> Vec<String> {
     let markers = ["```", "<<<CHANGE>>>", "<<<END>>>"];
     let (whole, part) = streamed.rsplit_once('\n').unwrap_or(("", streamed));
-    let mut lines: Vec<String> = if streamed.contains('\n') { whole.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line).to_owned()).collect() } else { Vec::new() };
+    let mut lines: Vec<String> = if streamed.contains('\n') {
+        whole.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line).to_owned()).collect()
+    } else {
+        Vec::new()
+    };
     let part = part.strip_suffix('\r').unwrap_or(part);
-    let unsure = part.trim().is_empty() || markers.iter().any(|marker| marker.starts_with(part.trim_start()) || part.trim_start().starts_with(marker));
+    let unsure = part.trim().is_empty()
+        || markers.iter().any(|marker| marker.starts_with(part.trim_start()) || part.trim_start().starts_with(marker));
     if !unsure {
         lines.push(part.to_owned());
     }
@@ -258,7 +263,15 @@ impl FilePanel {
         // The caret stays where it was (the code doesn't scroll to the end
         // of what AI wrote); inside the rows, it goes to their start.
         let caret = self.editor.read(cx).selected_range();
-        let shift = |at: usize| if at <= range.start { at } else if at >= range.end { at + text.len() - range.len() } else { range.start };
+        let shift = |at: usize| {
+            if at <= range.start {
+                at
+            } else if at >= range.end {
+                at + text.len() - range.len()
+            } else {
+                range.start
+            }
+        };
         let caret = shift(caret.start)..shift(caret.end);
         self.editor.update(cx, |editor, cx| {
             editor.set_selected_range(range, cx);
@@ -270,7 +283,14 @@ impl FilePanel {
 
     /// Have `role`'s model change 0-based `rows` as `instruction` says,
     /// streaming its answer into them (Ctrl+I's Change, Fix with AI).
-    pub(super) fn start_ai_change(&mut self, rows: Range<usize>, instruction: String, role: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn start_ai_change(
+        &mut self,
+        rows: Range<usize>,
+        instruction: String,
+        role: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // A change still waiting is kept as it is.
         self.end_ai_change(cx);
         let before = self.rows_text(&rows, cx);
@@ -421,7 +441,8 @@ impl FilePanel {
             // Stop keeps what was written so far.
             Ok(_) if stopped => while_writing(&written_lines(streamed), &change.before),
             Ok(answer) => {
-                let indent: String = change.before.first().map(|line| line.chars().take_while(|c| c.is_whitespace()).collect()).unwrap_or_default();
+                let indent: String =
+                    change.before.first().map(|line| line.chars().take_while(|c| c.is_whitespace()).collect()).unwrap_or_default();
                 let text = if streamed.trim().is_empty() { new_lines(&answer, &indent) } else { new_lines(streamed, &indent) };
                 if text.is_empty() && change.insert { Vec::new() } else { text.split('\n').map(str::to_owned).collect() }
             }
@@ -600,7 +621,8 @@ impl FilePanel {
         let (Some(rows), Some(change)) = (self.ai_region(cx), self.ai.change.as_ref()) else {
             return;
         };
-        let base = if change.insert && change.base.iter().all(|line| line.trim().is_empty()) { vec![String::new()] } else { change.base.clone() };
+        let base =
+            if change.insert && change.base.iter().all(|line| line.trim().is_empty()) { vec![String::new()] } else { change.base.clone() };
         self.end_ai_change(cx);
         self.replace_rows(rows, &base, window, cx);
     }
@@ -665,9 +687,7 @@ impl FilePanel {
         let top = removed_at(0);
         let height = BAR + top.map_or(0., |(_, height)| height);
         let weak = panel.clone();
-        gaps.push(LineGap::new(rows.start, px(height), move |window, cx| {
-            render_gap(&weak, Gap::Top(top.map(|(ix, _)| ix)), window, cx)
-        }));
+        gaps.push(LineGap::new(rows.start, px(height), move |window, cx| render_gap(&weak, Gap::Top(top.map(|(ix, _)| ix)), window, cx)));
         let len = rows.len();
         match &change.phase {
             Phase::Writing { written, .. } => {
@@ -684,14 +704,13 @@ impl FilePanel {
                     }
                     let weak = panel.clone();
                     let height = hunk.removed.len() as f32 * line_height;
-                    gaps.push(LineGap::new(rows.start + at, px(height), move |window, cx| {
-                        render_gap(&weak, Gap::Removed(ix), window, cx)
-                    }));
+                    gaps.push(LineGap::new(rows.start + at, px(height), move |window, cx| render_gap(&weak, Gap::Removed(ix), window, cx)));
                 }
                 // Under the change: the removed lines of a change at its
                 // end, then the follow-up row.
                 let end = if len > 0 { removed_at(len) } else { None };
-                let follow = if change.follow_open { FOLLOW + if change.follow.read(cx).value().trim().is_empty() { 0. } else { NOTE } } else { 0. };
+                let follow =
+                    if change.follow_open { FOLLOW + if change.follow.read(cx).value().trim().is_empty() { 0. } else { NOTE } } else { 0. };
                 let height = follow + end.map_or(0., |(_, height)| height);
                 if height > 0. {
                     let weak = panel.clone();
@@ -857,11 +876,15 @@ fn render_bar(change: &AiChange, panel: WeakEntity<FilePanel>, t: &Tokens) -> St
                 .child(Btn::new("ai-undo", undo).small().on_click(move |_, window, cx| {
                     let _ = one.update(cx, |this, cx| this.undo_ai_change(window, cx));
                 }))
-                .child(Btn::new("ai-keep", keep).small().primary().when(several && change.kept == 0, |btn| btn.kbd(crate::actions::keys_name("ctrl-y"))).on_click(
-                    move |_, _, cx| {
-                        let _ = two.update(cx, |this, cx| this.keep_ai_change(cx));
-                    },
-                ))
+                .child(
+                    Btn::new("ai-keep", keep)
+                        .small()
+                        .primary()
+                        .when(several && change.kept == 0, |btn| btn.kbd(crate::actions::keys_name("ctrl-y")))
+                        .on_click(move |_, _, cx| {
+                            let _ = two.update(cx, |this, cx| this.keep_ai_change(cx));
+                        }),
+                )
         }
     }
 }
@@ -928,7 +951,11 @@ fn render_follow(change: &AiChange, typed: bool, panel: WeakEntity<FilePanel>, t
                                 .child("Enter"),
                         ),
                 )
-                .child(div().flex_none().text_size(px(11.5)).text_color(t.text_faint).whitespace_nowrap().child(concat!("Undo a line with ", crate::actions::secondary_name!(), " Z · Esc closes"))),
+                .child(div().flex_none().text_size(px(11.5)).text_color(t.text_faint).whitespace_nowrap().child(concat!(
+                    "Undo a line with ",
+                    crate::actions::secondary_name!(),
+                    " Z · Esc closes"
+                ))),
         )
         .when(typed, |this| {
             this.child(

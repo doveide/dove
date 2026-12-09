@@ -31,24 +31,12 @@ fn knob_color(t: &Tokens) -> Hsla {
 }
 
 fn small_shadow(color: Hsla, blur: f32) -> BoxShadow {
-    BoxShadow {
-        color,
-        offset: point(px(0.), px(1.)),
-        blur_radius: px(blur),
-        spread_radius: px(0.),
-        inset: false,
-    }
+    BoxShadow { color, offset: point(px(0.), px(1.)), blur_radius: px(blur), spread_radius: px(0.), inset: false }
 }
 
 /// The rounded, bordered card rows sit in.
 fn card(t: &Tokens) -> Div {
-    v_flex()
-        .w_full()
-        .rounded(t.radius_popover)
-        .bg(t.panel_bg)
-        .border_1()
-        .border_color(t.border_strong)
-        .overflow_hidden()
+    v_flex().w_full().rounded(t.radius_popover).bg(t.panel_bg).border_1().border_color(t.border_strong).overflow_hidden()
 }
 
 /// A card under its label.

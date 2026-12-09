@@ -42,13 +42,8 @@ pub enum StatusFilter {
 }
 
 impl StatusFilter {
-    pub const ALL: [StatusFilter; 5] = [
-        StatusFilter::All,
-        StatusFilter::Failed,
-        StatusFilter::Passed,
-        StatusFilter::Skipped,
-        StatusFilter::NotRun,
-    ];
+    pub const ALL: [StatusFilter; 5] =
+        [StatusFilter::All, StatusFilter::Failed, StatusFilter::Passed, StatusFilter::Skipped, StatusFilter::NotRun];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -97,12 +92,7 @@ impl PackageNode {
 pub fn build(cases: &[TestCase]) -> Vec<PackageNode> {
     let mut packages: BTreeMap<&str, BTreeMap<&str, Vec<usize>>> = BTreeMap::new();
     for (index, case) in cases.iter().enumerate() {
-        packages
-            .entry(&case.package)
-            .or_default()
-            .entry(&case.module)
-            .or_default()
-            .push(index);
+        packages.entry(&case.package).or_default().entry(&case.module).or_default().push(index);
     }
     packages
         .into_iter()
@@ -112,10 +102,7 @@ pub fn build(cases: &[TestCase]) -> Vec<PackageNode> {
                 .into_iter()
                 .map(|(name, mut indices)| {
                     indices.sort_by(|&a, &b| source_order(&cases[a], &cases[b]));
-                    ModuleNode {
-                        name: name.to_owned(),
-                        cases: indices,
-                    }
+                    ModuleNode { name: name.to_owned(), cases: indices }
                 })
                 .collect(),
         })
@@ -177,33 +164,10 @@ pub enum GroupKey {
 /// A row of the explorer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Row {
-    Project {
-        project: usize,
-        depth: u8,
-        expanded: bool,
-        summary: Summary,
-    },
-    Package {
-        project: usize,
-        package: usize,
-        depth: u8,
-        expanded: bool,
-        summary: Summary,
-    },
-    Module {
-        project: usize,
-        package: usize,
-        module: usize,
-        depth: u8,
-        expanded: bool,
-        summary: Summary,
-    },
-    Case {
-        project: usize,
-        case: usize,
-        depth: u8,
-        state: State,
-    },
+    Project { project: usize, depth: u8, expanded: bool, summary: Summary },
+    Package { project: usize, package: usize, depth: u8, expanded: bool, summary: Summary },
+    Module { project: usize, package: usize, module: usize, depth: u8, expanded: bool, summary: Summary },
+    Case { project: usize, case: usize, depth: u8, state: State },
 }
 
 /// A group's tests at a glance.
@@ -272,11 +236,7 @@ impl View<'_> {
 }
 
 fn matches(case: &TestCase, words: &[String]) -> bool {
-    words.iter().all(|word| {
-        [&case.name, &case.package, &case.module]
-            .iter()
-            .any(|field| field.to_lowercase().contains(word.as_str()))
-    })
+    words.iter().all(|word| [&case.name, &case.package, &case.module].iter().any(|field| field.to_lowercase().contains(word.as_str())))
 }
 
 /// The rows to draw: groups with a test the filters admit, their tests when
@@ -320,12 +280,7 @@ pub fn rows(projects: &[ProjectView<'_>], view: &View<'_>, state: impl Fn(usize,
                     continue;
                 }
                 let grouped = view.group_modules && !module.name.is_empty();
-                let module_open = grouped
-                    && open(GroupKey::Module(
-                        project.key.to_owned(),
-                        package.name.clone(),
-                        module.name.clone(),
-                    ));
+                let module_open = grouped && open(GroupKey::Module(project.key.to_owned(), package.name.clone(), module.name.clone()));
                 if grouped {
                     rows.push(Row::Module {
                         project: p,
@@ -338,12 +293,7 @@ pub fn rows(projects: &[ProjectView<'_>], view: &View<'_>, state: impl Fn(usize,
                 }
                 if !grouped || module_open {
                     let depth = package_depth + 1 + u8::from(grouped);
-                    rows.extend(visible.into_iter().map(|case| Row::Case {
-                        project: p,
-                        case,
-                        depth,
-                        state: state(p, case),
-                    }));
+                    rows.extend(visible.into_iter().map(|case| Row::Case { project: p, case, depth, state: state(p, case) }));
                 }
             }
             if !any_in_package {
@@ -353,26 +303,12 @@ pub fn rows(projects: &[ProjectView<'_>], view: &View<'_>, state: impl Fn(usize,
             if project_open {
                 rows.insert(
                     package_row,
-                    Row::Package {
-                        project: p,
-                        package: k,
-                        depth: package_depth,
-                        expanded: package_open,
-                        summary: package_summary,
-                    },
+                    Row::Package { project: p, package: k, depth: package_depth, expanded: package_open, summary: package_summary },
                 );
             }
         }
         if view.group_projects && any_in_project {
-            rows.insert(
-                project_row,
-                Row::Project {
-                    project: p,
-                    depth: 0,
-                    expanded: project_open,
-                    summary: project_summary,
-                },
-            );
+            rows.insert(project_row, Row::Project { project: p, depth: 0, expanded: project_open, summary: project_summary });
         }
     }
     rows
@@ -398,13 +334,7 @@ mod tests {
     use super::*;
 
     fn case(package: &str, module: &str, name: &str) -> TestCase {
-        TestCase {
-            id: format!("{package}/{name}"),
-            package: package.into(),
-            module: module.into(),
-            name: name.into(),
-            location: None,
-        }
+        TestCase { id: format!("{package}/{name}"), package: package.into(), module: module.into(), name: name.into(), location: None }
     }
 
     fn sample() -> Vec<TestCase> {
@@ -470,11 +400,7 @@ mod tests {
     fn rows_follow_expansion_and_summaries() {
         let cases = sample();
         let packages = build(&cases);
-        let projects = [ProjectView {
-            key: "p",
-            cases: &cases,
-            packages: &packages,
-        }];
+        let projects = [ProjectView { key: "p", cases: &cases, packages: &packages }];
         let mut expanded = HashSet::new();
         expanded.insert(GroupKey::Package("p".into(), "dove-terminal".into()));
         let view = View {
@@ -488,9 +414,7 @@ mod tests {
         let rows = rows(&projects, &view, states(&cases));
         // 4 packages, 3 tests of the open one.
         assert_eq!(rows.len(), 7);
-        let Row::Package { summary, expanded, .. } = &rows[1] else {
-            panic!("{:?}", rows[1])
-        };
+        let Row::Package { summary, expanded, .. } = &rows[1] else { panic!("{:?}", rows[1]) };
         assert!(expanded);
         assert_eq!((summary.total, summary.failed, summary.state), (3, 1, State::Failed));
         assert!(matches!(rows[2], Row::Case { depth: 1, state: State::Passed, .. }));
@@ -502,11 +426,7 @@ mod tests {
     fn filters_open_matching_groups_only() {
         let cases = sample();
         let packages = build(&cases);
-        let projects = [ProjectView {
-            key: "p",
-            cases: &cases,
-            packages: &packages,
-        }];
+        let projects = [ProjectView { key: "p", cases: &cases, packages: &packages }];
         let expanded = HashSet::new();
         let view = View {
             expanded: &expanded,
@@ -539,22 +459,12 @@ mod tests {
             ]
         );
 
-        let view = View {
-            query: "GRID alt",
-            status: StatusFilter::All,
-            group_projects: false,
-            group_modules: false,
-            ..view
-        };
+        let view = View { query: "GRID alt", status: StatusFilter::All, group_projects: false, group_modules: false, ..view };
         let rows = super::rows(&projects, &view, states(&cases));
         assert_eq!(rows.len(), 2);
         assert!(matches!(rows[1], Row::Case { case: 3, .. }));
 
-        let view = View {
-            query: "grid",
-            hide_passed: true,
-            ..view
-        };
+        let view = View { query: "grid", hide_passed: true, ..view };
         let rows = super::rows(&projects, &view, states(&cases));
         assert_eq!(rows.len(), 2);
         assert!(matches!(rows[1], Row::Case { case: 1, state: State::Failed, .. }));

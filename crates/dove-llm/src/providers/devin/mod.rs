@@ -114,10 +114,8 @@ fn run(model: &Model, ctx: &Context, opts: &StreamOptions, auth: &ResolvedAuth, 
         Some(gzipped) => frame(gzipped, COMPRESSED_FLAG),
         None => frame(&request, 0),
     };
-    let mut headers = vec![
-        ("content-type".to_owned(), "application/connect+proto".to_owned()),
-        ("connect-protocol-version".to_owned(), "1".to_owned()),
-    ];
+    let mut headers =
+        vec![("content-type".to_owned(), "application/connect+proto".to_owned()), ("connect-protocol-version".to_owned(), "1".to_owned())];
     if compressed.is_some() {
         headers.push(("connect-content-encoding".to_owned(), "gzip".to_owned()));
     }
@@ -439,15 +437,15 @@ fn foreign_tool_id(id: &str, source: Api) -> String {
         Some(at) if responses && at > 0 => &id[..at],
         _ => id,
     };
-    call.chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' { ch } else { '_' })
-        .take(TOOL_CALL_ID_MAX_LEN)
-        .collect()
+    call.chars().map(|ch| if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' { ch } else { '_' }).take(TOOL_CALL_ID_MAX_LEN).collect()
 }
 
 fn gzip(bytes: &[u8]) -> Result<Vec<u8>, Ending> {
     let mut encoder = GzEncoder::new(Vec::with_capacity(bytes.len() / 4), Compression::default());
-    encoder.write_all(bytes).and_then(|()| encoder.finish()).map_err(|error| Ending::Error(format!("Devin request compression failed: {error}")))
+    encoder
+        .write_all(bytes)
+        .and_then(|()| encoder.finish())
+        .map_err(|error| Ending::Error(format!("Devin request compression failed: {error}")))
 }
 
 fn gunzip(bytes: &[u8]) -> Result<Vec<u8>, Ending> {
@@ -680,11 +678,8 @@ fn trailer_error(text: &str) -> Option<TrailerError> {
     if code.is_empty() && message.is_empty() {
         return None;
     }
-    let mut formatted = if code.is_empty() {
-        format!("Devin stream error: {message}")
-    } else {
-        format!("Devin stream error {code}: {message}")
-    };
+    let mut formatted =
+        if code.is_empty() { format!("Devin stream error: {message}") } else { format!("Devin stream error {code}: {message}") };
     let detail = error.get("details").and_then(summarize_details);
     if let Some(detail) = &detail {
         formatted.push_str(&format!(" [details: {detail}]"));

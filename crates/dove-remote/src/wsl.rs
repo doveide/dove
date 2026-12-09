@@ -39,10 +39,7 @@ mod tests {
         assert_eq!(path, PathBuf::from(r"\\wsl.localhost\Ubuntu\home\can\kestrel"));
         assert_eq!(split_unc(&path), Some(("Ubuntu".into(), "/home/can/kestrel".into())));
         assert_eq!(split_unc(Path::new(r"\\wsl$\Debian")), Some(("Debian".into(), "/".into())));
-        assert_eq!(
-            split_unc(Path::new(r"\\?\UNC\wsl.localhost\Ubuntu\tmp")),
-            Some(("Ubuntu".into(), "/tmp".into()))
-        );
+        assert_eq!(split_unc(Path::new(r"\\?\UNC\wsl.localhost\Ubuntu\tmp")), Some(("Ubuntu".into(), "/tmp".into())));
         assert_eq!(split_unc(Path::new(r"C:\code")), None);
     }
 }

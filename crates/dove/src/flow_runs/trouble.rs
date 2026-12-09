@@ -120,7 +120,9 @@ fn frame(tone: Tone, icon: IconName, icon_size: f32, title: String, right: Optio
                 .child(Icon::new(icon).size(px(icon_size)).text_color(color))
                 .child(div().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(color).child(title))
                 .child(div().flex_1())
-                .children(right.filter(|right| !right.is_empty()).map(|right| div().text_size(px(11.5)).text_color(t.text_muted).child(right))),
+                .children(
+                    right.filter(|right| !right.is_empty()).map(|right| div().text_size(px(11.5)).text_color(t.text_muted).child(right)),
+                ),
         )
         .child(div().w_full().text_size(px(13.5)).line_height(px(19.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(headline))
 }
@@ -173,7 +175,12 @@ fn code(line: String, t: &Tokens) -> Div {
 
 /// A 4px bar `fraction` full.
 fn bar(fraction: f32, color: Hsla, t: &Tokens) -> Div {
-    div().w_full().h(px(4.)).rounded(px(2.)).bg(t.veil(0x1a)).child(div().h_full().w(relative(fraction.clamp(0., 1.))).rounded(px(2.)).bg(color))
+    div()
+        .w_full()
+        .h(px(4.))
+        .rounded(px(2.))
+        .bg(t.veil(0x1a))
+        .child(div().h_full().w(relative(fraction.clamp(0., 1.))).rounded(px(2.)).bg(color))
 }
 
 /// A small muted line under the card's body.
@@ -195,9 +202,18 @@ fn stop_link(id: &str, session: &Entity<AgentSession>, approval: &Arc<str>, opti
 }
 
 /// An answer button: `option` of `approval`.
-fn answer(id: &str, label: impl Into<SharedString>, primary: bool, session: &Entity<AgentSession>, approval: &Arc<str>, option: Arc<str>, typed: Option<String>) -> Btn {
+fn answer(
+    id: &str,
+    label: impl Into<SharedString>,
+    primary: bool,
+    session: &Entity<AgentSession>,
+    approval: &Arc<str>,
+    option: Arc<str>,
+    typed: Option<String>,
+) -> Btn {
     let (session, approval) = (session.clone(), approval.clone());
-    let btn = Btn::new(SharedString::from(format!("{id}-{option}")), label).on_click(move |_, _, cx| respond(&session, &approval, &option, typed.as_deref(), cx));
+    let btn = Btn::new(SharedString::from(format!("{id}-{option}")), label)
+        .on_click(move |_, _, cx| respond(&session, &approval, &option, typed.as_deref(), cx));
     if primary { btn.primary() } else { btn }
 }
 
@@ -250,7 +266,14 @@ fn open_menu(items: Vec<MenuItem>, at: Point<Pixels>, window: &mut Window, cx: &
 /// Pick another: a model for the paused agent, which goes on with it. A
 /// retired model's (`retired`: it and the run) can replace it in the flow
 /// too.
-fn pick_model(session: &Entity<AgentSession>, approval: &Arc<str>, key: SharedString, retired: Option<(String, Arc<runs::RunRecord>)>, window: &mut Window, cx: &mut App) {
+fn pick_model(
+    session: &Entity<AgentSession>,
+    approval: &Arc<str>,
+    key: SharedString,
+    retired: Option<(String, Arc<runs::RunRecord>)>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let (session, approval) = (session.clone(), approval.clone());
     let request = picker::Request::new(key, None).tools();
     let request = if retired.is_some() { request.scopes("Use it", &["This run only", "In the flow"]) } else { request };
@@ -263,7 +286,12 @@ fn pick_model(session: &Entity<AgentSession>, approval: &Arc<str>, key: SharedSt
 }
 
 /// A Pick button that opens the model picker under it.
-fn pick_button(id: &'static str, label: &'static str, key: SharedString, open: impl Fn(SharedString, &mut Window, &mut App) + 'static) -> Div {
+fn pick_button(
+    id: &'static str,
+    label: &'static str,
+    key: SharedString,
+    open: impl Fn(SharedString, &mut Window, &mut App) + 'static,
+) -> Div {
     let anchor = picker::anchor(key.clone());
     div().relative().child(Btn::new(id, label).on_click(move |_, window, cx| open(key.clone(), window, cx))).child(anchor)
 }
@@ -327,11 +355,13 @@ pub(super) fn save_flow(run: &runs::RunRecord, edit: impl FnOnce(&mut dove_flow:
     let store = dove_flow::FlowStore::open(&dir);
     let root = cx.try_global::<crate::panes::PaneDeps>().map(|deps| deps.project.read(cx).root().to_path_buf());
     let saved = match store.locate(root.as_deref(), &run.head.flow) {
-        dove_flow::store::Whereabouts::Project(path) => dove_flow::project::read(&path).map_err(|error| error.to_string()).and_then(|mut flow| {
-            edit(&mut flow);
-            flow.rev += 1;
-            dove_flow::project::save(&path, &flow).map_err(|error| error.to_string())
-        }),
+        dove_flow::store::Whereabouts::Project(path) => {
+            dove_flow::project::read(&path).map_err(|error| error.to_string()).and_then(|mut flow| {
+                edit(&mut flow);
+                flow.rev += 1;
+                dove_flow::project::save(&path, &flow).map_err(|error| error.to_string())
+            })
+        }
         _ => store.load(&run.head.flow).map_err(|error| error.to_string()).and_then(|mut flow| {
             edit(&mut flow);
             store.save(&mut flow).map_err(|error| error.to_string())
@@ -366,7 +396,14 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, window: &mut Wi
 
 /// "Waiting on Anthropic": it tries again by itself; the same model through
 /// another provider now.
-fn wait(session: &Entity<AgentSession>, approval: &Approval, facts: &HashMap<String, String>, window: &mut Window, cx: &mut App, t: &Tokens) -> Div {
+fn wait(
+    session: &Entity<AgentSession>,
+    approval: &Approval,
+    facts: &HashMap<String, String>,
+    window: &mut Window,
+    cx: &mut App,
+    t: &Tokens,
+) -> Div {
     tick(window, cx);
     let number = |key: &str| facts.get(key).and_then(|value| value.parse::<i64>().ok());
     let until = number("until").unwrap_or_default();
@@ -375,7 +412,8 @@ fn wait(session: &Entity<AgentSession>, approval: &Approval, facts: &HashMap<Str
     let fraction = 1. - left as f32 / total as f32;
     let provider = facts.get("provider").cloned().unwrap_or_default();
     let id = approval.id.clone();
-    let now = approval.options.first().map(|option| answer("trouble-wait", option.label.clone(), false, session, &id, option.id.clone(), None));
+    let now =
+        approval.options.first().map(|option| answer("trouble-wait", option.label.clone(), false, session, &id, option.id.clone(), None));
     frame(Tone::Yellow, IconName::Clock, 15., format!("Waiting on {provider}"), facts.get("who").cloned(), approval.title.clone(), t)
         .child(
             v_flex()
@@ -384,9 +422,17 @@ fn wait(session: &Entity<AgentSession>, approval: &Approval, facts: &HashMap<Str
                 .child(
                     h_flex()
                         .w_full()
-                        .child(div().text_size(px(12.)).text_color(t.text).child(if left > 0 { format!("Trying again in {} s", (left + 999) / 1000) } else { "Trying again now".to_owned() }))
+                        .child(div().text_size(px(12.)).text_color(t.text).child(if left > 0 {
+                            format!("Trying again in {} s", (left + 999) / 1000)
+                        } else {
+                            "Trying again now".to_owned()
+                        }))
                         .child(div().flex_1())
-                        .children(number("try").zip(number("of")).map(|(n, of)| div().text_size(px(11.5)).text_color(t.text_muted).child(format!("try {n} of {of}")))),
+                        .children(
+                            number("try")
+                                .zip(number("of"))
+                                .map(|(n, of)| div().text_size(px(11.5)).text_color(t.text_muted).child(format!("try {n} of {of}"))),
+                        ),
                 )
                 .child(bar(fraction, t.yellow, t)),
         )
@@ -401,23 +447,26 @@ fn down(session: &Entity<AgentSession>, approval: &Approval, facts: &HashMap<Str
     let id = approval.id.clone();
     let status = facts.get("status").cloned().map(|host| {
         let url = format!("https://{host}");
-        h_flex()
-            .gap(px(6.))
-            .child(div().text_size(px(12.)).text_color(t.text_muted).child("Their status page:"))
-            .child(
-                h_flex()
-                    .id("trouble-status-page")
-                    .gap(px(4.))
-                    .cursor_pointer()
-                    .child(Icon::new(IconName::ExternalLink).size(px(13.)).text_color(t.blue))
-                    .child(div().text_size(px(12.)).text_color(t.blue).child(host))
-                    .on_click(move |_, _, cx| cx.open_url(&url)),
-            )
+        h_flex().gap(px(6.)).child(div().text_size(px(12.)).text_color(t.text_muted).child("Their status page:")).child(
+            h_flex()
+                .id("trouble-status-page")
+                .gap(px(4.))
+                .cursor_pointer()
+                .child(Icon::new(IconName::ExternalLink).size(px(13.)).text_color(t.blue))
+                .child(div().text_size(px(12.)).text_color(t.blue).child(host))
+                .on_click(move |_, _, cx| cx.open_url(&url)),
+        )
     });
     let pause = Pause::of(approval);
     let mut ways = v_flex().w_full().gap(px(6.));
     if let Some((option, label)) = pause.via.clone() {
-        ways = ways.child(way(label, "Same model, already connected.".into(), answer("trouble-down", "Use it", true, session, &id, option, None), false, t));
+        ways = ways.child(way(
+            label,
+            "Same model, already connected.".into(),
+            answer("trouble-down", "Use it", true, session, &id, option, None),
+            false,
+            t,
+        ));
     }
     if let Some(connect) = approval.options.iter().find(|option| option.id.starts_with("connect:")) {
         let other = connect.label.trim_start_matches("Use ").trim_end_matches(" directly").to_owned();
@@ -447,7 +496,11 @@ fn down(session: &Entity<AgentSession>, approval: &Approval, facts: &HashMap<Str
     // What every try ran into, as the agent said it: the WiFi mark only
     // when no connection opened.
     let what = facts.get("what").cloned().unwrap_or_default();
-    let icon = if facts.get("cause").is_some_and(|cause| *cause == FailureKind::Connect.to_string()) { IconName::WifiOff } else { IconName::TriangleAlert };
+    let icon = if facts.get("cause").is_some_and(|cause| *cause == FailureKind::Connect.to_string()) {
+        IconName::WifiOff
+    } else {
+        IconName::TriangleAlert
+    };
     frame(Tone::Red, icon, 15., what, minutes_since(since), approval.title.clone(), t).children(status).child(ways)
 }
 
@@ -507,7 +560,13 @@ fn budget(session: &Entity<AgentSession>, approval: &Approval, facts: &HashMap<S
             v_flex()
                 .w_full()
                 .gap(px(6.))
-                .child(way(allow, format!("The flow's limit stays {limit}."), answer("trouble-budget", "Allow", true, session, &id, ALLOW_MORE.into(), None), false, t))
+                .child(way(
+                    allow,
+                    format!("The flow's limit stays {limit}."),
+                    answer("trouble-budget", "Allow", true, session, &id, ALLOW_MORE.into(), None),
+                    false,
+                    t,
+                ))
                 .child(way("Raise the flow's limit".into(), "For every run from now on.".into(), raise, false, t)),
         )
         .child(stop_link("trouble-budget", session, &id, STOP_RUN, t))
@@ -532,13 +591,21 @@ fn too_big(session: &Entity<AgentSession>, approval: &Approval, facts: &HashMap<
     if let Some(bigger) = bigger {
         let takes = number("bigger_window");
         let cost = facts.get("bigger_cost").map(|cost| format!(" About {} for this step.", money(cost))).unwrap_or_default();
-        ways = ways.child(way(bigger.label.clone(), format!("Takes {}.{cost}", tokens_short(takes)), answer("trouble-toobig", "Use it", true, session, &id, bigger.id.clone(), None), false, t));
+        ways = ways.child(way(
+            bigger.label.clone(),
+            format!("Takes {}.{cost}", tokens_short(takes)),
+            answer("trouble-toobig", "Use it", true, session, &id, bigger.id.clone(), None),
+            false,
+            t,
+        ));
     } else {
         let (session, id) = (session.clone(), id.clone());
         ways = ways.child(way(
             "Use another model".into(),
             "Just for this step.".into(),
-            pick_button("trouble-toobig-pick", "Pick", format!("trouble-toobig-pick-{id}").into(), move |key, window, cx| pick_model(&session, &id, key, None, window, cx)),
+            pick_button("trouble-toobig-pick", "Pick", format!("trouble-toobig-pick-{id}").into(), move |key, window, cx| {
+                pick_model(&session, &id, key, None, window, cx)
+            }),
             false,
             t,
         ));
@@ -564,7 +631,11 @@ fn too_big(session: &Entity<AgentSession>, approval: &Approval, facts: &HashMap<
                         .gap(px(8.))
                         .child(div().text_size(px(11.5)).text_color(t.flow.pin_text).child(port.unwrap_or_else(|| "input".to_owned())))
                         .child(div().flex_1())
-                        .child(div().text_size(px(11.5)).text_color(t.yellow).child(format!("{} of {}", tokens_short(tokens), tokens_short(window)))),
+                        .child(div().text_size(px(11.5)).text_color(t.yellow).child(format!(
+                            "{} of {}",
+                            tokens_short(tokens),
+                            tokens_short(window)
+                        ))),
                 )
                 .child(bar(tokens as f32 / window as f32, t.yellow, t)),
         )
@@ -588,7 +659,11 @@ fn retired(session: &Entity<AgentSession>, approval: &Approval, facts: &HashMap<
                 .collect()
         })
         .unwrap_or_default();
-    let used_by = if used_by.is_empty() { facts.get("who").filter(|who| !who.is_empty()).map(|who| vec![(who.clone(), t.text_muted)]).unwrap_or_default() } else { used_by };
+    let used_by = if used_by.is_empty() {
+        facts.get("who").filter(|who| !who.is_empty()).map(|who| vec![(who.clone(), t.text_muted)]).unwrap_or_default()
+    } else {
+        used_by
+    };
     let flow_name = run.as_ref().map(|run| run.head.flow_name.clone()).filter(|name| !name.is_empty());
     let id = approval.id.clone();
     let this_run = approval.options.iter().find(|option| option.id.starts_with("this-run:")).map(|option| option.id.clone());
@@ -608,12 +683,13 @@ fn retired(session: &Entity<AgentSession>, approval: &Approval, facts: &HashMap<
         let next = option.trim_start_matches("this-run:").to_owned();
         replace = replace.child(answer("trouble-retired", "This run only", false, session, &id, option.clone(), None));
         let (session, id, run, model) = (session.clone(), id.clone(), run.clone(), model.clone());
-        replace = replace.child(Btn::new("trouble-retired-flow", format!("Use {short} in the flow")).primary().on_click(move |_, window, cx| {
-            if let Some(run) = &run {
-                replace_in_flow(run, &model, &next, window, cx);
-            }
-            respond(&session, &id, &option, None, cx);
-        }));
+        replace =
+            replace.child(Btn::new("trouble-retired-flow", format!("Use {short} in the flow")).primary().on_click(move |_, window, cx| {
+                if let Some(run) = &run {
+                    replace_in_flow(run, &model, &next, window, cx);
+                }
+                respond(&session, &id, &option, None, cx);
+            }));
     }
     let actions = actions.child(replace);
     let chips = h_flex()
@@ -638,7 +714,11 @@ fn retired(session: &Entity<AgentSession>, approval: &Approval, facts: &HashMap<
 
 /// "You're offline": every task waiting on the network, and what keeps going.
 fn offline(cx: &mut App, t: &Tokens) -> Div {
-    let paused = super::paused_sessions(cx).into_iter().filter(|(_, approval)| facts(approval).get("kind").map(String::as_str) == Some("offline")).count().max(1);
+    let paused = super::paused_sessions(cx)
+        .into_iter()
+        .filter(|(_, approval)| facts(approval).get("kind").map(String::as_str) == Some("offline"))
+        .count()
+        .max(1);
     let headline = match paused {
         1 => "1 task paused. It resumes by itself when you're back.".to_owned(),
         n => format!("{n} tasks paused. They resume by themselves when you're back."),
@@ -655,9 +735,16 @@ fn offline(cx: &mut App, t: &Tokens) -> Div {
                 .then(|| (session.title().to_string(), crate::ai::ui::name_of(&crate::ai::ui::provider_names(), &provider)))
         })
         .collect();
-    let mut lines = v_flex().w_full().gap(px(5.)).child(kept(IconName::Check, 14., t.green, if paused == 1 { "Its work so far is kept".into() } else { "All their work so far is kept".into() }, t));
+    let mut lines = v_flex().w_full().gap(px(5.)).child(kept(
+        IconName::Check,
+        14.,
+        t.green,
+        if paused == 1 { "Its work so far is kept".into() } else { "All their work so far is kept".into() },
+        t,
+    ));
     for (task, provider) in local {
-        lines = lines.child(kept(IconName::Bot, 19., t.text_secondary, format!("{task} keeps going: it uses {provider} on this computer"), t));
+        lines =
+            lines.child(kept(IconName::Bot, 19., t.text_secondary, format!("{task} keeps going: it uses {provider} on this computer"), t));
     }
     frame(Tone::Grey, IconName::WifiOff, 15., "You're offline".into(), None, headline, t).child(lines)
 }
@@ -667,7 +754,8 @@ fn tool(session: &Entity<AgentSession>, approval: &Approval, facts: &HashMap<Str
     let server = facts.get("server").cloned().unwrap_or_default();
     let who = facts.get("who").cloned().filter(|who| !who.is_empty());
     let since = facts.get("since").and_then(|since| since.parse().ok());
-    let ago = minutes_since(since).map_or_else(String::new, |mins| if mins == "just now" { " just now.".to_owned() } else { format!(" {mins} ago.") });
+    let ago = minutes_since(since)
+        .map_or_else(String::new, |mins| if mins == "just now" { " just now.".to_owned() } else { format!(" {mins} ago.") });
     let said = Pause::of(approval).said;
     let id = approval.id.clone();
     let restart = approval.options.iter().find(|option| &*option.id == "restart").map(|option| option.label.clone()).unwrap_or_default();
@@ -704,8 +792,17 @@ fn see_log(server: Arc<str>, window: &mut Window, cx: &mut App) {
 }
 
 /// "Looks stuck": a hint, a few more tries, or stop.
-fn stuck(session: &Entity<AgentSession>, approval: &Approval, facts: &HashMap<String, String>, window: &mut Window, cx: &mut App, t: &Tokens) -> Div {
-    let hint = window.use_keyed_state(SharedString::from(format!("trouble-hint-{}", approval.id)), cx, |window, cx| InputState::new(window, cx).placeholder("What it's missing"));
+fn stuck(
+    session: &Entity<AgentSession>,
+    approval: &Approval,
+    facts: &HashMap<String, String>,
+    window: &mut Window,
+    cx: &mut App,
+    t: &Tokens,
+) -> Div {
+    let hint = window.use_keyed_state(SharedString::from(format!("trouble-hint-{}", approval.id)), cx, |window, cx| {
+        InputState::new(window, cx).placeholder("What it's missing")
+    });
     let focused = hint.read(cx).focus_handle(cx).is_focused(window);
     let id = approval.id.clone();
     let more = approval.options.iter().find(|option| &*option.id == "more").map(|option| option.label.clone()).unwrap_or_default();
@@ -814,11 +911,28 @@ pub fn today_banner(limit: f64, held: &[Entity<AgentSession>], cx: &mut App) -> 
                         .flex_1()
                         .min_w_0()
                         .gap(px(2.))
-                        .child(div().text_size(px(12.5)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(format!("You've used your {} for today.", dollars(limit))))
-                        .child(div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(format!("{paused} Your limit resets at midnight, {}.", until_midnight()))),
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .line_height(px(15.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text)
+                                .child(format!("You've used your {} for today.", dollars(limit))),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .line_height(px(17.))
+                                .text_color(t.text_secondary)
+                                .child(format!("{paused} Your limit resets at midnight, {}.", until_midnight())),
+                        ),
                 )
                 .child(Btn::new("today-change-limit", "Change limit").on_click(|_, window, cx| crate::spending::page::open(window, cx)))
-                .child(Btn::new("today-allow-more", format!("Allow {} more today", dollars(more))).primary().on_click(|_, _, cx| crate::spending::raise_for_today(cx))),
+                .child(
+                    Btn::new("today-allow-more", format!("Allow {} more today", dollars(more)))
+                        .primary()
+                        .on_click(|_, _, cx| crate::spending::raise_for_today(cx)),
+                ),
         )
         .when(n > 0, |this| {
             this.child(h_flex().w_full().gap(px(8.)).children(chips).when(n > shown, |this| {

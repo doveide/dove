@@ -190,8 +190,7 @@ fn append_loop(
         let mut body = Enc::new();
         body.bytes_always(2, request_id).int(3, seqno).bytes(4, &data);
         seqno += 1;
-        let timeout =
-            APPEND_BASE_TIMEOUT + Duration::from_secs(data.len().div_ceil(APPEND_BYTES_PER_SECOND) as u64);
+        let timeout = APPEND_BASE_TIMEOUT + Duration::from_secs(data.len().div_ceil(APPEND_BYTES_PER_SECOND) as u64);
         let mut request = http::agent().post(url).config().timeout_global(Some(timeout)).build();
         for (name, value) in headers {
             request = request.header(name.as_str(), value.as_str());
@@ -234,10 +233,6 @@ fn http_failure(what: &str, status: u16, body: &str) -> CursorError {
         status: Some(status),
         code: None,
         aborted: false,
-        message: if detail.is_empty() {
-            format!("{what} failed with HTTP {status}")
-        } else {
-            format!("{what} failed: {detail}")
-        },
+        message: if detail.is_empty() { format!("{what} failed with HTTP {status}") } else { format!("{what} failed: {detail}") },
     }
 }

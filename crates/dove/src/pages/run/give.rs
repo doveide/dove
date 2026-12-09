@@ -61,7 +61,8 @@ impl Paused {
             .take(MAX_VARIABLES)
             .map(|row| (row.depth, row.name.to_string(), row.value.to_string(), row.type_.map(|type_| type_.to_string())))
             .collect();
-        let watches = store.watch_rows().into_iter().filter(|row| row.depth == 0).map(|row| (row.name.to_string(), row.value.to_string())).collect();
+        let watches =
+            store.watch_rows().into_iter().filter(|row| row.depth == 0).map(|row| (row.name.to_string(), row.value.to_string())).collect();
         Some(Self {
             program: program.to_owned(),
             reason: reason.to_string(),
@@ -304,10 +305,7 @@ pub fn problems_list(diagnostics: &[dove_build::Diagnostic], root: &Path) -> Str
 /// warnings: the task's message.
 pub fn fix_problems(command: &str, failed: bool, diagnostics: &[dove_build::Diagnostic], root: &Path) -> String {
     let what = if failed { "fails with these errors" } else { "reports these warnings" };
-    format!(
-        "`{command}` {what}:\n\n{}\nFix them, then run `{command}` again to confirm.",
-        problems_list(diagnostics, root)
-    )
+    format!("`{command}` {what}:\n\n{}\nFix them, then run `{command}` again to confirm.", problems_list(diagnostics, root))
 }
 
 #[cfg(test)]

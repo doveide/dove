@@ -12,8 +12,7 @@ use std::{
 
 use dove_remote::{
     host::{self, HostKey},
-    sftp,
-    wsl,
+    sftp, wsl,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -44,10 +43,15 @@ pub(crate) struct Dismissed;
 #[derive(Clone, Debug, PartialEq)]
 enum Row {
     Host(HostKey),
-    Session { root: PathBuf },
+    Session {
+        root: PathBuf,
+    },
     /// A folder typed into the search field (`~/kestrel`, `/srv/app`), to
     /// open on the project's remote host.
-    Folder { key: HostKey, dir: String },
+    Folder {
+        key: HostKey,
+        dir: String,
+    },
     Add,
 }
 
@@ -79,15 +83,7 @@ impl HostSwitcher {
             }),
             cx.observe(&hosts, |_, _, cx| cx.notify()),
         ];
-        Self {
-            hosts,
-            query,
-            selected: 0,
-            keyed: false,
-            hovered: None,
-            opened: Instant::now(),
-            _subscriptions: subscriptions,
-        }
+        Self { hosts, query, selected: 0, keyed: false, hovered: None, opened: Instant::now(), _subscriptions: subscriptions }
     }
 
     pub(crate) fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -112,13 +108,7 @@ impl HostSwitcher {
             let sessions: Vec<_> = hosts
                 .sessions_on(&key)
                 .into_iter()
-                .filter(|group| {
-                    if query.is_empty() {
-                        &key == current
-                    } else {
-                        host_matches || matches(&group.name())
-                    }
-                })
+                .filter(|group| if query.is_empty() { &key == current } else { host_matches || matches(&group.name()) })
                 .collect();
             if host_matches || !sessions.is_empty() {
                 rows.push(Row::Host(key.clone()));
@@ -302,13 +292,7 @@ fn close(cx: &mut App) {
 /// Connect to `alias` over SFTP, then open the folder `pick` makes of its
 /// home. When files can't be reached the host is still usable in a
 /// terminal, so one opens in the current project instead.
-fn connect_then_open(
-    hosts: &Entity<Hosts>,
-    alias: String,
-    pick: Box<dyn FnOnce(&str) -> PathBuf>,
-    window: &mut Window,
-    cx: &mut App,
-) {
+fn connect_then_open(hosts: &Entity<Hosts>, alias: String, pick: Box<dyn FnOnce(&str) -> PathBuf>, window: &mut Window, cx: &mut App) {
     let key = HostKey::Ssh(alias.clone());
     hosts.update(cx, |hosts, cx| {
         hosts.connecting = Some(key.clone());
@@ -332,11 +316,7 @@ fn connect_then_open(
                 match home {
                     Ok(home) => open_root(pick(&home), window, cx),
                     Err(err) => {
-                        notify_error(
-                            format!("Files on {alias} can't be reached ({err}); opened a terminal there instead"),
-                            window,
-                            cx,
-                        );
+                        notify_error(format!("Files on {alias} can't be reached ({err}); opened a terminal there instead"), window, cx);
                         if let Some(workspace) = cx.try_global::<PaneDeps>().and_then(|deps| deps.workspace.upgrade()) {
                             let cwd = PathBuf::from(format!("{}{alias}", host::SSH_PATH_SCHEME));
                             workspace.update(cx, |workspace, cx| workspace.new_terminal_in(cwd, window, cx));
@@ -455,11 +435,7 @@ impl HostSwitcher {
             Row::Host(key) if key == current => t.accent_tint,
             _ => t.hover_bg.opacity(0.),
         };
-        let bg = if lit > 0. && !matches!(row, Row::Host(key) if key == current) {
-            t.hover_bg.opacity(lit)
-        } else {
-            base
-        };
+        let bg = if lit > 0. && !matches!(row, Row::Host(key) if key == current) { t.hover_bg.opacity(lit) } else { base };
         let tile = |icon: IconName, filled: bool| {
             div()
                 .flex()
@@ -485,31 +461,14 @@ impl HostSwitcher {
                         v_flex()
                             .min_w_0()
                             .gap(px(1.))
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.text)
-                                    .child(hosts.label(key)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(t.text_muted)
-                                    .truncate()
-                                    .child(hosts.detail(key, !is_current)),
-                            ),
+                            .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(hosts.label(key)))
+                            .child(div().text_size(px(11.5)).text_color(t.text_muted).truncate().child(hosts.detail(key, !is_current))),
                     )
                     .child(div().flex_1())
-                    .when(is_current, |this| {
-                        this.child(Icon::new(IconName::Check).size(px(15.)).text_color(t.accent))
-                    })
+                    .when(is_current, |this| this.child(Icon::new(IconName::Check).size(px(15.)).text_color(t.accent)))
             }
             Row::Session { root: session } => {
-                let group = hosts
-                    .sessions_on(&HostKey::of_path(session))
-                    .into_iter()
-                    .find(|group| same_root(&group.root, session));
+                let group = hosts.sessions_on(&HostKey::of_path(session)).into_iter().find(|group| same_root(&group.root, session));
                 let is_current = root.is_some_and(|root| same_root(root, session));
                 h_flex()
                     .h(px(32.))
@@ -517,17 +476,8 @@ impl HostSwitcher {
                     .pr(px(10.))
                     .gap(px(8.))
                     .rounded(px(8.))
-                    .child(
-                        Icon::new(IconName::Layers)
-                            .size(px(14.))
-                            .text_color(if is_current { t.accent } else { t.text_muted }),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(t.text)
-                            .child(group.as_ref().map(|group| group.name()).unwrap_or_default()),
-                    )
+                    .child(Icon::new(IconName::Layers).size(px(14.)).text_color(if is_current { t.accent } else { t.text_muted }))
+                    .child(div().text_size(px(12.5)).text_color(t.text).child(group.as_ref().map(|group| group.name()).unwrap_or_default()))
                     .child(
                         div()
                             .text_size(px(11.5))
@@ -535,9 +485,7 @@ impl HostSwitcher {
                             .child(group.map(|group| group.detail(now_ms())).unwrap_or_default()),
                     )
                     .child(div().flex_1())
-                    .when(is_current, |this| {
-                        this.child(div().text_size(px(11.5)).text_color(t.accent).child("current"))
-                    })
+                    .when(is_current, |this| this.child(div().text_size(px(11.5)).text_color(t.accent).child("current")))
             }
             Row::Folder { key, dir } => h_flex()
                 .h(px(36.))
@@ -546,12 +494,7 @@ impl HostSwitcher {
                 .rounded(px(9.))
                 .child(tile(IconName::FolderOpen, false))
                 .child(div().text_size(px(13.)).text_color(t.text).child(format!("Open {dir}")))
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(t.text_muted)
-                        .child(format!("on {}", hosts.label(key))),
-                ),
+                .child(div().text_size(px(11.5)).text_color(t.text_muted).child(format!("on {}", hosts.label(key)))),
             Row::Add => h_flex()
                 .h(px(36.))
                 .px(px(10.))
@@ -570,17 +513,12 @@ impl HostSwitcher {
                         .child(Icon::new(IconName::Plus).size(px(14.)).text_color(t.text_secondary)),
                 )
                 .child(div().text_size(px(13.)).text_color(t.text).child("Add a host…"))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(11.5))
-                        .text_color(t.text_muted)
-                        .child(match NewHost::parse(&self.query.read(cx).value()) {
-                            Some(new) => format!("add {} to ~/.ssh/config", new.alias),
-                            None => "ssh host, user@host or a tailnet name".into(),
-                        }),
-                ),
+                .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(
+                    match NewHost::parse(&self.query.read(cx).value()) {
+                        Some(new) => format!("add {} to ~/.ssh/config", new.alias),
+                        None => "ssh host, user@host or a tailnet name".into(),
+                    },
+                )),
         };
         let row = row.clone();
         element
@@ -622,15 +560,7 @@ impl Render for HostSwitcher {
             .rounded(px(9.))
             .bg(t.raised_bg)
             .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted))
-            .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&self.query)
-                        .appearance(false)
-                        .px_0()
-                        .py_0()
-                        .text_size(px(12.5)),
-                ),
-            )
+            .child(div().flex_1().min_w_0().child(Input::new(&self.query).appearance(false).px_0().py_0().text_size(px(12.5))))
             .child(kbd(crate::actions::secondary_name!(), &t))
             .child(kbd("Shift", &t))
             .child(kbd("J", &t));
@@ -652,20 +582,11 @@ impl Render for HostSwitcher {
             .pt(px(8.))
             .px(px(10.))
             .pb(px(4.))
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(7.))
-                    .rounded_full()
-                    .bg(if running { t.status_done } else { t.text_muted }),
-            )
+            .child(div().flex_none().size(px(7.)).rounded_full().bg(if running { t.status_done } else { t.text_muted }))
             .child(div().flex_1().min_w_0().text_size(px(11.5)).text_color(t.text_secondary).child(footer));
 
-        let row_elements: Vec<AnyElement> = rows
-            .iter()
-            .enumerate()
-            .map(|(ix, row)| self.render_row(ix, row, &current, root.as_deref(), window, cx))
-            .collect();
+        let row_elements: Vec<AnyElement> =
+            rows.iter().enumerate().map(|(ix, row)| self.render_row(ix, row, &current, root.as_deref(), window, cx)).collect();
 
         let viewport = window.viewport_size();
         let card = v_flex()
@@ -696,11 +617,9 @@ impl Render for HostSwitcher {
             .child(div().w_full().h(px(1.)).flex_none().bg(t.border))
             .child(footer)
             // Drop from the strip with the path popover's spring.
-            .with_spring(
-                "host-switcher-in",
-                SpringAnimation::new(motion::spring_pop()).to(1f32).from(0f32),
-                |card, p| card.opacity(p.clamp(0., 1.)).top(px((1. - p) * -8.)),
-            );
+            .with_spring("host-switcher-in", SpringAnimation::new(motion::spring_pop()).to(1f32).from(0f32), |card, p| {
+                card.opacity(p.clamp(0., 1.)).top(px((1. - p) * -8.))
+            });
 
         deferred(
             anchored()

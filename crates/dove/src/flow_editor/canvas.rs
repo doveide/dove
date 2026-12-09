@@ -50,11 +50,9 @@ use super::{
 };
 use crate::{
     actions::{
-        FLOW_CANVAS_CONTEXT, FlowCopy, FlowCut, FlowDelete, FlowDuplicate, FlowEnterSwarm, FlowFit, FlowFrameSelection,
-        FlowMakeSwarm, FlowNextPin, FlowNudgeDown, FlowNudgeDownFar, FlowNudgeLeft, FlowNudgeLeftFar, FlowNudgeRight,
-        FlowNudgeRightFar, FlowNudgeUp, FlowNudgeUpFar, FlowPaste, FlowPrevPin, FlowQuickAdd, FlowRedo, FlowSelectAll,
-        FlowUndo, FlowUngroup, FlowZoomIn,
-        FlowZoomOut,
+        FLOW_CANVAS_CONTEXT, FlowCopy, FlowCut, FlowDelete, FlowDuplicate, FlowEnterSwarm, FlowFit, FlowFrameSelection, FlowMakeSwarm,
+        FlowNextPin, FlowNudgeDown, FlowNudgeDownFar, FlowNudgeLeft, FlowNudgeLeftFar, FlowNudgeRight, FlowNudgeRightFar, FlowNudgeUp,
+        FlowNudgeUpFar, FlowPaste, FlowPrevPin, FlowQuickAdd, FlowRedo, FlowSelectAll, FlowUndo, FlowUngroup, FlowZoomIn, FlowZoomOut,
     },
     motion,
     theme::{Tokens, tokens, with_alpha},
@@ -188,19 +186,56 @@ enum Target {
 #[derive(Clone, Debug)]
 enum Gesture {
     Idle,
-    Panning { from: Point<Pixels>, pan0: Pos },
+    Panning {
+        from: Point<Pixels>,
+        pan0: Pos,
+    },
     /// Pressed on a card; becomes a move past the slop.
-    Pressed { node: NodeId, from: Point<Pixels>, additive: bool },
-    Moving { from: Pos, starts: Vec<(NodeId, Pos)>, snap: bool },
-    Connecting { from: DragEnd, cursor: Pos, target: Option<Target>, replacing: Option<WireId> },
-    Marquee { from: Pos, to: Pos, base: Selection },
+    Pressed {
+        node: NodeId,
+        from: Point<Pixels>,
+        additive: bool,
+    },
+    Moving {
+        from: Pos,
+        starts: Vec<(NodeId, Pos)>,
+        snap: bool,
+    },
+    Connecting {
+        from: DragEnd,
+        cursor: Pos,
+        target: Option<Target>,
+        replacing: Option<WireId>,
+    },
+    Marquee {
+        from: Pos,
+        to: Pos,
+        base: Selection,
+    },
     /// A reroute dot: the wire as it was, which dot.
-    Dot { before: Wire, index: usize },
+    Dot {
+        before: Wire,
+        index: usize,
+    },
     /// A comment's title (moving it and the nodes inside) or its corner.
-    CommentMove { before: Vec<Comment>, id: String, from: Pos, start: Rect, nodes: Vec<(NodeId, Pos)> },
-    CommentSize { before: Vec<Comment>, id: String, from: Pos, start: Rect },
+    CommentMove {
+        before: Vec<Comment>,
+        id: String,
+        from: Pos,
+        start: Rect,
+        nodes: Vec<(NodeId, Pos)>,
+    },
+    CommentSize {
+        before: Vec<Comment>,
+        id: String,
+        from: Pos,
+        start: Rect,
+    },
     /// Pressed in the run view: a click once let go without moving.
-    RunPress { from: Point<Pixels>, pan0: Pos },
+    RunPress {
+        from: Point<Pixels>,
+        pan0: Pos,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -408,7 +443,9 @@ fn reaches(graph: &dove_flow::model::Graph, start: &NodeId, goal: &NodeId) -> bo
         if !seen.insert(node.clone()) {
             continue;
         }
-        stack.extend(graph.wires.iter().filter(|wire| wire.kind == WireKind::RunsNext && wire.from.node == node).map(|wire| wire.to.node.clone()));
+        stack.extend(
+            graph.wires.iter().filter(|wire| wire.kind == WireKind::RunsNext && wire.from.node == node).map(|wire| wire.to.node.clone()),
+        );
     }
     false
 }
@@ -675,11 +712,7 @@ impl FlowCanvas {
 
     /// Each installed server and its tools (as last listed).
     fn installed_tools(installed: Option<&[String]>, cx: &App) -> Vec<(String, Vec<String>)> {
-        installed
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|name| Some((name.clone(), crate::ai::mcp::tools_of(name, cx)?.0)))
-            .collect()
+        installed.unwrap_or_default().iter().filter_map(|name| Some((name.clone(), crate::ai::mcp::tools_of(name, cx)?.0))).collect()
     }
 
     /// The installed servers' names, read once when the flow has a node
@@ -744,12 +777,23 @@ impl FlowCanvas {
                                         if let Some(grant) = missing.and_then(|missing| grants.remove(&missing)) {
                                             let grant = match grant {
                                                 dove_flow::model::McpGrant::Only(listed) => {
-                                                    let theirs = tools.iter().find(|(name, _)| *name == to).map(|(_, list)| list.as_slice()).unwrap_or_default();
-                                                    let first = |name: &str| name.split(['_', '-', '.']).next().unwrap_or_default().to_ascii_lowercase();
+                                                    let theirs = tools
+                                                        .iter()
+                                                        .find(|(name, _)| *name == to)
+                                                        .map(|(_, list)| list.as_slice())
+                                                        .unwrap_or_default();
+                                                    let first = |name: &str| {
+                                                        name.split(['_', '-', '.']).next().unwrap_or_default().to_ascii_lowercase()
+                                                    };
                                                     dove_flow::model::McpGrant::Only(
                                                         listed
                                                             .iter()
-                                                            .filter_map(|tool| theirs.iter().find(|other| *other == tool || first(other) == first(tool)).cloned())
+                                                            .filter_map(|tool| {
+                                                                theirs
+                                                                    .iter()
+                                                                    .find(|other| *other == tool || first(other) == first(tool))
+                                                                    .cloned()
+                                                            })
                                                             .collect(),
                                                     )
                                                 }
@@ -809,7 +853,9 @@ impl FlowCanvas {
                     let instead = geometry::instead(&node.kind, &tools);
                     geometry::add_turned_off(&mut card, server, instead.as_ref().map(|(server, _)| server.as_str()));
                 }
-                if self.editable && let Some(problem) = problem(node) {
+                if self.editable
+                    && let Some(problem) = problem(node)
+                {
                     geometry::add_problem(&mut card, problem);
                 }
                 card.lines.extend(run_line(self.run.as_ref(), &node_path(doc.scope(), &node.id)).map(geometry::Line::Muted));
@@ -1001,9 +1047,11 @@ impl FlowCanvas {
             if let Some(run) = &self.run {
                 let scope = self.doc.read(cx).scope().to_vec();
                 let path: Arc<str> = node_path(&scope, &node.id).into();
-                if let Some((agent, _)) = run.nodes.get(&path).and_then(|state| {
-                    state.copies.iter().find(|(_, state)| *state == NodeState::Running).or(state.copies.first())
-                }) {
+                if let Some((agent, _)) = run
+                    .nodes
+                    .get(&path)
+                    .and_then(|state| state.copies.iter().find(|(_, state)| *state == NodeState::Running).or(state.copies.first()))
+                {
                     cx.emit(CanvasEvent::OpenCopy { agent: agent.clone() });
                 }
             }
@@ -1231,7 +1279,8 @@ impl FlowCanvas {
                     .iter()
                     .map(|comment| if comment.id == id { Comment { at, ..comment.clone() } } else { comment.clone() })
                     .collect();
-                let moves: Vec<(NodeId, Pos)> = nodes.iter().map(|(node, at)| (node.clone(), [at[0] + shift[0], at[1] + shift[1]])).collect();
+                let moves: Vec<(NodeId, Pos)> =
+                    nodes.iter().map(|(node, at)| (node.clone(), [at[0] + shift[0], at[1] + shift[1]])).collect();
                 self.doc.update(cx, |doc, cx| {
                     doc.preview_comments(comments, cx);
                     doc.preview_moves(&moves, cx);
@@ -1241,7 +1290,11 @@ impl FlowCanvas {
                 let size = [(start.w + world[0] - from[0]).max(160.), (start.h + world[1] - from[1]).max(80.)];
                 let comments = before
                     .iter()
-                    .map(|comment| if comment.id == id { Comment { size: geometry::snap(size), ..comment.clone() } } else { comment.clone() })
+                    .map(
+                        |comment| {
+                            if comment.id == id { Comment { size: geometry::snap(size), ..comment.clone() } } else { comment.clone() }
+                        },
+                    )
                     .collect();
                 self.doc.update(cx, |doc, cx| doc.preview_comments(comments, cx));
             }
@@ -1285,7 +1338,14 @@ impl FlowCanvas {
         cx.notify();
     }
 
-    fn end_connect(&mut self, from: DragEnd, target: Option<Target>, replacing: Option<WireId>, position: Point<Pixels>, cx: &mut Context<Self>) {
+    fn end_connect(
+        &mut self,
+        from: DragEnd,
+        target: Option<Target>,
+        replacing: Option<WireId>,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
         match target {
             Some(Target::Fits(hit)) => match self.candidate(&from, &hit, replacing.as_ref(), cx) {
                 Ok((wire, replaces)) => self.doc.update(cx, |doc, cx| doc.connect(wire, replaces, cx)),
@@ -1302,9 +1362,13 @@ impl FlowCanvas {
                 } else {
                     (node, from.hit.port.node.clone())
                 };
-                let exists = self.doc.read(cx).graph().wires.iter().any(|wire| {
-                    geometry::is_ask(wire) && wire.from.node == asker && wire.to.node == asked
-                });
+                let exists = self
+                    .doc
+                    .read(cx)
+                    .graph()
+                    .wires
+                    .iter()
+                    .any(|wire| geometry::is_ask(wire) && wire.from.node == asker && wire.to.node == asked);
                 if exists {
                     cx.emit(CanvasEvent::Notice("It can ask that one already.".into()));
                     return;
@@ -1328,7 +1392,8 @@ impl FlowCanvas {
                 if let Some(lifted) = replacing {
                     // Let go on nothing: the lifted wire is gone.
                     self.doc.update(cx, |doc, cx| {
-                        if let Some(edit) = super::edit::Edit::remove(doc.flow(), doc.scope(), &BTreeSet::new(), &BTreeSet::from([lifted])) {
+                        if let Some(edit) = super::edit::Edit::remove(doc.flow(), doc.scope(), &BTreeSet::new(), &BTreeSet::from([lifted]))
+                        {
                             doc.apply(edit, cx);
                         }
                     });
@@ -1470,7 +1535,12 @@ impl FlowCanvas {
                 let pins = self.focusable_pins(cx);
                 if let Some(pin) = self.focus_pin.and_then(|at| pins.get(at)) {
                     let screen = self.world_to_window(pin.at);
-                    cx.emit(CanvasEvent::QuickAdd { screen, world: [pin.at[0] + 80., pin.at[1]], from: Some(pin.port.clone()), connect: true });
+                    cx.emit(CanvasEvent::QuickAdd {
+                        screen,
+                        world: [pin.at[0] + 80., pin.at[1]],
+                        from: Some(pin.port.clone()),
+                        connect: true,
+                    });
                 } else {
                     self.comment_around_selection(cx);
                 }
@@ -1498,7 +1568,13 @@ impl FlowCanvas {
         self.doc.update(cx, |doc, cx| {
             let mut comments = doc.graph().comments.clone();
             let id = doc.comment_id();
-            comments.push(Comment { id, at: geometry::snap([rect.x, rect.y]), size: geometry::snap([rect.w, rect.h]), text: "Comment".to_owned(), color: None });
+            comments.push(Comment {
+                id,
+                at: geometry::snap([rect.x, rect.y]),
+                size: geometry::snap([rect.w, rect.h]),
+                text: "Comment".to_owned(),
+                color: None,
+            });
             doc.set_comments(comments, None, cx);
         });
     }
@@ -1687,7 +1763,14 @@ impl Render for FlowCanvas {
                             .rounded_t(px(8. * z))
                             .bg(with_alpha(hue, 0x26))
                             .child(Icon::new(IconName::MessageSquare).size(px(13. * z)).text_color(hue))
-                            .child(div().truncate().text_size(px(12.5 * z)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(comment.text.clone())),
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.5 * z))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.text)
+                                    .child(comment.text.clone()),
+                            ),
                     )
                     .into_any_element()
             })
@@ -1740,7 +1823,8 @@ impl Render for FlowCanvas {
                     .map(|(node, card)| geometry::node_rect(node, card))
                     .reduce(|a, b| a.union(&b))?
                     .inflate(16.);
-                let alone = !self.layout.cards.iter().any(|(node, card)| !picked(node) && geometry::node_rect(node, card).intersects(&outline));
+                let alone =
+                    !self.layout.cards.iter().any(|(node, card)| !picked(node) && geometry::node_rect(node, card).intersects(&outline));
                 alone.then_some(outline)
             })
             .flatten();
@@ -1907,7 +1991,8 @@ impl Render for FlowCanvas {
         // Moving dots on wires into running nodes, from nodes this run
         // reached (a loop back that hasn't fired stays still), while the
         // window is active.
-        let state_of = |node: &NodeId| self.run.as_ref().and_then(|run| run.nodes.get(node_path(&scope, node).as_str())).map(|node| &node.state);
+        let state_of =
+            |node: &NodeId| self.run.as_ref().and_then(|run| run.nodes.get(node_path(&scope, node).as_str())).map(|node| &node.state);
         let running: BTreeSet<NodeId> = self
             .layout
             .cards
@@ -1963,7 +2048,10 @@ impl Render for FlowCanvas {
             // A "then" carries nothing to name: no pill, its usual label stays.
             if let Some(label) = lit.get(&path_of(wire.id.as_str())).filter(|label| !label.is_empty()) {
                 let icon = geometry::is_ask(wire).then_some(IconName::Reply);
-                labels.push(centred_at(spot(path, label, icon.is_some()), pill(icon, label.clone().into(), with_alpha(color, 0x80), &t)).into_any_element());
+                labels.push(
+                    centred_at(spot(path, label, icon.is_some()), pill(icon, label.clone().into(), with_alpha(color, 0x80), &t))
+                        .into_any_element(),
+                );
                 continue;
             }
             if !label_zoom {
@@ -1971,8 +2059,12 @@ impl Render for FlowCanvas {
             }
             let at = view.to_screen(path.label_at);
             if let Some(retry) = wire.retry {
-                let port = ports::find(&graph.node(&wire.from.node).map(|node| node.kind.clone()).unwrap_or(NodeKind::OnPrompt), &flow.swarms, &wire.from.port)
-                    .map_or_else(|| wire.from.port.to_string(), |port| port.label);
+                let port = ports::find(
+                    &graph.node(&wire.from.node).map(|node| node.kind.clone()).unwrap_or(NodeKind::OnPrompt),
+                    &flow.swarms,
+                    &wire.from.port,
+                )
+                .map_or_else(|| wire.from.port.to_string(), |port| port.label);
                 let text = format!("{port} · at most {retry}×");
                 labels.push(centred_at(spot(path, &text, false), pill(None, text.into(), with_alpha(color, 0x80), &t)).into_any_element());
             } else if geometry::is_ask(wire)
@@ -1997,7 +2089,11 @@ impl Render for FlowCanvas {
                 tip(
                     fit([at[0] + 14., at[1] + 12.], 280.),
                     280.,
-                    vec![("Can't connect".into(), t.red, true), (why[0].clone().into(), t.text, false), (why[1].clone().into(), t.text_secondary, false)],
+                    vec![
+                        ("Can't connect".into(), t.red, true),
+                        (why[0].clone().into(), t.text, false),
+                        (why[1].clone().into(), t.text_secondary, false),
+                    ],
                     &t,
                 )
                 .into_any_element(),
@@ -2010,7 +2106,19 @@ impl Render for FlowCanvas {
             let at = local(hit.at);
             // An input's tip hangs to its left, over the wire it comes in by.
             let place = fit(if hit.side == Side::Left { [at[0] - 280., at[1] + 18.] } else { [at[0] + 10., at[1] + 12.] }, 268.);
-            tips.push(tip(place, 268., lines.into_iter().enumerate().map(|(ix, line)| (line.into(), if ix <= 1 { t.text } else { t.text_secondary }, ix == 0)).collect(), &t).into_any_element());
+            tips.push(
+                tip(
+                    place,
+                    268.,
+                    lines
+                        .into_iter()
+                        .enumerate()
+                        .map(|(ix, line)| (line.into(), if ix <= 1 { t.text } else { t.text_secondary }, ix == 0))
+                        .collect(),
+                    &t,
+                )
+                .into_any_element(),
+            );
         } else if self.hover_dot && connecting.is_none() {
             let pointer = window.mouse_position();
             let at = self.local(pointer);
@@ -2018,7 +2126,10 @@ impl Render for FlowCanvas {
                 tip(
                     fit([at[0] + 12., at[1] + 12.], 240.),
                     240.,
-                    vec![("Reroute dot".into(), t.text, true), ("Double-click a wire to add one. Drag it to bend the wire.".into(), t.text_secondary, false)],
+                    vec![
+                        ("Reroute dot".into(), t.text, true),
+                        ("Double-click a wire to add one. Drag it to bend the wire.".into(), t.text_secondary, false),
+                    ],
                     &t,
                 )
                 .into_any_element(),
@@ -2078,7 +2189,9 @@ impl Render for FlowCanvas {
                         let s = view.to_screen(at);
                         let r = (2.5 * view.zoom).max(1.5);
                         let c = point(bounds.origin.x + px(s[0]), bounds.origin.y + px(s[1]));
-                        window.paint_quad(fill(Bounds::new(point(c.x - px(r), c.y - px(r)), size(px(2. * r), px(2. * r))), *color).corner_radii(px(r)));
+                        window.paint_quad(
+                            fill(Bounds::new(point(c.x - px(r), c.y - px(r)), size(px(2. * r), px(2. * r))), *color).corner_radii(px(r)),
+                        );
                     }
                 }
             },
@@ -2363,7 +2476,11 @@ fn pin_tip(hit: &Hit, doc: &FlowDoc, carried: &HashMap<WireId, String>) -> Optio
         (Side::Right, Pin::Dot(ty)) => {
             let to: Vec<String> = graph.wires.iter().filter(|wire| wire.from == hit.port).map(|wire| name(&wire.to.node)).collect();
             let mut lines = vec![hit.label.clone()];
-            lines.push(if to.is_empty() { format!("{} · drag to see what takes it", ty.word()) } else { format!("{} · to {}", ty.word(), to.join(", ")) });
+            lines.push(if to.is_empty() {
+                format!("{} · drag to see what takes it", ty.word())
+            } else {
+                format!("{} · to {}", ty.word(), to.join(", "))
+            });
             Some(lines)
         }
         _ => None,
@@ -2373,9 +2490,7 @@ fn pin_tip(hit: &Hit, doc: &FlowDoc, carried: &HashMap<WireId, String>) -> Optio
 impl FlowCanvas {
     fn render_legend(&self, t: &Tokens) -> impl IntoElement {
         let f = &t.flow;
-        let dot = |color: Hsla, label: &'static str| {
-            h_flex().gap(px(5.)).child(div().size(px(8.)).rounded_full().bg(color)).child(label)
-        };
+        let dot = |color: Hsla, label: &'static str| h_flex().gap(px(5.)).child(div().size(px(8.)).rounded_full().bg(color)).child(label);
         h_flex()
             .id("flow-legend")
             .absolute()

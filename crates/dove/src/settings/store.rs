@@ -106,9 +106,7 @@ fn with_user<R>(f: impl FnOnce(&Values, &Values) -> R) -> R {
         cache.launch_user.get_or_insert_with(|| read.clone());
         cache.user = Some(read);
     }
-    let Cache { user: Some(user), launch_user: Some(launch), .. } = &*cache else {
-        unreachable!("both are set above")
-    };
+    let Cache { user: Some(user), launch_user: Some(launch), .. } = &*cache else { unreachable!("both are set above") };
     f(user, launch)
 }
 
@@ -238,9 +236,7 @@ pub fn awaiting_restart(root: Option<&Path>) -> Vec<&'static Setting> {
     };
     registry::all()
         .filter(|setting| setting.restart.is_some())
-        .filter(|setting| {
-            resolve(setting, &user, project.as_ref()) != resolve(setting, &launch_user, launch_project.as_ref())
-        })
+        .filter(|setting| resolve(setting, &user, project.as_ref()) != resolve(setting, &launch_user, launch_project.as_ref()))
         .collect()
 }
 
@@ -357,8 +353,7 @@ pub fn reload(cx: &mut App) {
 /// A file was saved in dove's editor: settings that live in it apply.
 pub fn file_saved(path: &Path, cx: &mut App) {
     let is_settings = path.file_name().is_some_and(|name| name == "settings.json")
-        && (same_file(path, &user_file())
-            || path.parent().and_then(Path::file_name).is_some_and(|dir| dir == ".dove"));
+        && (same_file(path, &user_file()) || path.parent().and_then(Path::file_name).is_some_and(|dir| dir == ".dove"));
     if is_settings {
         reload(cx);
     }
@@ -407,7 +402,8 @@ mod tests {
 
     const TAB: Setting = Setting::new("editor.tab_size", Page::Editor, "Typing", "Tab size", Def::Int(4), Control::Toggle).project();
     const USER_ONLY: Setting = Setting::new("files.auto_save", Page::General, "Files", "Save", Def::Bool(true), Control::Toggle);
-    const OLD: Setting = Setting::new("appearance.smooth_caret", Page::Appearance, "", "", Def::Bool(true), Control::Toggle).legacy("/smooth_caret");
+    const OLD: Setting =
+        Setting::new("appearance.smooth_caret", Page::Appearance, "", "", Def::Bool(true), Control::Toggle).legacy("/smooth_caret");
 
     fn obj(value: Value) -> Values {
         value.as_object().cloned().unwrap()

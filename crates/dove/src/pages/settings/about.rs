@@ -45,12 +45,26 @@ pub const SETTINGS: &[Setting] = &[
     Setting::new("about.bug", Page::About, "Something wrong, or an idea?", "Report a bug", Def::Null, Control::Custom(report_bug))
         .desc("Opens a new GitHub issue with your Dove version and system filled in. You add logs only if you want to.")
         .words("issue crash problem feedback"),
-    Setting::new("about.idea", Page::About, "Something wrong, or an idea?", "Suggest an idea", Def::Null, Control::Custom(open_discussions))
-        .desc("GitHub Discussions, where features are planned in the open.")
-        .words("feature request feedback discussions"),
-    Setting::new("about.contribute", Page::About, "Something wrong, or an idea?", "Contribute", Def::Null, Control::Custom(open_good_first))
-        .desc("Issues marked good first issue are a gentle start.")
-        .words("help code pull request"),
+    Setting::new(
+        "about.idea",
+        Page::About,
+        "Something wrong, or an idea?",
+        "Suggest an idea",
+        Def::Null,
+        Control::Custom(open_discussions),
+    )
+    .desc("GitHub Discussions, where features are planned in the open.")
+    .words("feature request feedback discussions"),
+    Setting::new(
+        "about.contribute",
+        Page::About,
+        "Something wrong, or an idea?",
+        "Contribute",
+        Def::Null,
+        Control::Custom(open_good_first),
+    )
+    .desc("Issues marked good first issue are a gentle start.")
+    .words("help code pull request"),
     Setting::new("about.docs", Page::About, " ", "Docs", Def::Null, Control::Custom(open_docs)).words("documentation manual help"),
     Setting::new("about.licenses", Page::About, " ", "Licenses", Def::Null, Control::Block(licenses_row))
         .words("open source third party mit apache"),
@@ -94,7 +108,9 @@ fn update_line(state: &UpdateState, t: &Tokens) -> (Option<(IconName, Hsla)>, St
     match state {
         UpdateState::Unknown => (None, "Not checked yet".to_string()),
         UpdateState::Checking => (Some((IconName::RefreshCw, t.text_muted)), "Checking for updates\u{2026}".to_string()),
-        UpdateState::UpToDate { checked } => (Some((IconName::CircleCheck, t.green)), format!("Up to date \u{b7} checked {}", checked_ago(*checked))),
+        UpdateState::UpToDate { checked } => {
+            (Some((IconName::CircleCheck, t.green)), format!("Up to date \u{b7} checked {}", checked_ago(*checked)))
+        }
         UpdateState::Newer { version, .. } => (Some((IconName::CircleArrowUp, t.blue)), format!("Dove {version} is out")),
         UpdateState::Failed(why) => (Some((IconName::TriangleAlert, t.yellow)), why.clone()),
     }
@@ -146,7 +162,13 @@ fn hero(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
                         .text_color(t.text)
                         .child(format!("Dove {}", updates::VERSION)),
                 )
-                .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text_secondary).child("Free and open source \u{b7} Apache-2.0 license"))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .line_height(px(15.))
+                        .text_color(t.text_secondary)
+                        .child("Free and open source \u{b7} Apache-2.0 license"),
+                )
                 .child(
                     div()
                         .flex()
@@ -155,7 +177,9 @@ fn hero(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
                         .when_some(icon, |this, (icon, color)| this.child(Icon::new(icon).size(px(12.)).text_color(color)))
                         .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_muted).child(line))
                         .when(newer, |this| {
-                            this.child(kit::link("see-release", "See what's new", 12., &t, |_, cx| cx.open_url(&format!("{GITHUB}/releases"))))
+                            this.child(kit::link("see-release", "See what's new", 12., &t, |_, cx| {
+                                cx.open_url(&format!("{GITHUB}/releases"))
+                            }))
                         }),
                 ),
         )
@@ -164,7 +188,16 @@ fn hero(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
         .into_any_element()
 }
 
-fn community_card(id: &'static str, logo: &'static str, logo_color: Hsla, title: &'static str, body: &'static str, link: &'static str, url: &'static str, t: &Tokens) -> AnyElement {
+fn community_card(
+    id: &'static str,
+    logo: &'static str,
+    logo_color: Hsla,
+    title: &'static str,
+    body: &'static str,
+    link: &'static str,
+    url: &'static str,
+    t: &Tokens,
+) -> AnyElement {
     div()
         .id(id)
         .flex()
@@ -268,10 +301,12 @@ fn licenses_row(_: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
             div()
                 .id("about-licenses")
                 .cursor_pointer()
-                .on_click(move |_, _, cx| toggle.update(cx, |open, cx| {
-                    *open = !*open;
-                    cx.notify();
-                }))
+                .on_click(move |_, _, cx| {
+                    toggle.update(cx, |open, cx| {
+                        *open = !*open;
+                        cx.notify();
+                    })
+                })
                 .child(kit::plain_row(
                     "Licenses",
                     Some(summary.into()),
@@ -286,15 +321,8 @@ fn licenses_row(_: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
         )
         .when(shown && count > 0, |this| {
             this.child(
-                div()
-                    .id("about-license-list")
-                    .flex()
-                    .flex_col()
-                    .max_h(px(320.))
-                    .overflow_y_scroll()
-                    .px(px(14.))
-                    .pb(px(10.))
-                    .children(licenses::PACKAGES.iter().map(|(name, version, license)| {
+                div().id("about-license-list").flex().flex_col().max_h(px(320.)).overflow_y_scroll().px(px(14.)).pb(px(10.)).children(
+                    licenses::PACKAGES.iter().map(|(name, version, license)| {
                         div()
                             .flex()
                             .items_center()
@@ -304,7 +332,8 @@ fn licenses_row(_: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
                             .child(div().text_size(px(11.5)).text_color(t.text_faint).child(*version))
                             .child(div().flex_1())
                             .child(div().text_size(px(11.5)).text_color(t.text_muted).child(*license))
-                    })),
+                    }),
+                ),
             )
         })
         .into_any_element()

@@ -63,7 +63,8 @@ const POPULAR: [(&str, &str, &str); 8] = [
 
 /// A key provider whose plan signs in instead: its id, the login's id, the
 /// plan's name (the old first run's Flock sign-in).
-const PLANS: [(&str, &str, &str); 2] = [("anthropic-api", "anthropic", "Claude Pro or Max"), ("openai", "openai-codex", "ChatGPT Plus or Pro")];
+const PLANS: [(&str, &str, &str); 2] =
+    [("anthropic-api", "anthropic", "Claude Pro or Max"), ("openai", "openai-codex", "ChatGPT Plus or Pro")];
 
 /// The step's state, kept in [`FirstRun`].
 pub(super) struct Connect {
@@ -142,7 +143,11 @@ fn probe_local() -> (Local, Local) {
     };
     let lm_studio = match local_get(1234, "/v1/models").and_then(|body| count_models(&body)) {
         Some(models) => Local::Running(models),
-        None if installed("lms", &["LM Studio", "LM Studio.app", "lm-studio"]) || dove_home::home_dir().is_some_and(|home| home.join(".lmstudio").is_dir()) => Local::NotRunning,
+        None if installed("lms", &["LM Studio", "LM Studio.app", "lm-studio"])
+            || dove_home::home_dir().is_some_and(|home| home.join(".lmstudio").is_dir()) =>
+        {
+            Local::NotRunning
+        }
         None => Local::NotInstalled,
     };
     (ollama, lm_studio)
@@ -223,7 +228,8 @@ impl FirstRun {
             self.connect.key_for = Some(id.clone());
             self.connect.check = Check::Empty;
             self.connect.check_task = None;
-            let placeholder = providers::provider(&id, cx).and_then(|info| info.key_help()?.placeholder.clone()).unwrap_or_else(|| "Paste a key".into());
+            let placeholder =
+                providers::provider(&id, cx).and_then(|info| info.key_help()?.placeholder.clone()).unwrap_or_else(|| "Paste a key".into());
             self.key.update(cx, |field, cx| {
                 field.set_value("", window, cx);
                 field.set_masked(true, window, cx);
@@ -385,28 +391,31 @@ impl FirstRun {
         let search_focused = self.search.read(cx).focus_handle(cx).is_focused(window);
         let offline = self.connect.online == Some(false);
         let filters = [(Filter::Popular, "Popular"), (Filter::Local, "On this computer"), (Filter::All, "All")];
-        let segmented = filters.iter().fold(div().flex().flex_none().items_center().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)), |row, (filter, label)| {
-            let on = self.connect.filter == *filter;
-            let filter = *filter;
-            row.child(
-                div()
-                    .id(SharedString::from(format!("connect-filter-{label}")))
-                    .py(px(3.))
-                    .px(px(10.))
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .when(on, |this| this.bg(t.veil(0x24)))
-                    .text_size(px(12.))
-                    .line_height(px(15.))
-                    .text_color(if on { t.text } else { t.text_secondary })
-                    .when(on, |this| this.font_weight(FontWeight::MEDIUM))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.connect.filter = filter;
-                        cx.notify();
-                    }))
-                    .child(*label),
-            )
-        });
+        let segmented = filters.iter().fold(
+            div().flex().flex_none().items_center().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)),
+            |row, (filter, label)| {
+                let on = self.connect.filter == *filter;
+                let filter = *filter;
+                row.child(
+                    div()
+                        .id(SharedString::from(format!("connect-filter-{label}")))
+                        .py(px(3.))
+                        .px(px(10.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .when(on, |this| this.bg(t.veil(0x24)))
+                        .text_size(px(12.))
+                        .line_height(px(15.))
+                        .text_color(if on { t.text } else { t.text_secondary })
+                        .when(on, |this| this.font_weight(FontWeight::MEDIUM))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.connect.filter = filter;
+                            cx.notify();
+                        }))
+                        .child(*label),
+                )
+            },
+        );
         let searching = !query.is_empty() || self.connect.filter == Filter::All;
         let found: Vec<&Provider> = list
             .iter()
@@ -427,7 +436,10 @@ impl FirstRun {
             });
         let mut column = div().flex().flex_col().w(px(758.));
         if let Some((id, var)) = env {
-            let name = list.iter().find(|info| *info.id() == id || info.credential() == id).map_or_else(|| id.to_string(), |info| tile_name(&info.entry.name, info.id()));
+            let name = list
+                .iter()
+                .find(|info| *info.id() == id || info.credential() == id)
+                .map_or_else(|| id.to_string(), |info| tile_name(&info.entry.name, info.id()));
             let use_id = id.clone();
             column = column.child(
                 ui::tinted(t.blue, 9.)
@@ -468,8 +480,16 @@ impl FirstRun {
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.))
-                                .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("You're offline"))
-                                .child(div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child("Cloud keys can't be checked right now. Dove saves them and checks when you're back.")),
+                                .child(
+                                    div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("You're offline"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .line_height(px(17.))
+                                        .text_color(t.text_secondary)
+                                        .child("Cloud keys can't be checked right now. Dove saves them and checks when you're back."),
+                                ),
                         ),
                 )
                 .child(div().h(px(14.)));
@@ -484,7 +504,9 @@ impl FirstRun {
             column = column.child(div().h(px(14.))).child(self.render_detail(&selected, &list, offline, window, cx));
         }
         if offline && let Local::Running(count) = self.connect.ollama {
-            column = column.child(div().h(px(12.))).child(div().text_size(px(12.)).text_color(t.text_muted).child(format!("Ollama keeps working offline: {count} models ready.")));
+            column = column.child(div().h(px(12.))).child(
+                div().text_size(px(12.)).text_color(t.text_muted).child(format!("Ollama keeps working offline: {count} models ready.")),
+            );
         }
         column.into_any_element()
     }
@@ -543,7 +565,8 @@ impl FirstRun {
     }
 
     fn render_tiles(&self, list: &[Provider], offline: bool, t: &Tokens, cx: &mut Context<Self>) -> Div {
-        let shown: Vec<&(&str, &str, &str)> = POPULAR.iter().filter(|(id, ..)| self.connect.filter != Filter::Local || is_local(id)).collect();
+        let shown: Vec<&(&str, &str, &str)> =
+            POPULAR.iter().filter(|(id, ..)| self.connect.filter != Filter::Local || is_local(id)).collect();
         let live = live(cx);
         let mut grid = div().flex().flex_col().gap(px(10.));
         for chunk in shown.chunks(4) {
@@ -568,7 +591,13 @@ impl FirstRun {
                         .px(px(12.))
                         .rounded(px(10.))
                         .cursor_pointer()
-                        .map(|this| if on { this.bg(with_alpha(t.blue, 0x14)).border(px(1.5)).border_color(t.blue) } else { this.bg(t.raised_bg).border_1().border_color(t.veil(0x14)).hover(|this| this.border_color(t.veil(0x24))) })
+                        .map(|this| {
+                            if on {
+                                this.bg(with_alpha(t.blue, 0x14)).border(px(1.5)).border_color(t.blue)
+                            } else {
+                                this.bg(t.raised_bg).border_1().border_color(t.veil(0x14)).hover(|this| this.border_color(t.veil(0x24)))
+                            }
+                        })
                         .when(dim, |this| this.opacity(0.45))
                         .on_click(cx.listener(move |this, _, window, cx| this.select(select.clone(), window, cx)))
                         .child(
@@ -577,11 +606,21 @@ impl FirstRun {
                                 .items_center()
                                 .gap(px(8.))
                                 .child(providers::tile(id, 26., t))
-                                .child(div().flex_1().text_size(px(13.)).line_height(px(16.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(name))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_size(px(13.))
+                                        .line_height(px(16.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text)
+                                        .child(name),
+                                )
                                 .when(connected, |this| this.child(Icon::new(IconName::CircleCheck).size(px(12.)).text_color(t.green))),
                         )
                         .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(offers))
-                        .when_some(status, |this, (text, color)| this.child(div().text_size(px(11.5)).line_height(px(14.)).text_color(color).child(text))),
+                        .when_some(status, |this, (text, color)| {
+                            this.child(div().text_size(px(11.5)).line_height(px(14.)).text_color(color).child(text))
+                        }),
                 );
             }
             grid = grid.child(row);
@@ -594,16 +633,14 @@ impl FirstRun {
         let rows = found.iter().take(60).enumerate().map(|(ix, info)| {
             let id = info.id().clone();
             let connected = live.contains(&id);
-            let offers = POPULAR
-                .iter()
-                .find(|(known, ..)| **known == *id)
-                .map(|(_, _, offers)| offers.to_string())
-                .unwrap_or_else(|| match info.models {
+            let offers = POPULAR.iter().find(|(known, ..)| **known == *id).map(|(_, _, offers)| offers.to_string()).unwrap_or_else(|| {
+                match info.models {
                     _ if info.local => "On this computer · free".to_string(),
                     0 => "Models through an API key".to_string(),
                     1 => "1 model".to_string(),
                     n => format!("{n} models"),
-                });
+                }
+            });
             let select = id.clone();
             div()
                 .id(("connect-row", ix))
@@ -622,11 +659,24 @@ impl FirstRun {
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .child(div().text_size(px(13.)).line_height(px(16.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(tile_name(&info.entry.name, &id)))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .line_height(px(16.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text)
+                                .child(tile_name(&info.entry.name, &id)),
+                        )
                         .child(div().truncate().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(offers)),
                 )
                 .child(if connected {
-                    div().flex().items_center().gap(px(5.)).child(Icon::new(IconName::CircleCheck).size(px(12.)).text_color(t.green)).child(div().text_size(px(12.)).text_color(t.text_secondary).child("Connected")).into_any_element()
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(Icon::new(IconName::CircleCheck).size(px(12.)).text_color(t.green))
+                        .child(div().text_size(px(12.)).text_color(t.text_secondary).child("Connected"))
+                        .into_any_element()
                 } else {
                     ui::outline_btn(("connect-add", ix), if info.local { "Set up" } else { "Add key" }, None, t)
                         .on_click(cx.listener(move |this, _, window, cx| this.select(select.clone(), window, cx)))
@@ -637,7 +687,19 @@ impl FirstRun {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(div().id("connect-list").flex().flex_col().max_h(px(318.)).overflow_y_scroll().rounded(px(10.)).bg(t.raised_bg).border_1().border_color(t.veil(0x14)).children(rows))
+            .child(
+                div()
+                    .id("connect-list")
+                    .flex()
+                    .flex_col()
+                    .max_h(px(318.))
+                    .overflow_y_scroll()
+                    .rounded(px(10.))
+                    .bg(t.raised_bg)
+                    .border_1()
+                    .border_color(t.veil(0x14))
+                    .children(rows),
+            )
             .child(
                 div()
                     .flex()
@@ -656,19 +718,41 @@ impl FirstRun {
                             .flex_col()
                             .gap(px(2.))
                             .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child("Can't find yours?"))
-                            .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child("Add any OpenAI-compatible server with a link and a key")),
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .line_height(px(14.))
+                                    .text_color(t.text_muted)
+                                    .child("Add any OpenAI-compatible server with a link and a key"),
+                            ),
                     )
-                    .child(ui::outline_btn("connect-by-hand", "Add by hand", None, t).on_click(|_, window, cx| dialog::open(Dialog::Compatible, window, cx))),
+                    .child(
+                        ui::outline_btn("connect-by-hand", "Add by hand", None, t)
+                            .on_click(|_, window, cx| dialog::open(Dialog::Compatible, window, cx)),
+                    ),
             )
     }
 
     fn render_detail(&self, id: &Arc<str>, list: &[Provider], offline: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let info = list.iter().find(|info| info.id() == id || info.credential() == *id);
-        let name = POPULAR.iter().find(|(known, ..)| *known == &**id).map_or_else(|| info.map_or_else(|| id.to_string(), |info| tile_name(&info.entry.name, id)), |(_, name, _)| name.to_string());
+        let name = POPULAR
+            .iter()
+            .find(|(known, ..)| *known == &**id)
+            .map_or_else(|| info.map_or_else(|| id.to_string(), |info| tile_name(&info.entry.name, id)), |(_, name, _)| name.to_string());
         let connected = has_models(id, cx);
         let key_url = info.and_then(|info| info.key_help()?.url.clone()).or_else(|| info.and_then(Provider::site));
-        let pill = |text: &'static str, hue: Hsla| div().px(px(7.)).py(px(1.)).rounded(px(5.)).bg(with_alpha(hue, 0x24)).text_size(px(11.)).line_height(px(13.)).text_color(hue).child(text);
+        let pill = |text: &'static str, hue: Hsla| {
+            div()
+                .px(px(7.))
+                .py(px(1.))
+                .rounded(px(5.))
+                .bg(with_alpha(hue, 0x24))
+                .text_size(px(11.))
+                .line_height(px(13.))
+                .text_color(hue)
+                .child(text)
+        };
         let local = is_local(id).then(|| self.local_state(id));
         let header = div()
             .flex()
@@ -698,11 +782,38 @@ impl FirstRun {
                         .child(div().text_size(px(12.)).text_color(t.text_muted).child(format!("Get a key at {host}"))),
                 )
             });
-        let line = |icon: IconName, color: Hsla, text: String, ink: Hsla| div().flex().items_start().gap(px(7.)).child(div().pt(px(1.5)).child(crate::kit::icon_or_spinner(icon, 12., color))).child(div().flex_1().min_w_0().text_size(px(12.)).line_height(px(17.)).text_color(ink).child(text));
-        let safe = line(IconName::Lock, t.text_muted, format!("Saved in {}. Never written into your project, and only ever sent to {name}.", dove_os::secrets::keychain_label()), t.text_muted);
-        let mut panel = div().flex().flex_col().gap(px(10.)).pt(px(14.)).pb(px(14.)).px(px(16.)).rounded(px(10.)).bg(t.veil(0x08)).border_1().border_color(t.veil(0x14)).child(header);
+        let line = |icon: IconName, color: Hsla, text: String, ink: Hsla| {
+            div()
+                .flex()
+                .items_start()
+                .gap(px(7.))
+                .child(div().pt(px(1.5)).child(crate::kit::icon_or_spinner(icon, 12., color)))
+                .child(div().flex_1().min_w_0().text_size(px(12.)).line_height(px(17.)).text_color(ink).child(text))
+        };
+        let safe = line(
+            IconName::Lock,
+            t.text_muted,
+            format!("Saved in {}. Never written into your project, and only ever sent to {name}.", dove_os::secrets::keychain_label()),
+            t.text_muted,
+        );
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .pt(px(14.))
+            .pb(px(14.))
+            .px(px(16.))
+            .rounded(px(10.))
+            .bg(t.veil(0x08))
+            .border_1()
+            .border_color(t.veil(0x14))
+            .child(header);
         let models_line = |count: usize| {
-            let names: Vec<String> = models::picker_models(cx).into_iter().filter(|(choice, _)| *choice.provider == **id).map(|(choice, _)| choice.name.to_string()).collect();
+            let names: Vec<String> = models::picker_models(cx)
+                .into_iter()
+                .filter(|(choice, _)| *choice.provider == **id)
+                .map(|(choice, _)| choice.name.to_string())
+                .collect();
             let count = count.max(names.len());
             match names.as_slice() {
                 [] => "Works.".to_string(),
@@ -714,27 +825,53 @@ impl FirstRun {
         };
         if let Some(state) = local {
             let (get_url, get_label, about) = match &**id {
-                "ollama" => ("https://ollama.com/download", "Get Ollama", "Runs open models like qwen3-coder on this computer. Free and private: nothing leaves your machine. Needs about 20 GB of disk for a good coding model."),
-                _ => ("https://lmstudio.ai", "Get LM Studio", "Runs open models on this computer, with a window to find and download them. Free and private: nothing leaves your machine."),
+                "ollama" => (
+                    "https://ollama.com/download",
+                    "Get Ollama",
+                    "Runs open models like qwen3-coder on this computer. Free and private: nothing leaves your machine. Needs about 20 GB of disk for a good coding model.",
+                ),
+                _ => (
+                    "https://lmstudio.ai",
+                    "Get LM Studio",
+                    "Runs open models on this computer, with a window to find and download them. Free and private: nothing leaves your machine.",
+                ),
             };
             panel = match state {
-                Local::Running(count) => panel.child(line(IconName::CircleCheck, t.green, format!("Works. {count} models on this computer, free."), t.text_secondary)),
-                Local::Unknown => panel.child(line(IconName::LoaderCircle, t.text_muted, format!("Looking for {name} on this computer…"), t.text_secondary)),
+                Local::Running(count) => panel.child(line(
+                    IconName::CircleCheck,
+                    t.green,
+                    format!("Works. {count} models on this computer, free."),
+                    t.text_secondary,
+                )),
+                Local::Unknown => panel.child(line(
+                    IconName::LoaderCircle,
+                    t.text_muted,
+                    format!("Looking for {name} on this computer…"),
+                    t.text_secondary,
+                )),
                 Local::NotRunning | Local::NotInstalled => panel
-                    .child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text_secondary).child(if state == Local::NotRunning {
-                        format!("{name} is installed but not running. Start it and Dove finds its models.")
-                    } else {
-                        about.to_string()
-                    }))
+                    .child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text_secondary).child(
+                        if state == Local::NotRunning {
+                            format!("{name} is installed but not running. Start it and Dove finds its models.")
+                        } else {
+                            about.to_string()
+                        },
+                    ))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(8.))
                             .when(state == Local::NotInstalled, |this| {
-                                this.child(ui::light_btn("connect-get-local", get_label, Some(IconName::ExternalLink), &t).on_click(move |_, _, cx| cx.open_url(get_url)))
+                                this.child(
+                                    ui::light_btn("connect-get-local", get_label, Some(IconName::ExternalLink), &t)
+                                        .on_click(move |_, _, cx| cx.open_url(get_url)),
+                                )
                             })
-                            .child(ui::outline_btn("connect-local-again", "Check again", Some(IconName::RefreshCw), &t).on_click(cx.listener(|this, _, _, cx| this.probe_now(cx))))
+                            .child(
+                                ui::outline_btn("connect-local-again", "Check again", Some(IconName::RefreshCw), &t)
+                                    .on_click(cx.listener(|this, _, _, cx| this.probe_now(cx))),
+                            )
                             .child(div().flex_1())
                             .child(div().text_size(px(11.5)).text_color(t.text_muted).child("Dove finds it as soon as it's running")),
                     ),
@@ -766,7 +903,15 @@ impl FirstRun {
                             ui::field_frame(false, false, &t)
                                 .flex_1()
                                 .child(Icon::new(IconName::Key).size(px(15.)).text_color(t.text_muted))
-                                .child(div().flex_1().truncate().font_family(t.mono_font.clone()).text_size(px(12.5)).text_color(t.text).child(hint))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .truncate()
+                                        .font_family(t.mono_font.clone())
+                                        .text_size(px(12.5))
+                                        .text_color(t.text)
+                                        .child(hint),
+                                )
                                 .when_some(credential, |this, credential| {
                                     let showing = shown.is_some();
                                     this.child(
@@ -775,12 +920,17 @@ impl FirstRun {
                                             .cursor_pointer()
                                             .text_size(px(12.))
                                             .text_color(t.blue)
-                                            .on_click(cx.listener(move |this, _, _, cx| this.show_saved_key(reveal_for.clone(), credential.clone(), !showing, cx)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.show_saved_key(reveal_for.clone(), credential.clone(), !showing, cx)
+                                            }))
                                             .child(if showing { "Hide" } else { "Show" }),
                                     )
                                 }),
                         )
-                        .child(ui::outline_btn("connect-remove", "Remove", None, &t).on_click(cx.listener(move |this, _, _, cx| this.remove_key(remove.clone(), cx)))),
+                        .child(
+                            ui::outline_btn("connect-remove", "Remove", None, &t)
+                                .on_click(cx.listener(move |this, _, _, cx| this.remove_key(remove.clone(), cx))),
+                        ),
                 )
                 .child(line(IconName::CircleCheck, t.green, models_line(count), t.text_secondary))
                 .child(safe)
@@ -789,8 +939,19 @@ impl FirstRun {
         if info.is_none_or(|info| info.key_help().is_none()) {
             let open = id.clone();
             return panel
-                .child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text_secondary).child(format!("{name} connects by signing in with your account in the browser.")))
-                .child(div().flex().child(ui::blue_btn("connect-sign-in", "Sign in…", None, &t).on_click(move |_, window, cx| dialog::open(Dialog::connect(open.clone()), window, cx))))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .line_height(px(18.))
+                        .text_color(t.text_secondary)
+                        .child(format!("{name} connects by signing in with your account in the browser.")),
+                )
+                .child(
+                    div().flex().child(
+                        ui::blue_btn("connect-sign-in", "Sign in…", None, &t)
+                            .on_click(move |_, window, cx| dialog::open(Dialog::connect(open.clone()), window, cx)),
+                    ),
+                )
                 .into_any_element();
         }
         let focused = self.key.read(cx).focus_handle(cx).is_focused(window);
@@ -833,9 +994,23 @@ impl FirstRun {
                                 .flex_1()
                                 .min_w_0()
                                 .font_family(t.mono_font.clone())
-                                .child(div().when(masked.is_some(), |this| this.opacity(0.)).child(Input::new(&self.key).appearance(false).px_0().py_0().text_size(px(12.5))))
+                                .child(
+                                    div()
+                                        .when(masked.is_some(), |this| this.opacity(0.))
+                                        .child(Input::new(&self.key).appearance(false).px_0().py_0().text_size(px(12.5))),
+                                )
                                 .when_some(masked, |this, masked| {
-                                    this.child(div().absolute().inset_0().flex().items_center().truncate().text_size(px(12.5)).text_color(t.text).child(masked))
+                                    this.child(
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .flex()
+                                            .items_center()
+                                            .truncate()
+                                            .text_size(px(12.5))
+                                            .text_color(t.text)
+                                            .child(masked),
+                                    )
                                 }),
                         )
                         .child(
@@ -855,13 +1030,24 @@ impl FirstRun {
                 .child(button),
         );
         panel = match check {
-            Check::Checking => panel
-                .child(line(IconName::LoaderCircle, t.blue, format!("Checking with {name}…"), t.text_secondary))
-                .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child("One tiny request to list models. It costs nothing.")),
+            Check::Checking => panel.child(line(IconName::LoaderCircle, t.blue, format!("Checking with {name}…"), t.text_secondary)).child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(14.))
+                    .text_color(t.text_muted)
+                    .child("One tiny request to list models. It costs nothing."),
+            ),
             Check::Invalid(error) => {
                 let error = refusal(&error);
                 panel
-                    .child(line(IconName::TriangleAlert, t.red, format!("{name} says this key isn't valid ({error}). It may have been deleted, or a character got cut off when copying."), t.text))
+                    .child(line(
+                        IconName::TriangleAlert,
+                        t.red,
+                        format!(
+                            "{name} says this key isn't valid ({error}). It may have been deleted, or a character got cut off when copying."
+                        ),
+                        t.text,
+                    ))
                     .when_some(key_url, |this, url| {
                         let shown = url.split("://").nth(1).unwrap_or(&url).trim_end_matches('/').to_string();
                         this.child(
@@ -884,10 +1070,18 @@ impl FirstRun {
                         )
                     })
             }
-            Check::Valid(count) => panel.child(line(IconName::CircleCheck, t.green, models_line(count.unwrap_or(0)), t.text_secondary)).child(safe),
-            Check::Empty if offline => panel.child(line(IconName::WifiOff, t.yellow, "Offline: Connect saves the key, and Dove checks it when you're back.".to_string(), t.text_secondary)),
+            Check::Valid(count) => {
+                panel.child(line(IconName::CircleCheck, t.green, models_line(count.unwrap_or(0)), t.text_secondary)).child(safe)
+            }
+            Check::Empty if offline => panel.child(line(
+                IconName::WifiOff,
+                t.yellow,
+                "Offline: Connect saves the key, and Dove checks it when you're back.".to_string(),
+                t.text_secondary,
+            )),
             Check::Empty => {
-                let plan = PLANS.iter().find(|(key, ..)| *key == &**id).filter(|(_, login, _)| list.iter().any(|info| &**info.id() == *login));
+                let plan =
+                    PLANS.iter().find(|(key, ..)| *key == &**id).filter(|(_, login, _)| list.iter().any(|info| &**info.id() == *login));
                 panel.child(safe).when_some(plan, |this, &(_, login, plan)| {
                     let login: Arc<str> = login.into();
                     this.child(
@@ -919,7 +1113,10 @@ impl FirstRun {
 
 /// A provider's name on its tile: "Anthropic API" reads "Anthropic".
 fn tile_name(name: &str, id: &str) -> String {
-    POPULAR.iter().find(|(known, ..)| *known == id).map_or_else(|| name.trim_end_matches(" API").to_string(), |(_, name, _)| name.to_string())
+    POPULAR
+        .iter()
+        .find(|(known, ..)| *known == id)
+        .map_or_else(|| name.trim_end_matches(" API").to_string(), |(_, name, _)| name.to_string())
 }
 
 /// Why a provider refused a key, as the bad-key line says it: the HTTP

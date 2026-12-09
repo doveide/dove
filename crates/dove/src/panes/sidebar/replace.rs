@@ -272,43 +272,42 @@ impl Render for ReplacePreview {
                 format!("{replaced} of {} changes", file.matches)
             };
             let skip = file.path.clone();
-            body = body.child(
-                h_flex()
-                    .w_full()
-                    .h(px(30.))
-                    .pl(px(14.))
-                    .pr(px(12.))
-                    .gap(px(8.))
-                    .bg(t.veil(0x09))
-                    .border_t_1()
-                    .border_color(t.veil(0x0f))
-                    .child(file_icon(&file.path, t.text_muted, &t).size(px(14.)).flex_none())
-                    .child(div().flex_none().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(name.clone()))
-                    .child(div().flex_shrink(1.).min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(dir))
-                    .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(count))
-                    .child(div().flex_1())
-                    .when_some(file.waits, |this, role| {
-                        this.child(
-                            h_flex()
+            body =
+                body.child(
+                    h_flex()
+                        .w_full()
+                        .h(px(30.))
+                        .pl(px(14.))
+                        .pr(px(12.))
+                        .gap(px(8.))
+                        .bg(t.veil(0x09))
+                        .border_t_1()
+                        .border_color(t.veil(0x0f))
+                        .child(file_icon(&file.path, t.text_muted, &t).size(px(14.)).flex_none())
+                        .child(div().flex_none().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(name.clone()))
+                        .child(div().flex_shrink(1.).min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(dir))
+                        .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(count))
+                        .child(div().flex_1())
+                        .when_some(file.waits, |this, role| {
+                            this.child(
+                                h_flex().flex_none().gap(px(5.)).child(role_icon(role, 13., &t)).child(
+                                    div().text_size(px(11.5)).text_color(role.color(&t)).child(format!("waits for {}", role.label())),
+                                ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("preview-skip-{}", file.relative)))
+                                .control(accesskit::Role::Button, format!("Skip {name}"), &t)
                                 .flex_none()
-                                .gap(px(5.))
-                                .child(role_icon(role, 13., &t))
-                                .child(div().text_size(px(11.5)).text_color(role.color(&t)).child(format!("waits for {}", role.label()))),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("preview-skip-{}", file.relative)))
-                            .control(accesskit::Role::Button, format!("Skip {name}"), &t)
-                            .flex_none()
-                            .cursor_pointer()
-                            .text_size(px(11.5))
-                            .text_color(t.text_secondary)
-                            .hover(|style| style.text_color(t.text))
-                            .child("Skip file")
-                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(PreviewEvent::SkipFile(skip.clone())))),
-                    ),
-            );
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .text_color(t.text_secondary)
+                                .hover(|style| style.text_color(t.text))
+                                .child("Skip file")
+                                .on_click(cx.listener(move |_, _, _, cx| cx.emit(PreviewEvent::SkipFile(skip.clone())))),
+                        ),
+                );
             let all = self.expanded.contains(&file.path);
             let shown = if all { file.changes.len() } else { file.changes.len().min(SHOWN) };
             for change in &file.changes[..shown] {
@@ -316,7 +315,11 @@ impl Render for ReplacePreview {
                 body = body.child(
                     v_flex()
                         .id(SharedString::from(format!("preview-{}-{}", file.relative, change.line)))
-                        .control(accesskit::Role::Link, format!("{name} line {}: {} becomes {}", change.line, change.old.trim(), change.new.trim()), &t)
+                        .control(
+                            accesskit::Role::Link,
+                            format!("{name} line {}: {} becomes {}", change.line, change.old.trim(), change.new.trim()),
+                            &t,
+                        )
                         .w_full()
                         .cursor_pointer()
                         .on_click(cx.listener(move |_, _, _, cx| cx.emit(PreviewEvent::Open(path.clone(), line))))
@@ -331,7 +334,11 @@ impl Render for ReplacePreview {
                     h_flex().h(px(24.)).pl(px(57.)).child(
                         div()
                             .id(SharedString::from(format!("preview-more-{}", file.relative)))
-                            .control(accesskit::Role::Button, format!("Show {more} more {} in {name}", if more == 1 { "change" } else { "changes" }), &t)
+                            .control(
+                                accesskit::Role::Button,
+                                format!("Show {more} more {} in {name}", if more == 1 { "change" } else { "changes" }),
+                                &t,
+                            )
                             .cursor_pointer()
                             .text_size(px(11.5))
                             .text_color(t.blue)
@@ -359,7 +366,9 @@ impl Render for ReplacePreview {
                     .pr(px(12.))
                     .gap(px(10.))
                     .child(Icon::new(IconName::Replace).size(px(13.)).text_color(t.text_secondary).flex_none())
-                    .child(div().flex_none().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Replace preview"))
+                    .child(
+                        div().flex_none().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Replace preview"),
+                    )
                     .child(
                         h_flex()
                             .flex_shrink(1.)
@@ -462,7 +471,11 @@ impl Render for AfterReplace {
                     .min_w_0()
                     .gap(px(2.))
                     .child(div().text_size(px(12.5)).text_color(t.text).child(self.title.clone()))
-                    .children(self.waiting.clone().map(|waiting| div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(waiting))),
+                    .children(
+                        self.waiting
+                            .clone()
+                            .map(|waiting| div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(waiting)),
+                    ),
             )
             .child(Btn::new("after-replace-undo", "Undo").small().on_click(cx.listener(|_, _, _, cx| cx.emit(AfterEvent::Undo))))
     }
@@ -502,7 +515,8 @@ pub fn preview_in(workspace: &WeakEntity<crate::workspace::Workspace>, file: Ent
 /// The after-replace card over `file`, the front file of `workspace`.
 pub fn after_in(workspace: &WeakEntity<crate::workspace::Workspace>, file: EntityId, cx: &App) -> Option<AnyElement> {
     let after = cx.try_global::<Overlays>()?.0.get(&workspace.entity_id())?.after.clone()?;
-    front(workspace, file, cx).then(|| div().absolute().bottom(px(16.)).left_0().right_0().flex().justify_center().child(after).into_any_element())
+    front(workspace, file, cx)
+        .then(|| div().absolute().bottom(px(16.)).left_0().right_0().flex().justify_center().child(after).into_any_element())
 }
 
 /// Show the Replace with AI card (or none) over the front file of `workspace`.
@@ -513,7 +527,8 @@ pub fn show_card(workspace: EntityId, card: Option<AnyView>, cx: &mut App) {
 /// The Replace with AI card over `file`, the front file of `workspace`.
 pub fn card_in(workspace: &WeakEntity<crate::workspace::Workspace>, file: EntityId, cx: &App) -> Option<AnyElement> {
     let card = cx.try_global::<Overlays>()?.0.get(&workspace.entity_id())?.card.clone()?;
-    front(workspace, file, cx).then(|| div().absolute().top(px(40.)).left_0().right_0().flex().justify_center().child(card).into_any_element())
+    front(workspace, file, cx)
+        .then(|| div().absolute().top(px(40.)).left_0().right_0().flex().justify_center().child(card).into_any_element())
 }
 
 fn front(workspace: &WeakEntity<crate::workspace::Workspace>, file: EntityId, cx: &App) -> bool {
@@ -584,7 +599,9 @@ mod tests {
     #[test]
     fn replacing_keeps_crlf_line_endings() {
         let regex = |pattern: &str| {
-            crate::panes::sidebar::find::matcher(pattern, crate::panes::sidebar::find::Options { regex: true, ..Default::default() }).unwrap().unwrap()
+            crate::panes::sidebar::find::matcher(pattern, crate::panes::sidebar::find::Options { regex: true, ..Default::default() })
+                .unwrap()
+                .unwrap()
         };
         let text = "foo  \r\n// TODO later\r\nbaz";
         let trimmed = edits(text, &regex(r"\s+$"), "", true, &HashSet::new(), None);

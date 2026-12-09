@@ -56,12 +56,7 @@ pub struct Workflow {
 
 impl Default for Workflow {
     fn default() -> Self {
-        Self {
-            branch: "feat/{id}-{slug}".into(),
-            draft: true,
-            merge: "squash".into(),
-            close_issue: true,
-        }
+        Self { branch: "feat/{id}-{slug}".into(), draft: true, merge: "squash".into(), close_issue: true }
     }
 }
 
@@ -69,10 +64,7 @@ pub const WORKFLOW_FILE: &str = ".dove/flow.json";
 
 impl Workflow {
     pub fn load(root: &Path) -> Workflow {
-        std::fs::read_to_string(root.join(WORKFLOW_FILE))
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+        std::fs::read_to_string(root.join(WORKFLOW_FILE)).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
     }
 
     /// The branch for an item: `id` is its number or id, if it has one.
@@ -80,11 +72,7 @@ impl Workflow {
         let slug = slug(title);
         let name = match id {
             Some(id) => self.branch.replace("{id}", &id.to_lowercase()),
-            None => self
-                .branch
-                .replace("{id}-", "")
-                .replace("-{id}", "")
-                .replace("{id}", ""),
+            None => self.branch.replace("{id}-", "").replace("-{id}", "").replace("{id}", ""),
         };
         let name = name.replace("{slug}", if slug.is_empty() { "work" } else { &slug });
         name.trim_matches(['/', '-']).to_string()
@@ -158,11 +146,7 @@ pub struct Person {
 impl Person {
     /// The avatar's letter.
     pub fn initial(&self) -> char {
-        self.name
-            .trim_start_matches("app/")
-            .chars()
-            .find(|c| c.is_alphanumeric())
-            .map_or('?', |c| c.to_ascii_uppercase())
+        self.name.trim_start_matches("app/").chars().find(|c| c.is_alphanumeric()).map_or('?', |c| c.to_ascii_uppercase())
     }
 }
 
@@ -274,7 +258,10 @@ pub fn closes_in_body(body: &str) -> Vec<u64> {
             let start = from + at;
             let before_ok = start == 0 || !lower.as_bytes()[start - 1].is_ascii_alphanumeric();
             let digits: String = lower[start + pattern.len()..].chars().take_while(char::is_ascii_digit).collect();
-            if before_ok && let Ok(number) = digits.parse::<u64>() && !out.contains(&number) {
+            if before_ok
+                && let Ok(number) = digits.parse::<u64>()
+                && !out.contains(&number)
+            {
                 out.push(number);
             }
             from = start + pattern.len();
@@ -297,9 +284,7 @@ pub fn branch_matches_todo(branch: &str, entry: &TodoEntry) -> bool {
     if slug.is_empty() {
         return false;
     }
-    let bare = tail
-        .trim_start_matches(|c: char| c.is_ascii_digit())
-        .trim_start_matches('-');
+    let bare = tail.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches('-');
     bare == slug || tail == slug
 }
 
@@ -345,10 +330,7 @@ pub fn dominant_file(files: &[String]) -> Option<String> {
         let entry = counts.entry(ext).or_insert((0, file));
         entry.0 += 1;
     }
-    counts
-        .into_values()
-        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(a.1)))
-        .map(|(_, file)| file.clone())
+    counts.into_values().max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(a.1))).map(|(_, file)| file.clone())
 }
 
 fn branch_tail(name: &str) -> String {
@@ -476,8 +458,8 @@ pub fn build_cards(sources: &Sources) -> Vec<Card> {
         card.column = classify(None, Some(branch), card.done);
         card.updated = branch.date.max(card.updated);
         // Unassigned work is whoever commits on its branch's.
-        let assigned = issue.is_some_and(|ix| !sources.issues[ix].assignees.is_empty())
-            || todo.is_some_and(|ix| sources.todos[ix].assignee.is_some());
+        let assigned =
+            issue.is_some_and(|ix| !sources.issues[ix].assignees.is_empty()) || todo.is_some_and(|ix| sources.todos[ix].assignee.is_some());
         if !assigned && !branch.author.is_empty() {
             card.person = Some(sources.me.person(&branch.author, Some(&branch.email)));
         }
@@ -549,18 +531,11 @@ pub fn build_cards(sources: &Sources) -> Vec<Card> {
 }
 
 fn tasks(body: &str) -> Vec<Subtask> {
-    task_list(body)
-        .into_iter()
-        .map(|(text, done)| Subtask { text, done, line: None })
-        .collect()
+    task_list(body).into_iter().map(|(text, done)| Subtask { text, done, line: None }).collect()
 }
 
 fn issue_card(issue: &Issue, me: &Me) -> Card {
-    let person = issue
-        .assignees
-        .first()
-        .or(issue.author.as_ref())
-        .map(|name| me.person(name, None));
+    let person = issue.assignees.first().or(issue.author.as_ref()).map(|name| me.person(name, None));
     Card {
         key: format!("issue:{}", issue.number),
         origin: Origin::Issue(issue.number),
@@ -594,11 +569,7 @@ fn todo_card(entry: &TodoEntry, me: &Me) -> Card {
         subtasks: entry
             .subtasks
             .iter()
-            .map(|subtask| Subtask {
-                text: subtask.text.clone(),
-                done: subtask.done,
-                line: Some(subtask.line),
-            })
+            .map(|subtask| Subtask { text: subtask.text.clone(), done: subtask.done, line: Some(subtask.line) })
             .collect(),
         labels: entry.labels.clone(),
         person: entry.assignee.as_deref().map(|name| me.person(name, None)),
@@ -664,8 +635,8 @@ pub fn age(updated: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Option<String>
 mod tests {
     use super::*;
     // `gpui_kit::*` brings gpui's `test` macro; keep the built-in one.
-    use core::prelude::v1::test;
     use crate::panes::flow::gh::ReviewDecision;
+    use core::prelude::v1::test;
 
     fn branch(name: &str, ahead: usize, merged: bool) -> LocalBranch {
         LocalBranch {
@@ -784,7 +755,8 @@ mod tests {
             pr(70, "abandoned", PrState::Closed, vec![]),
         ];
         let issues = vec![issue(142, true), issue(138, true), issue(121, false), issue(151, true), issue(99, false)];
-        let todos = super::super::todo::parse("- [ ] Fuzz the arena allocator #core\n- [ ] Document the frame graph #docs\n- [x] Done thing\n");
+        let todos =
+            super::super::todo::parse("- [ ] Fuzz the arena allocator #core\n- [ ] Document the frame graph #docs\n- [x] Done thing\n");
         let dirty = vec!["src/queue.cpp".to_string()];
         let cards = build_cards(&Sources {
             local: Some(&local),
@@ -835,18 +807,9 @@ mod tests {
 
     #[test]
     fn uncommitted_work_on_the_default_branch_is_a_card() {
-        let local = LocalRepo {
-            default_branch: "master".into(),
-            current: Some("master".into()),
-            ..LocalRepo::default()
-        };
+        let local = LocalRepo { default_branch: "master".into(), current: Some("master".into()), ..LocalRepo::default() };
         let dirty = vec!["a.rs".to_string(), "b.rs".to_string()];
-        let cards = build_cards(&Sources {
-            local: Some(&local),
-            dirty_files: &dirty,
-            merged_limit: 5,
-            ..Sources::default()
-        });
+        let cards = build_cards(&Sources { local: Some(&local), dirty_files: &dirty, merged_limit: 5, ..Sources::default() });
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].key, "worktree");
         assert_eq!(cards[0].column, Column::InProgress);
@@ -857,11 +820,7 @@ mod tests {
     #[test]
     fn merged_column_is_capped() {
         let issues: Vec<Issue> = (1..=8).map(|number| issue(number, false)).collect();
-        let cards = build_cards(&Sources {
-            issues: &issues,
-            merged_limit: 3,
-            ..Sources::default()
-        });
+        let cards = build_cards(&Sources { issues: &issues, merged_limit: 3, ..Sources::default() });
         assert_eq!(cards.len(), 3);
     }
 
@@ -890,10 +849,7 @@ mod tests {
         assert_eq!(age(ago(120), now).as_deref(), Some("2h"));
         assert_eq!(age(ago(3 * 1440), now).as_deref(), Some("3d"));
         assert_eq!(age(None, now), None);
-        assert_eq!(
-            dominant_file(&["a.go".into(), "README.md".into(), "b.go".into()]).as_deref(),
-            Some("a.go")
-        );
+        assert_eq!(dominant_file(&["a.go".into(), "README.md".into(), "b.go".into()]).as_deref(), Some("a.go"));
         assert_eq!(dominant_file(&["Makefile".into()]), None);
     }
 }

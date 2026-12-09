@@ -10,8 +10,8 @@ use std::{
 };
 
 use dove_agent_model::{
-    AlsoFired, Detector, DroppedPartial, GuardAnswer, GuardFiring, GuardId, GuardKind, GuardProblem, GuardResponse,
-    GuardStream, GuardTrigger,
+    AlsoFired, Detector, DroppedPartial, GuardAnswer, GuardFiring, GuardId, GuardKind, GuardProblem, GuardResponse, GuardStream,
+    GuardTrigger,
 };
 use dove_flow::GuardRef;
 
@@ -177,7 +177,14 @@ pub(crate) struct Guards {
 }
 
 impl Guards {
-    pub fn new(book: &GuardBook, refs: &[&[GuardRef]], roles: Vec<String>, node: Option<String>, agent: Option<Arc<str>>, agent_dir: PathBuf) -> (Self, Vec<GuardProblem>) {
+    pub fn new(
+        book: &GuardBook,
+        refs: &[&[GuardRef]],
+        roles: Vec<String>,
+        node: Option<String>,
+        agent: Option<Arc<str>>,
+        agent_dir: PathBuf,
+    ) -> (Self, Vec<GuardProblem>) {
         let (guards, problems) = if book.settings.enabled { book.for_agent(refs) } else { (Vec::new(), Vec::new()) };
         let guards = Self {
             on: book.settings.enabled && !guards.is_empty(),
@@ -407,29 +414,29 @@ impl Guards {
                 }
                 // One firing per guard and step; the team guard's per file
                 // and teammate, so the correction names every one.
-                let held = self.held.iter().any(|pending| {
-                    pending.guard == index && (sighting.detector != Detector::TeamOverlap || pending.key() == sighting.key)
-                });
+                let held = self
+                    .held
+                    .iter()
+                    .any(|pending| pending.guard == index && (sighting.detector != Detector::TeamOverlap || pending.key() == sighting.key));
                 if !self.may_fire(compiled, &sighting.key) || held {
                     continue;
                 }
                 // DeepSeek markup removed from the reply: the DSML message,
                 // in full the first time, short after that.
-                let message = if sighting.detector == dove_agent_model::Detector::ToolCallAsText
-                    && sighting.key == super::behaviour::DSML_KEY
-                {
-                    let tool = Some(sighting.detail.as_str()).filter(|tool| !tool.is_empty());
-                    let message = super::behaviour::dsml_message(!self.dsml_told, tool);
-                    self.dsml_told = true;
-                    message
-                } else {
-                    compiled
-                        .guard
-                        .message
-                        .replace("{count}", &sighting.count.to_string())
-                        .replace("{detail}", &sighting.detail)
-                        .replace("{tools}", &self.tools.join(", "))
-                };
+                let message =
+                    if sighting.detector == dove_agent_model::Detector::ToolCallAsText && sighting.key == super::behaviour::DSML_KEY {
+                        let tool = Some(sighting.detail.as_str()).filter(|tool| !tool.is_empty());
+                        let message = super::behaviour::dsml_message(!self.dsml_told, tool);
+                        self.dsml_told = true;
+                        message
+                    } else {
+                        compiled
+                            .guard
+                            .message
+                            .replace("{count}", &sighting.count.to_string())
+                            .replace("{detail}", &sighting.detail)
+                            .replace("{tools}", &self.tools.join(", "))
+                    };
                 let summary = summary_of(&sighting);
                 self.held.push(Pending {
                     guard: index,
@@ -493,8 +500,8 @@ impl Guards {
                     GuardResponse::Rewind => {
                         push_message(&mut firing.message, &item.message);
                         correction.get_or_insert_with(String::new).push_str(&interrupt_text(&other, &item));
-                    },
-                    GuardResponse::Pause => {},
+                    }
+                    GuardResponse::Pause => {}
                 }
             }
             firing.also.push(also_of(&other));
@@ -512,7 +519,7 @@ impl Guards {
                 let text = reminder_text(&firing);
                 self.nudges.push((lead.tool.clone(), firing, text));
                 Act::Go
-            },
+            }
         }
     }
 
@@ -683,7 +690,9 @@ pub(crate) fn pause_question(firing: &GuardFiring, agent: Option<&str>) -> (Stri
     let who = agent.unwrap_or("The agent");
     let title = format!("Guard · {}: {}", firing.name, firing.summary);
     let detail = match &firing.trigger {
-        GuardTrigger::Behaviour { detail, .. } => format!("{who} tripped “{}” ({detail}). Continue, change approach, or stop?", firing.name),
+        GuardTrigger::Behaviour { detail, .. } => {
+            format!("{who} tripped “{}” ({detail}). Continue, change approach, or stop?", firing.name)
+        }
         GuardTrigger::Pattern { excerpt, .. } => format!("{who} wrote: {excerpt}\nContinue, change approach, or stop?"),
         GuardTrigger::Judge { verdict, .. } => format!("{who}: {verdict}\nContinue, change approach, or stop?"),
     };

@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{
     BUILTIN_ID,
     model::{
-        AgentLimits, AgentNode, Builtin, Flow, FlowId, FlowLimits, Graph, McpGrants, Node, NodeId, NodeKind, PortId, PortRef,
-        ReportNode, ReportWhen, TalkMode, ToolGrants, Wire, WireId, WireKind,
+        AgentLimits, AgentNode, Builtin, Flow, FlowId, FlowLimits, Graph, McpGrants, Node, NodeId, NodeKind, PortId, PortRef, ReportNode,
+        ReportWhen, TalkMode, ToolGrants, Wire, WireId, WireKind,
     },
 };
 
@@ -90,7 +90,14 @@ const ROW: f32 = 160.0;
 pub fn default_flow(definitions: &[Definition], parent_picks_model: bool) -> Flow {
     let middle = definitions.len().saturating_sub(1) as f32 * ROW / 2.0;
     let mut nodes = vec![
-        Node { name: String::new(), color: None, off: false, id: NodeId::new("prompt"), at: [0.0, middle - 40.0], kind: NodeKind::OnPrompt },
+        Node {
+            name: String::new(),
+            color: None,
+            off: false,
+            id: NodeId::new("prompt"),
+            at: [0.0, middle - 40.0],
+            kind: NodeKind::OnPrompt,
+        },
         Node {
             name: String::new(),
             color: None,

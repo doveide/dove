@@ -99,10 +99,9 @@ impl LaunchConfig {
                     set("cwd", json!(cwd.to_string_lossy()));
                 }
                 match self.adapter {
-                    AdapterId::LldbDap => set(
-                        "env",
-                        Value::Array(self.env.iter().map(|(key, value)| json!(format!("{key}={value}"))).collect()),
-                    ),
+                    AdapterId::LldbDap => {
+                        set("env", Value::Array(self.env.iter().map(|(key, value)| json!(format!("{key}={value}"))).collect()))
+                    }
                     _ => set("env", env_object()),
                 }
                 match self.adapter {
@@ -207,9 +206,7 @@ pub fn target_config(
     options: &dove_build::RunOptions,
     selection: &dove_build::Selection,
 ) -> Result<LaunchConfig, String> {
-    let target = options
-        .target(selection)
-        .ok_or_else(|| format!("{} builds no executable to debug", options.name))?;
+    let target = options.target(selection).ok_or_else(|| format!("{} builds no executable to debug", options.name))?;
     if let Some(package) = target.go_package() {
         return Ok(go_target(&project.root, &target.name, package));
     }
@@ -367,11 +364,7 @@ fn configurations_end(text: &str) -> Option<(usize, Option<usize>)> {
 fn go_target(root: &Path, name: &str, package: &str) -> LaunchConfig {
     let mut config = LaunchConfig::new(name.to_owned(), AdapterId::Delve, RequestKind::Launch);
     let relative = package.trim_start_matches("./");
-    config.program = Some(if relative.is_empty() || relative == "." {
-        root.to_path_buf()
-    } else {
-        root.join(relative)
-    });
+    config.program = Some(if relative.is_empty() || relative == "." { root.to_path_buf() } else { root.join(relative) });
     config.cwd = Some(root.to_path_buf());
     config.mode = Some("debug".to_owned());
     config.description = format!("go run {package}");
@@ -486,20 +479,11 @@ pub fn find_adapter(config: &mut LaunchConfig) -> Result<AdapterCommand, Adapter
 /// configurations of debuggers dove doesn't drive are skipped; it's an
 /// error only when none could be used.
 pub fn load_file(root: &Path, active_file: Option<&Path>) -> Result<Vec<LaunchConfig>, String> {
-    let Some(path) = [".dove", ".vscode"]
-        .iter()
-        .map(|dir| root.join(dir).join("launch.json"))
-        .find(|path| path.is_file())
-    else {
+    let Some(path) = [".dove", ".vscode"].iter().map(|dir| root.join(dir).join("launch.json")).find(|path| path.is_file()) else {
         return Ok(Vec::new());
     };
     let text = std::fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
-    let vars = Vars {
-        root,
-        file: active_file,
-        home: dove_home::home_dir(),
-        env: &env_var,
-    };
+    let vars = Vars { root, file: active_file, home: dove_home::home_dir(), env: &env_var };
     parse(&text, &vars).map_err(|err| format!("{}: {err}", path.display()))
 }
 
@@ -601,10 +585,7 @@ const HANDLED_KEYS: &[&str] = &[
 
 fn parse(text: &str, vars: &Vars) -> Result<Vec<LaunchConfig>, String> {
     let json: Value = serde_json::from_str(&strip_jsonc(text)).map_err(|err| err.to_string())?;
-    let entries = json
-        .get("configurations")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "no \"configurations\" list".to_owned())?;
+    let entries = json.get("configurations").and_then(Value::as_array).ok_or_else(|| "no \"configurations\" list".to_owned())?;
     let mut configs = Vec::new();
     let mut skipped = Vec::new();
     for entry in entries {
@@ -675,9 +656,7 @@ fn config_from_json(entry: &Value, vars: &Vars) -> Result<LaunchConfig, String> 
             }
         }
     }
-    config.stop_on_entry = ["stopOnEntry", "stopAtEntry"]
-        .iter()
-        .any(|key| object.get(*key).and_then(Value::as_bool) == Some(true));
+    config.stop_on_entry = ["stopOnEntry", "stopAtEntry"].iter().any(|key| object.get(*key).and_then(Value::as_bool) == Some(true));
     // `${command:pickProcess}` and the like leave it to the attach picker.
     config.pid = ["processId", "pid"].iter().find_map(|key| match object.get(*key)? {
         Value::Number(number) => number.as_u64().and_then(|pid| u32::try_from(pid).ok()),
@@ -685,11 +664,8 @@ fn config_from_json(entry: &Value, vars: &Vars) -> Result<LaunchConfig, String> 
         _ => None,
     });
     config.mode = string("mode").map(str::to_owned);
-    config.extra = object
-        .iter()
-        .filter(|(key, _)| !HANDLED_KEYS.contains(&key.as_str()))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
+    config.extra =
+        object.iter().filter(|(key, _)| !HANDLED_KEYS.contains(&key.as_str())).map(|(key, value)| (key.clone(), value.clone())).collect();
     // js-debug tells browsers from node by its own type names.
     if adapter == AdapterId::JsDebug {
         match kind {
@@ -698,15 +674,8 @@ fn config_from_json(entry: &Value, vars: &Vars) -> Result<LaunchConfig, String> 
             _ => None,
         };
     }
-    config.description = describe(
-        adapter,
-        request,
-        config.program.as_deref(),
-        config.pid,
-        config.mode.as_deref(),
-        vars.root,
-        &config.extra,
-    );
+    config.description =
+        describe(adapter, request, config.program.as_deref(), config.pid, config.mode.as_deref(), vars.root, &config.extra);
     Ok(config)
 }
 
@@ -767,11 +736,7 @@ fn describe(
 /// `path` as it is.
 fn relative(root: &Path, path: &Path) -> String {
     match path.strip_prefix(root) {
-        Ok(rest) => rest
-            .components()
-            .map(|part| part.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/"),
+        Ok(rest) => rest.components().map(|part| part.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"),
         Err(_) => path.to_string_lossy().into_owned(),
     }
 }
@@ -857,12 +822,7 @@ mod tests {
     }
 
     fn vars<'a>(root: &'a Path, file: Option<&'a Path>) -> Vars<'a> {
-        Vars {
-            root,
-            file,
-            home: Some(PathBuf::from("/home/ana")),
-            env: &test_env,
-        }
+        Vars { root, file, home: Some(PathBuf::from("/home/ana")), env: &test_env }
     }
 
     fn config(adapter: AdapterId, request: RequestKind) -> LaunchConfig {
@@ -1031,14 +991,8 @@ mod tests {
             launch(AdapterId::LldbDap),
             with(json!({"env": ["RUST_LOG=debug"], "stopOnEntry": false, "initCommands": [LLDB_DISASSEMBLY_SETTING]}))
         );
-        assert_eq!(
-            launch(AdapterId::CodeLldb),
-            with(json!({"env": {"RUST_LOG": "debug"}, "stopOnEntry": false, "terminal": "console"}))
-        );
-        assert_eq!(
-            launch(AdapterId::Delve),
-            with(json!({"mode": "debug", "env": {"RUST_LOG": "debug"}, "stopOnEntry": false}))
-        );
+        assert_eq!(launch(AdapterId::CodeLldb), with(json!({"env": {"RUST_LOG": "debug"}, "stopOnEntry": false, "terminal": "console"})));
+        assert_eq!(launch(AdapterId::Delve), with(json!({"mode": "debug", "env": {"RUST_LOG": "debug"}, "stopOnEntry": false})));
         assert_eq!(
             launch(AdapterId::Debugpy),
             with(json!({"env": {"RUST_LOG": "debug"}, "stopOnEntry": false, "console": "internalConsole", "justMyCode": true}))
@@ -1058,10 +1012,7 @@ mod tests {
         // A launch.json's own lldb commands run after dove's.
         let mut own = config(AdapterId::LldbDap, RequestKind::Launch);
         own.extra.insert("initCommands".into(), json!(["command source ~/.lldbinit-app"]));
-        assert_eq!(
-            own.arguments()["initCommands"],
-            json!([LLDB_DISASSEMBLY_SETTING, "command source ~/.lldbinit-app"])
-        );
+        assert_eq!(own.arguments()["initCommands"], json!([LLDB_DISASSEMBLY_SETTING, "command source ~/.lldbinit-app"]));
         assert_eq!(config(AdapterId::LldbDap, RequestKind::Attach).arguments()["initCommands"], lldb["initCommands"]);
     }
 
@@ -1105,11 +1056,7 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("Cargo.toml"),
-            "[package]\nname = \"hello\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-        )
-        .unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"hello\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
         std::fs::write(dir.path().join("src").join("main.rs"), "fn main() {}\n").unwrap();
         let project = dove_build::detect(dir.path()).unwrap();
@@ -1134,10 +1081,7 @@ mod tests {
         std::fs::write(api.join("main.go"), "package main\n\nfunc main() {}\n").unwrap();
         let project = dove_build::detect(dir.path()).unwrap();
         let options = project.run_options();
-        let selection = dove_build::Selection {
-            target: Some("api".into()),
-            config: None,
-        };
+        let selection = dove_build::Selection { target: Some("api".into()), config: None };
         let config = from_target(&project, &options, &selection).unwrap();
         assert_eq!(config.adapter, AdapterId::Delve);
         assert_eq!(config.description, "go run ./cmd/api");
@@ -1164,13 +1108,7 @@ mod tests {
 
     #[test]
     fn attaches_by_runtime() {
-        let process = ProcessInfo {
-            pid: 77,
-            name: "python3.12".into(),
-            exe: None,
-            command: "python3.12 app.py".into(),
-            memory: 0,
-        };
+        let process = ProcessInfo { pid: 77, name: "python3.12".into(), exe: None, command: "python3.12 app.py".into(), memory: 0 };
         let config = attach(&process);
         assert_eq!((config.adapter, config.request, config.pid), (AdapterId::Debugpy, RequestKind::Attach, Some(77)));
         assert_eq!(config.description, "attach to python3.12 (77)");
@@ -1205,7 +1143,8 @@ mod tests {
         let names = |text: &str| parse(text, &vars(root, None)).unwrap().into_iter().map(|config| config.name).collect::<Vec<_>>();
         // A comment after the last one: the comma goes after the
         // configuration, not into the comment.
-        let text = format!("{{\n    // F5 debugs the first.\n    \"configurations\": [\n{}\n        // more to come\n    ]\n}}\n", entry("one"));
+        let text =
+            format!("{{\n    // F5 debugs the first.\n    \"configurations\": [\n{}\n        // more to come\n    ]\n}}\n", entry("one"));
         let (added, line) = add_entry(&text, &entry("two")).unwrap();
         assert_eq!(names(&added), ["one", "two"]);
         assert_eq!(added.lines().nth(line + 1), Some("            \"name\": \"two\","));

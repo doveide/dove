@@ -149,7 +149,8 @@ pub fn configured_role(role: &str, cx: &mut App) -> Option<String> {
 /// `roles` of the runtime's `config.json`: every role's selector.
 pub(crate) fn read_configured() -> std::collections::HashMap<String, String> {
     let Some(dir) = dove_agents::native::agent_dir() else { return Default::default() };
-    let config: Value = std::fs::read_to_string(dir.join("config.json")).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+    let config: Value =
+        std::fs::read_to_string(dir.join("config.json")).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
     config
         .get("roles")
         .and_then(Value::as_object)

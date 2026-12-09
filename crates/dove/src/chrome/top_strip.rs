@@ -152,16 +152,9 @@ fn strip_button(id: &'static str, icon: IconName, tooltip: &'static str, t: &Tok
         .child(Icon::new(icon).size(BUTTON_ICON).text_color(t.text_secondary))
 }
 
-fn layout_button(
-    id: &'static str,
-    icon: IconName,
-    tooltip: &'static str,
-    action: impl Action,
-    t: &Tokens,
-) -> Button {
+fn layout_button(id: &'static str, icon: IconName, tooltip: &'static str, action: impl Action, t: &Tokens) -> Button {
     let action: Box<dyn Action> = Box::new(action);
-    strip_button(id, icon, tooltip, t)
-        .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+    strip_button(id, icon, tooltip, t).on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
 }
 
 /// A window caption button.
@@ -204,11 +197,7 @@ impl Caption {
 
     fn render(self, corner: Pixels, t: &Tokens) -> Stateful<Div> {
         let close = self == Caption::Close;
-        let (hover_bg, hover_fg) = if close {
-            (t.danger, t.on_primary)
-        } else {
-            (t.hover_bg, t.text)
-        };
+        let (hover_bg, hover_fg) = if close { (t.danger, t.on_primary) } else { (t.hover_bg, t.text) };
         let (icon, size) = self.icon();
         let name = match self {
             Caption::Minimize => "Minimize",
@@ -270,11 +259,7 @@ pub(crate) fn caption_buttons(window: &Window, cx: &App, t: &Tokens) -> Option<D
     }
     let supported = window.window_controls();
     let corner = window_corner_radii(window, cx).top_right;
-    let maximize = if window.is_maximized() {
-        Caption::Restore
-    } else {
-        Caption::Maximize
-    };
+    let maximize = if window.is_maximized() { Caption::Restore } else { Caption::Maximize };
     Some(
         h_flex()
             .flex_none()
@@ -317,11 +302,7 @@ pub(crate) fn window_moves(bar: Stateful<Div>, key: &'static str, window: &mut W
 /// The left inset of a title bar's content: clear of the window buttons on
 /// macOS (which hides them in full screen), else `LEFT_PAD`.
 pub(crate) fn leading_inset(window: &Window) -> Pixels {
-    if cfg!(target_os = "macos") && !window.is_fullscreen() {
-        traffic_lights_pad(window.ui_zoom())
-    } else {
-        LEFT_PAD
-    }
+    if cfg!(target_os = "macos") && !window.is_fullscreen() { traffic_lights_pad(window.ui_zoom()) } else { LEFT_PAD }
 }
 
 /// `TRAFFIC_LIGHTS_PAD` in the pixels of a window drawn at `zoom` (its text
@@ -361,15 +342,7 @@ fn render_crumb(label: SharedString, last: bool, t: &Tokens) -> AnyElement {
 impl RenderOnce for TopStrip {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = tokens(cx);
-        let TopStripInfo {
-            crumbs,
-            notices,
-            unread,
-            on_bell,
-            on_clear,
-            right,
-            layout_buttons,
-        } = self.info;
+        let TopStripInfo { crumbs, notices, unread, on_bell, on_clear, right, layout_buttons } = self.info;
         let notices = Rc::new(notices);
         let contextual = !right.is_empty();
         let last = crumbs.len().saturating_sub(1);
@@ -377,21 +350,10 @@ impl RenderOnce for TopStrip {
         // Two gaps and the trail put the first label 22px after the mark. The
         // trailing padding keeps the last pill, which grows `CRUMB_PAD` past
         // its label, inside the clip.
-        let mut path = h_flex()
-            .h_full()
-            .min_w_0()
-            .overflow_hidden()
-            .gap(GAP)
-            .pl(MARK_TRAIL + GAP)
-            .pr(CRUMB_PAD);
+        let mut path = h_flex().h_full().min_w_0().overflow_hidden().gap(GAP).pl(MARK_TRAIL + GAP).pr(CRUMB_PAD);
         for (ix, crumb) in crumbs.into_iter().enumerate() {
             if ix > 0 {
-                path = path.child(
-                    Icon::new(IconName::ChevronRight)
-                        .size(CHEVRON)
-                        .flex_none()
-                        .text_color(t.line_number),
-                );
+                path = path.child(Icon::new(IconName::ChevronRight).size(CHEVRON).flex_none().text_color(t.line_number));
             }
             path = path.child(render_crumb(crumb, ix == last, &t));
         }
@@ -399,12 +361,7 @@ impl RenderOnce for TopStrip {
         let captions = caption_buttons(window, cx, &t);
         let client_decorated = matches!(window.window_decorations(), Decorations::Client { .. });
         // Set by a press on the strip; the next move drags the window.
-        let strip = window_moves(
-            h_flex().id("top-strip").flex_none().w_full().h(t.top_strip_height),
-            "top-strip-drag",
-            window,
-            cx,
-        );
+        let strip = window_moves(h_flex().id("top-strip").flex_none().w_full().h(t.top_strip_height), "top-strip-drag", window, cx);
 
         let bar = h_flex()
             .id("top-strip-bar")
@@ -413,23 +370,11 @@ impl RenderOnce for TopStrip {
             .flex_1()
             .pl(leading_inset(window))
             .gap(GAP)
-            .when(!cfg!(target_family = "wasm"), |this| {
-                this.window_control_area(WindowControlArea::Drag)
-            })
+            .when(!cfg!(target_family = "wasm"), |this| this.window_control_area(WindowControlArea::Drag))
             .when(cfg!(target_os = "linux") && client_decorated, |this| {
-                this.on_mouse_down(MouseButton::Right, |event, window, _| {
-                    window.show_window_menu(event.position)
-                })
+                this.on_mouse_down(MouseButton::Right, |event, window, _| window.show_window_menu(event.position))
             })
-            .child(
-                h_flex()
-                    .h_full()
-                    .min_w_0()
-                    .flex_1()
-                    .gap(GAP)
-                    .child(mark(&t, window, cx))
-                    .child(path),
-            )
+            .child(h_flex().h_full().min_w_0().flex_1().gap(GAP).child(mark(&t, window, cx)).child(path))
             .child(
                 h_flex()
                     .h_full()
@@ -438,11 +383,7 @@ impl RenderOnce for TopStrip {
                     // Flush with the caption buttons' rhythm, else the
                     // mark's inset. Beside extra controls the frames put 4px
                     // (not 6) before the captions, and 4px before the bell.
-                    .pr(if captions.is_some() {
-                        GAP + if contextual { CONTEXT_LEAD } else { CAPTION_LEAD } + GAP
-                    } else {
-                        LEFT_PAD
-                    })
+                    .pr(if captions.is_some() { GAP + if contextual { CONTEXT_LEAD } else { CAPTION_LEAD } + GAP } else { LEFT_PAD })
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .children(right)
                     .when(contextual, |this| this.child(div().flex_none().w(CONTEXT_LEAD)))
@@ -502,9 +443,7 @@ impl RenderOnce for TopStrip {
                     ),
             );
 
-        strip
-            .child(bar)
-            .children(captions)
+        strip.child(bar).children(captions)
     }
 }
 

@@ -176,9 +176,7 @@ const PROMPT_ENDS: &[char] = &['>', '$', '#', '%', '❯', '»', 'λ'];
 /// shell busy with a built-in (PowerShell's `Start-Sleep`) runs no command
 /// of its own to find, and leaves the cursor on a row without one.
 pub(crate) fn at_prompt(line: &str) -> bool {
-    line.char_indices().any(|(at, c)| {
-        PROMPT_ENDS.contains(&c) && line[at + c.len_utf8()..].chars().next().is_none_or(|next| next == ' ')
-    })
+    line.char_indices().any(|(at, c)| PROMPT_ENDS.contains(&c) && line[at + c.len_utf8()..].chars().next().is_none_or(|next| next == ' '))
 }
 
 #[cfg(test)]
@@ -192,11 +190,7 @@ mod tests {
             ["RUST_LOG=debug", "EMPTY=", "=nameless", "no equals", "A B=1", " PATH_EXTRA = x=y"].map(String::from).to_vec();
         assert_eq!(
             env_pairs(&lines),
-            vec![
-                ("RUST_LOG".into(), "debug".into()),
-                ("EMPTY".into(), String::new()),
-                ("PATH_EXTRA".into(), " x=y".into()),
-            ]
+            vec![("RUST_LOG".into(), "debug".into()), ("EMPTY".into(), String::new()), ("PATH_EXTRA".into(), " x=y".into()),]
         );
     }
 

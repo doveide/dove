@@ -312,7 +312,10 @@ fn the_board_hands_out_each_task_once() {
     assert!(w2.task_done("T-1", None).unwrap_err().contains("claimed by @Worker1, not you"));
 
     let done = w1.task_done("T-1", Some("parse.rs rewritten")).unwrap();
-    assert_eq!((done.status, done.claimed_by.as_deref(), done.note.as_deref()), (TaskState::Done, Some("Worker1"), Some("parse.rs rewritten")));
+    assert_eq!(
+        (done.status, done.claimed_by.as_deref(), done.note.as_deref()),
+        (TaskState::Done, Some("Worker1"), Some("parse.rs rewritten"))
+    );
     assert!(w2.task_claim("T-1").unwrap_err().contains("T-1 is done"));
     w2.task_claim("T-2").unwrap();
     let released = w2.task_release("T-2", Some("tried regexes; too slow"), false).unwrap();
@@ -501,22 +504,22 @@ fn a_resumed_run_frees_stale_claims_and_lists_interrupted_agents() {
     assert!(ui.boards().last().is_some_and(|tasks| tasks[0].status == TaskState::Open), "the UI sees the board");
     let briefing = lead.briefing().unwrap();
     assert!(briefing.contains("1 task was interrupted when dove stopped and is open again: T-1 \"parser\" (was @Worker1)."), "{briefing}");
-    assert!(
-        briefing.contains("- @Worker1 (worker): write the parser; last: $ cargo test; changed: src/parse.rs"),
-        "{briefing}"
-    );
+    assert!(briefing.contains("- @Worker1 (worker): write the parser; last: $ cargo test; changed: src/parse.rs"), "{briefing}");
     assert!(!briefing.contains("@Worker2 ("), "finished agents aren't listed");
     assert_eq!(lead.briefing(), None, "told once");
     // Its transcript is there to revive it.
     let (saved, entries) = lead.saved("worker1").unwrap();
     assert_eq!((saved.name.as_str(), saved.status.as_str()), ("Worker1", "interrupted"));
-    assert_eq!(entries, [Entry {
-        id: "e1".into(),
-        parent_id: None,
-        seq: 0,
-        created_at: 1,
-        body: crate::session::EntryBody::ModelChange { model: "fake/m1".into() },
-    }]);
+    assert_eq!(
+        entries,
+        [Entry {
+            id: "e1".into(),
+            parent_id: None,
+            seq: 0,
+            created_at: 1,
+            body: crate::session::EntryBody::ModelChange { model: "fake/m1".into() },
+        }]
+    );
     assert!(lead.saved("Nobody").unwrap_err().contains("No agent `Nobody`"));
     assert!(lead.saved_names().contains(&"Worker2".to_owned()));
     drop(lead);
@@ -618,7 +621,10 @@ fn wait_agents_returns_early_on_mail_and_collects_results() {
     assert_eq!(lead.briefing(), None, "what the wait returned isn't briefed again");
 
     // Results: one in full, never cut; the wait ends when the named ones finish.
-    let report = format!("<agent-report from=\"Worker1\" agent=\"worker\" status=\"done\" took=\"1.0s\">\n<output>\n{}\n</output>\n</agent-report>", "z".repeat(20_000));
+    let report = format!(
+        "<agent-report from=\"Worker1\" agent=\"worker\" status=\"done\" took=\"1.0s\">\n<output>\n{}\n</output>\n</agent-report>",
+        "z".repeat(20_000)
+    );
     let finisher = thread::spawn(move || {
         thread::sleep(Duration::from_millis(100));
         w1.finish(&report, false, End::Done);
@@ -638,7 +644,11 @@ fn wait_agents_returns_early_on_mail_and_collects_results() {
     assert_eq!(lead.running_descendants(), 2);
 
     // A briefing summarizes a result instead of pasting it.
-    t.workers[2].finish(&format!("<agent-report from=\"Worker3\" status=\"done\">\n<output>\n{}\n</output>\n</agent-report>", "y".repeat(5000)), false, End::Done);
+    t.workers[2].finish(
+        &format!("<agent-report from=\"Worker3\" status=\"done\">\n<output>\n{}\n</output>\n</agent-report>", "y".repeat(5000)),
+        false,
+        End::Done,
+    );
     let briefing = lead.briefing().unwrap();
     assert!(briefing.contains("from @Worker3: done: yyy") && briefing.contains("Its full report: `wait_agents` or `inbox`."));
     assert!(briefing.len() < 1000, "{}", briefing.len());
@@ -773,16 +783,15 @@ fn a_flow_lets_agents_reach_only_kin_and_wired_peers_and_the_user_anyone() {
     let roster = alice.roster().unwrap();
     assert!(roster.contains("@Bob") && roster.contains("@Flock") && !roster.contains("@Carol"), "{roster}");
     // A message over the can-talk wire pulses it.
-    let pulses: Vec<String> = ui
-        .0
-        .lock()
-        .unwrap()
-        .iter()
-        .filter_map(|event| match event {
-            Event::Flow(dove_agent_model::FlowEvent::Wire { wire, label, .. }) => Some(format!("{wire}: {label}")),
-            _ => None,
-        })
-        .collect();
+    let pulses: Vec<String> =
+        ui.0.lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                Event::Flow(dove_agent_model::FlowEvent::Wire { wire, label, .. }) => Some(format!("{wire}: {label}")),
+                _ => None,
+            })
+            .collect();
     assert_eq!(pulses, ["w7: hi", "w7: all"]);
 }
 
@@ -824,7 +833,11 @@ fn only_the_tasks_doves_closing_took_from_an_agent_are_its_own_again() {
     worker.reclaim();
     let board = lead.tasks().unwrap();
     assert_eq!((board[0].status, board[0].claimed_by.as_deref()), (TaskState::Open, None), "what it had dropped before stays open");
-    assert_eq!((board[1].status, board[1].claimed_by.as_deref()), (TaskState::Claimed, Some("Worker1")), "what dove's closing took is its own");
+    assert_eq!(
+        (board[1].status, board[1].claimed_by.as_deref()),
+        (TaskState::Claimed, Some("Worker1")),
+        "what dove's closing took is its own"
+    );
     drop(worker);
     drop(lead);
     let _ = std::fs::remove_dir_all(&dir);

@@ -221,7 +221,8 @@ impl Memory {
         let still = told.changed.as_ref().is_some_and(|changed| changed.is(title, contents));
         let news = asks && told.times < TOLD && (still || told.said.buttons != contents.buttons);
         if !still {
-            let read = Said { title: title.to_owned(), text: contents.text.clone(), buttons: contents.buttons.clone(), hung: contents.unanswered };
+            let read =
+                Said { title: title.to_owned(), text: contents.text.clone(), buttons: contents.buttons.clone(), hung: contents.unanswered };
             told.changed = Some(read);
         }
         news
@@ -551,8 +552,14 @@ mod tests {
     use super::*;
     use crate::tools::waiting::Lookout;
 
-    const LIMITS: Limits =
-        Limits { look: Duration::from_millis(250), prompt: Duration::from_secs(1), guess: Duration::from_secs(5), stalled: Duration::from_secs(60), served: Duration::from_secs(20), quiet_cap: Duration::from_secs(600) };
+    const LIMITS: Limits = Limits {
+        look: Duration::from_millis(250),
+        prompt: Duration::from_secs(1),
+        guess: Duration::from_secs(5),
+        stalled: Duration::from_secs(60),
+        served: Duration::from_secs(20),
+        quiet_cap: Duration::from_secs(600),
+    };
 
     fn window(class: &str) -> TopWindow {
         TopWindow { id: 1, pid: 1, class: class.into(), title: "t".into(), shown: true, caption: true, ..TopWindow::default() }
@@ -622,7 +629,11 @@ mod tests {
     /// The decision table: `(shape, main, stood ms, idle ms, contents, what)`.
     #[test]
     fn a_window_waits_for_a_person_only_on_these_facts() {
-        let said = |text: &str, buttons: &[&str]| Contents { text: text.into(), buttons: buttons.iter().map(|name| button(name, false)).collect(), ..Contents::default() };
+        let said = |text: &str, buttons: &[&str]| Contents {
+            text: text.into(),
+            buttons: buttons.iter().map(|name| button(name, false)).collect(),
+            ..Contents::default()
+        };
         let asks = Contents { plain: true, ..said("Save changes?", &["Yes", "No"]) };
         let silent = Contents { plain: true, ..said("", &["OK"]) };
         let working = Contents { busy: true, ..said("Copying files…", &["Cancel"]) };
@@ -756,7 +767,12 @@ mod tests {
     }
 
     fn message_box(id: isize, text: &str, buttons: &[&str]) -> (TopWindow, Contents) {
-        let contents = Contents { text: text.into(), buttons: buttons.iter().map(|name| button(name, false)).collect(), plain: true, ..Contents::default() };
+        let contents = Contents {
+            text: text.into(),
+            buttons: buttons.iter().map(|name| button(name, false)).collect(),
+            plain: true,
+            ..Contents::default()
+        };
         (TopWindow { id, title: "Setup".into(), ..window("#32770") }, contents)
     }
 
@@ -1075,12 +1091,20 @@ mod tests {
         let press = "To get past it, get the button that fits pressed (with the `computer` tool, if you have it: {\"op\": \"click\", \
                      \"window\": 1312646, \"element\": \"<the button's name>\"}; without it, `ask` the user to press it) or `stop` \
                      `game`; then fix what it reports and run it again.";
-        assert!(next.starts_with("It says why the program stopped: read it. To get past it, get the button") && next.contains(press), "{next}");
+        assert!(
+            next.starts_with("It says why the program stopped: read it. To get past it, get the button") && next.contains(press),
+            "{next}"
+        );
         assert!(!next.contains("Cancel") && !next.contains("Retry"), "{next}");
         assert!(next.contains("If only the user can decide, `ask` them, quoting the dialog."), "{next}");
         assert!(next.ends_with("`wait` again: a dialog is reported once."), "{next}");
         let kept = shown.next(Reach::Kept("game"));
-        assert!(kept.starts_with("It says why the program stopped: read it. It keeps running as service `game`. To get past it, get the button"), "{kept}");
+        assert!(
+            kept.starts_with(
+                "It says why the program stopped: read it. It keeps running as service `game`. To get past it, get the button"
+            ),
+            "{kept}"
+        );
         assert!(kept.contains("or `service stop` it;") && kept.ends_with("`service wait` again: a dialog is reported once."), "{kept}");
         let stopped = shown.next(Reach::Stopped);
         assert!(stopped.contains("The command was stopped, and the dialog went with it.") && !stopped.contains("\"op\""), "{stopped}");
@@ -1092,7 +1116,10 @@ mod tests {
              read this dialog, but not take its picture or press its buttons."
         ));
         let next = guarded.next(Reach::Service("game"));
-        assert!(next.contains("To get past it, `stop` `game` (nothing here can press its buttons), or `ask` the user to answer the dialog;"), "{next}");
+        assert!(
+            next.contains("To get past it, `stop` `game` (nothing here can press its buttons), or `ask` the user to answer the dialog;"),
+            "{next}"
+        );
         assert!(!next.contains("`computer`"), "{next}");
 
         // One whose program doesn't answer.
@@ -1106,7 +1133,15 @@ mod tests {
         assert!(!next.contains("`computer`"), "{next}");
 
         // Nothing read of it, nothing titled: still a window and its buttons.
-        let bare = WaitReason::Dialog { window: 7, title: String::new(), text: String::new(), buttons: vec![button("OK", false)], picture: None, guarded: false, hung: false };
+        let bare = WaitReason::Dialog {
+            window: 7,
+            title: String::new(),
+            text: String::new(),
+            buttons: vec![button("OK", false)],
+            picture: None,
+            guarded: false,
+            hung: false,
+        };
         assert!(bare.says("It").contains("Window 7, titled \"\", says:\n  (no text could be read from it)\nIts buttons: OK."));
         assert_eq!(bare.card_line(200).as_deref(), Some("Dialog: [OK]"));
         // What isn't a dialog holds until the program prints, and shows nothing.

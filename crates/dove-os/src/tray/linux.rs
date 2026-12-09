@@ -64,14 +64,25 @@ impl ksni::Tray for Item {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let mut out: Vec<MenuItem<Self>> =
-            self.menu.lines.iter().map(|line| StandardItem { label: line.replace('_', "__"), enabled: false, ..StandardItem::default() }.into()).collect();
+        let mut out: Vec<MenuItem<Self>> = self
+            .menu
+            .lines
+            .iter()
+            .map(|line| StandardItem { label: line.replace('_', "__"), enabled: false, ..StandardItem::default() }.into())
+            .collect();
         if !out.is_empty() {
             out.push(MenuItem::Separator);
         }
         for (ix, label) in self.menu.items.iter().enumerate() {
             let on_event = self.on_event.clone();
-            out.push(StandardItem { label: label.replace('_', "__"), activate: Box::new(move |_: &mut Self| on_event(Event::Item(ix))), ..StandardItem::default() }.into());
+            out.push(
+                StandardItem {
+                    label: label.replace('_', "__"),
+                    activate: Box::new(move |_: &mut Self| on_event(Event::Item(ix))),
+                    ..StandardItem::default()
+                }
+                .into(),
+            );
         }
         out
     }

@@ -38,9 +38,9 @@ use gpui_kit::component::{
     input::{Input, InputEvent, InputState, RopeExt as _},
     tooltip::ManagedTooltipExt as _,
 };
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use gpui_kit::component::{h_flex, v_flex};
 use regex::Regex;
 
 use super::{
@@ -62,18 +62,18 @@ use crate::{
 /// The Search tab's key context.
 const CONTEXT: &str = "DoveSearch";
 
-actions!(search, [
-    /// Ask AI about the results (the footer's button).
-    AskAboutResults,
-    /// Take back the last replace, in every file (Ctrl Z in the tab).
-    UndoReplace
-]);
+actions!(
+    search,
+    [
+        /// Ask AI about the results (the footer's button).
+        AskAboutResults,
+        /// Take back the last replace, in every file (Ctrl Z in the tab).
+        UndoReplace
+    ]
+);
 
 pub fn register(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("ctrl-i", AskAboutResults, Some(CONTEXT)),
-        KeyBinding::new("ctrl-z", UndoReplace, Some(CONTEXT)),
-    ]);
+    cx.bind_keys([KeyBinding::new("ctrl-i", AskAboutResults, Some(CONTEXT)), KeyBinding::new("ctrl-z", UndoReplace, Some(CONTEXT))]);
 }
 
 /// Lines a file shows before "N more in it".
@@ -731,7 +731,11 @@ impl SearchView {
 
     fn open_editor(&self, path: &Path, cx: &App) -> Option<Entity<gpui_kit::component::input::EditorState>> {
         let workspace = self.deps.workspace.upgrade()?;
-        let panel = workspace.read(cx).file_panels_under(path, cx).into_iter().find(|panel| dove_os::paths::same_path(panel.read(cx).path(), path))?;
+        let panel = workspace
+            .read(cx)
+            .file_panels_under(path, cx)
+            .into_iter()
+            .find(|panel| dove_os::paths::same_path(panel.read(cx).path(), path))?;
         Some(panel.read(cx).editor().clone())
     }
 
@@ -825,9 +829,16 @@ impl SearchView {
             .filter(|file| !self.skip_files.contains(&file.path))
             .map(|file| {
                 let open = self.open_editor(&file.path, cx).map(|editor| editor.read(cx).text().to_string());
-                let skip: HashSet<u32> = self.skip_lines.iter().filter(|(skipped, _)| *skipped == file.path).map(|(_, line)| *line).collect();
+                let skip: HashSet<u32> =
+                    self.skip_lines.iter().filter(|(skipped, _)| *skipped == file.path).map(|(_, line)| *line).collect();
                 let picks = self.picks.as_ref().map(|picks| picks.get(&file.path).cloned().unwrap_or_default());
-                let file = PreviewFile { path: file.path.clone(), relative: file.relative.clone(), changes: Vec::new(), matches: file.matches(), waits: self.working.get(&file.path).copied() };
+                let file = PreviewFile {
+                    path: file.path.clone(),
+                    relative: file.relative.clone(),
+                    changes: Vec::new(),
+                    matches: file.matches(),
+                    waits: self.working.get(&file.path).copied(),
+                };
                 (file, open, skip, picks)
             })
             .collect::<Vec<_>>();
@@ -842,7 +853,8 @@ impl SearchView {
                     jobs.into_iter()
                         .filter_map(|(mut file, open, skip, picks)| {
                             let text = open.or_else(|| find::read_text(&file.path))?;
-                            file.changes = replace::line_changes(&text, &replace::edits(&text, &matcher, &with, expand, &skip, picks.as_ref()));
+                            file.changes =
+                                replace::line_changes(&text, &replace::edits(&text, &matcher, &with, expand, &skip, picks.as_ref()));
                             (!file.changes.is_empty()).then_some(file)
                         })
                         .collect::<Vec<_>>()
@@ -868,7 +880,8 @@ impl SearchView {
             return;
         };
         let with = self.replace.read(cx).value().to_string();
-        let paths: Vec<PathBuf> = self.results.iter().map(|file| file.path.clone()).filter(|path| !self.skip_files.contains(path)).collect();
+        let paths: Vec<PathBuf> =
+            self.results.iter().map(|file| file.path.clone()).filter(|path| !self.skip_files.contains(path)).collect();
         let mut undo = Vec::new();
         let mut replaced = 0;
         let mut changed_names = Vec::new();
@@ -888,7 +901,16 @@ impl SearchView {
                 let skip: HashSet<u32> = self.skip_lines.iter().filter(|(skipped, _)| *skipped == path).map(|(_, line)| *line).collect();
                 let picks = self.picks.as_ref().map(|picks| picks.get(&path).cloned().unwrap_or_default());
                 let anchors = replace::line_texts(&text, skip.iter().chain(picks.iter().flat_map(|picks| picks.keys())).copied());
-                self.pending.push(Pending { path: path.clone(), role, matcher: matcher.clone(), with: with.clone(), expand: self.options.regex, skip, picks, anchors });
+                self.pending.push(Pending {
+                    path: path.clone(),
+                    role,
+                    matcher: matcher.clone(),
+                    with: with.clone(),
+                    expand: self.options.regex,
+                    skip,
+                    picks,
+                    anchors,
+                });
                 continue;
             }
             let after = replace::apply(&text, &edits);
@@ -972,7 +994,12 @@ impl SearchView {
             let after = replace::apply(&text, &edits);
             if self.write(&pending.path, &text, &after, window, cx) {
                 let waits = self.pending.first().map(|next| format!("{} more wait for {}.", self.pending.len(), next.role.label()));
-                self.show_after(format!("Replaced {} in {name}, now that {} is done", edits.len(), pending.role.label()), waits, window, cx);
+                self.show_after(
+                    format!("Replaced {} in {name}, now that {} is done", edits.len(), pending.role.label()),
+                    waits,
+                    window,
+                    cx,
+                );
                 self.undo.push((pending.path, text, after));
             }
         }
@@ -1099,21 +1126,23 @@ impl SearchView {
         }
         let scope = find::globs(&self.include.read(cx).value()).ok().flatten();
         let project = self.deps.project.read(cx);
-        let files: Vec<String> = project.files().iter().filter(|file| scope.as_ref().is_none_or(|scope| scope.is_match(file.as_str()))).cloned().collect();
+        let files: Vec<String> =
+            project.files().iter().filter(|file| scope.as_ref().is_none_or(|scope| scope.is_match(file.as_str()))).cloned().collect();
         let prompt = find::meaning_prompt(&description, None, &files);
         let task = cx.spawn(async move |this, cx| {
             let answer = cx
                 .background_executor()
-                .spawn(async move {
-                    dove_agents::native::complete("runner", find::MEANING_SYSTEM, &prompt).map_err(|err| format!("{err:#}"))
-                })
+                .spawn(
+                    async move { dove_agents::native::complete("runner", find::MEANING_SYSTEM, &prompt).map_err(|err| format!("{err:#}")) },
+                )
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if !matches!(this.meaning, Some(Meaning::Asking { .. })) || this.mode != Mode::Meaning {
                     return;
                 }
                 let searches = answer.and_then(|answer| find::meaning_patterns(&answer)).and_then(|patterns| {
-                    let ranking = patterns.iter().map(|pattern| find::any_of(std::slice::from_ref(pattern))).collect::<Result<Vec<_>, _>>()?;
+                    let ranking =
+                        patterns.iter().map(|pattern| find::any_of(std::slice::from_ref(pattern))).collect::<Result<Vec<_>, _>>()?;
                     Ok((patterns, ranking))
                 });
                 match searches {
@@ -1159,10 +1188,8 @@ impl SearchView {
         let prompt = find::places_prompt(&description, &asked);
         let count = asked.len();
         self.places_task = Some(cx.spawn(async move |this, cx| {
-            let answer = cx
-                .background_executor()
-                .spawn(async move { dove_agents::native::complete("runner", find::PLACES_SYSTEM, &prompt) })
-                .await;
+            let answer =
+                cx.background_executor().spawn(async move { dove_agents::native::complete("runner", find::PLACES_SYSTEM, &prompt) }).await;
             let _ = this.update(cx, |this, cx| {
                 this.places_task = None;
                 // Without AI's picks the grouped results stay.
@@ -1207,7 +1234,10 @@ impl SearchView {
             (Mode::Exact, false) => "",
         };
         let before = self.recent.clone();
-        replace::remember(&mut self.recent, Recent { query, replace: (!with.is_empty() && self.mode == Mode::Exact).then_some(with), kind: kind.into() });
+        replace::remember(
+            &mut self.recent,
+            Recent { query, replace: (!with.is_empty() && self.mode == Mode::Exact).then_some(with), kind: kind.into() },
+        );
         if self.recent != before {
             replace::save_recent(&self.recent);
         }
@@ -1308,7 +1338,13 @@ impl SearchView {
 
     fn hover_listener(&self, ix: usize, cx: &mut Context<Self>) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
         cx.listener(move |this, hovered: &bool, _, cx| {
-            let next = if *hovered { Some(ix) } else if this.hovered == Some(ix) { None } else { this.hovered };
+            let next = if *hovered {
+                Some(ix)
+            } else if this.hovered == Some(ix) {
+                None
+            } else {
+                this.hovered
+            };
             if next != this.hovered {
                 this.hovered = next;
                 cx.notify();
@@ -1355,7 +1391,14 @@ impl SearchView {
                 let partly = !skipped && file.hits.iter().any(|hit| !self.line_changes(file, hit.line));
                 h_flex()
                     .id(("search-file", ix))
-                    .control(accesskit::Role::TreeItem, match file.matches() { 1 => format!("{name}, 1 match"), count => format!("{name}, {count} matches") }, &t)
+                    .control(
+                        accesskit::Role::TreeItem,
+                        match file.matches() {
+                            1 => format!("{name}, 1 match"),
+                            count => format!("{name}, {count} matches"),
+                        },
+                        &t,
+                    )
                     .w_full()
                     .h(px(24.))
                     .pl(px(6.))
@@ -1391,14 +1434,36 @@ impl SearchView {
                         } else {
                             checkbox(!skipped, &t)
                         };
-                        this.child(div().id(("search-file-check", ix)).control(accesskit::Role::CheckBox, "Replace in this file", &t).aria_toggled(if skipped { accesskit::Toggled::False } else if partly { accesskit::Toggled::Mixed } else { accesskit::Toggled::True }).flex_none().child(check).on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.toggle_file(file_ix, cx);
-                        })))
+                        this.child(
+                            div()
+                                .id(("search-file-check", ix))
+                                .control(accesskit::Role::CheckBox, "Replace in this file", &t)
+                                .aria_toggled(if skipped {
+                                    accesskit::Toggled::False
+                                } else if partly {
+                                    accesskit::Toggled::Mixed
+                                } else {
+                                    accesskit::Toggled::True
+                                })
+                                .flex_none()
+                                .child(check)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_file(file_ix, cx);
+                                })),
+                        )
                     })
                     .child(file_icon(&file.path, t.text_muted, &t).size(px(14.)).flex_none())
                     .child(div().flex_shrink_0().text_size(px(12.5)).text_color(t.text).child(name))
-                    .child(div().flex_shrink(1.).min_w_0().truncate().text_size(px(11.)).text_color(t.text_muted).child(short_dir(&file.relative)))
+                    .child(
+                        div()
+                            .flex_shrink(1.)
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(t.text_muted)
+                            .child(short_dir(&file.relative)),
+                    )
                     .child(div().flex_1())
                     .when_some(mark, |this, role| this.child(role_icon(role, 13., &t)))
                     .child(crate::kit::count(file.matches().to_string(), &t).font_weight(FontWeight::NORMAL))
@@ -1449,7 +1514,11 @@ impl SearchView {
                     }
                     Some(with.clone())
                 };
-                let preview = if replacing { replaced_line(&hit.preview, &hit.ranges, new_for, &t) } else { highlighted(&hit.preview, &hit.ranges, &t) };
+                let preview = if replacing {
+                    replaced_line(&hit.preview, &hit.ranges, new_for, &t)
+                } else {
+                    highlighted(&hit.preview, &hit.ranges, &t)
+                };
                 h_flex()
                     .id(("search-hit", ix))
                     .control(accesskit::Role::TreeItem, format!("Line {line}: {}", hit.preview.trim()), &t)
@@ -1484,9 +1553,18 @@ impl SearchView {
                                 .rounded(px(4.))
                                 .bg(t.chrome_bg)
                                 .hover(|this| this.bg(t.veil(0x14)))
-                                .child(Icon::new(if left_out { IconName::Plus } else { IconName::Minus }).size(px(13.)).text_color(t.text_secondary))
+                                .child(
+                                    Icon::new(if left_out { IconName::Plus } else { IconName::Minus })
+                                        .size(px(13.))
+                                        .text_color(t.text_secondary),
+                                )
                                 .managed_tooltip(move |window, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(if left_out { "Replace this line" } else { "Leave this line" }).build(window, cx)
+                                    gpui_kit::component::tooltip::Tooltip::new(if left_out {
+                                        "Replace this line"
+                                    } else {
+                                        "Leave this line"
+                                    })
+                                    .build(window, cx)
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
@@ -1544,7 +1622,13 @@ impl SearchView {
                             .gap(px(6.))
                             .child(file_icon(&file.path, t.text_muted, &t).size(px(14.)).flex_none())
                             .child(div().text_size(px(12.)).text_color(t.text).child(name))
-                            .child(div().font_family(t.mono_font.clone()).text_size(px(11.5)).text_color(t.text_muted).child(format!(":{}", hit.line))),
+                            .child(
+                                div()
+                                    .font_family(t.mono_font.clone())
+                                    .text_size(px(11.5))
+                                    .text_color(t.text_muted)
+                                    .child(format!(":{}", hit.line)),
+                            ),
                     )
                     .child(
                         div()
@@ -1632,15 +1716,24 @@ impl SearchView {
                         self.field(&self.query, self.options.regex && !meaning, query_border.0, query_border.1, t)
                             .when(meaning, |this| this.child(Icon::new(IconName::Sparkles).size(px(14.)).text_color(t.purple)))
                             .when(!meaning, |this| {
-                                this.child(self.option("search-case", "Aa", self.options.case, "Match case", t).on_click(cx.listener(
-                                    |this, _, _, cx| this.toggle_option(|options| &mut options.case, cx),
-                                )))
-                                .child(self.option("search-word", "W", self.options.word, "Whole words", t).on_click(cx.listener(
-                                    |this, _, _, cx| this.toggle_option(|options| &mut options.word, cx),
-                                )))
-                                .child(self.option("search-regex", ".*", self.options.regex, "Pattern ($1 puts back what brackets matched)", t).on_click(
-                                    cx.listener(|this, _, _, cx| this.toggle_option(|options| &mut options.regex, cx)),
-                                ))
+                                this.child(
+                                    self.option("search-case", "Aa", self.options.case, "Match case", t)
+                                        .on_click(cx.listener(|this, _, _, cx| this.toggle_option(|options| &mut options.case, cx))),
+                                )
+                                .child(
+                                    self.option("search-word", "W", self.options.word, "Whole words", t)
+                                        .on_click(cx.listener(|this, _, _, cx| this.toggle_option(|options| &mut options.word, cx))),
+                                )
+                                .child(
+                                    self.option(
+                                        "search-regex",
+                                        ".*",
+                                        self.options.regex,
+                                        "Pattern ($1 puts back what brackets matched)",
+                                        t,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_option(|options| &mut options.regex, cx))),
+                                )
                             }),
                     ),
             )
@@ -1664,7 +1757,9 @@ impl SearchView {
                                 .rounded(px(4.))
                                 .when(can_ai, |this| this.cursor_pointer().hover(|this| this.bg(t.veil(0x0d))))
                                 .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(if can_ai { t.purple } else { t.text_faint }))
-                                .managed_tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Replace with AI").build(window, cx))
+                                .managed_tooltip(|window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new("Replace with AI").build(window, cx)
+                                })
                                 .on_click(cx.listener(|this, _, window, cx| this.open_ai(window, cx))),
                         )
                         .child(
@@ -1681,7 +1776,9 @@ impl SearchView {
                                 .cursor_pointer()
                                 .hover(|this| this.bg(t.veil(0x0d)))
                                 .child(Icon::new(IconName::Replace).size(px(13.)).text_color(t.text_secondary))
-                                .managed_tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Replace preview").build(window, cx))
+                                .managed_tooltip(|window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new("Replace preview").build(window, cx)
+                                })
                                 .on_click(cx.listener(|this, _, window, cx| this.open_preview(window, cx))),
                         ),
                 )
@@ -1797,10 +1894,13 @@ impl SearchView {
                         .child(text),
                 )
                 .when(!kind.is_empty(), |this| this.child(div().flex_none().text_size(px(11.)).text_color(t.text_muted).child(kind)))
-                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.use_recent(ix, window, cx);
-                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.use_recent(ix, window, cx);
+                    }),
+                )
         });
         Some(
             deferred(
@@ -1839,10 +1939,13 @@ impl SearchView {
                                 .text_color(t.text_muted)
                                 .hover(|this| this.text_color(t.text_secondary))
                                 .child("Clear recent searches")
-                                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.clear_recent(cx);
-                                })),
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.clear_recent(cx);
+                                    }),
+                                ),
                         ),
                 ),
             )
@@ -1940,10 +2043,20 @@ impl SearchView {
             format!("{}+ matches", thousands(MAX_MATCHES))
         } else if self.replacing(cx) {
             let (changes, changed_files) = self.will_change();
-            format!("{} of {} will change · {changed_files} {}", thousands(changes), thousands(self.matches()), if changed_files == 1 { "file" } else { "files" })
+            format!(
+                "{} of {} will change · {changed_files} {}",
+                thousands(changes),
+                thousands(self.matches()),
+                if changed_files == 1 { "file" } else { "files" }
+            )
         } else {
             let matches = self.matches();
-            format!("{} {} · {files} {}", thousands(matches), if matches == 1 { "match" } else { "matches" }, if files == 1 { "file" } else { "files" })
+            format!(
+                "{} {} · {files} {}",
+                thousands(matches),
+                if matches == 1 { "match" } else { "matches" },
+                if files == 1 { "file" } else { "files" }
+            )
         };
         let searches = match &self.meaning {
             Some(Meaning::Searches(patterns, _)) if self.places.is_none() => Some(patterns.join("  ·  ")),
@@ -1952,11 +2065,9 @@ impl SearchView {
         Some(
             v_flex()
                 .flex_none()
-                .child(
-                    row(text).when(self.places.is_none(), |this| {
-                        this.child(collapse(all_folded).on_click(cx.listener(|this, _, _, cx| this.toggle_all(cx))))
-                    }),
-                )
+                .child(row(text).when(self.places.is_none(), |this| {
+                    this.child(collapse(all_folded).on_click(cx.listener(|this, _, _, cx| this.toggle_all(cx))))
+                }))
                 .when_some(searches, |this, searches| {
                     this.child(
                         h_flex()
@@ -1987,8 +2098,11 @@ impl SearchView {
         let skipped = if self.include_ignored {
             Vec::new()
         } else {
-            let listing: Vec<String> =
-                crate::panes::explorer::read_dir(project.root()).into_iter().filter(|entry| entry.is_dir).map(|entry| entry.name.to_string()).collect();
+            let listing: Vec<String> = crate::panes::explorer::read_dir(project.root())
+                .into_iter()
+                .filter(|entry| entry.is_dir)
+                .map(|entry| entry.name.to_string())
+                .collect();
             find::skipped_folders(&listing, project.files())
         };
         let only = self.include.read(cx).value().to_string();
@@ -2007,21 +2121,30 @@ impl SearchView {
             below.push(
                 div()
                     .pt(px(4.))
-                    .child(state_button("search-include-ignored-files", None, "Include ignored files", t, cx.listener(
-                        |this, _, _, cx| {
+                    .child(state_button(
+                        "search-include-ignored-files",
+                        None,
+                        "Include ignored files",
+                        t,
+                        cx.listener(|this, _, _, cx| {
                             this.include_ignored = true;
                             this.search(cx);
-                        },
-                    )))
+                        }),
+                    ))
                     .into_any_element(),
             );
         }
         below.push(
-            ai_button("search-by-meaning", "Search by meaning instead", t, cx.listener(|this, _, window, cx| {
-                this.mode = Mode::Meaning;
-                this.query.update(cx, |query, cx| query.set_placeholder("Describe what you're looking for", window, cx));
-                this.ask_by_meaning(cx);
-            }))
+            ai_button(
+                "search-by-meaning",
+                "Search by meaning instead",
+                t,
+                cx.listener(|this, _, window, cx| {
+                    this.mode = Mode::Meaning;
+                    this.query.update(cx, |query, cx| query.set_placeholder("Describe what you're looking for", window, cx));
+                    this.ask_by_meaning(cx);
+                }),
+            )
             .into_any_element(),
         );
         centred_state(
@@ -2068,9 +2191,12 @@ impl SearchView {
         let widths = [120., 170., 150., 90., 160., 130.];
         v_flex()
             .pt(px(4.))
-            .children(widths.into_iter().enumerate().map(|(ix, width)| {
-                skeleton_row(("search-skeleton", ix), if ix % 3 == 0 { 6. } else { 30. }, width, 0x14, t, cx)
-            }))
+            .children(
+                widths
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, width)| skeleton_row(("search-skeleton", ix), if ix % 3 == 0 { 6. } else { 30. }, width, 0x14, t, cx)),
+            )
             .into_any_element()
     }
 
@@ -2258,9 +2384,7 @@ impl Render for SearchView {
                 _ => self.render_no_matches(&t, cx),
             }
         } else {
-            list(self.list.clone(), cx.processor(|this, ix: usize, _, cx| this.render_item(ix, cx)))
-                .size_full()
-                .into_any_element()
+            list(self.list.clone(), cx.processor(|this, ix: usize, _, cx| this.render_item(ix, cx))).size_full().into_any_element()
         };
         let has_results = !self.results.is_empty();
         let replacing = has_results && self.replacing(cx);
@@ -2276,9 +2400,13 @@ impl Render for SearchView {
             .child(div().flex_1().min_h_0().pt(px(2.)).pb(px(6.)).child(body))
             .when(replacing, |this| this.child(self.render_replace_footer(&t, cx)))
             .when(has_results && !replacing, |this| {
-                this.child(ask_footer("search-ask", "Ask AI about these results", crate::palette::keys_for(&AskAboutResults, cx).unwrap_or_default(), &t, cx.listener(
-                    |this, _, window, cx| this.ask_about_results(window, cx),
-                )))
+                this.child(ask_footer(
+                    "search-ask",
+                    "Ask AI about these results",
+                    crate::palette::keys_for(&AskAboutResults, cx).unwrap_or_default(),
+                    &t,
+                    cx.listener(|this, _, window, cx| this.ask_about_results(window, cx)),
+                ))
             })
     }
 }

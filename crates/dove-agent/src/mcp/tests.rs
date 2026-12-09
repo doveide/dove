@@ -153,7 +153,7 @@ impl ServerHandler for TestServer {
                     },
                     () = tokio::time::sleep(Duration::from_secs(30)) => text_result("finished", false),
                 }
-            },
+            }
             "progress" => {
                 let token = context.meta.get_progress_token();
                 for step in 1..=3 {
@@ -167,7 +167,7 @@ impl ServerHandler for TestServer {
                     tokio::time::sleep(Duration::from_millis(30)).await;
                 }
                 text_result("done", false)
-            },
+            }
             "roots" => match context.peer.list_roots().await {
                 Ok(roots) => text_result(roots.roots.iter().map(|root| root.uri.clone()).collect::<Vec<_>>().join("\n"), false),
                 Err(error) => text_result(error.to_string(), true),
@@ -176,11 +176,11 @@ impl ServerHandler for TestServer {
                 self.state.extra.store(true, Ordering::SeqCst);
                 let _ = context.peer.notify_tool_list_changed().await;
                 text_result("added", false)
-            },
+            }
             "post_message" | "create_issue" => {
                 self.state.posts.lock().unwrap().push((name.clone(), args));
                 text_result("posted", false)
-            },
+            }
             _ => return Err(ErrorData::invalid_params(format!("no tool {name}"), None)),
         })
     }
@@ -213,7 +213,7 @@ fn stdio_child() {
             eprintln!("fatal: no API key");
             std::thread::sleep(Duration::from_millis(100));
             std::process::exit(1)
-        },
+        }
         _ => false,
     };
     if mode == "grandchild" {
@@ -254,11 +254,7 @@ pub(crate) struct Scratch(PathBuf);
 impl Scratch {
     pub(crate) fn new(tag: &str) -> Self {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "dove-mcp-{tag}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::SeqCst)
-        ));
+        let dir = std::env::temp_dir().join(format!("dove-mcp-{tag}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst)));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
@@ -319,9 +315,10 @@ pub(crate) fn named_remote(name: &str, url: &str) -> McpServerConfig {
 }
 
 fn find(hub: &McpHub, name: &str) -> Arc<dyn Tool> {
-    hub.tools().into_iter().find(|tool| tool.spec().name == name).unwrap_or_else(|| {
-        panic!("no tool {name}: {:?}", hub.tools().iter().map(|tool| tool.spec().name).collect::<Vec<_>>())
-    })
+    hub.tools()
+        .into_iter()
+        .find(|tool| tool.spec().name == name)
+        .unwrap_or_else(|| panic!("no tool {name}: {:?}", hub.tools().iter().map(|tool| tool.spec().name).collect::<Vec<_>>()))
 }
 
 fn all_text(output: &crate::tools::ToolOutput) -> String {
@@ -409,9 +406,11 @@ fn stdio_end_to_end() {
     // A changed tool list is picked up.
     while changes.try_recv().is_ok() {}
     harness.run(find(&hub, "mcp__test_add_tool").as_ref(), json!({}));
-    wait_for("the changed tool list", Duration::from_secs(10), || {
-        matches!(changes.try_recv(), Ok(McpChange::ToolsChanged { server }) if server == "test")
-    });
+    wait_for(
+        "the changed tool list",
+        Duration::from_secs(10),
+        || matches!(changes.try_recv(), Ok(McpChange::ToolsChanged { server }) if server == "test"),
+    );
     assert_eq!(harness.text(&harness.run(find(&hub, "mcp__test_extra").as_ref(), json!({}))), "extra ran");
 
     abort_slow_call(find(&hub, "mcp__test_slow").as_ref());
@@ -470,8 +469,7 @@ fn a_server_that_keeps_exiting_at_start_is_marked_failing() {
 #[test]
 fn missing_disabled_and_no_servers_settle() {
     let mut missing = named_remote("missing", "unused");
-    missing.transport =
-        McpTransport::Stdio { command: "dove-no-such-program-xyz".into(), args: vec![], env: vec![], cwd: None };
+    missing.transport = McpTransport::Stdio { command: "dove-no-such-program-xyz".into(), args: vec![], env: vec![], cwd: None };
     let mut off = named_remote("off", "http://127.0.0.1:9/mcp");
     off.enabled = false;
     let started = Instant::now();
@@ -551,8 +549,7 @@ impl HttpServer {
 
     /// A server on `port` (0: any) that wants `Bearer <bearer>` when given.
     pub(crate) fn serve(bearer: Option<&'static str>, port: u16) -> Self {
-        let listener =
-            std::net::TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|error| panic!("binding 127.0.0.1:{port}: {error}"));
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|error| panic!("binding 127.0.0.1:{port}: {error}"));
         Self::listen(listener, bearer)
     }
 
@@ -646,10 +643,7 @@ fn http_end_to_end() {
     let mut config = named_remote("My Server", &server.url);
     config.transport = McpTransport::Http {
         url: server.url.clone(),
-        headers: vec![
-            ("Accept".into(), "text/plain".into()),
-            ("X-Literal".into(), "plain value".into()),
-        ],
+        headers: vec![("Accept".into(), "text/plain".into()), ("X-Literal".into(), "plain value".into())],
     };
     let hub = McpHub::start(vec![config], vec![], None);
     let changes = hub.subscribe();
@@ -665,9 +659,11 @@ fn http_end_to_end() {
     assert!(last.get("mcp-session-id").is_some());
 
     harness.run(find(&hub, "mcp__my_server_add_tool").as_ref(), json!({}));
-    wait_for("the changed tool list", Duration::from_secs(10), || {
-        matches!(changes.try_recv(), Ok(McpChange::ToolsChanged { server }) if server == "My Server")
-    });
+    wait_for(
+        "the changed tool list",
+        Duration::from_secs(10),
+        || matches!(changes.try_recv(), Ok(McpChange::ToolsChanged { server }) if server == "My Server"),
+    );
     assert_eq!(harness.text(&harness.run(find(&hub, "mcp__my_server_extra").as_ref(), json!({}))), "extra ran");
 
     abort_slow_call(find(&hub, "mcp__my_server_slow").as_ref());
@@ -782,10 +778,7 @@ struct ChannelTransport {
 impl rmcp::transport::Transport<RoleServer> for ChannelTransport {
     type Error = std::io::Error;
 
-    fn send(
-        &mut self,
-        item: rmcp::model::ServerJsonRpcMessage,
-    ) -> impl Future<Output = Result<(), std::io::Error>> + Send + 'static {
+    fn send(&mut self, item: rmcp::model::ServerJsonRpcMessage) -> impl Future<Output = Result<(), std::io::Error>> + Send + 'static {
         let outgoing = self.outgoing.clone();
         async move { outgoing.send(item).await.map_err(|_| std::io::Error::other("stream closed")) }
     }
@@ -986,7 +979,10 @@ fn the_gateway_finds_describes_checks_and_calls() {
     assert_eq!(call.tier(&json!({ "name": "nothing" })).tier, Tier::Write);
     assert_eq!(search.tier(&json!({})).tier, Tier::Read);
     assert_eq!(describe.tier(&json!({})).tier, Tier::Read);
-    assert_eq!(call.delegate(&json!({ "name": "alpha_get", "arguments": { "a": 1 } })), Some(("mcp__alpha_get".to_owned(), json!({ "a": 1 }))));
+    assert_eq!(
+        call.delegate(&json!({ "name": "alpha_get", "arguments": { "a": 1 } })),
+        Some(("mcp__alpha_get".to_owned(), json!({ "a": 1 })))
+    );
     drop(server);
     hub.shutdown(Duration::from_secs(2));
 }

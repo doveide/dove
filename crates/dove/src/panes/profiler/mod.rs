@@ -53,9 +53,16 @@ pub enum Request {
     /// The selected Run configuration, built first.
     Run,
     /// The project's tests.
-    Tests { dir: PathBuf },
-    Attach { pid: u32, name: String },
-    Pprof { endpoint: String },
+    Tests {
+        dir: PathBuf,
+    },
+    Attach {
+        pid: u32,
+        name: String,
+    },
+    Pprof {
+        endpoint: String,
+    },
 }
 
 /// Where the session is.
@@ -73,7 +80,9 @@ pub enum Phase {
         line: SharedString,
     },
     /// Building what is about to be profiled.
-    Building { label: SharedString },
+    Building {
+        label: SharedString,
+    },
     Recording {
         label: SharedString,
         backend: Backend,
@@ -84,7 +93,9 @@ pub enum Phase {
         /// It records until stopped (an attached process).
         until_stopped: bool,
     },
-    Loading { path: PathBuf },
+    Loading {
+        path: PathBuf,
+    },
     Failed {
         title: SharedString,
         /// What happened and what to do, in a sentence or two (the
@@ -283,10 +294,7 @@ impl Profiler {
 
     /// Whether something is being installed, built or recorded.
     pub fn is_busy(&self) -> bool {
-        matches!(
-            self.phase,
-            Phase::Installing { .. } | Phase::Building { .. } | Phase::Recording { .. } | Phase::Loading { .. }
-        )
+        matches!(self.phase, Phase::Installing { .. } | Phase::Building { .. } | Phase::Recording { .. } | Phase::Loading { .. })
     }
 
     /// Whether Record again has something to repeat.
@@ -327,13 +335,7 @@ impl Profiler {
     }
 
     fn fail_with(&mut self, title: impl Into<SharedString>, guidance: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.phase = Phase::Failed {
-            title: title.into(),
-            guidance: guidance.into(),
-            permission: false,
-            missing: None,
-            help: None,
-        };
+        self.phase = Phase::Failed { title: title.into(), guidance: guidance.into(), permission: false, missing: None, help: None };
         cx.notify();
     }
 
@@ -347,22 +349,14 @@ impl Profiler {
             Request::Run => match build::build_for_run(root, cx) {
                 Ok(run) => {
                     self.pending_run = Some(run);
-                    self.phase = Phase::Building {
-                        label: "Building the run configuration".into(),
-                    };
+                    self.phase = Phase::Building { label: "Building the run configuration".into() };
                     cx.notify();
                 }
                 Err(message) => self.fail_with("Nothing to profile", message, cx),
             },
             Request::Tests { dir } => self.profile_tests(root, dir, cx),
             Request::Attach { pid, name } => self.begin(Target::Attach { pid, name }, cx),
-            Request::Pprof { endpoint } => self.begin(
-                Target::GoHttp {
-                    url: endpoint,
-                    seconds: PPROF_SECONDS,
-                },
-                cx,
-            ),
+            Request::Pprof { endpoint } => self.begin(Target::GoHttp { url: endpoint, seconds: PPROF_SECONDS }, cx),
         }
     }
 
@@ -424,22 +418,11 @@ impl Profiler {
         }
         self.pending_run = None;
         if !success {
-            self.fail_with(
-                "The build failed",
-                "Fix the problems the build reported, then record again.",
-                cx,
-            );
+            self.fail_with("The build failed", "Fix the problems the build reported, then record again.", cx);
             return;
         }
         match build::run_command(cx) {
-            Ok(command) => self.begin(
-                Target::Launch {
-                    program: command.program,
-                    args: command.args,
-                    cwd: command.cwd,
-                },
-                cx,
-            ),
+            Ok(command) => self.begin(Target::Launch { program: command.program, args: command.args, cwd: command.cwd }, cx),
             Err(message) => self.fail_with("Nothing to profile", message, cx),
         }
     }
@@ -448,9 +431,7 @@ impl Profiler {
     /// test command under samply, after building what it needs (so the
     /// profile is the tests, not the compiler).
     fn profile_tests(&mut self, root: PathBuf, dir: PathBuf, cx: &mut Context<Self>) {
-        self.phase = Phase::Building {
-            label: "Finding the tests".into(),
-        };
+        self.phase = Phase::Building { label: "Finding the tests".into() };
         cx.notify();
         let detect = cx.background_executor().spawn(async move {
             let project = dove_build::detect(&root).ok_or_else(|| format!("No build system found in {}", root.display()))?;
@@ -461,18 +442,13 @@ impl Profiler {
             let mut steps = plan.steps;
             let last = steps.pop().ok_or("The project has no test command")?;
             // cargo builds the tests as part of `cargo test`: build them first.
-            if last.program.file_stem().is_some_and(|stem| stem == "cargo") && last.args.first().is_some_and(|arg| arg == "test")
-            {
+            if last.program.file_stem().is_some_and(|stem| stem == "cargo") && last.args.first().is_some_and(|arg| arg == "test") {
                 let mut build = last.clone();
                 build.args.push("--no-run".into());
                 build.display = format!("{} --no-run", build.display);
                 steps.push(build);
             }
-            let target = Target::Launch {
-                program: last.program,
-                args: last.args,
-                cwd: last.cwd,
-            };
+            let target = Target::Launch { program: last.program, args: last.args, cwd: last.cwd };
             let prelude = (!steps.is_empty()).then(|| Plan {
                 job: Job::Build,
                 command: steps.iter().map(|step| step.display.clone()).collect::<Vec<_>>().join(" && "),
@@ -493,9 +469,7 @@ impl Profiler {
                 return;
             };
             let Ok(events) = this.update(cx, |this, cx| {
-                this.phase = Phase::Building {
-                    label: format!("Building the tests: {}", prelude.command).into(),
-                };
+                this.phase = Phase::Building { label: format!("Building the tests: {}", prelude.command).into() };
                 cx.notify();
                 let handle = dove_build::spawn(prelude);
                 let events = handle.events.clone();
@@ -541,9 +515,7 @@ impl Profiler {
     /// missing, record.
     fn begin(&mut self, target: Target, cx: &mut Context<Self>) {
         let label: SharedString = target.label().into();
-        self.phase = Phase::Building {
-            label: format!("Preparing to profile {label}").into(),
-        };
+        self.phase = Phase::Building { label: format!("Preparing to profile {label}").into() };
         cx.notify();
         let pick_target = target.clone();
         let pick = cx.background_executor().spawn(async move {
@@ -579,15 +551,17 @@ impl Profiler {
                 let (sender, progress) = smol::channel::unbounded::<tools::Progress>();
                 let _ = this.update(cx, |this, cx| {
                     this.install_cancel = Some(cancel.clone());
-                    this.phase = Phase::Installing {
-                        tool: needed,
-                        fraction: None,
-                        line: plan.into(),
-                    };
+                    this.phase = Phase::Installing { tool: needed, fraction: None, line: plan.into() };
                     cx.notify();
                 });
                 let install = cx.background_executor().spawn(async move {
-                    tools::install(needed, &|step| { let _ = sender.send_blocking(step); }, &cancel)
+                    tools::install(
+                        needed,
+                        &|step| {
+                            let _ = sender.send_blocking(step);
+                        },
+                        &cancel,
+                    )
                 });
                 while let Ok(step) = progress.recv().await {
                     let _ = this.update(cx, |this, cx| {
@@ -723,18 +697,9 @@ impl Profiler {
             let result = read.await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok((profile, timeline, has_lines)) => {
-                    let label = label.unwrap_or_else(|| {
-                        path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default().into()
-                    });
-                    this.show(
-                        Loaded {
-                            profile: Arc::new(profile),
-                            timeline,
-                            has_lines,
-                            label,
-                        },
-                        cx,
-                    );
+                    let label = label
+                        .unwrap_or_else(|| path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default().into());
+                    this.show(Loaded { profile: Arc::new(profile), timeline, has_lines, label }, cx);
                 }
                 Err(message) => this.fail_with("Could not read the profile", message, cx),
             });
@@ -794,10 +759,7 @@ impl Profiler {
         self.view_generation += 1;
         let generation = self.view_generation;
         let profile = loaded.profile.clone();
-        let filter = Filter {
-            range: self.range,
-            thread: None,
-        };
+        let filter = Filter { range: self.range, thread: None };
         let search = self.search.clone();
         let baseline = self.baseline.as_ref().map(|(_, shares)| shares.as_ref().clone());
         let compute = cx.background_executor().spawn(async move {
@@ -806,11 +768,7 @@ impl Profiler {
             let bottom_up = CallTree::bottom_up(&profile, &weights);
             let stats = analysis::func_stats(&profile, &weights);
             let matches = analysis::search(&profile, &search);
-            let matched = if search.trim().is_empty() {
-                0.
-            } else {
-                analysis::matched_weight(&profile, &weights, &matches)
-            };
+            let matched = if search.trim().is_empty() { 0. } else { analysis::matched_weight(&profile, &weights, &matches) };
             let diff = baseline.map(|baseline| {
                 let now = analysis::shares_by_name(&profile, &weights);
                 let mut diff: HashMap<String, f64> = HashMap::new();
@@ -822,15 +780,7 @@ impl Profiler {
                 }
                 diff
             });
-            View {
-                weights,
-                tree,
-                bottom_up,
-                stats,
-                matches,
-                matched,
-                diff,
-            }
+            View { weights, tree, bottom_up, stats, matches, matched, diff }
         });
         self.view_task = Some(cx.spawn(async move |this, cx| {
             let view = compute.await;
@@ -887,10 +837,7 @@ impl Profiler {
 
     /// The zoomed node in the current tree (the root when the path is gone).
     pub fn focus_node(&self) -> u32 {
-        self.view
-            .as_ref()
-            .and_then(|view| view.tree.find_path(&self.focus))
-            .unwrap_or(ROOT)
+        self.view.as_ref().and_then(|view| view.tree.find_path(&self.focus)).unwrap_or(ROOT)
     }
 
     pub fn set_bottom_up(&mut self, bottom_up: bool, cx: &mut Context<Self>) {
@@ -947,11 +894,7 @@ fn publish_hot_samples(loaded: &Loaded, cx: &mut App) {
         let samples = (weight / interval).round().max(1.) as u64;
         match modules.iter_mut().find(|hits| hits.module == path) {
             Some(hits) => *hits.rva_samples.entry(address).or_insert(0) += samples,
-            None => modules.push(ModuleHits {
-                module: path,
-                rva_samples: BTreeMap::from([(address, samples)]),
-                total,
-            }),
+            None => modules.push(ModuleHits { module: path, rva_samples: BTreeMap::from([(address, samples)]), total }),
         }
     }
     if modules.is_empty() {
@@ -959,13 +902,7 @@ fn publish_hot_samples(loaded: &Loaded, cx: &mut App) {
         return;
     }
     let source = profile.source.map_or("profile", |source| source.label());
-    crate::panes::disasm::publish_hot(
-        HotSamples {
-            label: format!("{source} · {} samples", short_count(total)),
-            modules,
-        },
-        cx,
-    );
+    crate::panes::disasm::publish_hot(HotSamples { label: format!("{source} · {} samples", short_count(total)), modules }, cx);
 }
 
 /// "821", "12.4k", "1.2M".

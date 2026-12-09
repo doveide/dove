@@ -78,12 +78,12 @@ impl WarmGate {
                         break false;
                     }
                     heads = self.changed.wait_timeout(heads, POLL).unwrap_or_else(PoisonError::into_inner).0;
-                },
+                }
                 // Never sent, expired, or its loader is stuck.
                 _ => {
                     heads.insert(key, Head::Loading(now));
                     break true;
-                },
+                }
             }
         };
         Pass { gate: self.clone(), key, loading, started: false }

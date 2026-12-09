@@ -29,13 +29,13 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use dove_os::shells::{WslDistro, WslState};
 use dove_remote::{
     daemon::SessionInfo,
     host::{self, HostKey, Probe},
     ssh_config::{SshConfig, SshHost},
     wsl,
 };
-use dove_os::shells::{WslDistro, WslState};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, WindowExt as _, h_flex,
@@ -173,10 +173,7 @@ fn stored_path() -> PathBuf {
 pub fn init(cx: &mut App) {
     daemon::start();
     LAUNCHED.get_or_init(Instant::now);
-    let stored: Stored = std::fs::read_to_string(stored_path())
-        .ok()
-        .and_then(|json| serde_json::from_str(&json).ok())
-        .unwrap_or_default();
+    let stored: Stored = std::fs::read_to_string(stored_path()).ok().and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
     let hosts = cx.new(|_| Hosts {
         local_name: host::local_name().into(),
         ssh: Vec::new(),
@@ -398,12 +395,9 @@ impl Hosts {
                     group.started_ms = group.started_ms.min(session.started_ms);
                     group.last_output_ms = group.last_output_ms.max(session.last_output_ms);
                 }
-                None => groups.push(SessionGroup {
-                    root,
-                    blocks: 1,
-                    started_ms: session.started_ms,
-                    last_output_ms: session.last_output_ms,
-                }),
+                None => {
+                    groups.push(SessionGroup { root, blocks: 1, started_ms: session.started_ms, last_output_ms: session.last_output_ms })
+                }
             }
         }
         groups.sort_by_key(|group| std::cmp::Reverse(group.last_output_ms));
@@ -522,11 +516,7 @@ pub(crate) fn format_age(age: Duration) -> String {
 
 /// "2.1 s", "48 s", "3 min", "2 h", "4 d".
 pub(crate) fn format_offline(offline: Duration) -> String {
-    if offline < Duration::from_secs(10) {
-        format!("{:.1} s", offline.as_secs_f64())
-    } else {
-        format_age(offline)
-    }
+    if offline < Duration::from_secs(10) { format!("{:.1} s", offline.as_secs_f64()) } else { format_age(offline) }
 }
 
 /// The icon a host is drawn with.
@@ -719,43 +709,33 @@ fn resumed_words(remote: Option<&str>, count: usize, offline: Duration, relaunch
 fn show_resumed(title: SharedString, detail: SharedString, window: &mut Window, cx: &mut App) {
     let t = tokens(cx);
     let (toast_title, toast_detail) = (title.clone(), detail.clone());
-    let notification = Notification::new()
-        .w(px(370.))
-        .py(px(12.))
-        .px(px(14.))
-        .rounded(px(14.))
-        .bg(t.popover_bg)
-        .border_color(t.glass_border)
-        .content(move |_, _, cx| {
-            let t = tokens(cx);
-            h_flex()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .size(px(30.))
-                        .rounded_full()
-                        .bg(t.status_done.opacity(0.133))
-                        .child(Icon::new(IconName::SquareTerminal).size(px(15.)).text_color(t.status_done)),
-                )
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.text)
-                                .child(toast_title.clone()),
-                        )
-                        .child(div().text_size(px(11.5)).text_color(t.text_muted).child(toast_detail.clone())),
-                )
-                .into_any_element()
-        });
+    let notification =
+        Notification::new().w(px(370.)).py(px(12.)).px(px(14.)).rounded(px(14.)).bg(t.popover_bg).border_color(t.glass_border).content(
+            move |_, _, cx| {
+                let t = tokens(cx);
+                h_flex()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size(px(30.))
+                            .rounded_full()
+                            .bg(t.status_done.opacity(0.133))
+                            .child(Icon::new(IconName::SquareTerminal).size(px(15.)).text_color(t.status_done)),
+                    )
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(toast_title.clone()))
+                            .child(div().text_size(px(11.5)).text_color(t.text_muted).child(toast_detail.clone())),
+                    )
+                    .into_any_element()
+            },
+        );
     window.push_notification(notification, cx);
     if let Some(deps) = cx.try_global::<PaneDeps>() {
         let project = deps.project.clone();

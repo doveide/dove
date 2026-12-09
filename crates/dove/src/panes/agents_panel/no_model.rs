@@ -104,14 +104,7 @@ pub(super) fn render(local: Option<LocalModel>, t: &Tokens) -> AnyElement {
         .line_height(px(16.))
         .text_color(t.text_muted)
         .child("Your code is sent only to the one you pick, and only when you ask.");
-    v_flex()
-        .size_full()
-        .bg(t.chrome_bg)
-        .child(header)
-        .child(empty)
-        .child(providers)
-        .child(note)
-        .into_any_element()
+    v_flex().size_full().bg(t.chrome_bg).child(header).child(empty).child(providers).child(note).into_any_element()
 }
 
 /// One provider's card: its mark, name and what it offers, and its button.

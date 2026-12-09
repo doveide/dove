@@ -48,11 +48,7 @@ pub struct DiffHunk {
 impl DiffHunk {
     /// The hunk's header line.
     pub fn header(&self) -> String {
-        let mut header = format!(
-            "@@ -{} +{} @@",
-            range(self.old_start, self.old_count),
-            range(self.new_start, self.new_count)
-        );
+        let mut header = format!("@@ -{} +{} @@", range(self.old_start, self.old_count), range(self.new_start, self.new_count));
         if !self.section.is_empty() {
             header.push(' ');
             header.push_str(&self.section);
@@ -95,12 +91,10 @@ impl FileDiff {
 
     /// Whether every changed line is picked.
     pub fn covers_all(&self, picked: &dyn Fn(usize, usize) -> bool) -> bool {
-        self.hunks.iter().enumerate().all(|(hunk_ix, hunk)| {
-            hunk.lines
-                .iter()
-                .enumerate()
-                .all(|(line_ix, line)| !line.is_change() || picked(hunk_ix, line_ix))
-        })
+        self.hunks
+            .iter()
+            .enumerate()
+            .all(|(hunk_ix, hunk)| hunk.lines.iter().enumerate().all(|(line_ix, line)| !line.is_change() || picked(hunk_ix, line_ix)))
     }
 }
 
@@ -174,28 +168,14 @@ pub fn build_patch(file: &FileDiff, picked: &dyn Fn(usize, usize) -> bool, mode:
         let old_count = lines.iter().filter(|(marker, _)| *marker != '+').count() as u32;
         let new_count = lines.iter().filter(|(marker, _)| *marker != '-').count() as u32;
         let (old_start, new_start) = match mode {
-            PatchMode::Forward => (
-                hunk.old_start,
-                shifted_start(hunk.old_start, hunk.old_count, new_count, shift),
-            ),
-            PatchMode::Reverse => (
-                shifted_start(hunk.new_start, hunk.new_count, old_count, shift),
-                hunk.new_start,
-            ),
+            PatchMode::Forward => (hunk.old_start, shifted_start(hunk.old_start, hunk.old_count, new_count, shift)),
+            PatchMode::Reverse => (shifted_start(hunk.new_start, hunk.new_count, old_count, shift), hunk.new_start),
         };
         shift += match mode {
             PatchMode::Forward => new_count as i64 - old_count as i64,
             PatchMode::Reverse => old_count as i64 - new_count as i64,
         };
-        let header = DiffHunk {
-            old_start,
-            old_count,
-            new_start,
-            new_count,
-            section: hunk.section.clone(),
-            lines: Vec::new(),
-        }
-        .header();
+        let header = DiffHunk { old_start, old_count, new_start, new_count, section: hunk.section.clone(), lines: Vec::new() }.header();
         body.push_str(&header);
         body.push('\n');
         for (marker, line) in lines {
@@ -217,10 +197,7 @@ pub fn build_patch(file: &FileDiff, picked: &dyn Fn(usize, usize) -> bool, mode:
     // Staging part of a new file creates it in the index; anything else is
     // a change to a file that exists on the side the patch applies to.
     if file.change == FileChange::Added && mode == PatchMode::Forward {
-        patch.push_str(&format!(
-            "new file mode {}\n--- /dev/null\n",
-            file.new_mode.as_deref().unwrap_or("100644")
-        ));
+        patch.push_str(&format!("new file mode {}\n--- /dev/null\n", file.new_mode.as_deref().unwrap_or("100644")));
     } else {
         patch.push_str(&format!("--- {}\n", quote(&format!("a/{old}"))));
     }
@@ -265,11 +242,7 @@ pub fn unstage_lines(root: &Path, file: &FileDiff, picked: &dyn Fn(usize, usize)
         return crate::unstage(root, &paths);
     }
     let patch = build_patch(file, picked, PatchMode::Reverse).ok_or_else(|| anyhow!("no changed lines are picked"))?;
-    cli::git_stdin(
-        root,
-        &["apply", "--cached", "--reverse", "--whitespace=nowarn", "-"],
-        patch.as_bytes(),
-    )?;
+    cli::git_stdin(root, &["apply", "--cached", "--reverse", "--whitespace=nowarn", "-"], patch.as_bytes())?;
     Ok(())
 }
 
@@ -333,13 +306,7 @@ mod tests {
 
     /// A file changed in place.
     fn modified(path: &str, hunks: Vec<DiffHunk>) -> FileDiff {
-        FileDiff {
-            old_path: Some(path.to_string()),
-            new_path: Some(path.to_string()),
-            change: FileChange::Modified,
-            new_mode: None,
-            hunks,
-        }
+        FileDiff { old_path: Some(path.to_string()), new_path: Some(path.to_string()), change: FileChange::Modified, new_mode: None, hunks }
     }
 
     /// An untracked file, its `lines` (each led by `+`) all added.
