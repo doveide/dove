@@ -10,7 +10,7 @@
 //!   the SSH hosts in `~/.ssh/config`, the WSL distros, "Add a host…";
 //! - terminals run `ssh -tt <alias>` / `wsl.exe -d <distro>` through the
 //!   persistence daemon ([`daemon`]), which keeps them, with scrollback,
-//!   while the window is closed; reattaching shows "Back on <host>";
+//!   while the window is closed; reattaching says so ([`resumed_words`]);
 //! - files on SSH hosts are listed, read and written over SFTP ([`fs`]);
 //!   WSL files are ordinary `\\wsl.localhost` paths;
 //! - file panes and their breadcrumbs show the host.
@@ -145,12 +145,18 @@ struct Resumed {
     host: HostKey,
     count: usize,
     offline: Duration,
+    /// Every block of it was detached before this dove started.
+    relaunched: bool,
     _flush: Task<()>,
 }
 
 struct HostsGlobal(Entity<Hosts>);
 
 impl Global for HostsGlobal {}
+
+/// When this dove started ([`init`]): set then, not on first use, as it
+/// tells blocks its last run left from ones a closed window left.
+static LAUNCHED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
 /// The folders last open on each host, kept across launches.
 #[derive(Default, Serialize, Deserialize)]
@@ -166,6 +172,7 @@ fn stored_path() -> PathBuf {
 /// Start the daemon connection and host discovery.
 pub fn init(cx: &mut App) {
     daemon::start();
+    LAUNCHED.get_or_init(Instant::now);
     let stored: Stored = std::fs::read_to_string(stored_path())
         .ok()
         .and_then(|json| serde_json::from_str(&json).ok())
@@ -653,10 +660,13 @@ pub(crate) fn overlay(cx: &App) -> Option<AnyElement> {
 }
 
 /// A terminal attached to a block that was already running: counted
-/// towards the "Back on <host>" toast shown once the restore settles.
+/// towards the toast shown once the restore settles ([`resumed_words`]).
 pub(crate) fn note_resumed(key: HostKey, offline: Option<Duration>, window: &mut Window, cx: &mut App) {
     let Some(hosts) = hosts(cx) else { return };
     let offline = offline.unwrap_or_default();
+    // Detached before this dove started: its last run left it (a quit and
+    // relaunch), not a window closed since.
+    let relaunched = LAUNCHED.get().is_some_and(|launched| offline >= launched.elapsed());
     let flush = window.spawn(cx, {
         let hosts = hosts.downgrade();
         async move |cx| {
@@ -665,31 +675,48 @@ pub(crate) fn note_resumed(key: HostKey, offline: Option<Duration>, window: &mut
                 let Some(hosts) = hosts.upgrade() else { return };
                 let resumed = hosts.update(cx, |this, _| this.resumed.take());
                 if let Some(resumed) = resumed {
-                    let label = hosts.read(cx).label(&resumed.host);
-                    show_resumed(label, resumed.count, resumed.offline, window, cx);
+                    let label = (resumed.host != HostKey::Local).then(|| hosts.read(cx).label(&resumed.host));
+                    if let Some((title, detail)) = resumed_words(label.as_deref(), resumed.count, resumed.offline, resumed.relaunched) {
+                        show_resumed(title.into(), detail.into(), window, cx);
+                    }
                 }
             });
         }
     });
     hosts.update(cx, |this, _| {
-        let (count, longest, host) = match this.resumed.take() {
-            Some(previous) => (previous.count + 1, previous.offline.max(offline), previous.host),
-            None => (1, offline, key),
+        let (count, longest, host, all_relaunched) = match this.resumed.take() {
+            Some(previous) => (previous.count + 1, previous.offline.max(offline), previous.host, previous.relaunched && relaunched),
+            None => (1, offline, key, relaunched),
         };
-        this.resumed = Some(Resumed { host, count, offline: longest, _flush: flush });
+        this.resumed = Some(Resumed { host, count, offline: longest, relaunched: all_relaunched, _flush: flush });
     });
 }
 
-/// The reconnect toast: "Back on build-box", "4 blocks resumed with
-/// scrollback · offline 2.1 s".
-fn show_resumed(host: SharedString, count: usize, offline: Duration, window: &mut Window, cx: &mut App) {
-    let title: SharedString = format!("Back on {host}").into();
-    let detail: SharedString = format!(
-        "{count} block{} resumed with scrollback · offline {}",
-        if count == 1 { "" } else { "s" },
-        format_offline(offline)
-    )
-    .into();
+/// What the toast says of `count` terminals reattached on the host named
+/// `remote` (`None`: this PC), detached for `offline`; `None` when it says
+/// nothing. Their blocks kept running in the daemon either way: after a
+/// quit and relaunch (`relaunched`), which on this PC is how terminals
+/// always come back and needs no word, or while their window was closed.
+/// Nothing went offline.
+fn resumed_words(remote: Option<&str>, count: usize, offline: Duration, relaunched: bool) -> Option<(String, String)> {
+    let terminals = if count == 1 { "1 terminal".to_owned() } else { format!("{count} terminals") };
+    let they = if count == 1 { "It" } else { "They" };
+    match (remote, relaunched) {
+        (None, true) => None,
+        (None, false) => Some((
+            format!("Reattached {terminals}"),
+            format!("{they} kept running while the window was closed ({}), scrollback kept", format_offline(offline)),
+        )),
+        (Some(host), true) => Some((format!("Back on {host}"), format!("{terminals} kept running while dove was closed, scrollback kept"))),
+        (Some(host), false) => Some((
+            format!("Back on {host}"),
+            format!("{terminals} kept running while the window was closed ({}), scrollback kept", format_offline(offline)),
+        )),
+    }
+}
+
+/// The reattach toast ([`resumed_words`]), also listed under the bell.
+fn show_resumed(title: SharedString, detail: SharedString, window: &mut Window, cx: &mut App) {
     let t = tokens(cx);
     let (toast_title, toast_detail) = (title.clone(), detail.clone());
     let notification = Notification::new()
@@ -712,7 +739,7 @@ fn show_resumed(host: SharedString, count: usize, offline: Duration, window: &mu
                         .size(px(30.))
                         .rounded_full()
                         .bg(t.status_done.opacity(0.133))
-                        .child(Icon::new(IconName::Wifi).size(px(15.)).text_color(t.status_done)),
+                        .child(Icon::new(IconName::SquareTerminal).size(px(15.)).text_color(t.status_done)),
                 )
                 .child(
                     v_flex()
@@ -758,6 +785,28 @@ mod tests {
         assert_eq!(group.detail(now), "4 blocks · up 3 d");
         let idle = SessionGroup { blocks: 1, last_output_ms: now - 11 * 60_000, ..group };
         assert_eq!(idle.detail(now), "1 block · idle");
+    }
+
+    #[test]
+    fn reattached_terminals_say_what_kept_them() {
+        let offline = Duration::from_millis(7_300);
+        assert_eq!(resumed_words(None, 1, offline, true), None, "a relaunch brings this PC's terminals back unannounced");
+        assert_eq!(
+            resumed_words(None, 1, offline, false),
+            Some(("Reattached 1 terminal".into(), "It kept running while the window was closed (7.3 s), scrollback kept".into()))
+        );
+        assert_eq!(
+            resumed_words(None, 3, offline, false),
+            Some(("Reattached 3 terminals".into(), "They kept running while the window was closed (7.3 s), scrollback kept".into()))
+        );
+        assert_eq!(
+            resumed_words(Some("build-box"), 2, Duration::from_secs(90), true),
+            Some(("Back on build-box".into(), "2 terminals kept running while dove was closed, scrollback kept".into()))
+        );
+        for (remote, count, relaunched) in [(None, 1, false), (Some("build-box"), 1, true), (Some("build-box"), 1, false)] {
+            let (title, detail) = resumed_words(remote, count, offline, relaunched).unwrap();
+            assert!(!title.contains("offline") && !detail.contains("offline") && !detail.contains("block"), "{title} · {detail}");
+        }
     }
 
     #[test]
