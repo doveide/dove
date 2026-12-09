@@ -14,6 +14,9 @@ pub(super) fn install(name: &str) -> Result<Option<Installed>> {
     let exe = unix::this_program()?;
     let dir = Path::new(DIR);
     let link = dir.join(name);
+    if unix::is_already(&link, &exe) {
+        return Ok(Some(Installed { on_path: unix::on_path(dir), at: link }));
+    }
     unix::refuse_other(&link)?;
     match unix::link(&exe, &link) {
         Ok(()) => {}

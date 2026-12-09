@@ -8,10 +8,11 @@ use crate::{Error, Result};
 
 pub(super) fn install(name: &str) -> Result<Option<Installed>> {
     let home = crate::paths::home_dir().ok_or(Error::Unsupported("no home folder to put the command in"))?;
-    install_in(&home, std::env::var_os("APPIMAGE"), name).map(Some)
+    let appimage = crate::process::appimage().map(|image| image.as_os_str().to_owned());
+    install_in(&home, appimage, name).map(Some)
 }
 
-/// [`install`] into `home`, with `appimage` as `$APPIMAGE`.
+/// [`install`] into `home`, with `appimage` as the AppImage dove runs from.
 fn install_in(home: &Path, appimage: Option<OsString>, name: &str) -> Result<Installed> {
     // An AppImage runs from a mount that changes every start: link the
     // image itself.
@@ -21,8 +22,11 @@ fn install_in(home: &Path, appimage: Option<OsString>, name: &str) -> Result<Ins
     };
     let dir = home.join(".local").join("bin");
     let link = dir.join(name);
-    unix::refuse_other(&link)?;
-    unix::link(&target, &link)?;
+    // install.sh puts dove itself there.
+    if !unix::is_already(&link, &target) {
+        unix::refuse_other(&link)?;
+        unix::link(&target, &link)?;
+    }
     Ok(Installed { on_path: unix::on_path(&dir), at: link })
 }
 
@@ -52,6 +56,13 @@ mod tests {
         std::fs::write(&other, "").unwrap();
         assert!(install_in(&home, None, "other").is_err());
         assert!(!other.symlink_metadata().unwrap().file_type().is_symlink());
+
+        // dove itself in `~/.local/bin` (install.sh): installed already, left as it is.
+        let itself = home.join(".local").join("bin").join("itself");
+        std::fs::write(&itself, "").unwrap();
+        let installed = install_in(&home, Some(itself.clone().into()), "itself").unwrap();
+        assert_eq!(installed.at, itself);
+        assert!(!itself.symlink_metadata().unwrap().file_type().is_symlink());
         std::fs::remove_dir_all(&home).unwrap();
     }
 }
