@@ -97,9 +97,10 @@ pub fn service_tabs(cx: &mut App) -> Entity<ServiceTabs> {
     global(cx).tabs.clone()
 }
 
-/// What a Flock session started now gives the app to watch.
-pub fn watch(cx: &mut App) -> Watch {
-    let browser = crate::browser_live::watch(cx);
+/// What a Flock session (the task `owner`) started now gives the app to
+/// watch.
+pub fn watch(owner: crate::browser_live::Owner, cx: &mut App) -> Watch {
+    let browser = crate::browser_live::watch(owner, cx);
     let global = global(cx);
     Watch {
         services: Some(Arc::new(Services(global.services.clone()))),
