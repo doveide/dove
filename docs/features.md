@@ -858,7 +858,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     what always asks and what is never allowed, for this project (saved in
     `.dove/permissions.json`, to commit and share) and all projects, with where each rule came
     from and how often it let a call through; find, filter (Commands, Internet, Files, Git), add,
-    edit and remove rules, and see what agents ran without asking this week. Built in: pushing
+    edit and remove rules (one command or website per line; an edited rule keeps where it came
+    from and whether it allows once), and see what agents ran without asking this week. Built in: pushing
     or opening a pull request always asks, even with Always allow on; edits outside the project
     and changes to the rules themselves ask; your providers' API keys are never put in an
     agent's commands.
@@ -900,7 +901,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     committing, and the style of messages AI writes.
   - **Keyboard shortcuts:** every action with its keys and where it works, search by name or by
     pressing keys, Start from (Dove, VS Code, JetBrains, Vim), Only changed; click a row and
-    press keys to record (Esc cancels, Backspace clears); keys already in use offer to move them.
+    press keys to record (Esc cancels, Backspace clears); keys already in use offer to move them,
+    and a key that types (no Ctrl, Alt or Cmd, not a function key) asks first for an action that
+    works everywhere.
   - **Projects:** your projects with Open and Add a project, and what each project changes, with
     Reset and Open `.dove/settings.json`.
   - **About Dove:** version and Check now, GitHub and Discord, Report a bug (an issue with the
@@ -1588,7 +1591,7 @@ and keys that belong to the terminal or to Vim's Ctrl+W. The palette and the men
 ## Notifications and spending
 
 - The bell left of the settings gear lists what wants you: requests that need you (Deny / Allow in place), tasks ready to review or failed, flow runs, pull request reviews and spending warnings, grouped Needs you / Today / Yesterday. Its yellow count is what needs you; All | Needs you filters; Mark all read; each one's ⋯ marks it read, mutes that task or flow, or mutes every notification like it. The gear in the list pauses (1 hour, until tomorrow, until you resume) and clears it; while paused the bell says so and Windows says nothing.
-- Settings › Notifications: for each kind, In Dove, Windows and Sound (the middle column and its section are named for the system: Windows, macOS, or Desktop on Linux; what needs you always shows in Dove); Windows notifications only while you're in another app, with or without details and buttons; Pause notifications; quiet hours 22:00 to 08:00. While Dove is in front a small banner in the corner stands in for Windows'. Your earlier Settings › Agents › Telling you choices are carried over the first time this Dove starts (a notice is now the Windows notification, a sound the sound).
+- Settings › Notifications: for each kind, In Dove, Windows and Sound (the middle column and its section are named for the system: Windows, macOS, or Desktop on Linux; what needs you always shows in Dove); Windows notifications only while you're in another app, with or without details and buttons; Pause notifications; quiet hours 22:00 to 08:00 (while paused or quiet, a kind shown only by Windows collects in the bell too); muted tasks, flows and pull requests, each with Unmute. While Dove is in front a small banner in the corner stands in for Windows', also for a kind with In Dove off. Your earlier Settings › Agents › Telling you choices are carried over the first time this Dove starts (a notice is now the Windows notification, a sound the sound).
 - Windows notifications carry the one useful button (Allow once, Review, Replay, Open PR); several tasks finishing together make one. A click brings Dove to what it is about. On macOS they are the system's notifications, with the same buttons, when Dove runs from its app bundle; on Linux they go to the desktop's notification service (its buttons where it shows them). Where the system can't show them (macOS outside the app bundle, Linux without a notification service) Settings › Notifications says so, and Dove's corner banner and the bell stand in. When macOS has Dove's notifications turned off, Settings › Notifications says so with a link to System Settings, and the corner banner and the bell stand in too. On macOS Dove clears the notifications an earlier run left in Notification Center, and a button on one of them does nothing. The sound is the system's information sound, macOS' Glass, or the desktop sound theme's new-message sound on Linux.
 - Your own pull requests in the open projects are read through `gh` every few minutes: a review that asks for changes or approves, and new comments by others, are told ("lena-k asked for changes on PR #44") with Open PR and Fix with agents.
 - With "Keep agents working" on, closing the window while agents work leaves Dove in the tray; its menu says how many agents work and how many things need you, and offers Open Dove, Pause all agents, Pause notifications and Quit Dove. The taskbar icon shows how many things need you. On macOS Dove stays in the Dock, with the same menu in the menu bar and the count on its Dock icon. On Linux the tray is the desktop's status notifier area (KDE, or GNOME with the AppIndicator extension) and the count shows on docks that take it (Ubuntu's, Dash to Dock, KDE's task manager); without a status notifier area the setting is hidden and closing the last window quits.

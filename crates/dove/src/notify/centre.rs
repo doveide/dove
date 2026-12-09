@@ -487,7 +487,10 @@ fn row(entry: &Entry, popups: &WeakEntity<ShellPopups>, now: chrono::DateTime<Lo
                             _ => "this task only",
                         };
                         items.push(
-                            MenuItem::new(format!("Mute {name}")).icon(IconName::BellOff).detail(what).on_select(move |_, cx| super::mute_source(key.clone(), cx)),
+                            MenuItem::new(format!("Mute {name}"))
+                                .icon(IconName::BellOff)
+                                .detail(what)
+                                .on_select(move |_, cx| super::mute_source(key.clone(), name.clone(), cx)),
                         );
                     }
                     if kind != Kind::NeedsYou {
