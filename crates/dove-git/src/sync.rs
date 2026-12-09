@@ -156,6 +156,23 @@ pub struct MergeState {
     pub time: i64,
 }
 
+impl MergeState {
+    /// The index stages of a conflicted file holding your side and the
+    /// other side. In a merge yours is git's "ours" (`:2`); a rebase replays
+    /// your commit onto the upstream, so there git's "ours" is the upstream
+    /// and your commit is "theirs" (`:3`).
+    pub fn stages(&self) -> (&'static str, &'static str) {
+        if self.rebase { (":3", ":2") } else { (":2", ":3") }
+    }
+
+    /// A conflict's lines from your side and from the other side, given
+    /// [`Region::Conflict`]'s `ours` and `theirs` (the first and the second
+    /// marker section): swapped in a rebase, as [`MergeState::stages`] are.
+    pub fn sides(&self, ours: Range<usize>, theirs: Range<usize>) -> (Range<usize>, Range<usize>) {
+        if self.rebase { (theirs, ours) } else { (ours, theirs) }
+    }
+}
+
 /// The merge (or rebase) in progress, if one stopped.
 pub fn merge_state(root: &Path) -> Result<Option<MergeState>> {
     let git_dir = git_dir(root)?;
@@ -1206,5 +1223,45 @@ mod tests {
         assert_eq!(merged_name("Merge remote-tracking branch 'origin/main'", &remotes), "origin/main");
         assert_eq!(merged_name("Merge branch 'feat/x' of git@github.com:x/y into feat/x\n", &remotes), "origin/feat/x");
         assert_eq!(name_status("M\0a.rs\0R100\0old.rs\0new.rs\0"), [("a.rs".to_owned(), 'M'), ("new.rs".to_owned(), 'R')]);
+    }
+
+    #[test]
+    fn yours_is_your_commit_in_a_merge_and_in_a_rebase() {
+        let origin = scratch("sides-origin");
+        commit(&origin, "g.rs", "a\nshared\nz\n");
+        let clone = std::env::temp_dir().join(format!("dove-git-sync-sides-clone-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&clone);
+        cli::git(&origin, &["clone", "-q", origin.to_str().unwrap(), clone.to_str().unwrap()]).unwrap();
+        cli::git(&clone, &["config", "user.name", "Ana"]).unwrap();
+        cli::git(&clone, &["config", "user.email", "ana@example.com"]).unwrap();
+        cli::git(&clone, &["config", "core.autocrlf", "false"]).unwrap();
+        commit(&origin, "g.rs", "a\nREMOTE-ANA\nz\n");
+        commit(&clone, "g.rs", "a\nMINE-LOCAL\nz\n");
+        let yours_and_other = |root: &Path| {
+            let state = merge_state(root).unwrap().unwrap();
+            assert_eq!(state.author, "Dove Test", "the other side is named after the upstream's author");
+            let text = fs::read_to_string(root.join("g.rs")).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            let Some(Region::Conflict { ours, theirs, .. }) = conflict_regions(&text).into_iter().find(|region| matches!(region, Region::Conflict { .. })) else {
+                panic!("no conflict in {text}");
+            };
+            let (yours, other) = state.sides(ours, theirs);
+            let (yours_stage, other_stage) = state.stages();
+            let staged = |stage: &str| cli::git(root, &["show", &format!("{stage}:g.rs")]).unwrap();
+            (lines[yours].join("\n"), lines[other].join("\n"), staged(yours_stage), staged(other_stage))
+        };
+        let expected = ("MINE-LOCAL".to_owned(), "REMOTE-ANA".to_owned(), "a\nMINE-LOCAL\nz\n".to_owned(), "a\nREMOTE-ANA\nz\n".to_owned());
+
+        assert!(matches!(pull(&clone, PullMode::Merge).unwrap(), Pulled::Conflicts(_)));
+        assert_eq!(yours_and_other(&clone), expected, "a merge");
+        abort_merge(&clone).unwrap();
+
+        // A rebase writes the upstream's lines first: HEAD is the upstream there.
+        assert!(matches!(pull(&clone, PullMode::Rebase).unwrap(), Pulled::Conflicts(_)));
+        assert!(fs::read_to_string(clone.join("g.rs")).unwrap().starts_with("a\n<<<<<<< HEAD\nREMOTE-ANA\n"));
+        assert_eq!(yours_and_other(&clone), expected, "a rebase");
+        abort_merge(&clone).unwrap();
+        let _ = fs::remove_dir_all(&origin);
+        let _ = fs::remove_dir_all(&clone);
     }
 }

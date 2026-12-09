@@ -339,10 +339,12 @@ impl ChangesPage {
                 }
                 Region::Conflict { ours, theirs: their_lines, .. } if first => {
                     first = false;
-                    let (ours, their_lines) = (ours.clone(), their_lines.clone());
+                    // Keep both keeps the lines in the file's order.
+                    let both: Vec<String> = lines[ours.clone()].iter().chain(&lines[their_lines.clone()]).map(|line| line.to_string()).collect();
+                    // A rebase writes the upstream's lines first: yours are the second.
+                    let (ours, their_lines) = merge.sides(ours.clone(), their_lines.clone());
                     let mine: Vec<String> = lines[ours.clone()].iter().map(|line| line.to_string()).collect();
                     let other: Vec<String> = lines[their_lines.clone()].iter().map(|line| line.to_string()).collect();
-                    let both: Vec<String> = mine.iter().chain(other.iter()).cloned().collect();
                     let first_number = shown.firsts.first().copied().unwrap_or(1);
                     let side = |hue: Hsla, who: String, note: String, label: String, keep: Vec<String>, range: Range<usize>, id: &'static str, cx: &mut Context<Self>| {
                         let path = path.to_string();
@@ -530,7 +532,8 @@ impl ChangesPage {
     /// Combine with AI: one version that keeps both sides' intent.
     fn combine(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone() else { return };
-        let theirs = self.snapshot.as_ref().and_then(|snapshot| snapshot.merge.as_ref()).map(|merge| merge.author.clone()).unwrap_or_else(|| "Theirs".into());
+        let Some(merge) = self.snapshot.as_ref().and_then(|snapshot| snapshot.merge.clone()) else { return };
+        let theirs = merge.author.clone();
         let theme = cx.theme().highlight_theme.clone();
         self.conflict.combined = Some(Combined::Running);
         let job = cx.background_executor().spawn(async move {
@@ -539,6 +542,7 @@ impl ChangesPage {
             let Some(Region::Conflict { lines: span, ours, theirs: other, .. }) = conflict_regions(&text).into_iter().find(|region| matches!(region, Region::Conflict { .. })) else {
                 return Err("There is no conflict left in this file.".to_string());
             };
+            let (ours, other) = merge.sides(ours, other);
             let join = |range: Range<usize>| lines[range].join("\n");
             let before = join(span.start.saturating_sub(8)..span.start);
             let after = join(span.end..(span.end + 8).min(lines.len()));

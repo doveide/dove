@@ -104,10 +104,11 @@ pub fn add(root: &Path, rel: &str) -> bool {
     git(root, &["add", "--", rel]).is_some()
 }
 
-/// Who wrote the other side of a merge in progress (`MERGE_HEAD`, a
-/// rebase's or a cherry-pick's), if any.
+/// Who wrote the other side of a merge or a cherry-pick in progress
+/// (`MERGE_HEAD`'s or `CHERRY_PICK_HEAD`'s), if any. Not a rebase's:
+/// `REBASE_HEAD` is your own commit there.
 pub fn their_author(root: &Path) -> Option<String> {
-    ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD"]
+    ["MERGE_HEAD", "CHERRY_PICK_HEAD"]
         .iter()
         .find_map(|head| git(root, &["log", "-1", "--format=%an", head]))
         .map(|name| name.trim().to_owned())
