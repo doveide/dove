@@ -28,29 +28,104 @@ fn start_ref(branch: &str) -> String {
     format!("refs/dove/task-start/{branch}")
 }
 
+/// The most untracked files copied into a task's worktree: as many as the
+/// agents' own snapshot of a project measures (dove-agent's
+/// `subagent::policy::UNTRACKED_MAX`).
+pub const UNTRACKED_FILES_MAX: usize = 5_000;
+
+/// The most bytes of untracked files copied into a task's worktree.
+pub const UNTRACKED_BYTES_MAX: u64 = 200 * 1024 * 1024;
+
+/// Untracked files left out of a task's worktree: too many, or too large.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeftOut {
+    pub files: usize,
+    pub bytes: u64,
+}
+
+impl LeftOut {
+    /// The untracked files `sizes` (in bytes) are left out when there are
+    /// more than [`UNTRACKED_FILES_MAX`] of them or more than
+    /// [`UNTRACKED_BYTES_MAX`] in all.
+    pub fn of(sizes: impl IntoIterator<Item = u64>) -> Option<Self> {
+        let (files, bytes) = sizes.into_iter().fold((0, 0u64), |(files, bytes), size| (files + 1, bytes.saturating_add(size)));
+        (files > UNTRACKED_FILES_MAX || bytes > UNTRACKED_BYTES_MAX).then_some(Self { files, bytes })
+    }
+}
+
+impl std::fmt::Display for LeftOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let files = if self.files == 1 { "1 file".to_owned() } else { format!("{} files", self.files) };
+        write!(f, "Untracked files weren't copied into the task's branch: {files}, {} MB — add them to .gitignore or commit them", self.bytes.div_ceil(1024 * 1024))
+    }
+}
+
 /// Copy into the worktree `tree` what the checkout at `from` holds
 /// uncommitted: each changed tracked file as it is (a deleted one
-/// deleted), and each untracked file git doesn't ignore.
-pub fn copy_uncommitted(from: &Path, tree: &Path) -> Result<()> {
+/// deleted), and each untracked file git doesn't ignore, unless they are
+/// too many or too large ([`LeftOut`], returned). A symbolic link is
+/// copied as a link.
+pub fn copy_uncommitted(from: &Path, tree: &Path) -> Result<Option<LeftOut>> {
     let from = PathBuf::from(git(from, &["rev-parse", "--show-toplevel"])?.trim());
     let changed = git(&from, &["diff", "HEAD", "--name-only", "--no-renames", "-z"])?;
     let untracked = git(&from, &["ls-files", "--others", "--exclude-standard", "-z"])?;
-    for path in changed.split('\0').chain(untracked.split('\0')).filter(|path| !path.is_empty()) {
-        let (source, target) = (from.join(path), tree.join(path));
-        if source.is_dir() {
-            // A submodule's folder: its own repository.
-            continue;
+    let untracked: Vec<&str> = untracked.split('\0').filter(|path| !path.is_empty()).collect();
+    let left_out = LeftOut::of(untracked.iter().map(|path| fs::symlink_metadata(from.join(path)).map_or(0, |meta| meta.len())));
+    let untracked = if left_out.is_some() { &[][..] } else { &untracked[..] };
+    for path in changed.split('\0').filter(|path| !path.is_empty()).chain(untracked.iter().copied()) {
+        copy_one(&from.join(path), &tree.join(path))?;
+    }
+    Ok(left_out)
+}
+
+/// Make `target` what `source` is: the same file, the same link (not what
+/// it points to), or gone when `source` is.
+fn copy_one(source: &Path, target: &Path) -> Result<()> {
+    let Ok(meta) = fs::symlink_metadata(source) else {
+        if fs::symlink_metadata(target).is_ok() {
+            fs::remove_file(target)?;
         }
-        if source.exists() {
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(&source, &target)?;
-        } else if target.exists() {
-            fs::remove_file(&target)?;
+        return Ok(());
+    };
+    if meta.is_dir() {
+        // A submodule's folder: its own repository.
+        return Ok(());
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // Never write through a link the worktree has there.
+    if fs::symlink_metadata(target).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        fs::remove_file(target)?;
+    }
+    if meta.file_type().is_symlink() {
+        let points_to = fs::read_link(source)?;
+        if fs::symlink_metadata(target).is_ok() {
+            fs::remove_file(target)?;
         }
+        link(&points_to, source, target)?;
+    } else {
+        fs::copy(source, target)?;
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn link(points_to: &Path, _source: &Path, target: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(points_to, target)
+}
+
+#[cfg(windows)]
+fn link(points_to: &Path, source: &Path, target: &Path) -> std::io::Result<()> {
+    // Windows tells a link to a folder from one to a file.
+    let made = if fs::metadata(source).is_ok_and(|meta| meta.is_dir()) {
+        std::os::windows::fs::symlink_dir(points_to, target)
+    } else {
+        std::os::windows::fs::symlink_file(points_to, target)
+    };
+    // Making links needs Developer Mode or an administrator: without it, a
+    // link to a file is copied as the file.
+    made.or_else(|err| if fs::metadata(source).is_ok_and(|meta| meta.is_file()) { fs::copy(source, target).map(drop) } else { Err(err) })
 }
 
 /// Keep the files of worktree `tree` as they are now as task branch
