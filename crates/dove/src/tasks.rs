@@ -285,6 +285,17 @@ pub fn counts_of(root: Option<&std::path::Path>, cx: &App) -> (usize, usize) {
     })
 }
 
+/// The project's tasks waiting for a free slot (Settings › Agents › Tasks
+/// at once): the status bar's and the board's "1 waiting".
+pub fn waiting_of(root: Option<&std::path::Path>, cx: &App) -> usize {
+    crate::ai::queue::waiting_count(cx, project_filter(root))
+}
+
+/// [`waiting_of`] the front project.
+pub fn waiting(cx: &App) -> usize {
+    waiting_of(front_root(cx).as_deref(), cx)
+}
+
 /// `session`'s task.
 pub fn summarize(session: &Entity<AgentSession>, cx: &App) -> TaskSummary {
     let s = session.read(cx);
@@ -326,7 +337,7 @@ pub fn summarize(session: &Entity<AgentSession>, cx: &App) -> TaskSummary {
     let queued = waiting.is_some();
     TaskSummary {
         session: session.clone(),
-        title: waiting.map(|prompt| SharedString::from(first_line(&prompt))).unwrap_or_else(|| title(s)),
+        title: title_of(session, cx),
         column,
         answer,
         alone,
@@ -483,6 +494,15 @@ pub fn title(session: &AgentSession) -> SharedString {
             _ => None,
         })
         .unwrap_or_else(|| session.title())
+}
+
+/// [`title`], and for a task waiting for a free slot, which has been asked
+/// nothing yet, the first line of the prompt it starts with.
+pub fn title_of(session: &Entity<AgentSession>, cx: &App) -> SharedString {
+    crate::ai::queue::waiting_prompt(session, cx)
+        .map(|prompt| first_line(&prompt))
+        .filter(|line| !line.is_empty())
+        .map_or_else(|| title(session.read(cx)), SharedString::from)
 }
 
 /// Why a task stopped: it or one of its agents failed. A failed task needs

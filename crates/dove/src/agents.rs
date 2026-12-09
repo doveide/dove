@@ -515,7 +515,7 @@ pub(crate) fn automation_state(cx: &App) -> serde_json::Value {
                 })
             });
             serde_json::json!({
-                "title": session.title().as_ref(),
+                "title": crate::tasks::title_of(entity, cx).as_ref(),
                 "cwd": session.cwd(),
                 "status": format!("{:?}", session.status()),
                 "busy": session.is_busy(),
