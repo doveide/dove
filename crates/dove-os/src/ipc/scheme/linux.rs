@@ -1,6 +1,7 @@
 //! A desktop entry per scheme, the default handler through `xdg-mime` where
 //! no other app has the scheme, and a datagram socket the launched copy
-//! forwards the URL over.
+//! forwards the URL over. When the login ends, the entry goes, and so does
+//! the default dove took.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -8,10 +9,11 @@ use std::{
     io::{self, ErrorKind},
     os::unix::net::UnixDatagram,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
-use super::{Context as _, scheme_of};
+use super::{Context as _, scheme_of, without_handler};
 use crate::{Error, Result};
 
 /// What dove's own desktop entry passes the URL with: `--oauth-url <url>`.
@@ -59,16 +61,19 @@ pub struct Receiver {
     socket: UnixDatagram,
     path: PathBuf,
     _lock: File,
+    /// The scheme's desktop entry, undone on drop.
+    registered: Option<Registered>,
 }
 
 impl Receiver {
     pub fn start(scheme: &str) -> Result<Option<Self>> {
         let Some(dir) = runtime_dir() else { return Ok(None) };
-        let receiver = Self::bind(&dir)?;
+        let mut receiver = Self::bind(&dir)?;
         // Without the entry an installed dove.desktop may still route the
         // URL here; the paste prompt stays either way.
-        if let Err(err) = register(scheme) {
-            log::info!("URL callback: {scheme}:// not registered with the desktop: {err}");
+        match register(scheme) {
+            Ok(registered) => receiver.registered = Some(registered),
+            Err(err) => log::info!("URL callback: {scheme}:// not registered with the desktop: {err}"),
         }
         Ok(Some(receiver))
     }
@@ -85,7 +90,7 @@ impl Receiver {
             Err(err) => return Err(err.into()),
         }
         let socket = UnixDatagram::bind(&path)?;
-        let receiver = Self { socket, path, _lock: lock };
+        let receiver = Self { socket, path, _lock: lock, registered: None };
         receiver.socket.set_nonblocking(true)?;
         Ok(receiver)
     }
@@ -100,6 +105,9 @@ impl Receiver {
 impl Drop for Receiver {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+        if let Some(registered) = &self.registered {
+            registered.undo();
+        }
     }
 }
 
@@ -119,9 +127,38 @@ fn send(dir: &Path, url: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Write dove's desktop entry for `scheme` (this executable) and make it the
-/// scheme's handler unless another app already is: the user's choice stays.
-fn register(scheme: &str) -> Result<()> {
+/// Dove's desktop entry for a scheme, while a login waits.
+struct Registered {
+    entry: PathBuf,
+    /// `x-scheme-handler/<scheme>`.
+    mime: String,
+    /// The entry's id, `dove-url-<scheme>.desktop`.
+    id: String,
+    /// The `mimeapps.list` files that may name it the default: none when
+    /// another app's default was left alone.
+    lists: Vec<PathBuf>,
+}
+
+impl Registered {
+    /// Give the scheme back: dove's entry out of the `mimeapps.list` files
+    /// where it is the default, and the entry itself deleted.
+    fn undo(&self) {
+        for list in &self.lists {
+            let Ok(text) = fs::read_to_string(list) else { continue };
+            if let Some(text) = without_handler(&text, &self.mime, &self.id)
+                && let Err(err) = fs::write(list, text)
+            {
+                log::info!("URL callback: giving {} back in {}: {err}", self.mime, list.display());
+            }
+        }
+        let _ = fs::remove_file(&self.entry);
+    }
+}
+
+/// Write dove's desktop entry for `scheme` (this dove, or the AppImage it
+/// runs from) and make it the scheme's handler unless another app already
+/// is: the user's choice stays. What was done, to undo when the login ends.
+fn register(scheme: &str) -> Result<Registered> {
     let data = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
@@ -131,25 +168,66 @@ fn register(scheme: &str) -> Result<()> {
     fs::create_dir_all(&apps).context(|| format!("creating {}", apps.display()))?;
     let scheme = scheme.to_ascii_lowercase();
     let id = format!("dove-url-{scheme}.desktop");
-    let exe = std::env::current_exe().context(|| "locating dove's executable".into())?;
+    let exe = match crate::process::appimage() {
+        Some(image) => image.to_path_buf(),
+        None => std::env::current_exe().context(|| "locating dove's executable".into())?,
+    };
     let exe = exe.to_str().context(|| "dove's path is not UTF-8".into())?;
     let entry = desktop_entry(exe, &scheme);
     let path = apps.join(&id);
     if fs::read_to_string(&path).ok().as_deref() != Some(entry.as_str()) {
         fs::write(&path, entry).context(|| format!("writing {}", path.display()))?;
     }
-    let mime = format!("x-scheme-handler/{scheme}");
-    let current = xdg_mime(&["query", "default", &mime])?;
-    if current.is_empty() {
-        xdg_mime(&["default", &id, &mime])?;
-    } else if current != id {
-        log::info!("URL callback: {scheme}:// links open {current}; dove takes the pasted redirect instead");
+    let mut registered = Registered { entry: path, mime: format!("x-scheme-handler/{scheme}"), id, lists: Vec::new() };
+    let ours = match xdg_mime(&["query", "default", &registered.mime]) {
+        // A dove that ended without giving it back left it.
+        Ok(current) if current == registered.id => true,
+        Ok(current) if current.is_empty() => xdg_mime(&["default", &registered.id, &registered.mime])
+            .inspect_err(|err| log::info!("URL callback: {scheme}:// links don't come to dove: {err}"))
+            .is_ok(),
+        Ok(current) => {
+            log::info!("URL callback: {scheme}:// links open {current}; dove takes the pasted redirect instead");
+            false
+        }
+        Err(err) => {
+            log::info!("URL callback: {scheme}:// links don't come to dove: {err}");
+            false
+        }
+    };
+    if ours {
+        // Where `xdg-mime default` writes: the config folder, and on older
+        // desktops among the applications.
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .or_else(|| dove_home::home_dir().map(|home| home.join(".config")));
+        registered.lists = config.into_iter().map(|config| config.join("mimeapps.list")).chain([apps.join("mimeapps.list")]).collect();
     }
-    Ok(())
+    Ok(registered)
 }
 
+/// How long `xdg-mime` may take: the login waits for it before the browser
+/// opens.
+const XDG_MIME_TIMEOUT: Duration = Duration::from_secs(5);
+
 fn xdg_mime(args: &[&str]) -> Result<String> {
-    let output = Command::new("xdg-mime").args(args).output().context(|| "running xdg-mime".into())?;
+    let mut child = Command::new("xdg-mime")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context(|| "running xdg-mime".into())?;
+    let started = Instant::now();
+    while child.try_wait()?.is_none() {
+        if started.elapsed() > XDG_MIME_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::Os(format!("xdg-mime {} took over {}s", args.join(" "), XDG_MIME_TIMEOUT.as_secs())));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output()?;
     if !output.status.success() {
         return Err(Error::Os(format!("xdg-mime {}: {}", args.join(" "), String::from_utf8_lossy(&output.stderr).trim())));
     }
