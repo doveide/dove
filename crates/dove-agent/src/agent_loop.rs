@@ -552,6 +552,9 @@ pub(crate) struct Agent {
     abort: AbortSignal,
     steering: VecDeque<UserInput>,
     follow_ups: VecDeque<UserInput>,
+    /// A rewind that came while the turn was stopping (a tool still
+    /// ending): made once the turn is over.
+    held_rewind: Option<(usize, bool)>,
     /// `Command::Compact` came in while a turn ran: compact before the
     /// next request.
     compact_requested: bool,
@@ -770,6 +773,7 @@ impl Agent {
             abort: AbortSignal::default(),
             steering: VecDeque::new(),
             follow_ups: VecDeque::new(),
+            held_rewind: None,
             compact_requested: false,
             retry_now: false,
             mcp_down: HashSet::new(),
@@ -938,6 +942,7 @@ impl Agent {
             abort: AbortSignal::default(),
             steering: VecDeque::new(),
             follow_ups: VecDeque::new(),
+            held_rewind: None,
             compact_requested: false,
             retry_now: false,
             mcp_down: HashSet::new(),
@@ -1030,6 +1035,10 @@ impl Agent {
                 Inbox::Lapsing => self.lapse(),
                 Inbox::Flow => self.flow_wake(),
                 other => self.background(other),
+            }
+            // The turn that held a rewind is over: the rewind is made now.
+            if let Some((user_index, files_undone)) = self.held_rewind.take() {
+                self.rewind(user_index, files_undone);
             }
             // Triggers that fired while a run went, one run each.
             while !self.closed
@@ -1920,6 +1929,9 @@ impl Agent {
             },
             Command::SetModel { model } => self.set_model(&model),
             Command::SetThinking { level } => self.set_thinking(level.as_deref()),
+            // Stopping already (Retry or Save and resend stop it first):
+            // the rewind waits for the turn to be over.
+            Command::Rewind { user_index, files_undone } if self.abort.is_aborted() => self.held_rewind = Some((user_index, files_undone)),
             Command::Rewind { .. } => {
                 self.notice(NoticeLevel::Warning, "Can't rewind while the agent is working; stop it first.".into())
             },
