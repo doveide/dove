@@ -797,12 +797,14 @@ impl RulesView {
     }
 }
 
-/// What ran in `root` this past week: each thing once, newest first, with
-/// how many times and when last (Unix seconds).
+/// What ran in `root` (or its task worktrees) this past week: each thing
+/// once, newest first, with how many times and when last (Unix seconds).
 fn this_week(usage: &Usage, root: Option<&Path>, now: u64) -> Vec<(String, String, usize, u64)> {
     let since = now.saturating_sub(7 * 24 * 60 * 60);
+    let ours = root.map(crate::tasks::in_project);
     let mut out: Vec<(String, String, usize, u64)> = Vec::new();
-    for ran in usage.ran.iter().rev().filter(|ran| ran.at >= since && root.is_none_or(|root| ran.project.as_deref() == Some(root))) {
+    let here = |ran: &&rules::Ran| ours.as_ref().is_none_or(|ours| ran.project.as_deref().is_some_and(ours));
+    for ran in usage.ran.iter().rev().filter(|ran| ran.at >= since && here(ran)) {
         match out.iter_mut().find(|(what, kind, _, _)| *what == ran.what && *kind == ran.kind) {
             Some(known) => known.2 += 1,
             None => out.push((ran.what.clone(), ran.kind.clone(), 1, ran.at)),
@@ -857,5 +859,10 @@ mod tests {
         let usage = Usage { counts: Default::default(), ran: vec![ran(10, "cargo test", "/a"), ran(20, "cargo test", "/a"), ran(30, "ls", "/b"), ran(40, "cargo fmt", "/a")] };
         let week = this_week(&usage, Some(Path::new("/a")), 100);
         assert_eq!(week, [("cargo fmt".to_owned(), "command".to_owned(), 1, 40), ("cargo test".to_owned(), "command".to_owned(), 2, 20)]);
+        // A task on a branch of its own runs in the project's task worktree.
+        let tree = crate::shell::branches::task_trees(Path::new("/a")).join("task-login-bug");
+        let usage = Usage { counts: Default::default(), ran: vec![ran(50, "cargo build", &tree.to_string_lossy()), ran(60, "ls", "/b")] };
+        let week = this_week(&usage, Some(Path::new("/a")), 100);
+        assert_eq!(week, [("cargo build".to_owned(), "command".to_owned(), 1, 50)]);
     }
 }

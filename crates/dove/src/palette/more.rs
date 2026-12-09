@@ -390,9 +390,11 @@ pub(super) fn asking_list(query: &str) -> Vec<Entry> {
 }
 
 impl Palette {
-    /// What the box's text asks for, `@` as the scope chosen.
+    /// What the box's text asks for, `@` as the scope chosen. Words that
+    /// name a file, or any words in the file finder, are a name to find.
     pub(super) fn kind(&self, query: &str) -> Kind {
-        match kind_of(query) {
+        let files = self.context.as_ref().map_or(&[][..], |context| &context.files[..]);
+        match kind_in(query, self.files, files) {
             Kind::FileSymbols if self.whole_project => Kind::ProjectSymbols,
             kind => kind,
         }
@@ -763,7 +765,8 @@ impl Palette {
     pub(super) fn found_so_far(&self, query: &str, read: usize, total: usize) -> Vec<Entry> {
         let mut entries = vec![Entry::Reading(read, total), Entry::Section("Found so far".into())];
         if let Some(context) = &self.context {
-            for hit in fuzzy::rank_scored(query, context.files.iter().map(String::as_str), true, PER_GROUP).into_iter().filter(|hit| hit.score > 0) {
+            let rows = if self.files { PREFIX_ROWS } else { PER_GROUP };
+            for hit in fuzzy::rank_scored(query, context.files.iter().map(String::as_str), true, rows).into_iter().filter(|hit| hit.score > 0) {
                 let mut row = self.file_row(&context.files[hit.ix], None);
                 row.glyph = Glyph::Icon(IconName::FileText, 13., Ink::Secondary);
                 entries.push(Entry::Row(row));

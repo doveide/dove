@@ -15,7 +15,7 @@ use dove_llm::{Content, Message};
 use gpui_kit::SharedString;
 
 use super::board::CameTo;
-use crate::{kit::Role, panes::agent::history::{Chat, in_project}, tasks::Outcome};
+use crate::{kit::Role, panes::agent::history::Chat, tasks::Outcome};
 
 /// The most chats read: a project's history, not every chat ever.
 const CHAT_LIMIT: usize = 300;
@@ -73,15 +73,16 @@ pub struct Times {
     pub updated: i64,
 }
 
-/// Read the chats of the project at `root` (it or a folder inside it).
-/// `known` are the tasks read before: one that didn't change since is not
-/// read again. Blocking (SQLite): call it off the UI thread.
+/// Read the chats of the project at `root` (it or a folder inside it, or
+/// its task worktrees). `known` are the tasks read before: one that didn't
+/// change since is not read again. Blocking (SQLite): call it off the UI
+/// thread.
 pub fn load(root: &Path, known: &[Past]) -> anyhow::Result<Loaded> {
     let store = dove_agents::native::sessions()?;
-    let roots = [root.to_path_buf()];
+    let ours = crate::tasks::in_project(root);
     let mut loaded = Loaded::default();
     for summary in store.chats(CHAT_LIMIT)? {
-        if !in_project(&summary.session.cwd, &roots) {
+        if !ours(&summary.session.cwd) {
             continue;
         }
         loaded.times.insert(summary.session.id.clone(), Times { created: summary.session.created_at, updated: summary.session.updated_at });
