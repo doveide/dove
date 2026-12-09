@@ -37,6 +37,14 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # Cargo's registry on D:, the workspace's drive, instead of C:\Users\runneradmin\.cargo. rust-cache
+      # deletes the unpacked crate sources before saving, so every job unpacks ~54,000 files again,
+      # which takes 45-55 s on C: (#200). Before the toolchain step, which keeps a CARGO_HOME it finds.
+      - name: CARGO_HOME on D drive
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo 'CARGO_HOME=D:\cargo' >> "$GITHUB_ENV"
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
