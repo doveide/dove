@@ -12,8 +12,9 @@
 //! from its corner (the place is remembered), maximizes over the panes,
 //! collapses to a chip (its LIVE pill), and hides with ×; Ctrl K "Show the
 //! agents' browser" ([`ShowBrowser`]) brings it back. It closes when the
-//! session ends;
-//! several sessions stack.
+//! session ends; several sessions stack. Once its task's turn is over
+//! (Done, Idle, failed) it says Ended with the last page, without Pause,
+//! Stop or Take over, until the agent uses the browser again.
 //!
 //! Sessions come from `dove_agent::tools::browser::live` through
 //! [`watch`], which [`crate::tool_watch::watch`] hands to every Flock
@@ -156,6 +157,13 @@ fn shown_in(root: &Path, cwd: &Path) -> bool {
     crate::tasks::in_project(root)(cwd)
 }
 
+/// Whether a browser's window shows it ended: its task (`status`; `None`
+/// once the task is gone) is no longer running, and the user doesn't have
+/// the browser (taken over, the agent waits on them).
+fn turn_over(status: Option<&dove_agents::Status>, taken: bool) -> bool {
+    !taken && status.is_none_or(|status| !crate::agents::is_running(status))
+}
+
 /// The window's name: `minecraft-clone · Build the game · Flock’s browser`.
 fn heading(cwd: &Path, task: Option<&str>, who: &str) -> String {
     let project = crate::spending::project_name(&cwd.to_string_lossy());
@@ -271,6 +279,8 @@ pub struct LiveView {
     maximized: bool,
     /// Stop was pressed; the session is closing.
     stopping: bool,
+    /// Redraws when the task's status changes (its turn ends).
+    _owner: Vec<Subscription>,
     /// Where the header was grabbed, from the window's corner.
     grab: Point<Pixels>,
     /// Redraws when the outline's hold ends.
@@ -297,6 +307,10 @@ impl LiveView {
         let remembered = Settings::load().browser_view.unwrap_or_default();
         let offset = STACK * stacked as f32;
         let place = Place { right: remembered.right + offset, top: remembered.top + offset, ..remembered };
+        let owned = crate::agents::AgentStore::read_global(cx).sessions().iter().find(|session| session.entity_id() == owner.session).cloned();
+        let _owner = owned
+            .map(|session| vec![cx.observe(&session, |_, _, cx| cx.notify()), cx.observe_release(&session, |_, _, cx| cx.notify())])
+            .unwrap_or_default();
         cx.on_release(|view: &mut Self, cx| {
             view.control.set_shown(false);
             if let Some(frame) = view.frame.take() {
@@ -317,6 +331,7 @@ impl LiveView {
             collapsed: false,
             maximized: false,
             stopping: false,
+            _owner,
             grab: Point::default(),
             hold: None,
             _feed: feed,
@@ -326,12 +341,18 @@ impl LiveView {
     /// `minecraft-clone · Build the game · Flock’s browser`: whose project,
     /// task and agent (Take over, Pause and Stop act on this one).
     fn title(&self, cx: &App) -> String {
-        let task = crate::agents::AgentStore::read_global(cx)
-            .sessions()
-            .iter()
-            .find(|session| session.entity_id() == self.owner.session)
-            .map(|session| session.read(cx).title());
+        let task = self.owner_session(cx).map(|session| session.read(cx).title());
         heading(&self.owner.cwd, task.as_deref(), self.who())
+    }
+
+    fn owner_session<'a>(&self, cx: &'a App) -> Option<&'a Entity<crate::agents::AgentSession>> {
+        crate::agents::AgentStore::read_global(cx).sessions().iter().find(|session| session.entity_id() == self.owner.session)
+    }
+
+    /// Its task's turn is over: the window says Ended, with no controls.
+    fn turn_ended(&self, hold: Hold, cx: &App) -> bool {
+        let status = self.owner_session(cx).map(|session| session.read(cx).status());
+        turn_over(status, self.model.taken_over || hold.want_taken)
     }
 
     fn who(&self) -> &str {
@@ -433,7 +454,7 @@ impl LiveView {
         (self.place.width, self.place.height)
     }
 
-    fn render_header(&self, hold: Hold, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    fn render_header(&self, hold: Hold, ended: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let entity = cx.entity();
         // The tip is read when drawn, so it follows a state change under it.
         let icon_button = |id: &'static str, icon: IconName, tip: Rc<dyn Fn(&App) -> &'static str>| {
@@ -455,7 +476,13 @@ impl LiveView {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(Icon::new(icon).size(px(14.)).text_color(t.text_secondary))
         };
-        let (pill_label, pill_color) = if hold.paused { ("PAUSED", t.warning) } else { ("LIVE", t.accent) };
+        let (pill_label, pill_color) = if ended {
+            ("ENDED", t.text_muted)
+        } else if hold.paused {
+            ("PAUSED", t.warning)
+        } else {
+            ("LIVE", t.accent)
+        };
         let pill = h_flex()
             .id("browser-live-pill")
             .flex_none()
@@ -504,18 +531,20 @@ impl LiveView {
                     .text_color(t.text_secondary)
                     .child(url),
             )
-            .child(
-                div()
-                    .id("browser-live-reload")
-                    .flex_none()
-                    .cursor_pointer()
-                    .text_color(t.text_muted)
-                    .hover(move |style| style.text_color(reload_hover))
-                    .tooltip(|window, cx| Tooltip::new("Reload the page").build(window, cx))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|view, _: &ClickEvent, _, _| view.control.reload()))
-                    .child(Icon::new(IconName::RotateCw).size(px(13.))),
-            );
+            .when(!ended, |address| {
+                address.child(
+                    div()
+                        .id("browser-live-reload")
+                        .flex_none()
+                        .cursor_pointer()
+                        .text_color(t.text_muted)
+                        .hover(move |style| style.text_color(reload_hover))
+                        .tooltip(|window, cx| Tooltip::new("Reload the page").build(window, cx))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|view, _: &ClickEvent, _, _| view.control.reload()))
+                        .child(Icon::new(IconName::RotateCw).size(px(13.))),
+                    )
+            });
         let taking = hold.want_taken;
         let take_hover = t.hover_bg;
         let take = h_flex()
@@ -586,7 +615,7 @@ impl LiveView {
                     .child(self.title(cx)),
             )
             .child(address)
-            .child(take)
+            .when(!ended, |header| header.child(take))
             // Maximize and close side by side, as in the design.
             .child(
                 h_flex()
@@ -733,10 +762,12 @@ impl LiveView {
         page.into_any_element()
     }
 
-    fn render_caption(&self, hold: Hold, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    fn render_caption(&self, hold: Hold, ended: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let who = self.who().to_owned();
         let caption = self.model.caption();
-        let (text, mut detail) = if self.stopping {
+        let (text, mut detail) = if ended {
+            ("Ended".to_owned(), Some(format!("{who}’s turn is over · {}", display_url(&self.model.url))))
+        } else if self.stopping {
             ("Stopping the browser…".to_owned(), None)
         } else if hold.want_taken && !self.model.taken_over {
             ("Opening the browser for you…".to_owned(), None)
@@ -790,33 +821,34 @@ impl LiveView {
                             .text_color(t.text_muted)
                             .children(detail),
                     )
-                    .child(
-                        div()
-                            .id("browser-live-pause")
-                            .flex_none()
-                            .size(px(28.))
-                            .rounded(px(7.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(pause_hover))
-                            .tooltip({
-                                let control = self.control.clone();
-                                move |window, cx| {
-                                    let control = control.clone();
-                                    Tooltip::element(move |_, _| {
-                                        if control.hold().paused { "Resume" } else { "Pause before the next step" }
-                                    })
-                                    .build(window, cx)
-                                }
-                            })
-                            .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
-                                view.control.set_paused(!view.control.hold().paused);
-                                cx.notify();
-                            }))
-                            .child(Icon::new(if paused { IconName::Play } else { IconName::Pause }).size(px(15.)).text_color(t.text_secondary)),
-                    )
+                    .when(!ended, |row| {
+                        row.child(
+                            div()
+                                .id("browser-live-pause")
+                                .flex_none()
+                                .size(px(28.))
+                                .rounded(px(7.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(pause_hover))
+                                .tooltip({
+                                    let control = self.control.clone();
+                                    move |window, cx| {
+                                        let control = control.clone();
+                                        Tooltip::element(move |_, _| {
+                                            if control.hold().paused { "Resume" } else { "Pause before the next step" }
+                                        })
+                                        .build(window, cx)
+                                    }
+                                })
+                                .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+                                    view.control.set_paused(!view.control.hold().paused);
+                                    cx.notify();
+                                }))
+                                .child(Icon::new(if paused { IconName::Play } else { IconName::Pause }).size(px(15.)).text_color(t.text_secondary)),
+                        )
                     .child(
                         div()
                             .id("browser-live-stop")
@@ -838,7 +870,8 @@ impl LiveView {
                                 view.control.stop();
                                 cx.notify();
                             })),
-                    ),
+                    )
+                    }),
             )
             .child(
                 h_flex()
@@ -863,8 +896,12 @@ impl LiveView {
             .into_any_element()
     }
 
-    fn render_chip(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
-        let caption = self.model.caption().map(|caption| caption.text).unwrap_or_default();
+    fn render_chip(&self, ended: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let caption = if ended {
+            ended_line(&self.model.url)
+        } else {
+            self.model.caption().map(|caption| caption.text).unwrap_or_default()
+        };
         h_flex()
             .id("browser-live-chip")
             .absolute()
@@ -887,7 +924,7 @@ impl LiveView {
                 view.collapsed = false;
                 cx.notify();
             }))
-            .child(div().flex_none().size(px(6.)).rounded_full().bg(t.accent))
+            .child(div().flex_none().size(px(6.)).rounded_full().bg(if ended { t.text_muted } else { t.accent }))
             .child(div().flex_none().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(self.title(cx)))
             .child(
                 div()
@@ -907,9 +944,11 @@ impl Render for LiveView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         if self.collapsed {
-            return self.render_chip(&t, cx);
+            let ended = self.turn_ended(self.control.hold(), cx);
+            return self.render_chip(ended, &t, cx);
         }
         let hold = self.control.hold();
+        let ended = self.turn_ended(hold, cx);
         let area = cx.try_global::<LiveGlobal>().map(|global| global.area.get().size).unwrap_or_default();
         if !self.maximized {
             self.place = self.place.clamped(area);
@@ -945,9 +984,9 @@ impl Render for LiveView {
                     card.right(px(self.place.right)).top(px(self.place.top))
                 }
             })
-            .child(self.render_header(hold, &t, cx))
+            .child(self.render_header(hold, ended, &t, cx))
             .child(div().flex_none().px(px(PAD)).pt(px(PAD)).child(self.render_page(page, &t, cx)))
-            .child(self.render_caption(hold, &t, cx))
+            .child(self.render_caption(hold, ended, &t, cx))
             .when(!self.maximized, |card| {
                 card.child(
                     div()
@@ -962,6 +1001,12 @@ impl Render for LiveView {
             });
         card.into_any_element()
     }
+}
+
+/// The chip's line once the browser's turn is over: `Ended · localhost:5175`.
+fn ended_line(url: &str) -> String {
+    let page = display_url(url);
+    if page.is_empty() { "Ended".into() } else { format!("Ended · {page}") }
 }
 
 /// A screencast frame as a texture (BGRA, as GPUI draws them).
@@ -992,6 +1037,21 @@ mod tests {
             "minecraft-clone · Build the voxel game · Flock’s browser"
         );
         assert_eq!(heading(Path::new("/work/minecraft-clone/.dove/worktrees/a"), None, "Web"), "minecraft-clone · Web’s browser");
+    }
+
+    #[test]
+    fn windows_say_ended_once_the_task_stops_running() {
+        use dove_agents::Status;
+        for running in [Status::Starting, Status::Working, Status::NeedsYou] {
+            assert!(!turn_over(Some(&running), false), "{running:?}: still live");
+        }
+        for over in [Status::Done, Status::Idle, Status::Exited, Status::Failed("x".into())] {
+            assert!(turn_over(Some(&over), false), "{over:?}: ended");
+            assert!(!turn_over(Some(&over), true), "{over:?}: the user has the browser");
+        }
+        assert!(turn_over(None, false), "the task is gone");
+        assert_eq!(ended_line("http://localhost:5175/"), "Ended · localhost:5175");
+        assert_eq!(ended_line(""), "Ended");
     }
 
     #[test]
