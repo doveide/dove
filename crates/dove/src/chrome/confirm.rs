@@ -185,6 +185,18 @@ impl Confirm {
             layer.answer(cancel, window, cx);
         });
     }
+
+    /// Resolves once the question open over `window` is answered; `None`
+    /// when none is open. A question asked before that would cancel it.
+    pub fn answered(window: &Window, cx: &mut App) -> Option<impl Future<Output = ()> + use<>> {
+        let layer = window.root::<Root>().flatten().and_then(|root| root.read(cx).plugin::<ConfirmLayer>())?;
+        let (sender, receiver) = smol::channel::bounded::<()>(1);
+        layer.update(cx, |layer, _| layer.shown.as_mut().filter(|shown| !shown.closing).map(|shown| shown.waiting.push(sender)))?;
+        Some(async move {
+            // The sender is dropped once the question is answered.
+            let _ = receiver.recv().await;
+        })
+    }
 }
 
 /// A key the card handles.
@@ -238,6 +250,9 @@ struct Shown {
     restore: Option<FocusHandle>,
     /// Answered, fading out.
     closing: bool,
+    /// Dropped once it is answered: what waits for that
+    /// ([`Confirm::answered`]).
+    waiting: Vec<smol::channel::Sender<()>>,
 }
 
 /// A window's confirmation card. Draws nothing while no question is open.
@@ -271,7 +286,7 @@ impl ConfirmLayer {
                 restore = open.restore;
             }
         let picker = Picker::new(&question);
-        self.shown = Some(Shown { question, picker, answer: Some(answer), restore, closing: false });
+        self.shown = Some(Shown { question, picker, answer: Some(answer), restore, closing: false, waiting: Vec::new() });
         self.generation += 1;
         self._close = None;
         self.buttons.borrow_mut().clear();
@@ -300,6 +315,7 @@ impl ConfirmLayer {
             let _ = sender.try_send(choice);
         }
         shown.closing = true;
+        shown.waiting.clear();
         window.block_tooltips(false);
         let restore = shown.restore.take();
         if (self.focus.contains_focused(window, cx) || window.focused(cx).is_none())
@@ -559,5 +575,51 @@ mod tests {
         assert_eq!(picker.press(Key::Previous), None);
         assert_eq!(picker.picked, 1);
         assert_eq!(picker.press(Key::Enter), Some(1));
+    }
+
+    /// Closing several tabs that each ask waits for one answer before the
+    /// next question, which would cancel it.
+    #[test]
+    fn a_question_tells_when_it_is_answered() {
+        use std::cell::Cell;
+        let cx = gpui_test::TestAppContext::single();
+        let window = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            init(cx);
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let content = cx.new(|_| EmptyView);
+                cx.new(|cx| Root::new(content, window, cx))
+            })
+            .expect("the test platform opens windows")
+        });
+        let window = AnyWindowHandle::from(window);
+        let in_window = |cx: &mut App, f: &dyn Fn(&mut Window, &mut App)| window.update(cx, |_, window, cx| f(window, cx)).unwrap();
+        let done = Rc::new(Cell::new(false));
+        let first = done.clone();
+        cx.update(|cx| {
+            in_window(cx, &|window, cx| {
+                assert!(Confirm::answered(window, cx).is_none(), "nothing asked yet");
+                let _asked = Confirm::new("Save changes to a.rs?").choice("Save").cancel("Cancel").ask(window, cx);
+                let answered = Confirm::answered(window, cx).expect("a question is open");
+                let first = first.clone();
+                cx.spawn(async move |_| {
+                    answered.await;
+                    first.set(true);
+                })
+                .detach();
+            })
+        });
+        cx.run_until_parked();
+        assert!(!done.get(), "still open");
+        cx.update(|cx| {
+            in_window(cx, &|window, cx| {
+                let layer = window.root::<Root>().flatten().and_then(|root| root.read(cx).plugin::<ConfirmLayer>()).unwrap();
+                layer.update(cx, |layer, cx| layer.answer(0, window, cx));
+                assert!(Confirm::answered(window, cx).is_none(), "answered");
+            })
+        });
+        cx.run_until_parked();
+        assert!(done.get());
     }
 }
