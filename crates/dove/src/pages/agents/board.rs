@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use chrono::NaiveDate;
 use dove_agent::session::compaction::NOTES_TOKENS;
+use dove_llm::FailureKind;
 
 use crate::tasks::RequestParts;
 
@@ -258,7 +259,7 @@ pub fn retrying(notice: &str) -> Option<&str> {
 
 /// Whether a retrying agent's notice is about a usage limit (the plan's or
 /// the account's quota, which the provider reports as a 429 saying so)
-/// rather than the provider being out of reach.
+/// rather than a request that failed on its way.
 pub fn usage_limit(notice: &str) -> bool {
     let text = notice.to_ascii_lowercase();
     ["usage limit", "usage_limit", "insufficient_quota", "exceeded your current quota", "credit balance", "limit reached"]
@@ -269,8 +270,9 @@ pub fn usage_limit(notice: &str) -> bool {
 /// Why a task's agents wait, as its card says it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stall {
-    /// The provider doesn't answer.
-    Offline,
+    /// A request failed and goes again by itself: what it ran into (no
+    /// connection, a timeout, a rate limit, an answer that broke off).
+    Retrying(FailureKind),
     /// The provider says a usage limit is reached.
     Limit,
     /// This month's spend reached the budget set in Settings
@@ -282,15 +284,17 @@ impl Stall {
     /// From an agent's latest notice; `None` unless it is retrying.
     pub fn of(notice: &str) -> Option<Self> {
         retrying(notice)?;
-        Some(if usage_limit(notice) { Self::Limit } else { Self::Offline })
+        Some(if usage_limit(notice) { Self::Limit } else { Self::Retrying(dove_llm::failure_kind(notice)) })
     }
 
-    /// "waiting for connection", "limit reached", "budget reached".
-    pub fn reason(self) -> &'static str {
+    /// "waiting for connection", "timed out after 300 s", "answer broke
+    /// off", "rate limited", "limit reached", "budget reached".
+    pub fn reason(self) -> String {
         match self {
-            Self::Offline => "waiting for connection",
-            Self::Limit => "limit reached",
-            Self::Budget => "budget reached",
+            Self::Retrying(FailureKind::Connect) => "waiting for connection".into(),
+            Self::Retrying(kind) => kind.to_string(),
+            Self::Limit => "limit reached".into(),
+            Self::Budget => "budget reached".into(),
         }
     }
 }
@@ -701,7 +705,17 @@ mod tests {
     fn a_retry_reads_as_its_cause_its_wait_and_when_a_limit_lifts() {
         let limit = "HTTP 429: usage_limit_reached: You reached your monthly usage limit. It resets in 6 days. Retrying in 5m (attempt 1 of 5).";
         assert_eq!(Stall::of(limit), Some(Stall::Limit));
-        assert_eq!(Stall::of("network error: connection reset. Retrying in 963ms (attempt 1 of 5)."), Some(Stall::Offline));
+        let offline = Stall::of("network error: io: Connection refused (os error 61). Retrying in 963ms (attempt 1 of 5).");
+        assert_eq!(offline, Some(Stall::Retrying(FailureKind::Connect)));
+        assert_eq!(offline.map(Stall::reason).as_deref(), Some("waiting for connection"));
+        // A long answer the provider broke off is no lost connection (#291).
+        let cut = Stall::of(
+            "OpenAI-compatible stream error: server_error: stream failed: the response ended before it completed; retry the request. Retrying in 437ms (attempt 1 of 10).",
+        );
+        assert_eq!(cut, Some(Stall::Retrying(FailureKind::Cut)));
+        assert_eq!(cut.map(Stall::reason).as_deref(), Some("answer broke off"));
+        let slow = Stall::of("HTTP 429 (retry after 2.5s): rate_limit_error: Slow down. Retrying in 2.5 s (attempt 1 of 10).");
+        assert_eq!(slow.map(Stall::reason).as_deref(), Some("rate limited"));
         assert_eq!(Stall::of("Compacted 212 messages."), None);
         assert_eq!(limit_period(limit), "this month's");
         assert_eq!(limit_period("usage_limit_reached: daily limit"), "today's");

@@ -2834,6 +2834,7 @@ impl Agent {
             let prompt = request_tokens(&context);
             // The first look is taken unseen: only what stands is shown.
             let look = self.look.map(|(_, effort)| effort);
+            let sent = Instant::now();
             let streamed = match look {
                 Some(effort) => {
                     let options =
@@ -2921,6 +2922,16 @@ impl Agent {
             // A failed response's calls never run, whether it is retried or not.
             self.settle_early();
             let error = message.error_message.clone().unwrap_or_else(|| "The provider failed without a message.".into());
+            // Kept where it can be found later: what the request ran into
+            // (a timeout, a status, no connection), not only the board's word.
+            log::warn!(
+                "{}/{}: request failed ({}) after {:.1} s and {} output tokens: {error}",
+                model.provider,
+                model.id,
+                dove_llm::failure_kind(&error),
+                sent.elapsed().as_secs_f64(),
+                message.usage.output,
+            );
             // A reply cut short as a loop is sampled again, but not forever:
             // a model that keeps looping ends the turn.
             let looped = dove_llm::is_loop_error(&error);

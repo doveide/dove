@@ -1,6 +1,6 @@
 //! The board around the cards: its header with the search, the banner
-//! when AI can't be reached, the four columns, the composer at the bottom
-//! and the open task's column.
+//! when requests to the AI fail, the four columns, the composer at the
+//! bottom and the open task's column.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, input::Input};
@@ -222,10 +222,10 @@ impl AgentsPage {
         )
     }
 
-    /// "Can't reach Anthropic": agents retrying a provider that doesn't
-    /// answer pause, and go on by themselves once it does. A usage limit
-    /// says which, when it lifts, and the ways to keep going. The budget's
-    /// banner comes first.
+    /// "Can't reach Anthropic", "The answer from Venice broke off": agents
+    /// retrying a request that failed pause, and go on by themselves once
+    /// it goes through. A usage limit says which, when it lifts, and the
+    /// ways to keep going. The budget's banner comes first.
     pub(super) fn render_banner(&self, cards: &[Card], cx: &mut Context<Self>) -> Option<AnyElement> {
         if let Some(banner) = self.render_budget_banner(cards, cx) {
             return Some(banner);
@@ -283,7 +283,12 @@ impl AgentsPage {
                 if waiting == 1 { "agent is" } else { "agents are" },
                 if waiting == 1 { "its own" } else { "their own" },
             );
-            (format!("Can't reach {provider}"), line, IconName::Globe, model.as_deref().and_then(board::status_page).map(|url| ("Status page", url)))
+            // What the request ran into: "Can't reach Venice" only when no
+            // connection opened, else "The answer from Venice broke off",
+            // "Venice timed out after 300 s", "Rate limited by Venice".
+            let kind = dove_llm::failure_kind(notice);
+            let icon = if kind == dove_llm::FailureKind::Connect { IconName::Globe } else { IconName::TriangleAlert };
+            (kind.headline(provider), line, icon, model.as_deref().and_then(board::status_page).map(|url| ("Status page", url)))
         };
         // Out of a limit: another model of the same provider, and a local
         // one, when the list has them.
