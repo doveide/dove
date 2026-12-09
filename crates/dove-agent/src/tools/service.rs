@@ -251,6 +251,10 @@ struct Service {
     /// Its stdin; `None` once it ended, and for a command `bash` started
     /// (whose stdin was closed all along).
     stdin: Mutex<Option<Stdin>>,
+    /// `bash` started it and handed it over (a server it ran in the
+    /// foreground, a command gone silent): it ends with the task's turn
+    /// ([`Services::stop_kept`]), not only with the session.
+    kept: bool,
     /// When its silence counts as waiting for someone.
     limits: Limits,
     log_path: PathBuf,
@@ -628,8 +632,9 @@ impl Service {
             None => {}
         }
         let running = state.exit.is_none();
+        let ready = state.ready;
         drop(state);
-        let checked = self.spec.port.is_some() || self.spec.ready_log.is_some();
+        let checked = ready || self.spec.port.is_some() || self.spec.ready_log.is_some();
         quiet_note(&self.name, running && !checked, since.elapsed()).map_or_else(String::new, |note| format!("\n{note}"))
     }
 }
@@ -730,6 +735,18 @@ impl Services {
             }
         }
     }
+
+    /// The task's turn is over: so are the commands `bash` handed over as
+    /// services, which the agent never chose to keep running (a server it
+    /// started in the foreground, a command gone silent). What it started
+    /// with `service` runs on until the session ends.
+    pub fn stop_kept(&self) {
+        for service in self.map().values().filter(|service| service.kept && service.running()) {
+            log::info!("the task's turn ended with `{}` running on from `bash`; stopping it", service.name);
+            service.lock().stopped = true;
+            service.tree.kill();
+        }
+    }
 }
 
 impl Drop for Services {
@@ -808,6 +825,7 @@ impl Service {
         artifacts_dir: &Path,
         limits: Limits,
     ) -> Arc<Self> {
+        let kept = stdin.is_none();
         let _ = std::fs::create_dir_all(artifacts_dir);
         let slug: String = name
             .chars()
@@ -824,6 +842,7 @@ impl Service {
             started,
             tree,
             stdin: Mutex::new(stdin),
+            kept,
             limits,
             log_path,
             state: Mutex::new(State { log, ..State::default() }),
@@ -874,18 +893,26 @@ pub(crate) struct Running {
     pub output: mpsc::Receiver<(usize, Vec<u8>)>,
 }
 
+/// Why `bash` stopped waiting for a command it hands over as a service.
+pub(crate) enum Handover {
+    /// It waits for someone (or looks stalled).
+    Waiting(WaitReason),
+    /// It is a server up and waiting for requests, on `port` when known.
+    Serving { port: Option<u16> },
+}
+
 impl Services {
     /// Take over `command`, which `bash` started in `cwd` and stopped
     /// waiting for: it runs on as a service, named after its program, so
-    /// the agent can wait for it, read it or stop it. `reason` is why
-    /// `bash` stopped waiting and `printed` its output so far; its stdin
-    /// stays closed. Returns the service's name.
+    /// the agent can wait for it, read it or stop it. `why` is why `bash`
+    /// stopped waiting and `printed` its output so far; its stdin stays
+    /// closed. Returns the service's name.
     pub(crate) fn adopt(
         &self,
         command: &str,
         cwd: &Path,
         running: Running,
-        reason: WaitReason,
+        why: Handover,
         printed: &str,
         cx: &ToolCx,
     ) -> Result<String, String> {
@@ -893,7 +920,10 @@ impl Services {
         let spec = Spec {
             command: command.to_owned(),
             cwd: cwd.to_path_buf(),
-            port: None,
+            port: match why {
+                Handover::Serving { port } => port,
+                Handover::Waiting(_) => None,
+            },
             http: false,
             ready_log: None,
             env: cx.env.to_vec(),
@@ -909,18 +939,18 @@ impl Services {
             .unwrap_or(base);
         let service = Service::new(&name, spec, child.id(), started, tree, None, cx.artifacts_dir, self.limits);
         // As if it had been a service all along: its output so far, last
-        // printed when it was, and already said to be waiting.
-        let quiet = match &reason {
-            WaitReason::Stalled { quiet, .. } => *quiet,
+        // printed when it was, and already said to be waiting, or ready.
+        let quiet = match &why {
+            Handover::Waiting(WaitReason::Stalled { quiet, .. }) => *quiet,
             _ => Duration::ZERO,
         };
         service.output(0, Some(printed.as_bytes()));
         let mut state = service.lock();
         state.last_output = Instant::now().checked_sub(quiet);
-        if matches!(reason, WaitReason::Dialog { .. }) {
-            state.dialog = Some(reason);
-        } else {
-            state.told = Some((reason, state.printed));
+        match why {
+            Handover::Waiting(reason @ WaitReason::Dialog { .. }) => state.dialog = Some(reason),
+            Handover::Waiting(reason) => state.told = Some((reason, state.printed)),
+            Handover::Serving { .. } => state.ready = true,
         }
         drop(state);
         let follower = service.clone();

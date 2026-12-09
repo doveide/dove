@@ -26,7 +26,10 @@ use crate::tools::{
     service::{ServiceTool, Services},
     testing::Harness,
     util,
-    waiting::testing::{FAST, PATIENT, SLEEPS, WORKS, asks},
+    waiting::{
+        Limits,
+        testing::{FAST, PATIENT, SLEEPS, WORKS, asks, listens},
+    },
 };
 
 fn is_bash() -> bool {
@@ -1315,6 +1318,95 @@ fn a_command_given_its_own_timeout_is_waited_for_that_long() {
     let text = harness.text(&output);
     assert!(!output.is_error && text.contains("ok") && !text.contains("service") && !text.contains("stalled"), "{text}");
     assert_eq!(harness.text(&harness.run(&ServiceTool::new(services), json!({ "op": "list" }))), "No services.");
+}
+
+/// `service list` once `name` no longer runs (or ten seconds passed).
+fn listed_once_ended(harness: &Harness, tool: &ServiceTool, name: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let listed = harness.text(&harness.run(tool, json!({ "op": "list" })));
+        if !listed.contains(&format!("{name}: running")) || Instant::now() > deadline {
+            return listed;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A server started in the foreground (`npx vite preview`) prints where
+/// it serves, and serves: it never ends, so waiting on it holds the turn
+/// until its timeout, fifteen minutes here. Once it has printed nothing
+/// for a moment the call ends, timeout or not, and the server runs on as
+/// a service until the task's turn ends; one the agent started with
+/// `service` runs on past it.
+#[test]
+fn a_server_that_says_it_is_up_runs_on_as_a_service_until_the_turn_ends() {
+    if !is_bash() {
+        return;
+    }
+    let harness = Harness::new();
+    let services = Services::with_limits(None, FAST);
+    let tool = ServiceTool::new(services.clone());
+    let own = harness.run(&tool, json!({ "op": "start", "name": "own", "command": "echo up; sleep 120", "ready_log": "up" }));
+    assert!(!own.is_error, "{}", harness.text(&own));
+    let command = "echo '  VITE v5.0.0  ready in 312 ms'; printf '  \\033[32m➜\\033[39m  \\033[1mLocal\\033[22m:   \\033[36mhttp://localhost:4173/\\033[39m\\n'; sleep 120";
+    let begun = Instant::now();
+    let output = harness.run(&SessionBash::new(services.clone()), json!({ "command": command, "timeout": 900 }));
+    let text = harness.text(&output);
+    assert!(begun.elapsed() < Duration::from_secs(30), "ended once it went quiet, not at its timeout: {:?}\n{text}", begun.elapsed());
+    assert!(!output.is_error && output.details.exit.is_none(), "a server up is no failure: {text}");
+    assert!(text.starts_with("[Still running after ") && text.contains(", as service `echo`: it is a server, up]\n"), "{text}");
+    assert!(text.contains("ready in 312 ms"), "what it printed so far: {text}");
+    assert!(
+        text.contains("It is a server, up and waiting for requests: it printed `➜  Local:   http://localhost:4173/`, then nothing for 1.5 s."),
+        "{text}"
+    );
+    assert!(text.contains("`service stop` ends it, and it is stopped when this task's turn ends."), "{text}");
+    let listed = harness.text(&harness.run(&tool, json!({ "op": "list" })));
+    assert!(listed.contains("echo: running") && listed.contains(" · port 4173 · "), "{listed}");
+
+    services.stop_kept();
+    let listed = listed_once_ended(&harness, &tool, "echo");
+    assert!(listed.contains("echo: stopped") && listed.contains("own: running"), "{listed}");
+    services.stop_all();
+}
+
+/// A server that prints no ready line but names its address, and listens
+/// there: the port gives it away.
+#[test]
+fn a_command_listening_on_the_port_it_named_runs_on_as_a_service() {
+    if !is_bash() {
+        return;
+    }
+    let (harness, command) = listens();
+    let services = Services::with_limits(None, FAST);
+    let output = harness.run(&SessionBash::new(services.clone()), json!({ "command": command, "timeout": 900 }));
+    let text = harness.text(&output);
+    assert!(!output.is_error && text.contains(": it is a server, up]\n") && text.contains("bound to 127.0.0.1:"), "{text}");
+    let port = text.split("bound to 127.0.0.1:").nth(1).and_then(|rest| rest.split_whitespace().next()).unwrap();
+    assert!(text.contains(&format!("It is a server, up and waiting for requests: it listens on port {port}, then nothing for ")), "{text}");
+    services.stop_kept();
+    let tool = ServiceTool::new(services.clone());
+    let name = text.split("as service `").nth(1).and_then(|rest| rest.split('`').next()).unwrap();
+    assert!(listed_once_ended(&harness, &tool, name).contains(&format!("{name}: stopped")));
+}
+
+/// A call that named its own timeout waits that long, short of the cap
+/// on quiet commands: one silent and idle past it is handed over.
+#[test]
+fn a_quiet_command_is_handed_over_at_the_cap_whatever_its_timeout() {
+    if !is_bash() {
+        return;
+    }
+    let harness = Harness::new();
+    let services = Services::with_limits(None, Limits { quiet_cap: Duration::from_secs(5), ..FAST });
+    let begun = Instant::now();
+    let output = harness.run(&SessionBash::new(services.clone()), json!({ "command": SLEEPS, "timeout": 600 }));
+    let text = harness.text(&output);
+    assert!(begun.elapsed() < Duration::from_secs(60), "ended at the cap, not at its timeout: {:?}\n{text}", begun.elapsed());
+    assert!(!output.is_error && text.starts_with("[Still running after ") && text.contains(", as service `echo`: it looks stalled]\n"), "{text}");
+    assert!(text.contains("one moment") && text.contains("It looks stalled: no output for "), "{text}");
+    services.stop_kept();
+    assert!(listed_once_ended(&harness, &ServiceTool::new(services), "echo").contains("echo: stopped"));
 }
 
 /// A command that succeeded asked nothing, whatever its output ends in:

@@ -216,6 +216,11 @@ struct Setup {
     pause_on_trouble: bool,
     /// How often a pause looks for the provider coming back.
     try_every: Option<Duration>,
+    /// The tools dove gives its agents (a session's `bash`, `service`),
+    /// not `tools` nor the test's default pair.
+    dove_tools: bool,
+    /// When a silent command counts as waiting, or as a server up.
+    wait_limits: Option<crate::tools::waiting::Limits>,
 }
 
 impl Setup {
@@ -233,6 +238,8 @@ impl Setup {
             mcp: None,
             pause_on_trouble: false,
             try_every: None,
+            dove_tools: false,
+            wait_limits: None,
         }
     }
 }
@@ -270,11 +277,16 @@ impl Harness {
         let creds = Arc::new(FakeCreds { failures: Mutex::new(Vec::new()) });
         let store = Arc::new(SessionStore::open(&agent_dir).unwrap());
         let mut hooks = Hooks {
-            tools: Some(setup.tools.unwrap_or_else(|| {
-                Box::new(|| vec![Arc::new(ReadTool { gate: None }) as Arc<dyn Tool>, Arc::new(TaskTool::new(&[], false))])
-            })),
+            tools: (!setup.dove_tools).then(|| {
+                setup.tools.unwrap_or_else(|| {
+                    Box::new(|| vec![Arc::new(ReadTool { gate: None }) as Arc<dyn Tool>, Arc::new(TaskTool::new(&[], false))])
+                })
+            }),
             ..Hooks::default()
         };
+        if let Some(limits) = setup.wait_limits {
+            hooks.wait_limits = limits;
+        }
         if let Some(delay) = setup.retry_delay {
             hooks.retry_delay = delay;
         }
@@ -5155,6 +5167,46 @@ fn a_sessions_scratch_folder_goes_when_it_closes() {
     h.send(Command::Close);
     h.until("the session's end", |event| matches!(event, Event::Exited { .. }));
     assert!(!dir.exists(), "the scratch folder outlived its session");
+}
+
+/// A server the lead ran in the foreground (`npx vite preview`) doesn't
+/// hold the turn: once it is up and quiet, `bash` hands it over as a
+/// service and the turn goes on. When the task's turn ends, so does the
+/// server, though the session stays open.
+#[cfg(unix)]
+#[test]
+fn a_server_bash_kept_running_ends_with_the_tasks_turn() {
+    use crate::tools::waiting::testing::FAST;
+    let pid_file = std::env::temp_dir().join(format!("dove-served-{}-{}.pid", std::process::id(), DIRS.load(Ordering::SeqCst)));
+    let command = format!("echo \"$$\" > '{}'; echo '  Local:   http://localhost:4173/'; exec sleep 120", pid_file.display());
+    let mut setup = Setup::new(move |ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        if results(ctx).is_empty() {
+            reply(sink, vec![call("b1", "bash", json!({ "command": command, "timeout": 900 }))], StopReason::ToolUse);
+        } else {
+            reply(sink, vec![text("It serves on 4173.")], StopReason::Stop);
+        }
+    });
+    setup.dove_tools = true;
+    setup.wait_limits = Some(FAST);
+    setup.config = Some(json!({ "approvals": { "mode": "yolo" } }));
+    let mut h = Harness::start(setup);
+    h.until_status(Status::Idle);
+    h.send(prompt("preview the build"));
+    h.until_status(Status::Done);
+    let (_, shown, failed) = results(h.requests().last().unwrap()).remove(0);
+    assert!(!failed && shown.contains(": it is a server, up]") && shown.contains("Local:   http://localhost:4173/"), "{shown}");
+    let pid: u32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+    let _ = std::fs::remove_file(&pid_file);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while dove_os::process::alive(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!dove_os::process::alive(pid), "the server outlived the task's turn");
+    h.send(Command::Close);
+    h.until("the session's end", |event| matches!(event, Event::Exited { .. }));
 }
 
 /// Writing scratch files in the session's temp folder asks nothing, even in

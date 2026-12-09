@@ -1,5 +1,5 @@
-//! Runs one command to its end: exit, timeout, abort, or the moment it
-//! stops for a person.
+//! Runs one command to its end: exit, timeout, abort, the moment it
+//! stops for a person, or (in a session) the moment it is a server up.
 
 use std::{
     io::Read,
@@ -11,7 +11,7 @@ use std::{
 
 use dove_os::process::{ProcessTree, Spawned};
 
-use super::{decode::Decoder, sink::Sink};
+use super::{decode::Decoder, serving::Signs, sink::Sink};
 use crate::tools::{
     ToolCx,
     service::Running,
@@ -32,6 +32,8 @@ const CHUNK: usize = 16 * 1024;
 /// How much of the end of the output is kept at hand, to read the last
 /// line of a command gone quiet.
 const RECENT: usize = 1024;
+/// How often a quiet command's ports are looked up, when it named some.
+const PORT_LOOK: Duration = Duration::from_secs(2);
 
 pub(crate) enum End {
     Exited(ExitStatus),
@@ -45,6 +47,10 @@ pub(crate) enum End {
     /// It stopped for a person. It was stopped for good, unless it runs
     /// on ([`Ran::live`]).
     Waiting(WaitReason),
+    /// It is a server, up and waiting for requests: it printed `said` (or
+    /// a process of it listens on `port`), then nothing for a while. It
+    /// runs on ([`Ran::live`]), unless it couldn't be kept.
+    Serving { said: Option<String>, port: Option<u16> },
     Aborted,
 }
 
@@ -55,7 +61,8 @@ pub(crate) enum End {
 pub(crate) struct Watch {
     pub limits: Limits,
     /// A plain stall ends the call too. Not when the call named its own
-    /// timeout: its caller said how long to wait.
+    /// timeout (its caller said how long to wait), short of
+    /// [`Limits::quiet_cap`].
     pub stall: bool,
 }
 
@@ -67,7 +74,8 @@ pub(crate) struct Ran {
     pub stopped: Option<Option<usize>>,
     /// What the command started in all (Windows only).
     pub spawned: Option<Spawned>,
-    /// The command itself, when it was left running ([`End::Waiting`]).
+    /// The command itself, when it was left running ([`End::Waiting`],
+    /// [`End::Serving`]).
     pub live: Option<Running>,
 }
 
@@ -78,8 +86,9 @@ pub(crate) struct Ran {
 /// up (Windows) and leaves up over an idle program for ten seconds, which
 /// nobody can answer once the call is over: the command is stopped. With
 /// it, a command found waiting for an answer nobody can give (its stdin
-/// is closed) is stopped; one that only looks that way, looks stalled or
-/// shows a dialog is left running and handed back ([`Ran::live`]).
+/// is closed) is stopped; one that only looks that way, looks stalled,
+/// shows a dialog or serves ([`serving`](super::serving)) is left running
+/// and handed back ([`Ran::live`]).
 pub(crate) fn execute(
     mut command: Command,
     limit: Option<Duration>,
@@ -99,13 +108,21 @@ pub(crate) fn execute(
     };
     let started = Instant::now();
     let rx = read_pipes(&mut child);
-    let mut output = Output { rx, decoders: [Decoder::default(), Decoder::default()], open: true, last: None, recent: String::new() };
+    let mut output = Output {
+        rx,
+        decoders: [Decoder::default(), Decoder::default()],
+        open: true,
+        last: None,
+        recent: String::new(),
+        signs: watch.is_some().then(Signs::default),
+    };
     // A dialog is looked for wherever the command runs; a question or a
     // silence ends the call only where somebody can take the command over
     // (`watch`).
     let keep = watch.is_some();
     let stall = watch.is_some_and(|watch| watch.stall);
-    let lookout = Lookout::new(watch.map_or_else(Limits::default, |watch| watch.limits));
+    let limits = watch.map_or_else(Limits::default, |watch| watch.limits);
+    let lookout = Lookout::new(limits);
     // Stopping is surer than keeping: a dialog has to stand for a while
     // over an idle program first, so one the program closes itself goes.
     let mut lookout = if keep { lookout } else { lookout.stopping() };
@@ -113,6 +130,7 @@ pub(crate) fn execute(
     // and let pass.
     let mut guessing = keep;
     let mut kept = false;
+    let mut ports_looked = started;
 
     let end = loop {
         output.wait(POLL, cx, sink);
@@ -149,6 +167,26 @@ pub(crate) fn execute(
             }
             break End::Waiting(reason);
         }
+        // A server up, printing nothing more: it serves until stopped, so
+        // waiting on it only holds the turn, timeout or not.
+        if keep
+            && quiet >= limits.served
+            && let Some(signs) = &output.signs
+        {
+            if signs.said.is_some() {
+                kept = true;
+                break End::Serving { said: signs.said.clone(), port: signs.port() };
+            }
+            if !signs.ports.is_empty() && ports_looked.elapsed() >= PORT_LOOK {
+                ports_looked = Instant::now();
+                let pids = tree.census().map(|census| census.pids).unwrap_or_default();
+                let ours = |port: &u16| dove_os::process::listening_pid(*port).is_some_and(|pid| pids.contains(&pid));
+                if let Some(port) = signs.ports.iter().copied().find(ours) {
+                    kept = true;
+                    break End::Serving { said: None, port: Some(port) };
+                }
+            }
+        }
         if guessing
             && lookout.due(quiet)
             && let Some(reason) = lookout.look(&tree, None, quiet, &dove_build::ansi::strip(&output.recent))
@@ -158,7 +196,10 @@ pub(crate) fn execute(
                     tree.kill();
                     break End::Waiting(reason);
                 }
-                WaitReason::Stalled { .. } if !stall => {}
+                // A call that said how long to wait gets that long, unless
+                // the command sits silent and idle for longer than any
+                // command a turn should wait on.
+                WaitReason::Stalled { quiet, .. } if !stall && quiet < limits.quiet_cap => {}
                 _ if keep => {
                     kept = true;
                     break End::Waiting(reason);
@@ -235,6 +276,9 @@ struct Output {
     last: Option<Instant>,
     /// The end of the output, about [`RECENT`] bytes of it.
     recent: String,
+    /// What it printed that says it is a server, read where it could run
+    /// on as one (a session's `bash`).
+    signs: Option<Signs>,
 }
 
 impl Output {
@@ -277,6 +321,9 @@ impl Output {
         self.last = Some(Instant::now());
         let text = self.decoders[index].push(bytes);
         self.recent.push_str(&text);
+        if let Some(signs) = &mut self.signs {
+            signs.push(&text);
+        }
         if self.recent.len() > 2 * RECENT {
             let mut cut = self.recent.len() - RECENT;
             while !self.recent.is_char_boundary(cut) {
