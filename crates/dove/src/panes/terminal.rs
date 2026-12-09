@@ -1361,7 +1361,8 @@ impl BasePanel for TerminalPanel {
             .and_then(|view| view.working_directory().cloned())
             .unwrap_or_else(|| self.cwd.clone());
         let size = view.map(|view| view.grid_size()).map(|(cols, rows)| (cols as u16, rows as u16));
-        let state = TerminalState { cwd: Some(cwd), session: self.session, daemon: self.daemon.clone(), size };
+        let shell = self.shell.as_ref().map(|shell| (shell.name.to_string(), shell.program.clone(), shell.args.clone()));
+        let state = TerminalState { cwd: Some(cwd), session: self.session, daemon: self.daemon.clone(), size, shell };
         panel_state(PANEL_NAME, &state)
     }
 

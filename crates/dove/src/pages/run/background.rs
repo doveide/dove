@@ -61,6 +61,9 @@ pub struct Process {
     pub status: Status,
     /// The port it serves: as started, else as its output says.
     pub port: Option<u16>,
+    /// `port` is the one it was started on or announced it listens on, not
+    /// an address it only mentioned ("connected to localhost:27017").
+    port_announced: bool,
     /// It stopped because a port was taken: by whom, once found.
     pub port_taken: Option<(u16, Option<PortOwner>)>,
     pub lines: VecDeque<SharedString>,
@@ -166,6 +169,7 @@ impl Background {
             cwd: feed.cwd().to_path_buf(),
             pid: feed.pid(),
             port: feed.port(),
+            port_announced: feed.port().is_some(),
             origin: Origin::Agent(feed),
             status,
             port_taken: None,
@@ -223,6 +227,7 @@ impl Background {
             pid,
             status: Status::Running,
             port: None,
+            port_announced: false,
             port_taken: None,
             lines: VecDeque::new(),
             open: false,
@@ -337,13 +342,19 @@ impl Background {
 
 impl Process {
     fn push_text(&mut self, text: &str) {
-        let mut port = self.port;
+        let (mut port, mut announced) = (self.port, self.port_announced);
         self.open = append(&mut self.lines, self.open, text, |line| {
-            if port.is_none() {
-                port = served_port(line);
+            if announced {
+                return;
+            }
+            if let Some(found) = served_port(line) {
+                announced = announces(line);
+                if announced || port.is_none() {
+                    port = Some(found);
+                }
             }
         });
-        self.port = port;
+        (self.port, self.port_announced) = (port, announced);
     }
 }
 
@@ -432,6 +443,14 @@ pub fn served_port(line: &str) -> Option<u16> {
     None
 }
 
+/// Whether `line` is a server saying where it listens ("Local:
+/// http://localhost:5173/", "Listening on 0.0.0.0:3000"), not an address
+/// it uses ("MongoDB connected: localhost:27017").
+fn announces(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    ["http://", "https://", "listen", "serving", "running on", "running at", "server at", "local:"].iter().any(|word| lower.contains(word))
+}
+
 /// The port a process could not have, when its output says one was taken
 /// (Node's `EADDRINUSE`, Vite's "Port 5173 is in use", the OS's "address
 /// already in use"); `known` when the line names none.
@@ -443,7 +462,8 @@ pub fn taken_port<'a>(lines: impl Iterator<Item = &'a str>, known: Option<u16>) 
             || lower.contains("only one usage of each socket address")
             || (lower.contains("port ") && lower.contains(" is in use"))
             || (lower.contains("port ") && lower.contains("already in use"));
-        if !taken {
+        // Vite's "Port 5173 is in use, trying another one...": it goes on.
+        if !taken || lower.contains("trying another") {
             continue;
         }
         let named = served_port(line).or_else(|| {
@@ -543,8 +563,10 @@ mod tests {
 
     #[test]
     fn a_taken_port_is_read_from_what_the_server_said() {
-        let vite = ["Port 5173 is in use, trying another one..."];
+        let vite = ["Error: Port 5173 is already in use"];
         assert_eq!(taken_port(vite.iter().copied(), None), Some(5173));
+        let moved_on = ["Port 5173 is in use, trying another one..."];
+        assert_eq!(taken_port(moved_on.iter().copied(), None), None);
         let node = ["Error: listen EADDRINUSE: address already in use :::5173"];
         assert_eq!(taken_port(node.iter().copied(), None), Some(5173));
         let rust = ["Error: Os { code: 10048, kind: AddrInUse, message: \"Only one usage of each socket address\" }"];
@@ -578,6 +600,7 @@ mod tests {
             pid: 1,
             status: Status::Running,
             port: None,
+            port_announced: false,
             port_taken: None,
             lines: VecDeque::new(),
             open: false,
@@ -591,5 +614,12 @@ mod tests {
         let keys = |root: &str| background.listed(Path::new(root)).map(|process| process.key).collect::<Vec<_>>();
         assert_eq!(keys("/p/a"), [1, 2]);
         assert_eq!(keys("/p/b"), [4]);
+    }
+
+    #[test]
+    fn the_address_a_server_announces_wins_over_one_it_mentions() {
+        assert!(!announces("MongoDB connected: localhost:27017"));
+        assert!(announces("Server listening on localhost:3000"));
+        assert!(announces("  ➜  Local:   http://localhost:5173/"));
     }
 }

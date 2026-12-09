@@ -178,6 +178,10 @@ pub struct TerminalState {
     /// The grid's `(columns, lines)`, so replayed scrollback lays out as it was.
     #[serde(default)]
     pub size: Option<(u16, u16)>,
+    /// The shell chosen from + (name, program, arguments), started again
+    /// on restore; none for the default shell.
+    #[serde(default)]
+    pub shell: Option<(String, String, Vec<String>)>,
 }
 
 pub(crate) fn panel_state(name: &'static str, info: &impl Serialize) -> PanelState {
@@ -228,8 +232,9 @@ pub fn register(cx: &mut App) {
             .cwd
             .filter(|cwd| cwd.is_dir() || crate::remote::is_remote(cwd))
             .unwrap_or_else(|| deps.project.read(cx).root().to_path_buf());
-        panel_handle(cx.new(|cx| {
-            terminal::TerminalPanel::resume(deps, cwd, state.session, state.daemon, state.size, window, cx)
+        panel_handle(cx.new(|cx| match state.shell {
+            Some((name, program, args)) => terminal::TerminalPanel::with_shell(deps, cwd, terminal::Shell { name: name.into(), program, args }, window, cx),
+            None => terminal::TerminalPanel::resume(deps, cwd, state.session, state.daemon, state.size, window, cx),
         }))
     });
     register_panel(cx, problems::PANEL_NAME, |_, window, cx| {
@@ -376,5 +381,19 @@ pub fn language_label(language: &str) -> &'static str {
         "cpp" => "C++",
         "cmake" => "CMake",
         _ => "Plain Text",
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::TerminalState;
+
+    #[test]
+    fn a_shell_chosen_from_plus_is_saved_with_its_terminal() {
+        let state = TerminalState { shell: Some(("Git Bash".into(), "bash.exe".into(), vec!["--login".into()])), ..TerminalState::default() };
+        let read: TerminalState = serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
+        assert_eq!(read.shell, state.shell);
+        let older: TerminalState = serde_json::from_str(r#"{"cwd": null}"#).unwrap();
+        assert_eq!(older.shell, None);
     }
 }

@@ -588,6 +588,15 @@ pub(super) fn output_pipe(command: &mut Command) -> io::Result<PipeReader> {
     Ok(reader)
 }
 
+/// Output as text: UTF-8, else (on Windows) the console's code page a
+/// native program writes in, else UTF-8 with replacement characters.
+fn output_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.into(),
+        Err(_) => dove_os::process::console_decode(bytes).map_or_else(|| String::from_utf8_lossy(bytes), Into::into),
+    }
+}
+
 /// Read `pipe` on a thread of its own, handing `send` what comes as it
 /// comes, so a prompt without a newline shows at once: chunks of at most
 /// [`CHUNK`] bytes, cut after a whole character. Ends with the pipe, or
@@ -605,7 +614,7 @@ pub(super) fn read_chunks(mut pipe: impl Read + Send + 'static, mut send: impl F
             };
             let filled = kept + read;
             let whole = complete_utf8(&buffer[..filled]);
-            let text = String::from_utf8_lossy(&buffer[..whole]).into_owned();
+            let text = output_text(&buffer[..whole]).into_owned();
             buffer.copy_within(whole..filled, 0);
             kept = filled - whole;
             if !text.is_empty() && !send(text) {
@@ -793,5 +802,13 @@ mod tests {
         assert_eq!(without_debugger(AdapterId::JsDebug, Path::new("/p/server.js"), &[]).0, PathBuf::from("node"));
         assert_eq!(without_debugger(AdapterId::Netcoredbg, Path::new("/p/bin/App.dll"), &[]).0, PathBuf::from("dotnet"));
         assert_eq!(without_debugger(AdapterId::LldbDap, Path::new("/p/target/debug/app"), &args), (PathBuf::from("/p/target/debug/app"), args.to_vec()));
+    }
+
+    #[test]
+    fn output_that_is_not_utf8_is_read_in_the_consoles_code_page() {
+        assert_eq!(output_text("café\n".as_bytes()), "café\n");
+        // Windows reads it in the console's code page; elsewhere output is
+        // UTF-8 or nothing in particular.
+        assert_eq!(output_text(b"caf\xE9").contains('\u{FFFD}'), !cfg!(windows));
     }
 }
