@@ -1767,14 +1767,16 @@ fn resume_paused(root: &Path, cx: &mut App) {
     }
 }
 
-/// The agent sessions at work in `root`: a turn running, or waiting on you.
+/// The agent sessions at work in `root` (or its task worktrees): a turn
+/// running, or waiting on you.
 fn running_agents(root: &Path, cx: &App) -> Vec<Entity<AgentSession>> {
+    let ours = tasks::in_project(root);
     AgentStore::read_global(cx)
         .sessions()
         .iter()
         .filter(|session| {
             let session = session.read(cx);
-            dove_os::paths::within(root, session.cwd()) && AgentState::of(session).is_running()
+            ours(session.cwd()) && AgentState::of(session).is_running()
         })
         .cloned()
         .collect()

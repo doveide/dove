@@ -246,6 +246,13 @@ pub(crate) fn belongs(root: Option<&std::path::Path>, trees: Option<&std::path::
     root.is_none_or(|root| within(root, cwd)) || trees.is_some_and(|trees| within(trees, cwd))
 }
 
+/// Whether work in a folder is the project's at `root`: in the project, or
+/// in one of its task worktrees (a task "on new branch"), as [`belongs`].
+pub(crate) fn in_project(root: &std::path::Path) -> impl Fn(&std::path::Path) -> bool + use<> {
+    let (root, trees) = (root.to_path_buf(), crate::shell::branches::task_trees(root));
+    move |cwd| belongs(Some(&root), Some(&trees), cwd)
+}
+
 /// Agents working and what waits on you, over the project's tasks: the
 /// status bar's "5 agents working · 2 need you". A task counts its requests
 /// with a card, or one when it waits without one, as the "need you"
@@ -2041,5 +2048,15 @@ mod tests {
         let env_only: Vec<Arc<str>> = vec!["openai".into(), "groq".into()];
         assert_eq!(super::in_use(&env_only, &["anthropic", "openai"]), vec![Arc::<str>::from("openai")]);
         assert!(super::in_use(&env_only, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_task_in_a_task_worktree_is_the_projects() {
+        let root = std::path::Path::new("/work/app");
+        let ours = super::in_project(root);
+        assert!(ours(&root.join("src")));
+        assert!(ours(&crate::shell::branches::task_trees(root).join("task-login-bug")), "on a branch of its own");
+        assert!(!ours(std::path::Path::new("/work/other")));
+        assert!(!ours(&crate::shell::branches::task_trees(std::path::Path::new("/work/other")).join("task-x")));
     }
 }
