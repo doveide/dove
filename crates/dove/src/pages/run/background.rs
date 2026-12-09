@@ -118,13 +118,14 @@ pub fn background(cx: &mut App) -> Entity<Background> {
 }
 
 impl Background {
-    /// The processes of the project in `root`: running ones first, then
-    /// the ones that stopped because a port was taken.
+    /// The processes of the project in `root` (or its task worktrees):
+    /// running ones first, then the ones that stopped because a port was
+    /// taken.
     pub fn listed(&self) -> impl Iterator<Item = &Process> {
-        let root = self.root.clone();
+        let ours = self.root.as_deref().map(crate::tasks::in_project);
         self.processes
             .iter()
-            .filter(move |process| root.as_ref().is_none_or(|root| process.cwd.starts_with(root)))
+            .filter(move |process| ours.as_ref().is_none_or(|ours| ours(&process.cwd)))
             .filter(|process| process.is_running() || process.port_taken.is_some())
     }
 

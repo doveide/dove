@@ -268,6 +268,44 @@ fn is_sentence(text: &str) -> bool {
     plain * 3 >= words.len() * 2
 }
 
+/// Whether every word of `query` is in one of `files`' paths (ASCII case
+/// ignored): "palette more rs" names `src/palette/more.rs`, so it is a
+/// file to find, not a task to start.
+fn names_a_file(query: &str, files: &[String]) -> bool {
+    let words: Vec<&str> = query.split_whitespace().collect();
+    !words.is_empty()
+        && files.iter().any(|file| {
+            words.iter().all(|word| file.as_bytes().windows(word.len()).any(|part| part.eq_ignore_ascii_case(word.as_bytes())))
+        })
+}
+
+/// [`kind_of`] in the field as opened: in the file finder (`finder`), or
+/// when they name one of `files`, words are a name to find, never a task
+/// to start.
+fn kind_in(query: &str, finder: bool, files: &[String]) -> Kind {
+    match kind_of(query) {
+        Kind::Sentence if finder || names_a_file(query, files) => Kind::Name,
+        kind => kind,
+    }
+}
+
+/// The files a name finds, by their name and by their text (a row kept
+/// for those when there are): [`PER_GROUP`] in all, or every one up to
+/// [`PREFIX_ROWS`] in the file finder (`finder`).
+fn files_found<'a>(
+    query: &str,
+    files: &'a [String],
+    contents: Vec<&'a (String, String)>,
+    finder: bool,
+) -> (Vec<&'a str>, Vec<&'a (String, String)>) {
+    let rows = if finder { PREFIX_ROWS } else { PER_GROUP };
+    let by_name = if contents.is_empty() { rows } else { rows - 1 };
+    let named: Vec<&str> =
+        fuzzy::rank_scored(query, files.iter().map(String::as_str), true, by_name).iter().map(|hit| files[hit.ix].as_str()).collect();
+    let by_text = contents.into_iter().filter(|(file, _)| !named.contains(&file.as_str())).take(rows - named.len()).collect();
+    (named, by_text)
+}
+
 /// The words of a sentence worth looking for: four letters or more, and
 /// not the commonest.
 fn keywords(text: &str) -> Vec<String> {
@@ -480,6 +518,9 @@ pub struct Palette {
     prefix: Option<char>,
     /// `@` lists the whole project's symbols (else this file's).
     whole_project: bool,
+    /// Opened as the file finder (Ctrl P): every file that matches, and
+    /// typed words are never a task to start.
+    files: bool,
     /// "Ask AI instead" was picked: Enter asks AI what the box says.
     asking: bool,
     /// AI's short answer (Tab), while the box says what it answers.
@@ -529,6 +570,7 @@ impl Palette {
             prefix: None,
             asking: false,
             whole_project: false,
+            files: false,
             answer: None,
             lists: None,
             past_task: Task::ready(()),
@@ -566,6 +608,7 @@ impl Palette {
         self.prefix = mode.prefix();
         self.asking = false;
         self.whole_project = mode == PaletteMode::ProjectSymbols;
+        self.files = mode == PaletteMode::Files;
         self.answer = None;
         self.lists = None;
         self.past_task = Task::ready(());
@@ -982,11 +1025,13 @@ impl Palette {
         let query = self.query(cx);
         let kind = self.kind(&query);
         let reading = if kind == Kind::Name { self.reading(cx) } else { None };
-        // The files listed so far, while the project is still being read.
-        if reading.is_some()
-            && let (Some(context), Some(deps)) = (self.context.as_mut(), cx.try_global::<crate::panes::PaneDeps>())
-        {
-            context.files = deps.project.read(cx).files().clone();
+        // The files as the project has them: so far while it is read, then
+        // the finished list (it comes when the walk ends).
+        if let (Some(context), Some(deps)) = (self.context.as_mut(), cx.try_global::<crate::panes::PaneDeps>()) {
+            let files = deps.project.read(cx).files();
+            if !Arc::ptr_eq(&context.files, files) {
+                context.files = files.clone();
+            }
         }
         let entries = if self.answer_shown(&query) {
             Vec::new()
@@ -1189,12 +1234,7 @@ impl Palette {
         if let Some(context) = &self.context {
             let contents: Vec<&(String, String)> =
                 if self.contents_query == query { self.contents.iter().collect() } else { Vec::new() };
-            // A file found by its text keeps a row when there is one.
-            let by_name = if contents.is_empty() { PER_GROUP } else { PER_GROUP - 1 };
-            let files = fuzzy::rank_scored(query, context.files.iter().map(String::as_str), true, by_name);
-            let named: Vec<&str> = files.iter().map(|hit| context.files[hit.ix].as_str()).collect();
-            let by_text: Vec<&(String, String)> =
-                contents.into_iter().filter(|(file, _)| !named.contains(&file.as_str())).take(PER_GROUP - named.len()).collect();
+            let (named, by_text) = files_found(query, &context.files, contents, self.files);
             if !named.is_empty() || !by_text.is_empty() {
                 entries.push(Entry::Section("Files".into()));
                 for file in named {
@@ -2058,8 +2098,10 @@ impl Render for Palette {
 }
 
 /// Start a task with `prompt` as the chips say: in another open project
-/// (shown first), on a new branch (`task/<words>`, in a worktree of its
-/// own so your checkout stays as it is), then open it when `open`.
+/// (shown first), on a new branch (`task/<words>`, `-2` and on when taken,
+/// in a worktree of its own so your checkout stays as it is), then open it
+/// when `open`. With no commit to branch from, or when the worktree can't
+/// be made, it starts in the project as it is: the prompt is never lost.
 fn start_task(prompt: String, start: Start, open: bool, window: &mut Window, cx: &mut App) {
     if let Some((ix, _)) = start.project {
         crate::projects::picker::run(crate::projects::picker::Pick::Project { root: PathBuf::new(), open: Some(ix) }, window, cx);
@@ -2076,15 +2118,32 @@ fn start_task(prompt: String, start: Start, open: bool, window: &mut Window, cx:
         }
         let name = branch_name(&prompt);
         let made = cx.background_executor().spawn({
-            let name = name.clone();
-            async move { crate::shell::branches::create_worktree(&root, &name, &crate::shell::branches::task_trees(&root)) }
+            let root = root.clone();
+            async move {
+                use crate::shell::branches;
+                if !branches::has_commit(&root) {
+                    return Ok(None);
+                }
+                let trees = branches::task_trees(&root);
+                let name = branches::unused_branch(&root, &name, &trees);
+                branches::create_worktree(&root, &name, &trees).map(Some)
+            }
         });
         window
             .spawn(cx, async move |cx| {
                 let made = made.await;
                 let _ = cx.update(|window, cx| match made {
-                    Ok(tree) => start_in(tree, prompt, options, open, window, cx),
-                    Err(err) => crate::workspace::notify(window, cx, crate::project::NoticeLevel::Error, format!("Couldn't start {name}: {err}")),
+                    Ok(Some(tree)) => start_in(tree, prompt, options, open, window, cx),
+                    Ok(None) => {
+                        let said = "Nothing is committed here yet, so the task works in the project folder, not on a branch of its own";
+                        crate::workspace::notify(window, cx, crate::project::NoticeLevel::Info, said);
+                        start_in(root, prompt, options, open, window, cx);
+                    }
+                    Err(err) => {
+                        let said = format!("Couldn't make a branch for the task, so it works on the current branch: {err}");
+                        crate::workspace::notify(window, cx, crate::project::NoticeLevel::Error, said);
+                        start_in(root, prompt, options, open, window, cx);
+                    }
                 });
             })
             .detach();
@@ -2132,7 +2191,9 @@ fn branch_name(prompt: &str) -> String {
         units.into_iter().take(2).collect::<Vec<_>>().join("-")
     };
     let slug: String = slug.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
-    format!("task/{}", if slug.is_empty() { "new" } else { slug.trim_matches('-') })
+    // No ASCII word to name it by ("исправь баг"): `task/new`.
+    let slug = slug.trim_matches('-');
+    format!("task/{}", if slug.is_empty() { "new" } else { slug })
 }
 
 /// The test project under `root` that holds `file` (the innermost) and the
@@ -2493,5 +2554,31 @@ mod tests {
         assert_eq!(width_in(px(468.)), px(452.));
         assert_eq!(left_in(px(234.), px(468.)), px(8.));
         assert_eq!(width_in(px(1440.)), WIDTH);
+    }
+
+    #[test]
+    fn the_file_finder_lists_every_match_and_words_naming_a_file_start_no_task() {
+        let mut files: Vec<String> = (0..40).map(|n| format!("crates/c{n}/src/mod.rs")).collect();
+        files.push("crates/dove/src/palette/more.rs".into());
+        let found = |finder| files_found("mod.rs", &files, Vec::new(), finder).0.len();
+        assert_eq!(found(true), 40, "Ctrl P: every mod.rs");
+        assert_eq!(found(false), PER_GROUP, "Ctrl K: a few of each kind");
+        let by_text = ("notes.md".to_string(), "mod.rs".to_string());
+        let (named, texts) = files_found("mod.rs", &files, vec![&by_text], true);
+        assert_eq!((named.len(), texts.len()), (40, 1), "a file found by its text still shows");
+        // Words that name a file find it, in Ctrl K too.
+        assert_eq!(kind_in("palette more rs", false, &files), Kind::Name);
+        assert_eq!(kind_in("make tabs remember their scroll position", false, &files), Kind::Sentence);
+        // In Ctrl P, words are always a name.
+        assert_eq!(kind_in("make tabs remember their scroll position", true, &files), Kind::Name);
+        assert!(!names_a_file("  ", &files));
+    }
+
+    #[test]
+    fn a_prompt_without_ascii_words_names_its_branch_new() {
+        assert_eq!(branch_name("исправь баг в парсере"), "task/new");
+        assert_eq!(branch_name("修复"), "task/new");
+        assert_eq!(branch_name("-- --"), "task/new");
+        assert_eq!(branch_name("fix login bug"), "task/login-bug");
     }
 }

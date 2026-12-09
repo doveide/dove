@@ -224,6 +224,28 @@ pub fn create_worktree(root: &Path, name: &str, trees: &Path) -> Result<PathBuf>
     Ok(tree)
 }
 
+/// Whether `root` has a commit to start a branch at: not outside git, nor
+/// in a repository nothing was committed to yet.
+pub fn has_commit(root: &Path) -> bool {
+    git(root, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).is_ok()
+}
+
+/// `name`, else `name-2`, `name-3`…: the first that is no branch yet and
+/// has no worktree folder under `trees`.
+pub fn unused_branch(root: &Path, name: &str, trees: &Path) -> String {
+    let taken = |candidate: &str| {
+        git(root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{candidate}")]).is_ok()
+            || trees.join(candidate.replace('/', "-")).exists()
+    };
+    let mut candidate = name.to_owned();
+    let mut n = 1;
+    while taken(&candidate) {
+        n += 1;
+        candidate = format!("{name}-{n}");
+    }
+    candidate
+}
+
 /// Where the project at `root` keeps its tasks' worktrees: in dove's local
 /// data, a folder per project.
 pub fn task_trees(root: &Path) -> PathBuf {
@@ -455,6 +477,31 @@ mod tests {
         remote(&clone, "main", true, Remote::Pull, dove_git::sync::PullMode::Merge).unwrap();
         let parents = git(&clone, &["rev-list", "--parents", "-n", "1", "HEAD"]).unwrap();
         assert_eq!(parents.split_whitespace().count(), 3, "a merge commit: {parents}");
+    }
+
+    /// A repeated topic gets the next free name; with nothing committed
+    /// there is no branch to start.
+    #[test]
+    fn a_task_branch_takes_the_next_free_name_and_needs_a_commit() {
+        let base = std::env::temp_dir().join(format!("dove-task-names-{}", std::process::id()));
+        let (repo, trees) = (base.join("repo"), base.join("trees"));
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |args: &[&str]| git_checked(&repo, args).unwrap();
+        run(&["init", "-q", "-b", "main"]);
+        assert!(!has_commit(&repo), "nothing committed yet");
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "a"]);
+        assert!(has_commit(&repo));
+        assert_eq!(unused_branch(&repo, "task/login-bug", &trees), "task/login-bug");
+        let first = create_worktree(&repo, "task/login-bug", &trees).unwrap();
+        let next = unused_branch(&repo, "task/login-bug", &trees);
+        assert_eq!(next, "task/login-bug-2");
+        let second = create_worktree(&repo, &next, &trees).unwrap();
+        assert_eq!(unused_branch(&repo, "task/login-bug", &trees), "task/login-bug-3");
+        for tree in [first, second] {
+            let _ = git(&repo, &["worktree", "remove", "--force", &tree.to_string_lossy()]);
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }
