@@ -14,9 +14,10 @@ pub(crate) use dove_os::desktop::TopWindow;
 
 use super::{downscale_rgb, encode_png, fit_scale};
 
-/// Whether the windows of a program are looked at in this session.
+/// Whether the windows of a program are looked at in this session (on
+/// macOS, with the Accessibility permission that tells a dialog).
 pub(crate) fn watched() -> bool {
-    desktop::supported()
+    desktop::reads_windows()
 }
 
 /// A button of a dialog that can be pressed.

@@ -523,8 +523,9 @@ fn act(op: &'static str, args: &Json, cx: &ToolCx, cleared: &Mutex<Option<isize>
                 element.focus().map_err(os)?;
             }
             refuse_focused_password()?;
-            // The agent's own Esc reaches its window, not the Esc that stops it.
-            let esc = chords.iter().any(|chord| chord.key == desktop::Key::Vk(desktop::VK_ESCAPE) && chord.mods.is_empty());
+            // The agent's own Esc reaches its window, not the Esc that stops
+            // it: with modifiers too (the stop key is Esc whatever is held).
+            let esc = chords.iter().any(|chord| chord.key == desktop::Key::Vk(desktop::VK_ESCAPE));
             let pressed = if esc {
                 desktop::stop_key_suspended(|| press_chords(&guard, &window, &chords))?
             } else {

@@ -445,7 +445,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     1.15 MP, the scale reported), `tree` reads a window's elements (UI Automation on Windows,
     Accessibility on macOS, AT-SPI on Linux: role, name, value, bounds in the screenshot's pixels,
     ids like `e12`), and `focus`, `click`, `move`, `drag`, `scroll`, `type`, `key` (`ctrl+s`,
-    `alt+f enter`, `tab*3`; on macOS `cmd+s` too) act on one named window, on an element
+    `alt+f enter`, `tab*3`; on macOS `cmd+s` too, sent as the keys the keyboard layout in use
+    types them with) act on one named window, on an element
     (invoked, toggled or selected through its pattern or action where it has one) or a point of
     the screenshot; `clipboard_get`/`clipboard_set` only by op. On macOS dove needs the
     Accessibility permission to drive and read elements and the Screen Recording one for titles
