@@ -3,11 +3,13 @@
 //! setting's minutes (`git.fetch_minutes`, 0 = never), so what waits on the
 //! remote shows (the Changes view's incoming commits, the branch's ↓) without
 //! pressing Fetch. A fetch that fails (offline, signed out) waits the same
-//! minutes before the next try.
+//! minutes before the next try. Each project's fetch runs on its own: one
+//! that stalls holds up no other, and is stopped at git's time limit.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, SystemTime},
 };
 
@@ -63,6 +65,8 @@ fn look_at(
 pub fn start(cx: &mut App) {
     cx.spawn(async move |cx| {
         let mut tried: HashMap<PathBuf, SystemTime> = HashMap::new();
+        // The projects being fetched now: not fetched again meanwhile.
+        let fetching: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
         loop {
             cx.background_executor().timer(TICK).await;
             let projects: Vec<(PathBuf, u64)> = cx.update(|cx| {
@@ -79,6 +83,7 @@ pub fn start(cx: &mut App) {
                 continue;
             }
             let known = tried.clone();
+            let fetching = fetching.clone();
             let seen: Vec<(PathBuf, SystemTime)> = cx
                 .background_executor()
                 .spawn(async move {
@@ -89,7 +94,14 @@ pub fn start(cx: &mut App) {
                         |root| dove_git::sync::last_fetch(root).map(|fetch| fetch.at),
                         |root| dove_git::sync::remotes(root).is_ok_and(|remotes| !remotes.is_empty()),
                         |root| {
-                            let _ = dove_git::stack::fetch(root);
+                            if !fetching.lock().unwrap_or_else(PoisonError::into_inner).insert(root.to_path_buf()) {
+                                return;
+                            }
+                            let (root, fetching) = (root.to_path_buf(), fetching.clone());
+                            std::thread::spawn(move || {
+                                let _ = dove_git::stack::fetch(&root);
+                                fetching.lock().unwrap_or_else(PoisonError::into_inner).remove(&root);
+                            });
                         },
                     )
                 })

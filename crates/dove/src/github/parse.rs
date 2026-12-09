@@ -398,6 +398,17 @@ pub fn repo(json: &str) -> Option<(String, String)> {
     Some((owner.to_owned(), name.to_owned()))
 }
 
+#[derive(Deserialize)]
+struct RawRepoUrl {
+    url: String,
+}
+
+/// `gh repo view --json url`: the repository's web address.
+pub fn repo_url(json: &str) -> Option<String> {
+    let raw: RawRepoUrl = serde_json::from_str(json).ok()?;
+    (!raw.url.is_empty()).then_some(raw.url)
+}
+
 /// A mutation's answer: its data, or the error it carries.
 pub fn mutation(json: &str) -> Result<(), GhError> {
     data::<serde_json::Value>(json).map(drop)
@@ -615,5 +626,11 @@ mod tests {
     fn repo_name_splits() {
         assert_eq!(repo(r#"{"nameWithOwner":"doveide/dove"}"#), Some(("doveide".into(), "dove".into())));
         assert_eq!(repo("{}"), None);
+    }
+
+    #[test]
+    fn a_repository_address_is_its_hosts() {
+        assert_eq!(repo_url(r#"{"url":"https://ghe.example.com/team/app"}"#).as_deref(), Some("https://ghe.example.com/team/app"));
+        assert_eq!(repo_url(r#"{"url":""}"#), None);
     }
 }

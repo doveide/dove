@@ -325,7 +325,7 @@ pub fn checkout(root: &Path, branch: &str) -> Result<()> {
 
 /// Fetch every remote, pruning deleted branches.
 pub fn fetch(root: &Path) -> Result<()> {
-    cli::git(root, &["fetch", "--all", "--prune", "--quiet"]).map(|_| ())
+    cli::git_within(root, &["fetch", "--all", "--prune", "--quiet"], cli::NETWORK_LIMIT).map(|_| ())
 }
 
 /// A pull request's state, as the stack shows it.
