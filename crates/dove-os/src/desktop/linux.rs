@@ -19,6 +19,7 @@ use x11rb::{
     protocol::{
         Event,
         randr::ConnectionExt as _,
+        shape::{ConnectionExt as _, SK},
         xproto::{
             self, AtomEnum, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, GrabMode, ImageFormat, ImageOrder,
             MapState, ModMask, PropMode, SelectionNotifyEvent, SelectionRequestEvent, WindowClass,
@@ -85,11 +86,6 @@ struct Display {
     atoms: Atoms,
 }
 
-fn wayland() -> bool {
-    let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
-    std::env::var("XDG_SESSION_TYPE").is_ok_and(|kind| kind.eq_ignore_ascii_case("wayland")) || (set("WAYLAND_DISPLAY") && !set("DISPLAY"))
-}
-
 fn connect() -> std::result::Result<(RustConnection, usize, Atoms), &'static str> {
     let (conn, screen) = x11rb::connect(None).map_err(|_| NO_DISPLAY)?;
     let atoms = Atoms::new(&conn).map_err(|_| NO_DISPLAY)?.reply().map_err(|_| NO_DISPLAY)?;
@@ -97,7 +93,7 @@ fn connect() -> std::result::Result<(RustConnection, usize, Atoms), &'static str
 }
 
 static DISPLAY: LazyLock<std::result::Result<Display, &'static str>> = LazyLock::new(|| {
-    if wayland() {
+    if crate::wayland() {
         return Err(WAYLAND);
     }
     let (conn, screen, atoms) = connect()?;
@@ -358,6 +354,18 @@ fn hit(d: &Display, point: (i32, i32)) -> Hit {
         if !area.contains(point) {
             continue;
         }
+        // Where its input region leaves the point out (dove's click-through
+        // outline, the dock's margin), the pointer goes on to what is below.
+        if let Some(input) = d.conn.shape_get_rectangles(child, SK::INPUT).ok().and_then(|cookie| cookie.reply().ok()) {
+            let rects: Vec<Rect> = input
+                .rectangles
+                .iter()
+                .map(|rect| Rect { x: i32::from(rect.x), y: i32::from(rect.y), w: i32::from(rect.width), h: i32::from(rect.height) })
+                .collect();
+            if !super::input_holds(area, i32::from(geometry.border_width), &rects, point) {
+                continue;
+            }
+        }
         if let Some(&(_, client)) = tops.iter().find(|(top, _)| *top == child) {
             return Hit::Client(client);
         }
@@ -491,8 +499,9 @@ pub(super) fn capture_screen(area: Rect) -> Result<Image> {
         return Err(os("Nothing to capture: the area is empty."));
     }
     let d = display()?;
-    let screen = &d.conn.setup().roots[d.screen];
-    let whole = Rect { x: 0, y: 0, w: i32::from(screen.width_in_pixels), h: i32::from(screen.height_in_pixels) };
+    // The root's size now: it grows when a monitor is added.
+    let root = d.conn.get_geometry(d.root).map_err(x)?.reply().map_err(x)?;
+    let whole = Rect { x: 0, y: 0, w: i32::from(root.width), h: i32::from(root.height) };
     // What of the area is on the screen; the rest stays black.
     let (x0, y0) = (area.x.max(whole.x), area.y.max(whole.y));
     let (x1, y1) = ((area.x + area.w).min(whole.w), (area.y + area.h).min(whole.h));
