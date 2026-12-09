@@ -904,6 +904,34 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.line_note_bounds
     }
 
+    /// dove patch (line gaps): the buffer line at content y `y`, with how
+    /// far down it `y` is as the fraction (wrapped rows, folds and gaps
+    /// counted), for an overview of the buffer's lines.
+    pub fn buffer_line_at_y(&self, y: Pixels, line_height: Pixels) -> f32 {
+        let row = self.gap_rows.row_at(y, line_height);
+        let line = self.display_map.display_row_to_buffer_line(row);
+        let (top, bottom) = self.buffer_line_span(line, line_height);
+        line as f32 + ((y - top) / (bottom - top).max(px(1.))).clamp(0., 1.)
+    }
+
+    /// dove patch (line gaps): the content y of `line` (a buffer line,
+    /// fractional as [`Self::buffer_line_at_y`] gives it): where to scroll.
+    pub fn y_of_buffer_line(&self, line: f32, line_height: Pixels) -> Pixels {
+        let last = self.display_map.buffer_line_count().max(1) - 1;
+        let whole = (line.max(0.) as usize).min(last);
+        let (top, bottom) = self.buffer_line_span(whole, line_height);
+        top + (bottom - top) * (line - whole as f32).clamp(0., 1.)
+    }
+
+    /// dove patch (line gaps): the content y range of buffer `line`'s rows,
+    /// its gap above them included.
+    fn buffer_line_span(&self, line: usize, line_height: Pixels) -> (Pixels, Pixels) {
+        let row = self.display_map.buffer_line_to_display_row(line);
+        let rows = self.display_map.buffer_line_to_display_row_range(line).map_or(1, |rows| rows.len());
+        let top = line_height * row as f32 + self.gap_rows.before(row);
+        (top, line_height * (row + rows) as f32 + self.gap_rows.upto(row))
+    }
+
     /// dove patch (line gaps): place the gaps on this frame's display rows.
     /// A gap with no height moves no line: its element floats over the
     /// lines below (the debugger's panic card).

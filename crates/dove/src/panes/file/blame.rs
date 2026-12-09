@@ -160,7 +160,9 @@ impl FilePanel {
             self.apply_blame(cx);
             return;
         };
-        let contents = self.dirty.then(|| self.editor.read(cx).text().to_string());
+        // The unsaved text with the file's own line endings, as git would
+        // read it from disk: else a CRLF file differs on every line.
+        let contents = self.dirty.then(|| with_line_ending(self.editor.read(cx).text().to_string(), self.line_ending));
         let job = cx.background_executor().spawn(async move {
             let blame = dove_git::blame::file(&root, &relative, contents.as_deref()).ok()?;
             let ids: Vec<String> = blame.commits.iter().filter(|commit| !commit.is_uncommitted()).map(|commit| commit.id.clone()).collect();
@@ -907,6 +909,14 @@ fn blame_wanted(column: bool, line_note: bool, history: bool) -> bool {
     column || line_note || history
 }
 
+/// `text` (with `\n` line breaks) with `ending`'s line breaks.
+fn with_line_ending(text: String, ending: super::LineEnding) -> String {
+    match ending {
+        super::LineEnding::Lf => text,
+        super::LineEnding::Crlf => text.replace('\n', "\r\n"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::blame_wanted;
@@ -920,5 +930,11 @@ mod tests {
         assert!(blame_wanted(true, false, false));
         assert!(blame_wanted(false, true, false));
         assert!(blame_wanted(false, false, true));
+    }
+
+    #[test]
+    fn unsaved_text_is_blamed_with_the_files_line_endings() {
+        assert_eq!(super::with_line_ending("a\nb\n".into(), super::super::LineEnding::Crlf), "a\r\nb\r\n");
+        assert_eq!(super::with_line_ending("a\nb\n".into(), super::super::LineEnding::Lf), "a\nb\n");
     }
 }

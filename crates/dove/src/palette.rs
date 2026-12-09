@@ -515,6 +515,9 @@ pub struct Palette {
     /// key, package).
     package: Option<(PathBuf, String, String)>,
     package_task: Task<()>,
+    /// `:`'s file read from disk (not open in an editor), read once per
+    /// opening.
+    line_disk: std::cell::RefCell<Option<(PathBuf, gpui_kit::component::input::Rope)>>,
     entries: Vec<Entry>,
     /// Entry index of each selectable row.
     selectable: Vec<usize>,
@@ -585,6 +588,7 @@ impl Palette {
             contents_task: Task::ready(()),
             package: None,
             package_task: Task::ready(()),
+            line_disk: Default::default(),
             entries: Vec::new(),
             selectable: Vec::new(),
             selected: 0,
@@ -617,6 +621,7 @@ impl Palette {
             .collect();
         self.command_chips = self.commands.iter().map(|command| keys_for(command.action.as_ref(), cx)).collect();
         self.context = Some(context);
+        self.line_disk.take();
         self.find_package(cx);
         self.start = Start {
             project: None,
@@ -1064,7 +1069,7 @@ impl Palette {
                 Kind::Sentence => self.sentence(query.trim(), cx),
                 Kind::Help => self.help_list(),
                 Kind::Commands => self.commands_list(rest(&query)),
-                Kind::Line => self.line_list(rest(&query)),
+                Kind::Line => self.line_list(rest(&query), cx),
                 Kind::FileSymbols | Kind::ProjectSymbols => self.symbols_list(rest(&query)),
                 Kind::Tasks => self.tasks_list(rest(&query), cx),
             }

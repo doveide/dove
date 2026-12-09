@@ -125,6 +125,11 @@ fn is_root(text: &str) -> bool {
     false
 }
 
+/// A size in columns, as Settings › Editor allows them: 1 to 16.
+fn columns(value: &str) -> Option<usize> {
+    value.parse::<usize>().ok().filter(|n| *n > 0).map(|n| n.min(16))
+}
+
 /// Apply the sections of `text` that match `relative` (a path relative to
 /// the file's folder, with `/`). Returns whether any indentation was said.
 fn apply(
@@ -162,12 +167,12 @@ fn apply(
             "indent_size" => {
                 *indent_size = match value.as_str() {
                     "tab" => Some(IndentSize::Tab),
-                    number => number.parse().ok().filter(|n| *n > 0).map(IndentSize::Columns),
+                    number => columns(number).map(IndentSize::Columns),
                 };
                 said = true;
             }
             "tab_width" => {
-                *tab_width = value.parse().ok().filter(|n| *n > 0);
+                *tab_width = columns(&value);
                 said = true;
             }
             _ => {}
@@ -359,5 +364,13 @@ mod tests {
         std::fs::write(dir.join(".editorconfig"), "root = true\n[*.rs]\nindent_size = 4\n").unwrap();
         assert_eq!(tidy_for(&dir.join("main.rs")), (None, None));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sizes_past_what_settings_allow_are_held_to_sixteen() {
+        let (mut style, mut size, mut width) = (None, None, None);
+        apply("[*]\nindent_style = space\nindent_size = 18446744073709551615\ntab_width = 4000000000\n", "a.rs", &mut style, &mut size, &mut width);
+        assert_eq!(resolve(style, size, width).size, Some(16));
+        assert_eq!(width, Some(16));
     }
 }

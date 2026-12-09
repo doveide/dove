@@ -17,6 +17,7 @@ use crate::pages::flows::data::{DEFAULT_TEAM, DEFAULT_TEAM_SUMMARY, FlowRef};
 
 use super::*;
 use crate::theme::with_alpha;
+use gpui_kit::component::input::{Rope, RopeExt as _};
 
 /// The first characters that narrow the list, shown as a chip in the box.
 pub(super) const PREFIXES: [char; 5] = ['?', '>', '@', ':', '#'];
@@ -437,9 +438,29 @@ impl Palette {
         }
     }
 
+    /// `path`'s text as it is now: its open editor's, unsaved edits too,
+    /// else the file on disk, read once while the palette is open.
+    fn line_text(&self, path: &Path, cx: &App) -> Rope {
+        if let Some(deps) = cx.try_global::<crate::panes::PaneDeps>()
+            && let Some(workspace) = deps.workspace.upgrade()
+            && let Some(panel) = workspace.read(cx).file_panels_under(path, cx).into_iter().find(|panel| dove_os::paths::same_path(panel.read(cx).path(), path))
+        {
+            return panel.read(cx).editor().read(cx).text().clone();
+        }
+        let mut disk = self.line_disk.borrow_mut();
+        if let Some((at, text)) = disk.as_ref()
+            && at == path
+        {
+            return text.clone();
+        }
+        let text = Rope::from(std::fs::read_to_string(path).unwrap_or_default().as_str());
+        *disk = Some((path.to_path_buf(), text.clone()));
+        text
+    }
+
     /// `:`: the line to go to, shown with the lines around it, and how to
     /// name another file or a column.
-    pub(super) fn line_list(&self, text: &str) -> Vec<Entry> {
+    pub(super) fn line_list(&self, text: &str, cx: &App) -> Vec<Entry> {
         let Some(target) = parse_line(text) else {
             return vec![Entry::Section("Type a line number".into()), Entry::LineTip];
         };
@@ -447,13 +468,15 @@ impl Palette {
             return vec![Entry::Section("Open a file first, or name one".into()), Entry::LineTip];
         };
         let name = relative.rsplit('/').next().unwrap_or(&relative).to_string();
-        let lines: Vec<String> = std::fs::read_to_string(&path).map(|text| text.lines().map(str::to_string).collect()).unwrap_or_default();
-        let line = target.line.min(lines.len().max(1) as u32);
+        let text = self.line_text(&path, cx);
+        let count = line_count(&text);
+        let line = target.line.min(count.max(1) as u32);
         let at = line as usize;
-        let shown: Vec<(u32, String)> =
-            (at.saturating_sub(1).max(1)..=(at + 1).min(lines.len())).map(|n| (n as u32, lines[n - 1].clone())).collect();
+        let shown: Vec<(u32, String)> = (at.saturating_sub(1).max(1)..=(at + 1).min(count))
+            .map(|n| (n as u32, text.slice_line(n - 1).to_string().trim_end_matches('\r').to_owned()))
+            .collect();
         let mut row = Row::new(Glyph::Icon(IconName::ArrowRight, 13., Ink::Accent), format!("Go to line {line} in {name}"), Run::Line(path.clone(), line, target.col.unwrap_or(1)));
-        row.detail = Some(format!("of {}", lines.len()).into());
+        row.detail = Some(format!("of {count}").into());
         vec![Entry::Row(row), Entry::Preview(shown, line, crate::panes::language_for(&path)), Entry::LineTip]
     }
 
@@ -995,6 +1018,13 @@ impl Palette {
     }
 }
 
+/// How many lines `text` has, as an editor numbers them: a final line
+/// break starts no line of its own.
+fn line_count(text: &Rope) -> usize {
+    let lines = text.lines_len();
+    if text.len() > 0 && text.char_at(text.len() - 1) == Some('\n') { lines - 1 } else { lines }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1076,5 +1106,12 @@ mod tests {
         assert_eq!(names, [("refresh_all", "function", 3, 12), ("RefreshQueue", "struct", 5, 8)]);
         assert!(declaration_matcher("  ").is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn go_to_line_counts_the_lines_an_editor_shows() {
+        assert_eq!(line_count(&Rope::from("a\nb\n")), 2);
+        assert_eq!(line_count(&Rope::from("a\nb")), 2);
+        assert_eq!(line_count(&Rope::from("")), 1);
     }
 }
