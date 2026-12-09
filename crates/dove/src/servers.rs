@@ -32,11 +32,12 @@ pub const WIDTH: f32 = 400.;
 /// a shell starts its server a moment after the service starts.
 const REFRESH: Duration = Duration::from_secs(15);
 
-/// "1 server still running · localhost:8731", for a task whose agents
-/// left `count` servers running at `addresses` (those known).
-pub fn still_running(count: usize, addresses: &[SharedString]) -> String {
+/// "1 server still running" and "· localhost:8731", for a task whose
+/// agents left `count` servers running at `addresses` (those known): the
+/// card cuts the first short, never the addresses.
+pub fn still_running(count: usize, addresses: &[SharedString]) -> (String, Option<String>) {
     let servers = if count == 1 { "1 server".to_owned() } else { format!("{count} servers") };
-    if addresses.is_empty() { format!("{servers} still running") } else { format!("{servers} still running · {}", addresses.join(", ")) }
+    (format!("{servers} still running"), (!addresses.is_empty()).then(|| format!("· {}", addresses.join(", "))))
 }
 
 /// "2 servers running", for the status bar.
@@ -88,21 +89,36 @@ pub fn card_line(session: &Entity<crate::agents::AgentSession>, cx: &App) -> Opt
     let addresses: Vec<SharedString> = processes.iter().filter_map(|(_, address)| address.clone()).collect();
     let keys: Vec<u64> = processes.iter().map(|(key, _)| *key).collect();
     let t = tokens(cx);
+    let (label, at) = still_running(keys.len(), &addresses);
     Some(
         div()
             .flex()
             .items_center()
             .gap(px(8.))
             .child(crate::kit::dot(t.green))
-            .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.text_secondary).child(still_running(keys.len(), &addresses)))
+            // A narrow card cuts "1 server still running", not the address
+            // to open, nor Stop.
             .child(
-                Btn::new(SharedString::from(format!("task-servers-stop-{}", task.entity.as_u64())), "Stop")
-                    .small()
-                    // Not a press on the card it is on (a done card opens its task).
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        stop(&background, &keys, cx);
-                    }),
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(4.))
+                    .text_size(px(12.))
+                    .text_color(t.text_secondary)
+                    .child(div().min_w_0().truncate().child(label))
+                    .children(at.map(|at| div().flex_none().whitespace_nowrap().child(at))),
+            )
+            .child(
+                div().flex_none().child(
+                    Btn::new(SharedString::from(format!("task-servers-stop-{}", task.entity.as_u64())), "Stop")
+                        .small()
+                        // Not a press on the card it is on (a done card opens its task).
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            stop(&background, &keys, cx);
+                        }),
+                ),
             )
             .into_any_element(),
     )
@@ -393,9 +409,10 @@ mod tests {
 
     #[test]
     fn the_lines_say_how_many_and_where() {
-        assert_eq!(still_running(1, &["localhost:8731".into()]), "1 server still running · localhost:8731");
-        assert_eq!(still_running(2, &["localhost:8731".into(), "localhost:5173".into()]), "2 servers still running · localhost:8731, localhost:5173");
-        assert_eq!(still_running(1, &[]), "1 server still running");
+        let at = |text: &str| Some(text.to_owned());
+        assert_eq!(still_running(1, &["localhost:8731".into()]), ("1 server still running".into(), at("· localhost:8731")));
+        assert_eq!(still_running(2, &["localhost:8731".into(), "localhost:5173".into()]), ("2 servers still running".into(), at("· localhost:8731, localhost:5173")));
+        assert_eq!(still_running(1, &[]), ("1 server still running".into(), None));
         assert_eq!(running(1), "1 server running");
         assert_eq!(running(3), "3 servers running");
         assert_eq!(title("viz", Some(8731)), "viz · localhost:8731");
