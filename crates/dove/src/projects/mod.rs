@@ -204,6 +204,11 @@ pub fn is_shown(workspace: EntityId, cx: &App) -> bool {
     !known
 }
 
+/// The project window `workspace` is open in, shown or not.
+pub fn window_of(workspace: EntityId, cx: &App) -> Option<AnyWindowHandle> {
+    cx.try_global::<Shells>()?.0.iter().find_map(|(handle, shell)| shell.upgrade()?.read(cx).index_of(workspace).map(|_| *handle))
+}
+
 /// The folders of every window's open projects (Flock flow triggers run for
 /// these only).
 pub fn open_roots(cx: &App) -> Vec<PathBuf> {

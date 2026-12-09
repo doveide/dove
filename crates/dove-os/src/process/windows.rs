@@ -328,6 +328,11 @@ pub(super) fn handles(pid: u32) -> Option<u32> {
     }
 }
 
+/// A console has no foreground process group to read.
+pub(super) fn foreground(_pid: u32) -> Option<super::Foreground> {
+    None
+}
+
 pub(super) fn listening_pid(port: u16) -> Option<u32> {
     // All protocols: `-p TCP` would leave out listeners on IPv6 only.
     super::netstat_listener(&quiet_output("netstat", &["-ano"]).ok()?, port)

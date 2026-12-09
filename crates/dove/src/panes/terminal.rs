@@ -162,9 +162,8 @@ pub struct TerminalPanel {
     /// A daemon block's program and when it started (Unix ms), to find its
     /// shell's process.
     block: Option<(String, u64)>,
-    /// An agent's terminal whose run ended closes once this is set
-    /// (Settings › Terminal › Keep them after the task is done).
-    close_due: bool,
+    /// Closes an agent's terminal whose run ended (Settings › Terminal ›
+    /// Keep them after the task is done).
     _closing: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -310,7 +309,6 @@ impl TerminalPanel {
             shell: None,
             _ticker: None,
             block: None,
-            close_due: false,
             _closing: None,
             _subscriptions: Vec::new(),
         };
@@ -711,14 +709,16 @@ impl TerminalPanel {
     }
 
     /// An agent's run ended: its terminal closes after the time Settings ›
-    /// Terminal keeps them (never, for "Until I close them").
+    /// Terminal keeps them (never, for "Until I close them"), shown or not.
     fn close_later(&mut self, cx: &mut Context<Self>) {
         let Some(keep) = prefs::keep_agents() else { return };
-        self._closing = Some(cx.spawn(async move |this, cx| {
+        let workspace = self.deps.workspace.clone();
+        let id = gpui_kit::component::dock::PanelId::from(cx.entity_id());
+        self._closing = Some(cx.spawn(async move |_, cx| {
             cx.background_executor().timer(keep).await;
-            let _ = this.update(cx, |this, cx| {
-                this.close_due = true;
-                cx.notify();
+            cx.update(|cx| {
+                let Some(window) = crate::projects::window_of(workspace.entity_id(), cx) else { return };
+                let _ = window.update(cx, |_, window, cx| workspace.update(cx, |workspace, cx| workspace.close_panel(id, window, cx)));
             });
         }));
     }
@@ -740,12 +740,13 @@ impl TerminalPanel {
         }
         // A command the shell started, else a built-in keeping the shell
         // from its prompt (nothing to name then).
-        let command = match self.shell_process(cx).as_ref().and_then(prefs::running_command) {
-            Some(command) => command.trim_end_matches(".exe").to_string(),
-            None if self.terminal().is_some_and(|view| !prefs::at_prompt(&view.read(cx).cursor_line())) => {
+        let busy = self.shell_process(cx).as_ref().map_or(prefs::Busy::Unknown, prefs::running_command);
+        let command = match busy {
+            prefs::Busy::Command(command) => command.trim_end_matches(".exe").to_string(),
+            prefs::Busy::Unknown if self.terminal().is_some_and(|view| !prefs::at_prompt(&view.read(cx).cursor_line())) => {
                 "A command".to_string()
             }
-            None => return true,
+            prefs::Busy::Idle | prefs::Busy::Unknown => return true,
         };
         let answer = Confirm::new("Close this terminal?")
             .detail(format!("{command} is still running in it. Closing the terminal stops it."))
@@ -1395,9 +1396,6 @@ impl Panel for TerminalPanel {
 impl Render for TerminalPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
-        if std::mem::take(&mut self.close_due) {
-            self.close(window, cx);
-        }
         let entity = cx.entity();
         match &self.view {
             Ok(view) => {
