@@ -1318,7 +1318,11 @@ impl FileTree {
     /// and close their file panes.
     fn delete(&mut self, paths: Vec<(PathBuf, bool)>, window: &mut Window, cx: &mut Context<Self>) {
         let root = self.root(cx);
-        let paths: Vec<(PathBuf, bool)> = paths.into_iter().filter(|(path, _)| *path != root).collect();
+        let all: Vec<PathBuf> = paths.iter().map(|(path, _)| path.clone()).collect();
+        let paths: Vec<(PathBuf, bool)> = paths
+            .into_iter()
+            .filter(|(path, _)| *path != root && !ops::inside_another(path, all.iter().map(PathBuf::as_path)))
+            .collect();
         if self.read_only(cx) || paths.is_empty() {
             return;
         }
