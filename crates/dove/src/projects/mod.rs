@@ -172,15 +172,18 @@ pub fn project_windows(cx: &App) -> Vec<AnyWindowHandle> {
 /// The project window where `path` (a folder, or a file in it) is open.
 fn window_holding(path: &Path, cx: &App) -> Option<AnyWindowHandle> {
     // The folder `ProjectShell::open` would open.
-    let root = if crate::remote::is_remote(path) {
-        path.to_path_buf()
-    } else {
-        workspace::dunce_canonical(if path.is_file() { path.parent().unwrap_or(path) } else { path })
-    };
+    let root = project_root(if path.is_file() { path.parent().unwrap_or(path) } else { path });
     cx.try_global::<Shells>()?
         .0
         .iter()
         .find_map(|(handle, shell)| shell.upgrade()?.read(cx).set.position(&root).map(|_| *handle))
+}
+
+/// How a project at `path` is opened, kept and compared: the folder itself,
+/// not a symlink to it (`/tmp/x` and `/private/tmp/x` are one project); a
+/// remote folder as it is spelled.
+fn project_root(path: &Path) -> PathBuf {
+    if crate::remote::is_remote(path) { path.to_path_buf() } else { workspace::dunce_canonical(path) }
 }
 
 /// Whether `workspace` is the one its window shows (not a background
@@ -390,7 +393,7 @@ pub fn launch_set(settings: &mut Settings, explicit: Option<PathBuf>, fallback: 
         return OpenSet::empty();
     }
     let now = status::now_secs();
-    let last = settings.last_folder.clone();
+    let last = settings.last_folder.as_deref().map(project_root);
     model::migrate(&mut settings.projects, last.as_deref(), now, || {
         let aliases = dove_remote::ssh_config::SshConfig::load_default().aliases();
         model::seed_from_layouts(
@@ -399,6 +402,9 @@ pub fn launch_set(settings: &mut Settings, explicit: Option<PathBuf>, fallback: 
             |root| reachable(root, &aliases),
         )
     });
+    // Settings may name a folder through a symlink (written by hand, seeded
+    // from a layout, kept by an older dove).
+    model::canonicalize(&mut settings.projects, project_root);
     let set = OpenSet::restore(&on_open(&settings.projects, last.as_deref()), last.as_deref(), explicit, fallback, |root| {
         root.is_dir() || crate::remote::is_remote(root)
     });
@@ -527,7 +533,8 @@ pub struct ProjectShell {
 impl ProjectShell {
     fn new(set: OpenSet, persist: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let weak = cx.weak_entity();
-        let stored = Settings::load().projects;
+        let mut stored = Settings::load().projects;
+        model::canonicalize(&mut stored, project_root);
         // The shown project first, so the panes it restores find their
         // `PaneDeps`; the others are built behind it.
         let shown_ix = set.active();
@@ -1219,6 +1226,7 @@ impl ProjectShell {
     /// Open `root` in a window of its own (taking it out of this one when
     /// it is open here).
     pub fn open_in_new_window(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let root = project_root(&root);
         // Open in a window already: that window comes up instead.
         if let Some(elsewhere) = self.open_elsewhere(&root, window, cx) {
             self.switch_to(root, elsewhere, cx);
@@ -2102,5 +2110,24 @@ mod close_tests {
         cx.run_until_parked();
         assert!(cx.update(|cx| *asked.read(cx)), "the window the quit came from was asked");
         assert!(!quit.get(), "its open question holds the quit");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod root_tests {
+    use super::project_root;
+
+    #[test]
+    fn a_folder_reached_through_a_symlink_opens_as_the_folder() {
+        let dir = std::env::temp_dir().join(format!("dove-project-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let root = project_root(&real);
+        assert_eq!(project_root(&link), root, "the symlink is the folder it leads to");
+        assert!(!root.is_symlink());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
