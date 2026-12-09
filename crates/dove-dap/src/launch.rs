@@ -49,6 +49,9 @@ pub struct LaunchConfig {
     pub extra: Map<String, Value>,
     /// Derived from a build target: dove builds it first.
     pub build_first: bool,
+    /// The adapter is `lldb-vscode` (LLVM 17 and older), whose commands
+    /// can't start with `?` ([`LaunchConfig::adapter`] `LldbDap`).
+    pub lldb_vscode: bool,
 }
 
 impl LaunchConfig {
@@ -67,6 +70,7 @@ impl LaunchConfig {
             description: String::new(),
             extra: Map::new(),
             build_first: false,
+            lldb_vscode: false,
         }
     }
 
@@ -147,7 +151,8 @@ impl LaunchConfig {
             // Frames whose source is not on this computer (a runtime built
             // elsewhere) come as their disassembly too, not as a path to a
             // file that isn't there; the launch.json's own commands follow.
-            let mut commands = vec![json!(LLDB_DISASSEMBLY_SETTING)];
+            let setting = if self.lldb_vscode { &LLDB_DISASSEMBLY_SETTING[1..] } else { LLDB_DISASSEMBLY_SETTING };
+            let mut commands = vec![json!(setting)];
             match map.remove("initCommands") {
                 Some(Value::Array(own)) => commands.extend(own),
                 Some(own) => commands.push(own),
@@ -162,8 +167,14 @@ impl LaunchConfig {
 /// lldb shows the disassembly of a frame whose source file is missing, as
 /// of one without debug information (its default, `no-debuginfo`, opens a
 /// path that isn't there). The `?` keeps lldb-dap from echoing it into the
-/// debug console unless it fails.
+/// debug console unless it fails; `lldb-vscode`, before LLVM 18, has no `?`.
 const LLDB_DISASSEMBLY_SETTING: &str = "?settings set stop-disassembly-display no-source";
+
+/// Whether the adapter at `program` is `lldb-vscode` (`lldb-vscode-15`,
+/// `lldb-vscode.exe`): LLVM renamed it `lldb-dap` in version 18.
+pub fn is_lldb_vscode(program: &Path) -> bool {
+    program.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("lldb-vscode"))
+}
 
 /// Debug the target `selection` picks in `project`: a go package under
 /// Delve, else the executable cargo or CMake builds, under the preferred
@@ -1205,5 +1216,14 @@ mod tests {
         let empty = "{\n    \"note\": \"\\\"configurations\\\": [\",\n    // \"configurations\": [\n    \"configurations\": []\n}\n";
         assert_eq!(names(&add_entry(empty, &entry("one")).unwrap().0), ["one"]);
         assert_eq!(add_entry("{}", &entry("one")), None);
+    }
+
+    #[test]
+    fn lldb_vscode_gets_its_commands_without_the_question_mark() {
+        let mut old = config(AdapterId::LldbDap, RequestKind::Launch);
+        old.lldb_vscode = true;
+        assert_eq!(old.arguments()["initCommands"], json!(["settings set stop-disassembly-display no-source"]));
+        assert!(is_lldb_vscode(Path::new("/usr/bin/lldb-vscode-15")));
+        assert!(!is_lldb_vscode(Path::new("/usr/bin/lldb-dap")));
     }
 }
