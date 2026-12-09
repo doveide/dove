@@ -407,6 +407,17 @@ struct WindowSets(Vec<(EntityId, bool, model::WindowProjects)>);
 
 impl Global for WindowSets {}
 
+/// What a save keeps of the windows in `sets` (by any key, each with
+/// whether it is the main window): every other window with a project open.
+fn windows_to_keep<K>(sets: &[(K, bool, model::WindowProjects)]) -> Vec<model::WindowProjects> {
+    sets.iter().filter(|(_, main, window)| !main && !window.open.is_empty()).map(|(.., window)| window.clone()).collect()
+}
+
+/// Window `id` closed: it is in no later save.
+fn forget_window<K: PartialEq>(sets: &mut Vec<(K, bool, model::WindowProjects)>, id: &K) {
+    sets.retain(|(known, ..)| known != id);
+}
+
 /// The other windows open at the last quit, each opened again on its
 /// projects, `window_size` each (the main window's projects come back with
 /// it). A project gone, or open in a window already, isn't opened again; a
@@ -660,7 +671,7 @@ impl ProjectShell {
                 }
                 // A window closed is no window of the next save.
                 if cx.has_global::<WindowSets>() {
-                    cx.global_mut::<WindowSets>().0.retain(|(shell, ..)| *shell != id);
+                    forget_window(&mut cx.global_mut::<WindowSets>().0, &id);
                 }
             }),
             cx.subscribe_in(&start, window, |this, _, event: &StartEvent, window, cx| this.start_event(event, window, cx)),
@@ -738,7 +749,17 @@ impl ProjectShell {
         this.save(cx);
         // The window's ×, Alt+F4, the taskbar: agents at work ask first.
         let shell = this.weak.clone();
-        window.on_window_should_close(cx, move |window, cx| shell.update(cx, |this, cx| this.may_close(window, cx)).unwrap_or(true));
+        window.on_window_should_close(cx, move |window, cx| {
+            shell
+                .update(cx, |this, cx| {
+                    let close = this.may_close(window, cx);
+                    if close {
+                        this.closing_window(cx);
+                    }
+                    close
+                })
+                .unwrap_or(true)
+        });
         this
     }
 
@@ -860,8 +881,7 @@ impl ProjectShell {
             Some(kept) => *kept = (me, self.persist, self.set.window()),
             None => windows.0.push((me, self.persist, self.set.window())),
         }
-        stored.projects.windows =
-            windows.0.iter().filter(|(_, persist, window)| !persist && !window.open.is_empty()).map(|(.., window)| window.clone()).collect();
+        stored.projects.windows = windows_to_keep(&windows.0);
         stored.projects.pinned = self.pinned.clone();
         // Its open projects are open until now: left open at a quit, the
         // next launch's picker reads "closed" from then.
@@ -871,6 +891,25 @@ impl ProjectShell {
         stored.projects.view = self.view;
         if let Err(err) = stored.save() {
             log::warn!("could not save settings: {err:#}");
+        }
+    }
+
+    /// The window closes (dove goes on): keep the other windows as they are
+    /// now, so the next launch doesn't open this one again, even when dove
+    /// then quits with no window open and saves nothing more (macOS).
+    fn closing_window(&self, cx: &mut App) {
+        let windows = cx.default_global::<WindowSets>();
+        forget_window(&mut windows.0, &self.weak.entity_id());
+        let kept = windows_to_keep(&windows.0);
+        if cx.has_global::<Isolated>() {
+            return;
+        }
+        let mut stored = Settings::load();
+        if stored.projects.windows != kept {
+            stored.projects.windows = kept;
+            if let Err(err) = stored.save() {
+                log::warn!("could not save settings: {err:#}");
+            }
         }
     }
 
@@ -1199,6 +1238,7 @@ impl ProjectShell {
                     Then::Window => {
                         if this.may_close_with(true, false, window, cx) {
                             this.close_answered = true;
+                            this.closing_window(cx);
                             window.remove_window();
                         }
                     }
@@ -1252,6 +1292,7 @@ impl ProjectShell {
                     Closing::Quit => quit_answered(cx.entity_id(), cx),
                     Closing::Window => {
                         this.close_answered = true;
+                        this.closing_window(cx);
                         window.remove_window();
                     }
                 }
@@ -2233,6 +2274,7 @@ impl Render for ProjectShell {
             .on_action(cx.listener(|this, _: &ShowFirstRun, window, cx| this.show_first_run(window, cx)))
             .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
                 if this.may_close(window, cx) {
+                    this.closing_window(cx);
                     window.remove_window();
                 }
             }))
@@ -2249,6 +2291,7 @@ impl Render for ProjectShell {
             // macOS, as in other Mac apps.
             .on_action(cx.listener(|this, _: &ClosePanel, window, cx| {
                 if cfg!(target_os = "macos") && !this.shown_workspace().read(cx).has_panes(cx) && this.may_close(window, cx) {
+                    this.closing_window(cx);
                     window.remove_window();
                 }
             }))
@@ -2410,7 +2453,21 @@ mod close_tests {
 
 #[cfg(all(test, unix))]
 mod root_tests {
-    use super::project_root;
+    use super::{forget_window, model::WindowProjects, project_root, windows_to_keep};
+
+    /// A window closed before a quit with no window left open (macOS) is
+    /// left out of what the next launch opens again; the main window's
+    /// projects and an empty window are never among them.
+    #[test]
+    fn a_window_closed_before_the_quit_doesnt_come_back() {
+        let window = |root: &str| WindowProjects { open: vec![root.into()], active: Some(root.into()) };
+        let mut sets = vec![(1, true, window("/main")), (2, false, window("/a")), (3, false, window("/b")), (4, false, WindowProjects::default())];
+        assert_eq!(windows_to_keep(&sets), [window("/a"), window("/b")]);
+        forget_window(&mut sets, &2);
+        assert_eq!(windows_to_keep(&sets), [window("/b")]);
+        forget_window(&mut sets, &3);
+        assert!(windows_to_keep(&sets).is_empty(), "the last other window closed: none comes back");
+    }
 
     #[test]
     fn a_folder_reached_through_a_symlink_opens_as_the_folder() {
