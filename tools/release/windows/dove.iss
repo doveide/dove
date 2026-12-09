@@ -182,6 +182,28 @@ begin
     SetOnPath(WizardIsTaskSelected('addtopath'));
 end;
 
+{ What dove registers for the user who runs it: Help > Install "dove" Command puts its folder
+  on the user's own PATH, and its notifications register their name and icon. The uninstaller
+  takes both away for the user it runs as. }
+procedure RemoveUserRegistrations;
+var
+  Path, Changed: String;
+begin
+  if RegQueryStringValue(HKCU, 'Environment', 'Path', Path) then
+  begin
+    Changed := WithoutEntry(Path, ExpandConstant('{app}'));
+    if Changed <> Path then
+    begin
+      if Changed = '' then
+        RegDeleteValue(HKCU, 'Environment', 'Path')
+      else
+        { Keeps the value's type: a Path with %variables% stays one. }
+        RegWriteStringValue(HKCU, 'Environment', 'Path', Changed);
+    end;
+  end;
+  RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\AppUserModelId\Dove.Editor');
+end;
+
 { Setup closes a running dove through CloseApplications; the uninstaller has no such
   setting, so it asks the Restart Manager itself. A dove.exe still open could not be
   deleted, and the uninstall would leave it behind. }
@@ -327,6 +349,9 @@ begin
       if not CloseRunning(ExpandConstant('{app}\dove.exe')) then
         Abort;
     usUninstall:
-      SetOnPath(False);
+      begin
+        SetOnPath(False);
+        RemoveUserRegistrations;
+      end;
   end;
 end;

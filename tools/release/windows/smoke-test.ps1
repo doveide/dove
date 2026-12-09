@@ -535,6 +535,11 @@ try {
     Assert ((Test-Path $installed) -and @(Get-UninstallEntries).Count -eq 1 -and @(Get-PathEntries (Get-MachinePath).Value).Count -eq 1) 'and removes nothing'
 
     Write-Host "`n== uninstall, dove running"
+    if ($env:GITHUB_ACTIONS) {
+        # Only on a runner: as Help > Install "dove" Command does, the folder on the user's own PATH.
+        $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+        [Environment]::SetEnvironmentVariable('Path', $(if ($userPath) { "$userPath;$installDir" } else { $installDir }), 'User')
+    }
     $dove = Start-Dove $installed
     $log = Join-Path $scratch 'uninstall.log'
     Invoke-Installer $uninstaller $silent $log
@@ -550,6 +555,8 @@ try {
     Assert (@(Get-UninstallEntries).Count -eq 0) 'no entry in Installed apps'
     $after = Get-MachinePath
     Assert (($after.Value -ceq $before.Value) -and ($after.Kind -eq $before.Kind)) 'PATH is what it was before the install'
+    Assert (@(Get-PathEntries ([Environment]::GetEnvironmentVariable('Path', 'User'))).Count -eq 0) 'the user''s own PATH has no entry for dove'
+    Assert (-not (Test-Path 'HKCU:\Software\Classes\AppUserModelId\Dove.Editor')) 'the name and icon of dove''s notifications are no longer registered'
     Write-Host "`nAll checks passed for dove $version."
 } finally {
     Stop-TestDoves

@@ -1,38 +1,41 @@
-//! Check for updates: asks dove's repository which releases are tagged
-//! (through git, which dove needs anyway) and says whether a newer one than
-//! this build is out. It only checks, it installs nothing. The last
-//! check's result is remembered ([`Updates`]) for the gear popover's row
-//! ("0.1.4 · up to date") and Settings › About.
+//! Check for updates: asks GitHub for dove's latest published release (a
+//! tag pushed before its release is out doesn't count) and says whether
+//! it is newer than this build. It only checks, it installs nothing. The
+//! last check's result is remembered ([`Updates`]) for the gear popover's
+//! row ("0.1.4 · up to date") and Settings › About.
 
 use std::time::SystemTime;
 
 use gpui_kit::*;
 
-use crate::panes::flow::run::output;
+use crate::pages::flows::add::{fetch_text, github_api};
 
-/// Where dove's releases are tagged and published.
-const REPOSITORY: &str = "https://github.com/doveide/dove.git";
+/// Where dove's releases are published, on GitHub.
+const REPOSITORY: &str = "doveide/dove";
 pub const RELEASES: &str = "https://github.com/doveide/dove/releases";
 
 /// This build's version ("0.1.4").
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// A version as three numbers, from "v0.1.4" or "0.1.4"; pre-releases
-/// ("0.2.0-rc1") are not offered.
-fn parse(tag: &str) -> Option<(u64, u64, u64)> {
-    let mut parts = tag.trim().trim_start_matches('v').split('.');
+/// A version as three numbers and whether it is a release, from "v0.1.4"
+/// or "0.1.4": a pre-release ("0.2.0-beta.1") comes before the release of
+/// its numbers.
+fn parse(tag: &str) -> Option<((u64, u64, u64), bool)> {
+    let tag = tag.trim().trim_start_matches('v');
+    let (numbers, release) = match tag.split_once('-') {
+        Some((numbers, _)) => (numbers, false),
+        None => (tag.split('+').next()?, true),
+    };
+    let mut parts = numbers.split('.');
     let numbers = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
-    parts.next().is_none().then_some(numbers)
+    parts.next().is_none().then_some((numbers, release))
 }
 
-/// The newest release tag in `git ls-remote --tags` output.
-fn latest(ls_remote: &str) -> Option<(u64, u64, u64)> {
-    ls_remote
-        .lines()
-        .filter_map(|line| line.split_whitespace().nth(1))
-        .filter_map(|reference| reference.strip_prefix("refs/tags/"))
-        .filter_map(parse)
-        .max()
+/// The version of the release in GitHub's `releases/latest` answer.
+fn latest(release: &str) -> Option<String> {
+    let release: serde_json::Value = serde_json::from_str(release).ok()?;
+    let tag = release.get("tag_name")?.as_str()?;
+    Some(tag.trim().trim_start_matches('v').to_owned())
 }
 
 /// What the last check found.
@@ -61,11 +64,12 @@ pub fn state(cx: &App) -> UpdateState {
     cx.try_global::<Updates>().map(|updates| updates.state.clone()).unwrap_or_default()
 }
 
-/// What `git ls-remote` output says, against this build's `current`.
-fn found(current: &str, ls_remote: &str, checked: SystemTime) -> UpdateState {
-    match (parse(current), latest(ls_remote)) {
-        (Some(current), Some(newest)) if newest > current => {
-            UpdateState::Newer { version: format!("{}.{}.{}", newest.0, newest.1, newest.2), checked }
+/// What GitHub's latest release says, against this build's `current`.
+fn found(current: &str, release: &str, checked: SystemTime) -> UpdateState {
+    let newest = latest(release);
+    match (parse(current), newest.as_deref().and_then(parse)) {
+        (Some(current), Some(newest_version)) if newest_version > current => {
+            UpdateState::Newer { version: newest.unwrap_or_default(), checked }
         }
         (Some(_), Some(_)) => UpdateState::UpToDate { checked },
         _ => UpdateState::Failed("Couldn't read dove's releases".to_string()),
@@ -84,7 +88,9 @@ pub fn check_now(cx: &mut App) {
         return;
     }
     remember(UpdateState::Checking, cx);
-    let work = cx.background_executor().spawn(async move { output("git", &["ls-remote", "--tags", "--refs", REPOSITORY], None) });
+    let url = format!("{}/repos/{REPOSITORY}/releases/latest", github_api());
+    // Gives up after `fetch_text`'s timeout, so "checking…" always ends.
+    let work = cx.background_executor().spawn(async move { fetch_text(&url) });
     cx.spawn(async move |cx| {
         let state = match work.await {
             Ok(out) => found(VERSION, &out, SystemTime::now()),
@@ -117,21 +123,32 @@ mod tests {
     // Not gpui's `test` (the glob brings it): the standard one.
     use std::prelude::rust_2024::test;
 
-    const OUT: &str = "aaa\trefs/tags/v0.1.0\nbbb\trefs/tags/v0.1.10\nccc\trefs/tags/v0.1.4\nddd\trefs/tags/v0.2.0-rc1\n";
+    const RELEASE: &str = r#"{"tag_name":"v0.1.10","name":"dove 0.1.10","draft":false,"prerelease":false}"#;
 
     #[test]
     fn the_newest_release_is_compared_by_number_not_text() {
-        assert_eq!(latest(OUT), Some((0, 1, 10)));
+        assert_eq!(latest(RELEASE).as_deref(), Some("0.1.10"));
         assert_eq!(latest(""), None);
+        assert!(parse("0.1.10") > parse("0.1.4"));
     }
 
     #[test]
     fn the_remembered_check_says_what_it_found() {
         let now = SystemTime::now();
-        assert_eq!(found("0.1.4", OUT, now), UpdateState::Newer { version: "0.1.10".to_string(), checked: now });
-        assert_eq!(found("0.1.10", OUT, now), UpdateState::UpToDate { checked: now });
+        assert_eq!(found("0.1.4", RELEASE, now), UpdateState::Newer { version: "0.1.10".to_string(), checked: now });
+        assert_eq!(found("0.1.10", RELEASE, now), UpdateState::UpToDate { checked: now });
         assert!(matches!(found("0.1.4", "", now), UpdateState::Failed(_)));
         assert_eq!(summary_of(&UpdateState::UpToDate { checked: now }), format!("{VERSION} · up to date"));
         assert_eq!(summary_of(&UpdateState::Newer { version: "0.1.10".into(), checked: now }), "Dove 0.1.10 is out");
+    }
+
+    #[test]
+    fn a_pre_release_build_learns_of_its_release() {
+        let now = SystemTime::now();
+        let release = |tag: &str| format!(r#"{{"tag_name":"{tag}"}}"#);
+        assert_eq!(found("0.2.0-beta.1", &release("v0.2.0"), now), UpdateState::Newer { version: "0.2.0".to_string(), checked: now });
+        assert_eq!(found("0.2.0-beta.1", &release("v0.1.9"), now), UpdateState::UpToDate { checked: now });
+        assert_eq!(found("0.2.0", &release("v0.2.0"), now), UpdateState::UpToDate { checked: now });
+        assert_eq!(parse("0.2.0+abc"), Some(((0, 2, 0), true)));
     }
 }
