@@ -350,7 +350,9 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, at: At, cx: &mu
         .child(div().min_w_0().truncate().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title(&request)))
         .child(div().flex_1().min_w(px(6.)))
         .children(waited.map(|waited| div().flex_none().text_size(px(11.)).line_height(px(13.)).text_color(t.text_muted).child(waited)));
-    let shows_subject = !matches!(request.kind, RequestKind::Delete | RequestKind::Push) && !request.subject.is_empty();
+    // A delete lists its files and a push what it sends; one that came
+    // from a command line shows the line too, all it runs.
+    let shows_subject = !request.subject.is_empty() && !request.files.contains(&request.subject);
     let why = request.why.clone().map(|why| {
         div().w_full().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(format!("\u{201c}{why}\u{201d}"))
     });
@@ -622,7 +624,7 @@ fn always_button(session: &Entity<AgentSession>, approval: &Approval, shown: Sho
 }
 
 fn always_menu(session: &Entity<AgentSession>, approval: &Approval, request: &PermissionRequest, t: &Tokens, cx: &mut App) -> AnyElement {
-    let (scope, choices) = choices(session, request, cx);
+    let (scope, choices) = choices(session, approval, request, cx);
     let width = if request.kind == RequestKind::Internet { 300. } else { 320. };
     let item_hover = t.veil(0x17);
     let item = |id: SharedString, icon: IconName, icon_size: f32, label: String, detail: Option<String>| {

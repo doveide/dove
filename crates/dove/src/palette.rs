@@ -1168,7 +1168,8 @@ impl Palette {
                     detail: Some(task.title.clone()),
                     keys: None,
                     // A pause is no permission: its row opens the task.
-                    allow: (request.waits == tasks::Waits::Permission).then(|| (task.session.clone(), request.id.clone())),
+                    // Allow beside a command only when the row names all of it.
+                    allow: (request.waits == tasks::Waits::Permission && tasks::fits_a_line(request)).then(|| (task.session.clone(), request.id.clone())),
                     disabled: false,
                     run: Run::Task(task.session.clone()),
                     tag: None,
@@ -2224,12 +2225,14 @@ fn package_in(root: &Path, custom: Option<&dove_tests::CustomConfig>, file: &Pat
     Some((project.key(), package))
 }
 
-/// A request as its row says it: "Reviewer wants to run cargo test" (the
-/// command's program and subcommand; the task view shows all of it).
+/// A request as its row says it: "Reviewer wants to run cargo test -p x",
+/// or of a longer command its program and subcommand ("cargo test…"; the
+/// task view shows all of it, and the row offers no Allow).
 pub fn request_label(role: Role, request: &tasks::Request) -> String {
     let parts = tasks::request_parts(&request.title, request.detail.as_deref());
     let what = match (&parts.command, &parts.subject) {
-        (Some(command), _) => command.split_whitespace().take_while(|word| !word.starts_with('-')).take(2).collect::<Vec<_>>().join(" "),
+        (Some(command), _) if tasks::fits_a_line(request) => command.clone(),
+        (Some(command), _) => format!("{}…", command.split_whitespace().take_while(|word| !word.starts_with('-')).take(2).collect::<Vec<_>>().join(" ")),
         (None, Some(subject)) => subject.clone(),
         (None, None) => String::new(),
     };
@@ -2536,7 +2539,9 @@ mod tests {
             waits: tasks::Waits::Permission,
             offers: Vec::new(),
         };
-        assert_eq!(request_label(Role::Reviewer, &request("[Reviewer1] $ cargo test -p dove-git gutter::", None)), "Reviewer wants to run cargo test");
+        assert_eq!(request_label(Role::Reviewer, &request("[Reviewer1] $ cargo test -p dove-git gutter::", None)), "Reviewer wants to run cargo test -p dove-git gutter::");
+        assert_eq!(request_label(Role::Reviewer, &request("$ cargo test -p dove-git gutter:: --nocapture", None)), "Reviewer wants to run cargo test…");
+        assert_eq!(request_label(Role::Reviewer, &request("$ git status", Some("git status\nrm -rf target"))), "Reviewer wants to run git status…");
         assert_eq!(request_label(Role::Tester, &request("$ npm", None)), "Tester wants to run npm");
         assert_eq!(request_label(Role::Worker, &request("[Worker2] Delete crates/dove/src/settings_v1/mod.rs", None)), "Worker wants to delete crates/dove/src/settings_v1/mod.rs");
         assert_eq!(request_label(Role::Ai, &request("Which branch should I use?", None)), "AI asks: Which branch should I use?");

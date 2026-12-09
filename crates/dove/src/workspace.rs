@@ -3664,7 +3664,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &crate::actions::FindInFiles, window, cx| this.search_files_for("", window, cx)))
             .on_action(cx.listener(|this, _: &AllowRequest, _, cx| this.answer_request(tasks::Answer::Allow, cx)))
             .on_action(cx.listener(|this, _: &DenyRequest, _, cx| this.answer_request(tasks::Answer::Deny, cx)))
-            .on_action(cx.listener(|this, _: &AlwaysAllowRequest, _, cx| this.answer_request(tasks::Answer::AlwaysAllow, cx)))
+            .on_action(cx.listener(|this, _: &AlwaysAllowRequest, window, cx| this.always_allow_request(window, cx)))
             .on_action(cx.listener(|this, _: &ShowBranches, window, cx| {
                 let popups = this.shell_popups.clone();
                 window.defer(cx, move |window, cx| popups.update(cx, |popups, cx| popups.toggle(Popup::Branches, window, cx)));

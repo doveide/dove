@@ -273,9 +273,7 @@ impl TasksList {
                     .text_size(px(11.))
                     .line_height(px(15.))
                     .text_color(t.text)
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .child(SharedString::from(command))
+                    .child(SharedString::from(tasks::command_shown(&command)))
             }))
             .child(
                 h_flex()
@@ -323,7 +321,13 @@ impl TasksList {
                         let _ = list.update(cx, |list, cx| list.open(session.clone(), window, cx));
                     },
                     Does::Send(_) => {
-                        tasks::offers::send(&session, &request, &offer, cx);
+                        // Always allow opens its menu in the task, to pick
+                        // how far it goes.
+                        if offer.answer == Some(Answer::AlwaysAllow) && crate::approvals::open_always(&session, &request, cx) {
+                            let _ = list.update(cx, |list, cx| list.open(session.clone(), window, cx));
+                        } else {
+                            tasks::offers::send(&session, &request, &offer, cx);
+                        }
                     },
                 }
             }
@@ -402,9 +406,7 @@ impl TasksList {
                     .text_size(px(11.5))
                     .line_height(px(15.))
                     .text_color(t.text)
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .child(SharedString::from(command))
+                    .child(SharedString::from(tasks::command_shown(&command)))
             }))
             .child(answers)
             .into_any_element()

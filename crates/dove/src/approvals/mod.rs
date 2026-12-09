@@ -202,6 +202,20 @@ pub fn allow_for_task(session: &Entity<AgentSession>, approval: &Approval, cx: &
     respond(session, approval, dove_agent::approval::ALLOW_ALWAYS.to_owned(), cx);
 }
 
+/// Open Always allow's menu on the card of `session`'s request `approval`
+/// in the Agents panel, to pick how far it goes; false when it has no card
+/// (another runtime's request, answered with its own options).
+pub fn open_always(session: &Entity<AgentSession>, approval: &str, cx: &mut App) -> bool {
+    let Some(approval) = session.read(cx).approvals().find(|pending| &*pending.id == approval && has_card(pending)).cloned() else {
+        return false;
+    };
+    let ui = cx.default_global::<Ui>();
+    ui.menu = Some((key(session, &approval), false));
+    ui.why = None;
+    cx.refresh_windows();
+    true
+}
+
 /// Deny it, telling the agent why when there is a reason.
 pub fn deny(session: &Entity<AgentSession>, approval: &Approval, reason: Option<&str>, cx: &mut App) {
     let option = match reason.map(str::trim).filter(|reason| !reason.is_empty()) {
@@ -241,13 +255,17 @@ pub enum ChoiceAction {
     Task,
 }
 
-/// Always allow's menu for `request`: its header's scope ("in dove") and
-/// its choices, narrowest first.
-pub fn choices(session: &Entity<AgentSession>, request: &PermissionRequest, cx: &App) -> (Option<String>, Vec<Choice>) {
+/// Always allow's menu for `request` (`approval`'s card): its header's
+/// scope ("in dove") and its choices, narrowest first. For this task is
+/// there only when the runtime offers it, named by all it allows.
+pub fn choices(session: &Entity<AgentSession>, approval: &Approval, request: &PermissionRequest, cx: &App) -> (Option<String>, Vec<Choice>) {
     use gpui_kit::assets::IconName;
     let (root, name) = project(session, cx);
     let from = Some(crate::tasks::title(session.read(cx)).to_string());
-    let task = |label: &str| Choice { icon: IconName::ListChecks, label: label.to_owned(), detail: Some("until it's done".to_owned()), action: ChoiceAction::Task };
+    let offered = approval.options.iter().any(|option| option.kind == dove_agents::ApprovalKind::AllowAlways);
+    let task = || {
+        offered.then(|| Choice { icon: IconName::ListChecks, label: task_label(request).to_owned(), detail: Some("until it's done".to_owned()), action: ChoiceAction::Task })
+    };
     let user_file = dove_agents::native::agent_dir().map(|dir| rules::user_file(&dir));
     match request.kind {
         RequestKind::Run => {
@@ -267,12 +285,12 @@ pub fn choices(session: &Entity<AgentSession>, request: &PermissionRequest, cx: 
                     },
                 })
                 .collect();
-            out.push(task("Only for this task"));
+            out.extend(task());
             (Some(format!("in {name}")), out)
         },
         RequestKind::Internet => {
             let Some(host) = rules::host(request.subject.trim_start_matches("GET ").trim_start_matches("Open ")) else {
-                return (None, vec![task("Any website, for this task only")]);
+                return (None, task().into_iter().collect());
             };
             let mut out = vec![Choice {
                 icon: IconName::Globe,
@@ -288,7 +306,7 @@ pub fn choices(session: &Entity<AgentSession>, request: &PermissionRequest, cx: 
                     action: ChoiceAction::Rule { file, rule: Rule::new(Target::Site, Effect::Allow, vec![host], from), scope: "all projects".to_owned() },
                 });
             }
-            out.push(task("Any website, for this task only"));
+            out.extend(task());
             (None, out)
         },
         RequestKind::Edit | RequestKind::Delete => {
@@ -298,7 +316,7 @@ pub fn choices(session: &Entity<AgentSession>, request: &PermissionRequest, cx: 
                 (crate::ai::ids::ALLOW_DELETE, "Deleting files", IconName::Trash)
             };
             let noun = if request.kind == RequestKind::Edit { "Edits" } else { "Deletes" };
-            let out = vec![
+            let out: Vec<Choice> = [
                 Choice {
                     icon,
                     label: format!("{noun}, in {name}"),
@@ -306,11 +324,28 @@ pub fn choices(session: &Entity<AgentSession>, request: &PermissionRequest, cx: 
                     action: ChoiceAction::Policy { id, scope: Scope::Project(root), what: format!("{what} in {name}") },
                 },
                 Choice { icon, label: format!("{noun}, in all projects"), detail: None, action: ChoiceAction::Policy { id, scope: Scope::User, what: what.to_owned() } },
-                task("Only for this task"),
-            ];
+            ]
+            .into_iter()
+            .chain(task())
+            .collect();
             (None, out)
         },
-        _ => (None, vec![task("Only for this task")]),
+        _ => (None, task().into_iter().collect()),
+    }
+}
+
+/// What allowing `request`'s kind for the rest of the task lets run
+/// unasked, as the runtime grants it: every website, or every call of
+/// the tool that asked (a command's: any command).
+fn task_label(request: &PermissionRequest) -> &'static str {
+    match request.kind {
+        RequestKind::Internet => "Any website, for this task only",
+        RequestKind::Run | RequestKind::Install | RequestKind::Push => "Any command, for this task only",
+        // A delete names its files; one that names a command line is a command's.
+        RequestKind::Delete if !request.files.contains(&request.subject) => "Any command, for this task only",
+        RequestKind::Edit | RequestKind::EditOutside | RequestKind::Delete => "Any change to files, for this task only",
+        RequestKind::Computer => "Using your computer, for this task only",
+        _ => "This tool, for this task only",
     }
 }
 
@@ -414,5 +449,15 @@ mod tests {
         request.kind = RequestKind::Delete;
         request.files = vec!["a".into(), "b".into(), "c".into()];
         assert_eq!(title(&request), "Wants to delete 3 files");
+    }
+
+    #[test]
+    fn for_this_task_names_all_it_allows() {
+        let request = |kind, subject: &str, files: &[&str]| PermissionRequest { kind, subject: subject.into(), files: files.iter().map(|file| (*file).to_owned()).collect(), ..Default::default() };
+        assert_eq!(task_label(&request(RequestKind::Run, "cargo bench", &[])), "Any command, for this task only");
+        assert_eq!(task_label(&request(RequestKind::Delete, "rm old.txt", &["old.txt"])), "Any command, for this task only");
+        assert_eq!(task_label(&request(RequestKind::Delete, "old.txt", &["old.txt"])), "Any change to files, for this task only");
+        assert_eq!(task_label(&request(RequestKind::Internet, "GET https://docs.rs", &[])), "Any website, for this task only");
+        assert_eq!(task_label(&request(RequestKind::Mcp, "create issue", &[])), "This tool, for this task only");
     }
 }

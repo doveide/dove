@@ -290,18 +290,29 @@ pub fn mcp_status(server: &str) -> anyhow::Result<Option<McpStatus>> {
 }
 
 /// Allow the project's local server `server` (configured for `cwd`) to run
-/// from now on, and start it in running sessions.
-pub fn mcp_allow(cwd: &Path, server: &str) -> anyhow::Result<()> {
+/// `line`, the command line the user saw, from now on, and start it in
+/// running sessions. Fails when its command is no longer `line`.
+pub fn mcp_allow(cwd: &Path, server: &str, line: &str) -> anyhow::Result<()> {
     let runtime = runtime()?;
     let config = load_mcp_configs(cwd, &runtime.agent_dir)
         .into_iter()
         .find(|config| config.name == server)
         .with_context(|| format!("no MCP server named {server}"))?;
-    allow_project_server(cwd, &runtime.agent_dir, &config)?;
+    allow_project_server(cwd, &runtime.agent_dir, &config, line)?;
     for hub in runtime.hubs.lock().unwrap_or_else(PoisonError::into_inner).iter().filter_map(Weak::upgrade) {
-        hub.allow(server);
+        hub.allow(server, line);
     }
     Ok(())
+}
+
+/// The command line the project's local server `server` (configured for
+/// `cwd`) waits for your OK to run; `None` once it needs none.
+pub fn mcp_waiting(cwd: &Path, server: &str) -> anyhow::Result<Option<String>> {
+    let runtime = runtime()?;
+    Ok(load_mcp_configs(cwd, &runtime.agent_dir)
+        .into_iter()
+        .find(|config| config.name == server && config.needs_approval)
+        .and_then(|config| command_line(&config.transport)))
 }
 
 /// One configured MCP server's tools ([`mcp_tools`]).

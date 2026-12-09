@@ -5,8 +5,8 @@
 //!   terminal, the agents panel, the top bar); the area keyboard focus
 //!   lands in is ringed in the accent colour and named for a moment.
 //! - Ctrl / shows the keys for the area you are in (`crate::keys`), Ctrl
-//!   Shift N what needs you; Alt A, Alt D and Alt W answer the request in
-//!   view.
+//!   Shift N what needs you; Alt A and Alt D answer the request in view,
+//!   Alt W opens its Always allow menu.
 //! - Agents' progress is read out to Narrator or NVDA through a polite live
 //!   region, as much as Settings › Appearance › Read agents' progress asks.
 
@@ -300,9 +300,9 @@ impl Workspace {
         jump.update(cx, |jump, cx| jump.toggle(window, cx));
     }
 
-    /// Alt A, Alt D, Alt W in the agents panel (its key context): answer
-    /// the request of the task it shows (`approvals::answered_by_keys`).
-    /// With none, the key goes on (it types on macOS).
+    /// Alt A, Alt D in the agents panel (its key context): answer the
+    /// request of the task it shows (`approvals::answered_by_keys`). With
+    /// none, the key goes on (it types on macOS).
     pub(super) fn answer_request(&mut self, answer: tasks::Answer, cx: &mut Context<Self>) {
         if let Some((session, id)) = crate::approvals::answered_by_keys(cx)
             && tasks::answer(&session, &id, answer, cx)
@@ -311,6 +311,22 @@ impl Workspace {
         } else {
             cx.propagate();
         }
+    }
+
+    /// Alt W: that request's Always allow menu, its task shown, to pick
+    /// how far it goes; another runtime's request (no card) takes its own
+    /// Always allow.
+    pub(super) fn always_allow_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((session, id)) = crate::approvals::answered_by_keys(cx) else {
+            cx.propagate();
+            return;
+        };
+        if crate::approvals::open_always(&session, &id, cx) {
+            crate::panes::agents_panel::show_request(session, id, window, cx);
+        } else {
+            tasks::answer(&session, &id, tasks::Answer::AlwaysAllow, cx);
+        }
+        cx.notify();
     }
 
     /// What the keyboard draws over the window: the ring on the area F6

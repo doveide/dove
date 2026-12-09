@@ -195,7 +195,7 @@ pub fn needs_you_notice(away: bool, shown: Option<EntityId>, beside: Pixels, cx:
                                 .font_family(t.mono_font.clone())
                                 .text_size(px(11.5))
                                 .text_color(t.text)
-                                .child(command),
+                                .child(tasks::command_shown(&command)),
                         )
                     })
                     .map(|this| {

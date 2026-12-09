@@ -764,7 +764,7 @@ impl ShellPopups {
                     .find(|agent| agent.activity.as_ref() == "needs you")
                     .map_or(Role::Ai, |agent| agent.role);
                 let title = request.paused().unwrap_or_else(|| crate::palette::request_label(role, request)).into();
-                let allows = request.waits == tasks::Waits::Permission;
+                let allows = request.waits == tasks::Waits::Permission && tasks::fits_a_line(request);
                 needs.push(NeedRow { session: task.session.clone(), id: request.id.clone(), role, title, allows });
             }
             if matches!(task.column, Column::NeedsYou | Column::Working) {
@@ -1455,6 +1455,8 @@ impl ShellPopups {
                 slot += 1;
                 let (allow, open) = (self.this.clone(), self.this.clone());
                 let (target, answer) = (need.target(), need.answer());
+                // A row with Allow names its whole command: it wraps, not cut.
+                let whole = need.allows;
                 let open_target = Target::OpenTask(need.session.clone());
                 block = block.child(
                     div()
@@ -1469,7 +1471,7 @@ impl ShellPopups {
                             let _ = open.update(cx, |this, cx| this.run(open_target.clone(), window, cx));
                         })
                         .child(kit::role_icon(need.role, 15., &t))
-                        .child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.text).child(need.title))
+                        .child(div().min_w_0().when(!whole, |this| this.truncate()).text_size(px(12.)).text_color(t.text).child(need.title))
                         .child(div().flex_1())
                         .child(
                             div()

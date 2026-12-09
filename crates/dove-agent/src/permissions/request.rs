@@ -10,7 +10,7 @@ use std::path::{Component, Path};
 use dove_agent_model::{FactMark, McpCard, PermissionRequest, PushInfo, RequestFact, RequestKind};
 use serde_json::Value;
 
-use super::{Category, command_category, deletes_a_file, is_local_url, program, rules, segments, words};
+use super::{Category, command_category, deletes_a_file, is_local_url, program, rules, segments, shell_command, words};
 use crate::{
     mcp::{server_title, tool_words},
     tools::Tier,
@@ -25,7 +25,7 @@ const FILES: usize = 12;
 /// `why` is what the agent wrote just before it.
 pub fn describe(tool: &str, args: &Value, tier: Tier, cwd: Option<&Path>, why: Option<String>) -> PermissionRequest {
     let project = cwd.and_then(|cwd| cwd.file_name()).map(|name| name.to_string_lossy().into_owned());
-    let mut request = if let Some(line) = args.get("command").and_then(Value::as_str) {
+    let mut request = if let Some(line) = shell_command(tool, args) {
         command(line, cwd)
     } else if tool.starts_with("mcp__") {
         mcp(tool, args, tier)
@@ -115,7 +115,9 @@ fn command(line: &str, cwd: Option<&Path>) -> PermissionRequest {
         Category::Internet => {
             let urls = rules::urls(words);
             match urls.first() {
-                Some(url) if rules::only_reads(words) => PermissionRequest {
+                // "GET <url>" names the whole of a lone download; a line
+                // that does more shows as it is.
+                Some(url) if rules::only_reads(words) && segments(line).len() == 1 => PermissionRequest {
                     kind: RequestKind::Internet,
                     subject: format!("GET {url}"),
                     facts: vec![fact(FactMark::Check, "Only reads the page"), fact(FactMark::Lock, "Sends the address, nothing from your code")],
@@ -707,5 +709,16 @@ mod tests {
         assert_eq!(request.subject, "create issue \"Gutter flickers\"", "the first short argument, quoted");
         assert_eq!(marks(&request), [(FactMark::Check, "Only reads from GitHub")]);
         assert_eq!(asked(&card(Vec::new(), false), Tier::Write).subject, "create issue");
+    }
+
+    #[test]
+    fn a_request_shows_all_its_command_does() {
+        let mcp = describe("mcp__ssh_exec", &json!({ "command": "ls /srv" }), Tier::Write, None, None);
+        assert_eq!(mcp.kind, RequestKind::Mcp, "an MCP tool's `command` is no local command");
+        assert!(mcp.facts.iter().all(|fact| fact.text != "Only reads your files" && fact.text != "Doesn't use the internet"));
+        let more = run("curl -sL https://docs.rs/x; python3 build.py");
+        assert_eq!(more.subject, "curl -sL https://docs.rs/x; python3 build.py");
+        let service = describe("service", &json!({ "op": "start", "command": "npm install && npm run dev" }), Tier::Exec, None, None);
+        assert_eq!(service.kind, RequestKind::Install);
     }
 }

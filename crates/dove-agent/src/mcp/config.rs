@@ -345,9 +345,11 @@ pub fn command_line(transport: &McpTransport) -> Option<String> {
 }
 
 /// Remember that the user allowed `config`'s command line in the project
-/// at `cwd`, so the hub starts it from now on.
-pub fn allow_project_server(cwd: &Path, agent_dir: &Path, config: &McpServerConfig) -> anyhow::Result<()> {
+/// at `cwd`, so the hub starts it from now on: only when it is still
+/// `shown`, the line they saw when they allowed it.
+pub fn allow_project_server(cwd: &Path, agent_dir: &Path, config: &McpServerConfig, shown: &str) -> anyhow::Result<()> {
     let line = command_line(&config.transport).context("only local servers need approval")?;
+    anyhow::ensure!(line == shown, "{}'s command changed to {line}; look at it again before you allow it", config.name);
     let mut trust = Trust::load(agent_dir);
     trust.projects.entry(project_key(cwd)).or_default().push(line);
     trust.save(agent_dir)
@@ -684,7 +686,9 @@ mod tests {
         let proj = configs.iter().find(|c| c.name == "proj").unwrap();
         assert!(proj.needs_approval);
         assert_eq!(command_line(&proj.transport).as_deref(), Some("run \"a b\""));
-        allow_project_server(&dirs.project, &dirs.agent, proj).unwrap();
+        assert!(allow_project_server(&dirs.project, &dirs.agent, proj, "run other").is_err(), "only the line you saw");
+        assert!(dirs.load(&[]).iter().find(|c| c.name == "proj").unwrap().needs_approval);
+        allow_project_server(&dirs.project, &dirs.agent, proj, "run \"a b\"").unwrap();
         let again = dirs.load(&[]);
         assert!(!again.iter().find(|c| c.name == "proj").unwrap().needs_approval, "the approval is remembered");
 

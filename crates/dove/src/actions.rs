@@ -58,7 +58,7 @@ actions!(
         JumpToNeedsYou,
         /// Answer the request in view (the agents panel's task, else the
         /// first that needs you): allow it once (Alt A), deny it (Alt D), or
-        /// allow its kind for the rest of the task (Alt W).
+        /// open its Always allow menu (Alt W).
         AllowRequest,
         DenyRequest,
         AlwaysAllowRequest,
