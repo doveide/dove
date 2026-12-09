@@ -789,7 +789,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   reopened). A task keeps its permission
   with its chat: however it is opened again (reopened at start, from the board or the chat
   history), it and its agents go on with Ask or Always allow as it ran; a chat from before
-  dove kept it comes back on Ask.
+  dove kept it comes back on Ask. Its changes come back with it: what its agents changed
+  before dove closed is under Changes › From agents again (one held for your review still
+  held), with what its lead changed.
 - **Flock card** — while agents run, the chat shows a row per working agent (name, role,
   what it is doing, a status chip, how long it has run; nested agents indented), the
   finished ones on one line beside the latest agent message (a result reads as its first
