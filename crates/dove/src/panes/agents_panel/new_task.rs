@@ -135,7 +135,8 @@ impl NewTask {
                 this.sync(cx);
             });
         });
-        let mut items = super::flow_pick::flow_items(self.flow.as_ref().and_then(super::flow_pick::id_of).as_deref(), true, pick, cx);
+        let project = super::flow_pick::flow_name(None, &project_dir(cx), cx);
+        let mut items = super::flow_pick::flow_items(self.flow.as_ref().and_then(super::flow_pick::id_of).as_deref(), Some(project), pick, cx);
         items.push(MenuItem::separator());
         items.push(MenuItem::new("Edit flows").on_select(crate::pages::flows::open));
         let anchor = self.composer.read(cx).flow_anchor();
@@ -191,10 +192,7 @@ impl NewTask {
             let logo = crate::chrome::provider_logo::logo(&model, model.split_once('/').map(|(provider, _)| provider));
             (name, logo)
         });
-        let flow = self.flow_chip.then(|| {
-            let cwd = cx.try_global::<PaneDeps>().map(|deps| deps.project.read(cx).root().to_path_buf()).unwrap_or_default();
-            super::flow_pick::flow_name(self.flow.as_ref(), &cwd, cx)
-        });
+        let flow = self.flow_chip.then(|| super::flow_pick::flow_name(self.flow.as_ref(), &project_dir(cx), cx));
         let look = TaskLook { permission: self.permission, model, model_fixed: false, reply: None, flow };
         self.composer.update(cx, |composer, cx| composer.set_task_look(look, cx));
     }
@@ -235,7 +233,8 @@ impl NewTask {
                     });
                 });
                 items.push(MenuItem::separator());
-                items.push(super::flow_pick::flow_row(self.flow.as_ref().and_then(super::flow_pick::id_of).as_deref(), true, pick, cx));
+                let project = super::flow_pick::flow_name(None, &project_dir(cx), cx);
+                items.push(super::flow_pick::flow_row(self.flow.as_ref().and_then(super::flow_pick::id_of).as_deref(), Some(project), pick, cx));
                 let anchor = self.composer.read(cx).add_anchor();
                 let menu = cx.new(|cx| Menu::new(items, point(anchor.left() - px(87.), anchor.top() - px(8.)), Anchor::BottomLeft, window, cx));
                 let subscription = cx.subscribe_in(&menu, window, |this, _, event: &MenuEvent, _, cx| {
@@ -291,4 +290,10 @@ impl Render for NewTask {
             .children(self.menu.as_ref().map(|(menu, _)| menu_overlay(menu, cx)))
             .children(self.symbol_picker.as_ref().map(|(picker, _)| deferred(picker.clone()).with_priority(2)))
     }
+}
+
+/// The window's project folder: whose flow a task started from the box
+/// runs when none is picked.
+fn project_dir(cx: &App) -> std::path::PathBuf {
+    cx.try_global::<PaneDeps>().map(|deps| deps.project.read(cx).root().to_path_buf()).unwrap_or_default()
 }
