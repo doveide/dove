@@ -2255,7 +2255,7 @@ fn task_state(task: &TaskSummary) -> String {
 
 /// "today", "yesterday", "3 days ago", "last week", "3 weeks ago".
 fn when(elapsed: Duration) -> String {
-    let days = elapsed.as_secs() / 86_400;
+    let days = crate::pages::changes::gitkit::days_back(elapsed.as_secs() as i64);
     match days {
         0 => "today".into(),
         1 => "yesterday".into(),

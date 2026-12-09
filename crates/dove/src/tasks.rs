@@ -1705,6 +1705,7 @@ pub fn age(elapsed: Duration, coarse: bool) -> String {
     match (minutes / 60, minutes % 60) {
         (0, 0) => "now".into(),
         (0, minutes) => format!("{minutes}m"),
+        (hours, _) if hours >= 24 => format!("{}d", hours / 24),
         (hours, 0) => format!("{hours}h"),
         (hours, _) if coarse => format!("{hours}h"),
         (hours, minutes) => format!("{hours}h {minutes}m"),
@@ -1807,6 +1808,7 @@ mod tests {
         assert_eq!(age(Duration::from_secs(72 * 60), false), "1h 12m");
         assert_eq!(age(Duration::from_secs(72 * 60), true), "1h");
         assert_eq!(age(Duration::from_secs(180 * 60), false), "3h");
+        assert_eq!(age(Duration::from_secs(30 * 24 * 3600), true), "30d");
     }
 
     fn agent(id: &str, kind: &str, task: &str, status: Status) -> dove_agents::Subagent {

@@ -22,6 +22,17 @@ const MINUTE: i64 = 60;
 const HOUR: i64 = 60 * MINUTE;
 const DAY: i64 = 24 * HOUR;
 
+/// How many calendar days back the moment `seconds` ago falls, in local
+/// time: 0 earlier today, 1 yesterday whatever the hour.
+pub fn days_back(seconds: i64) -> i64 {
+    days_back_from(&chrono::Local::now(), seconds)
+}
+
+fn days_back_from<Tz: chrono::TimeZone>(now: &chrono::DateTime<Tz>, seconds: i64) -> i64 {
+    let then = now.clone() - chrono::Duration::seconds(seconds.max(0));
+    (now.date_naive() - then.date_naive()).num_days()
+}
+
 /// A change's age where room is short (the blame column, history rows):
 /// "now", "12 min", "2 h", "yesterday", "5 days", "3 weeks", "last month",
 /// "4 months", "2 years".
@@ -30,8 +41,10 @@ pub fn short_age(seconds: i64) -> String {
         s if s < MINUTE => "now".into(),
         s if s < HOUR => format!("{} min", s / MINUTE),
         s if s < DAY => format!("{} h", s / HOUR),
-        s if s < 2 * DAY => "yesterday".into(),
-        s if s < 14 * DAY => format!("{} days", s / DAY),
+        s if s < 14 * DAY => match days_back(s) {
+            ..=1 => "yesterday".into(),
+            days => format!("{days} days"),
+        },
         s if s < 31 * DAY => format!("{} weeks", s / (7 * DAY)),
         s if s < 62 * DAY => "last month".into(),
         s if s < 365 * DAY => format!("{} months", s / (30 * DAY)),
@@ -49,12 +62,15 @@ pub fn long_ago(seconds: i64) -> String {
         s if s < HOUR => format!("{} minutes ago", s / MINUTE),
         s if s < 2 * HOUR => "an hour ago".into(),
         s if s < DAY => format!("{} hours ago", s / HOUR),
-        s if s < 2 * DAY => "yesterday".into(),
-        s if s < 14 * DAY => format!("{} days ago", s / DAY),
+        s if s < 14 * DAY => match days_back(s) {
+            ..=1 => "yesterday".into(),
+            days => format!("{days} days ago"),
+        },
         s if s < 31 * DAY => format!("{} weeks ago", s / (7 * DAY)),
         s if s < 62 * DAY => "last month".into(),
         s if s < 365 * DAY => format!("{} months ago", s / (30 * DAY)),
-        s => format!("{} years ago", (s / (365 * DAY)).max(1)),
+        s if s < 730 * DAY => "last year".into(),
+        s => format!("{} years ago", s / (365 * DAY)),
     }
 }
 
@@ -226,6 +242,18 @@ mod tests {
         assert_eq!(long_ago(5 * DAY), "5 days ago");
         assert_eq!(tiny_age(3 * HOUR), "3h");
         assert_eq!(tiny_age(-5), "now");
+    }
+
+    #[test]
+    fn days_count_by_the_calendar_and_years_read_in_words() {
+        use chrono::TimeZone as _;
+        let wednesday_9 = chrono::Utc.with_ymd_and_hms(2026, 3, 4, 9, 0, 0).unwrap();
+        // Monday 10:00 is two days back on Wednesday 09:00, not "yesterday".
+        assert_eq!(days_back_from(&wednesday_9, 47 * HOUR), 2);
+        assert_eq!(days_back_from(&wednesday_9, 10 * HOUR), 1);
+        assert_eq!(days_back_from(&wednesday_9, 8 * HOUR), 0);
+        assert_eq!(long_ago(400 * DAY), "last year");
+        assert_eq!(long_ago(800 * DAY), "2 years ago");
     }
 
     #[test]

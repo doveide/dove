@@ -133,8 +133,7 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, cx: &mut App) -
     let spent = run.as_ref().map_or(0., |run| run.cost());
     let since = run.as_ref().and_then(|run| run.events.iter().rev().find_map(|stamped| matches!(stamped.ev, runs::Ev::Paused { .. }).then_some(run.head.started_at + stamped.t as i64)));
     let ago = since.map(|since| {
-        let mins = (chrono::Utc::now().timestamp_millis() - since).max(0) / 60_000;
-        if mins == 0 { "just now".to_owned() } else { format!("{mins} min ago") }
+        crate::pages::changes::gitkit::long_ago((chrono::Utc::now().timestamp_millis() - since) / 1000)
     });
     let header = match &step {
         Some(step) => format!("Paused at {step}"),
