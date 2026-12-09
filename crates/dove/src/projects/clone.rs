@@ -1,7 +1,7 @@
 //! Cloning a repository as a new project: `git clone --progress` in the
 //! background, its progress (phase, sizes, speed) read from git's stderr,
-//! what git said when it fails, and Cancel (the clone stops and its folder
-//! goes).
+//! what git said when it fails, and Cancel (the clone stops and what it
+//! wrote goes; a folder that was there before stays).
 
 use std::{
     io::Read as _,
@@ -124,7 +124,7 @@ impl CloneJob {
         }
     }
 
-    /// Stop the clone; its folder is removed once git has exited.
+    /// Stop the clone; what it wrote is removed once git has exited.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
         if let Ok(mut child) = self.child.lock()
@@ -163,6 +163,15 @@ fn git_command(git: &Path) -> Command {
 /// Run the clone, reporting each progress line, then how it ended.
 fn run(url: &str, dest: &Path, full: bool, slot: &Mutex<Option<Child>>, cancelled: &AtomicBool, reports: &smol::channel::Sender<Report>) {
     let git = dove_os::paths::find_program("git").unwrap_or_else(|| PathBuf::from("git"));
+    // Refuse a folder that holds something before git runs, so neither
+    // Cancel nor a failed step can remove what was there.
+    if taken(dest) {
+        let name = dest.file_name().map_or_else(|| dest.display().to_string(), |name| name.to_string_lossy().into_owned());
+        let said = format!("fatal: destination path '{name}' already exists and is not an empty directory.");
+        let _ = reports.send_blocking(Report::Done(Err(CloneError { said })));
+        return;
+    }
+    let created = !dest.exists();
     if let Some(parent) = dest.parent()
         && let Err(err) = std::fs::create_dir_all(parent)
     {
@@ -174,23 +183,45 @@ fn run(url: &str, dest: &Path, full: bool, slot: &Mutex<Option<Child>>, cancelle
         clone.args(["clone", "--progress", "--"]).arg(url).arg(dest);
         step(clone, None, (0., 1.), slot, reports)
     } else {
-        partial(&git, url, dest, slot, cancelled, reports)
+        partial(&git, url, dest, created, slot, cancelled, reports)
     };
     if cancelled.load(Ordering::Relaxed) {
-        let _ = std::fs::remove_dir_all(dest);
+        discard(dest, created);
         let _ = reports.send_blocking(Report::Done(Err(CloneError { said: String::new() })));
         return;
     }
     let _ = reports.send_blocking(Report::Done(result));
 }
 
+/// `dest` is there and is not an empty folder: git would refuse it.
+fn taken(dest: &Path) -> bool {
+    match std::fs::read_dir(dest) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(_) => dest.exists(),
+    }
+}
+
+/// Remove what the clone wrote in `dest`: the folder itself when the
+/// clone `created` it, else only what is inside (it was empty before).
+fn discard(dest: &Path, created: bool) {
+    if created {
+        let _ = std::fs::remove_dir_all(dest);
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dest) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let _ = if entry.file_type().is_ok_and(|kind| kind.is_dir()) { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+    }
+}
+
 /// A partial clone in three steps, so the files come with their sizes and
 /// speed: the history without file contents, then the files of the
 /// checked-out commit in one fetch (the fetch a plain checkout would run
 /// reports nothing), then the checkout. Stops early once `cancelled`. When
-/// a step after the first fails, the folder git made goes, as a failed
+/// a step after the first fails, what git wrote goes, as a failed
 /// `git clone` leaves nothing behind.
-fn partial(git: &Path, url: &str, dest: &Path, slot: &Mutex<Option<Child>>, cancelled: &AtomicBool, reports: &smol::channel::Sender<Report>) -> Result<(), CloneError> {
+fn partial(git: &Path, url: &str, dest: &Path, created: bool, slot: &Mutex<Option<Child>>, cancelled: &AtomicBool, reports: &smol::channel::Sender<Report>) -> Result<(), CloneError> {
     let mut clone = git_command(git);
     clone.args(["clone", "--progress", "--filter=blob:none", "--no-checkout", "--"]).arg(url).arg(dest);
     step(clone, None, (0., 0.3), slot, reports)?;
@@ -201,7 +232,7 @@ fn partial(git: &Path, url: &str, dest: &Path, slot: &Mutex<Option<Child>>, canc
     let Some(blobs) = head_blobs(git, dest) else { return Ok(()) };
     let result = files(git, dest, blobs, slot, cancelled, reports);
     if result.is_err() {
-        let _ = std::fs::remove_dir_all(dest);
+        discard(dest, created);
     }
     result
 }
@@ -294,5 +325,59 @@ fn step(mut command: Command, input: Option<Vec<u8>>, (base, span): (f32, f32), 
             Err(CloneError { said: if said.is_empty() { "git clone failed".into() } else { said } })
         }
         Some(Err(err)) => Err(CloneError { said: format!("git clone failed: {err}") }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // `super::*` brings in `gpui::test` (through `gpui_kit::*`); these are
+    // plain tests.
+    use std::prelude::rust_2024::test;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("dove-clone-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Run a clone of a folder that is not a repository, cancelled from the
+    /// start, into `dest`; how it ended.
+    fn cancelled_clone(dest: &Path, scratch: &Path) -> Result<(), CloneError> {
+        let (sender, reports) = smol::channel::unbounded();
+        let url = scratch.join("no-such-repo");
+        run(&url.to_string_lossy(), dest, true, &Mutex::new(None), &AtomicBool::new(true), &sender);
+        loop {
+            match reports.recv_blocking().unwrap() {
+                Report::Progress(_) => {}
+                Report::Done(result) => return result,
+            }
+        }
+    }
+
+    #[test]
+    fn cancel_keeps_a_folder_that_was_there() {
+        let dir = scratch("kept");
+        let dest = dir.join("dove");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("work.rs"), "mine").unwrap();
+        let result = cancelled_clone(&dest, &dir);
+        assert_eq!(std::fs::read_to_string(dest.join("work.rs")).unwrap(), "mine");
+        assert_eq!(model::classify_failure(&result.unwrap_err().said), model::CloneFailure::Exists);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_keeps_an_empty_folder_and_removes_a_new_one() {
+        let dir = scratch("empty");
+        let empty = dir.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(cancelled_clone(&empty, &dir).is_err());
+        assert!(empty.is_dir());
+        let new = dir.join("new");
+        assert!(cancelled_clone(&new, &dir).is_err());
+        assert!(!new.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
