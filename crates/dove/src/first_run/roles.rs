@@ -151,14 +151,36 @@ fn apply(slot: Slot, model: &str, cx: &mut App) {
     }
 }
 
+/// What showing step 3 writes by itself: the balanced picks while no job
+/// has a model the user chose (`chosen`), and the suggested daily limit on
+/// the very first launch (not Help › Welcome again) while none is set.
+/// Models picked before are never replaced; the lean buttons still apply.
+pub fn on_entering(chosen: bool, first_launch: bool, limit: f64) -> (bool, bool) {
+    (!chosen, first_launch && limit <= 0.)
+}
+
+/// Whether a job of [`ROWS`] has a model the user chose: its role in the
+/// agent config, its model setting.
+fn any_chosen() -> bool {
+    let roles = models::read_configured();
+    ROWS.iter().any(|row| match row.slot {
+        Slot::Role(role) => roles.get(role).is_some_and(|model| !model.is_empty()),
+        Slot::Setting(id) => store::own(id, &Scope::User).is_some_and(|model| model.as_str().is_some_and(|model| !model.is_empty())),
+    })
+}
+
 impl FirstRun {
     /// Step 3 shows: the first time, pick for the balance and suggest the
-    /// daily limit.
+    /// daily limit, as [`on_entering`] allows.
     pub(super) fn enter_roles(&mut self, cx: &mut Context<Self>) {
         if !self.roles_picked {
             self.roles_picked = true;
-            self.lean(Lean::Balanced, cx);
-            if store::get::<f64>(DAILY_LIMIT, None) <= 0. {
+            let first_launch = !crate::settings::Settings::load().first_run_done;
+            let (pick, limit) = on_entering(any_chosen(), first_launch, store::get::<f64>(DAILY_LIMIT, None));
+            if pick {
+                self.lean(Lean::Balanced, cx);
+            }
+            if limit {
                 store::set(DAILY_LIMIT, &Scope::User, Some(json!(SUGGESTED_LIMIT)), cx);
             }
         }
@@ -428,5 +450,17 @@ mod tests {
         assert_eq!(task_label(&task), "about $0.30");
         assert_eq!(task_label(&[None, None]), "nothing");
         assert_eq!(task_label(&[None, Some(0.001)]), "about $0.05");
+    }
+
+    #[test]
+    fn showing_the_welcome_again_replaces_no_model_and_sets_no_limit() {
+        // The first launch, nothing chosen: the balance is picked, $5 suggested.
+        assert_eq!(on_entering(false, true, 0.), (true, true));
+        // Help › Welcome again with models chosen: nothing is written.
+        assert_eq!(on_entering(true, false, 0.), (false, false));
+        // Again with no model chosen yet: the picks fill the empty jobs, no limit.
+        assert_eq!(on_entering(false, false, 0.), (true, false));
+        // A limit of the user's stays.
+        assert_eq!(on_entering(true, true, 20.), (false, false));
     }
 }
