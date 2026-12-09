@@ -752,6 +752,16 @@ impl Render for WorkersPanel {
             (self.cards(orchestration, session, &t, cx), graph_info(orchestration, session, &t), orchestration.view())
         };
         if cards.is_empty() {
+            // Its lead changing files or running commands itself.
+            let alone = {
+                let session = orchestration.read(cx).session().read(cx);
+                !session.work().files().is_empty() || crate::tasks::works_alone(session.items())
+            };
+            let text = if alone {
+                "The lead is doing this itself: no workers."
+            } else {
+                "No workers yet: they show here once the lead splits the work."
+            };
             return root.child(
                 v_flex()
                     .size_full()
@@ -759,12 +769,7 @@ impl Render for WorkersPanel {
                     .justify_center()
                     .gap(px(8.))
                     .child(Icon::new(IconName::Workflow).size(px(22.)).text_color(t.line_number))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(t.text_muted)
-                            .child("No workers yet: they show here once the lead splits the work."),
-                    ),
+                    .child(div().text_size(px(12.5)).text_color(t.text_muted).child(text)),
             );
         }
         let bounds = self.scroll.bounds();
