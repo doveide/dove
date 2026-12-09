@@ -36,6 +36,7 @@ pub(crate) use env::{keys_removed, session_command};
 pub use env::set_user_env;
 pub use shell::{Shell, ShellKind, shell};
 pub(crate) use checks::outcome as check_outcome;
+pub(crate) use critical::{command_start, shell_script};
 
 use self::{
     render::{FAILED, PASSED, View},

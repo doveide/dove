@@ -5,7 +5,7 @@
 //! would change (an edit's lines, the files a delete removes, what a push
 //! sends) and a safer way to run it when there is one.
 
-use std::path::{Component, Path};
+use std::path::Path;
 
 use dove_agent_model::{FactMark, McpCard, PermissionRequest, PushInfo, RequestFact, RequestKind};
 use serde_json::Value;
@@ -420,12 +420,12 @@ pub fn changes_rules(tool: &str, args: &Value, cwd: &Path, agent_dir: Option<&Pa
     paths(args).into_iter().any(|path| guarded.contains(&key(&crate::tools::util::resolve_path(cwd, path))))
 }
 
-/// Whether `path` (as the call names it) is outside `cwd`.
+/// Whether `path` (as the call names it) is outside `cwd`, compared the
+/// way the file system tells names apart.
 pub fn is_outside(path: &str, cwd: &Path) -> bool {
     let full = crate::tools::util::lexical_normalize(&crate::tools::util::resolve_path(cwd, path));
     let root = crate::tools::util::lexical_normalize(cwd);
-    let key = |path: &Path| path.components().filter(|part| !matches!(part, Component::CurDir)).map(|part| part.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
-    !key(&full).starts_with(&key(&root))
+    !dove_os::paths::within(&root, &full)
 }
 
 /// What an edit outside the project reaches.
@@ -720,5 +720,13 @@ mod tests {
         assert_eq!(more.subject, "curl -sL https://docs.rs/x; python3 build.py");
         let service = describe("service", &json!({ "op": "start", "command": "npm install && npm run dev" }), Tier::Exec, None, None);
         assert_eq!(service.kind, RequestKind::Install);
+    }
+
+    #[test]
+    fn a_folder_spelled_in_other_letters_is_outside_where_case_counts() {
+        let cwd = if cfg!(windows) { Path::new("C:/code/dove") } else { Path::new("/code/dove") };
+        assert_eq!(is_outside("../Dove/x.rs", cwd), !dove_os::paths::CASE_INSENSITIVE);
+        assert!(!is_outside("../dove/x.rs", cwd));
+        assert!(is_outside("../dove2/x.rs", cwd), "a folder whose name starts the same");
     }
 }

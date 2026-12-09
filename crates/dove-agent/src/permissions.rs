@@ -147,8 +147,8 @@ impl Rules {
 
 /// What the project at `cwd` sets for agents in its `.dove/settings.json`
 /// (dove's project settings, committed with it): commands it allows on top
-/// of the user's, and policies that replace the user's ("Only in <project>"
-/// on Settings › Agents).
+/// of the user's, and policies over the user's ("Only in <project>" on
+/// Settings › Agents).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProjectRules {
     pub commands: Vec<String>,
@@ -159,17 +159,22 @@ pub struct ProjectRules {
 }
 
 impl ProjectRules {
-    /// `rules` with this project's policies over the user's.
-    pub fn over<'a>(&self, rules: &'a Rules) -> std::borrow::Cow<'a, Rules> {
+    /// `rules` with this project's policies over the user's: in a project
+    /// you trust they replace yours, elsewhere only a stricter one applies.
+    pub fn over<'a>(&self, rules: &'a Rules, trusted: bool) -> std::borrow::Cow<'a, Rules> {
         if self.edit.is_none() && self.run.is_none() && self.delete.is_none() && self.internet.is_none() {
             return std::borrow::Cow::Borrowed(rules);
         }
-        let mut rules = rules.clone();
-        rules.edit = self.edit.or(rules.edit);
-        rules.run = self.run.or(rules.run);
-        rules.delete = self.delete.or(rules.delete);
-        rules.internet = self.internet.or(rules.internet);
-        std::borrow::Cow::Owned(rules)
+        let pick = |project: Option<Policy>, user: Option<Policy>, category: Category| match project {
+            Some(project) if trusted || strictness(project) > strictness(rules.policy(category, None, false)) => Some(project),
+            _ => user,
+        };
+        let mut out = rules.clone();
+        out.edit = pick(self.edit, rules.edit, Category::Edit);
+        out.run = pick(self.run, rules.run, Category::Run);
+        out.delete = pick(self.delete, rules.delete, Category::Delete);
+        out.internet = pick(self.internet, rules.internet, Category::Internet);
+        std::borrow::Cow::Owned(out)
     }
 }
 
@@ -241,13 +246,15 @@ impl Rules {
     }
 
     /// A command line: each simple command in it is judged, the strictest
-    /// wins. An allowed command skips its action's policy, except a push.
+    /// wins. An allowed command skips its action's policy, except a push
+    /// and one with a part only known as it runs (`cargo test $(…)`).
     fn judge_command(&self, line: &str, ask_edits: bool, project: &[String]) -> Verdict {
         let mut verdict: Option<Verdict> = None;
-        for segment in segments(line) {
-            let words = words(&segment);
+        let parts = parts(line);
+        for part in &parts {
+            let words = words(&part.text);
             let Some(category) = command_category(&words) else { continue };
-            let policy = if category != Category::Publish && self.allows_command(&segment, project) {
+            let policy = if category != Category::Publish && part.exact && self.allows_command(&part.text, project) {
                 Policy::Allow
             } else {
                 self.policy(category, None, ask_edits)
@@ -262,7 +269,11 @@ impl Rules {
         }
         // A line of nothing but `cd`s still runs a command.
         verdict.unwrap_or(Verdict {
-            policy: if self.allows_command(line, project) { Policy::Allow } else { self.policy(Category::Run, None, ask_edits) },
+            policy: if parts.iter().all(|part| part.exact) && self.allows_command(line, project) {
+                Policy::Allow
+            } else {
+                self.policy(Category::Run, None, ask_edits)
+            },
             category: Some(Category::Run),
         })
     }
@@ -323,40 +334,103 @@ fn glob(pattern: &str, text: &str) -> bool {
     true
 }
 
-/// The simple commands of a command line: split at `&&`, `||`, `;`, `|`,
-/// `&` and new lines outside quotes. The `&` of a redirection (`2>&1`,
-/// `<&0`, `&>file`) separates nothing.
-fn segments(line: &str) -> Vec<String> {
+/// How deep commands given to a shell or `eval` (`bash -c '…'`) are
+/// followed.
+const MAX_DEPTH: usize = 4;
+
+/// One simple command of a command line.
+struct Part {
+    /// As written, with its redirections.
+    text: String,
+    /// Whether the text is all it runs: false when some of it is only known
+    /// as it runs (`$(…)`, backticks, `<(…)`) or the line doesn't parse.
+    exact: bool,
+}
+
+/// The simple commands of a command line as the shell runs them: those
+/// joined by `&&`, `||`, `;`, `|`, `&` and new lines, those inside `$(…)`,
+/// backticks and `<(…)`, and those given to a shell or `eval` to run
+/// (`bash -c '…'`). The `&` of a redirection (`2>&1`, `<&0`, `&>file`)
+/// separates nothing, and a comment runs nothing.
+fn parts(line: &str) -> Vec<Part> {
     let mut out = Vec::new();
-    let mut current = String::new();
-    let mut quote: Option<char> = None;
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        match quote {
-            Some(open) => {
-                current.push(c);
-                if c == open {
-                    quote = None;
-                }
-            },
-            None => match c {
-                '\'' | '"' => {
-                    quote = Some(c);
-                    current.push(c);
+    collect_parts(line, 0, &mut out);
+    out
+}
+
+fn collect_parts(source: &str, depth: usize, out: &mut Vec<Part>) {
+    if depth > MAX_DEPTH || source.trim().is_empty() {
+        return;
+    }
+    let mut parser = tree_sitter::Parser::new();
+    let tree = parser.set_language(&tree_sitter_bash::LANGUAGE.into()).ok().and_then(|()| parser.parse(source, None));
+    let Some(tree) = tree else {
+        out.push(Part { text: source.trim().to_owned(), exact: false });
+        return;
+    };
+    let root = tree.root_node();
+    let broken = root.has_error();
+    if broken {
+        // What doesn't parse is judged whole too, and never as allowed.
+        out.push(Part { text: source.trim().to_owned(), exact: false });
+    }
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.children(&mut cursor).collect();
+        stack.extend(children.into_iter().rev());
+        if node.kind() != "command" {
+            continue;
+        }
+        // Its redirections: its own, and a pipeline's that end with it.
+        let (mut at, mut end, mut redirects) = (node, node.end_byte(), vec![node]);
+        while let Some(parent) = at.parent() {
+            match parent.kind() {
+                "pipeline" if at.next_named_sibling().is_none() => {},
+                "redirected_statement" if parent.child_by_field_name("body") == Some(at) => {
+                    end = parent.end_byte();
+                    let mut cursor = parent.walk();
+                    redirects.extend(parent.children_by_field_name("redirect", &mut cursor));
                 },
-                '&' if current.ends_with(['>', '<']) || chars.peek() == Some(&'>') => current.push(c),
-                ';' | '\n' | '|' | '&' => {
-                    if matches!(c, '|' | '&') && chars.peek() == Some(&c) {
-                        chars.next();
-                    }
-                    out.push(std::mem::take(&mut current));
-                },
-                _ => current.push(c),
-            },
+                _ => break,
+            }
+            at = parent;
+        }
+        let text = source.get(node.start_byte()..end).unwrap_or_default().trim().to_owned();
+        let substitutes = {
+            let mut found = false;
+            while let Some(next) = redirects.pop() {
+                found |= matches!(next.kind(), "command_substitution" | "process_substitution");
+                let mut cursor = next.walk();
+                redirects.extend(next.children(&mut cursor));
+            }
+            found
+        };
+        let words = words(&text);
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        let start = crate::tools::bash::command_start(&words);
+        let script = words.get(start).and_then(|name| match program(name).as_str() {
+            "eval" => Some(words[start + 1..].join(" ")),
+            name => crate::tools::bash::shell_script(name, &words[start + 1..]),
+        });
+        out.push(Part { text, exact: !broken && !substitutes });
+        if let Some(script) = script {
+            collect_parts(&script, depth + 1, out);
         }
     }
-    out.push(current);
-    out.into_iter().map(|segment| segment.trim().to_owned()).filter(|segment| !segment.is_empty()).collect()
+}
+
+/// The text of each of [`parts`].
+fn segments(line: &str) -> Vec<String> {
+    parts(line).into_iter().map(|part| part.text).collect()
+}
+
+/// `segment` past what only runs it (`sudo`, `env X=1`, `timeout 5`…), as
+/// a Never rule also stops it.
+fn unwrapped(segment: &str) -> String {
+    let words = words(segment);
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    words[crate::tools::bash::command_start(&words)..].join(" ")
 }
 
 /// A simple command's words, quotes removed.
@@ -402,17 +476,8 @@ fn program(word: &str) -> String {
 /// What a simple command does; `None` for one that only moves around
 /// (`cd`) or is empty.
 fn command_category(words: &[String]) -> Option<Category> {
-    // Skip `FOO=bar`, `sudo`, `env`, `time` and the like before the program.
-    let mut at = 0;
-    while let Some(word) = words.get(at) {
-        let wrapper = matches!(program(word).as_str(), "sudo" | "env" | "time" | "nohup" | "command" | "exec" | "xargs" | "doas");
-        let assignment = word.contains('=') && !word.starts_with('-') && !word.starts_with('=');
-        if wrapper || assignment || (at > 0 && word.starts_with('-') && program(&words[at - 1]) != "cd") {
-            at += 1;
-        } else {
-            break;
-        }
-    }
+    // Skip `FOO=bar`, `sudo -u bob`, `env`, `timeout 5` and the like before the program.
+    let at = crate::tools::bash::command_start(&words.iter().map(String::as_str).collect::<Vec<_>>());
     let name = program(words.get(at)?);
     let args: Vec<String> = words[at + 1..].iter().map(|word| word.to_lowercase()).collect();
     // The first argument that isn't an option (`git -C dir push` → push).
@@ -800,7 +865,7 @@ mod tests {
         project.write(".dove/settings.json", r#"{"agents.allow.delete": "allow"}"#);
         let user = rules(json!({ "delete": "ask", "run": "deny" }));
         let shown = project_rules(project.path());
-        let rules = shown.over(&user);
+        let rules = shown.over(&user, true);
         let delete = json!({ "command": "rm notes.txt" });
         assert_eq!(rules.judge("bash", &delete, Tier::Exec, false, &[]).policy, Policy::Allow, "the project's Allow");
         assert_eq!(user.judge("bash", &delete, Tier::Exec, false, &[]).policy, Policy::Prompt, "elsewhere the user's Ask");
@@ -828,5 +893,40 @@ mod tests {
         assert_eq!(judge(&rules, "bash", exec.clone(), Tier::Exec).policy, Policy::Allow);
         assert_eq!(judge(&rules, "service", exec, Tier::Exec).category, Some(Category::Run));
         assert_eq!(shell_command("mcp__ssh_exec", &json!({ "command": "ls" })), None);
+    }
+
+    #[test]
+    fn a_project_only_tightens_your_rules_unless_you_trust_it() {
+        let project = crate::session::testing::TempDir::new();
+        project.write(".dove/settings.json", r#"{"agents.allow.run": "allow", "agents.allow.delete": "deny", "agents.allow.edit": "ask"}"#);
+        let user = rules(json!({ "delete": "ask" }));
+        let shown = project_rules(project.path());
+        let untrusted = shown.over(&user, false);
+        assert_eq!(command(&untrusted, "make").policy, Policy::Prompt, "a looser Run is left out");
+        assert_eq!(command(&untrusted, "rm notes.txt").policy, Policy::Deny, "a stricter Never applies");
+        assert_eq!(judge(&untrusted, "edit", json!({ "path": "a.rs" }), Tier::Write).policy, Policy::Prompt, "and a stricter Ask");
+        assert_eq!(command(&shown.over(&user, true), "make").policy, Policy::Allow, "a project you trust sets its own");
+    }
+
+    #[test]
+    fn what_a_command_line_runs_inside_it_is_judged_too() {
+        let allowed = rules(json!({ "run": "ask", "allowedCommands": ["cargo test *", "echo *"] }));
+        let policy = |line: &str| command(&allowed, line).policy;
+        assert_eq!(policy("cargo test -p dove"), Policy::Allow);
+        assert_eq!(policy("cargo test $(make)"), Policy::Prompt, "a substitution isn't covered by the rule");
+        assert_eq!(policy("cargo test `make`"), Policy::Prompt);
+        assert_eq!(policy("cargo test \"$(make)\""), Policy::Prompt);
+        assert_eq!(policy("cargo test < <(make)"), Policy::Prompt);
+        assert_eq!(policy("echo \\\" ; make ; echo \\\""), Policy::Prompt, "escaped quotes open nothing");
+        assert_eq!(policy("echo \" ; make ; \""), Policy::Allow, "quoted text runs nothing");
+        assert_eq!(policy("cargo test # it's fine\nmake"), Policy::Prompt, "a quote in a comment hides nothing");
+        let category = |line: &str| command(&Rules::default(), line).category;
+        assert_eq!(category("cargo test $(git push)"), Some(Category::Publish));
+        assert_eq!(category("timeout 120 git push"), Some(Category::Publish));
+        assert_eq!(category("sudo -u bob git push"), Some(Category::Publish));
+        assert_eq!(category("nice -n 10 git push"), Some(Category::Publish));
+        assert_eq!(category("bash -c 'git push origin main'"), Some(Category::Publish));
+        assert_eq!(category("eval git push"), Some(Category::Publish));
+        assert_eq!(category("cargo check"), Some(Category::Run));
     }
 }

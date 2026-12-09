@@ -21,7 +21,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::{Category, command_category, command_matches, normalize, program, segments, words};
+use super::{Category, command_category, command_matches, normalize, parts, program, segments, unwrapped, words};
 
 /// What a rule is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -256,12 +256,14 @@ impl Added {
     }
 
     /// The Never rule a command line runs into: any simple command of it,
-    /// or a website it reaches.
+    /// also past what only runs it (`sudo`, `timeout 5`), or a website it
+    /// reaches.
     pub fn denied_command(&self, line: &str) -> Option<Matched> {
         for segment in segments(line) {
-            for (path, rule) in self.all().filter(|(_, rule)| rule.effect == Effect::Deny) {
-                if rule.matches_command(&segment) {
-                    let pattern = rule.patterns.iter().find(|pattern| command_matches(&normalize(pattern), &normalize(&segment)))?;
+            let forms = [normalize(&segment), unwrapped(&segment)];
+            for (path, rule) in self.all().filter(|(_, rule)| rule.effect == Effect::Deny && rule.target == Target::Command) {
+                let found = rule.patterns.iter().find(|pattern| forms.iter().any(|form| command_matches(&normalize(pattern), form)));
+                if let Some(pattern) = found {
                     return Some(Self::matched(path, rule, pattern));
                 }
             }
@@ -290,15 +292,16 @@ impl Added {
 
     /// Whether a command line that uses the internet only reads allowed
     /// sites: each part of it that reaches the internet is a download
-    /// (`curl`, `wget`, no data sent) from addresses an allow rule names.
+    /// (`curl`, `wget`, no data sent) from addresses an allow rule names,
+    /// written out in full (no `$(…)` in it).
     pub fn allows_reading(&self, line: &str) -> Option<Matched> {
         let mut matched = None;
-        for segment in segments(line) {
-            let words = words(&segment);
+        for part in parts(line) {
+            let words = words(&part.text);
             if command_category(&words) != Some(Category::Internet) {
                 continue;
             }
-            if !only_reads(&words) {
+            if !part.exact || !only_reads(&words) {
                 return None;
             }
             let urls = urls(&words);
@@ -611,5 +614,19 @@ mod tests {
         assert_eq!(added.allowed_commands().collect::<Vec<_>>(), ["cargo bench *"]);
         assert!(added.site("https://example.com").is_some());
         assert!(added.once("git push --force").is_none(), "nor once the project is trusted");
+    }
+
+    #[test]
+    fn a_never_rule_sees_past_wrappers_and_into_what_a_line_runs() {
+        let user = TempDir::new();
+        add(&user_file(user.path()), rule(Target::Command, Effect::Deny, &["rm -rf *"])).unwrap();
+        add(&user_file(user.path()), rule(Target::Site, Effect::Allow, &["docs.rs"])).unwrap();
+        let added = Added::load(Some(user.path()), None);
+        for line in ["sudo rm -rf x", "timeout 5 rm -rf x", "sudo -u bob rm -rf x", "echo $(rm -rf x)", "bash -c 'rm -rf x'", "eval rm -rf x"] {
+            assert!(added.denied_command(line).is_some(), "{line}");
+        }
+        assert!(added.denied_command("rm -r x").is_none());
+        assert!(added.allows_reading("curl https://docs.rs/serde").is_some());
+        assert!(added.allows_reading("curl https://docs.rs/$(cat notes.txt)").is_none(), "an address only known as it runs");
     }
 }
