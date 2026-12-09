@@ -51,11 +51,11 @@ pub const SETTINGS: &[Setting] = &[
         Control::Select(&[
             Choice::new(Def::Str("ask"), "Ask each time"),
             Choice::new(Def::Str("keep"), "Keep them working").desc("Dove stays in the tray and tells you when they need you"),
-            Choice::new(Def::Str("pause"), "Pause them").desc("They pick up where they left off when the project opens again"),
+            Choice::new(Def::Str("pause"), "Pause them").desc("They pick up when the project opens again (after a quit, with Resume)"),
             Choice::new(Def::Str("stop"), "Stop them").desc("What they've done so far is kept to review"),
         ]),
     )
-    .desc("What closing the window, or its last project, does with them")
+    .desc("What closing the window, or its last project, or quitting does with them")
     .words("close quit agents tray pause stop keep"),
 ];
 

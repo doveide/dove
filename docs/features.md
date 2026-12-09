@@ -970,10 +970,13 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   "Set this up later" or "Continue without AI" are fine too. Settings from before this first
   launch count as done.
 - **Closing while agents work** — closing the last window (×, Alt+F4, Ctrl+Shift+W), or the
-  window's last project, or quitting Dove, while agents work in it asks once: keep them working
-  (Dove stays in the tray; not when quitting), pause them (they go on when the project opens
-  again) or stop them (their work stays to review). "Don't ask again" keeps the answer in
-  Settings › Projects › Closing a window.
+  window's last project, while agents work in it asks once: keep them working (Dove stays in
+  the tray), pause them (they go on when the project opens again) or stop them (their work
+  stays to review). Quitting Dove asks one question for every window, naming each project
+  with how many agents work in it and where (in the project folder, or on a task's own
+  branch): pause them (they wait in Needs you with Resume when the project opens) or stop
+  them, then Quit dove. Enter takes the highlighted answer, Esc cancels. "Don't ask again"
+  keeps the answer in Settings › Projects › Closing a window.
 - **Closing with unsaved files** — closing a window or a project, Quit and Settings' Restart now
   first ask once about the files with unsaved changes: Save (Save All), Don't Save or Cancel.
 - **Opening a big project** — while its files are read, Files says which ignored folders it
