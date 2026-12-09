@@ -16,7 +16,7 @@ use crate::{
     agent_loop::{now_ms, text_of},
     approval::Policy,
     mcp::mcp_tool_name,
-    tools::{AskAnswer, AskQuestion, EditStore, ToolCx, ToolUi},
+    tools::{AskAnswer, AskQuestion, EditStore, ToolCx, ToolUi, bash::ShellKind},
 };
 
 /// The summary's length cap (characters).
@@ -80,6 +80,179 @@ pub(super) fn render(text: &str, vars: &Vars) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Where a spot in a command line is, as its shell reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Spot {
+    /// Outside quotes.
+    Bare,
+    /// Inside `(…)`, `$(…)` and `` `…` ``: bare, each ending its own way.
+    Paren,
+    Subst,
+    Backtick,
+    Single,
+    Double,
+    /// bash's `$'…'`.
+    AnsiC,
+    /// `# …` to the end of the line.
+    Comment,
+    /// bash's `$((…))`, with the `(`s open inside it: no text goes in.
+    Arith(u32),
+    /// PowerShell's `<# … #>`: no text goes in.
+    Block,
+}
+
+/// [`render`] for a command line a shell of `shell` runs (a Run command
+/// node): each value is quoted for where it sits (`{input}`, `"{input}"`
+/// and `'{input}'` all work), so it reaches the command as the text it is
+/// and none of it runs. An error names a value put where text can't go.
+pub(super) fn render_command(text: &str, vars: &Vars, shell: ShellKind) -> Result<String, String> {
+    let powershell = shell == ShellKind::PowerShell;
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut stack = vec![Spot::Bare];
+    let mut escaped = false;
+    let mut word_start = true;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let spot = *stack.last().unwrap_or(&Spot::Bare);
+        if c == '{'
+            && !escaped
+            && let Some(close) = chars[i + 1..].iter().position(|&c| c == '}')
+        {
+            let name: String = chars[i + 1..i + 1 + close].iter().collect();
+            if let Some(value) = vars.0.get(name.as_str()) {
+                // Backticks take a level of `\` away: nothing is quoted safely there.
+                let quoted = if stack.contains(&Spot::Backtick) {
+                    None
+                } else if powershell {
+                    quote_powershell(value, spot)
+                } else {
+                    quote_bash(value, spot)
+                };
+                let quoted = quoted.ok_or_else(|| {
+                    format!("`{{{name}}}` is where its text can't be passed to the command as it is: put it in quotes, outside backticks.")
+                })?;
+                out.push_str(&quoted);
+                i += close + 2;
+                word_start = false;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+        let starts_word = word_start;
+        word_start = c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(');
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        let mut take = |want: char| {
+            let next = chars.get(i) == Some(&want);
+            if next {
+                out.push(want);
+                i += 1;
+            }
+            next
+        };
+        let single = |c: char| c == '\'' || powershell && matches!(c, '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}');
+        let double = |c: char| c == '"' || powershell && matches!(c, '\u{201c}' | '\u{201d}' | '\u{201e}');
+        let escape = if powershell { '`' } else { '\\' };
+        match spot {
+            Spot::Comment if c == '\n' => _ = stack.pop(),
+            Spot::Comment => {},
+            Spot::Block if c == '#' && take('>') => _ = stack.pop(),
+            Spot::Block => {},
+            Spot::Arith(open) if c == '(' => {
+                if let Some(top) = stack.last_mut() {
+                    *top = Spot::Arith(open + 1);
+                }
+            },
+            Spot::Arith(0) if c == ')' && take(')') => _ = stack.pop(),
+            Spot::Arith(open) if c == ')' => {
+                if let Some(top) = stack.last_mut() {
+                    *top = Spot::Arith(open.saturating_sub(1));
+                }
+            },
+            Spot::Arith(_) => {},
+            Spot::Single if single(c) => _ = stack.pop(),
+            Spot::Single => {},
+            Spot::AnsiC if c == '\\' => escaped = true,
+            Spot::AnsiC if c == '\'' => _ = stack.pop(),
+            Spot::AnsiC => {},
+            Spot::Double if c == escape => escaped = true,
+            Spot::Double if double(c) => _ = stack.pop(),
+            Spot::Double if c == '`' => stack.push(Spot::Backtick),
+            Spot::Double if c == '$' && take('(') => stack.push(if !powershell && take('(') { Spot::Arith(0) } else { Spot::Subst }),
+            Spot::Double => {},
+            _ if c == escape => escaped = true,
+            _ if single(c) => stack.push(Spot::Single),
+            _ if double(c) => stack.push(Spot::Double),
+            Spot::Backtick if c == '`' => _ = stack.pop(),
+            _ if c == '`' => stack.push(Spot::Backtick),
+            _ if c == '$' && !powershell && take('\'') => stack.push(Spot::AnsiC),
+            _ if c == '$' && !powershell && take('"') => stack.push(Spot::Double),
+            _ if c == '$' && take('(') => stack.push(if !powershell && take('(') { Spot::Arith(0) } else { Spot::Subst }),
+            _ if c == '@' && powershell && take('\'') => stack.push(Spot::Single),
+            _ if c == '@' && powershell && take('"') => stack.push(Spot::Double),
+            _ if c == '<' && powershell && take('#') => stack.push(Spot::Block),
+            _ if c == '(' => stack.push(Spot::Paren),
+            Spot::Paren | Spot::Subst if c == ')' => _ = stack.pop(),
+            _ if c == '#' && starts_word => stack.push(Spot::Comment),
+            _ => {},
+        }
+    }
+    Ok(out)
+}
+
+/// `value` as bash reads it back at `spot`; `None` where text can't go.
+fn quote_bash(value: &str, spot: Spot) -> Option<String> {
+    let in_double = || {
+        value.chars().fold(String::new(), |mut out, c| {
+            if matches!(c, '\\' | '"' | '$' | '`') {
+                out.push('\\');
+            }
+            out.push(c);
+            out
+        })
+    };
+    Some(match spot {
+        Spot::Bare | Spot::Paren | Spot::Subst => format!("\"{}\"", in_double()),
+        Spot::Double => in_double(),
+        Spot::Single => value.replace('\'', r"'\''"),
+        Spot::AnsiC => value.replace('\\', r"\\").replace('\'', r"\'"),
+        Spot::Comment => value.replace(['\n', '\r'], " "),
+        Spot::Backtick | Spot::Arith(_) | Spot::Block => return None,
+    })
+}
+
+/// `value` as PowerShell reads it back at `spot`; `None` where text can't
+/// go.
+fn quote_powershell(value: &str, spot: Spot) -> Option<String> {
+    let in_single = || {
+        value.chars().fold(String::new(), |mut out, c| {
+            if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
+                out.push(c);
+            }
+            out.push(c);
+            out
+        })
+    };
+    Some(match spot {
+        Spot::Bare | Spot::Paren | Spot::Subst => format!("'{}'", in_single()),
+        Spot::Single => in_single(),
+        Spot::Double => value.chars().fold(String::new(), |mut out, c| {
+            if matches!(c, '`' | '$' | '"' | '\u{201c}' | '\u{201d}' | '\u{201e}') {
+                out.push('`');
+            }
+            out.push(c);
+            out
+        }),
+        Spot::Comment => value.replace(['\n', '\r'], " "),
+        Spot::Backtick | Spot::AnsiC | Spot::Arith(_) | Spot::Block => return None,
+    })
 }
 
 /// Arguments with their string values rendered (nested ones too).
@@ -395,5 +568,35 @@ mod tests {
         assert_eq!(duration(Duration::from_secs(72)), "1m 12s");
         assert_eq!(duration(Duration::from_secs(8)), "8s");
         assert_eq!(status(&RunOutcome::Failure("x".into())), "failed: x");
+    }
+
+    fn vars(input: &str) -> Vars {
+        Vars(HashMap::from([("input", input.to_owned()), ("pr", "12".to_owned())]))
+    }
+
+    #[test]
+    fn command_values_reach_the_command_as_text() {
+        let text = "Use `cargo test` and \"$(touch x)\"; it's $HOME \\ done\nnext";
+        let bash = |template: &str| render_command(template, &vars(text), ShellKind::Bash).unwrap();
+        assert_eq!(
+            bash("gh pr comment {pr} --body \"{input}\""),
+            "gh pr comment \"12\" --body \"Use \\`cargo test\\` and \\\"\\$(touch x)\\\"; it's \\$HOME \\\\ done\nnext\""
+        );
+        assert_eq!(bash("echo {input}"), bash("echo \"{input}\""), "bare or in double quotes, the same");
+        assert_eq!(bash("echo '{input}'"), "echo 'Use `cargo test` and \"$(touch x)\"; it'\\''s $HOME \\ done\nnext'");
+        assert_eq!(bash("echo $'{input}'"), "echo $'Use `cargo test` and \"$(touch x)\"; it\\'s $HOME \\\\ done\nnext'");
+        assert_eq!(bash("echo \"$(printf %s {input})\""), "echo \"$(printf %s \"Use \\`cargo test\\` and \\\"\\$(touch x)\\\"; it's \\$HOME \\\\ done\nnext\")\"");
+        assert_eq!(bash("true # {input}"), "true # Use `cargo test` and \"$(touch x)\"; it's $HOME \\ done next");
+        assert_eq!(bash("echo \\{input}"), "echo \\{input}", "an escaped brace is a brace");
+        assert_eq!(bash("echo 'a' {input}"), format!("echo 'a' {}", bash("{input}")));
+        for nowhere in ["echo `echo {input}`", "echo $(( {input} + 1 ))"] {
+            assert!(render_command(nowhere, &vars(text), ShellKind::Bash).is_err(), "{nowhere}");
+        }
+        assert_eq!(bash("echo $((1 + 2)) {input}"), format!("echo $((1 + 2)) {}", bash("{input}")));
+
+        let powershell = |template: &str| render_command(template, &vars("it's `$(x)` \"q\""), ShellKind::PowerShell).unwrap();
+        assert_eq!(powershell("echo {input}"), "echo 'it''s `$(x)` \"q\"'");
+        assert_eq!(powershell("echo \"{input}\""), "echo \"it's ```$(x)`` `\"q`\"\"");
+        assert_eq!(powershell("echo '{input}'"), "echo 'it''s `$(x)` \"q\"'");
     }
 }
