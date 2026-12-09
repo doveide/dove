@@ -189,7 +189,11 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, window: &mut Wi
     let (changing, stopping, show_all, picked) = (state.changing, state.stopping, state.show_all, state.picked);
     let target = state.target.clone().or_else(|| default_target(&info));
 
-    if let Some(why) = &info.timed_out {
+    // A question with choices or words to type keeps its own controls once
+    // it timed out: Answer and resume would only approve.
+    if let Some(why) = &info.timed_out
+        && matches!(info.answers, AskAnswers::ApproveChange)
+    {
         return Some(timed_out_card(session, &id, &info, why, &t).into_any_element());
     }
 
@@ -763,7 +767,11 @@ pub fn board_section(session: &Entity<AgentSession>, approval: &Approval, spent:
             .gap(px(6.))
             .child(Btn::new("card-ask-change", "Change").tall().on_click(change))
             .child(Btn::new("card-ask-approve", "Approve").primary().tall().on_click(approve)),
-        _ => h_flex().gap(px(6.)).child(Btn::new("card-ask-open", "Answer").primary().tall().on_click(change)),
+        // Choices or words: the task's card has them, not the Change form.
+        _ => h_flex().gap(px(6.)).child(Btn::new("card-ask-open", "Answer").primary().tall().on_click({
+            let session = session.clone();
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| super::open_task(session.clone(), window, cx)
+        })),
     };
     Some(
         v_flex()

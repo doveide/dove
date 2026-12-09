@@ -316,7 +316,7 @@ fn pick_model(
 }
 
 /// The agents of `flow` at `node` (a path in a run: `swarm/inner`).
-fn agents_at<'a>(flow: &'a mut dove_flow::Flow, node: &str) -> impl Iterator<Item = &'a mut dove_flow::model::AgentNode> {
+pub(super) fn agents_at<'a>(flow: &'a mut dove_flow::Flow, node: &str) -> impl Iterator<Item = &'a mut dove_flow::model::AgentNode> {
     let node = node.rsplit('/').next().unwrap_or(node).to_owned();
     std::iter::once(&mut flow.graph)
         .chain(flow.swarms.values_mut().map(|swarm| &mut swarm.graph))

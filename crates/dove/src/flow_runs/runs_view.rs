@@ -305,7 +305,12 @@ impl RunsView {
             },
             {
                 let run = run.clone();
-                item("Delete this run", Box::new(move |view, _, cx| {
+                item("Delete this run", Box::new(move |view, window, cx| {
+                    // A run still going (one waiting on Ask me) keeps its file: its question is drawn from it.
+                    if super::live_runs(cx).contains_key(&run.head.id) {
+                        crate::workspace::notify(window, cx, crate::project::NoticeLevel::Info, "This run is still going. Stop it first, then delete it.".to_owned());
+                        return;
+                    }
                     if let Some(store) = super::store() {
                         let _ = store.delete(&run.head.flow, &run.head.id);
                     }
@@ -1139,6 +1144,8 @@ fn flow_choice(flow: &FlowId, cx: &App) -> FlowChoice {
 fn same_request(run: &RunRecord, window: &mut Window, cx: &mut App) {
     let choice = match flow_choice(&run.head.flow, cx) {
         FlowChoice::Saved(id) if run.head.try_run => FlowChoice::TestRun { flow: id, post: false, file: None },
+        // A project flow's try is a try too.
+        FlowChoice::File(path) if run.head.try_run => FlowChoice::TestRun { flow: run.head.flow.as_str().into(), post: false, file: Some(path) },
         other => other,
     };
     if let Some(session) = crate::tasks::start_on_flow(run.head.asked.clone(), Vec::new(), crate::tasks::StartOptions::default(), Some(choice), window, cx) {
@@ -1153,6 +1160,7 @@ pub const SAMPLE_REQUEST: &str = "Try this flow on a small, real example from th
 fn try_sample(flow: &FlowId, window: &mut Window, cx: &mut App) {
     let choice = match flow_choice(flow, cx) {
         FlowChoice::Saved(id) => FlowChoice::TestRun { flow: id, post: false, file: None },
+        FlowChoice::File(path) => FlowChoice::TestRun { flow: flow.as_str().into(), post: false, file: Some(path) },
         other => other,
     };
     if let Some(session) = crate::tasks::start_on_flow(SAMPLE_REQUEST.to_owned(), Vec::new(), crate::tasks::StartOptions::default(), Some(choice), window, cx) {
@@ -1167,28 +1175,49 @@ pub fn again_branch(number: u32, step: &str) -> String {
     format!("flow-run-{number}-again-{slug}")
 }
 
+/// The trigger a run again starts from: On prompt, else the flow's first
+/// trigger (a flow a pull request starts).
+fn again_trigger(flow: &dove_flow::Flow) -> Option<String> {
+    let triggers = || flow.graph.nodes.iter().filter(|node| node.kind.is_trigger());
+    let trigger = triggers().find(|node| matches!(node.kind, dove_flow::NodeKind::OnPrompt)).or_else(|| triggers().next())?;
+    Some(trigger.id.as_str().to_owned())
+}
+
+/// `branch`, or `branch-2`, `branch-3`… when a run again from the same step
+/// made it already (blocking).
+fn free_branch(root: &std::path::Path, branch: &str) -> String {
+    let taken = |name: &str| {
+        let mut command = std::process::Command::new("git");
+        command.arg("-C").arg(root).args(["rev-parse", "--verify", "--quiet", &format!("refs/heads/{name}")]);
+        dove_os::spawn::quiet(&mut command);
+        command.output().is_ok_and(|out| out.status.success())
+    };
+    (1..100).map(|n| if n == 1 { branch.to_owned() } else { format!("{branch}-{n}") }).find(|name| !taken(name)).unwrap_or_else(|| branch.to_owned())
+}
+
 /// "Run again from a step": a task in a worktree of its own (a copy of the
 /// files), on the flow, starting at `node` with the earlier steps' work;
 /// `model` for that step (saved to the flow when `save`).
 fn run_again(run: &Arc<RunRecord>, node: &str, model: Option<Arc<str>>, save: bool, window: &mut Window, cx: &mut App) {
-    if save
-        && let Some(model) = &model
-        && let Some(dir) = super::agent_dir()
-    {
-        let store = dove_flow::FlowStore::open(&dir);
-        if let Ok(mut flow) = store.load(&run.head.flow)
-            && let Some(found) = flow.graph.nodes.iter_mut().find(|found| found.id.as_str() == node)
-            && let dove_flow::NodeKind::Agent(agent) | dove_flow::NodeKind::TeamLead(agent) = &mut found.kind
-        {
-            agent.model = model.to_string();
-            if let Err(error) = store.save(&mut flow) {
-                crate::workspace::notify(window, cx, crate::project::NoticeLevel::Error, format!("Couldn't save the model to the flow: {error}"));
-            }
-        }
+    // Saved to the flow (one of yours or the project's, an agent in a team
+    // too). This run takes the model either way: the copy it runs in may
+    // not have the save, and a save that failed is said in a notice.
+    if let Some(model) = model.as_ref().filter(|_| save) {
+        let model = model.to_string();
+        super::trouble::save_flow(
+            run,
+            |flow| {
+                for agent in super::paused::agents_at(flow, node) {
+                    agent.model.clone_from(&model);
+                }
+            },
+            window,
+            cx,
+        );
     }
     let Some(root) = cx.try_global::<crate::panes::PaneDeps>().map(|deps| deps.project.read(cx).root().to_path_buf()) else { return };
-    let Some(trigger) = run.flow().and_then(|flow| flow.graph.nodes.iter().find(|node| matches!(node.kind, dove_flow::NodeKind::OnPrompt)).map(|node| node.id.as_str().to_owned()))
-    else {
+    let Some(trigger) = run.flow().as_ref().and_then(again_trigger) else {
+        crate::workspace::notify(window, cx, crate::project::NoticeLevel::Error, "This flow has nothing to start it from: add a trigger.".to_owned());
         return;
     };
     let name = run.name(&run.names(), node);
@@ -1197,11 +1226,11 @@ fn run_again(run: &Arc<RunRecord>, node: &str, model: Option<Arc<str>>, save: bo
     let payload = TriggerPayload {
         text: run.head.asked.clone(),
         files: Vec::new(),
-        data: Some(serde_json::json!({ "againFrom": { "run": run.head.id, "node": node, "model": model.as_deref().filter(|_| !save) } })),
+        data: Some(serde_json::json!({ "againFrom": { "run": run.head.id, "node": node, "model": model.as_deref() } })),
     };
     let made = cx.background_executor().spawn({
         let branch = branch.clone();
-        async move { crate::shell::branches::create_worktree(&root, &branch, &crate::shell::branches::task_trees(&root)) }
+        async move { crate::shell::branches::create_worktree(&root, &free_branch(&root, &branch), &crate::shell::branches::task_trees(&root)) }
     });
     window
         .spawn(cx, async move |cx| {
@@ -1232,5 +1261,36 @@ mod tests {
         assert_eq!(again_branch(21, "Coder"), "flow-run-21-again-coder");
         assert_eq!(again_branch(3, "Run tests?"), "flow-run-3-again-run-tests");
         assert_eq!(lower_first("Failed at Run tests"), "failed at Run tests");
+    }
+
+    #[test]
+    fn a_run_again_starts_from_the_flows_own_trigger() {
+        // A flow a pull request starts has no On prompt.
+        let mut flow = dove_flow::templates::template("blank").unwrap();
+        let prompt = flow.graph.nodes.iter().find(|node| matches!(node.kind, dove_flow::NodeKind::OnPrompt)).unwrap().id.to_string();
+        assert_eq!(again_trigger(&flow), Some(prompt));
+        for node in &mut flow.graph.nodes {
+            if matches!(node.kind, dove_flow::NodeKind::OnPrompt) {
+                node.kind = dove_flow::NodeKind::OnPullRequest { branch: None };
+                node.id = dove_flow::model::NodeId::new("pr");
+            }
+        }
+        assert_eq!(again_trigger(&flow).as_deref(), Some("pr"));
+        flow.graph.nodes.retain(|node| !node.kind.is_trigger());
+        assert_eq!(again_trigger(&flow), None);
+    }
+
+    #[test]
+    fn a_second_run_again_from_one_step_gets_a_branch_of_its_own() {
+        let dir = std::env::temp_dir().join(format!("dove-run-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success(), "git {args:?}");
+        git(&["init", "-q"]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "start"]);
+        assert_eq!(free_branch(&dir, "flow-run-21-again-coder"), "flow-run-21-again-coder");
+        git(&["branch", "flow-run-21-again-coder"]);
+        assert_eq!(free_branch(&dir, "flow-run-21-again-coder"), "flow-run-21-again-coder-2");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
