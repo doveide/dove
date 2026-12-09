@@ -1810,8 +1810,9 @@ impl DocProvider {
         // The file panes' indent.
         let options = lsp::FormattingOptions { tab_size: 4, insert_spaces: true, ..Default::default() };
         type Edits = std::result::Result<Option<Vec<lsp::TextEdit>>, dove_lsp::Error>;
-        // A server without range formatting formats the whole file, and
-        // only the edits inside the range's lines are kept.
+        // A server without range formatting formats the whole file: its
+        // edits are made only when they change nothing outside the range's
+        // lines (an edit may span them: dropping it could lose a line).
         let mut keep_lines = None;
         let request: std::pin::Pin<Box<dyn Future<Output = Edits>>> = match range {
             None => Box::pin(client.formatting(self.uri.clone(), options)),
@@ -1836,9 +1837,13 @@ impl DocProvider {
         let uri = self.uri.clone();
         let uri_key = self.uri_key.clone();
         cx.spawn(async move |cx| {
-            let mut edits = request.await?.unwrap_or_default();
-            if let Some(lines) = keep_lines {
-                edits = edits_within(edits, lines);
+            let edits = request.await?.unwrap_or_default();
+            if let Some(lines) = keep_lines
+                && !changes_only(&rope, &edits, lines, info.encoding)
+            {
+                return Err(anyhow!(
+                    "this language server formats only whole files, and formatting this one changes lines outside the selection: use Format Document"
+                ));
             }
             if edits.is_empty() {
                 return Ok(false);
@@ -2610,17 +2615,15 @@ fn compile_commands_dir(root: &Path) -> Option<PathBuf> {
         .map(|(_, dir)| dir)
 }
 
-/// The edits of a whole-file format that touch only `lines` (a line's
-/// break included: an edit may end at the start of the line after).
-fn edits_within(edits: Vec<lsp::TextEdit>, lines: std::ops::RangeInclusive<u32>) -> Vec<lsp::TextEdit> {
-    let (first, last) = (*lines.start(), *lines.end());
-    edits
-        .into_iter()
-        .filter(|edit| {
-            let end = edit.range.end;
-            edit.range.start.line >= first && (end.line <= last || (end.line == last + 1 && end.character == 0))
-        })
-        .collect()
+/// Whether a whole-file format's `edits` of `rope` leave the text outside
+/// `lines` (0-based, with their line breaks) as it was.
+fn changes_only(rope: &Rope, edits: &[lsp::TextEdit], lines: std::ops::RangeInclusive<u32>, encoding: PositionEncoding) -> bool {
+    let text = rope.to_string();
+    let after = edits::applied(&text, &edits::byte_edits(rope, edits, encoding));
+    let start = rope.line_start_offset(*lines.start() as usize);
+    let end = if (*lines.end() as usize + 1) < rope.lines_len() { rope.line_start_offset(*lines.end() as usize + 1) } else { text.len() };
+    let (before, behind) = (&text[..start], &text[end.max(start)..]);
+    after.len() >= before.len() + behind.len() && after.starts_with(before) && after.ends_with(behind)
 }
 
 #[cfg(test)]
@@ -2650,17 +2653,16 @@ mod tests {
     }
 
     #[test]
-    fn format_selection_keeps_only_the_selected_lines_edits() {
-        let edit = |a, b| lsp::TextEdit::new(range(a, b), String::new());
-        let edits = vec![
-            edit((2, 0), (2, 4)),
-            edit((5, 0), (5, 3)),
-            edit((7, 2), (8, 0)),
-            edit((6, 0), (9, 1)),
-            edit((9, 0), (9, 1)),
-        ];
-        let kept: Vec<_> = edits_within(edits, 5..=7).into_iter().map(|edit| edit.range).collect();
-        assert_eq!(kept, vec![range((5, 0), (5, 3)), range((7, 2), (8, 0))]);
+    fn format_selection_makes_a_whole_file_format_only_when_it_stays_in_the_selection() {
+        let rope = Rope::from("use std::io;\nuse  std::fmt;\nfn main() {}\n");
+        let edit = |a, b, text: &str| lsp::TextEdit::new(range(a, b), text.to_owned());
+        let utf8 = PositionEncoding::Utf8;
+        // Tidying line 2 alone.
+        assert!(changes_only(&rope, &[edit((1, 3), (1, 5), " ")], 1..=1, utf8));
+        // Sorting the imports rewrites line 1 too, even as one edit ending on line 2.
+        assert!(!changes_only(&rope, &[edit((0, 0), (1, 14), "use std::fmt;\nuse std::io;")], 1..=1, utf8));
+        assert!(!changes_only(&rope, &[edit((0, 8), (0, 10), "fmt"), edit((1, 9), (1, 12), "io")], 1..=1, utf8));
+        assert!(changes_only(&rope, &[edit((2, 0), (2, 0), "\n")], 2..=2, utf8));
     }
 
     /// An editor showing `text` as `path`, attached the way a file pane does.

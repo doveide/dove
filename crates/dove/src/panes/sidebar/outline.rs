@@ -244,6 +244,39 @@ fn push_rows(
     }
 }
 
+/// Who the symbol at `path` is, step by step from the top: its name, its
+/// kind and how many siblings before it have both.
+type SymbolKey = Vec<(String, SymbolKind, usize)>;
+
+fn key_at(symbols: &[OutlineSymbol], path: &[usize]) -> Option<SymbolKey> {
+    let mut level = symbols;
+    let mut key = Vec::new();
+    for &ix in path {
+        let symbol = level.get(ix)?;
+        let nth = level[..ix].iter().filter(|other| other.name == symbol.name && other.kind == symbol.kind).count();
+        key.push((symbol.name.clone(), symbol.kind, nth));
+        level = &symbol.children;
+    }
+    Some(key)
+}
+
+fn path_of(symbols: &[OutlineSymbol], key: &SymbolKey) -> Option<Vec<usize>> {
+    let mut level = symbols;
+    let mut path = Vec::new();
+    for (name, kind, nth) in key {
+        let ix = level.iter().enumerate().filter(|(_, symbol)| symbol.name == *name && symbol.kind == *kind).nth(*nth)?.0;
+        path.push(ix);
+        level = &level[ix].children;
+    }
+    Some(path)
+}
+
+/// `paths` of `old` symbols as paths of the same symbols in `new`, so a
+/// closed symbol stays closed when an edit moves it.
+pub fn same_symbols(old: &[OutlineSymbol], paths: &HashSet<Vec<usize>>, new: &[OutlineSymbol]) -> HashSet<Vec<usize>> {
+    paths.iter().filter_map(|path| key_at(old, path)).filter_map(|key| path_of(new, &key)).collect()
+}
+
 /// The symbol at `path`.
 pub fn symbol_at<'a>(symbols: &'a [OutlineSymbol], path: &[usize]) -> Option<&'a OutlineSymbol> {
     let (first, rest) = path.split_first()?;
@@ -495,7 +528,8 @@ impl OutlineView {
         // Compared, not copied and hashed: this runs every 2 s and on every
         // workspace notification.
         let text = file.read(cx).editor().read(cx).text().clone();
-        if text != self.text || self.status != Status::Ready {
+        // A slow answer is waited for, not asked for again on every tick.
+        if text != self.text || (self.status != Status::Ready && self.fetch_task.is_none()) {
             self.text = text;
             self.fetch(Duration::ZERO, cx);
         }
@@ -610,6 +644,7 @@ impl OutlineView {
                         if symbols.is_empty() && now.as_ref().is_some_and(|now| now.loading) && this.imports.is_none() {
                             this.status = Status::Starting(now.expect("checked"));
                         } else {
+                            this.collapsed = same_symbols(&this.symbols, &this.collapsed, &symbols);
                             this.symbols = symbols;
                             this.status = Status::Ready;
                         }
@@ -1649,5 +1684,16 @@ mod tests {
         );
         assert_eq!(stop_reason(failed, &[]), "Initialize failed: the language server closed the connection (exit code: 1). ");
         assert_eq!(stop_reason(None, &log(&["  "])), "");
+    }
+
+    #[test]
+    fn a_closed_symbol_stays_closed_when_an_edit_moves_it() {
+        let old = gutter();
+        let mut new = gutter();
+        new.insert(0, symbol("added", SymbolKind::FUNCTION, (0, 0), vec![]));
+        let closed: HashSet<Vec<usize>> = [vec![1], vec![3]].into();
+        let kept = same_symbols(&old, &closed, &new);
+        assert_eq!(kept, [vec![2], vec![4]].into());
+        assert!(same_symbols(&old, &closed, &[]).is_empty());
     }
 }

@@ -552,10 +552,8 @@ impl FilePanel {
         let lines = rope.lines_len();
         let start = rope.line_start_offset(added.start.min(lines));
         let end = if added.end >= lines { rope.len() } else { rope.line_start_offset(added.end) };
-        let mut text: String = removed.iter().map(|line| format!("{line}\n")).collect();
-        if added.end >= lines && !rope.to_string().ends_with('\n') {
-            text.pop();
-        }
+        let open_end = rope.len() > 0 && !rope.to_string().ends_with('\n');
+        let text = lines_back(removed, open_end && added.end >= lines, open_end && added.start >= lines);
         self.editor.update(cx, |editor, cx| {
             editor.set_selected_range(start..end, cx);
             editor.replace(text, window, cx);
@@ -637,6 +635,21 @@ pub(super) fn removed_line(line: &str, line_height: Pixels, t: &Tokens) -> Div {
         )
 }
 
+/// The text that puts `removed` back: a line break after each, but
+/// none after the last when `to_open_end` (they end a buffer with no final
+/// line break), and one before them when `after_last_line` (they go after
+/// that buffer's last line).
+fn lines_back(removed: &[String], to_open_end: bool, after_last_line: bool) -> String {
+    let mut text: String = removed.iter().map(|line| format!("{line}\n")).collect();
+    if to_open_end {
+        text.pop();
+    }
+    if after_last_line && !removed.is_empty() {
+        text.insert(0, '\n');
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::{change_at, kept_base, place};
@@ -697,5 +710,13 @@ mod tests {
         assert_eq!(change_at(&blocks, 6), Some(1));
         assert_eq!(change_at(&blocks, 5), None);
         assert_eq!(change_at(&blocks, 7), None);
+    }
+
+    #[test]
+    fn lines_put_back_after_an_open_last_line_start_on_their_own() {
+        let removed = ["c".to_owned()];
+        assert_eq!(super::lines_back(&removed, true, true), "\nc");
+        assert_eq!(super::lines_back(&removed, true, false), "c");
+        assert_eq!(super::lines_back(&removed, false, false), "c\n");
     }
 }

@@ -100,7 +100,12 @@ pub struct Conversation {
     pub requested: Vec<String>,
     pub threads: Vec<Thread>,
     pub checks: Vec<Check>,
+    /// The first 100 changed files (GitHub lists no more in one answer).
     pub files: Vec<PrFile>,
+    /// How many files it changes, and lines added and removed, in all.
+    pub changed_files: u32,
+    pub additions: u32,
+    pub deletions: u32,
 }
 
 impl Conversation {
@@ -348,6 +353,9 @@ struct RawPr {
     review_requests: Nodes<ReviewRequest>,
     latest_reviews: Nodes<RawReview>,
     files: Nodes<RawFile>,
+    changed_files: u32,
+    additions: u32,
+    deletions: u32,
     commits: Nodes<CommitNode>,
     review_threads: Nodes<RawThread>,
 }
@@ -466,6 +474,9 @@ pub fn parse(json: &str) -> Result<Conversation, GhError> {
         threads,
         checks,
         files: pr.files.nodes.into_iter().map(|file| PrFile { path: file.path, additions: file.additions, deletions: file.deletions, change: file.change_type }).collect(),
+        changed_files: pr.changed_files,
+        additions: pr.additions,
+        deletions: pr.deletions,
     })
 }
 
@@ -473,7 +484,7 @@ const QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){viewer{log
     number title url isDraft state mergedAt mergeCommit{oid} author{login} headRefName baseRefName reviewDecision mergeable \
     reviewRequests(first:20){nodes{requestedReviewer{...on User{login} ...on Team{name}}}} \
     latestReviews(first:20){nodes{author{login} state body submittedAt}} \
-    files(first:100){nodes{path additions deletions changeType}} \
+    files(first:100){nodes{path additions deletions changeType}} changedFiles additions deletions \
     commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename \
     ...on CheckRun{name status conclusion title detailsUrl} ...on StatusContext{context state description targetUrl}}}}}}} \
     reviewThreads(first:100){nodes{id path line originalLine isResolved isOutdated \
@@ -544,6 +555,7 @@ mod tests {
             "reviewRequests": {"nodes": []},
             "latestReviews": {"nodes": [{"author": {"login": "lena-k"}, "state": "CHANGES_REQUESTED", "body": "Nice. A few things before merge.", "submittedAt": "2026-12-07T10:00:00Z"}]},
             "files": {"nodes": [{"path": "crates/dove-git/src/gutter.rs", "additions": 26, "deletions": 7, "changeType": "MODIFIED"}]},
+            "changedFiles": 140, "additions": 900, "deletions": 70,
             "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": [
                 {"__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": "SUCCESS", "title": null, "detailsUrl": "https://x/1"},
                 {"__typename": "CheckRun", "name": "clippy", "status": "COMPLETED", "conclusion": "FAILURE", "title": "2 warnings", "detailsUrl": "https://x/2"},
@@ -570,6 +582,8 @@ mod tests {
         assert_eq!(conversation.checks_passed(), (2, 3));
         assert_eq!(conversation.checks[1].title.as_deref(), Some("2 warnings"));
         assert_eq!(conversation.blockers().as_deref(), Some("Needs lena-k's approval and a passing clippy"));
+        // GitHub lists 100 files at most; the count is the pull request's.
+        assert_eq!((conversation.files.len(), conversation.changed_files), (1, 140));
     }
 
     #[test]

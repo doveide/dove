@@ -256,7 +256,7 @@ impl ChangesPage {
 
     fn render_pull_sub(&self, pr: &Conversation, tab: PullTab, t: &Tokens, cx: &mut Context<Self>) -> Div {
         let (passed, total) = pr.checks_passed();
-        let labels: Vec<SharedString> = vec!["Conversation".into(), format!("Files {}", pr.files.len()).into(), if total == 0 { "Checks".into() } else { format!("Checks {passed} of {total}").into() }];
+        let labels: Vec<SharedString> = vec!["Conversation".into(), format!("Files {}", pr.changed_files).into(), if total == 0 { "Checks".into() } else { format!("Checks {passed} of {total}").into() }];
         let picked = match tab {
             PullTab::Conversation => 0,
             PullTab::Files => 1,
@@ -1047,7 +1047,7 @@ impl ChangesPage {
                 .gap(px(8.))
                 .px(px(14.))
                 .pb(px(8.))
-                .child(div().flex_1().text_size(px(12.)).text_color(t.text_muted).child(format!("{} \u{b7} +{} \u{2212}{}", model::files(pr.files.len()), pr.files.iter().map(|file| file.additions).sum::<u32>(), pr.files.iter().map(|file| file.deletions).sum::<u32>())))
+                .child(div().flex_1().text_size(px(12.)).text_color(t.text_muted).child(format!("{} \u{b7} +{} \u{2212}{}", model::files(pr.changed_files as usize), pr.additions, pr.deletions)))
                 .child(Btn::new("pull-open-diff", "Open the diff").outline().on_click(cx.listener(move |this, _, window, cx| this.open_pr_diff(number, window, cx)))),
         );
         for (ix, file) in pr.files.iter().enumerate() {
