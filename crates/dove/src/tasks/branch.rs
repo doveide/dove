@@ -50,6 +50,28 @@ pub fn merged(session: &Entity<AgentSession>, cx: &App) -> bool {
     cx.try_global::<Branched>().is_some_and(|branched| branched.merged.contains(&session.entity_id()))
 }
 
+/// Whether `session` is a task in a worktree of its own that stopped
+/// working and whose branch wasn't read since: until it is, whether its
+/// work waits for review or is done isn't known (it stays in Working, so
+/// it moves to Ready to review and says so, not to Done first).
+pub fn unread(session: &Entity<AgentSession>, cx: &App) -> bool {
+    let Some(branched) = cx.try_global::<Branched>() else { return false };
+    let s = session.read(cx);
+    let id = session.entity_id();
+    let seen = branched.seen.get(&id).copied();
+    if s.is_working() || (seen.is_none() && !branches::is_task_tree(s.cwd())) {
+        return false;
+    }
+    waits_for_read((false, s.last_activity()), seen, branched.reading.contains_key(&id), branched.merged.contains(&id))
+}
+
+/// [`unread`]'s rule: a task stopped (`now`) waits for its branch's read
+/// while one runs, or until its watch saw it stopped this way (`seen`),
+/// unless its branch was merged (nothing left to read).
+fn waits_for_read(now: (bool, Instant), seen: Option<(bool, Instant)>, reading: bool, merged: bool) -> bool {
+    !merged && (reading || seen != Some(now))
+}
+
 /// Watch the tasks: one in a task worktree has its branch read whenever it
 /// stops working. Once (from [`super::init`]).
 pub(super) fn init(cx: &mut App) {
@@ -178,4 +200,25 @@ pub fn discard(session: &Entity<AgentSession>, window: &mut Window, cx: &mut App
             });
         })
         .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::waits_for_read;
+
+    /// A stopped task waits for its branch's read until its watch saw it
+    /// stop and the read it started is done; a merged one never does.
+    #[test]
+    fn a_stopped_task_waits_for_its_branch_to_be_read() {
+        let at = Instant::now();
+        let stopped = (false, at);
+        assert!(waits_for_read(stopped, None, false, false), "not watched yet");
+        assert!(waits_for_read(stopped, Some((true, at)), false, false), "seen still working");
+        assert!(waits_for_read(stopped, Some((false, at - Duration::from_secs(1))), false, false), "something happened since");
+        assert!(waits_for_read(stopped, Some(stopped), true, false), "being read");
+        assert!(!waits_for_read(stopped, Some(stopped), false, false), "read");
+        assert!(!waits_for_read(stopped, None, true, true), "merged: nothing to read");
+    }
 }
