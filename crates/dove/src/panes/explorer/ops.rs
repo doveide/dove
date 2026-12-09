@@ -159,8 +159,14 @@ pub(crate) fn stem_len(name: &str, is_dir: bool) -> usize {
     }
 }
 
+/// Whether `path` is inside another of `paths`: it goes with that folder,
+/// so delete, move and copy leave it out.
+pub(crate) fn inside_another<'a>(path: &Path, paths: impl IntoIterator<Item = &'a Path>) -> bool {
+    paths.into_iter().any(|other| other != path && path.starts_with(other))
+}
+
 /// Where each of `paths` goes when dragged into `folder` (`from`, `to`),
-/// leaving out those already there; or why the move can't happen: a folder
+/// leaving out those already there or inside another of `paths`; or why the move can't happen: a folder
 /// into itself or one of its own folders, or a name `folder` already has
 /// (`exists` says which paths are taken).
 pub(crate) fn move_plan(paths: &[PathBuf], folder: &Path, exists: impl Fn(&Path) -> bool) -> Result<Vec<(PathBuf, PathBuf)>, String> {
@@ -170,7 +176,7 @@ pub(crate) fn move_plan(paths: &[PathBuf], folder: &Path, exists: impl Fn(&Path)
         if folder.starts_with(path) {
             return Err(format!("{} can't go into itself.", name.to_string_lossy()));
         }
-        if path.parent() == Some(folder) {
+        if path.parent() == Some(folder) || inside_another(path, paths.iter().map(PathBuf::as_path)) {
             continue;
         }
         let to = folder.join(name);
@@ -196,6 +202,7 @@ pub(crate) fn copy_plan(
     let mut taken: Vec<PathBuf> = Vec::new();
     paths
         .iter()
+        .filter(|path| !inside_another(path, paths.iter().map(PathBuf::as_path)))
         .filter_map(|path| {
             let name = path.file_name()?;
             if folder.starts_with(path) {
@@ -383,5 +390,17 @@ mod tests {
         assert_eq!(stem_len(".gitignore", false), 10);
         assert_eq!(stem_len("Makefile", false), 8);
         assert_eq!(stem_len("v1.2", true), 4);
+    }
+
+    #[test]
+    fn a_folder_selected_with_its_own_files_goes_alone() {
+        let folder = PathBuf::from("/p/src");
+        let paths = vec![folder.clone(), folder.join("main.rs"), folder.join("sub/lib.rs"), PathBuf::from("/p/README.md")];
+        let to = Path::new("/q");
+        let moved: Vec<PathBuf> = move_plan(&paths, to, |_| false).unwrap().into_iter().map(|(from, _)| from).collect();
+        assert_eq!(moved, [folder.clone(), PathBuf::from("/p/README.md")]);
+        let copied: Vec<PathBuf> = copy_plan(&paths, to, |_| false).into_iter().map(|(from, _)| from).collect();
+        assert_eq!(copied, moved);
+        assert!(!inside_another(Path::new("/p/srcs"), [folder.as_path()]));
     }
 }
