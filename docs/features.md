@@ -952,7 +952,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   found installed or running (Get Ollama, Check again); offline, keys are saved and checked once
   back. **Who does what**: a model for Ask AI, Lead, Worker, Reviewer, Tester, small jobs and
   suggestions, leaning toward best results, a balance or the lowest cost, with what each costs a
-  typical use and a daily spend limit. "Open dove" lands in the Code tab with the README open
+  typical use and a daily spend limit (the balance is picked by itself only while no job has a
+  model of yours, and $5 a day suggested only on the very first launch: running the welcome
+  again replaces nothing until you pick). "Open dove" lands in the Code tab with the README open
   and the Agents panel greeting: what was set up (the project and its files, the models, who
   does what and the limit) and three first things to try, over a box that reads "Ask AI, or
   describe a task" and starts on Ask (Always allow only if you chose it in Settings › Agents),
