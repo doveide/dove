@@ -27,7 +27,7 @@ use dove_llm::Json;
 
 use super::{
     Guard,
-    behaviour::{Planned, Ran, call_paths, describe},
+    behaviour::{Planned, Ran, call_paths, describe, writes},
     engine::{Act, GuardBook, Guards},
     matcher::Compiled,
     replay::{self, Block, Scope, Step, Transcript},
@@ -296,7 +296,8 @@ fn replay_one(compiled: &Arc<Compiled>, transcript: &Transcript) -> Vec<Backtest
             }
             // What it spent, and what its calls did.
             let now = base + Duration::from_millis((step.at - start).max(0) as u64);
-            let sightings = guards.behaviour.spent(now, step.cost_usd, step.output, None);
+            let writes_files = step.calls().any(|call| writes(&call.name));
+            let sightings = guards.behaviour.spent(now, step.cost_usd, step.output, writes_files, None);
             note(&mut step_seen, &sightings);
             guards.sightings(sightings);
             let diffs: Vec<Vec<Diff>> = step

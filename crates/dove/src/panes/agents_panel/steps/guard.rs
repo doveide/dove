@@ -59,8 +59,9 @@ fn waits(firing: &GuardFiring) -> bool {
 }
 
 /// Why it stepped in: a judge's verdict, a teammate's overlap as the
-/// correction words it ("…would conflict with Alice's work"), else what
-/// the guard is for. A pause still open says it on its card instead.
+/// correction words it ("…would conflict with Alice's work"), else the
+/// reason every place gives ([`crate::panes::agent::guard_reason`]). A
+/// pause still open says it on its card instead.
 fn reason(firing: &GuardFiring) -> Option<SharedString> {
     if waits(firing) {
         return None;
@@ -70,8 +71,7 @@ fn reason(firing: &GuardFiring) -> Option<SharedString> {
         GuardTrigger::Behaviour { detector: dove_agents::Detector::TeamOverlap, .. } if !firing.message.trim().is_empty() => {
             firing.message.trim().lines().next().unwrap_or_default().trim_start_matches("Live Share: ").to_string()
         }
-        _ if !firing.why.trim().is_empty() => firing.why.trim().to_string(),
-        _ => firing.summary.clone(),
+        _ => crate::panes::agent::guard_reason(firing),
     };
     let text = text.trim();
     (!text.is_empty()).then(|| SharedString::from(text.to_string()))

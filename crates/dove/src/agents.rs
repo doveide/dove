@@ -2703,6 +2703,11 @@ pub(crate) mod tests {
     use std::prelude::rust_2024::test;
 
     pub(crate) fn session() -> AgentSession {
+        session_in(".")
+    }
+
+    /// A blank session working in `cwd`.
+    pub(crate) fn session_in(cwd: &str) -> AgentSession {
         AgentSession::blank(
             AgentInfo {
                 name: "Test".into(),
@@ -2711,7 +2716,7 @@ pub(crate) mod tests {
                 install: InstallState::Installed,
                 signed_in: None,
             },
-            PathBuf::from("."),
+            PathBuf::from(cwd),
         )
     }
 
