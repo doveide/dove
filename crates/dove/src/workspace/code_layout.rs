@@ -1059,10 +1059,22 @@ impl Workspace {
         });
     }
 
-    /// Close each of `panels`, each asking first as its ✕ would.
+    /// Close each of `panels`, each asking first as its ✕ would. While one
+    /// asks, the rest wait for its answer: the next question would cancel it.
     pub(crate) fn close_panels(&mut self, panels: Vec<PanelId>, window: &mut Window, cx: &mut Context<Self>) {
-        for panel in panels {
+        let mut panels = panels.into_iter();
+        while let Some(panel) = panels.next() {
             self.close_panel(panel, window, cx);
+            let asked = self.views.find(|slot| slot.dock.read(cx).panel(panel).is_some()).is_some();
+            if let Some(answered) = asked.then(|| crate::chrome::confirm::Confirm::answered(window, cx)).flatten() {
+                let rest: Vec<PanelId> = panels.collect();
+                cx.spawn_in(window, async move |this, cx| {
+                    answered.await;
+                    let _ = this.update_in(cx, |this, window, cx| this.close_panels(rest, window, cx));
+                })
+                .detach();
+                return;
+            }
         }
     }
 
