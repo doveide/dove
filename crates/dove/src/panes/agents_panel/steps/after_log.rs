@@ -18,14 +18,15 @@ impl TaskView {
     /// The lines under the log of item `range` of `from`'s transcript, at
     /// work; `None` when no kind has one.
     pub(super) fn after_log(&self, from: From, range: Range<usize>, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
-        // Each kind's calls, in order (copied: drawing a line needs `cx`).
+        // Each kind's calls, in order (copied: drawing a line needs `cx`),
+        // of the kinds with lines there: a turn's output and diffs are big.
         let mut kinds: Vec<(&'static str, Vec<ToolCall>)> = Vec::new();
         {
             let source = self.source(from, cx)?;
             let session = source.read(cx);
             for item in session.items().get(range.clone())? {
                 let Item::Tool(call) = item else { continue };
-                if !is_work(call) {
+                if !is_work(call) || !kind_of(call).has_after_log() {
                     continue;
                 }
                 let id = kind_of(call).id();

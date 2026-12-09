@@ -160,6 +160,10 @@ impl Kind for Web {
                 .into_any_element(),
         )
     }
+
+    fn has_after_log(&self) -> bool {
+        true
+    }
 }
 
 /// Which of the tools a call is.

@@ -418,14 +418,15 @@ impl TaskView {
         }
         let fade = TextViewMotion::default().with_stream_fade(crate::motion::duration(Duration::from_millis(180), cx));
         let shown = self.shown().clone();
-        // Replies first: their markdown grows as they stream.
+        // Replies first: their markdown grows as they stream (only those
+        // that changed are copied; a thought's token rebuilds too).
         let texts: Vec<(usize, String)> = shown
             .read(cx)
             .items()
             .iter()
             .enumerate()
             .filter_map(|(ix, item)| match item {
-                Item::Assistant { text, .. } if !text.trim().is_empty() => Some((ix, text.clone())),
+                Item::Assistant { text, .. } if !text.trim().is_empty() && self.replies.get(&ix).is_none_or(|reply| !reply.shows(text)) => Some((ix, text.clone())),
                 _ => None,
             })
             .collect();
