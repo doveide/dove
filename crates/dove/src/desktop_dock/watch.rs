@@ -80,7 +80,9 @@ impl Watch {
                             _ => None,
                         }
                     })
-                    .map(|detail| first_line(&detail).into()),
+                    // A command whole (the card says how many lines more,
+                    // and allows it only when it shows all); else a line.
+                    .map(|detail| crate::tasks::request_parts(&approval.title, Some(&detail)).command.unwrap_or_else(|| first_line(&detail)).into()),
                 options: approval.options.clone(),
             });
             let work = session.work();
