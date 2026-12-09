@@ -170,7 +170,9 @@ impl Walk<'_> {
     /// Call `visit` with every file in scope, on several threads, once each,
     /// in no particular order.
     pub fn run(&self, visit: &(dyn Fn(&Path) + Sync)) -> Ended {
-        let (first, rest) = match self.roots.split_first() {
+        // A place to look that is never sent isn't looked in, as what is in one isn't.
+        let roots: Vec<&PathBuf> = self.roots.iter().filter(|root| !crate::privacy::blocked(self.cwd, root, root.is_dir())).collect();
+        let (first, rest) = match roots.split_first() {
             Some(split) => split,
             None => return Ended::Complete,
         };

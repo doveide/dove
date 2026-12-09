@@ -75,7 +75,7 @@ pub const SETTINGS: &[Setting] = &[
         .words("thinking reasoning effort")
         .on_change(sync_agent_config),
     Setting::new(ids::NEVER_SEND, Page::Ai, "What gets sent", "Never send these files", Def::Strs(&[".env", "*.pem", "secrets/"]), Control::Chips { add: "*.key" })
-        .desc("Matched files are never read by AI, even if you add them.")
+        .desc("Agents can't read, search or attach matched files. Commands an agent runs can still open them.")
         .words("privacy secrets ignore exclude")
         .on_change(sync_agent_config),
     Setting::new(ids::FILE_LIST, Page::Ai, "What gets sent", "Send the project's file list", Def::Bool(true), Control::Toggle)

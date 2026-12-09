@@ -213,3 +213,15 @@ fn missing_paths_are_named() {
     assert!(failed(&h, json!({ "query": "needle", "paths": ["nope"] })).contains("nope not found"));
     assert!(failed(&h, json!({ "query": "" })).contains("`query` is required"));
 }
+
+#[test]
+fn never_send_files_named_as_places_to_look_are_skipped() {
+    let h = Harness::new();
+    h.write_file(".env", "TOKEN=needle\n");
+    h.write_file("secrets/key.txt", "KEY=needle\n");
+    h.write_file("a.txt", "needle\n");
+    for paths in [json!([".env"]), json!(["secrets"]), json!(["secrets/key.txt"]), json!([".env", "a.txt"])] {
+        let text = ok(&h, json!({ "query": "needle", "paths": paths }));
+        assert!(!text.contains("TOKEN") && !text.contains("KEY"), "{paths}: {text}");
+    }
+}
