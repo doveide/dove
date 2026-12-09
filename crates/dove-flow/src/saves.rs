@@ -119,7 +119,8 @@ pub fn list(dir: &Path) -> Vec<Save> {
 
 /// The newest save in `dir`, reading only that one.
 pub fn newest(dir: &Path) -> Option<Save> {
-    let at = fs::read_dir(dir).ok()?.filter_map(Result::ok).filter_map(|entry| entry.path().file_stem()?.to_str()?.parse::<u64>().ok()).max()?;
+    let at =
+        fs::read_dir(dir).ok()?.filter_map(Result::ok).filter_map(|entry| entry.path().file_stem()?.to_str()?.parse::<u64>().ok()).max()?;
     read(&dir.join(format!("{at}.json")))
 }
 

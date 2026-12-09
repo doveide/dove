@@ -104,11 +104,7 @@ impl Captured {
             return;
         }
         let Body::Whole(text) = &self.body else { return };
-        let written = self
-            .path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&self.path, text));
+        let written = self.path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&self.path, text));
         match written {
             Ok(()) => self.artifact = Some(self.path.clone()),
             Err(error) => self.error = Some(error.to_string()),
@@ -118,11 +114,7 @@ impl Captured {
 
 impl Spill {
     fn start(path: &Path, whole: String) -> Self {
-        let opened = path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| File::create(path))
-            .map(BufWriter::new);
+        let opened = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| File::create(path)).map(BufWriter::new);
         let mut spill = match opened {
             Ok(file) => Spill { file: Some(file), head: String::new(), tail: Tail::default(), error: None },
             Err(error) => Spill { file: None, head: String::new(), tail: Tail::default(), error: Some(error.to_string()) },

@@ -72,17 +72,12 @@ impl RunFacts {
                     .find(|message| message.kind == MessageKind::Result && *message.from == *agent.name)
                     .map(|message| plain_line(&message.body))
                     .filter(|line| line != "done");
-                let summary = result.unwrap_or_else(|| agent.task.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default().to_owned());
+                let summary = result
+                    .unwrap_or_else(|| agent.task.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default().to_owned());
                 WorkerFact { name: agent.name.clone(), summary }
             })
             .collect();
-        Self {
-            title: session.has_title().then(|| session.title().to_string()),
-            prompt,
-            answer,
-            workers,
-            elapsed: run_span(session),
-        }
+        Self { title: session.has_title().then(|| session.title().to_string()), prompt, answer, workers, elapsed: run_span(session) }
     }
 }
 
@@ -296,8 +291,14 @@ mod tests {
                     worker("Server", "[Server] Apply codes on the server.\nKeep cents."),
                     worker("Web", "[Web] Add the code field."),
                 ]),
-                result("Server", "<agent-report from=\"r1\" agent=\"Server\"><output>`POST /api/apply-code`, validation and rounding in cents</output></agent-report>"),
-                Event::ItemAdded(Item::Assistant { id: "a1".into(), text: "Shoppers can enter a discount code at checkout.\n\n- Server and Web are done.".into() }),
+                result(
+                    "Server",
+                    "<agent-report from=\"r1\" agent=\"Server\"><output>`POST /api/apply-code`, validation and rounding in cents</output></agent-report>",
+                ),
+                Event::ItemAdded(Item::Assistant {
+                    id: "a1".into(),
+                    text: "Shoppers can enter a discount code at checkout.\n\n- Server and Web are done.".into(),
+                }),
             ],
         );
         let facts = RunFacts::of(&session);
@@ -333,15 +334,25 @@ mod tests {
     fn without_an_answer_or_workers_the_prompt_says_what() {
         let facts = RunFacts { prompt: "Fix the off-by-one in the pager.\nIt skips the last page.".into(), ..RunFacts::default() };
         assert_eq!(title(&facts), "Fix the off-by-one in the pager");
-        assert_eq!(description(&facts), "## What\nFix the off-by-one in the pager.\nIt skips the last page.\n\nMade with dove \u{b7} 1 agent");
+        assert_eq!(
+            description(&facts),
+            "## What\nFix the off-by-one in the pager.\nIt skips the last page.\n\nMade with dove \u{b7} 1 agent"
+        );
     }
 
     /// An answer that only leads into a list ("Done:" and its points)
     /// says what through the list, a lead of more than a word kept.
     #[test]
     fn a_list_after_a_lead_in_says_what() {
-        let done = RunFacts { answer: "Done:\n- Dragging a tab shows five drop zones.\n- Esc cancels a drag.\n\nAsk if you want more.".into(), ..RunFacts::default() };
-        assert!(description(&done).starts_with("## What\n- Dragging a tab shows five drop zones.\n- Esc cancels a drag.\n\nMade with"), "{}", description(&done));
+        let done = RunFacts {
+            answer: "Done:\n- Dragging a tab shows five drop zones.\n- Esc cancels a drag.\n\nAsk if you want more.".into(),
+            ..RunFacts::default()
+        };
+        assert!(
+            description(&done).starts_with("## What\n- Dragging a tab shows five drop zones.\n- Esc cancels a drag.\n\nMade with"),
+            "{}",
+            description(&done)
+        );
         let lead = RunFacts { answer: "Two things changed:\n\n* The tree sorts lazily.\n".into(), ..RunFacts::default() };
         assert!(description(&lead).starts_with("## What\nTwo things changed:\n- The tree sorts lazily.\n\n"), "{}", description(&lead));
         let plain = RunFacts { answer: "Works now: the pager stops at the last page.".into(), ..RunFacts::default() };
@@ -370,7 +381,10 @@ mod tests {
     #[test]
     fn commits_give_a_title_and_a_list() {
         let subjects = vec!["Cap codes at half off".to_string(), "Add discount codes".to_string()];
-        assert_eq!(from_commits(&subjects), ("Cap codes at half off".into(), "## Changes\n- Add discount codes\n- Cap codes at half off".into()));
+        assert_eq!(
+            from_commits(&subjects),
+            ("Cap codes at half off".into(), "## Changes\n- Add discount codes\n- Cap codes at half off".into())
+        );
         assert_eq!(from_commits(&subjects[..1]), ("Cap codes at half off".into(), String::new()));
     }
 }

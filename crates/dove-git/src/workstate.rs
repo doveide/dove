@@ -104,11 +104,7 @@ pub fn collect(root: &Path, caps: &Caps) -> Result<WorkFiles> {
         Err(err) if err.code() == ErrorCode::UnbornBranch => bail!("HEAD has no commit yet"),
         Err(err) => return Err(err).context("reading HEAD"),
     };
-    let branch = if head.is_branch() {
-        head.shorthand().ok().map(str::to_owned)
-    } else {
-        None
-    };
+    let branch = if head.is_branch() { head.shorthand().ok().map(str::to_owned) } else { None };
     let head_id = head.peel_to_commit().context("HEAD is not a commit")?.id();
     let head = head_id.to_string();
 
@@ -120,20 +116,12 @@ pub fn collect(root: &Path, caps: &Caps) -> Result<WorkFiles> {
     let (base, ahead, behind) = match &default_id {
         Some(id) => {
             let (ahead, behind) = repo.graph_ahead_behind(head_id, Oid::from_str(id)?)?;
-            (
-                compare::merge_base(root, &head, id)?,
-                count(ahead),
-                count(behind),
-            )
+            (compare::merge_base(root, &head, id)?, count(ahead), count(behind))
         }
         None => (None, 0, 0),
     };
 
-    let mut changed = compare::compare(
-        root,
-        &Side::Revision(base.clone().unwrap_or_else(|| head.clone())),
-        &Side::Workdir,
-    )?;
+    let mut changed = compare::compare(root, &Side::Revision(base.clone().unwrap_or_else(|| head.clone())), &Side::Workdir)?;
     changed.retain(|path| !is_submodule(path) && !path.path().ends_with('/'));
     changed.sort_by(|a, b| a.path().cmp(b.path()));
     let mut budget = Budget { caps, used: 0 };
@@ -149,14 +137,7 @@ pub fn collect(root: &Path, caps: &Caps) -> Result<WorkFiles> {
         }
     }
 
-    let root_commit = root_commit(
-        &repo,
-        default_id
-            .as_deref()
-            .map(Oid::from_str)
-            .transpose()?
-            .unwrap_or(head_id),
-    )?;
+    let root_commit = root_commit(&repo, default_id.as_deref().map(Oid::from_str).transpose()?.unwrap_or(head_id))?;
     Ok(WorkFiles {
         branch,
         head,
@@ -177,10 +158,7 @@ pub fn user_name(root: &Path) -> Option<String> {
         Ok(repo) => repo.config().ok()?,
         Err(_) => git2::Config::open_default().ok()?,
     };
-    config
-        .get_string("user.name")
-        .ok()
-        .filter(|name| !name.trim().is_empty())
+    config.get_string("user.name").ok().filter(|name| !name.trim().is_empty())
 }
 
 /// `origin/<trunk>` when the remote has it, else the local trunk.
@@ -189,9 +167,7 @@ fn default_ref(repo: &Repository, trunk: String) -> Option<String> {
     if repo.find_branch(&remote, BranchType::Remote).is_ok() {
         return Some(remote);
     }
-    repo.find_branch(&trunk, BranchType::Local)
-        .is_ok()
-        .then_some(trunk)
+    repo.find_branch(&trunk, BranchType::Local).is_ok().then_some(trunk)
 }
 
 fn count(commits: usize) -> u32 {
@@ -199,19 +175,13 @@ fn count(commits: usize) -> u32 {
 }
 
 fn is_submodule(path: &ChangedPath) -> bool {
-    [&path.old, &path.new]
-        .into_iter()
-        .flatten()
-        .any(compare::Version::is_submodule)
+    [&path.old, &path.new].into_iter().flatten().any(compare::Version::is_submodule)
 }
 
 /// The remotes' URLs, `origin` first, each once.
 fn remote_urls(repo: &Repository) -> Result<Vec<String>> {
     let names = repo.remotes()?;
-    let mut names: Vec<&str> = names
-        .iter()
-        .filter_map(|name| name.ok().flatten())
-        .collect();
+    let mut names: Vec<&str> = names.iter().filter_map(|name| name.ok().flatten()).collect();
     names.sort_by_key(|name| *name != "origin");
     let mut urls: Vec<String> = Vec::with_capacity(names.len());
     for name in names {
@@ -246,8 +216,7 @@ struct Budget<'a> {
 
 impl Budget<'_> {
     fn fits(&self, len: usize) -> bool {
-        len <= self.caps.max_file_bytes
-            && self.used.saturating_add(len) <= self.caps.max_total_bytes
+        len <= self.caps.max_file_bytes && self.used.saturating_add(len) <= self.caps.max_total_bytes
     }
 
     /// Whether `len` bytes fit, counting them when they do.
@@ -260,33 +229,22 @@ impl Budget<'_> {
     }
 
     fn blob(&mut self, content: &[u8]) -> Blob {
-        Blob {
-            hash: xxh64(content, 0),
-            bytes: self.take(content.len()).then(|| content.to_vec()),
-        }
+        Blob { hash: xxh64(content, 0), bytes: self.take(content.len()).then(|| content.to_vec()) }
     }
 }
 
 /// `path` with its base version from the object database and its current
 /// one from disk; `None` when neither is a file.
-fn changed_file(
-    repo: &Repository,
-    root: &Path,
-    path: &ChangedPath,
-    budget: &mut Budget<'_>,
-) -> Result<Option<ChangedFile>> {
+fn changed_file(repo: &Repository, root: &Path, path: &ChangedPath, budget: &mut Budget<'_>) -> Result<Option<ChangedFile>> {
     let base = match path.old.as_ref().and_then(|version| version.id.as_deref()) {
         Some(id) => {
-            let blob = repo
-                .find_blob(Oid::from_str(id)?)
-                .with_context(|| format!("reading {}", path.path()))?;
+            let blob = repo.find_blob(Oid::from_str(id)?).with_context(|| format!("reading {}", path.path()))?;
             Some(budget.blob(blob.content()))
         }
         None => None,
     };
     let current = match &path.new_path {
-        Some(new_path) => disk_blob(&root.join(new_path), budget)
-            .with_context(|| format!("reading {new_path}"))?,
+        Some(new_path) => disk_blob(&root.join(new_path), budget).with_context(|| format!("reading {new_path}"))?,
         None => None,
     };
     let kind = match (&base, &current) {
@@ -301,13 +259,7 @@ fn changed_file(
         FileKind::Renamed => (path.path().to_owned(), path.old_path.clone()),
         FileKind::Added | FileKind::Modified => (path.path().to_owned(), None),
     };
-    Ok(Some(ChangedFile {
-        path,
-        old_path,
-        kind,
-        base,
-        current,
-    }))
+    Ok(Some(ChangedFile { path, old_path, kind, base, current }))
 }
 
 /// How much of a file too large to carry is read at a time to hash it.
@@ -350,10 +302,7 @@ fn disk_blob(path: &Path, budget: &mut Budget<'_>) -> io::Result<Option<Blob>> {
             Err(err) => return Err(err),
         }
     }
-    Ok(Some(Blob {
-        hash: hasher.digest(),
-        bytes: None,
-    }))
+    Ok(Some(Blob { hash: hasher.digest(), bytes: None }))
 }
 
 #[cfg(test)]
@@ -363,8 +312,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn scratch(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("dove-git-workstate-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("dove-git-workstate-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         cli::git(&dir, &["init", "-q", "-b", "main"]).unwrap();
@@ -381,33 +329,21 @@ mod tests {
     }
 
     fn rev(root: &Path, revision: &str) -> String {
-        cli::git(root, &["rev-parse", revision])
-            .unwrap()
-            .trim()
-            .to_string()
+        cli::git(root, &["rev-parse", revision]).unwrap().trim().to_string()
     }
 
     fn numbered(lines: std::ops::RangeInclusive<u32>) -> String {
         lines.map(|n| format!("line {n}\n")).collect()
     }
 
-    const ROOMY: Caps = Caps {
-        max_files: 100,
-        max_file_bytes: 1 << 20,
-        max_total_bytes: 1 << 24,
-    };
+    const ROOMY: Caps = Caps { max_files: 100, max_file_bytes: 1 << 20, max_total_bytes: 1 << 24 };
 
     fn bytes(blob: &Option<Blob>) -> Option<&[u8]> {
-        blob.as_ref()
-            .map(|blob| blob.bytes.as_deref().expect("the bytes are carried"))
+        blob.as_ref().map(|blob| blob.bytes.as_deref().expect("the bytes are carried"))
     }
 
     fn file<'a>(state: &'a WorkFiles, path: &str) -> &'a ChangedFile {
-        state
-            .files
-            .iter()
-            .find(|file| file.path == path)
-            .unwrap_or_else(|| panic!("{path} is not listed"))
+        state.files.iter().find(|file| file.path == path).unwrap_or_else(|| panic!("{path} is not listed"))
     }
 
     #[test]
@@ -446,11 +382,7 @@ mod tests {
         assert!(state.remotes.is_empty());
         assert!(!state.truncated);
 
-        let listed: Vec<(&str, FileKind)> = state
-            .files
-            .iter()
-            .map(|file| (file.path.as_str(), file.kind))
-            .collect();
+        let listed: Vec<(&str, FileKind)> = state.files.iter().map(|file| (file.path.as_str(), file.kind)).collect();
         assert_eq!(
             listed,
             vec![
@@ -466,19 +398,13 @@ mod tests {
         assert_eq!(bytes(&committed.base), Some(&b"main\n"[..]));
         assert_eq!(bytes(&committed.current), Some(&b"feature\n"[..]));
         let gone = file(&state, "gone.txt");
-        assert_eq!(
-            (bytes(&gone.base), &gone.current),
-            (Some(&b"main\n"[..]), &None)
-        );
+        assert_eq!((bytes(&gone.base), &gone.current), (Some(&b"main\n"[..]), &None));
         let renamed = file(&state, "new.txt");
         assert_eq!(renamed.old_path.as_deref(), Some("old.txt"));
         assert_eq!(bytes(&renamed.base), Some(numbered(1..=30).as_bytes()));
         assert_eq!(bytes(&renamed.current), Some(numbered(1..=30).as_bytes()));
         let staged = file(&state, "staged.txt");
-        assert_eq!(
-            (&staged.base, bytes(&staged.current)),
-            (&None, Some(&b"staged\n"[..]))
-        );
+        assert_eq!((&staged.base, bytes(&staged.current)), (&None, Some(&b"staged\n"[..])));
         let unstaged = file(&state, "unstaged.txt");
         assert_eq!(bytes(&unstaged.base), Some(&b"main\n"[..]));
         assert_eq!(bytes(&unstaged.current), Some(&b"edited\n"[..]));
@@ -495,33 +421,14 @@ mod tests {
         commit_all(&root, "second");
         // origin/main is behind the local main; the branch counts from it.
         cli::git(&root, &["update-ref", "refs/remotes/origin/main", &first]).unwrap();
-        cli::git(
-            &root,
-            &[
-                "remote",
-                "add",
-                "upstream",
-                "https://example.com/upstream.git",
-            ],
-        )
-        .unwrap();
-        cli::git(
-            &root,
-            &["remote", "add", "origin", "https://example.com/origin.git"],
-        )
-        .unwrap();
+        cli::git(&root, &["remote", "add", "upstream", "https://example.com/upstream.git"]).unwrap();
+        cli::git(&root, &["remote", "add", "origin", "https://example.com/origin.git"]).unwrap();
 
         let state = collect(&root, &ROOMY).unwrap();
         assert_eq!(state.default_ref.as_deref(), Some("origin/main"));
         assert_eq!(state.base.as_deref(), Some(first.as_str()));
         assert_eq!((state.ahead, state.behind), (1, 0));
-        assert_eq!(
-            state.remotes,
-            vec![
-                "https://example.com/origin.git",
-                "https://example.com/upstream.git"
-            ]
-        );
+        assert_eq!(state.remotes, vec!["https://example.com/origin.git", "https://example.com/upstream.git"]);
         let listed: Vec<&str> = state.files.iter().map(|file| file.path.as_str()).collect();
         assert_eq!(listed, vec!["a.txt"]);
         assert_eq!(bytes(&state.files[0].base), Some(&b"1\n"[..]));
@@ -542,10 +449,7 @@ mod tests {
         assert_eq!(state.branch, None);
         assert_eq!(state.head, second);
         // No trunk: only what is not committed is listed.
-        assert_eq!(
-            (state.default_ref.as_ref(), state.base.as_ref()),
-            (None, None)
-        );
+        assert_eq!((state.default_ref.as_ref(), state.base.as_ref()), (None, None));
         assert_eq!((state.ahead, state.behind), (0, 0));
         assert_eq!(state.root_commit.as_deref(), Some(first.as_str()));
         assert_eq!(state.files.len(), 1);
@@ -566,11 +470,7 @@ mod tests {
         fs::write(root.join("c.txt"), "CCCC\n").unwrap();
         fs::write(root.join("d.txt"), "DDDD\n").unwrap();
 
-        let caps = Caps {
-            max_files: 3,
-            max_file_bytes: 50,
-            max_total_bytes: 15,
-        };
+        let caps = Caps { max_files: 3, max_file_bytes: 50, max_total_bytes: 15 };
         let state = collect(&root, &caps).unwrap();
         assert!(state.truncated);
         let listed: Vec<&str> = state.files.iter().map(|file| file.path.as_str()).collect();
@@ -579,21 +479,12 @@ mod tests {
         assert_eq!(bytes(&state.files[0].current), Some(&b"AAAA\n"[..]));
         let big = &state.files[1];
         assert_eq!(big.base.as_ref().unwrap().bytes, None);
-        assert_eq!(
-            big.current.as_ref().unwrap().hash,
-            xxh64("B".repeat(100).as_bytes(), 0)
-        );
+        assert_eq!(big.current.as_ref().unwrap().hash, xxh64("B".repeat(100).as_bytes(), 0));
         assert_eq!(big.current.as_ref().unwrap().bytes, None);
         // c.txt's base fits the 5 bytes left; its current version does not.
         let past = &state.files[2];
         assert_eq!(bytes(&past.base), Some(&b"cccc\n"[..]));
-        assert_eq!(
-            past.current,
-            Some(Blob {
-                hash: xxh64(b"CCCC\n", 0),
-                bytes: None
-            })
-        );
+        assert_eq!(past.current, Some(Blob { hash: xxh64(b"CCCC\n", 0), bytes: None }));
 
         let roomy = collect(&root, &ROOMY).unwrap();
         assert!(!roomy.truncated);

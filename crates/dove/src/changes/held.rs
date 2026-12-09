@@ -86,8 +86,7 @@ enum Kept {
 /// Read how the copy was made from isolation's description of it.
 fn kept(sidecar: &Path) -> anyhow::Result<Kept> {
     let text = fs::read(sidecar).with_context(|| format!("reading {}", sidecar.display()))?;
-    let described: serde_json::Value =
-        serde_json::from_slice(&text).with_context(|| format!("{} is unreadable", sidecar.display()))?;
+    let described: serde_json::Value = serde_json::from_slice(&text).with_context(|| format!("{} is unreadable", sidecar.display()))?;
     if let Some(base) = described.pointer("/kind/Git/base").and_then(serde_json::Value::as_str) {
         return Ok(Kept::Worktree { base: base.to_owned() });
     }
@@ -169,7 +168,8 @@ impl ChangeSet {
             settled: None,
         };
         let title = format!("{}'s change", held.worker);
-        let mut this = Self::new(Origin::Held(origin), Actions::KeepUndo, LoadState::Loading, title, "your tree when it started".to_string());
+        let mut this =
+            Self::new(Origin::Held(origin), Actions::KeepUndo, LoadState::Loading, title, "your tree when it started".to_string());
         this.reload(cx);
         this
     }

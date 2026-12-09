@@ -12,12 +12,12 @@ use std::{
 };
 
 use dove_agent_model::{
-    ApprovalKind, Attachment, Command, CompactionEvent, Event, FlowEvent, ImageSource, Item, NoticeLevel, Session, StartOptions,
-    RunOutcome, Status, ToolStatus,
+    ApprovalKind, Attachment, Command, CompactionEvent, Event, FlowEvent, ImageSource, Item, NoticeLevel, RunOutcome, Session,
+    StartOptions, Status, ToolStatus,
 };
 use dove_llm::{
-    AbortSignal, Api, AssistantMessage, AuthKind, Catalog, Compat, Content, Context, CredentialSource, ErrorClass,
-    Json, Message, Model, Pricing, Provider, Providers, ResolvedAuth, StopReason, StreamEvent, StreamOptions, Usage,
+    AbortSignal, Api, AssistantMessage, AuthKind, Catalog, Compat, Content, Context, CredentialSource, ErrorClass, Json, Message, Model,
+    Pricing, Provider, Providers, ResolvedAuth, StopReason, StreamEvent, StreamOptions, Usage,
 };
 use serde_json::json;
 
@@ -442,11 +442,7 @@ fn results(ctx: &Context) -> Vec<(String, String, bool)> {
     ctx.messages
         .iter()
         .filter_map(|message| match message {
-            Message::ToolResult(result) => Some((
-                result.tool_name.clone(),
-                crate::agent_loop::text_of(&result.content),
-                result.is_error,
-            )),
+            Message::ToolResult(result) => Some((result.tool_name.clone(), crate::agent_loop::text_of(&result.content), result.is_error)),
             _ => None,
         })
         .collect()
@@ -482,12 +478,12 @@ fn reply(sink: Sink, content: Vec<Content>, stop_reason: StopReason) {
                 for piece in [&text[..text.len() / 2], &text[text.len() / 2..]] {
                     let _ = sink(StreamEvent::TextDelta { index, delta: piece.to_owned() });
                 }
-            },
+            }
             Content::ToolCall { id, name, arguments, .. } => {
                 let _ = sink(StreamEvent::ToolCallStart { index, id: id.clone(), name: name.clone() });
                 let _ = sink(StreamEvent::ToolCallDelta { index, partial_json: arguments.to_string() });
-            },
-            _ => {},
+            }
+            _ => {}
         }
     }
     let _ = sink(StreamEvent::Done(message(content, stop_reason, None)));
@@ -689,7 +685,9 @@ fn resuming_a_cut_off_turn_closes_its_calls() {
     // results never were.
     let started = EntryBody::Custom { custom_type: crate::session::context::TURN_START.into(), data: json!(null) };
     store.append(&id, started).unwrap();
-    store.append(&id, EntryBody::Message { message: Message::User(dove_llm::UserMessage { content: vec![text("go on")], timestamp: 5 }) }).unwrap();
+    store
+        .append(&id, EntryBody::Message { message: Message::User(dove_llm::UserMessage { content: vec![text("go on")], timestamp: 5 }) })
+        .unwrap();
     let cut_off = message(vec![call("b1", "bash", json!({ "command": "sleep 100" }))], StopReason::ToolUse, None);
     store.append(&id, EntryBody::Message { message: Message::Assistant(cut_off) }).unwrap();
 
@@ -705,8 +703,7 @@ fn resuming_a_cut_off_turn_closes_its_calls() {
         agent_dir: dir.join("agent"),
         overrides: Overrides::default(),
     };
-    let session =
-        start_with(deps, StartOptions { cwd, model: None, resume: Some(id.clone()), flow: None }, Hooks::default()).unwrap();
+    let session = start_with(deps, StartOptions { cwd, model: None, resume: Some(id.clone()), flow: None }, Hooks::default()).unwrap();
     let events = session.events();
     let mut seen = Vec::new();
     // It comes back interrupted (not idle, not failed), and says what Resume does.
@@ -830,16 +827,16 @@ fn a_reply_that_closes_the_plan_ends_the_turn() {
             0 => {
                 let plan = json!({ "set": [{ "text": "Write it", "status": "doing" }, { "text": "Test it" }] });
                 reply(sink, vec![call("t1", "plan", plan)], StopReason::ToolUse)
-            },
+            }
             // Text with ticks that leave an item open: the turn goes on.
             1 => {
                 let update = json!({ "update": [{ "id": 1, "status": "done" }] });
                 reply(sink, vec![text("Written."), call("t2", "plan", update)], StopReason::ToolUse)
-            },
+            }
             _ => {
                 let update = json!({ "update": [{ "id": 2, "status": "done" }] });
                 reply(sink, vec![text("Done: written and tested."), call("t3", "plan", update)], StopReason::ToolUse)
-            },
+            }
         }
     });
     setup.tools = plan_tools();
@@ -864,7 +861,7 @@ fn a_resumed_session_keeps_its_plan() {
             1 => {
                 let update = json!({ "update": [{ "id": 1, "status": "done" }, { "id": 2, "status": "doing" }] });
                 reply(sink, vec![call("t2", "plan", update)], StopReason::ToolUse)
-            },
+            }
             _ => reply(sink, vec![text("Later.")], StopReason::Stop),
         }
     };
@@ -1041,10 +1038,7 @@ fn a_steer_is_injected_after_the_batch_and_skips_unstarted_calls() {
         }
     });
     setup.tools = Some(Box::new(move || {
-        vec![
-            Arc::new(ReadTool { gate: Some(tool_gate.clone()) }) as Arc<dyn Tool>,
-            Arc::new(RunTool { runs: tool_runs.clone() }),
-        ]
+        vec![Arc::new(ReadTool { gate: Some(tool_gate.clone()) }) as Arc<dyn Tool>, Arc::new(RunTool { runs: tool_runs.clone() })]
     }));
     let mut h = Harness::start(setup);
     h.until_status(Status::Idle);
@@ -1067,7 +1061,9 @@ fn a_steer_is_injected_after_the_batch_and_skips_unstarted_calls() {
     assert_eq!(results[1].0, "bash");
     assert_eq!((results[1].1.as_str(), results[1].2), (crate::agent_loop::SKIPPED, true));
     // The steer comes after the batch's results, before the next request.
-    assert!(matches!(second.messages.last(), Some(Message::User(user)) if crate::agent_loop::text_of(&user.content) == "stop, do something else"));
+    assert!(
+        matches!(second.messages.last(), Some(Message::User(user)) if crate::agent_loop::text_of(&user.content) == "stop, do something else")
+    );
 }
 
 /// A steer the loop had not taken when the turn was stopped stays in the
@@ -1104,11 +1100,7 @@ fn a_steer_waiting_when_the_turn_is_stopped_is_kept_and_said_to_be_unread() {
     let unread = dove_agent_model::Deferred::Unread { messages: 1 };
     let said = h.seen.iter().position(|event| matches!(event, Event::Deferred(deferred) if *deferred == unread));
     let said = said.unwrap_or_else(|| panic!("the loop never said the steer was not read: {:#?}", h.seen));
-    assert!(
-        matches!(&h.seen[said + 1], Event::ItemAdded(Item::User { text, .. }) if text == "use pnpm"),
-        "{:#?}",
-        &h.seen[said..]
-    );
+    assert!(matches!(&h.seen[said + 1], Event::ItemAdded(Item::User { text, .. }) if text == "use pnpm"), "{:#?}", &h.seen[said..]);
     assert_eq!(h.requests().len(), 1, "no request went with the steer");
 
     // The next turn's model reads it, before the new message.
@@ -1219,9 +1211,8 @@ fn shared_calls_of_one_tool_can_take_turns_in_call_order() {
             reply(sink, vec![text("Done.")], StopReason::Stop);
         }
     });
-    setup.tools = Some(Box::new(move || {
-        vec![Arc::new(TurnTool { ran: recorded.clone() }) as Arc<dyn Tool>, Arc::new(ReadTool { gate: None })]
-    }));
+    setup.tools =
+        Some(Box::new(move || vec![Arc::new(TurnTool { ran: recorded.clone() }) as Arc<dyn Tool>, Arc::new(ReadTool { gate: None })]));
     let mut h = Harness::start(setup);
     h.until_status(Status::Idle);
     h.send(Command::Prompt { text: "go".into(), attachments: Vec::new() });
@@ -1270,11 +1261,7 @@ fn retries_back_off_per_the_policy() {
     assert_eq!(warnings.len(), 2);
     assert!(warnings[0].contains("HTTP 429") && warnings[0].contains("attempt 1 of 10"));
     // Only the successful message is saved.
-    let saved = h
-        .branch()
-        .into_iter()
-        .filter(|body| matches!(body, EntryBody::Message { message: Message::Assistant(_) }))
-        .count();
+    let saved = h.branch().into_iter().filter(|body| matches!(body, EntryBody::Message { message: Message::Assistant(_) })).count();
     assert_eq!(saved, 1);
 }
 
@@ -1326,7 +1313,9 @@ fn try_again_on_an_outage_pause_sends_the_request_again_at_once() {
     let mut h = Harness::start(setup);
     h.until_status(Status::Idle);
     h.send(Command::Prompt { text: "hello".into(), attachments: Vec::new() });
-    let Event::ApprovalRequested(paused) = h.until("the pause", |e| matches!(e, Event::ApprovalRequested(asked) if asked.id.contains("pause-"))) else {
+    let Event::ApprovalRequested(paused) =
+        h.until("the pause", |e| matches!(e, Event::ApprovalRequested(asked) if asked.id.contains("pause-")))
+    else {
         unreachable!()
     };
     let said = h.notices(NoticeLevel::Warning);
@@ -1612,9 +1601,9 @@ fn a_quiet_conversation_is_condensed_before_its_prompt_lapses_when_that_pays() {
     // is well beyond.
     let mut h = left_alone_at_60k(0.5);
     let first = h.requests()[0].clone();
-    let Event::Compaction(CompactionEvent::Done { summary, .. }) = h.until("condensed", |e| {
-        matches!(e, Event::Compaction(CompactionEvent::Done { .. } | CompactionEvent::Failed { .. }))
-    }) else {
+    let Event::Compaction(CompactionEvent::Done { summary, .. }) =
+        h.until("condensed", |e| matches!(e, Event::Compaction(CompactionEvent::Done { .. } | CompactionEvent::Failed { .. })))
+    else {
         panic!("compaction failed: {:#?}", h.seen.last())
     };
     assert!(summary.contains("NOTES"), "{summary}");
@@ -1786,9 +1775,9 @@ fn overflow_compacts_then_retries() {
     assert!(!users.iter().any(|u| u == "first"));
     assert_eq!(users.last().map(String::as_str), Some("third"));
     let started = h.seen.iter().position(|e| matches!(e, Event::Compaction(CompactionEvent::Started { .. }))).unwrap();
-    let done = h.seen.iter().position(|e| {
-        matches!(e, Event::Compaction(CompactionEvent::Done { summary, .. }) if summary.contains("SUMMARY-OF-EARLIER-TURNS"))
-    });
+    let done = h.seen.iter().position(
+        |e| matches!(e, Event::Compaction(CompactionEvent::Done { summary, .. }) if summary.contains("SUMMARY-OF-EARLIER-TURNS")),
+    );
     assert!(done.is_some_and(|done| done > started), "{:#?}", h.seen);
     assert!(!h.notices(NoticeLevel::Info).iter().any(|n| n.starts_with("Compact")));
 }
@@ -1942,7 +1931,7 @@ fn what_a_first_look_would_answer_or_change_is_decided_again_as_the_session_thin
                 Some(Medium) if changes => {
                     let hasty = json!({ "path": "hasty.txt", "content": "done\n" });
                     reply(sink, vec![call("w1", "write", hasty)], StopReason::ToolUse);
-                },
+                }
                 Some(Medium) => reply(sink, vec![text("A hasty answer.")], StopReason::Stop),
                 _ => reply(sink, vec![text("A considered answer.")], StopReason::Stop),
             }
@@ -2178,7 +2167,7 @@ fn a_second_write_only_step_in_a_row_is_told_to_batch_once() {
             done @ 0..3 => {
                 let args = json!({ "path": format!("f{done}.txt"), "content": "x\n" });
                 reply(sink, vec![call(&format!("w{done}"), "write", args)], StopReason::ToolUse);
-            },
+            }
             _ => reply(sink, vec![text("done")], StopReason::Stop),
         }
     });
@@ -2233,7 +2222,10 @@ fn broken_call_json_is_repaired_or_salvaged_or_located() {
         results[1]
     );
     let located = &results[2].1;
-    assert!(results[2].2 && located.starts_with("Invalid arguments for `write`: not valid JSON (expected ident) at character "), "{located}");
+    assert!(
+        results[2].2 && located.starts_with("Invalid arguments for `write`: not valid JSON (expected ident) at character "),
+        "{located}"
+    );
     assert!(located.contains(" of 33: …") && located.contains("⟨here⟩"), "{located}");
     // The repaired call is kept repaired (the model sees what ran), and recorded.
     let kept = last.messages.iter().find_map(|message| match message {
@@ -2317,9 +2309,7 @@ fn approvals_follow_the_mode_grants_and_the_critical_override() {
         let commands = ["ls", "pwd", "rm -rf /"];
         let done = results(ctx).len();
         match commands.get(done) {
-            Some(command) => {
-                reply(sink, vec![call(&format!("b{done}"), "bash", json!({ "command": command }))], StopReason::ToolUse)
-            },
+            Some(command) => reply(sink, vec![call(&format!("b{done}"), "bash", json!({ "command": command }))], StopReason::ToolUse),
             None => reply(sink, vec![text("done")], StopReason::Stop),
         }
     });
@@ -2330,9 +2320,7 @@ fn approvals_follow_the_mode_grants_and_the_critical_override() {
     h.send(Command::Prompt { text: "run things".into(), attachments: Vec::new() });
 
     // `write` mode asks for exec; approve bash for the session.
-    let Event::ApprovalRequested(first) = h.until("approval", |e| matches!(e, Event::ApprovalRequested(_))) else {
-        unreachable!()
-    };
+    let Event::ApprovalRequested(first) = h.until("approval", |e| matches!(e, Event::ApprovalRequested(_))) else { unreachable!() };
     let kinds: Vec<ApprovalKind> = first.options.iter().map(|o| o.kind).collect();
     assert_eq!(kinds, [ApprovalKind::AllowOnce, ApprovalKind::AllowAlways, ApprovalKind::RejectOnce]);
     assert!(first.options[1].label.contains("bash"), "the session option names the tool");
@@ -2342,9 +2330,7 @@ fn approvals_follow_the_mode_grants_and_the_critical_override() {
     h.send(Command::Respond { approval: first.id.clone(), option: always });
 
     // `pwd` runs on the grant; `rm -rf /` asks again whatever was granted.
-    let Event::ApprovalRequested(critical) = h.until("critical", |e| matches!(e, Event::ApprovalRequested(_))) else {
-        unreachable!()
-    };
+    let Event::ApprovalRequested(critical) = h.until("critical", |e| matches!(e, Event::ApprovalRequested(_))) else { unreachable!() };
     assert!(critical.detail.as_deref().unwrap().starts_with("Deletes the filesystem root"));
     assert_eq!(critical.options.len(), 2);
     let deny = critical.options.iter().find(|o| o.kind == ApprovalKind::RejectOnce).unwrap().id.clone();
@@ -2366,7 +2352,15 @@ fn every_answer_of_a_request_reaches_the_agent() {
         if title_reply(ctx, sink) {
             return;
         }
-        let commands = ["npm install left-pad", "cargo bench -p x", "cargo bench -p y", "cargo bench --all", "curl https://docs.rs/x", "wget https://crates.io/y", "make deploy"];
+        let commands = [
+            "npm install left-pad",
+            "cargo bench -p x",
+            "cargo bench -p y",
+            "cargo bench --all",
+            "curl https://docs.rs/x",
+            "wget https://crates.io/y",
+            "make deploy",
+        ];
         let done = results(ctx).len();
         match commands.get(done) {
             Some(command) => reply(sink, vec![call(&format!("c{done}"), "bash", json!({ "command": command }))], StopReason::ToolUse),
@@ -2396,7 +2390,8 @@ fn every_answer_of_a_request_reaches_the_agent() {
     // the next one the rule covers asks no more.
     let again = asked(&mut h);
     crate::permissions::trust::set(&h.dir.join("agent"), &h.cwd, true).unwrap();
-    rules::add(&rules::project_file(&h.cwd), Rule::new(Target::Command, Effect::Allow, vec!["cargo bench *".into()], Some("go".into()))).unwrap();
+    rules::add(&rules::project_file(&h.cwd), Rule::new(Target::Command, Effect::Allow, vec!["cargo bench *".into()], Some("go".into())))
+        .unwrap();
     h.send(Command::Respond { approval: again.id.clone(), option: crate::approval::ALLOW_ONCE.into() });
     // Any website, for this task only: every way of reaching the internet.
     let site = asked(&mut h);
@@ -2430,7 +2425,11 @@ fn a_request_quotes_its_own_message_not_the_last_reply() {
         let users = user_texts(ctx);
         match (users.last().map(String::as_str), results(ctx).len()) {
             (Some("ship"), 0) => reply(sink, vec![call("c0", "bash", json!({ "command": "make deploy" }))], StopReason::ToolUse),
-            (Some("ship"), 1) => reply(sink, vec![text("Denied, so once more. To ship it."), call("c1", "bash", json!({ "command": "make deploy" }))], StopReason::ToolUse),
+            (Some("ship"), 1) => reply(
+                sink,
+                vec![text("Denied, so once more. To ship it."), call("c1", "bash", json!({ "command": "make deploy" }))],
+                StopReason::ToolUse,
+            ),
             (Some("ship"), _) => reply(sink, vec![text("done")], StopReason::Stop),
             _ => reply(sink, vec![text("Untested: there is no toolchain.")], StopReason::Stop),
         }
@@ -2502,17 +2501,14 @@ fn on_demand_tools_run_through_the_gateway_as_themselves() {
         }
     });
     setup.config = Some(json!({ "approvals": { "mode": "write" } }));
-    setup.tools = Some(Box::new(move || {
-        vec![Arc::new(ReadTool { gate: None }) as Arc<dyn Tool>, Arc::new(ServiceLike { runs: tool_runs.clone() })]
-    }));
+    setup.tools =
+        Some(Box::new(move || vec![Arc::new(ReadTool { gate: None }) as Arc<dyn Tool>, Arc::new(ServiceLike { runs: tool_runs.clone() })]));
     let mut h = Harness::start(setup);
     h.until_status(Status::Idle);
     h.send(Command::Prompt { text: "start the app".into(), attachments: Vec::new() });
 
     // Approved as the tool it runs, titled as it, for the session.
-    let Event::ApprovalRequested(first) = h.until("approval", |e| matches!(e, Event::ApprovalRequested(_))) else {
-        unreachable!()
-    };
+    let Event::ApprovalRequested(first) = h.until("approval", |e| matches!(e, Event::ApprovalRequested(_))) else { unreachable!() };
     assert!(first.options[1].label.contains("deploy"), "{:?}", first.options);
     assert_eq!(first.title, "deploy: npm run dev");
     let always = first.options[1].id.clone();
@@ -2533,11 +2529,7 @@ fn on_demand_tools_run_through_the_gateway_as_themselves() {
     assert!(outcomes[3].2 && outcomes[3].1.contains("There is no tool `nope` for this agent. On demand: deploy, "), "{:?}", outcomes[3]);
     assert!(h.tool_items().iter().any(|item| item.title == "deploy: npm run dev" && item.status == ToolStatus::Done));
     // The item keeps the arguments of the tool it ran, not the gateway's.
-    assert!(
-        h.tool_items().iter().any(|item| item.input == Some(json!({ "command": "npm run dev" }))),
-        "{:?}",
-        h.tool_items()
-    );
+    assert!(h.tool_items().iter().any(|item| item.input == Some(json!({ "command": "npm run dev" }))), "{:?}", h.tool_items());
     // Every request lists the same tools.
     assert!(requests.iter().filter(|ctx| !is_title(ctx)).all(|ctx| ctx.tools == first_request.tools));
 }
@@ -2545,11 +2537,15 @@ fn on_demand_tools_run_through_the_gateway_as_themselves() {
 /// The model's `ask` call: a choice, several options with room for more,
 /// and a written answer.
 fn ask_call() -> Content {
-    call("q1", "ask", json!({ "questions": [
+    call(
+        "q1",
+        "ask",
+        json!({ "questions": [
         { "id": "color", "text": "Which color?", "options": ["red", "blue"], "other": false },
         { "id": "extras", "text": "Which extras?", "options": ["a", "b", "c"], "multiple": true },
         { "id": "name", "text": "Its name?" }
-    ] }))
+    ] }),
+    )
 }
 
 /// A session whose model asks on "pick" and answers anything else with
@@ -2602,9 +2598,7 @@ fn ask_goes_through_approvals_and_a_busy_prompt_follows_up() {
         h.until("resolved", |e| matches!(e, Event::ApprovalResolved { .. }));
     }
     h.send(Command::Prompt { text: "and then?".into(), attachments: Vec::new() });
-    h.until("the follow-up answer", |e| {
-        matches!(e, Event::ItemAdded(Item::Assistant { text, .. }) if text.starts_with("ok: a"))
-    });
+    h.until("the follow-up answer", |e| matches!(e, Event::ItemAdded(Item::Assistant { text, .. }) if text.starts_with("ok: a")));
     h.until_status(Status::Done);
 
     let requests = h.requests();
@@ -2630,7 +2624,11 @@ fn a_dismissed_question_keeps_the_answers_to_the_others() {
     h.until_status(Status::Done);
     let unanswered = crate::tools::ask::UNANSWERED;
     let answered = ("ask".to_owned(), format!("color: red\nextras: {unanswered}\nname: \"Swallow\""), false);
-    assert!(h.requests().iter().any(|ctx| results(ctx).first() == Some(&answered)), "{:?}", h.requests().iter().map(results).collect::<Vec<_>>());
+    assert!(
+        h.requests().iter().any(|ctx| results(ctx).first() == Some(&answered)),
+        "{:?}",
+        h.requests().iter().map(results).collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -2660,7 +2658,11 @@ fn a_steer_while_asked_keeps_the_answers_given() {
     h.until_status(Status::Done);
     let unanswered = crate::tools::ask::UNANSWERED;
     let kept = ("ask".to_owned(), format!("color: blue\nextras: {unanswered}\nname: {unanswered}"), false);
-    assert!(h.requests().iter().any(|ctx| results(ctx).first() == Some(&kept)), "{:?}", h.requests().iter().map(results).collect::<Vec<_>>());
+    assert!(
+        h.requests().iter().any(|ctx| results(ctx).first() == Some(&kept)),
+        "{:?}",
+        h.requests().iter().map(results).collect::<Vec<_>>()
+    );
 }
 
 fn claude(id: &str) -> Model {
@@ -2749,9 +2751,12 @@ fn mixed_routing_uses_the_tiers_and_tells_the_lead() {
         ]
     );
     let system = lead.system.join("\n");
-    assert!(system.contains(
-        "lead = fake/claude-opus-5-5, worker = fake/claude-sonnet-5-5, runner = fake/claude-haiku-5-5, reviewer = fake/claude-opus-5-5."
-    ), "{system}");
+    assert!(
+        system.contains(
+            "lead = fake/claude-opus-5-5, worker = fake/claude-sonnet-5-5, runner = fake/claude-haiku-5-5, reviewer = fake/claude-opus-5-5."
+        ),
+        "{system}"
+    );
     // `routing` in config.json does the same as the override.
     let (list, _) = run_flock(Some(json!({ "routing": "mixed" })), Overrides::default());
     assert_eq!(list[1].model.as_deref(), Some("fake/claude-sonnet-5-5"));
@@ -2770,9 +2775,7 @@ fn max_turns_ends_the_turn() {
     let mut h = Harness::start(setup);
     h.until_status(Status::Idle);
     h.send(Command::Prompt { text: "loop".into(), attachments: Vec::new() });
-    let Event::Status(Status::Failed(error)) = h.until("failed", |e| matches!(e, Event::Status(Status::Failed(_)))) else {
-        unreachable!()
-    };
+    let Event::Status(Status::Failed(error)) = h.until("failed", |e| matches!(e, Event::Status(Status::Failed(_)))) else { unreachable!() };
     assert_eq!(&*error, "Stopped after 2 turns (the max-turns limit).");
     assert_eq!(h.requests().len(), 2);
 }
@@ -2891,9 +2894,7 @@ fn approval_rules_for_mcp_tools_apply_through_the_gateway() {
     h.send(Command::Prompt { text: "go".into(), attachments: Vec::new() });
 
     // The gateway call to `mcp__alpha_get` asks, named after its target.
-    let Event::ApprovalRequested(asked) = h.until("approval", |e| matches!(e, Event::ApprovalRequested(_))) else {
-        unreachable!()
-    };
+    let Event::ApprovalRequested(asked) = h.until("approval", |e| matches!(e, Event::ApprovalRequested(_))) else { unreachable!() };
     let always = asked.options.iter().find(|o| o.kind == ApprovalKind::AllowAlways).unwrap();
     assert!(always.label.contains("mcp__alpha_get"), "{}", always.label);
     h.send(Command::Respond { approval: asked.id.clone(), option: always.id.clone() });
@@ -2956,7 +2957,8 @@ fn a_server_that_stops_answering_is_said_once_until_it_answers_again() {
     std::thread::sleep(Duration::from_millis(300));
     h.send(Command::Prompt { text: "go".into(), attachments: Vec::new() });
     h.until_status(Status::Done);
-    let said: Vec<String> = h.notices(NoticeLevel::Warning).into_iter().filter(|text| text.starts_with("MCP server `test` stopped answering: ")).collect();
+    let said: Vec<String> =
+        h.notices(NoticeLevel::Warning).into_iter().filter(|text| text.starts_with("MCP server `test` stopped answering: ")).collect();
     assert_eq!(said.len(), 1, "{said:?}");
     drop(h);
     hub.shutdown(Duration::from_secs(3));
@@ -2985,7 +2987,14 @@ fn config_changes_apply_to_the_running_session_at_the_next_turn() {
     let mut thinking = model();
     thinking.thinking = Some(dove_llm::ThinkingSpec {
         mode: dove_llm::ThinkingMode::Effort,
-        efforts: vec![dove_llm::Effort::Minimal, dove_llm::Effort::Low, dove_llm::Effort::Medium, dove_llm::Effort::High, dove_llm::Effort::XHigh, dove_llm::Effort::Max],
+        efforts: vec![
+            dove_llm::Effort::Minimal,
+            dove_llm::Effort::Low,
+            dove_llm::Effort::Medium,
+            dove_llm::Effort::High,
+            dove_llm::Effort::XHigh,
+            dove_llm::Effort::Max,
+        ],
         budgets: None,
     });
     setup.models = vec![thinking];
@@ -3002,9 +3011,7 @@ fn config_changes_apply_to_the_running_session_at_the_next_turn() {
     let config = json!({ "approvals": { "mode": "yolo", "tools": { "bash": "ask" } }, "thinking": "low" });
     std::fs::write(h.dir.join("agent").join("config.json"), config.to_string()).unwrap();
     h.send(Command::Prompt { text: "two".into(), attachments: Vec::new() });
-    let Event::ApprovalRequested(asked) = h.until("approval", |e| matches!(e, Event::ApprovalRequested(_))) else {
-        unreachable!()
-    };
+    let Event::ApprovalRequested(asked) = h.until("approval", |e| matches!(e, Event::ApprovalRequested(_))) else { unreachable!() };
     assert_eq!(asked.detail.as_deref(), Some("ls"));
     let deny = asked.options.iter().find(|o| o.kind == ApprovalKind::RejectOnce).unwrap().id.clone();
     h.send(Command::Respond { approval: asked.id.clone(), option: deny });
@@ -3025,8 +3032,10 @@ fn config_changes_apply_to_the_running_session_at_the_next_turn() {
     assert_eq!(runs.load(Ordering::SeqCst), 2, "the ask rule is gone again");
     assert_eq!(h.provider.requests.lock().unwrap().len(), 6);
     let requests = h.requests();
-    assert!(requests.windows(2).all(|pair| pair[0].system == pair[1].system && tool_json(&pair[0]) == tool_json(&pair[1])),
-        "config changes never touch the prompt prefix");
+    assert!(
+        requests.windows(2).all(|pair| pair[0].system == pair[1].system && tool_json(&pair[0]) == tool_json(&pair[1])),
+        "config changes never touch the prompt prefix"
+    );
     assert_eq!(efforts.lock().unwrap().last(), Some(&Some(dove_llm::Effort::Medium)), "SetThinking outranks config.json");
 }
 
@@ -3097,10 +3106,7 @@ fn a_prompt_while_busy_runs_after_the_turn_without_interrupting() {
     });
     setup.config = Some(json!({ "approvals": { "mode": "yolo" } }));
     setup.tools = Some(Box::new(move || {
-        vec![
-            Arc::new(ReadTool { gate: Some(tool_gate.clone()) }) as Arc<dyn Tool>,
-            Arc::new(RunTool { runs: tool_runs.clone() }),
-        ]
+        vec![Arc::new(ReadTool { gate: Some(tool_gate.clone()) }) as Arc<dyn Tool>, Arc::new(RunTool { runs: tool_runs.clone() })]
     }));
     let mut h = Harness::start(setup);
     h.until_status(Status::Idle);
@@ -3123,9 +3129,7 @@ fn a_prompt_while_busy_runs_after_the_turn_without_interrupting() {
     // Then the follow-up ran as a turn of its own.
     assert_eq!(user_texts(&requests[2]), ["go", "and then this"]);
     let first_done = h.seen.iter().position(|e| matches!(e, Event::Status(Status::Done))).unwrap();
-    let follow_up = h.seen.iter().position(|e| {
-        matches!(e, Event::ItemAdded(Item::User { text, .. }) if text == "and then this")
-    });
+    let follow_up = h.seen.iter().position(|e| matches!(e, Event::ItemAdded(Item::User { text, .. }) if text == "and then this"));
     assert!(follow_up.is_some_and(|at| at > first_done), "the turn ended before the follow-up started");
 }
 
@@ -3266,9 +3270,9 @@ fn notes_that_are_no_use_are_replaced_by_a_retelling() {
         h.until_status(Status::Done);
     }
     h.send(Command::Compact);
-    let Event::Compaction(CompactionEvent::Done { summary, .. }) = h.until("done", |e| {
-        matches!(e, Event::Compaction(CompactionEvent::Done { .. } | CompactionEvent::Failed { .. }))
-    }) else {
+    let Event::Compaction(CompactionEvent::Done { summary, .. }) =
+        h.until("done", |e| matches!(e, Event::Compaction(CompactionEvent::Done { .. } | CompactionEvent::Failed { .. })))
+    else {
         panic!("compaction failed: {:#?}", h.seen.last())
     };
     assert!(summary.contains("SUMMARY-OF-EARLIER-TURNS"), "{summary}");
@@ -3478,9 +3482,8 @@ fn a_card_streams_ends_and_comes_back_with_the_chat_but_never_reaches_the_model(
         h.send(Command::Prompt { text: "start it".into(), attachments: Vec::new() });
         let streamed = h.until("the streamed card", |event| card_of(event).is_some());
         assert_eq!(card_of(&streamed), Some(service_card(dove_agent_model::ServiceState::Starting)));
-        let done = h.until("the final card", |event| {
-            matches!(event, Event::ItemUpdated(Item::Tool(call)) if call.status == ToolStatus::Done)
-        });
+        let done =
+            h.until("the final card", |event| matches!(event, Event::ItemUpdated(Item::Tool(call)) if call.status == ToolStatus::Done));
         assert_eq!(card_of(&done), Some(service_card(dove_agent_model::ServiceState::Ready)));
         h.until_status(Status::Done);
         let last = h.requests().pop().unwrap();
@@ -3609,9 +3612,7 @@ fn isolated_notes(merge: Option<&'static str>) -> Harness {
         }
     });
     setup.config = Some(json!({ "approvals": { "mode": "yolo" } }));
-    setup.tools = Some(Box::new(|| {
-        vec![Arc::new(crate::tools::write::WriteTool) as Arc<dyn Tool>, Arc::new(TaskTool::new(&[], false))]
-    }));
+    setup.tools = Some(Box::new(|| vec![Arc::new(crate::tools::write::WriteTool) as Arc<dyn Tool>, Arc::new(TaskTool::new(&[], false))]));
     let mut h = Harness::start(setup);
     *project.lock().unwrap() = Some(h.cwd.clone());
     std::fs::write(h.cwd.join("existing.txt"), "kept\n").unwrap();
@@ -3646,7 +3647,8 @@ fn an_isolated_worker_edits_its_copy_and_merges_back() {
     let (_, output, _) = &results(&last)[0];
     assert!(output.contains("merged its changes cleanly into notes.txt"), "{output}");
     let worktrees = h.dir.join("agent").join("worktrees");
-    let leftovers: Vec<_> = std::fs::read_dir(&worktrees).unwrap().flat_map(|session| std::fs::read_dir(session.unwrap().path()).unwrap()).collect();
+    let leftovers: Vec<_> =
+        std::fs::read_dir(&worktrees).unwrap().flat_map(|session| std::fs::read_dir(session.unwrap().path()).unwrap()).collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
 
@@ -3678,7 +3680,14 @@ fn workers_can_be_watched_live_and_replayed() {
         let first = user_texts(ctx).first().cloned().unwrap_or_default();
         if let Some(task) = ["alpha", "beta"].into_iter().find(|task| first.ends_with(task)) {
             if results(ctx).is_empty() {
-                reply(sink, vec![text(&format!("Working on {task}, step by step.")), call("y1", "yield", json!({ "result": format!("{task} done") }))], StopReason::ToolUse);
+                reply(
+                    sink,
+                    vec![
+                        text(&format!("Working on {task}, step by step.")),
+                        call("y1", "yield", json!({ "result": format!("{task} done") })),
+                    ],
+                    StopReason::ToolUse,
+                );
             }
             return;
         }
@@ -3718,7 +3727,7 @@ fn workers_can_be_watched_live_and_replayed() {
             match event {
                 Event::ItemAdded(Item::Assistant { text, .. }) => streamed.push_str(text),
                 Event::TextDelta { delta, .. } => streamed.push_str(delta),
-                _ => {},
+                _ => {}
             }
         }
         assert_eq!(streamed, format!("Working on {task}, step by step."), "{agent}");
@@ -3731,7 +3740,9 @@ fn workers_can_be_watched_live_and_replayed() {
         // Replay from dove.db.
         let items: Vec<Item> = crate::worker_transcript(&h.store, &session, agent).unwrap().into_iter().map(|(item, _)| item).collect();
         assert!(matches!(&items[0], Item::User { text, .. } if text.ends_with(task)), "{items:#?}");
-        assert!(items.iter().any(|item| matches!(item, Item::Assistant { text, .. } if text == &format!("Working on {task}, step by step."))));
+        assert!(
+            items.iter().any(|item| matches!(item, Item::Assistant { text, .. } if text == &format!("Working on {task}, step by step.")))
+        );
         assert!(items.iter().any(|item| matches!(item, Item::Tool(call) if call.status == ToolStatus::Done && call.title == "yield")));
     }
     // The lead's own items aren't wrapped; unknown agents replay empty.
@@ -3897,7 +3908,8 @@ fn streaming_lead(script: &Arc<Script>, calls: Vec<Vec<String>>) -> Setup {
             return script.child(ctx, opts, sink);
         }
         let numbered = |m: &Message| matches!(m, Message::User(user) if own_text(&user.content).parse::<usize>().is_ok());
-        let asked = ctx.messages.iter().rposition(numbered).filter(|&at| !ctx.messages[at..].iter().any(|m| matches!(m, Message::ToolResult(_))));
+        let asked =
+            ctx.messages.iter().rposition(numbered).filter(|&at| !ctx.messages[at..].iter().any(|m| matches!(m, Message::ToolResult(_))));
         let Some(at) = asked else { return lead_waits(ctx, sink) };
         let Message::User(user) = &ctx.messages[at] else { unreachable!() };
         let n: usize = own_text(&user.content).parse().unwrap();
@@ -4077,9 +4089,7 @@ fn blocking_resumed_and_approved_calls_start_nothing_while_they_stream() {
     script.until_held(1);
     assert_none_started(&mut h, &script, from, 0, "a call that asks first");
     script.release();
-    let Event::ApprovalRequested(asked) = h.until("approval", |e| matches!(e, Event::ApprovalRequested(_))) else {
-        unreachable!()
-    };
+    let Event::ApprovalRequested(asked) = h.until("approval", |e| matches!(e, Event::ApprovalRequested(_))) else { unreachable!() };
     h.until_status(Status::NeedsYou);
     assert!(script.state().asked.is_empty());
     let allow = asked.options.iter().find(|o| o.kind == ApprovalKind::AllowOnce).unwrap().id.clone();
@@ -4257,7 +4267,13 @@ impl Provider for SearchingProvider {
         true
     }
 
-    fn web_search(&self, _model: &Model, query: &str, _opts: &StreamOptions, _auth: &ResolvedAuth) -> Result<dove_llm::SearchAnswer, String> {
+    fn web_search(
+        &self,
+        _model: &Model,
+        query: &str,
+        _opts: &StreamOptions,
+        _auth: &ResolvedAuth,
+    ) -> Result<dove_llm::SearchAnswer, String> {
         Ok(dove_llm::SearchAnswer { queries: vec![query.to_owned()], text: "from the model".into(), ..Default::default() })
     }
 }
@@ -4269,7 +4285,12 @@ struct SearchCreds {
 
 impl CredentialSource for SearchCreds {
     fn resolve(&self, provider: &str) -> anyhow::Result<Option<ResolvedAuth>> {
-        let key = |token: &str, base_url: Option<String>| ResolvedAuth { kind: AuthKind::ApiKey, token: token.into(), base_url, ..Default::default() };
+        let key = |token: &str, base_url: Option<String>| ResolvedAuth {
+            kind: AuthKind::ApiKey,
+            token: token.into(),
+            base_url,
+            ..Default::default()
+        };
         Ok(match provider {
             "fake" => Some(key("test-key", None)),
             "tavily" => self.tavily.clone().map(|base| key("tvly-key", Some(base))),
@@ -4305,7 +4326,8 @@ fn serve_once(body: &'static str) -> (String, std::sync::mpsc::Receiver<Vec<Stri
         }
         reader.read_exact(&mut vec![0; length]).unwrap();
         let _ = tx.send(lines);
-        let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+        let head =
+            format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
         let _ = stream.write_all(head.as_bytes());
         let _ = stream.write_all(body.as_bytes());
     });
@@ -4393,10 +4415,14 @@ fn the_same_call_again_and_again_is_nudged_then_paused() {
     let third = results(&requests[3]);
     assert!(third[2].1.starts_with("contents of a.txt") && third[2].1.contains("guard=\"builtin/reread\""), "{third:?}");
     assert!(matches!(requests[3].messages.last(), Some(Message::ToolResult(_))), "the nudge rides on the result: no extra message");
-    let firings: Vec<_> = h.seen.iter().filter_map(|event| match event {
-        Event::Guard(firing) => Some((firing.guard.to_string(), firing.response, firing.answer.clone())),
-        _ => None,
-    }).collect();
+    let firings: Vec<_> = h
+        .seen
+        .iter()
+        .filter_map(|event| match event {
+            Event::Guard(firing) => Some((firing.guard.to_string(), firing.response, firing.answer.clone())),
+            _ => None,
+        })
+        .collect();
     use dove_agent_model::{GuardAnswer, GuardResponse};
     assert_eq!(
         firings,
@@ -4407,7 +4433,8 @@ fn the_same_call_again_and_again_is_nudged_then_paused() {
         ]
     );
     // Saved with the conversation, for a resumed chat.
-    let saved = h.branch().iter().filter(|body| matches!(body, EntryBody::Custom { custom_type, .. } if custom_type == "dove_guard")).count();
+    let saved =
+        h.branch().iter().filter(|body| matches!(body, EntryBody::Custom { custom_type, .. } if custom_type == "dove_guard")).count();
     assert_eq!(saved, 3);
 }
 
@@ -4467,9 +4494,7 @@ fn a_repeated_failing_command_is_nudged_then_escalates_to_a_pause() {
 
     let requests = h.requests();
     assert_eq!(requests.len(), 4);
-    let nudges = |ctx: &Context| {
-        results(ctx).iter().filter(|(_, text, _)| text.contains("guard=\"builtin/same-failure\"")).count()
-    };
+    let nudges = |ctx: &Context| results(ctx).iter().filter(|(_, text, _)| text.contains("guard=\"builtin/same-failure\"")).count();
     assert_eq!(nudges(&requests[1]), 0, "one failure is fine");
     assert_eq!(nudges(&requests[2]), 1, "the second is nudged, on its result");
     assert!(results(&requests[2])[1].1.contains("has failed 2 times with the same error"));
@@ -4549,7 +4574,7 @@ fn ask_mid_turn_asks_for_the_next_call() {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 reply(sink, vec![call("b1", "bash", json!({ "command": "pwd" }))], StopReason::ToolUse)
-            },
+            }
             _ => reply(sink, vec![text("done")], StopReason::Stop),
         }
     });
@@ -4702,9 +4727,9 @@ fn a_pattern_guard_rewinds_an_edit_before_it_runs() {
                 match pieces.next() {
                     Some(piece) => {
                         let _ = sink(StreamEvent::ToolCallDelta { index: 0, partial_json: piece });
-                    },
+                    }
                     None if Instant::now() >= deadline => break,
-                    None => {},
+                    None => {}
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -4713,10 +4738,13 @@ fn a_pattern_guard_rewinds_an_edit_before_it_runs() {
         }
     });
     setup.tools = Some(Box::new(move || vec![Arc::new(EditTool { runs: ran.clone() }) as Arc<dyn Tool>]));
-    let mut h = Harness::start_with_files(setup, &[(
-        ".dove/guards/no-unwrap.md",
-        "---\ndescription: Library code returns errors\ncondition: '\\.unwrap\\(\\)'\nscope: tool:edit(*.rs)\n---\nDon't `unwrap()` in library code: return the error with `?`.\n",
-    )]);
+    let mut h = Harness::start_with_files(
+        setup,
+        &[(
+            ".dove/guards/no-unwrap.md",
+            "---\ndescription: Library code returns errors\ncondition: '\\.unwrap\\(\\)'\nscope: tool:edit(*.rs)\n---\nDon't `unwrap()` in library code: return the error with `?`.\n",
+        )],
+    );
     h.until_status(Status::Idle);
     h.send(Command::Prompt { text: "parse it".into(), attachments: Vec::new() });
     h.until_status(Status::Done);
@@ -4736,7 +4764,10 @@ fn a_pattern_guard_rewinds_an_edit_before_it_runs() {
     assert_eq!(requests[1].messages[..requests[0].messages.len()], requests[0].messages[..]);
     assert_eq!(requests[1].messages.len(), requests[0].messages.len() + 1);
     let correction = user_texts(&requests[1]).pop().unwrap();
-    assert!(correction.contains("guard=\"no-unwrap\"") && correction.contains("<matched>") && correction.contains(".unwrap()"), "{correction}");
+    assert!(
+        correction.contains("guard=\"no-unwrap\"") && correction.contains("<matched>") && correction.contains(".unwrap()"),
+        "{correction}"
+    );
     let firing = h.seen.iter().find_map(|event| match event {
         Event::Guard(firing) => Some(firing.clone()),
         _ => None,
@@ -4851,10 +4882,13 @@ fn guards_that_dont_fire_cost_nothing() {
         }
     });
     setup.config = Some(json!({}));
-    let mut h = Harness::start_with_files(setup, &[
-        (".dove/guards/no-unwrap.md", "---\ncondition: 'unwrap\\(\\)'\n---\nNo unwrap.\n"),
-        (".dove/guards/no-todo.md", "---\ndescription: No TODOs\ncondition: TODO\nscope: text\n---\nFinish the work.\n"),
-    ]);
+    let mut h = Harness::start_with_files(
+        setup,
+        &[
+            (".dove/guards/no-unwrap.md", "---\ncondition: 'unwrap\\(\\)'\n---\nNo unwrap.\n"),
+            (".dove/guards/no-todo.md", "---\ndescription: No TODOs\ncondition: TODO\nscope: text\n---\nFinish the work.\n"),
+        ],
+    );
     h.until_status(Status::Idle);
     h.send(Command::Prompt { text: "what does a.txt say?".into(), attachments: Vec::new() });
     h.until_status(Status::Done);
@@ -4875,9 +4909,7 @@ fn a_bad_guard_file_is_reported_and_the_session_runs() {
         }
     });
     let mut h = Harness::start_with_files(setup, &[(".dove/guards/broken.md", "---\ncondition: '(?<=look)behind'\n---\nNo.\n")]);
-    let Event::GuardProblems(problems) = h.until("the problems", |event| matches!(event, Event::GuardProblems(_))) else {
-        unreachable!()
-    };
+    let Event::GuardProblems(problems) = h.until("the problems", |event| matches!(event, Event::GuardProblems(_))) else { unreachable!() };
     assert_eq!(problems.len(), 1);
     assert!(problems[0].error.contains("look-around"), "{problems:?}");
     h.until_status(Status::Idle);
@@ -4967,7 +4999,7 @@ fn a_deepseek_lead_keeps_one_effort_through_looks_and_flocks() {
             1 => {
                 let tasks = json!({ "context": "", "blocking": true, "tasks": [{ "task": "rename" }] });
                 reply(sink, vec![call("t1", "task", tasks)], StopReason::ToolUse);
-            },
+            }
             _ => reply(sink, vec![text("Renamed.")], StopReason::Stop),
         }
     }));
@@ -4990,7 +5022,11 @@ fn a_reply_cut_short_as_a_loop_is_charged_before_it_is_sampled_again() {
             return;
         }
         if counter.fetch_add(1, Ordering::SeqCst) == 0 {
-            let mut looped = message(Vec::new(), StopReason::Error, Some("Thinking loop detected: the model repeated near-identical content (x). Treating as a stream stall and retrying."));
+            let mut looped = message(
+                Vec::new(),
+                StopReason::Error,
+                Some("Thinking loop detected: the model repeated near-identical content (x). Treating as a stream stall and retrying."),
+            );
             looped.usage = Usage { output: 500, estimated: true, ..Usage::default() };
             let _ = sink(StreamEvent::Done(looped));
         } else {
@@ -5059,10 +5095,14 @@ fn a_deepseek_call_written_as_text_is_removed_and_reported_failed() {
     let opening = crate::guards::behaviour::DSML_OPENING;
     let reminders = user_texts(last).into_iter().filter(|t| t.contains(opening)).count();
     assert_eq!(reminders, 4, "one mechanism: one reminder per leak, none doubled");
-    let fired: Vec<_> = h.seen.iter().filter_map(|event| match event {
-        Event::Guard(firing) if firing.answer.is_none() => Some((firing.guard.to_string(), firing.response)),
-        _ => None,
-    }).collect();
+    let fired: Vec<_> = h
+        .seen
+        .iter()
+        .filter_map(|event| match event {
+            Event::Guard(firing) if firing.answer.is_none() => Some((firing.guard.to_string(), firing.response)),
+            _ => None,
+        })
+        .collect();
     use dove_agent_model::GuardResponse::{Nudge, Pause};
     let id = "tool-text/tool-call-as-text".to_owned();
     assert_eq!(fired, [(id.clone(), Nudge), (id.clone(), Nudge), (id.clone(), Nudge), (id.clone(), Nudge), (id, Pause)]);
@@ -5255,9 +5295,7 @@ fn scratch_writes_need_no_approval() {
     let mut h = Harness::start(setup);
     h.until_status(Status::Idle);
     h.send(prompt("check it"));
-    let Event::ApprovalRequested(asked) = h.until("approval", |e| matches!(e, Event::ApprovalRequested(_))) else {
-        unreachable!()
-    };
+    let Event::ApprovalRequested(asked) = h.until("approval", |e| matches!(e, Event::ApprovalRequested(_))) else { unreachable!() };
     assert!(asked.title.contains("notes.txt") || asked.detail.as_deref().is_some_and(|d| d.contains("notes.txt")), "{asked:?}");
     let deny = asked.options.iter().find(|o| o.kind == ApprovalKind::RejectOnce).unwrap().id.clone();
     h.send(Command::Respond { approval: asked.id.clone(), option: deny });
@@ -5290,9 +5328,7 @@ fn an_edit_outside_the_project_asks_before_any_guard() {
     let mut h = Harness::start(setup);
     h.until_status(Status::Idle);
     h.send(prompt("use the faster linker"));
-    let Event::ApprovalRequested(asked) = h.until("approval", |e| matches!(e, Event::ApprovalRequested(_))) else {
-        unreachable!()
-    };
+    let Event::ApprovalRequested(asked) = h.until("approval", |e| matches!(e, Event::ApprovalRequested(_))) else { unreachable!() };
     assert_eq!(asked.request.as_deref().map(|request| request.kind), Some(dove_agent_model::RequestKind::EditOutside), "{asked:?}");
     let deny = asked.options.iter().find(|o| o.kind == ApprovalKind::RejectOnce).unwrap().id.clone();
     h.send(Command::Respond { approval: asked.id.clone(), option: deny });
@@ -5351,10 +5387,9 @@ fn auto_entries(h: &Harness) -> Vec<(String, Option<String>)> {
     h.branch()
         .into_iter()
         .filter_map(|body| match body {
-            EntryBody::Custom { custom_type, data } if custom_type == "dove_auto_effort" => Some((
-                data["state"].as_str().unwrap_or_default().to_owned(),
-                data.get("reason").and_then(Json::as_str).map(str::to_owned),
-            )),
+            EntryBody::Custom { custom_type, data } if custom_type == "dove_auto_effort" => {
+                Some((data["state"].as_str().unwrap_or_default().to_owned(), data.get("reason").and_then(Json::as_str).map(str::to_owned)))
+            }
             _ => None,
         })
         .collect()
@@ -5509,7 +5544,7 @@ fn auto_helpers(config: Json) -> Vec<(String, Option<dove_llm::Effort>)> {
     h.until_status(Status::Idle);
     h.send(prompt("build the chat client and its docs"));
     h.until_status(Status::Done);
-    
+
     efforts.lock().unwrap().clone()
 }
 

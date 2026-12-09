@@ -108,8 +108,8 @@ pub(crate) fn github_link(remote: &str, commit: &str, relative: &str, first: u32
 /// The comment that starts a line in `language`.
 pub(crate) fn line_comment(language: &str) -> Option<&'static str> {
     Some(match language {
-        "rust" | "c" | "cpp" | "go" | "javascript" | "typescript" | "tsx" | "java" | "kotlin" | "swift" | "csharp" | "zig"
-        | "dart" | "scala" | "json" => "//",
+        "rust" | "c" | "cpp" | "go" | "javascript" | "typescript" | "tsx" | "java" | "kotlin" | "swift" | "csharp" | "zig" | "dart"
+        | "scala" | "json" => "//",
         "python" | "bash" | "toml" | "yaml" | "ruby" | "make" | "cmake" | "powershell" | "r" | "elixir" | "nix" => "#",
         "lua" | "sql" | "haskell" => "--",
         _ => return None,
@@ -141,7 +141,11 @@ pub(crate) fn toggle_comments(lines: &[&str], prefix: &str) -> Vec<String> {
         Some(match common {
             None => lead,
             Some(common) => {
-                let shared = common.char_indices().zip(lead.chars()).find(|((_, a), b)| a != b).map_or(common.len().min(lead.len()), |((at, _), _)| at);
+                let shared = common
+                    .char_indices()
+                    .zip(lead.chars())
+                    .find(|((_, a), b)| a != b)
+                    .map_or(common.len().min(lead.len()), |((at, _), _)| at);
                 &common[..shared]
             }
         })
@@ -223,7 +227,11 @@ impl FilePanel {
     }
 
     /// A row's handler that calls `f` on this pane.
-    fn on_pane(&self, f: impl Fn(&mut FilePanel, &mut Window, &mut Context<FilePanel>) + 'static, cx: &Context<Self>) -> impl Fn(&mut Window, &mut App) + 'static {
+    fn on_pane(
+        &self,
+        f: impl Fn(&mut FilePanel, &mut Window, &mut Context<FilePanel>) + 'static,
+        cx: &Context<Self>,
+    ) -> impl Fn(&mut Window, &mut App) + 'static {
         let this = cx.weak_entity();
         move |window, cx| {
             let _ = this.update(cx, |this, cx| f(this, window, cx));
@@ -294,9 +302,9 @@ impl FilePanel {
                 .then(|| git(&["blame", "-L", &format!("{first},{first}"), "--porcelain", "--", &relative]))
                 .flatten()
                 .and_then(|porcelain| parse_blame(&porcelain, you.as_deref(), now));
-            let link = git(&["remote", "get-url", "origin"]).zip(git(&["rev-parse", "HEAD"])).and_then(|(remote, commit)| {
-                github_link(remote.lines().next().unwrap_or_default(), commit.trim(), &relative, first, last)
-            });
+            let link = git(&["remote", "get-url", "origin"])
+                .zip(git(&["rev-parse", "HEAD"]))
+                .and_then(|(remote, commit)| github_link(remote.lines().next().unwrap_or_default(), commit.trim(), &relative, first, last));
             (blame, link)
         });
         let timeout = cx.background_executor().timer(PREFETCH);
@@ -339,8 +347,13 @@ impl FilePanel {
                 .disabled(!self.lsp.as_ref().is_some_and(|lsp| lsp.has_formatting(cx)))
                 .on_select(|window, cx| window.dispatch_action(Box::new(FormatDocument), cx)),
             MenuItem::separator(),
-            MenuItem::new(about("Ask AI about")).ai().kbd(crate::palette::keys_for(&crate::actions::AskAgentAboutSelection, cx).unwrap_or_default()).on_select(self.on_pane(|this, window, cx| this.send_to_agents(Ask::AboutCode, window, cx), cx)),
-            MenuItem::new(about("Explain")).ai().on_select(self.on_pane(|this, window, cx| this.send_to_agents(Ask::Explain, window, cx), cx)),
+            MenuItem::new(about("Ask AI about"))
+                .ai()
+                .kbd(crate::palette::keys_for(&crate::actions::AskAgentAboutSelection, cx).unwrap_or_default())
+                .on_select(self.on_pane(|this, window, cx| this.send_to_agents(Ask::AboutCode, window, cx), cx)),
+            MenuItem::new(about("Explain"))
+                .ai()
+                .on_select(self.on_pane(|this, window, cx| this.send_to_agents(Ask::Explain, window, cx), cx)),
             MenuItem::new(match &symbol {
                 Some(symbol) => format!("Write tests for {symbol}"),
                 None => "Write tests for this".to_string(),
@@ -365,7 +378,10 @@ impl FilePanel {
         let comment = line_comment(crate::panes::language_for(&self.path)).is_some();
         let mut items = vec![
             MenuItem::header(header, Some(detail.into())),
-            MenuItem::new("Ask AI about this").ai().kbd(crate::palette::keys_for(&crate::actions::AskAgentAboutSelection, cx).unwrap_or_default()).on_select(self.on_pane(|this, window, cx| this.send_to_agents(Ask::AboutCode, window, cx), cx)),
+            MenuItem::new("Ask AI about this")
+                .ai()
+                .kbd(crate::palette::keys_for(&crate::actions::AskAgentAboutSelection, cx).unwrap_or_default())
+                .on_select(self.on_pane(|this, window, cx| this.send_to_agents(Ask::AboutCode, window, cx), cx)),
             MenuItem::new("Fix").ai().on_select(self.on_pane(|this, window, cx| this.send_to_agents(Ask::Fix, window, cx), cx)),
             MenuItem::new("Explain").ai().on_select(self.on_pane(|this, window, cx| this.send_to_agents(Ask::Explain, window, cx), cx)),
             MenuItem::new("Add to chat")
@@ -521,21 +537,16 @@ impl FilePanel {
                 };
                 let name: SharedString = agent.name.to_string().into();
                 let session = task.session.clone();
-                items.push(
-                    MenuItem::new(agent.role.label())
-                        .role(agent.role)
-                        .detail(state)
-                        .on_select(self.on_pane(
-                            move |this, window, cx| {
-                                // The message goes to the panel's open task.
-                                if open {
-                                    agents_panel::open_task(session.clone(), window, cx);
-                                }
-                                this.send_to_agents(Ask::GiveTo(name.clone()), window, cx)
-                            },
-                            cx,
-                        )),
-                );
+                items.push(MenuItem::new(agent.role.label()).role(agent.role).detail(state).on_select(self.on_pane(
+                    move |this, window, cx| {
+                        // The message goes to the panel's open task.
+                        if open {
+                            agents_panel::open_task(session.clone(), window, cx);
+                        }
+                        this.send_to_agents(Ask::GiveTo(name.clone()), window, cx)
+                    },
+                    cx,
+                )));
             }
             items.push(MenuItem::separator());
         }
@@ -554,8 +565,14 @@ impl FilePanel {
                 .kbd(crate::palette::keys_in(&input::Cut, EDITOR, cx).unwrap_or_default())
                 .disabled(!(selection && editable))
                 .on_select(|window, cx| window.dispatch_action(Box::new(input::Cut), cx)),
-            MenuItem::new("Copy").kbd(crate::palette::keys_in(&input::Copy, EDITOR, cx).unwrap_or_default()).disabled(!selection).on_select(|window, cx| window.dispatch_action(Box::new(input::Copy), cx)),
-            MenuItem::new("Paste").kbd(crate::palette::keys_in(&input::Paste, EDITOR, cx).unwrap_or_default()).disabled(!editable).on_select(|window, cx| window.dispatch_action(Box::new(input::Paste), cx)),
+            MenuItem::new("Copy")
+                .kbd(crate::palette::keys_in(&input::Copy, EDITOR, cx).unwrap_or_default())
+                .disabled(!selection)
+                .on_select(|window, cx| window.dispatch_action(Box::new(input::Copy), cx)),
+            MenuItem::new("Paste")
+                .kbd(crate::palette::keys_in(&input::Paste, EDITOR, cx).unwrap_or_default())
+                .disabled(!editable)
+                .on_select(|window, cx| window.dispatch_action(Box::new(input::Paste), cx)),
             MenuItem::new("Copy as").submenu(self.copy_as_items(found, cx)).submenu_width(300.),
         ]
     }
@@ -641,11 +658,7 @@ impl FilePanel {
 
     fn has_breakpoint(&self, line: u32, cx: &mut App) -> bool {
         let key = debugger::model::path_key(&self.path);
-        debugger::store(cx)
-            .read(cx)
-            .breakpoints()
-            .iter()
-            .any(|spec| spec.line == line && debugger::model::path_key(&spec.path) == key)
+        debugger::store(cx).read(cx).breakpoints().iter().any(|spec| spec.line == line && debugger::model::path_key(&spec.path) == key)
     }
 
     /// 12128: right-click on an agent's change.
@@ -662,14 +675,22 @@ impl FilePanel {
         let file = hunk.file;
         let items = vec![
             MenuItem::role_header(hunk.role, format!("{role}'s change"), Some(detail.into())),
-            MenuItem::new("Keep").icon(IconName::Check).positive().kbd(crate::palette::keys_in(&crate::actions::KeepChanges, EDITOR, cx).unwrap_or_default()).on_select(self.on_pane(move |this, window, cx| this.keep_agent_hunk(ix, window, cx), cx)),
+            MenuItem::new("Keep")
+                .icon(IconName::Check)
+                .positive()
+                .kbd(crate::palette::keys_in(&crate::actions::KeepChanges, EDITOR, cx).unwrap_or_default())
+                .on_select(self.on_pane(move |this, window, cx| this.keep_agent_hunk(ix, window, cx), cx)),
             // Lucide's history (a clock with a back arrow), as 12128 has it.
-            MenuItem::new("Undo").icon(IconName::RotateCcwClock).on_select(self.on_pane(move |this, window, cx| this.undo_agent_hunk(ix, window, cx), cx)),
+            MenuItem::new("Undo")
+                .icon(IconName::RotateCcwClock)
+                .on_select(self.on_pane(move |this, window, cx| this.undo_agent_hunk(ix, window, cx), cx)),
             MenuItem::new("Show before and after")
                 .icon(IconName::Columns2)
                 .on_select(move |window, cx| crate::pages::changes::show_agent_change(set.clone(), file, window, cx)),
             MenuItem::separator(),
-            MenuItem::new(format!("Ask {role} why")).ai().on_select(self.on_pane(move |this, window, cx| this.send_to_agents(Ask::WhyAgent(ix), window, cx), cx)),
+            MenuItem::new(format!("Ask {role} why"))
+                .ai()
+                .on_select(self.on_pane(move |this, window, cx| this.send_to_agents(Ask::WhyAgent(ix), window, cx), cx)),
             MenuItem::new(format!("Open {role}'s chat"))
                 .icon(IconName::ExternalLink)
                 .on_select(move |window, cx| agents_panel::open_task(session.clone(), window, cx)),
@@ -677,7 +698,8 @@ impl FilePanel {
             MenuItem::new(format!("Keep all of {role}'s changes"))
                 .detail(if files == 1 { "1 file".to_string() } else { format!("{files} files") })
                 .on_select(self.on_pane(move |this, window, cx| this.settle_agent(ix, true, window, cx), cx)),
-            MenuItem::new(format!("Undo all of {role}'s changes")).on_select(self.on_pane(move |this, window, cx| this.settle_agent(ix, false, window, cx), cx)),
+            MenuItem::new(format!("Undo all of {role}'s changes"))
+                .on_select(self.on_pane(move |this, window, cx| this.settle_agent(ix, false, window, cx), cx)),
             MenuItem::separator(),
             // The selection, else the change's own lines.
             MenuItem::new("Copy").kbd(crate::palette::keys_in(&input::Copy, EDITOR, cx).unwrap_or_default()).on_select(self.on_pane(
@@ -789,7 +811,9 @@ impl FilePanel {
                 },
                 cx,
             )),
-            MenuItem::new("Go to line…").kbd(crate::palette::keys_for(&crate::actions::GoToLine, cx).unwrap_or_default()).on_select(|window, cx| window.dispatch_action(Box::new(crate::actions::GoToLine), cx)),
+            MenuItem::new("Go to line…")
+                .kbd(crate::palette::keys_for(&crate::actions::GoToLine, cx).unwrap_or_default())
+                .on_select(|window, cx| window.dispatch_action(Box::new(crate::actions::GoToLine), cx)),
         ]);
         items
     }
@@ -804,9 +828,7 @@ impl FilePanel {
         let ranges: Vec<std::ops::Range<usize>> = text
             .match_indices(word.as_ref())
             .map(|(at, found)| at..at + found.len())
-            .filter(|range| {
-                !text[..range.start].ends_with(is_word) && !text[range.end..].starts_with(is_word)
-            })
+            .filter(|range| !text[..range.start].ends_with(is_word) && !text[range.end..].starts_with(is_word))
             .collect();
         let Some((first, rest)) = ranges.split_first() else {
             return;
@@ -916,9 +938,7 @@ fn next_occurrence(text: &str, selections: &[std::ops::Range<usize>]) -> Option<
         return (before + after > 0).then_some(Occurrence::Word(active.start - before..active.end + after));
     }
     let needle = &text[active.clone()];
-    let bounded = |range: &std::ops::Range<usize>| {
-        !text[..range.start].ends_with(is_word) && !text[range.end..].starts_with(is_word)
-    };
+    let bounded = |range: &std::ops::Range<usize>| !text[..range.start].ends_with(is_word) && !text[range.end..].starts_with(is_word);
     let whole_word = needle.chars().all(is_word) && bounded(&active);
     let from = selections.iter().map(|range| range.end).max()?;
     let after = text[from..].match_indices(needle).map(|(at, _)| from + at);
@@ -959,7 +979,8 @@ mod tests {
 
     #[test]
     fn blame_names_you_and_says_how_long_ago() {
-        let porcelain = "a1b2c3d4 45 45 1\nauthor Sam Lee\nauthor-time 1000\nsummary Split gutter into its own crate\nfilename x.rs\n\tcode\n";
+        let porcelain =
+            "a1b2c3d4 45 45 1\nauthor Sam Lee\nauthor-time 1000\nsummary Split gutter into its own crate\nfilename x.rs\n\tcode\n";
         let blame = parse_blame(porcelain, Some("Sam Lee"), 1000 + 2 * 86_400).unwrap();
         assert_eq!(blame, Blame { author: "you".into(), when: "2 days ago".into(), summary: "Split gutter into its own crate".into() });
         assert_eq!(parse_blame(porcelain, Some("Ana"), 1000).unwrap().author, "Sam Lee");
@@ -981,7 +1002,10 @@ mod tests {
             github_link("git@github.com:dove/dove.git", "abc", "crates/x.rs", 46, 48).as_deref(),
             Some("https://github.com/dove/dove/blob/abc/crates/x.rs#L46-L48")
         );
-        assert_eq!(github_link("https://github.com/dove/dove", "abc", "x.rs", 3, 3).as_deref(), Some("https://github.com/dove/dove/blob/abc/x.rs#L3"));
+        assert_eq!(
+            github_link("https://github.com/dove/dove", "abc", "x.rs", 3, 3).as_deref(),
+            Some("https://github.com/dove/dove/blob/abc/x.rs#L3")
+        );
         assert_eq!(github_link("https://gitlab.com/dove/dove.git", "abc", "x.rs", 1, 1), None);
     }
 
@@ -1009,6 +1033,9 @@ mod tests {
             github_link("https://github.com/dove/dove", "abc", "C#/My Program?%.cs", 5, 5).as_deref(),
             Some("https://github.com/dove/dove/blob/abc/C%23/My%20Program%3F%25.cs#L5")
         );
-        assert_eq!(github_link("https://github.com/dove/dove", "abc", "docs/café.md", 1, 1).as_deref(), Some("https://github.com/dove/dove/blob/abc/docs/caf%C3%A9.md#L1"));
+        assert_eq!(
+            github_link("https://github.com/dove/dove", "abc", "docs/café.md", 1, 1).as_deref(),
+            Some("https://github.com/dove/dove/blob/abc/docs/caf%C3%A9.md#L1")
+        );
     }
 }

@@ -175,10 +175,7 @@ fn read_param_value(text: &str) -> (String, &str) {
 pub fn discover(server_url: &str, challenge: Option<&str>) -> anyhow::Result<Endpoints> {
     let server_url = server_url.trim();
     let (origin, path) = split_url(server_url);
-    anyhow::ensure!(
-        server_url.starts_with("http://") || server_url.starts_with("https://"),
-        "{server_url} is not an HTTP(S) URL"
-    );
+    anyhow::ensure!(server_url.starts_with("http://") || server_url.starts_with("https://"), "{server_url} is not an HTTP(S) URL");
 
     let mut candidates = Vec::new();
     if let Some(url) = challenge.and_then(|challenge| challenge_param(challenge, "resource_metadata")) {
@@ -194,10 +191,8 @@ pub fn discover(server_url: &str, challenge: Option<&str>) -> anyhow::Result<End
         .as_ref()
         .and_then(|metadata| metadata.get("authorization_servers")?.as_array()?.first()?.as_str().map(str::to_owned))
         .map_or_else(|| origin.to_owned(), |issuer| issuer.trim().trim_end_matches('/').to_owned());
-    let resource = resource_metadata
-        .as_ref()
-        .and_then(|metadata| string_field(metadata, "resource"))
-        .unwrap_or_else(|| server_url.to_owned());
+    let resource =
+        resource_metadata.as_ref().and_then(|metadata| string_field(metadata, "resource")).unwrap_or_else(|| server_url.to_owned());
     let scopes = match challenge.and_then(|challenge| challenge_param(challenge, "scope")) {
         Some(scope) => scope.split_whitespace().map(str::to_owned).collect(),
         None => resource_metadata.as_ref().map(|metadata| string_list(metadata, "scopes_supported")).unwrap_or_default(),
@@ -205,10 +200,7 @@ pub fn discover(server_url: &str, challenge: Option<&str>) -> anyhow::Result<End
 
     let (issuer_origin, issuer_path) = split_url(&issuer);
     let metadata_urls = if issuer_path.is_empty() {
-        vec![
-            format!("{issuer_origin}/.well-known/oauth-authorization-server"),
-            format!("{issuer_origin}/.well-known/openid-configuration"),
-        ]
+        vec![format!("{issuer_origin}/.well-known/oauth-authorization-server"), format!("{issuer_origin}/.well-known/openid-configuration")]
     } else {
         vec![
             format!("{issuer_origin}/.well-known/oauth-authorization-server{issuer_path}"),
@@ -348,10 +340,9 @@ pub(crate) fn login(server_url: &str, challenge: Option<&str>, ui: &dyn LoginUi)
 /// refresh token when the reply has no new one.
 pub(crate) fn refresh(server_url: &str, stored: &OAuthCredentials) -> anyhow::Result<OAuthCredentials> {
     let field = |key: &str| stored.extra.get(key).and_then(Json::as_str).filter(|value| !value.is_empty()).map(str::to_owned);
-    let token_url = field(TOKEN_URL)
-        .with_context(|| format!("the login for {server_url} does not record its token endpoint; sign in again"))?;
-    let client_id =
-        field(CLIENT_ID).with_context(|| format!("the login for {server_url} does not record its client id; sign in again"))?;
+    let token_url =
+        field(TOKEN_URL).with_context(|| format!("the login for {server_url} does not record its token endpoint; sign in again"))?;
+    let client_id = field(CLIENT_ID).with_context(|| format!("the login for {server_url} does not record its client id; sign in again"))?;
     let flow = flow_for(
         server_url,
         client_id,
@@ -540,7 +531,8 @@ mod tests {
 
     #[test]
     fn challenge_params_parse() {
-        let challenge = r#"Bearer resource_metadata="https://a.example/.well-known/oauth-protected-resource", scope="files:read files:write""#;
+        let challenge =
+            r#"Bearer resource_metadata="https://a.example/.well-known/oauth-protected-resource", scope="files:read files:write""#;
         assert_eq!(
             challenge_param(challenge, "resource_metadata").as_deref(),
             Some("https://a.example/.well-known/oauth-protected-resource")
@@ -553,7 +545,10 @@ mod tests {
         assert_eq!(challenge_param(bare, "scope").as_deref(), Some("admin"));
         assert_eq!(challenge_param(r#"BEARER realm="x", error="invalid_token""#, "ERROR").as_deref(), Some("invalid_token"));
         // Escapes inside quotes; another scheme's parameters are skipped.
-        assert_eq!(challenge_param(r#"Bearer error_description="say \"hi\", ok""#, "error_description").as_deref(), Some(r#"say "hi", ok"#));
+        assert_eq!(
+            challenge_param(r#"Bearer error_description="say \"hi\", ok""#, "error_description").as_deref(),
+            Some(r#"say "hi", ok"#)
+        );
         let mixed = r#"Basic realm="basic", Bearer realm="bearer""#;
         assert_eq!(challenge_param(mixed, "realm").as_deref(), Some("bearer"));
         assert_eq!(challenge_param("Bearer", "scope"), None);

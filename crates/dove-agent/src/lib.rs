@@ -15,8 +15,8 @@
 pub mod agent_loop;
 pub mod approval;
 pub(crate) mod flow;
-mod hold;
 pub mod guards;
+mod hold;
 pub mod mcp;
 pub mod permissions;
 pub mod privacy;
@@ -33,16 +33,13 @@ mod warm_gate;
 pub use approval::{ApprovalMode, ApprovalPolicy, Policy};
 pub use mcp::{McpAuth, McpChange, McpHub, McpServerConfig, McpStatus, McpTransport, load_mcp_configs};
 pub use roles::{
-    Defaults, RoleInfo, RoleSource, Routing, assigned_model, load_defaults, load_routing, resolve_roles, save_approval_mode, save_compaction,
-    save_computer_heads_up, save_config_value,
-    save_flock_thinking, save_role, save_routing, save_thinking,
+    Defaults, RoleInfo, RoleSource, Routing, assigned_model, load_defaults, load_routing, resolve_roles, save_approval_mode,
+    save_compaction, save_computer_heads_up, save_config_value, save_flock_thinking, save_role, save_routing, save_thinking,
 };
 pub use runtime::{McpPreview, Overrides, RequestPreview, RuntimeDeps, Thinking, preview_request, start};
-pub use session::{
-    ChatSummary, Entry, EntryBody, EntryId, SearchHit, SessionContext, SessionId, SessionInfo, SessionStore,
-};
-pub use subagent::{AgentDef, SubagentSpawner, TaskResult, TaskSpec, bundled_definition, discover_agents, worker_transcript};
+pub use session::{ChatSummary, Entry, EntryBody, EntryId, SearchHit, SessionContext, SessionId, SessionInfo, SessionStore};
 pub use subagent::policy::{CACHES as CACHE_DIRS, UNTRACKED_MAX};
+pub use subagent::{AgentDef, SubagentSpawner, TaskResult, TaskSpec, bundled_definition, discover_agents, worker_transcript};
 /// Isolated agents' changes kept for the user (`merge: "review"`, or a
 /// conflict): list, merge or discard them; and the unfinished changes of
 /// agents that stopped, saved as patches: list or apply them.
@@ -53,8 +50,8 @@ pub mod isolation {
     };
 }
 pub use tools::{
-    AskAnswer, AskOption, AskQuestion, Concurrency, EditStore, PlanItem, PlanState, Tier, Tool,
-    ToolCx, ToolDetails, ToolOutput, ToolTier, ToolUi, builtin_tools, file_version,
+    AskAnswer, AskOption, AskQuestion, Concurrency, EditStore, PlanItem, PlanState, Tier, Tool, ToolCx, ToolDetails, ToolOutput, ToolTier,
+    ToolUi, builtin_tools, file_version,
 };
 
 /// The environment problems of a Flock flow (C01–C06: models in the catalog

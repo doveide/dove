@@ -5,15 +5,14 @@
 //! changed, the checks its agents ran, and a box to send it back to its
 //! Worker. When every file is kept or undone the task is reviewed.
 
-use std::{
-    collections::HashSet,
-    path::Path,
-    sync::Arc,
-};
+use std::{collections::HashSet, path::Path, sync::Arc};
 
 use dove_agents::{Item, PlanStatus, ToolKind, ToolStatus};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, tooltip::{ManagedTooltipExt as _, Tooltip}};
+use gpui_kit::component::{
+    Icon,
+    tooltip::{ManagedTooltipExt as _, Tooltip},
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -88,7 +87,13 @@ impl ChangesPage {
             [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
         };
         let minutes = task.started.elapsed().as_secs() / 60;
-        let age = if minutes < 1 { "just now".to_string() } else if minutes < 60 { format!("{minutes} min") } else { tasks::age(task.started.elapsed(), true) };
+        let age = if minutes < 1 {
+            "just now".to_string()
+        } else if minutes < 60 {
+            format!("{minutes} min")
+        } else {
+            tasks::age(task.started.elapsed(), true)
+        };
         let done = files.iter().filter(|file| viewed.contains(&file.id)).count();
         let progress = if files.is_empty() { 0. } else { done as f32 / files.len() as f32 };
         let mut list = div().id("changes-review-files").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().gap(px(1.)).p(px(6.));
@@ -122,17 +127,20 @@ impl ChangesPage {
                         this.diff.reset();
                         cx.notify();
                     }))
+                    .child(div().flex().flex_none().size(px(14.)).items_center().justify_center().child(if seen {
+                        Icon::new(IconName::Check).size(px(14.)).text_color(t.green).into_any_element()
+                    } else {
+                        div().size(px(5.)).rounded(px(3.)).bg(t.text_faint).into_any_element()
+                    }))
+                    .child(file_icon(&path, t.text_secondary, &t).size(px(14.)))
                     .child(
                         div()
-                            .flex()
                             .flex_none()
-                            .size(px(14.))
-                            .items_center()
-                            .justify_center()
-                            .child(if seen { Icon::new(IconName::Check).size(px(14.)).text_color(t.green).into_any_element() } else { div().size(px(5.)).rounded(px(3.)).bg(t.text_faint).into_any_element() }),
+                            .text_size(px(12.5))
+                            .when(selected, |this| this.font_weight(FontWeight::MEDIUM))
+                            .text_color(if seen && !selected { t.text_secondary } else { t.text })
+                            .child(name),
                     )
-                    .child(file_icon(&path, t.text_secondary, &t).size(px(14.)))
-                    .child(div().flex_none().text_size(px(12.5)).when(selected, |this| this.font_weight(FontWeight::MEDIUM)).text_color(if seen && !selected { t.text_secondary } else { t.text }).child(name))
                     .when(role == Role::Tester, |this| this.child(role_icon(Role::Tester, 15., &t)))
                     .child(div().flex_1())
                     .when_some(row.counts, |this, counts| this.child(counts_label(counts.added, counts.removed, 11.5, &t))),
@@ -156,11 +164,16 @@ impl ChangesPage {
                     .px(px(10.))
                     .border_b_1()
                     .border_color(t.veil(0x0f))
-                    .child(back_button("changes-review-back", "All changes", &t, cx.listener(|this, _, _, cx| {
-                        this.mode = super::Mode::Changes;
-                        this.diff.reset();
-                        cx.notify();
-                    })))
+                    .child(back_button(
+                        "changes-review-back",
+                        "All changes",
+                        &t,
+                        cx.listener(|this, _, _, cx| {
+                            this.mode = super::Mode::Changes;
+                            this.diff.reset();
+                            cx.notify();
+                        }),
+                    ))
                     .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Reviewing")),
             )
             .child(
@@ -188,8 +201,17 @@ impl ChangesPage {
                             .items_center()
                             .gap(px(8.))
                             .pt(px(4.))
-                            .child(div().flex_1().h(px(4.)).rounded(px(2.)).bg(t.veil(0x1a)).child(div().h_full().w(relative(progress)).rounded(px(2.)).bg(t.green)))
-                            .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(format!("{done} of {count} viewed"))),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h(px(4.))
+                                    .rounded(px(2.))
+                                    .bg(t.veil(0x1a))
+                                    .child(div().h_full().w(relative(progress)).rounded(px(2.)).bg(t.green)),
+                            )
+                            .child(
+                                div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(format!("{done} of {count} viewed")),
+                            ),
                     ),
             )
             .child(list)
@@ -207,11 +229,24 @@ impl ChangesPage {
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .child(Btn::new("changes-undo-all", "Undo all").on_click(cx.listener(move |this, _, window, cx| this.undo_agent(undo_set.clone(), undo_session.clone(), None, window, cx))))
+                            .child(Btn::new("changes-undo-all", "Undo all").on_click(cx.listener(move |this, _, window, cx| {
+                                this.undo_agent(undo_set.clone(), undo_session.clone(), None, window, cx)
+                            })))
                             .child(div().flex_1())
-                            .child(Btn::new("changes-keep-all", format!("Keep all {}", super::model::files(count))).primary().large().on_click(cx.listener(move |this, _, _, cx| this.keep_group(&keep, cx)))),
+                            .child(
+                                Btn::new("changes-keep-all", format!("Keep all {}", super::model::files(count)))
+                                    .primary()
+                                    .large()
+                                    .on_click(cx.listener(move |this, _, _, cx| this.keep_group(&keep, cx))),
+                            ),
                     )
-                    .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child("Keeping moves them into Your changes. Nothing is committed.")),
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(16.))
+                            .text_color(t.text_muted)
+                            .child("Keeping moves them into Your changes. Nothing is committed."),
+                    ),
             );
 
         // Middle: the file.
@@ -231,7 +266,13 @@ impl ChangesPage {
         Some([left.into_any_element(), middle.into_any_element(), right])
     }
 
-    fn render_about(&mut self, session: &Entity<AgentSession>, task: &tasks::TaskSummary, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    fn render_about(
+        &mut self,
+        session: &Entity<AgentSession>,
+        task: &tasks::TaskSummary,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let s = session.read(cx);
         let asked = s.items().iter().find_map(|item| match item {
             Item::User { text, .. } => Some(text.trim().to_string()),
@@ -244,45 +285,68 @@ impl ChangesPage {
         let checks = checks(s.items());
         let reviewed = task.agents.iter().any(|agent| agent.role == Role::Reviewer);
         let chat = session.clone();
-        let block = |t: &Tokens| div().flex().flex_col().flex_none().gap(px(6.)).py(px(12.)).px(px(14.)).border_b_1().border_color(t.veil(0x0f));
-        let mut column = div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .bg(t.chrome_bg)
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .h(px(44.))
-                    .px(px(14.))
-                    .border_b_1()
-                    .border_color(t.veil(0x0f))
-                    .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("About this task"))
-                    .child(div().flex_1())
-                    .child({
-                        // Not in the design: opening a pull request described
-                        // from this task's run, kept in the design's words.
-                        let session = session.clone();
-                        link("changes-open-pr", "Open PR", t.blue, t, move |_, window, cx| crate::pr_flock::describe::open_for_task(&session, window, cx))
-                            .text_size(px(12.))
-                            .managed_tooltip_at(gpui_kit::component::Placement::Bottom, |window, cx| Tooltip::new("Open a pull request, described from this task's run").build(window, cx))
+        let block =
+            |t: &Tokens| div().flex().flex_col().flex_none().gap(px(6.)).py(px(12.)).px(px(14.)).border_b_1().border_color(t.veil(0x0f));
+        let mut column = div().flex().flex_col().size_full().bg(t.chrome_bg).child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(px(44.))
+                .px(px(14.))
+                .border_b_1()
+                .border_color(t.veil(0x0f))
+                .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("About this task"))
+                .child(div().flex_1())
+                .child({
+                    // Not in the design: opening a pull request described
+                    // from this task's run, kept in the design's words.
+                    let session = session.clone();
+                    link("changes-open-pr", "Open PR", t.blue, t, move |_, window, cx| {
+                        crate::pr_flock::describe::open_for_task(&session, window, cx)
                     })
-                    .child(div().w(px(12.)))
-                    .child(link("changes-open-chat", "Open chat", t.blue, t, cx.listener(move |this, _, window, cx| this.open_chat(chat.clone(), window, cx))).text_size(px(12.))),
-            );
+                    .text_size(px(12.))
+                    .managed_tooltip_at(gpui_kit::component::Placement::Bottom, |window, cx| {
+                        Tooltip::new("Open a pull request, described from this task's run").build(window, cx)
+                    })
+                })
+                .child(div().w(px(12.)))
+                .child(
+                    link(
+                        "changes-open-chat",
+                        "Open chat",
+                        t.blue,
+                        t,
+                        cx.listener(move |this, _, window, cx| this.open_chat(chat.clone(), window, cx)),
+                    )
+                    .text_size(px(12.)),
+                ),
+        );
         let mut scroll = div().id("changes-about").flex().flex_col().flex_1().min_h_0().overflow_y_scroll();
         if let Some(asked) = asked {
             scroll = scroll.child(
-                block(t)
-                    .child(section_label("You asked", t.text_muted))
-                    .child(div().w_full().py(px(8.)).px(px(10.)).rounded(px(8.)).bg(with_alpha(t.blue, 0x1a)).text_size(px(12.5)).line_height(px(18.)).text_color(t.text).child(asked)),
+                block(t).child(section_label("You asked", t.text_muted)).child(
+                    div()
+                        .w_full()
+                        .py(px(8.))
+                        .px(px(10.))
+                        .rounded(px(8.))
+                        .bg(with_alpha(t.blue, 0x1a))
+                        .text_size(px(12.5))
+                        .line_height(px(18.))
+                        .text_color(t.text)
+                        .child(asked),
+                ),
             );
         }
         if let Some(answer) = answer {
             let mut did = block(t).gap(px(7.)).child(
-                div().flex().items_center().gap(px(6.)).child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple)).child(section_label("What changed", t.text_muted)),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple))
+                    .child(section_label("What changed", t.text_muted)),
             );
             for point in what_changed(&answer) {
                 did = did.child(
@@ -298,7 +362,8 @@ impl ChangesPage {
         }
         let mut block_checks = block(t).child(section_label("Checks", t.text_muted));
         if checks.is_empty() {
-            block_checks = block_checks.child(div().text_size(px(12.)).text_color(t.text_muted).child("No tests or checks ran in this task."));
+            block_checks =
+                block_checks.child(div().text_size(px(12.)).text_color(t.text_muted).child("No tests or checks ran in this task."));
         }
         for check in &checks {
             let (icon, color) = if check.passed { (IconName::CircleCheck, t.green) } else { (IconName::CircleX, t.red) };
@@ -313,12 +378,13 @@ impl ChangesPage {
             );
         }
         block_checks = block_checks.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(7.))
-                .child(Icon::new(IconName::Eye).size(px(15.)).text_color(t.teal))
-                .child(div().text_size(px(12.)).text_color(t.text_muted).child(if reviewed { "Reviewed by Reviewer" } else { "Not reviewed by Reviewer" })),
+            div().flex().items_center().gap(px(7.)).child(Icon::new(IconName::Eye).size(px(15.)).text_color(t.teal)).child(
+                div().text_size(px(12.)).text_color(t.text_muted).child(if reviewed {
+                    "Reviewed by Reviewer"
+                } else {
+                    "Not reviewed by Reviewer"
+                }),
+            ),
         );
         scroll = scroll.child(block_checks);
         column = column.child(scroll);
@@ -334,13 +400,27 @@ impl ChangesPage {
                     .border_t_1()
                     .border_color(t.veil(0x12))
                     .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child("Want something different?"))
-                    .child(div().h(px(70.)).py(px(8.)).px(px(10.)).rounded(px(8.)).bg(t.input_bg).border_1().border_color(t.veil(0x1a)).child(super::commit::message_text(&self.ask, t)))
+                    .child(
+                        div()
+                            .h(px(70.))
+                            .py(px(8.))
+                            .px(px(10.))
+                            .rounded(px(8.))
+                            .bg(t.input_bg)
+                            .border_1()
+                            .border_color(t.veil(0x1a))
+                            .child(super::commit::message_text(&self.ask, t)),
+                    )
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .child(div().flex_1().text_size(px(11.5)).text_color(t.text_muted).child("The task goes back to Working"))
-                            .child(Btn::new("changes-send-back", "Send").primary().on_click(cx.listener(move |this, _, window, cx| this.send_back(send.clone(), window, cx)))),
+                            .child(
+                                Btn::new("changes-send-back", "Send")
+                                    .primary()
+                                    .on_click(cx.listener(move |this, _, window, cx| this.send_back(send.clone(), window, cx))),
+                            ),
                     ),
             )
             .into_any_element()
@@ -419,7 +499,9 @@ fn task_roles(session: &Entity<AgentSession>, files: &[crate::changes::ChangeFil
 /// agents whose plans arrive as items of their own.
 pub fn step_of_edit(items: &[Item], cwd: &Path, path: &Path) -> Option<String> {
     let edit = items.iter().rposition(|item| match item {
-        Item::Tool(call) if matches!(call.kind, ToolKind::Edit | ToolKind::Delete | ToolKind::Move) => edits::edited_path(call, cwd).is_some_and(|edited| edited == path),
+        Item::Tool(call) if matches!(call.kind, ToolKind::Edit | ToolKind::Delete | ToolKind::Move) => {
+            edits::edited_path(call, cwd).is_some_and(|edited| edited == path)
+        }
         _ => false,
     })?;
     let before = &items[..edit];
@@ -437,9 +519,13 @@ pub fn step_of_edit(items: &[Item], cwd: &Path, path: &Path) -> Option<String> {
                 Item::Plan { entries, .. } => Some(entries),
                 _ => None,
             })?;
-            let (ix, entry) = entries.iter().enumerate().find(|(_, entry)| entry.status == PlanStatus::InProgress).or_else(|| entries.iter().enumerate().find(|(_, entry)| entry.status == PlanStatus::Pending))?;
+            let (ix, entry) = entries
+                .iter()
+                .enumerate()
+                .find(|(_, entry)| entry.status == PlanStatus::InProgress)
+                .or_else(|| entries.iter().enumerate().find(|(_, entry)| entry.status == PlanStatus::Pending))?;
             (ix + 1, entry.text.clone())
-        },
+        }
     };
     let mut text = text.trim().trim_end_matches('.').to_string();
     if let Some(first) = text.get(..1)
@@ -583,7 +669,10 @@ mod tests {
     }
 
     fn plan(entries: &[(&str, PlanStatus)]) -> Item {
-        Item::Plan { id: "plan".into(), entries: entries.iter().map(|(text, status)| PlanEntry { text: (*text).into(), status: *status }).collect() }
+        Item::Plan {
+            id: "plan".into(),
+            entries: entries.iter().map(|(text, status)| PlanEntry { text: (*text).into(), status: *status }).collect(),
+        }
     }
 
     #[test]
@@ -595,7 +684,10 @@ mod tests {
             plan(&[("Read the pane code", PlanStatus::Done), ("Work out where a dragged tab lands", PlanStatus::Done)]),
         ];
         let cwd = Path::new("/p");
-        assert_eq!(step_of_edit(&items, cwd, Path::new("/p/src/drop_zones.rs")).as_deref(), Some("step 2: work out where a dragged tab lands"));
+        assert_eq!(
+            step_of_edit(&items, cwd, Path::new("/p/src/drop_zones.rs")).as_deref(),
+            Some("step 2: work out where a dragged tab lands")
+        );
         assert_eq!(step_of_edit(&items, cwd, Path::new("/p/src/other.rs")), None);
     }
 
@@ -603,15 +695,30 @@ mod tests {
     fn the_step_is_the_one_under_way_when_the_file_was_written() {
         // The plan item is updated in place: by now every step is done.
         let items = vec![
-            tool(ToolKind::Other, "plan", ToolStatus::Done, "[>] 1 Make tabs draggable\n[ ] 2 Work out where a dragged tab lands\n0/2 done", None),
+            tool(
+                ToolKind::Other,
+                "plan",
+                ToolStatus::Done,
+                "[>] 1 Make tabs draggable\n[ ] 2 Work out where a dragged tab lands\n0/2 done",
+                None,
+            ),
             plan(&[("Make tabs draggable", PlanStatus::Done), ("Work out where a dragged tab lands", PlanStatus::Done)]),
             tool(ToolKind::Edit, "Write pane.rs", ToolStatus::Done, "", Some("src/pane.rs")),
-            tool(ToolKind::Other, "plan", ToolStatus::Done, "[x] 1 Make tabs draggable\n[>] 2 Work out where a dragged tab lands\n1/2 done", None),
+            tool(
+                ToolKind::Other,
+                "plan",
+                ToolStatus::Done,
+                "[x] 1 Make tabs draggable\n[>] 2 Work out where a dragged tab lands\n1/2 done",
+                None,
+            ),
             tool(ToolKind::Edit, "Write drop_zones.rs", ToolStatus::Done, "", Some("src/drop_zones.rs")),
         ];
         let cwd = Path::new("/p");
         assert_eq!(step_of_edit(&items, cwd, Path::new("/p/src/pane.rs")).as_deref(), Some("step 1: make tabs draggable"));
-        assert_eq!(step_of_edit(&items, cwd, Path::new("/p/src/drop_zones.rs")).as_deref(), Some("step 2: work out where a dragged tab lands"));
+        assert_eq!(
+            step_of_edit(&items, cwd, Path::new("/p/src/drop_zones.rs")).as_deref(),
+            Some("step 2: work out where a dragged tab lands")
+        );
     }
 
     #[test]
@@ -627,7 +734,13 @@ mod tests {
                 "test result: ok. 27 passed; 0 failed\n\n     Running tests/drag.rs\ntest result: ok. 7 passed; 0 failed\n\n   Doc-tests dove_ui\ntest result: ok. 0 passed; 0 failed",
                 None,
             ),
-            tool(ToolKind::Execute, "cargo clippy", ToolStatus::Done, "warning: unused variable: `x`\nwarning: `dove-ui` (lib) generated 1 warning\n    Finished dev", None),
+            tool(
+                ToolKind::Execute,
+                "cargo clippy",
+                ToolStatus::Done,
+                "warning: unused variable: `x`\nwarning: `dove-ui` (lib) generated 1 warning\n    Finished dev",
+                None,
+            ),
         ];
         assert_eq!(
             checks(&items),
@@ -640,7 +753,10 @@ mod tests {
 
     #[test]
     fn what_changed_reads_a_list_or_sentences() {
-        assert_eq!(what_changed("Done:\n- Dragging a tab shows **five** drop zones.\n- Esc cancels a drag.\n"), ["Dragging a tab shows five drop zones.", "Esc cancels a drag."]);
+        assert_eq!(
+            what_changed("Done:\n- Dragging a tab shows **five** drop zones.\n- Esc cancels a drag.\n"),
+            ["Dragging a tab shows five drop zones.", "Esc cancels a drag."]
+        );
         assert_eq!(what_changed("Added `Config`. It sets the retries."), ["Added Config.", "It sets the retries."]);
     }
 }

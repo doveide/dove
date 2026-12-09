@@ -63,7 +63,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting::new("git.user_name", Page::Git, "You", "Name", Def::Null, Control::Block(name_row))
         .desc("Shown on your commits.")
         .words("user.name author identity who"),
-    Setting::new("git.user_email", Page::Git, "You", "Email", Def::Null, Control::Block(email_row)).words("user.email author identity mail"),
+    Setting::new("git.user_email", Page::Git, "You", "Email", Def::Null, Control::Block(email_row))
+        .words("user.email author identity mail"),
     Setting::new("github.account", Page::Git, "GitHub", "GitHub account", Def::Null, Control::Block(account_row))
         .words("sign in sign out log in log out gh login signed"),
     Setting::new("git.show_pull_requests", Page::Git, "GitHub", "Show pull requests in Changes", Def::Bool(true), Control::Toggle)
@@ -77,15 +78,29 @@ pub const SETTINGS: &[Setting] = &[
         .desc("Before a pull that has to merge or rebase, Dove asks which; off, it does what When pulling says.")
         .words("pull diverged ask rebase merge always do this")
         .project(),
-    Setting::new("git.fetch_minutes", Page::Git, "Pulling and pushing", "Check GitHub for new commits", Def::Int(5), Control::Select(FETCH))
-        .words("fetch auto fetch remote incoming interval")
-        .project(),
+    Setting::new(
+        "git.fetch_minutes",
+        Page::Git,
+        "Pulling and pushing",
+        "Check GitHub for new commits",
+        Def::Int(5),
+        Control::Select(FETCH),
+    )
+    .words("fetch auto fetch remote incoming interval")
+    .project(),
     Setting::new("git.push_after_commit", Page::Git, "Pulling and pushing", "Push after committing", Def::Bool(false), Control::Toggle)
         .words("push automatically")
         .project(),
-    Setting::new("git.ai_message_style", Page::Git, "Committing", "Messages AI writes", Def::Str("summary_details"), Control::Select(STYLES))
-        .words("commit message write it ai style conventional")
-        .project(),
+    Setting::new(
+        "git.ai_message_style",
+        Page::Git,
+        "Committing",
+        "Messages AI writes",
+        Def::Str("summary_details"),
+        Control::Select(STYLES),
+    )
+    .words("commit message write it ai style conventional")
+    .project(),
     Setting::new("git.sign_commits", Page::Git, "Committing", "Sign commits", Def::Null, Control::Block(sign_row))
         .desc("Uses the GPG key git already signs with, or else your SSH key.")
         .words("gpg ssh signature verified signing"),
@@ -274,14 +289,7 @@ struct GitField {
 
 /// The field for `id`, showing `value`; `save` checks and writes what was
 /// typed (an error keeps the field as typed and says why under the row).
-fn field(
-    id: &'static str,
-    value: &str,
-    width: f32,
-    save: Save,
-    window: &mut Window,
-    cx: &mut App,
-) -> AnyElement {
+fn field(id: &'static str, value: &str, width: f32, save: Save, window: &mut Window, cx: &mut App) -> AnyElement {
     let t = tokens(cx);
     let state = window.use_keyed_state(ElementId::Name(format!("git-field-{id}").into()), cx, move |window, cx| {
         let input = cx.new(|cx| InputState::new(window, cx));
@@ -351,7 +359,8 @@ fn save_branch(name: String) -> Result<Change, String> {
 fn field_row(row: &RowCx, value: Option<String>, dot: bool, width: f32, save: Save, window: &mut Window, cx: &mut App) -> AnyElement {
     let t = tokens(cx);
     let id = row.setting.id;
-    let label = div().flex().items_center().gap(px(6.)).when(dot, |this| this.child(kit::changed_dot(&t))).child(kit::label(row.setting.label, &t));
+    let label =
+        div().flex().items_center().gap(px(6.)).when(dot, |this| this.child(kit::changed_dot(&t))).child(kit::label(row.setting.label, &t));
     let under = match error(id, cx) {
         Some(problem) => Some(refused(problem, &t).into_any_element()),
         None => (!row.setting.description.is_empty()).then(|| kit::description(row.setting.description, &t).into_any_element()),
@@ -380,7 +389,10 @@ fn email_row(row: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
 
 fn branch_row(row: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
     let config = config(cx);
-    let changed = config.as_ref().and_then(|config| config.default_branch.as_deref()).is_some_and(|branch| branch != dove_git::config::DEFAULT_BRANCH);
+    let changed = config
+        .as_ref()
+        .and_then(|config| config.default_branch.as_deref())
+        .is_some_and(|branch| branch != dove_git::config::DEFAULT_BRANCH);
     let value = config.map(|config| config.default_branch.unwrap_or_else(|| dove_git::config::DEFAULT_BRANCH.to_string()));
     field_row(row, value, changed, 120., save_branch, window, cx)
 }
@@ -389,7 +401,8 @@ fn sign_row(row: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
     let t = tokens(cx);
     let on = config(cx).is_some_and(|config| config.signing);
     let id = row.setting.id;
-    let label = div().flex().items_center().gap(px(6.)).when(on, |this| this.child(kit::changed_dot(&t))).child(kit::label(row.setting.label, &t));
+    let label =
+        div().flex().items_center().gap(px(6.)).when(on, |this| this.child(kit::changed_dot(&t))).child(kit::label(row.setting.label, &t));
     let under = match error(id, cx) {
         Some(problem) => refused(problem, &t),
         None => kit::description(row.setting.description, &t),

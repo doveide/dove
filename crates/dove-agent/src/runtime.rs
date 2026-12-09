@@ -30,13 +30,7 @@ use crate::{
     roles::{Resolved, Resolver, Routing, lead_model},
     session::{CompactionSettings, SessionInfo, SessionStore},
     subagent::{AgentDef, MergeMode, discover_agents},
-    tools::{
-        HostTool, Tier, Tool, ToolCx, ToolOutput, ToolTier,
-        edit::EditMode,
-        task::TaskTool,
-        util,
-        web::Searcher,
-    },
+    tools::{HostTool, Tier, Tool, ToolCx, ToolOutput, ToolTier, edit::EditMode, task::TaskTool, util, web::Searcher},
 };
 
 /// What a session needs from the host. `agent_dir` is dove's agent
@@ -262,9 +256,7 @@ impl Shared {
             match tool.spec().name.as_str() {
                 "service" => *tool = Arc::new(crate::tools::service::ServiceTool::new(self.services.clone())),
                 // A test's own `build` stays (its fake answers); the builtin one is watched.
-                "build" if self.hooks.tools.is_none() => {
-                    *tool = Arc::new(crate::tools::build::BuildTool::new(self.watch.builds.clone()))
-                },
+                "build" if self.hooks.tools.is_none() => *tool = Arc::new(crate::tools::build::BuildTool::new(self.watch.builds.clone())),
                 "browser" if self.watch.browser.is_some() => {
                     *tool = Arc::new(crate::tools::browser::BrowserTool::watched(self.watch.browser.clone()));
                 }
@@ -505,12 +497,7 @@ impl Shared {
     /// the new assignment.
     fn with_resolver<T>(&self, f: impl FnOnce(&Resolver) -> T) -> T {
         let live = self.live.read().unwrap_or_else(PoisonError::into_inner);
-        f(&Resolver {
-            catalog: &self.catalog,
-            creds: &*self.creds,
-            roles: &live.roles,
-            derive: live.routing == Routing::Mixed,
-        })
+        f(&Resolver { catalog: &self.catalog, creds: &*self.creds, roles: &live.roles, derive: live.routing == Routing::Mixed })
     }
 }
 
@@ -706,10 +693,7 @@ impl Settings {
             settings.flock_thinking = parse_effort(level);
         }
         if let Some(roles) = value.get("roles").and_then(Value::as_object) {
-            settings.roles = roles
-                .iter()
-                .filter_map(|(role, selector)| Some((role.clone(), selector.as_str()?.to_owned())))
-                .collect();
+            settings.roles = roles.iter().filter_map(|(role, selector)| Some((role.clone(), selector.as_str()?.to_owned()))).collect();
         }
         if let Some(routing) = value.get("routing").and_then(Value::as_str).and_then(Routing::parse) {
             settings.routing = routing;
@@ -798,8 +782,7 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
 type Prepared = (Arc<Shared>, Option<SessionInfo>, Option<String>);
 
 fn prepare(deps: RuntimeDeps, options: &StartOptions, hooks: Hooks) -> anyhow::Result<Prepared> {
-    fs::create_dir_all(&deps.agent_dir)
-        .with_context(|| format!("can't create the agent directory {}", deps.agent_dir.display()))?;
+    fs::create_dir_all(&deps.agent_dir).with_context(|| format!("can't create the agent directory {}", deps.agent_dir.display()))?;
     let resume = match &options.resume {
         Some(id) => Some(deps.sessions.open_session(id).with_context(|| format!("can't resume session {id}"))?),
         None => None,
@@ -885,8 +868,8 @@ impl FlowInputs<'_> {
                         id => FlowChoice::Saved(id.into()),
                     };
                     return self.runnable(Ok(flow), chosen_by, choice);
-                },
-                Ok(None) => {},
+                }
+                Ok(None) => {}
                 Err(error) => log::warn!("can't read session {}'s Flock flow: {error:#}", info.id),
             }
         }
@@ -899,10 +882,10 @@ impl FlowInputs<'_> {
                     .map_err(|error| format!("can't read {}: {error}", path.display()))
                     .and_then(|text| dove_flow::parse(&text).map_err(|error| error.to_string()));
                 self.runnable(flow, ChosenBy::Chat, choice.clone())
-            },
+            }
             Some(choice @ (FlowChoice::Saved(id) | FlowChoice::TestRun { flow: id, .. })) => {
                 self.runnable(saved(id), ChosenBy::Chat, choice.clone())
-            },
+            }
             None => {
                 let (id, mapped) = store.resolve(&options.cwd);
                 let chosen_by = match mapped {
@@ -915,19 +898,21 @@ impl FlowInputs<'_> {
                     // checkout's copy of it.
                     Some(id) if dove_flow::project::referenced(&id).is_some() => {
                         let flow = dove_flow::project::mapped_file(&options.cwd, &id)
-                            .ok_or_else(|| format!("{}.json isn't in .dove/flows any more.", dove_flow::project::referenced(&id).unwrap_or_default()))
+                            .ok_or_else(|| {
+                                format!("{}.json isn't in .dove/flows any more.", dove_flow::project::referenced(&id).unwrap_or_default())
+                            })
                             .and_then(|path| dove_flow::project::read(&path).map(|flow| (path, flow)).map_err(|error| error.to_string()));
                         match flow {
                             Ok((path, flow)) => self.runnable(Ok(flow), chosen_by, FlowChoice::File(path)),
                             Err(error) => self.runnable(Err(error), chosen_by, FlowChoice::Saved(id.as_str().into())),
                         }
-                    },
+                    }
                     Some(id) if id.as_str() != dove_flow::BUILTIN_ID => {
                         self.runnable(saved(id.as_str()), chosen_by, FlowChoice::Saved(id.as_str().into()))
-                    },
+                    }
                     _ => (self.builtin(chosen_by, FlowChoice::Builtin), None),
                 }
-            },
+            }
         }
     }
 
@@ -951,7 +936,7 @@ impl FlowInputs<'_> {
                     FlowChoice::Builtin => dove_flow::default::NAME.to_owned(),
                 };
                 return fallback(&name, &sentence(&error));
-            },
+            }
         };
         if flow.id.as_str() == dove_flow::BUILTIN_ID && matches!(choice, FlowChoice::Builtin) {
             return (self.builtin(chosen_by, choice), None);
@@ -963,9 +948,8 @@ impl FlowInputs<'_> {
         let problems = crate::flow::check::check(&flow, self.catalog, self.creds, self.mcp);
         // A missing sign-in fails its node when it is about to run; an
         // unknown model or MCP server can't run at all.
-        if let Some(blocking) = problems
-            .iter()
-            .find(|problem| problem.severity == dove_flow::Severity::Error && matches!(problem.code, "C01" | "C03" | "C05"))
+        if let Some(blocking) =
+            problems.iter().find(|problem| problem.severity == dove_flow::Severity::Error && matches!(problem.code, "C01" | "C03" | "C05"))
         {
             return fallback(&flow.name, &sentence(&blocking.message));
         }
@@ -1052,6 +1036,6 @@ pub(crate) fn start_with(deps: RuntimeDeps, options: StartOptions, hooks: Hooks)
 }
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod flow_tests;
+#[cfg(test)]
+mod tests;

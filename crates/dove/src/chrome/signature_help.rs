@@ -41,12 +41,7 @@ pub struct SignatureHelp {
 }
 
 impl SignatureHelp {
-    pub fn new(
-        editor: Entity<EditorState>,
-        doc: Option<Rc<LspDocument>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(editor: Entity<EditorState>, doc: Option<Rc<LspDocument>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let subscriptions = [
             cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -56,16 +51,7 @@ impl SignatureHelp {
             cx.observe_in(&editor, window, |this, _, window, cx| this.cursor_moved(window, cx)),
         ];
         let text_len = editor.read(cx).text().len();
-        Self {
-            editor,
-            doc,
-            shown: None,
-            anchor: 0,
-            asked: None,
-            text_len,
-            _request: Task::ready(()),
-            _subscriptions: subscriptions,
-        }
+        Self { editor, doc, shown: None, anchor: 0, asked: None, text_len, _request: Task::ready(()), _subscriptions: subscriptions }
     }
 
     /// The editor's file has another server from now on (it was renamed).
@@ -161,16 +147,10 @@ impl Render for SignatureHelp {
             return Empty.into_any_element();
         };
         let t = tokens(cx);
-        let highlights = signature.parameter.clone().map(|range| {
-            (
-                range,
-                HighlightStyle {
-                    color: Some(t.accent),
-                    font_weight: Some(FontWeight::BOLD),
-                    ..Default::default()
-                },
-            )
-        });
+        let highlights = signature
+            .parameter
+            .clone()
+            .map(|range| (range, HighlightStyle { color: Some(t.accent), font_weight: Some(FontWeight::BOLD), ..Default::default() }));
         let label = StyledText::new(SharedString::from(signature.label.clone())).with_highlights(highlights);
         let note = |text: String| div().text_size(px(11.5)).text_color(t.text_muted).child(text);
         let fade = motion::duration(FADE_IN, cx);
@@ -191,21 +171,13 @@ impl Render for SignatureHelp {
                 h_flex()
                     .items_start()
                     .gap(px(10.))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .font_family(t.mono_font.clone())
-                            .text_size(px(12.))
-                            .child(label),
-                    )
+                    .child(div().min_w_0().font_family(t.mono_font.clone()).text_size(px(12.)).child(label))
                     .when(signature.count > 1, |row| {
-                        row.child(
-                            div()
-                                .flex_none()
-                                .text_size(px(11.))
-                                .text_color(t.line_number)
-                                .child(format!("{}/{}", signature.index + 1, signature.count)),
-                        )
+                        row.child(div().flex_none().text_size(px(11.)).text_color(t.line_number).child(format!(
+                            "{}/{}",
+                            signature.index + 1,
+                            signature.count
+                        )))
                     }),
             )
             .children(signature.parameter_doc.map(note))

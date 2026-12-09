@@ -147,11 +147,7 @@ mod tests {
             let out = resample_all(rate, &input);
             let expected = sine(16_000, 440.0, 0.5, out.len());
             // Skip the edges, where the window reaches past the signal.
-            let worst = out[200..out.len() - 200]
-                .iter()
-                .zip(&expected[200..])
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
+            let worst = out[200..out.len() - 200].iter().zip(&expected[200..]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
             assert!(worst < 0.01, "{rate} Hz: worst error {worst}");
         }
     }

@@ -129,9 +129,7 @@ pub struct Package {
 /// macOS, the distribution's on Linux (apt, dnf, pacman, zypper); `None`
 /// without one.
 pub fn package_manager() -> Option<(PackageManager, PathBuf)> {
-    imp::PACKAGE_MANAGERS
-        .iter()
-        .find_map(|manager| crate::paths::find_program(manager.program()).map(|path| (*manager, path)))
+    imp::PACKAGE_MANAGERS.iter().find_map(|manager| crate::paths::find_program(manager.program()).map(|path| (*manager, path)))
 }
 
 /// A command that installs a package.
@@ -200,7 +198,8 @@ fn is_root() -> bool {
 mod tests {
     use super::*;
 
-    const GH: Package = Package { name: "GitHub CLI", winget: "GitHub.cli", brew: "gh", apt: "gh", dnf: "gh", pacman: "github-cli", zypper: "" };
+    const GH: Package =
+        Package { name: "GitHub CLI", winget: "GitHub.cli", brew: "gh", apt: "gh", dnf: "gh", pacman: "github-cli", zypper: "" };
 
     #[test]
     fn installs_name_the_package_as_each_manager_does() {

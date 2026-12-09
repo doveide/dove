@@ -35,7 +35,9 @@ fn write_licenses() {
                 Ok(meta) => packages = dependencies(&meta),
                 Err(err) => println!("cargo:warning=licenses: cargo metadata's output didn't parse: {err}"),
             },
-            Ok(output) => println!("cargo:warning=licenses: cargo metadata {network} failed: {}", String::from_utf8_lossy(&output.stderr).trim()),
+            Ok(output) => {
+                println!("cargo:warning=licenses: cargo metadata {network} failed: {}", String::from_utf8_lossy(&output.stderr).trim())
+            }
             Err(err) => println!("cargo:warning=licenses: could not run cargo metadata: {err}"),
         }
         if !packages.is_empty() {
@@ -43,7 +45,9 @@ fn write_licenses() {
         }
     }
     if packages.is_empty() && release {
-        panic!("licenses: no package list for Settings \u{203a} About Dove \u{203a} Licenses (see the warnings above). Run `cargo fetch --locked`, then build again.");
+        panic!(
+            "licenses: no package list for Settings \u{203a} About Dove \u{203a} Licenses (see the warnings above). Run `cargo fetch --locked`, then build again."
+        );
     }
     let mut code = String::from("pub const PACKAGES: &[(&str, &str, &str)] = &[\n");
     for (name, version, license) in &packages {
@@ -56,18 +60,10 @@ fn write_licenses() {
 /// The packages the `dove` package depends on, other than the workspace's.
 fn dependencies(meta: &serde_json::Value) -> Vec<(String, String, String)> {
     use std::collections::{BTreeSet, HashMap};
-    let packages: HashMap<&str, &serde_json::Value> = meta["packages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|package| Some((package["id"].as_str()?, package)))
-        .collect();
-    let nodes: HashMap<&str, &serde_json::Value> = meta["resolve"]["nodes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|node| Some((node["id"].as_str()?, node)))
-        .collect();
+    let packages: HashMap<&str, &serde_json::Value> =
+        meta["packages"].as_array().into_iter().flatten().filter_map(|package| Some((package["id"].as_str()?, package))).collect();
+    let nodes: HashMap<&str, &serde_json::Value> =
+        meta["resolve"]["nodes"].as_array().into_iter().flatten().filter_map(|node| Some((node["id"].as_str()?, node))).collect();
     let members: BTreeSet<&str> = meta["workspace_members"].as_array().into_iter().flatten().filter_map(|id| id.as_str()).collect();
     let Some(root) = packages.values().find(|package| package["name"] == "dove").and_then(|package| package["id"].as_str()) else {
         return Vec::new();

@@ -41,7 +41,7 @@ impl Stops {
                 running.stopped = true;
                 running.abort.abort();
                 true
-            },
+            }
             None => false,
         }
     }

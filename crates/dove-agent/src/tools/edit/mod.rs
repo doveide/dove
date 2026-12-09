@@ -216,7 +216,8 @@ impl Tool for EditTool {
     }
 
     fn for_model(&self, model_id: Option<&str>) -> Option<std::sync::Arc<dyn Tool>> {
-        (self.mode == EditMode::Auto).then(|| std::sync::Arc::new(Self { mode: self.mode, lead: self.mode.lead_for(model_id) }) as std::sync::Arc<dyn Tool>)
+        (self.mode == EditMode::Auto)
+            .then(|| std::sync::Arc::new(Self { mode: self.mode, lead: self.mode.lead_for(model_id) }) as std::sync::Arc<dyn Tool>)
     }
 
     fn tier(&self, _args: &Json) -> ToolTier {
@@ -282,7 +283,9 @@ impl Tool for EditTool {
                 after: match &file.outcome {
                     Outcome::Write { bytes, .. } => After::Write(bytes.clone()),
                     Outcome::Delete => After::Delete,
-                    Outcome::Move { abs, display, bytes, .. } => After::Move { dest: abs.clone(), display: display.clone(), content: bytes.clone() },
+                    Outcome::Move { abs, display, bytes, .. } => {
+                        After::Move { dest: abs.clone(), display: display.clone(), content: bytes.clone() }
+                    }
                 },
             })
             .collect();
@@ -311,7 +314,10 @@ fn report(cx: &ToolCx, staged: Vec<stage::Staged>) -> ToolOutput {
         let (section, diff) = match &file.outcome {
             Outcome::Delete => {
                 locations.push(file.abs.clone());
-                (format!("Deleted {} (was {old_version}).", file.display), Diff { path: file.abs.clone(), old_text, new_text: String::new() })
+                (
+                    format!("Deleted {} (was {old_version}).", file.display),
+                    Diff { path: file.abs.clone(), old_text, new_text: String::new() },
+                )
             }
             Outcome::Write { text, bytes } => {
                 let version = file_version(bytes);

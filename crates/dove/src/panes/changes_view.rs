@@ -248,7 +248,14 @@ impl ChangesView {
 
     /// A pull request's threads and drafts in the surface, in place of the
     /// local review: `None` for any other source.
-    fn pr_for(deps: &PaneDeps, set: &Entity<ChangeSet>, source: Option<&OpenChanges>, surface: &Entity<DiffSurface>, window: &mut Window, cx: &mut Context<Self>) -> Option<(Entity<PrReview>, Vec<Subscription>)> {
+    fn pr_for(
+        deps: &PaneDeps,
+        set: &Entity<ChangeSet>,
+        source: Option<&OpenChanges>,
+        surface: &Entity<DiffSurface>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(Entity<PrReview>, Vec<Subscription>)> {
         let open = source?;
         let Source::PullRequest { number } = open.source else {
             return None;
@@ -292,7 +299,13 @@ impl ChangesView {
     /// The rows of `set` in the layout last picked, with names looked up
     /// through the project's language servers. `before`: the surface it
     /// takes the place of, whose wrapping and whitespace choices carry over.
-    fn surface(deps: &PaneDeps, set: &Entity<ChangeSet>, split: bool, before: Option<(bool, bool)>, cx: &mut Context<Self>) -> Entity<DiffSurface> {
+    fn surface(
+        deps: &PaneDeps,
+        set: &Entity<ChangeSet>,
+        split: bool,
+        before: Option<(bool, bool)>,
+        cx: &mut Context<Self>,
+    ) -> Entity<DiffSurface> {
         let lookups = Lookups { root: deps.project.read(cx).root().to_path_buf(), workspace: deps.workspace.clone() };
         let view = cx.weak_entity();
         cx.new(|cx| {
@@ -343,13 +356,21 @@ impl ChangesView {
             sources::Grown::ShowEveryone => self.show_agent(session.clone(), Who::Everyone, Span::Session, window, cx),
             sources::Grown::Tell => {
                 let lead = session.read(cx).info().name.clone();
-                let text = format!("{lead} handed work to a worker. This is still {lead}'s own change, where your comments are; {lead} and its workers' change is in the menu above the diff.");
+                let text = format!(
+                    "{lead} handed work to a worker. This is still {lead}'s own change, where your comments are; {lead} and its workers' change is in the menu above the diff."
+                );
                 crate::workspace::notify(window, cx, NoticeLevel::Info, text);
             }
         }
     }
 
-    fn follow(deps: &PaneDeps, set: &Entity<ChangeSet>, surface: &Entity<DiffSurface>, window: &mut Window, cx: &mut Context<Self>) -> Vec<Subscription> {
+    fn follow(
+        deps: &PaneDeps,
+        set: &Entity<ChangeSet>,
+        surface: &Entity<DiffSurface>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Subscription> {
         vec![
             cx.observe(set, |_, _, cx| cx.notify()),
             cx.subscribe(set, |this, _, event: &ChangeSetEvent, cx| this.on_set(event, cx)),
@@ -482,7 +503,14 @@ impl ChangesView {
 
     /// Comment on lines: a draft of the pull request's review, else a
     /// thread of the local review.
-    fn comment_on(&mut self, file: crate::changes::FileId, side: dove_diff::Side, lines: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
+    fn comment_on(
+        &mut self,
+        file: crate::changes::FileId,
+        side: dove_diff::Side,
+        lines: std::ops::Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match &self.pr {
             Some((pr, _)) => pr.update(cx, |pr, cx| pr.comment_on(file, side, lines, window, cx)),
             None => self.review.update(cx, |review, cx| review.comment_on(file, side, lines, window, cx)),
@@ -541,15 +569,23 @@ impl Panel for ChangesView {
         let set = self.set.read(cx);
         let files = set.files().len();
         let counts = set.counts();
-        let (icon, color, name) = if self.pr.is_some() { (IconName::GitPullRequest, t.status_done, "Pull request") } else { (IconName::GitCompare, t.accent, "Changes") };
+        let (icon, color, name) = if self.pr.is_some() {
+            (IconName::GitPullRequest, t.status_done, "Pull request")
+        } else {
+            (IconName::GitCompare, t.accent, "Changes")
+        };
         h_flex()
             .gap(px(8.))
             .child(tile(icon, color))
             .child(div().font_weight(FontWeight::MEDIUM).child(name))
             // A change without files has nothing to count.
             .when(files > 0, |this| {
-                this.child(div().text_size(px(12.)).text_color(t.text_muted).child(if files == 1 { "1 file".to_string() } else { format!("{} files", count_label(files)) }))
-                    .child(super::diff_surface::counts(counts.added, counts.removed, 11.5, &t))
+                this.child(div().text_size(px(12.)).text_color(t.text_muted).child(if files == 1 {
+                    "1 file".to_string()
+                } else {
+                    format!("{} files", count_label(files))
+                }))
+                .child(super::diff_surface::counts(counts.added, counts.removed, 11.5, &t))
             })
     }
 
@@ -580,7 +616,11 @@ impl Panel for ChangesView {
                 .gap(px(9.))
                 .when(keeps && changes > 0, |this| {
                     this.child(Icon::new(IconName::CheckCheck).size(px(13.)).text_color(t.status_done).flex_none())
-                        .child(quiet(format!("{} of {} kept", count_label(kept), if changes == 1 { "1 change".to_string() } else { format!("{} changes", count_label(changes)) })))
+                        .child(quiet(format!(
+                            "{} of {} kept",
+                            count_label(kept),
+                            if changes == 1 { "1 change".to_string() } else { format!("{} changes", count_label(changes)) }
+                        )))
                         .child(div().flex_none().w(px(1.)).h(px(14.)).bg(t.text.opacity(0.1)))
                 })
                 .child(
@@ -592,7 +632,11 @@ impl Panel for ChangesView {
                         .bg(t.text.opacity(0.08))
                         .child(div().h_full().w(px(64. * done.clamp(0., 1.))).rounded(px(2.)).bg(t.status_done)),
                 )
-                .child(quiet(format!("{} of {} viewed", count_label(viewed), if files == 1 { "1 file".to_string() } else { format!("{} files", count_label(files)) }))),
+                .child(quiet(format!(
+                    "{} of {} viewed",
+                    count_label(viewed),
+                    if files == 1 { "1 file".to_string() } else { format!("{} files", count_label(files)) }
+                ))),
         )
     }
 
@@ -609,7 +653,11 @@ impl Render for ChangesView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let files = (!self.tree.hidden).then(|| self.files_panel(window, cx));
-        let bar = if self.pr.is_some() { div().into_any_element() } else { self.review.update(cx, |review, cx| review.bar(cx)).into_any_element() };
+        let bar = if self.pr.is_some() {
+            div().into_any_element()
+        } else {
+            self.review.update(cx, |review, cx| review.bar(cx)).into_any_element()
+        };
         h_flex()
             .id("dove-changes")
             .map(|pane| ReviewThreads::keys(&self.review, pane))
@@ -641,7 +689,13 @@ impl Render for ChangesView {
                         .child(div().flex_1().min_h_0().child(self.surface.clone()))
                         .children(popover)
                 }
-                None => v_flex().flex_1().min_w_0().h_full().child(self.compare_bar(cx)).child(div().flex_1().min_h_0().child(self.surface.clone())).child(bar),
+                None => v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(self.compare_bar(cx))
+                    .child(div().flex_1().min_h_0().child(self.surface.clone()))
+                    .child(bar),
             })
     }
 }

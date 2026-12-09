@@ -34,16 +34,7 @@ pub(super) fn parse(line: &str, tool: Tool) -> Option<Raw<'_>> {
         Tool::GoTest if line.starts_with(char::is_whitespace) => (Severity::Error, "go test"),
         _ => (Severity::Error, "go"),
     };
-    Some(Raw {
-        file: Some(file),
-        line: line_no,
-        col,
-        end: None,
-        severity,
-        code: None,
-        message: message.trim_end().to_owned(),
-        source,
-    })
+    Some(Raw { file: Some(file), line: line_no, col, end: None, severity, code: None, message: message.trim_end().to_owned(), source })
 }
 
 #[derive(Deserialize)]
@@ -69,18 +60,10 @@ impl TestState {
     pub(super) fn new(cwd: &Path) -> Self {
         let module = cwd.ancestors().find_map(|dir| {
             let manifest = std::fs::read_to_string(dir.join("go.mod")).ok()?;
-            let path = manifest
-                .lines()
-                .find_map(|line| line.trim().strip_prefix("module "))?
-                .trim()
-                .trim_matches('"')
-                .to_owned();
+            let path = manifest.lines().find_map(|line| line.trim().strip_prefix("module "))?.trim().trim_matches('"').to_owned();
             Some((dir.to_path_buf(), path))
         });
-        Self {
-            module,
-            pending: HashMap::new(),
-        }
+        Self { module, pending: HashMap::new() }
     }
 
     /// The folder of the package with import path `package`.
@@ -110,10 +93,7 @@ pub(super) fn test_event(parser: &mut Parser, line: &str, out: &mut Vec<BuildEve
             let text = output.trim_end_matches(['\n', '\r']);
             // -json implies -v; the run bookkeeping is noise in the log.
             let trimmed = text.trim_start();
-            if ["=== RUN", "=== PAUSE", "=== CONT", "=== NAME"]
-                .iter()
-                .any(|prefix| trimmed.starts_with(prefix))
-            {
+            if ["=== RUN", "=== PAUSE", "=== CONT", "=== NAME"].iter().any(|prefix| trimmed.starts_with(prefix)) {
                 return true;
             }
             out.push(BuildEvent::Line(text.to_owned()));
@@ -170,17 +150,8 @@ render/queue.go:18: missing return";
         let (_, diagnostics, _) = run(Tool::Go, &cwd(), output);
         assert_eq!(diagnostics.len(), 3);
         assert_eq!((diagnostics[0].line, diagnostics[0].col), (13, 9));
-        assert!(
-            diagnostics[0].message.starts_with("q.flush undefined (type *Queue"),
-            "{}",
-            diagnostics[0].message
-        );
-        assert!(
-            diagnostics[1]
-                .path
-                .as_deref()
-                .is_some_and(|path| path.ends_with(Path::new("render/device.go")))
-        );
+        assert!(diagnostics[0].message.starts_with("q.flush undefined (type *Queue"), "{}", diagnostics[0].message);
+        assert!(diagnostics[1].path.as_deref().is_some_and(|path| path.ends_with(Path::new("render/device.go"))));
         assert_eq!(diagnostics[1].severity, Severity::Error);
         assert_eq!((diagnostics[2].line, diagnostics[2].col), (18, 0));
     }
@@ -214,35 +185,19 @@ vet: render/fence.go:141:12: declared and not used: fence";
         let (lines, diagnostics, _) = run(Tool::GoTest, &cwd(), output);
         assert_eq!(
             lines,
-            vec![
-                "    queue_test.go:12: got 1 batches, want 2",
-                "--- FAIL: TestSubmit (0.00s)",
-                "    fence_test.go:30: waited 3ms",
-                "FAIL",
-            ]
+            vec!["    queue_test.go:12: got 1 batches, want 2", "--- FAIL: TestSubmit (0.00s)", "    fence_test.go:30: waited 3ms", "FAIL",]
         );
         // Only the failed test's line is a problem; the passing test's log is not.
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].message, "got 1 batches, want 2");
         assert_eq!(diagnostics[0].source, "go test");
         assert_eq!(diagnostics[0].line, 12);
-        assert!(
-            diagnostics[0]
-                .path
-                .as_deref()
-                .is_some_and(|path| path.ends_with(Path::new("queue_test.go")))
-        );
+        assert!(diagnostics[0].path.as_deref().is_some_and(|path| path.ends_with(Path::new("queue_test.go"))));
     }
 
     #[test]
     fn package_folders_come_from_go_mod() {
-        let state = TestState {
-            module: Some((PathBuf::from("/src/kestrel"), "example.com/kestrel".into())),
-            pending: HashMap::new(),
-        };
-        assert_eq!(
-            state.package_dir("example.com/kestrel/render", Path::new("/src/kestrel")),
-            PathBuf::from("/src/kestrel/render")
-        );
+        let state = TestState { module: Some((PathBuf::from("/src/kestrel"), "example.com/kestrel".into())), pending: HashMap::new() };
+        assert_eq!(state.package_dir("example.com/kestrel/render", Path::new("/src/kestrel")), PathBuf::from("/src/kestrel/render"));
     }
 }

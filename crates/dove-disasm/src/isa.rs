@@ -73,10 +73,7 @@ const X86_CONDITIONS: [(&str, &str); 30] = [
 ];
 
 fn x86_condition(code: &str) -> Option<&'static str> {
-    X86_CONDITIONS
-        .iter()
-        .find(|(name, _)| *name == code)
-        .map(|(_, words)| *words)
+    X86_CONDITIONS.iter().find(|(name, _)| *name == code).map(|(_, words)| *words)
 }
 
 /// AArch64 condition codes (`b.ne`, `csel … ne`).
@@ -100,10 +97,7 @@ const ARM_CONDITIONS: [(&str, &str); 16] = [
 ];
 
 fn arm_condition(code: &str) -> Option<&'static str> {
-    ARM_CONDITIONS
-        .iter()
-        .find(|(name, _)| *name == code)
-        .map(|(_, words)| *words)
+    ARM_CONDITIONS.iter().find(|(name, _)| *name == code).map(|(_, words)| *words)
 }
 
 /// How `mnemonic` moves control.
@@ -152,11 +146,7 @@ pub fn flow(arch: Arch, mnemonic: &str, operands: &str) -> Flow {
             "ret" | "mret" | "sret" => Flow::Return,
             "jal" | "call" | "tail" => {
                 // `jal zero, x` is a jump, `jal ra, x` (or just `jal x`) a call.
-                if m == "tail" || operands.trim_start().starts_with("zero,") {
-                    Flow::Jump
-                } else {
-                    Flow::Call
-                }
+                if m == "tail" || operands.trim_start().starts_with("zero,") { Flow::Jump } else { Flow::Call }
             }
             "jalr" => {
                 if operands.trim_start().starts_with("zero") {
@@ -248,9 +238,7 @@ pub fn register_spans(arch: Arch, operands: &str) -> Vec<(std::ops::Range<usize>
                 let mut end = ix;
                 if bytes.get(ix) == Some(&b'.')
                     && matches!(arch, Arch::Aarch64)
-                    && let Some(len) = operands[ix + 1..]
-                        .find(|c: char| !c.is_ascii_alphanumeric())
-                        .or(Some(operands.len() - ix - 1))
+                    && let Some(len) = operands[ix + 1..].find(|c: char| !c.is_ascii_alphanumeric()).or(Some(operands.len() - ix - 1))
                 {
                     end = ix + 1 + len;
                 }
@@ -285,8 +273,8 @@ pub fn register_family(arch: Arch, name: &str) -> Option<String> {
         }
         Arch::RiscV => {
             let abi = [
-                "zero", "ra", "sp", "gp", "tp", "fp", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "s0", "s1", "s2", "s3",
-                "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7",
+                "zero", "ra", "sp", "gp", "tp", "fp", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "s0", "s1", "s2", "s3", "s4", "s5", "s6",
+                "s7", "s8", "s9", "s10", "s11", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7",
             ];
             let ok = abi.contains(&n.as_str())
                 || numbered(&n, "x", 31)
@@ -419,10 +407,8 @@ pub fn access(arch: Arch, mnemonic: &str, operands: &str) -> Access {
 /// x86 mnemonics that only compare or test (no register written).
 fn x86_reads_only(m: &str) -> bool {
     let base = m.strip_prefix('v').unwrap_or(m);
-    matches!(
-        base,
-        "cmp" | "test" | "bt" | "ucomiss" | "ucomisd" | "comiss" | "comisd" | "ptest" | "testps" | "testpd"
-    ) || m.starts_with('j')
+    matches!(base, "cmp" | "test" | "bt" | "ucomiss" | "ucomisd" | "comiss" | "comisd" | "ptest" | "testps" | "testpd")
+        || m.starts_with('j')
         || matches!(m, "call" | "push" | "jmp")
 }
 
@@ -461,10 +447,8 @@ fn x86_writes_only(m: &str, operand_count: usize) -> bool {
 /// `xor eax, eax` and friends: the result is zero whatever the register held.
 fn x86_zero_idiom(m: &str, ops: &[&str]) -> bool {
     let base = m.strip_prefix('v').unwrap_or(m);
-    let zeroing = matches!(
-        base,
-        "xor" | "sub" | "pxor" | "xorps" | "xorpd" | "psubb" | "psubw" | "psubd" | "psubq" | "pcmpgtb" | "pcmpgtd"
-    );
+    let zeroing =
+        matches!(base, "xor" | "sub" | "pxor" | "xorps" | "xorpd" | "psubb" | "psubw" | "psubd" | "psubq" | "pcmpgtb" | "pcmpgtd");
     zeroing && ops.len() >= 2 && ops[1..].iter().all(|op| op.eq_ignore_ascii_case(ops[0]))
 }
 
@@ -547,10 +531,8 @@ fn arm64_access(m: &str, ops: &[&str], access: &mut Access) {
     let is_load = m.starts_with("ld") && !m.starts_with("ldaxr") || m.starts_with("ldaxr") || m.starts_with("ldar");
     let is_store = m.starts_with("st");
     // Accumulating forms read their destination.
-    let accumulates = matches!(
-        m,
-        "fmla" | "fmls" | "mla" | "mls" | "sdot" | "udot" | "bfdot" | "movk" | "bfi" | "bfxil" | "ins" | "smlal" | "umlal"
-    );
+    let accumulates =
+        matches!(m, "fmla" | "fmls" | "mla" | "mls" | "sdot" | "udot" | "bfdot" | "movk" | "bfi" | "bfxil" | "ins" | "smlal" | "umlal");
     let compares = matches!(m, "cmp" | "cmn" | "tst" | "fcmp" | "fcmpe" | "ccmp" | "ccmn" | "fccmp");
     if m.starts_with("nop") || m == "hint" {
         return;
@@ -658,36 +640,16 @@ pub fn simd(arch: Arch, mnemonic: &str, operands: &str) -> Option<Simd> {
                 return None;
             };
             if base.ends_with("ss") && !base.ends_with("pss") {
-                return Some(Simd {
-                    bits: 32,
-                    packed: false,
-                    float: true,
-                    element: Some(32),
-                });
+                return Some(Simd { bits: 32, packed: false, float: true, element: Some(32) });
             }
             if base.ends_with("sd") && !base.starts_with("pmaddw") {
-                return Some(Simd {
-                    bits: 64,
-                    packed: false,
-                    float: true,
-                    element: Some(64),
-                });
+                return Some(Simd { bits: 64, packed: false, float: true, element: Some(64) });
             }
             if base.ends_with("ps") {
-                return Some(Simd {
-                    bits: width,
-                    packed: true,
-                    float: true,
-                    element: Some(32),
-                });
+                return Some(Simd { bits: width, packed: true, float: true, element: Some(32) });
             }
             if base.ends_with("pd") {
-                return Some(Simd {
-                    bits: width,
-                    packed: true,
-                    float: true,
-                    element: Some(64),
-                });
+                return Some(Simd { bits: width, packed: true, float: true, element: Some(64) });
             }
             if base.starts_with('p') {
                 let element = match base.chars().last() {
@@ -697,12 +659,7 @@ pub fn simd(arch: Arch, mnemonic: &str, operands: &str) -> Option<Simd> {
                     Some('q') => Some(64),
                     _ => None,
                 };
-                return Some(Simd {
-                    bits: width,
-                    packed: true,
-                    float: false,
-                    element,
-                });
+                return Some(Simd { bits: width, packed: true, float: false, element });
             }
             None
         }
@@ -724,23 +681,13 @@ pub fn simd(arch: Arch, mnemonic: &str, operands: &str) -> Option<Simd> {
                 if matches!(m.as_str(), "eor" | "movi") && operands.contains("#0") {
                     return None;
                 }
-                return Some(Simd {
-                    bits: count * element,
-                    packed: count > 1,
-                    float: m.starts_with('f'),
-                    element: Some(element),
-                });
+                return Some(Simd { bits: count * element, packed: count > 1, float: m.starts_with('f'), element: Some(element) });
             }
             if operands.split(',').any(|op| {
                 let op = op.trim();
                 op.starts_with('z') && op.contains('.')
             }) {
-                return Some(Simd {
-                    bits: 128,
-                    packed: true,
-                    float: m.starts_with('f'),
-                    element: None,
-                });
+                return Some(Simd { bits: 128, packed: true, float: m.starts_with('f'), element: None });
             }
             if m.starts_with('f') && !m.starts_with("fmov") && !m.starts_with("fcvt") {
                 let first = operands.split(',').next().unwrap_or("").trim();
@@ -750,12 +697,7 @@ pub fn simd(arch: Arch, mnemonic: &str, operands: &str) -> Option<Simd> {
                     Some('h') => 16,
                     _ => return None,
                 };
-                return Some(Simd {
-                    bits: element,
-                    packed: false,
-                    float: true,
-                    element: Some(element),
-                });
+                return Some(Simd { bits: element, packed: false, float: true, element: Some(element) });
             }
             None
         }
@@ -775,10 +717,7 @@ pub fn describe(arch: Arch, mnemonic: &str) -> Option<String> {
 }
 
 fn describe_x86(m: &str) -> Option<String> {
-    if let Some(prefix) = ["lock ", "rep ", "repe ", "repne ", "notrack ", "bnd "]
-        .iter()
-        .find(|prefix| m.starts_with(**prefix))
-    {
+    if let Some(prefix) = ["lock ", "rep ", "repe ", "repne ", "notrack ", "bnd "].iter().find(|prefix| m.starts_with(**prefix)) {
         let inner = describe_x86(&m[prefix.len()..])?;
         return Some(format!("{inner} ({})", prefix.trim()));
     }
@@ -1017,31 +956,22 @@ fn describe_x86_vector(m: &str) -> Option<String> {
         ("movdqu32", "Move unaligned packed doublewords"),
         ("movdqa64", "Move aligned packed quadwords"),
     ];
-    bitwise
-        .iter()
-        .find(|(name, _)| *name == m)
-        .map(|(_, words)| (*words).to_owned())
-        .or_else(|| {
-            let cvt = m.strip_prefix("cvt")?;
-            let unit = |code: &str| match code {
-                "si" => Some("integer"),
-                "ss" => Some("single float"),
-                "sd" => Some("double float"),
-                "ps" => Some("packed singles"),
-                "pd" => Some("packed doubles"),
-                "dq" => Some("packed integers"),
-                _ => None,
-            };
-            let truncate = cvt.starts_with('t');
-            let cvt = cvt.trim_start_matches('t');
-            let (from, to) = cvt.split_once('2')?;
-            Some(format!(
-                "Convert {} to {}{}",
-                unit(from)?,
-                unit(to.trim_end_matches('q'))?,
-                if truncate { ", truncating" } else { "" }
-            ))
-        })
+    bitwise.iter().find(|(name, _)| *name == m).map(|(_, words)| (*words).to_owned()).or_else(|| {
+        let cvt = m.strip_prefix("cvt")?;
+        let unit = |code: &str| match code {
+            "si" => Some("integer"),
+            "ss" => Some("single float"),
+            "sd" => Some("double float"),
+            "ps" => Some("packed singles"),
+            "pd" => Some("packed doubles"),
+            "dq" => Some("packed integers"),
+            _ => None,
+        };
+        let truncate = cvt.starts_with('t');
+        let cvt = cvt.trim_start_matches('t');
+        let (from, to) = cvt.split_once('2')?;
+        Some(format!("Convert {} to {}{}", unit(from)?, unit(to.trim_end_matches('q'))?, if truncate { ", truncating" } else { "" }))
+    })
 }
 
 fn describe_arm64(m: &str) -> Option<String> {
@@ -1216,19 +1146,12 @@ pub fn describe_register(arch: Arch, name: &str, windows: bool) -> Option<String
             } else {
                 format!("part of {family}")
             };
-            let args: &[&str] = if windows {
-                &["rcx", "rdx", "r8", "r9"]
-            } else {
-                &["rdi", "rsi", "rdx", "rcx", "r8", "r9"]
-            };
+            let args: &[&str] = if windows { &["rcx", "rdx", "r8", "r9"] } else { &["rdi", "rsi", "rdx", "rcx", "r8", "r9"] };
             let role = match family.as_str() {
                 "rsp" => Some("stack pointer".to_owned()),
                 "rbp" => Some("frame pointer".to_owned()),
                 "rax" => Some("return value".to_owned()),
-                _ => args
-                    .iter()
-                    .position(|reg| *reg == family)
-                    .map(|ix| format!("{} integer argument", ordinal(ix + 1))),
+                _ => args.iter().position(|reg| *reg == family).map(|ix| format!("{} integer argument", ordinal(ix + 1))),
             }
             .or_else(|| {
                 let vector: u32 = family.strip_prefix("xmm")?.parse().ok()?;
@@ -1421,10 +1344,7 @@ mod tests {
         let spans = register_spans(A, "v0.4s, v1.4s, [x0, #16]");
         assert_eq!(spans.iter().map(|(_, f)| f.as_str()).collect::<Vec<_>>(), ["v0", "v1", "x0"]);
         assert_eq!(&"v0.4s, v1"[spans[0].0.clone()], "v0.4s");
-        assert_eq!(
-            describe_register(X, "rdi", false).as_deref(),
-            Some("64-bit general register · 1st integer argument")
-        );
+        assert_eq!(describe_register(X, "rdi", false).as_deref(), Some("64-bit general register · 1st integer argument"));
         assert_eq!(describe_register(X, "xmm0", true).as_deref(), Some("128-bit SSE register · 1st float argument and float return value"));
     }
 }

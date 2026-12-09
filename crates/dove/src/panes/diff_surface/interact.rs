@@ -16,9 +16,9 @@ use gpui_kit::*;
 
 use super::{
     BodyKind, CODE_GAP, DiffSurface, EDGE, FoldStep, LANE, RULER, SurfaceEvent,
+    act::{bar_button, glass_bar},
     model::{Body, HEADER_HEIGHT, ItemKind, LINE_HEIGHT, Mode, row_in_span, row_line},
     paint::{Placed, Tone},
-    act::{bar_button, glass_bar},
     parts::count_label,
     select::{TextPoint, folded_in, lines_text, offset_at_column, source_offset, text_between, word_at},
 };
@@ -226,7 +226,9 @@ impl DiffSurface {
                 return Some((place, span.end - 1, Near::End));
             }
         }
-        let above = (0..place).rev().find_map(|place| rows_of(place)?.iter().rev().find_map(|item| span_of(&item.kind)).map(|span| (place, span.end - 1, Near::End)));
+        let above = (0..place).rev().find_map(|place| {
+            rows_of(place)?.iter().rev().find_map(|item| span_of(&item.kind)).map(|span| (place, span.end - 1, Near::End))
+        });
         above.or_else(|| {
             (place..self.files.len()).find_map(|at| {
                 let from = if at == place { index } else { 0 };
@@ -255,8 +257,9 @@ impl DiffSurface {
             None => {
                 let rows = state.rows(self.mode);
                 let above = (row.saturating_sub(FILLER_REACH)..row).rev().find_map(|row| line_of(row).map(|found| (row, found, Near::End)));
-                let (found_row, found, found_near) =
-                    above.or_else(|| (row + 1..rows.min(row + FILLER_REACH)).find_map(|row| line_of(row).map(|found| (row, found, Near::Start))))?;
+                let (found_row, found, found_near) = above.or_else(|| {
+                    (row + 1..rows.min(row + FILLER_REACH)).find_map(|row| line_of(row).map(|found| (row, found, Near::Start)))
+                })?;
                 (row, near) = (found_row, found_near);
                 found
             }
@@ -345,7 +348,9 @@ impl DiffSurface {
         // split) on the same side.
         let held = self.selection;
         let extends = |lines: bool| {
-            held.filter(|selection| event.modifiers.shift && selection.lines == lines && split_side.is_none_or(|side| side == selection.anchor.side))
+            held.filter(|selection| {
+                event.modifiers.shift && selection.lines == lines && split_side.is_none_or(|side| side == selection.anchor.side)
+            })
         };
         let (selection, drag) = match zone {
             // The lane is the host's: lines picked there are to be
@@ -353,7 +358,10 @@ impl DiffSurface {
             Zone::Lane if self.host.is_none() => return,
             Zone::Lane | Zone::Numbers => {
                 let anchor = extends(true).filter(|_| zone == Zone::Numbers).map_or(caret, |selection| selection.anchor);
-                (Selection { anchor, head: caret, lines: true }, Drag { grain: Grain::Rows, origin: (anchor, anchor), side: split_side, lane: zone == Zone::Lane })
+                (
+                    Selection { anchor, head: caret, lines: true },
+                    Drag { grain: Grain::Rows, origin: (anchor, anchor), side: split_side, lane: zone == Zone::Lane },
+                )
             }
             Zone::Code if event.modifiers.secondary(cx) => {
                 self.go_to_definition_at(caret, window, cx);
@@ -450,7 +458,9 @@ impl DiffSurface {
             Some(Caret { file: state.id, side, line, offset: if at_end { data.line(side, line).len() } else { 0 } })
         };
         let shows = |place: &usize| self.files[*place].body == BodyKind::Rows;
-        let first = (0..self.files.len()).filter(shows).find_map(|place| (0..self.files[place].rows(self.mode).min(FILLER_REACH)).find_map(|row| caret(place, row, false)))?;
+        let first = (0..self.files.len())
+            .filter(shows)
+            .find_map(|place| (0..self.files[place].rows(self.mode).min(FILLER_REACH)).find_map(|row| caret(place, row, false)))?;
         let last = (0..self.files.len()).rev().filter(shows).find_map(|place| {
             let rows = self.files[place].rows(self.mode);
             (rows.saturating_sub(FILLER_REACH)..rows).rev().find_map(|row| caret(place, row, true))
@@ -482,8 +492,16 @@ impl DiffSurface {
             if rows == 0 {
                 continue;
             }
-            let from = if place == span.start.place { TextPoint { row: span.start.row, offset: span.start.offset } } else { TextPoint { row: 0, offset: 0 } };
-            let to = if place == span.end.place { TextPoint { row: span.end.row, offset: span.end.offset } } else { TextPoint { row: rows - 1, offset: usize::MAX } };
+            let from = if place == span.start.place {
+                TextPoint { row: span.start.row, offset: span.start.offset }
+            } else {
+                TextPoint { row: 0, offset: 0 }
+            };
+            let to = if place == span.end.place {
+                TextPoint { row: span.end.row, offset: span.end.offset }
+            } else {
+                TextPoint { row: rows - 1, offset: usize::MAX }
+            };
             if span.lines {
                 text.push_str(&lines_text(&data.diff, &data.old, &data.new, self.mode, side, from.row..to.row + 1));
             } else {
@@ -545,8 +563,10 @@ impl DiffSurface {
         }
         // Under the selection's last row, kept on screen.
         let state = &self.files[span.end.place];
-        let bottom = self.file_top(span.end.place) + state.sheet.row_top(span.end.row, state.wrapped.as_deref())? + f64::from(LINE_HEIGHT) - self.scroll_top();
-        let y = (bottom as f32 + BAR_GAP).clamp(HEADER_HEIGHT + BAR_GAP, (self.geometry.height - BAR_HEIGHT - BAR_GAP).max(HEADER_HEIGHT + BAR_GAP));
+        let bottom = self.file_top(span.end.place) + state.sheet.row_top(span.end.row, state.wrapped.as_deref())? + f64::from(LINE_HEIGHT)
+            - self.scroll_top();
+        let y = (bottom as f32 + BAR_GAP)
+            .clamp(HEADER_HEIGHT + BAR_GAP, (self.geometry.height - BAR_HEIGHT - BAR_GAP).max(HEADER_HEIGHT + BAR_GAP));
         let side = span.side.unwrap_or(Side::Old);
         let label = match (lines, folded) {
             (1, _) => "1 line".to_string(),
@@ -555,21 +575,30 @@ impl DiffSurface {
         };
         let acts = self.selection_acts(span, &t, cx);
         let comment = self.host.is_some().then(|| {
-            bar_button("diff-selection-comment", IconName::MessageSquarePlus, "Comment", Some("C"), false, &t).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-                if let Some((file, side, lines)) = this.picked_lines() {
-                    this.set_selection(None, cx);
-                    cx.emit(SurfaceEvent::Comment { file, side, lines });
-                }
-            }))
+            bar_button("diff-selection-comment", IconName::MessageSquarePlus, "Comment", Some("C"), false, &t).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    if let Some((file, side, lines)) = this.picked_lines() {
+                        this.set_selection(None, cx);
+                        cx.emit(SurfaceEvent::Comment { file, side, lines });
+                    }
+                },
+            ))
         });
         let bar = glass_bar("diff-selection-bar", &t)
             .child(div().px(px(8.)).text_size(px(11.5)).text_color(t.text_muted).child(label))
             .children(acts)
             .children(comment)
             .child(
-                bar_button("diff-selection-copy", IconName::Copy, "Copy", Some(concat!(crate::actions::secondary_name!(), " C")), false, &t)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_selection(cx))),
+                bar_button(
+                    "diff-selection-copy",
+                    IconName::Copy,
+                    "Copy",
+                    Some(concat!(crate::actions::secondary_name!(), " C")),
+                    false,
+                    &t,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_selection(cx))),
             );
         let element = h_flex().size_full().justify_end().pr(px(10.)).child(bar).into_any_element();
         Some(Placed { element, x: self.geometry.cell_x(side), y, width: self.geometry.cell_width(side), height: BAR_HEIGHT, moving: false })
@@ -655,10 +684,13 @@ impl DiffSurface {
         };
         let shows = |place: usize| (self.files[place].body == BodyKind::Rows).then(|| self.files[place].data.as_ref()).flatten();
         let target = if forward {
-            let here = shows(place).and_then(|data| data.diff.blocks().iter().find(|block| self.block_rows(block).start >= ahead).map(|block| (place, block)));
+            let here = shows(place)
+                .and_then(|data| data.diff.blocks().iter().find(|block| self.block_rows(block).start >= ahead).map(|block| (place, block)));
             here.or_else(|| (place + 1..self.files.len()).find_map(|place| shows(place)?.diff.blocks().first().map(|block| (place, block))))
         } else {
-            let here = shows(place).and_then(|data| data.diff.blocks().iter().rev().find(|block| self.block_rows(block).start < behind).map(|block| (place, block)));
+            let here = shows(place).and_then(|data| {
+                data.diff.blocks().iter().rev().find(|block| self.block_rows(block).start < behind).map(|block| (place, block))
+            });
             here.or_else(|| (0..place).rev().find_map(|place| shows(place)?.diff.blocks().last().map(|block| (place, block))))
         };
         let Some((place, block)) = target else {
@@ -669,7 +701,9 @@ impl DiffSurface {
         self.pointer_leads = false;
         let state = &self.files[place];
         let wrapped = state.wrapped.as_deref();
-        if let (Some(first), Some(last)) = (state.sheet.row_top(rows.start, wrapped), state.sheet.row_top(rows.end.saturating_sub(1), wrapped)) {
+        if let (Some(first), Some(last)) =
+            (state.sheet.row_top(rows.start, wrapped), state.sheet.row_top(rows.end.saturating_sub(1), wrapped))
+        {
             let file_top = self.file_top(place);
             let (y, bottom) = (file_top + first - top, file_top + last + f64::from(LINE_HEIGHT) - top);
             // A change that is all on screen stays where it is.

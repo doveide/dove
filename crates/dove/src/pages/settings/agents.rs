@@ -123,23 +123,42 @@ pub const SETTINGS: &[Setting] = &[
         Def::Null,
         Control::Note("Always allow in a task's chat skips Ask for that task only, and keeps a record of what ran."),
     ),
-    Setting::new("agents.rules.header", Page::Agents, "Commands that never ask", "Commands that never ask", Def::Null, Control::Header(rules_link))
-        .words("permission rules always allow never websites"),
-    Setting::new(ids::ALLOWED_COMMANDS, Page::Agents, "Commands that never ask", "Allowed commands", Def::Strs(&[]), Control::Chips { add: "cargo test *" })
-        .desc("Exact commands or patterns.")
-        .words("allow list whitelist commands patterns")
-        .project()
-        .adds()
-        .on_change(sync_agent_config),
+    Setting::new(
+        "agents.rules.header",
+        Page::Agents,
+        "Commands that never ask",
+        "Commands that never ask",
+        Def::Null,
+        Control::Header(rules_link),
+    )
+    .words("permission rules always allow never websites"),
+    Setting::new(
+        ids::ALLOWED_COMMANDS,
+        Page::Agents,
+        "Commands that never ask",
+        "Allowed commands",
+        Def::Strs(&[]),
+        Control::Chips { add: "cargo test *" },
+    )
+    .desc("Exact commands or patterns.")
+    .words("allow list whitelist commands patterns")
+    .project()
+    .adds()
+    .on_change(sync_agent_config),
     Setting::new("agents.team.header", Page::Agents, TEAM, "The team", Def::Null, Control::Header(ui::team_header)),
-    Setting::new("agents.team.lead", Page::Agents, TEAM, "Lead", Def::Null, Control::Block(ui::team_role)).words("team roles model plans lead"),
-    Setting::new("agents.team.worker", Page::Agents, TEAM, "Worker", Def::Null, Control::Block(ui::team_role)).words("team roles model writes code"),
-    Setting::new("agents.team.reviewer", Page::Agents, TEAM, "Reviewer", Def::Null, Control::Block(ui::team_role)).words("team roles model review checks"),
-    Setting::new("agents.team.runner", Page::Agents, TEAM, "Tester", Def::Null, Control::Block(ui::team_role)).words("team roles model tests"),
+    Setting::new("agents.team.lead", Page::Agents, TEAM, "Lead", Def::Null, Control::Block(ui::team_role))
+        .words("team roles model plans lead"),
+    Setting::new("agents.team.worker", Page::Agents, TEAM, "Worker", Def::Null, Control::Block(ui::team_role))
+        .words("team roles model writes code"),
+    Setting::new("agents.team.reviewer", Page::Agents, TEAM, "Reviewer", Def::Null, Control::Block(ui::team_role))
+        .words("team roles model review checks"),
+    Setting::new("agents.team.runner", Page::Agents, TEAM, "Tester", Def::Null, Control::Block(ui::team_role))
+        .words("team roles model tests"),
     Setting::new("agents.team.custom", Page::Agents, TEAM, "Roles of your own", Def::Null, Control::Block(ui::team_custom))
         .words("team roles custom agents")
         .when(has_custom_roles),
-    Setting::new("agents.team.add", Page::Agents, TEAM, "Add a role", Def::Null, Control::Block(ui::team_add)).words("team roles new custom agent"),
+    Setting::new("agents.team.add", Page::Agents, TEAM, "Add a role", Def::Null, Control::Block(ui::team_add))
+        .words("team roles new custom agent"),
     Setting::new(
         "agents.team.note",
         Page::Agents,
@@ -148,15 +167,29 @@ pub const SETTINGS: &[Setting] = &[
         Def::Null,
         Control::Note("Want exact control over who does what, in which order, and what each one sees? Build a flow in Agents › Flows."),
     ),
-    Setting::new(ids::CONTEXT_WARNING, Page::Agents, CONTEXT, "Warn me when context reaches", Def::Int(80), Control::Number { min: 50., max: 99., step: 5., unit: "%" })
-        .words("context full almost warning ring"),
+    Setting::new(
+        ids::CONTEXT_WARNING,
+        Page::Agents,
+        CONTEXT,
+        "Warn me when context reaches",
+        Def::Int(80),
+        Control::Number { min: 50., max: 99., step: 5., unit: "%" },
+    )
+    .words("context full almost warning ring"),
     Setting::new(ids::COMPACT, Page::Agents, CONTEXT, "Compact automatically", Def::Str("90"), Control::Select(COMPACT))
         .desc("Summarises older messages; the plan and decisions are kept.")
         .words("context compaction summarise")
         .on_change(sync_agent_config),
-    Setting::new(ids::TASKS_AT_ONCE, Page::Agents, CONTEXT, "Tasks at once", Def::Int(5), Control::Number { min: 1., max: 20., step: 1., unit: "" })
-        .desc("More tasks wait in Working until one finishes.")
-        .words("parallel concurrent limit queue"),
+    Setting::new(
+        ids::TASKS_AT_ONCE,
+        Page::Agents,
+        CONTEXT,
+        "Tasks at once",
+        Def::Int(5),
+        Control::Number { min: 1., max: 20., step: 1., unit: "" },
+    )
+    .desc("More tasks wait in Working until one finishes.")
+    .words("parallel concurrent limit queue"),
     Setting::new(ids::RESUME, Page::Agents, CONTEXT, "Resume interrupted tasks", Def::Bool(false), Control::Toggle)
         .desc("A task cut off when Dove closed goes on by itself when Dove opens again.")
         .words("restart reopen continue crash")
@@ -178,7 +211,14 @@ fn rules_link(_: &crate::settings::store::RowCx, _: &mut gpui_kit::Window, cx: &
         .w_full()
         .gap(px(8.))
         .px(px(4.))
-        .child(div().text_size(px(12.5)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_secondary).child("Commands that never ask"))
+        .child(
+            div()
+                .text_size(px(12.5))
+                .line_height(px(15.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.text_secondary)
+                .child("Commands that never ask"),
+        )
         .child(div().flex_1())
         .child(
             h_flex()

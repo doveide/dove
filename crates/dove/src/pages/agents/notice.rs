@@ -166,16 +166,12 @@ pub fn needs_you_notice(root: &std::path::Path, away: bool, shown: Option<Entity
                                     .text_color(t.text)
                                     .child(format!("{} needs you", task.title)),
                             )
-                            .child(
-                                IconBtn::new("close-notice", IconName::X)
-                                    .name("Dismiss")
-                                    .size(18., 16.)
-                                    .radius(4.)
-                                    .on_click(move |_, _, cx| {
-                                        cx.default_global::<Dismissed>().0.insert(close_request.clone());
-                                        cx.refresh_windows();
-                                    }),
-                            ),
+                            .child(IconBtn::new("close-notice", IconName::X).name("Dismiss").size(18., 16.).radius(4.).on_click(
+                                move |_, _, cx| {
+                                    cx.default_global::<Dismissed>().0.insert(close_request.clone());
+                                    cx.refresh_windows();
+                                },
+                            )),
                     )
                     .child(
                         div()

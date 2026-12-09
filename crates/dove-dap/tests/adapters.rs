@@ -68,11 +68,7 @@ fn config(adapter: AdapterId, name: &str, program: &Path, cwd: &Path) -> LaunchC
 }
 
 /// Read events until `pick` returns something, collecting output.
-async fn wait_for<T>(
-    events: &Receiver<dove_dap::ClientEvent>,
-    output: &mut String,
-    mut pick: impl FnMut(&SessionEvent) -> Option<T>,
-) -> T {
+async fn wait_for<T>(events: &Receiver<dove_dap::ClientEvent>, output: &mut String, mut pick: impl FnMut(&SessionEvent) -> Option<T>) -> T {
     let deadline = Instant::now() + STEP;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -112,29 +108,19 @@ async fn stopped(events: &Receiver<dove_dap::ClientEvent>, output: &mut String) 
 /// The top frame's (or, with `frame`, that frame's) non-expensive variables.
 async fn locals(session: &Session, thread: i64) -> (Vec<Variable>, dove_dap::protocol::StackFrame) {
     let (frames, _) = session.stack_trace(thread, 20).await.expect("stack trace");
-    eprintln!(
-        "  stack: {}",
-        frames.iter().map(|frame| format!("{}:{}", frame.name, frame.line)).collect::<Vec<_>>().join(" <- ")
-    );
+    eprintln!("  stack: {}", frames.iter().map(|frame| format!("{}:{}", frame.name, frame.line)).collect::<Vec<_>>().join(" <- "));
     let frame = frames.into_iter().next().expect("a frame");
     let scopes = session.scopes(frame.id).await.expect("scopes");
     let mut variables = Vec::new();
     for scope in scopes.iter().filter(|scope| !scope.expensive) {
         variables.extend(session.variables(scope.variables_reference).await.expect("variables"));
     }
-    eprintln!(
-        "  variables: {}",
-        variables.iter().map(|v| format!("{} = {}", v.name, v.value)).collect::<Vec<_>>().join(", ")
-    );
+    eprintln!("  variables: {}", variables.iter().map(|v| format!("{} = {}", v.name, v.value)).collect::<Vec<_>>().join(", "));
     (variables, frame)
 }
 
 fn value<'a>(variables: &'a [Variable], name: &str) -> &'a str {
-    &variables
-        .iter()
-        .find(|variable| variable.name == name)
-        .unwrap_or_else(|| panic!("no variable {name}"))
-        .value
+    &variables.iter().find(|variable| variable.name == name).unwrap_or_else(|| panic!("no variable {name}")).value
 }
 
 async fn finish(session: &Session, events: &Receiver<dove_dap::ClientEvent>, output: &mut String) -> i64 {
@@ -176,13 +162,7 @@ fn build_kestrel(dir: &Path, extra_flags: Option<&str>) -> bool {
         configure.arg(format!("-DCMAKE_CXX_FLAGS={flags}"));
     }
     configure.status().expect("run cmake").success()
-        && Command::new("cmake")
-            .arg("--build")
-            .arg(&build)
-            .args(["--target", "kestrel"])
-            .status()
-            .expect("run cmake --build")
-            .success()
+        && Command::new("cmake").arg("--build").arg(&build).args(["--target", "kestrel"]).status().expect("run cmake --build").success()
 }
 
 #[test]
@@ -208,20 +188,12 @@ fn lldb_dap_kestrel() {
     let command = adapter_or_install(AdapterId::LldbDap);
     let options = StartOptions {
         // `queue.submit({i, 0.5f});` in the loop, every 100th pass.
-        breakpoints: vec![(
-            main.clone(),
-            vec![SourceBreakpoint {
-                line: 8,
-                hit_condition: Some("100".into()),
-                ..Default::default()
-            }],
-        )],
+        breakpoints: vec![(main.clone(), vec![SourceBreakpoint { line: 8, hit_condition: Some("100".into()), ..Default::default() }])],
         ..Default::default()
     };
     smol::block_on(async {
-        let Started { session, breakpoints } = Session::start(&command, config(AdapterId::LldbDap, "kestrel", &program, &root), &options)
-            .await
-            .expect("start lldb-dap");
+        let Started { session, breakpoints } =
+            Session::start(&command, config(AdapterId::LldbDap, "kestrel", &program, &root), &options).await.expect("start lldb-dap");
         eprintln!("  breakpoints: {breakpoints:?}");
         let events = session.events();
         let mut output = String::new();
@@ -293,14 +265,7 @@ fn delve_go() {
     launch.mode = Some("debug".into());
     let options = StartOptions {
         // `return sum`, only when b is 2 (the third call).
-        breakpoints: vec![(
-            main.clone(),
-            vec![SourceBreakpoint {
-                line: 7,
-                condition: Some("b == 2".into()),
-                ..Default::default()
-            }],
-        )],
+        breakpoints: vec![(main.clone(), vec![SourceBreakpoint { line: 7, condition: Some("b == 2".into()), ..Default::default() }])],
         ..Default::default()
     };
     smol::block_on(async {
@@ -340,11 +305,7 @@ fn delve_go() {
 fn debugpy_python() {
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("app.py");
-    std::fs::write(
-        &script,
-        "def area(w, h):\n    result = w * h\n    return result\n\nprint('area', area(6, 7))\n",
-    )
-    .unwrap();
+    std::fs::write(&script, "def area(w, h):\n    result = w * h\n    return result\n\nprint('area', area(6, 7))\n").unwrap();
     let command = adapter_or_install(AdapterId::Debugpy);
     let options = StartOptions {
         breakpoints: vec![(script.clone(), vec![SourceBreakpoint { line: 3, ..Default::default() }])],
@@ -352,9 +313,7 @@ fn debugpy_python() {
     };
     smol::block_on(async {
         let Started { session, .. } =
-            Session::start(&command, config(AdapterId::Debugpy, "app", &script, dir.path()), &options)
-                .await
-                .expect("start debugpy");
+            Session::start(&command, config(AdapterId::Debugpy, "app", &script, dir.path()), &options).await.expect("start debugpy");
         let events = session.events();
         let mut output = String::new();
         let stop = stopped(&events, &mut output).await;
@@ -374,11 +333,8 @@ fn debugpy_python() {
 fn js_debug_node() {
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("app.js");
-    std::fs::write(
-        &script,
-        "function area(w, h) {\n  const result = w * h;\n  return result;\n}\nconsole.log('area', area(6, 7));\n",
-    )
-    .unwrap();
+    std::fs::write(&script, "function area(w, h) {\n  const result = w * h;\n  return result;\n}\nconsole.log('area', area(6, 7));\n")
+        .unwrap();
     let command = adapter_or_install(AdapterId::JsDebug);
     let options = StartOptions {
         breakpoints: vec![(script.clone(), vec![SourceBreakpoint { line: 3, ..Default::default() }])],
@@ -386,9 +342,7 @@ fn js_debug_node() {
     };
     smol::block_on(async {
         let Started { session: parent, .. } =
-            Session::start(&command, config(AdapterId::JsDebug, "app", &script, dir.path()), &options)
-                .await
-                .expect("start js-debug");
+            Session::start(&command, config(AdapterId::JsDebug, "app", &script, dir.path()), &options).await.expect("start js-debug");
         let parent_events = parent.events();
         let mut output = String::new();
         // js-debug runs the program in a child session it asks for.

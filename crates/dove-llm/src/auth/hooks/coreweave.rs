@@ -42,9 +42,9 @@ mod tests {
         assert_eq!(project(&vars(&[("WANDB_PROJECT", "proj"), ("WANDB_ENTITY", "team")])).as_deref(), Some("team/proj"));
         assert_eq!(project(&vars(&[("WANDB_PROJECT", "proj")])), None);
         assert!(project_headers(&vars(&[])).is_err());
-        assert_eq!(project_headers(&vars(&[("WANDB_INFERENCE_PROJECT", "a/b")])).unwrap(), vec![(
-            PROJECT_HEADER.to_owned(),
-            "a/b".to_owned()
-        )]);
+        assert_eq!(
+            project_headers(&vars(&[("WANDB_INFERENCE_PROJECT", "a/b")])).unwrap(),
+            vec![(PROJECT_HEADER.to_owned(), "a/b".to_owned())]
+        );
     }
 }

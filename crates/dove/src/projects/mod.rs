@@ -32,16 +32,16 @@
 
 pub(crate) mod avatar;
 mod clone;
-pub(crate) mod close_agents;
 mod clone_dialog;
+pub(crate) mod close_agents;
 mod dashboard;
 pub mod instance;
 pub mod model;
 mod new_project;
-mod toasts;
+pub(crate) mod picker;
 pub(crate) mod start;
 pub(crate) mod status;
-pub(crate) mod picker;
+mod toasts;
 pub(crate) mod ui;
 pub(crate) mod unopened;
 
@@ -58,24 +58,24 @@ use gpui_kit::*;
 
 pub use model::ProjectsSettings;
 use model::{DashboardView, OpenSet, RecentProject};
-use status::{AgentState, ProjectStatus};
 pub(crate) use status::git_dir;
+use status::{AgentState, ProjectStatus};
 
-use crate::{
-    actions::{CloseWindow, CommandList, CommandPalette, FileFinder, OpenSettings, secondary},
-    agents::{AgentSession, AgentStore, AgentStoreEvent},
-    chrome::confirm::Confirm,
-    tasks,
-    panes::{PaneDeps, build, file::FilePanel, tests as test_panes},
-    project::{NoticeLevel, Project, ProjectEvent},
-    settings::Settings,
-    theme::{self, ThemeId},
-    workspace::{self, Workspace, notify},
-};
 use crate::{
     actions::ShowFirstRun,
     first_run::{BringDialog, BringEvent, FirstRun, FirstRunEvent},
     theme::{tokens, with_alpha},
+};
+use crate::{
+    actions::{CloseWindow, CommandList, CommandPalette, FileFinder, OpenSettings, secondary},
+    agents::{AgentSession, AgentStore, AgentStoreEvent},
+    chrome::confirm::Confirm,
+    panes::{PaneDeps, build, file::FilePanel, tests as test_panes},
+    project::{NoticeLevel, Project, ProjectEvent},
+    settings::Settings,
+    tasks,
+    theme::{self, ThemeId},
+    workspace::{self, Workspace, notify},
 };
 use clone_dialog::{CloneDialog, CloneDialogEvent};
 use close_agents::{CloseAgentsDialog, CloseAgentsEvent, Closing, OnClose, Working};
@@ -147,11 +147,7 @@ impl Global for Shells {}
 
 fn shell_of(window: &Window, cx: &App) -> Option<Entity<ProjectShell>> {
     let handle = window.window_handle();
-    cx.try_global::<Shells>()?
-        .0
-        .iter()
-        .find(|(window, _)| *window == handle)
-        .and_then(|(_, shell)| shell.upgrade())
+    cx.try_global::<Shells>()?.0.iter().find(|(window, _)| *window == handle).and_then(|(_, shell)| shell.upgrade())
 }
 
 /// Whether `window` names its shown project in `PaneDeps`
@@ -174,10 +170,7 @@ pub fn project_windows(cx: &App) -> Vec<AnyWindowHandle> {
 fn window_holding(path: &Path, cx: &App) -> Option<AnyWindowHandle> {
     // The folder `ProjectShell::open` would open.
     let root = project_root(if path.is_file() { path.parent().unwrap_or(path) } else { path });
-    cx.try_global::<Shells>()?
-        .0
-        .iter()
-        .find_map(|(handle, shell)| shell.upgrade()?.read(cx).set.position(&root).map(|_| *handle))
+    cx.try_global::<Shells>()?.0.iter().find_map(|(handle, shell)| shell.upgrade()?.read(cx).set.position(&root).map(|_| *handle))
 }
 
 /// How a project at `path` is opened, kept and compared: the folder itself,
@@ -484,11 +477,9 @@ pub fn launch_set(settings: &mut Settings, explicit: Option<PathBuf>, fallback: 
     let last = settings.last_folder.as_deref().map(project_root);
     model::migrate(&mut settings.projects, last.as_deref(), now, || {
         let aliases = dove_remote::ssh_config::SshConfig::load_default().aliases();
-        model::seed_from_layouts(
-            &crate::settings::config_dir().join("layouts"),
-            crate::settings::layout_path,
-            |root| reachable(root, &aliases),
-        )
+        model::seed_from_layouts(&crate::settings::config_dir().join("layouts"), crate::settings::layout_path, |root| {
+            reachable(root, &aliases)
+        })
     });
     // Settings may name a folder through a symlink (written by hand, seeded
     // from a layout, kept by an older dove).
@@ -794,11 +785,7 @@ impl ProjectShell {
                 }
             }),
         ];
-        OpenProject {
-            workspace,
-            project,
-            _subscriptions: subscriptions,
-        }
+        OpenProject { workspace, project, _subscriptions: subscriptions }
     }
 
     /// The empty window's workspace, shown while no project is open.
@@ -809,11 +796,7 @@ impl ProjectShell {
             cx.set_global(front);
         }
         let project = workspace.read(cx).project().clone();
-        OpenProject {
-            workspace,
-            project,
-            _subscriptions: Vec::new(),
-        }
+        OpenProject { workspace, project, _subscriptions: Vec::new() }
     }
 
     fn index_of(&self, workspace: EntityId) -> Option<usize> {
@@ -823,10 +806,7 @@ impl ProjectShell {
     /// The shown project, or the empty window's workspace while none is
     /// open.
     fn current(&self) -> &OpenProject {
-        self.projects
-            .get(self.set.active())
-            .or(self.blank.as_ref())
-            .expect("a window shows a project or its empty workspace")
+        self.projects.get(self.set.active()).or(self.blank.as_ref()).expect("a window shows a project or its empty workspace")
     }
 
     fn shown_workspace(&self) -> &Entity<Workspace> {
@@ -838,10 +818,7 @@ impl ProjectShell {
     }
 
     fn install_deps(&self, cx: &mut App) {
-        cx.set_global(PaneDeps {
-            project: self.shown_project().clone(),
-            workspace: self.shown_workspace().downgrade(),
-        });
+        cx.set_global(PaneDeps { project: self.shown_project().clone(), workspace: self.shown_workspace().downgrade() });
     }
 
     /// [`Self::install_deps`] unless a window in front of this one names
@@ -987,9 +964,7 @@ impl ProjectShell {
     }
 
     fn note_transitions(&mut self, statuses: &[ProjectStatus]) {
-        let shown = (!self.dashboard_shown)
-            .then(|| self.set.active_root().map(Path::to_path_buf))
-            .flatten();
+        let shown = (!self.dashboard_shown).then(|| self.set.active_root().map(Path::to_path_buf)).flatten();
         let mut seen = HashMap::with_capacity(self.agent_states.len());
         for status in statuses {
             let in_view = shown.as_deref().is_some_and(|root| dove_os::paths::same_path(root, &status.root));
@@ -1042,9 +1017,7 @@ impl ProjectShell {
         if ix >= self.projects.len() || (ix == self.set.active() && !self.dashboard_shown && !self.start_shown) {
             return;
         }
-        self.shown_workspace()
-            .clone()
-            .update(cx, |workspace, cx| workspace.close_overlays(window, cx));
+        self.shown_workspace().clone().update(cx, |workspace, cx| workspace.close_overlays(window, cx));
         self.set.activate(ix);
         self.shown(window, cx);
     }
@@ -1062,9 +1035,7 @@ impl ProjectShell {
         self.touch(&root);
         self.refresh_start(cx);
         self.install_deps_in_front(window, cx);
-        self.shown_workspace()
-            .clone()
-            .update(cx, |workspace, cx| workspace.activate(window, cx));
+        self.shown_workspace().clone().update(cx, |workspace, cx| workspace.activate(window, cx));
         self.set_title(window, cx);
         self.save(cx);
         self.refresh(cx);
@@ -1075,11 +1046,7 @@ impl ProjectShell {
         let root = if crate::remote::is_remote(&path) {
             path
         } else {
-            let path = if path.is_file() {
-                path.parent().map(Path::to_path_buf).unwrap_or(path)
-            } else {
-                path
-            };
+            let path = if path.is_file() { path.parent().map(Path::to_path_buf).unwrap_or(path) } else { path };
             if !path.is_dir() {
                 notify(window, cx, NoticeLevel::Error, format!("{} is not a folder", path.display()));
                 return;
@@ -1100,9 +1067,7 @@ impl ProjectShell {
             cx.notify();
             return;
         }
-        self.shown_workspace()
-            .clone()
-            .update(cx, |workspace, cx| workspace.close_overlays(window, cx));
+        self.shown_workspace().clone().update(cx, |workspace, cx| workspace.close_overlays(window, cx));
         let open = Self::build(root.clone(), window, cx);
         self.projects.push(open);
         self.set.open(root);
@@ -1156,7 +1121,10 @@ impl ProjectShell {
         let unsaved = if unsaved_asked { Vec::new() } else { self.unsaved_files(cx) };
         // Another window keeps Dove, and so the agents, running.
         let here = window.window_handle();
-        let kept = quitting || cx.try_global::<Shells>().is_some_and(|shells| shells.0.iter().any(|(handle, shell)| *handle != here && shell.upgrade().is_some()));
+        let kept = quitting
+            || cx
+                .try_global::<Shells>()
+                .is_some_and(|shells| shells.0.iter().any(|(handle, shell)| *handle != here && shell.upgrade().is_some()));
         let at_work = if kept { Vec::new() } else { at_work(self.set.roots(), cx) };
         match close_ask(unsaved.len(), at_work.len()) {
             CloseAsk::Unsaved => {
@@ -1170,11 +1138,7 @@ impl ProjectShell {
 
     /// The window's file panes with unsaved changes, in every open project.
     fn unsaved_files(&self, cx: &App) -> Vec<Entity<FilePanel>> {
-        self.projects
-            .iter()
-            .chain(&self.blank)
-            .flat_map(|open| open.workspace.read(cx).unsaved_files(cx))
-            .collect()
+        self.projects.iter().chain(&self.blank).flat_map(|open| open.workspace.read(cx).unsaved_files(cx)).collect()
     }
 
     /// Ask once whether to save `files` (Save / Don't Save / Cancel), then
@@ -1256,7 +1220,15 @@ impl ProjectShell {
     /// answer applies at once (`true`: close now), or the dialog asks
     /// (`false`), closing once answered. It runs inside this shell's update:
     /// what it says is read before, as nothing here may read the shells.
-    fn ask_close(&mut self, closing: Closing, root: Option<PathBuf>, at_work: Vec<AtWork>, waiting: Vec<(String, usize)>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn ask_close(
+        &mut self,
+        closing: Closing,
+        root: Option<PathBuf>,
+        at_work: Vec<AtWork>,
+        waiting: Vec<(String, usize)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         // Closing a project leaves the window: agents may always go on.
         // Quitting leaves nothing for them to go on in.
         let keep_possible = match closing {
@@ -1320,18 +1292,14 @@ impl ProjectShell {
         }
         let closed = self.projects.remove(ix);
         self.set.close(ix);
-        closed
-            .workspace
-            .update(cx, |workspace, cx| workspace.close_overlays(window, cx));
+        closed.workspace.update(cx, |workspace, cx| workspace.close_overlays(window, cx));
         drop(closed);
         if self.projects.is_empty() {
             // No project left: the empty window.
             self.dashboard_shown = false;
             self.blank = Some(Self::build_blank(window, cx));
             self.install_deps_in_front(window, cx);
-            self.shown_workspace()
-                .clone()
-                .update(cx, |workspace, cx| workspace.activate(window, cx));
+            self.shown_workspace().clone().update(cx, |workspace, cx| workspace.activate(window, cx));
             self.set_title(window, cx);
             self.save(cx);
             self.refresh(cx);
@@ -1390,12 +1358,8 @@ impl ProjectShell {
 
     /// Ask for a folder and open it as a project.
     pub fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Open folder".into()),
-        });
+        let paths =
+            cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Open folder".into()) });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = paths.await else {
                 return;
@@ -1412,8 +1376,7 @@ impl ProjectShell {
 
     /// Whether the shown workspace has the project picker open.
     fn picker_shown(&self, cx: &App) -> bool {
-        !self.dashboard_shown
-            && self.shown_workspace().read(cx).shell_popups().read(cx).is_open(crate::shell::Popup::ProjectPicker)
+        !self.dashboard_shown && self.shown_workspace().read(cx).shell_popups().read(cx).is_open(crate::shell::Popup::ProjectPicker)
     }
 
     /// Ctrl+Shift+Space (and the top bar's project chip): open the project
@@ -1446,9 +1409,7 @@ impl ProjectShell {
         if self.projects.is_empty() {
             return;
         }
-        self.shown_workspace()
-            .clone()
-            .update(cx, |workspace, cx| workspace.close_overlays(window, cx));
+        self.shown_workspace().clone().update(cx, |workspace, cx| workspace.close_overlays(window, cx));
         self.dashboard_shown = true;
         self.refresh(cx);
         let focus = self.dashboard.focus_handle(cx);
@@ -1512,7 +1473,9 @@ impl ProjectShell {
         self.notice = None;
         cx.notify();
         cx.defer(move |cx| {
-            let shell = cx.try_global::<Shells>().and_then(|shells| shells.0.iter().find(|(known, _)| *known == handle).and_then(|(_, shell)| shell.upgrade()));
+            let shell = cx
+                .try_global::<Shells>()
+                .and_then(|shells| shells.0.iter().find(|(known, _)| *known == handle).and_then(|(_, shell)| shell.upgrade()));
             let _ = handle.update(cx, |_, window, cx| {
                 window.activate_window();
                 if let Some(shell) = shell {
@@ -1576,7 +1539,9 @@ impl ProjectShell {
     /// lands.
     fn open_readme(&mut self, root: &Path, window: &mut Window, _: &mut Context<Self>) {
         let readme = std::fs::read_dir(root).ok().and_then(|entries| {
-            entries.flatten().map(|entry| entry.path()).find(|path| path.is_file() && path.file_name().is_some_and(|name| name.to_string_lossy().to_lowercase().starts_with("readme")))
+            entries.flatten().map(|entry| entry.path()).find(|path| {
+                path.is_file() && path.file_name().is_some_and(|name| name.to_string_lossy().to_lowercase().starts_with("readme"))
+            })
         });
         if let Some(readme) = readme {
             let workspace = self.shown_workspace().clone();
@@ -1638,7 +1603,11 @@ impl ProjectShell {
 
     /// Remove from recent (the folder stays); Undo for a few seconds.
     fn remove_recent(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let mut ours = ProjectsSettings { recent: std::mem::take(&mut self.recent), pinned: std::mem::take(&mut self.pinned), ..ProjectsSettings::default() };
+        let mut ours = ProjectsSettings {
+            recent: std::mem::take(&mut self.recent),
+            pinned: std::mem::take(&mut self.pinned),
+            ..ProjectsSettings::default()
+        };
         let removed = model::remove_recent(&mut ours, path);
         (self.recent, self.pinned) = (ours.recent, ours.pinned);
         // Settings keep every window's recent projects: take it out there
@@ -1655,7 +1624,11 @@ impl ProjectShell {
 
     fn undo_remove(&mut self, cx: &mut Context<Self>) {
         let Some(Notice::Removed { removed, .. }) = self.notice.take() else { return };
-        let mut ours = ProjectsSettings { recent: std::mem::take(&mut self.recent), pinned: std::mem::take(&mut self.pinned), ..ProjectsSettings::default() };
+        let mut ours = ProjectsSettings {
+            recent: std::mem::take(&mut self.recent),
+            pinned: std::mem::take(&mut self.pinned),
+            ..ProjectsSettings::default()
+        };
         model::restore_recent(&mut ours, &removed);
         (self.recent, self.pinned) = (ours.recent, ours.pinned);
         self.save(cx);
@@ -1666,7 +1639,12 @@ impl ProjectShell {
     /// A recent project's folder moved: pick where it is now; it takes the
     /// old one's place (and pin).
     fn locate(&mut self, old: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some(format!("Where is {} now?", start::name_of(&old)).into()) });
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(format!("Where is {} now?", start::name_of(&old)).into()),
+        });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = paths.await else { return };
             let Some(new) = paths.into_iter().next() else { return };
@@ -1878,8 +1856,20 @@ impl ProjectShell {
                         .border(px(1.5))
                         .border_dashed()
                         .border_color(t.blue)
-                        .child(ui::tile(44., 8., with_alpha(t.blue, 0x2e), gpui_kit::component::Icon::new(gpui_kit::assets::IconName::FolderOpen).size(px(14.)).text_color(t.blue)))
-                        .child(div().text_size(px(16.)).line_height(px(19.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(format!("Drop to open {name}")))
+                        .child(ui::tile(
+                            44.,
+                            8.,
+                            with_alpha(t.blue, 0x2e),
+                            gpui_kit::component::Icon::new(gpui_kit::assets::IconName::FolderOpen).size(px(14.)).text_color(t.blue),
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(16.))
+                                .line_height(px(19.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text)
+                                .child(format!("Drop to open {name}")),
+                        )
                         .child(div().text_size(px(12.5)).text_color(t.text_muted).child(format!("{} · {git}", folder.display()))),
                 )
                 .into_any_element(),
@@ -1889,8 +1879,15 @@ impl ProjectShell {
     fn render_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = tokens(cx);
         let toast = match self.notice.as_ref()? {
-            Notice::Removed { removed, .. } => ui::toast("projects-removed", gpui_kit::assets::IconName::Check, t.green, format!("Removed {} from recent. The folder is still there.", start::name_of(&removed.path)), None, &t)
-                .child(ui::outline_btn("projects-undo", "Undo", None, &t).on_click(cx.listener(|this, _, _, cx| this.undo_remove(cx)))),
+            Notice::Removed { removed, .. } => ui::toast(
+                "projects-removed",
+                gpui_kit::assets::IconName::Check,
+                t.green,
+                format!("Removed {} from recent. The folder is still there.", start::name_of(&removed.path)),
+                None,
+                &t,
+            )
+            .child(ui::outline_btn("projects-undo", "Undo", None, &t).on_click(cx.listener(|this, _, _, cx| this.undo_remove(cx)))),
             Notice::OpenElsewhere { root, window } => {
                 let (root, handle) = (root.clone(), *window);
                 ui::toast(
@@ -1908,7 +1905,10 @@ impl ProjectShell {
                     this.notice = None;
                     cx.notify();
                 })))
-                .child(ui::light_btn("projects-switch", "Switch to it", None, &t).on_click(cx.listener(move |this, _, _, cx| this.switch_to(root.clone(), handle, cx))))
+                .child(
+                    ui::light_btn("projects-switch", "Switch to it", None, &t)
+                        .on_click(cx.listener(move |this, _, _, cx| this.switch_to(root.clone(), handle, cx))),
+                )
             }
         };
         Some(div().absolute().left_0().right_0().bottom(px(48.)).flex().justify_center().child(toast).into_any_element())
@@ -1956,7 +1956,10 @@ struct AtWork {
 
 /// The agents at work in each of `roots`, each project's under its own name.
 fn at_work(roots: &[PathBuf], cx: &App) -> Vec<AtWork> {
-    by_project(roots, |root| running_agents(root, cx), Entity::entity_id).into_iter().map(|(root, sessions)| AtWork { root, sessions }).collect()
+    by_project(roots, |root| running_agents(root, cx), Entity::entity_id)
+        .into_iter()
+        .map(|(root, sessions)| AtWork { root, sessions })
+        .collect()
 }
 
 /// What `of` finds at work in each of `roots` (`key` tells them apart),
@@ -2102,11 +2105,7 @@ fn begin_quit(then: impl FnOnce(&mut App) + 'static, ask: impl FnOnce(&mut App) 
     if cx.has_global::<Quitting>() {
         return;
     }
-    cx.set_global(Quitting {
-        then: Some(Box::new(then)),
-        answered: Vec::new(),
-        agents_asked: false,
-    });
+    cx.set_global(Quitting { then: Some(Box::new(then)), answered: Vec::new(), agents_asked: false });
     cx.defer(ask);
 }
 
@@ -2158,7 +2157,11 @@ fn ask_quit_agents(shells: &[(AnyWindowHandle, Entity<ProjectShell>)], cx: &mut 
 
 /// Ask `windows` in turn whether they may close (`ready`); the first that
 /// can't yet (a question is open in it) comes to the front: `true`.
-fn ask_windows<T: 'static>(windows: Vec<(AnyWindowHandle, Entity<T>)>, ready: impl Fn(&mut T, &mut Window, &mut Context<T>) -> bool, cx: &mut App) -> bool {
+fn ask_windows<T: 'static>(
+    windows: Vec<(AnyWindowHandle, Entity<T>)>,
+    ready: impl Fn(&mut T, &mut Window, &mut Context<T>) -> bool,
+    cx: &mut App,
+) -> bool {
     windows.into_iter().any(|(handle, view)| {
         handle
             .update(cx, |_, window, cx| {
@@ -2334,18 +2337,10 @@ impl Render for ProjectShell {
             // All projects has no palette or settings of its own: they open
             // over the shown project.
             .when(self.dashboard_shown, |el| {
-                el.on_action(cx.listener(|this, _: &CommandPalette, window, cx| {
-                    this.run_in_project(Box::new(CommandPalette), window, cx)
-                }))
-                .on_action(cx.listener(|this, _: &CommandList, window, cx| {
-                    this.run_in_project(Box::new(CommandList), window, cx)
-                }))
-                .on_action(cx.listener(|this, _: &FileFinder, window, cx| {
-                    this.run_in_project(Box::new(FileFinder), window, cx)
-                }))
-                .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
-                    this.run_in_project(Box::new(OpenSettings), window, cx)
-                }))
+                el.on_action(cx.listener(|this, _: &CommandPalette, window, cx| this.run_in_project(Box::new(CommandPalette), window, cx)))
+                    .on_action(cx.listener(|this, _: &CommandList, window, cx| this.run_in_project(Box::new(CommandList), window, cx)))
+                    .on_action(cx.listener(|this, _: &FileFinder, window, cx| this.run_in_project(Box::new(FileFinder), window, cx)))
+                    .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.run_in_project(Box::new(OpenSettings), window, cx)))
             })
             .child(shown)
             .children(drop)
@@ -2389,7 +2384,8 @@ mod close_tests {
             crate::chrome::confirm::init(cx);
             crate::agents::AgentStore::init(cx);
             crate::panes::register(cx);
-            super::open_window(super::OpenSet::new(root), false, size(px(1200.), px(800.)), cx, |_, _| {}, |_, _, _| {}).expect("the test platform opens windows")
+            super::open_window(super::OpenSet::new(root), false, size(px(1200.), px(800.)), cx, |_, _| {}, |_, _, _| {})
+                .expect("the test platform opens windows")
         });
         cx.run_until_parked();
         let shell = cx
@@ -2421,7 +2417,8 @@ mod close_tests {
     #[test]
     fn agents_count_in_their_own_project() {
         use std::path::{Path, PathBuf};
-        let roots: Vec<PathBuf> = ["/p/minecraft-clone", "/p/chip8-emu", "/p/idle", "/p/wasm-interp", "/p/chip8-emu"].iter().map(PathBuf::from).collect();
+        let roots: Vec<PathBuf> =
+            ["/p/minecraft-clone", "/p/chip8-emu", "/p/idle", "/p/wasm-interp", "/p/chip8-emu"].iter().map(PathBuf::from).collect();
         let of = |root: &Path| -> Vec<&'static str> {
             match root.file_name().and_then(|name| name.to_str()) {
                 Some("minecraft-clone") => vec!["mc-task"],
@@ -2431,8 +2428,15 @@ mod close_tests {
             }
         };
         let found = super::by_project(&roots, of, |task| *task);
-        let found: Vec<(&str, Vec<&str>)> = found.iter().map(|(root, tasks)| (root.file_name().and_then(|name| name.to_str()).unwrap_or_default(), tasks.clone())).collect();
-        assert_eq!(found, [("minecraft-clone", vec!["mc-task"]), ("chip8-emu", vec!["chip8-team"]), ("wasm-interp", vec!["wasm-task"])], "a project open twice and a task seen twice count once; an idle project is left out");
+        let found: Vec<(&str, Vec<&str>)> = found
+            .iter()
+            .map(|(root, tasks)| (root.file_name().and_then(|name| name.to_str()).unwrap_or_default(), tasks.clone()))
+            .collect();
+        assert_eq!(
+            found,
+            [("minecraft-clone", vec!["mc-task"]), ("chip8-emu", vec!["chip8-team"]), ("wasm-interp", vec!["wasm-task"])],
+            "a project open twice and a task seen twice count once; an idle project is left out"
+        );
     }
 
     #[test]
@@ -2484,7 +2488,8 @@ mod root_tests {
     #[test]
     fn a_window_closed_before_the_quit_doesnt_come_back() {
         let window = |root: &str| WindowProjects { open: vec![root.into()], active: Some(root.into()) };
-        let mut sets = vec![(1, true, window("/main")), (2, false, window("/a")), (3, false, window("/b")), (4, false, WindowProjects::default())];
+        let mut sets =
+            vec![(1, true, window("/main")), (2, false, window("/a")), (3, false, window("/b")), (4, false, WindowProjects::default())];
         assert_eq!(windows_to_keep(&sets), [window("/a"), window("/b")]);
         forget_window(&mut sets, &2);
         assert_eq!(windows_to_keep(&sets), [window("/b")]);

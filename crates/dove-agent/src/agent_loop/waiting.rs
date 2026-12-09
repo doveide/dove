@@ -28,9 +28,36 @@ static SEPARATOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&&|\|\||[;|&\n
 
 /// Programs that only wait or look at things.
 const LOOKS: [&str; 30] = [
-    "sleep", "start-sleep", "wait", "echo", "printf", "cat", "head", "tail", "ls", "dir", "pwd", "wc", "grep", "egrep",
-    "rg", "date", "true", "false", "test", "[", "ps", "pgrep", "jobs", "tasklist", "uptime", "stat", "du", "df",
-    "get-content", "get-process",
+    "sleep",
+    "start-sleep",
+    "wait",
+    "echo",
+    "printf",
+    "cat",
+    "head",
+    "tail",
+    "ls",
+    "dir",
+    "pwd",
+    "wc",
+    "grep",
+    "egrep",
+    "rg",
+    "date",
+    "true",
+    "false",
+    "test",
+    "[",
+    "ps",
+    "pgrep",
+    "jobs",
+    "tasklist",
+    "uptime",
+    "stat",
+    "du",
+    "df",
+    "get-content",
+    "get-process",
 ];
 
 /// Words that open or continue a compound command; what follows them is
@@ -43,8 +70,7 @@ const KEYWORDS: [&str; 10] = ["!", "{", "do", "then", "else", "elif", "if", "whi
 /// program, a redirection into a file, command substitution.
 pub(super) fn idle_seconds(command: &str) -> Option<f64> {
     let command = HARMLESS_REDIRECT.replace_all(command, "");
-    if command.contains('>') || command.contains('`') || command.contains("<<") || command.replace("$((", "").contains("$(")
-    {
+    if command.contains('>') || command.contains('`') || command.contains("<<") || command.replace("$((", "").contains("$(") {
         return None;
     }
     let (mut slept, mut sleeps, mut looped) = (0.0, false, false);
@@ -68,17 +94,17 @@ pub(super) fn idle_seconds(command: &str) -> Option<f64> {
             "for" => {
                 looped = true;
                 continue;
-            },
+            }
             "git" => {
                 if !words.next().is_some_and(|sub| matches!(sub, "status" | "diff" | "log" | "show")) {
                     return None;
                 }
-            },
+            }
             "sleep" | "start-sleep" => {
                 sleeps = true;
                 slept += sleep_seconds(&program, words);
-            },
-            _ if LOOKS.contains(&program.as_str()) => {},
+            }
+            _ if LOOKS.contains(&program.as_str()) => {}
             _ => return None,
         }
     }
@@ -122,8 +148,7 @@ fn sleep_seconds<'a>(program: &str, args: impl Iterator<Item = &'a str>) -> f64 
 }
 
 fn is_name(word: &str) -> bool {
-    word.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    word.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 #[cfg(test)]
@@ -176,7 +201,10 @@ mod tests {
         // The checks-passed reminder says to reply: no advice on how to wait.
         results[4].content.push(Content::Text { text: REMINDER.into(), text_signature: None });
         note(&calls, &mut results);
-        let noted: Vec<bool> = results.iter().map(|result| result.content.last().is_some_and(|block| matches!(block, Content::Text { text, .. } if text == NOTE))).collect();
+        let noted: Vec<bool> = results
+            .iter()
+            .map(|result| result.content.last().is_some_and(|block| matches!(block, Content::Text { text, .. } if text == NOTE)))
+            .collect();
         assert_eq!(noted, [true, false, true, false, false]);
     }
 }

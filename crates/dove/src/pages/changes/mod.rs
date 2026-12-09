@@ -26,9 +26,9 @@ mod commit;
 mod conflict;
 mod diff;
 mod files;
+pub(crate) mod gitkit;
 mod hunks;
 mod menu;
-pub(crate) mod gitkit;
 pub(crate) mod model;
 mod opened;
 mod pull;
@@ -216,15 +216,19 @@ impl ChangesPage {
         for input in [&side.branch_query, &side.filter] {
             subscriptions.push(cx.subscribe(input, |_, _, _: &gpui_kit::component::input::InputEvent, cx| cx.notify()));
         }
-        subscriptions.push(cx.subscribe_in(&side.new_branch_name, window, |this, _, event: &gpui_kit::component::input::InputEvent, window, cx| match event {
-            gpui_kit::component::input::InputEvent::PressEnter { .. } => this.make_branch(window, cx),
-            // What the field says under it follows the name typed.
-            gpui_kit::component::input::InputEvent::Change => {
-                this.side.new_branch_error = None;
-                cx.notify();
-            }
-            _ => {}
-        }));
+        subscriptions.push(cx.subscribe_in(
+            &side.new_branch_name,
+            window,
+            |this, _, event: &gpui_kit::component::input::InputEvent, window, cx| match event {
+                gpui_kit::component::input::InputEvent::PressEnter { .. } => this.make_branch(window, cx),
+                // What the field says under it follows the name typed.
+                gpui_kit::component::input::InputEvent::Change => {
+                    this.side.new_branch_error = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
         let mut this = Self {
             deps,
             focus_handle: cx.focus_handle(),
@@ -308,10 +312,14 @@ impl ChangesPage {
             .project
             .read(cx)
             .git()
-            .map(|git| git.files.iter().filter(|file| model::Staged::of(file) == model::Staged::Partly).map(|file| file.path.clone()).collect())
+            .map(|git| {
+                git.files.iter().filter(|file| model::Staged::of(file) == model::Staged::Partly).map(|file| file.path.clone()).collect()
+            })
             .unwrap_or_default();
         let (file, history) = (self.side.file.clone(), self.side.history);
-        let job = cx.background_executor().spawn(async move { repo::read(&root, &partly, file.as_ref().map(|(path, line)| (path.as_str(), *line)), history) });
+        let job = cx
+            .background_executor()
+            .spawn(async move { repo::read(&root, &partly, file.as_ref().map(|(path, line)| (path.as_str(), *line)), history) });
         self.reading = Some(cx.spawn(async move |this, cx| {
             let read = job.await;
             let _ = this.update(cx, |this, cx| {
@@ -376,7 +384,10 @@ impl ChangesPage {
 
     /// The files agents have pending, absolute.
     fn pending_paths(groups: &[Group]) -> HashSet<PathBuf> {
-        groups.iter().flat_map(|group| group.files.iter().filter_map(|file| file.new_path.clone().or_else(|| file.old_path.clone()))).collect()
+        groups
+            .iter()
+            .flat_map(|group| group.files.iter().filter_map(|file| file.new_path.clone().or_else(|| file.old_path.clone())))
+            .collect()
     }
 
     /// Your changed files.
@@ -541,7 +552,14 @@ impl ChangesPage {
 
     /// Undo one file of an agent's change (or all of it), asking first when
     /// the file was edited since.
-    fn undo_agent(&mut self, set: Entity<ChangeSet>, session: Entity<AgentSession>, file: Option<crate::changes::FileId>, window: &mut Window, cx: &mut Context<Self>) {
+    fn undo_agent(
+        &mut self,
+        set: Entity<ChangeSet>,
+        session: Entity<AgentSession>,
+        file: Option<crate::changes::FileId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let plan = set.read(cx).plan_undo(file, cx);
         cx.spawn_in(window, async move |this, cx| {
             let plan = match plan.await {
@@ -614,7 +632,12 @@ impl ChangesPage {
     pub fn show_file(&mut self, path: PathBuf, line: Option<u32>, cx: &mut Context<Self>) {
         self.mode = Mode::Changes;
         let groups = self.groups(cx);
-        let pick = match groups.iter().find(|group| group.files.iter().any(|file| file.new_path.as_deref() == Some(path.as_path()) || file.old_path.as_deref() == Some(path.as_path()))) {
+        let pick = match groups.iter().find(|group| {
+            group
+                .files
+                .iter()
+                .any(|file| file.new_path.as_deref() == Some(path.as_path()) || file.old_path.as_deref() == Some(path.as_path()))
+        }) {
             Some(group) => Pick::Agent { session: group.task.session.entity_id(), path },
             None => {
                 let Some(relative) = self.root.as_deref().and_then(|root| path.strip_prefix(root).ok()) else { return };
@@ -760,7 +783,10 @@ impl Render for ChangesPage {
             // Ctrl+Z (not in a text box) brings back what was undone last.
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let keys = &event.keystroke;
-                if keys.key == "escape" && !keys.modifiers.modified() && (this.menu.take().is_some() || this.dialog.take().is_some() || this.side.work.ask.take().is_some()) {
+                if keys.key == "escape"
+                    && !keys.modifiers.modified()
+                    && (this.menu.take().is_some() || this.dialog.take().is_some() || this.side.work.ask.take().is_some())
+                {
                     cx.stop_propagation();
                     cx.notify();
                 } else if keys.key == "z"
@@ -812,14 +838,9 @@ impl Render for ChangesPage {
                     .child(div().flex_1().min_h_0().child(middle)),
             )
         } else {
-            page.child(div().flex_1().min_w_0().h_full().child(left))
-                .child(div().flex_none().w(px(SIDE_WIDTH)).h_full().child(right))
+            page.child(div().flex_1().min_w_0().h_full().child(left)).child(div().flex_none().w(px(SIDE_WIDTH)).h_full().child(right))
         };
-        page
-            .children(self.render_ask(cx))
-            .children(self.render_menu(cx))
-            .children(self.render_dialog(cx))
-            .into_any_element()
+        page.children(self.render_ask(cx)).children(self.render_menu(cx)).children(self.render_dialog(cx)).into_any_element()
     }
 }
 
@@ -849,7 +870,12 @@ impl ChangesPage {
             let pick = groups
                 .first()
                 .and_then(|group| group.files.first().map(|file| (group, file)))
-                .and_then(|(group, file)| Some(Pick::Agent { session: group.task.session.entity_id(), path: file.new_path.clone().or_else(|| file.old_path.clone())? }))
+                .and_then(|(group, file)| {
+                    Some(Pick::Agent {
+                        session: group.task.session.entity_id(),
+                        path: file.new_path.clone().or_else(|| file.old_path.clone())?,
+                    })
+                })
                 .or_else(|| mine.first().filter(|_| !unborn).map(|file| Pick::Mine(file.path.clone())));
             if pick != self.picked {
                 self.picked = pick;
@@ -869,8 +895,12 @@ impl ChangesPage {
     fn pick_exists(&self, groups: &[Group], mine: &[model::Mine]) -> bool {
         match &self.picked {
             Some(Pick::Mine(path)) => mine.iter().any(|file| &file.path == path),
-            Some(Pick::Agent { session, path }) => Self::group_of(groups, *session)
-                .is_some_and(|group| group.files.iter().any(|file| file.new_path.as_deref() == Some(path.as_path()) || file.old_path.as_deref() == Some(path.as_path()))),
+            Some(Pick::Agent { session, path }) => Self::group_of(groups, *session).is_some_and(|group| {
+                group
+                    .files
+                    .iter()
+                    .any(|file| file.new_path.as_deref() == Some(path.as_path()) || file.old_path.as_deref() == Some(path.as_path()))
+            }),
             None => false,
         }
     }

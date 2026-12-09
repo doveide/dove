@@ -196,11 +196,8 @@ pub(crate) fn approval_start_request(start: &Json) -> Json {
 
 /// The tool under its bare name: the server registers the wire name as is.
 fn mcp_tool(tool: &ToolSpec) -> Json {
-    let schema = if tool.parameters.is_object() {
-        tool.parameters.clone()
-    } else {
-        json!({ "type": "object", "properties": {}, "required": [] })
-    };
+    let schema =
+        if tool.parameters.is_object() { tool.parameters.clone() } else { json!({ "type": "object", "properties": {}, "required": [] }) };
     json!({
         "name": tool.name,
         "originalToolName": tool.name,
@@ -279,9 +276,8 @@ static ESCAPED_TAG_CHARS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\\
 static HTML_COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<!--[\s\S]*?-->").expect("pattern"));
 static COMMENT_OPEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\\+u003c!--|<!--").expect("pattern"));
 static MARKDOWN_COMMENT_MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\[(?://|comment)\]:").expect("pattern"));
-static MARKDOWN_COMMENT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(^|\\n|\n)\s*\[(?://|comment)\]:\s*(?:<[^>]*>|#|\S*)\s*\((?:[^)\\]|\\.)*\)"#).expect("pattern")
-});
+static MARKDOWN_COMMENT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)(^|\\n|\n)\s*\[(?://|comment)\]:\s*(?:<[^>]*>|#|\S*)\s*\((?:[^)\\]|\\.)*\)"#).expect("pattern"));
 static MARKDOWN_COMMENT_LABEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\[(//|comment)\]:").expect("pattern"));
 
 /// The service rejects (WebSocket 4400) an inline flow whose prompt its own
@@ -291,10 +287,7 @@ static MARKDOWN_COMMENT_LABEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(
 pub(crate) fn sanitize_flow_prompt(prompt: &str) -> anyhow::Result<String> {
     let mut text = prompt.to_owned();
     for _ in 0..text.len() + 2 {
-        let mut next: String = text
-            .chars()
-            .filter(|c| !matches!(u32::from(*c), 0xE0000..=0xE007F | 0xE0100..=0xE01EF))
-            .collect();
+        let mut next: String = text.chars().filter(|c| !matches!(u32::from(*c), 0xE0000..=0xE007F | 0xE0100..=0xE01EF)).collect();
         next = ESCAPED_TAG_CHARS.replace_all(&next, "").into_owned();
         next = HTML_COMMENT.replace_all(&next, "").into_owned();
         next = COMMENT_OPEN.replace_all(&next, "&lt;!--").into_owned();
@@ -382,8 +375,7 @@ pub(crate) fn history(messages: &[Message]) -> Vec<Turn> {
                         _ => None,
                     })
                     .collect();
-                (!content.is_empty() || !calls.is_empty())
-                    .then_some(Turn { role: Role::Assistant, content, calls, is_error: false })
+                (!content.is_empty() || !calls.is_empty()).then_some(Turn { role: Role::Assistant, content, calls, is_error: false })
             }
         })
         .collect()
@@ -491,10 +483,9 @@ pub(crate) fn checkpoint(event: &Json) -> Option<Checkpoint> {
         .or_else(|| record(event, "newCheckpoint"))
         .or_else(|| record(event, "checkpoint"))?;
     let usage = [Some(event), action, Some(checkpoint)].into_iter().flatten().find_map(context_usage);
-    let direct = ["message", "text", "content"]
-        .iter()
-        .find_map(|key| text_field(checkpoint, key))
-        .or_else(|| record(checkpoint, "checkpoint").and_then(|nested| text_field(nested, "message").or_else(|| text_field(nested, "text"))));
+    let direct = ["message", "text", "content"].iter().find_map(|key| text_field(checkpoint, key)).or_else(|| {
+        record(checkpoint, "checkpoint").and_then(|nested| text_field(nested, "message").or_else(|| text_field(nested, "text")))
+    });
     if let Some(text) = direct {
         return Some(Checkpoint {
             content_length: text.len(),
@@ -517,10 +508,7 @@ fn context_usage(source: &Json) -> Option<(u64, u64)> {
         let window = value.get("max_tokens")?.as_f64().filter(|n| *n > 0.0)?;
         Some((used as u64, window as u64))
     };
-    ["Chat Agent", "context_builder"]
-        .iter()
-        .find_map(|name| agents.get(*name).and_then(read))
-        .or_else(|| agents.values().find_map(read))
+    ["Chat Agent", "context_builder"].iter().find_map(|name| agents.get(*name).and_then(read)).or_else(|| agents.values().find_map(read))
 }
 
 fn chat_log_entries(raw: &str) -> Option<Checkpoint> {
@@ -562,7 +550,8 @@ pub(crate) fn action(event: &Json) -> anyhow::Result<Option<Action>> {
         if record(wrapped, "newCheckpoint").is_some() {
             return Ok(None);
         }
-        let Some(name) = ["name", "action", "type"].iter().find_map(|key| text_field(wrapped, key)).or_else(|| text_field(event, "actionName"))
+        let Some(name) =
+            ["name", "action", "type"].iter().find_map(|key| text_field(wrapped, key)).or_else(|| text_field(event, "actionName"))
         else {
             return Ok(None);
         };

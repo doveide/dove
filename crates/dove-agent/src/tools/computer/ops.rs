@@ -77,10 +77,7 @@ fn target(args: &Json) -> Result<Window> {
 
 /// How the window's screenshot maps to the screen.
 fn view(window: &Window) -> View {
-    View {
-        origin: (window.bounds.x, window.bounds.y),
-        scale: fit_scale(window.bounds.w.max(1) as u32, window.bounds.h.max(1) as u32),
-    }
+    View { origin: (window.bounds.x, window.bounds.y), scale: fit_scale(window.bounds.w.max(1) as u32, window.bounds.h.max(1) as u32) }
 }
 
 fn wait_for(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
@@ -316,7 +313,7 @@ fn under(point: (i32, i32)) -> String {
         Some(element) => {
             let (role, name) = (element.role(), element.name());
             if name.is_empty() { format!(" on {role}") } else { format!(" on {role} \"{name}\"") }
-        },
+        }
         None => String::new(),
     }
 }
@@ -384,10 +381,10 @@ fn act(op: &'static str, args: &Json, cx: &ToolCx, cleared: &Mutex<Option<isize>
                     refuse_password(&element)?;
                     element.focus().map_err(os)?;
                     format!("Focused {label} in {name}.")
-                },
+                }
                 None => format!("Focused {name}."),
             }
-        },
+        }
         "click" => {
             let button = util::str_arg(args, "button").unwrap_or("left");
             let count = args.get("count").and_then(Json::as_u64).unwrap_or(1).clamp(1, 3) as u32;
@@ -425,14 +422,14 @@ fn act(op: &'static str, args: &Json, cx: &ToolCx, cleared: &Mutex<Option<isize>
                 _ => "Clicked",
             };
             format!("{what} {} at {},{}{target} in {name}.", spot.label, spot.image.0, spot.image.1)
-        },
+        }
         "move" => {
             let spot = spot(&window, element, role, xy(args))?;
             on_window(&window, spot.screen)?;
             guard.point(spot.screen, false);
             desktop::move_pointer(spot.screen).map_err(os)?;
             format!("Moved the pointer to {},{}{} in {name}.", spot.image.0, spot.image.1, under(spot.screen))
-        },
+        }
         "drag" => {
             let from = spot(&window, element, role, xy(args))?;
             let to = match args.get("to") {
@@ -440,7 +437,7 @@ fn act(op: &'static str, args: &Json, cx: &ToolCx, cleared: &Mutex<Option<isize>
                 Some(Json::Array(point)) if point.len() == 2 => {
                     let n = |v: &Json| v.as_f64().ok_or("`to` is [x, y] numbers.");
                     spot(&window, None, None, Some((n(&point[0])?, n(&point[1])?)))?
-                },
+                }
                 _ => return Err("drag needs `to`: an element id/name, or [x, y].".into()),
             };
             on_window(&window, from.screen)?;
@@ -464,7 +461,7 @@ fn act(op: &'static str, args: &Json, cx: &ToolCx, cleared: &Mutex<Option<isize>
             desktop::mouse_button(button, false).map_err(os)?;
             moved?;
             format!("Dragged from {} to {} in {name}.", from.label, to.label)
-        },
+        }
         "scroll" => {
             let dy = args.get("dy").and_then(Json::as_i64).unwrap_or(0).clamp(-50, 50) as i32;
             let dx = args.get("dx").and_then(Json::as_i64).unwrap_or(0).clamp(-50, 50) as i32;
@@ -477,7 +474,7 @@ fn act(op: &'static str, args: &Json, cx: &ToolCx, cleared: &Mutex<Option<isize>
                     let view = view(&window);
                     let image = view.image_rect(Rect { x: center.0, y: center.1, w: 0, h: 0 });
                     Spot { screen: center, image: (image.0, image.1), label: "the middle".into() }
-                },
+                }
                 (element, xy) => spot(&window, element, role, xy)?,
             };
             on_window(&window, spot.screen)?;
@@ -494,7 +491,7 @@ fn act(op: &'static str, args: &Json, cx: &ToolCx, cleared: &Mutex<Option<isize>
                 thread::sleep(Duration::from_millis(15));
             }
             format!("Scrolled dy {dy}, dx {dx} at {}{} in {name}.", spot.label, under(spot.screen))
-        },
+        }
         "type" => {
             let text = util::str_arg(args, "text").filter(|text| !text.is_empty()).ok_or("type needs `text`.")?;
             if text.chars().count() > MAX_TYPED {
@@ -507,13 +504,13 @@ fn act(op: &'static str, args: &Json, cx: &ToolCx, cleared: &Mutex<Option<isize>
                     refuse_password(&element)?;
                     element.focus().map_err(os)?;
                     format!(" into {label}")
-                },
+                }
                 None => String::new(),
             };
             refuse_focused_password()?;
             let typed = type_text(&guard, &window, text)?;
             format!("Typed {typed} characters{into} in {name}.")
-        },
+        }
         "key" => {
             let chords = keys::parse(util::str_arg(args, "keys").unwrap_or_default())?;
             focus_for_typing(&window, element, role)?;
@@ -532,7 +529,7 @@ fn act(op: &'static str, args: &Json, cx: &ToolCx, cleared: &Mutex<Option<isize>
                 press_chords(&guard, &window, &chords)?
             };
             format!("Pressed {pressed} in {name}.")
-        },
+        }
         _ => unreachable!("act ops"),
     };
     Ok(util::ok(done))
@@ -697,10 +694,7 @@ $f.Controls.AddRange(@($t, $p, $c, $b))
             let output = tool.run(args, &h.cx());
             (output.is_error, h.text(&output), output)
         };
-        assert!(
-            wait_for(Duration::from_secs(20), || run(json!({ "op": "windows" })).1.contains(&title)),
-            "the form never showed"
-        );
+        assert!(wait_for(Duration::from_secs(20), || run(json!({ "op": "windows" })).1.contains(&title)), "the form never showed");
         let window = json!(title);
         let (error, tree, _) = run(json!({ "op": "tree", "window": window }));
         assert!(!error, "{tree}");

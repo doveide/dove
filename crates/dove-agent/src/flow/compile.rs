@@ -165,8 +165,7 @@ pub(crate) fn definition(def: &AgentDef) -> Definition {
 /// one take its prompt, tools, schema and MCP flag when they leave them
 /// blank) and the routing; the structural errors when it can't run.
 pub(crate) fn compile(flow: &Flow, definitions: &[AgentDef], routing: Routing) -> Result<Compiled, Vec<Problem>> {
-    let errors: Vec<Problem> =
-        dove_flow::validate(flow).into_iter().filter(|problem| problem.severity == Severity::Error).collect();
+    let errors: Vec<Problem> = dove_flow::validate(flow).into_iter().filter(|problem| problem.severity == Severity::Error).collect();
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -214,7 +213,7 @@ fn build(flow: &Flow, definitions: &[AgentDef], _routing: Routing, verbatim: boo
                     let inner = flow.swarms.get(swarm)?;
                     let entry = swarm_entry(&inner.graph)?;
                     Some(format!("{prefix}{node}/{entry}").into())
-                },
+                }
                 _ => None,
             }
         };
@@ -234,7 +233,7 @@ fn build(flow: &Flow, definitions: &[AgentDef], _routing: Routing, verbatim: boo
                     {
                         parent.children.push(to);
                     }
-                },
+                }
                 WireKind::CanTalk => {
                     let (Some(from), Some(to)) = (resolve(&wire.from.node), resolve(&wire.to.node)) else { continue };
                     let id: Arc<str> = format!("{prefix}{}", wire.id).into();
@@ -249,8 +248,8 @@ fn build(flow: &Flow, definitions: &[AgentDef], _routing: Routing, verbatim: boo
                         }
                     }
                     talk.pairs.insert((from, to));
-                },
-                _ => {},
+                }
+                _ => {}
             }
         }
     }
@@ -306,13 +305,13 @@ fn first_agents(graph: &Graph, start: &dove_flow::NodeId) -> (Vec<String>, bool)
                     if !found.iter().any(|id| id == target.id.as_str()) {
                         found.push(target.id.to_string());
                     }
-                },
+                }
                 NodeKind::Parallel { .. } | NodeKind::Swarm { .. } => fans_out = true,
                 _ => {
                     if seen.insert(target.id.as_str()) {
                         queue.push_back(&target.id);
                     }
-                },
+                }
             }
         }
     }
@@ -353,11 +352,9 @@ fn engine_tools(grant: Builtin) -> &'static [&'static str] {
 fn definition_grants(def: &AgentDef) -> ToolGrants {
     let builtin: BTreeSet<Builtin> = match &def.tools {
         None => [Builtin::Terminal, Builtin::EditFiles, Builtin::Browser, Builtin::Computer, Builtin::Web].into(),
-        Some(tools) => tools
-            .iter()
-            .filter_map(|tool| dove_flow::default::builtin_of(tool))
-            .filter(|grant| *grant != Builtin::Debugger)
-            .collect(),
+        Some(tools) => {
+            tools.iter().filter_map(|tool| dove_flow::default::builtin_of(tool)).filter(|grant| *grant != Builtin::Debugger).collect()
+        }
     };
     ToolGrants { builtin, mcp: if def.mcp { McpGrants::All } else { McpGrants::default() } }
 }

@@ -81,12 +81,7 @@ pub struct Backoff {
 
 impl Default for Backoff {
     fn default() -> Self {
-        Self {
-            initial: Duration::from_millis(500),
-            max: Duration::from_secs(30),
-            max_restarts: 5,
-            healthy_after: Duration::from_secs(60),
-        }
+        Self { initial: Duration::from_millis(500), max: Duration::from_secs(30), max_restarts: 5, healthy_after: Duration::from_secs(60) }
     }
 }
 
@@ -137,26 +132,15 @@ pub fn spawn_process(name: &str, program: &Path, args: &[String], cwd: &Path) ->
 }
 
 /// [`spawn_process`], its stderr added to `log` (kept across restarts).
-pub fn spawn_process_logged(
-    name: &str,
-    program: &Path,
-    args: &[String],
-    cwd: &Path,
-    log: StderrLog,
-) -> io::Result<Connection> {
+pub fn spawn_process_logged(name: &str, program: &Path, args: &[String], cwd: &Path, log: StderrLog) -> io::Result<Connection> {
     let mut command = Command::new(program);
-    command
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    command.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if cwd.is_dir() {
         command.current_dir(cwd);
     }
     dove_os::spawn::quiet(&mut command);
     let mut child = command.spawn()?;
-    let (Some(stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take())
-    else {
+    let (Some(stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
         let _ = child.kill();
         let _ = child.wait();
         return Err(io::Error::other("the server's stdio was not piped"));
@@ -164,27 +148,20 @@ pub fn spawn_process_logged(
     log.begin_run();
     let log_lines = log.clone();
     let log_name = name.to_owned();
-    thread::Builder::new()
-        .name(format!("lsp-{name}-stderr"))
-        .spawn(move || {
-            for line in BufReader::new(stderr).lines() {
-                let Ok(line) = line else {
-                    break;
-                };
-                let line = line.trim_end();
-                if line.is_empty() {
-                    continue;
-                }
-                log::debug!("{log_name}: {line}");
-                log_lines.push(line);
+    thread::Builder::new().name(format!("lsp-{name}-stderr")).spawn(move || {
+        for line in BufReader::new(stderr).lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            let line = line.trim_end();
+            if line.is_empty() {
+                continue;
             }
-        })?;
-    Ok(Connection {
-        reader: Box::new(stdout),
-        writer: Box::new(stdin),
-        child: Some(child),
-        stderr: Some(log),
-    })
+            log::debug!("{log_name}: {line}");
+            log_lines.push(line);
+        }
+    })?;
+    Ok(Connection { reader: Box::new(stdout), writer: Box::new(stdin), child: Some(child), stderr: Some(log) })
 }
 
 /// Where a server is in its life.
@@ -193,7 +170,9 @@ pub enum ServerState {
     Starting,
     Running,
     /// Crashed; starts again after a wait.
-    Restarting { attempt: u32 },
+    Restarting {
+        attempt: u32,
+    },
     /// Crashed too often; left stopped.
     Failed(String),
     /// Shut down on request.
@@ -239,11 +218,7 @@ impl Shared {
             if left.is_zero() {
                 break;
             }
-            slot = self
-                .changed
-                .wait_timeout(slot, left)
-                .unwrap_or_else(|poison| poison.into_inner())
-                .0;
+            slot = self.changed.wait_timeout(slot, left).unwrap_or_else(|poison| poison.into_inner()).0;
         }
     }
 
@@ -266,13 +241,11 @@ impl Shared {
         };
         self.changed.notify_all();
         let shared = self.clone();
-        let spawned = thread::Builder::new()
-            .name(format!("lsp-{}-shutdown", self.name))
-            .spawn(move || match client {
-                Some(client) => shared.shut_down(&client),
-                // Still starting: there is no one to ask.
-                None => shared.kill_child(),
-            });
+        let spawned = thread::Builder::new().name(format!("lsp-{}-shutdown", self.name)).spawn(move || match client {
+            Some(client) => shared.shut_down(&client),
+            // Still starting: there is no one to ask.
+            None => shared.kill_child(),
+        });
         if spawned.is_err() {
             self.kill_child();
         }
@@ -315,10 +288,7 @@ pub struct LanguageServer {
 
 impl std::fmt::Debug for LanguageServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LanguageServer")
-            .field("name", &self.name())
-            .field("state", &self.state())
-            .finish()
+        f.debug_struct("LanguageServer").field("name", &self.name()).field("state", &self.state()).finish()
     }
 }
 
@@ -326,40 +296,23 @@ impl LanguageServer {
     /// Start `config.program` and keep it running. Everything it reports
     /// comes on the returned channel.
     pub fn start(config: ServerConfig) -> io::Result<(Self, smol::channel::Receiver<Event>)> {
-        let (name, program, args, root) =
-            (config.name.clone(), config.program.clone(), config.args.clone(), config.root.clone());
+        let (name, program, args, root) = (config.name.clone(), config.program.clone(), config.args.clone(), config.root.clone());
         // One log across restarts: a crash's lines stay readable.
         let log = StderrLog::default();
         Self::start_with(config, Box::new(move || spawn_process_logged(&name, &program, &args, &root, log.clone())))
     }
 
     /// [`LanguageServer::start`] with a custom way of starting the server.
-    pub fn start_with(
-        config: ServerConfig,
-        launcher: Launcher,
-    ) -> io::Result<(Self, smol::channel::Receiver<Event>)> {
+    pub fn start_with(config: ServerConfig, launcher: Launcher) -> io::Result<(Self, smol::channel::Receiver<Event>)> {
         let shared = Arc::new(Shared {
             name: config.name.clone(),
-            slot: Mutex::new(Slot {
-                state: ServerState::Starting,
-                client: None,
-                child: None,
-                stopping: false,
-                log: None,
-            }),
+            slot: Mutex::new(Slot { state: ServerState::Starting, client: None, child: None, stopping: false, log: None }),
             changed: Condvar::new(),
         });
         let (events, receiver) = smol::channel::unbounded();
         let supervisor = shared.clone();
-        thread::Builder::new()
-            .name(format!("lsp-{}", config.name))
-            .spawn(move || supervise(&supervisor, config, launcher, events))?;
-        Ok((
-            Self {
-                handle: Arc::new(Handle(shared)),
-            },
-            receiver,
-        ))
+        thread::Builder::new().name(format!("lsp-{}", config.name)).spawn(move || supervise(&supervisor, config, launcher, events))?;
+        Ok((Self { handle: Arc::new(Handle(shared)) }, receiver))
     }
 
     pub fn name(&self) -> &str {
@@ -406,11 +359,7 @@ impl LanguageServer {
             if left.is_zero() {
                 return false;
             }
-            slot = shared
-                .changed
-                .wait_timeout(slot, left)
-                .unwrap_or_else(|poison| poison.into_inner())
-                .0;
+            slot = shared.changed.wait_timeout(slot, left).unwrap_or_else(|poison| poison.into_inner()).0;
         }
     }
 }
@@ -442,11 +391,7 @@ fn supervise(shared: &Arc<Shared>, config: ServerConfig, mut launcher: Launcher,
         }
         let restart_in = backoff.delay(attempt);
         shared.set_state(ServerState::Restarting { attempt });
-        let _ = events.try_send(Event::Crashed {
-            reason,
-            attempt,
-            restart_in,
-        });
+        let _ = events.try_send(Event::Crashed { reason, attempt, restart_in });
         shared.sleep(restart_in);
         if !shared.stopping() {
             shared.set_state(ServerState::Starting);
@@ -465,12 +410,7 @@ fn run_once(
     events: &smol::channel::Sender<Event>,
 ) -> Result<(), String> {
     let connection = launcher().map_err(|err| format!("could not start {}: {err}", config.program.display()))?;
-    let Connection {
-        reader,
-        writer,
-        child,
-        stderr,
-    } = connection;
+    let Connection { reader, writer, child, stderr } = connection;
     let client = Client::new(config.name.clone(), reader, writer, events.clone());
     {
         let mut slot = shared.lock();
@@ -586,10 +526,9 @@ mod tests {
                 let method = message["method"].as_str().unwrap_or_default().to_owned();
                 log.lock().unwrap().push(method.clone());
                 match method.as_str() {
-                    "initialize" => peer.respond(
-                        &message,
-                        json!({ "capabilities": {}, "serverInfo": { "name": "fake", "version": "1.2.3" } }),
-                    ),
+                    "initialize" => {
+                        peer.respond(&message, json!({ "capabilities": {}, "serverInfo": { "name": "fake", "version": "1.2.3" } }))
+                    }
                     "initialized" if crash => {
                         peer.close();
                         return;
@@ -612,12 +551,7 @@ mod tests {
             let n = count.fetch_add(1, Ordering::SeqCst);
             let ((reader, writer), peer) = pipes();
             serve(peer, n < crashes, log.clone());
-            Ok(Connection {
-                reader: Box::new(reader),
-                writer: Box::new(writer),
-                child: None,
-                stderr: None,
-            })
+            Ok(Connection { reader: Box::new(reader), writer: Box::new(writer), child: None, stderr: None })
         });
         (launcher, launches)
     }
@@ -642,9 +576,7 @@ mod tests {
     }
 
     fn next(events: &smol::channel::Receiver<Event>) -> Event {
-        smol::block_on(with_timeout(events.recv(), WAIT))
-            .expect("no event in time")
-            .expect("the event channel closed")
+        smol::block_on(with_timeout(events.recv(), WAIT)).expect("no event in time").expect("the event channel closed")
     }
 
     #[test]
@@ -669,9 +601,7 @@ mod tests {
         assert_eq!(info.name, "fake");
         assert_eq!(info.version.as_deref(), Some("1.2.3"));
         match next(&events) {
-            Event::Crashed {
-                attempt, restart_in, ..
-            } => {
+            Event::Crashed { attempt, restart_in, .. } => {
                 assert_eq!(attempt, 1);
                 assert_eq!(restart_in, Duration::from_millis(5));
             }
@@ -689,10 +619,7 @@ mod tests {
         assert_eq!(server.state(), ServerState::Stopped);
         assert!(server.client().is_none());
         let log = log.lock().unwrap();
-        assert_eq!(
-            *log,
-            ["initialize", "initialized", "initialize", "initialized", "shutdown", "exit"]
-        );
+        assert_eq!(*log, ["initialize", "initialized", "initialize", "initialized", "shutdown", "exit"]);
     }
 
     #[test]
@@ -738,10 +665,7 @@ mod tests {
         // Any program that exits at once stands in for a crashing server.
         let shell = dove_os::spawn::shell_line_parts("echo broken 1>&2");
         assert!(shell.env.is_empty(), "the server's command takes no variables");
-        let mut config = config(Backoff {
-            max_restarts: 0,
-            ..quick()
-        });
+        let mut config = config(Backoff { max_restarts: 0, ..quick() });
         config.program = shell.program;
         config.args = shell.args;
         let (server, events) = LanguageServer::start(config).unwrap();

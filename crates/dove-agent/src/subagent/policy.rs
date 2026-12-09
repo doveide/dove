@@ -40,17 +40,14 @@ pub const UNTRACKED_MAX: usize = 5_000;
 const BRIEF_PATHS: usize = 40;
 
 /// A prompt asking for a review or an audit (not a "preview").
-static ASKS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:review(?:s|ed|er|ers|ing)?|audit(?:s|ed|ing)?|second opinion)\b").expect("valid regex")
-});
+static ASKS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:review(?:s|ed|er|ers|ing)?|audit(?:s|ed|ing)?|second opinion)\b").expect("valid regex"));
 /// An agent's name that says it reviews, probes or audits
 /// (`SpecReviewer`, `ApiProber`, `Audit2`).
-static REVIEWS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)review|prob(?:e|er|ing)|audit|verif").expect("valid regex"));
+static REVIEWS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)review|prob(?:e|er|ing)|audit|verif").expect("valid regex"));
 /// A path to security-sensitive code.
 static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)auth|crypt|secur|permission|passw|secret|credential|login|payment|billing|sanitiz")
-        .expect("valid regex")
+    Regex::new(r"(?i)auth|crypt|secur|permission|passw|secret|credential|login|payment|billing|sanitiz").expect("valid regex")
 });
 
 /// Whether `text`, a prompt, asks for a review.
@@ -61,8 +58,7 @@ pub(crate) fn asks_for_review(text: &str) -> bool {
 /// Whether `spec` starts (or revives) an agent that reviews: the
 /// `reviewer`, or one whose name says it reviews, probes or audits.
 fn is_review(spec: &TaskSpec) -> bool {
-    spec.agent.as_deref() == Some("reviewer")
-        || [&spec.name, &spec.resume].into_iter().flatten().any(|name| REVIEWS.is_match(name))
+    spec.agent.as_deref() == Some("reviewer") || [&spec.name, &spec.resume].into_iter().flatten().any(|name| REVIEWS.is_match(name))
 }
 
 /// What changed in the project between two [`Snapshot`]s: the run's own
@@ -196,9 +192,11 @@ impl Base {
         match serde_json::from_str::<Json>(text) {
             Ok(Json::Object(base)) if base.contains_key("untracked") => {
                 base["untracked"].as_u64().map(|untracked| Self::TooManyUntracked(untracked as usize))
-            },
+            }
             Ok(snapshot @ Json::Object(_)) => serde_json::from_value(snapshot).ok().map(Self::Tree),
-            _ => Some(text.trim()).filter(|tree| !tree.is_empty()).map(|tree| Self::Tree(Snapshot { tree: tree.to_owned(), big: BTreeMap::new() })),
+            _ => Some(text.trim())
+                .filter(|tree| !tree.is_empty())
+                .map(|tree| Self::Tree(Snapshot { tree: tree.to_owned(), big: BTreeMap::new() })),
         }
     }
 }
@@ -535,7 +533,10 @@ mod tests {
     /// big files were) is a snapshot without them.
     #[test]
     fn a_base_is_kept_as_text_and_read_back() {
-        let snapshot = Snapshot { tree: "4b825dc642cb6eb9a060e54bf8d69288fbee4904".into(), big: BTreeMap::from([("data.bin".into(), (2_000_000, 7))]) };
+        let snapshot = Snapshot {
+            tree: "4b825dc642cb6eb9a060e54bf8d69288fbee4904".into(),
+            big: BTreeMap::from([("data.bin".into(), (2_000_000, 7))]),
+        };
         for base in [Base::Tree(snapshot), Base::TooManyUntracked(6000)] {
             assert_eq!(Base::from_text(&base.to_text()), Some(base));
         }
@@ -561,9 +562,15 @@ mod tests {
         assert!(not_handed_work("reviewer").contains("the run ended before the lead finished"));
         assert!(not_handed_work("worker").starts_with("The lead did the work itself"));
         // The chat says it only of a change the lead made below the bar.
-        assert_eq!(unreviewed_notice(&Measure::Change(small)).as_deref(), Some("Not reviewed: 2 files, 40 lines is below the team's review bar."));
+        assert_eq!(
+            unreviewed_notice(&Measure::Change(small)).as_deref(),
+            Some("Not reviewed: 2 files, 40 lines is below the team's review bar.")
+        );
         assert_eq!(unreviewed_notice(&Measure::Change(Change::default())), None);
         assert_eq!(unreviewed_notice(&Measure::Unmeasured), None);
-        assert_eq!(review_notice(&large), "The lead changed 9 files, 551 lines without a review: Default team's reviewer checks it, and the lead gets its findings.");
+        assert_eq!(
+            review_notice(&large),
+            "The lead changed 9 files, 551 lines without a review: Default team's reviewer checks it, and the lead gets its findings."
+        );
     }
 }

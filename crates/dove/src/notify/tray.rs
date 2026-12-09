@@ -18,10 +18,10 @@ use gpui_kit::*;
 
 use super::ids;
 use crate::{
+    kit::Control as _,
     settings::store,
     tasks::{self, Column},
     theme::tokens,
-    kit::Control as _,
 };
 
 /// What the tray asks for.
@@ -30,7 +30,11 @@ pub enum TrayCommand {
     Open,
     /// Right click on Windows: the card, at the cursor (screen pixels,
     /// `scale` pixels per point).
-    Menu { x: i32, y: i32, scale: f32 },
+    Menu {
+        x: i32,
+        y: i32,
+        scale: f32,
+    },
     PauseAgents,
     PauseNotifications,
     Quit,
@@ -340,15 +344,8 @@ impl Render for TrayMenu {
             .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Dove"))
             .child(div().flex_1())
             .child(div().text_size(px(11.)).text_color(t.text_muted).child("window closed"));
-        let status = div()
-            .flex()
-            .flex_col()
-            .gap(px(5.))
-            .py(px(10.))
-            .px(px(14.))
-            .border_b_1()
-            .border_color(rule)
-            .children(self.lines.iter().enumerate().map(|(ix, line)| {
+        let status = div().flex().flex_col().gap(px(5.)).py(px(10.)).px(px(14.)).border_b_1().border_color(rule).children(
+            self.lines.iter().enumerate().map(|(ix, line)| {
                 // The first line says what works (green), the second what
                 // needs you (yellow, its words too).
                 let (dot, ink) = if ix == 0 { (t.green, t.text) } else { (t.yellow, t.yellow) };
@@ -359,7 +356,8 @@ impl Render for TrayMenu {
                     .h(px(15.))
                     .child(div().flex_none().size(px(7.)).rounded_full().bg(dot))
                     .child(div().text_size(px(12.)).text_color(ink).child(line.clone()))
-            }));
+            }),
+        );
         let item = |id: &'static str, icon: IconName, icon_size: f32, height: f32, label: &'static str, command: TrayCommand| {
             div()
                 .id(id)
@@ -399,7 +397,14 @@ impl Render for TrayMenu {
                     .child(status)
                     .child(item("tray-open", IconName::ExternalLink, 13., 31., "Open Dove", TrayCommand::Open))
                     .child(item("tray-pause-agents", IconName::Pause, 14., 31., "Pause all agents", TrayCommand::PauseAgents))
-                    .child(item("tray-pause-notifications", IconName::Bell, 16., 32., "Pause notifications", TrayCommand::PauseNotifications))
+                    .child(item(
+                        "tray-pause-notifications",
+                        IconName::Bell,
+                        16.,
+                        32.,
+                        "Pause notifications",
+                        TrayCommand::PauseNotifications,
+                    ))
                     .child(item("tray-quit", IconName::X, 16., 32., "Quit Dove", TrayCommand::Quit)),
             )
     }

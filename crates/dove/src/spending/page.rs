@@ -92,27 +92,35 @@ fn ensure_read(cx: &mut App) {
 }
 
 /// A small segmented control (Days | Weeks, Models | Flows | Projects).
-fn segment(id: &'static str, labels: &[&'static str], selected: usize, t: &Tokens, pick: impl Fn(usize, &mut App) + Clone + 'static) -> Div {
-    div().flex().flex_none().items_center().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)).children(labels.iter().enumerate().map(|(ix, label)| {
-        let on = ix == selected;
-        let pick = pick.clone();
-        div()
-            .id((id, ix))
-            .control(accesskit::Role::Tab, *label, t)
-            .aria_selected(on)
-            .py(px(3.))
-            .px(px(10.))
-            .rounded(px(5.))
-            .text_size(px(12.))
-            .line_height(px(15.))
-            .when(on, |this| this.bg(t.veil(0x24)).font_weight(FontWeight::MEDIUM).text_color(t.text))
-            .when(!on, |this| this.text_color(t.text_secondary).cursor_pointer().hover(|this| this.bg(t.veil(0x0a))))
-            .on_click(move |_, _, cx| {
-                pick(ix, cx);
-                cx.refresh_windows();
-            })
-            .child(*label)
-    }))
+fn segment(
+    id: &'static str,
+    labels: &[&'static str],
+    selected: usize,
+    t: &Tokens,
+    pick: impl Fn(usize, &mut App) + Clone + 'static,
+) -> Div {
+    div().flex().flex_none().items_center().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)).children(labels.iter().enumerate().map(
+        |(ix, label)| {
+            let on = ix == selected;
+            let pick = pick.clone();
+            div()
+                .id((id, ix))
+                .control(accesskit::Role::Tab, *label, t)
+                .aria_selected(on)
+                .py(px(3.))
+                .px(px(10.))
+                .rounded(px(5.))
+                .text_size(px(12.))
+                .line_height(px(15.))
+                .when(on, |this| this.bg(t.veil(0x24)).font_weight(FontWeight::MEDIUM).text_color(t.text))
+                .when(!on, |this| this.text_color(t.text_secondary).cursor_pointer().hover(|this| this.bg(t.veil(0x0a))))
+                .on_click(move |_, _, cx| {
+                    pick(ix, cx);
+                    cx.refresh_windows();
+                })
+                .child(*label)
+        },
+    ))
 }
 
 fn stat_card(label: impl Into<SharedString>, amount: f64, below: impl IntoElement, t: &Tokens) -> Div {
@@ -145,7 +153,13 @@ pub fn summary(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
     let limit = super::daily_limit(cx);
     let warn = f64::from(store::get::<i32>(ids::WARN, None)) / 100.;
     let share = limit.map_or(0., |limit| (spent / limit).min(1.));
-    let fill = if share >= 1. { t.red } else if share >= warn { t.yellow } else { t.blue };
+    let fill = if share >= 1. {
+        t.red
+    } else if share >= warn {
+        t.yellow
+    } else {
+        t.blue
+    };
     let previous = today.with_day(1).and_then(|first| first.pred_opt()).unwrap_or(today);
     let small = |text: String| div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(text);
     div()
@@ -153,34 +167,32 @@ pub fn summary(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
         .items_center()
         .gap(px(12.))
         .w_full()
-        .child(
-            stat_card(
-                "Today",
-                spent,
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .w_full()
-                    .when(limit.is_some(), |this| {
-                        this.child(
-                            div()
-                                .w_full()
-                                .h(px(4.))
-                                .rounded(px(2.))
-                                .bg(t.veil(0x1a))
-                                .overflow_hidden()
-                                .child(div().h_full().w(relative(share as f32)).rounded(px(2.)).bg(fill)),
-                        )
-                    })
-                    .child(small(match limit {
-                        Some(limit) => format!("of your {} limit", super::usd_short(limit)),
-                        None => "No daily limit".into(),
-                    }))
-                    .children(unpriced_note("spend-today-unpriced", cx, &t)),
-                &t,
-            ),
-        )
+        .child(stat_card(
+            "Today",
+            spent,
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .w_full()
+                .when(limit.is_some(), |this| {
+                    this.child(
+                        div()
+                            .w_full()
+                            .h(px(4.))
+                            .rounded(px(2.))
+                            .bg(t.veil(0x1a))
+                            .overflow_hidden()
+                            .child(div().h_full().w(relative(share as f32)).rounded(px(2.)).bg(fill)),
+                    )
+                })
+                .child(small(match limit {
+                    Some(limit) => format!("of your {} limit", super::usd_short(limit)),
+                    None => "No daily limit".into(),
+                }))
+                .children(unpriced_note("spend-today-unpriced", cx, &t)),
+            &t,
+        ))
         .child(stat_card(
             "This week",
             week,
@@ -222,7 +234,13 @@ pub fn chart(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
     let columns = bars.iter().enumerate().map(|(ix, (_, cost))| {
         let height = ((cost * scale) as f32).clamp(if *cost > 0. { 4. } else { 0. }, CHART_HEIGHT);
         let hit = bar_limit.is_some_and(|limit| *cost >= limit);
-        let colour = if ix == last { t.blue } else if hit { t.yellow } else { t.veil(0x38) };
+        let colour = if ix == last {
+            t.blue
+        } else if hit {
+            t.yellow
+        } else {
+            t.veil(0x38)
+        };
         div().flex().flex_1().h_full().items_end().justify_center().child(div().w(px(14.)).h(px(height)).rounded(px(3.)).bg(colour))
     });
     let label = |date: NaiveDate| date.format("%b %-d").to_string();
@@ -244,7 +262,9 @@ pub fn chart(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
                     .gap(px(3.))
                     .children((0..104).map(|_| div().flex_none().w(px(3.)).h_full().bg(with_alpha(t.yellow, 0xb3)))),
             )
-            .child(div().absolute().right(px(28.)).bottom(px(4.)).text_size(px(10.5)).line_height(px(13.)).text_color(t.yellow).child(words))
+            .child(
+                div().absolute().right(px(28.)).bottom(px(4.)).text_size(px(10.5)).line_height(px(13.)).text_color(t.yellow).child(words),
+            )
     });
     let picked = usize::from(weeks);
     div()
@@ -264,7 +284,11 @@ pub fn chart(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(if weeks { "Last 12 weeks" } else { "Last 30 days" }))
+                .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(if weeks {
+                    "Last 12 weeks"
+                } else {
+                    "Last 30 days"
+                }))
                 .child(div().flex_1())
                 .when(bar_limit.is_some(), |this| {
                     this.child(
@@ -328,7 +352,15 @@ pub fn breakdown(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
     let hues = [t.purple, t.blue, t.teal, t.orange, t.pink, t.indigo];
     let names = crate::ai::ui::provider_names();
     let rows: Vec<AnyElement> = if lines.is_empty() {
-        vec![div().px(px(14.)).py(px(11.)).text_size(px(12.5)).text_color(t.text_muted).child("Nothing spent this month yet.").into_any_element()]
+        vec![
+            div()
+                .px(px(14.))
+                .py(px(11.))
+                .text_size(px(12.5))
+                .text_color(t.text_muted)
+                .child("Nothing spent this month yet.")
+                .into_any_element(),
+        ]
     } else {
         lines.iter().enumerate().map(|(ix, line)| line_row(line, ix, by, highest, hues[ix % hues.len()], &names, &t, cx)).collect()
     };
@@ -348,7 +380,13 @@ pub fn breakdown(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
                 .items_center()
                 .gap(px(8.))
                 .px(px(4.))
-                .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_secondary).child("Where it went this month"))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_secondary)
+                        .child("Where it went this month"),
+                )
                 .child(div().flex_1())
                 .child(segment("spend-by", &["Models", "Flows", "Projects"], picked, &t, |ix, cx| {
                     ui(cx).by = Some([By::Models, By::Flows, By::Projects][ix]);
@@ -374,7 +412,9 @@ fn line_row(line: &Line, ix: usize, by: By, highest: f64, hue: Hsla, names: &[(S
             (Icon::new(IconName::Bot).size(px(14.)).text_color(t.blue).into_any_element(), line.name.clone(), None)
         }
         By::Flows => (Icon::new(IconName::GitFork).size(px(14.)).text_color(t.orange).into_any_element(), line.name.clone(), None),
-        By::Projects => (Icon::new(IconName::Folder).size(px(14.)).text_color(t.text_secondary).into_any_element(), line.name.clone(), None),
+        By::Projects => {
+            (Icon::new(IconName::Folder).size(px(14.)).text_color(t.text_secondary).into_any_element(), line.name.clone(), None)
+        }
     };
     let fill = if line.free { t.green } else { hue };
     let share = if line.free { 0.02 } else { (line.cost / highest).clamp(0.02, 1.) as f32 };
@@ -401,12 +441,16 @@ fn line_row(line: &Line, ix: usize, by: By, highest: f64, hue: Hsla, names: &[(S
                 .w(px(200.))
                 .overflow_hidden()
                 .child(div().truncate().text_size(px(12.5)).text_color(t.text).child(name))
-                .when_some(provider_name, |this, provider| this.child(div().flex_none().text_size(px(11.)).text_color(t.text_muted).child(provider)))
+                .when_some(provider_name, |this, provider| {
+                    this.child(div().flex_none().text_size(px(11.)).text_color(t.text_muted).child(provider))
+                })
                 // The model's price is what's unknown: said on its own row.
                 .when(line.unknown && by == By::Models, |this| this.child(kit_tag("price unknown", t))),
         )
         .map(|this| match by {
-            By::Models => this.child(div().flex_none().w(px(90.)).text_size(px(11.5)).text_color(t.text_muted).child(tokens_text(line.tokens))),
+            By::Models => {
+                this.child(div().flex_none().w(px(90.)).text_size(px(11.5)).text_color(t.text_muted).child(tokens_text(line.tokens)))
+            }
             _ => this
                 .child(div().flex_none().w(px(70.)).text_size(px(11.5)).text_color(t.text_muted).child(count))
                 .child(div().flex_none().w(px(80.)).text_size(px(11.5)).text_color(t.text_muted).children(each)),
@@ -492,27 +536,26 @@ fn money_stepper(row: &RowCx, unit: &'static str, cx: &mut App) -> AnyElement {
         .bg(t.veil(0x0a))
         .border_1()
         .border_color(t.veil(0x1a))
-        .child(button("minus", IconName::Minus, 16.).control(accesskit::Role::Button, format!("Lower the {}", limit_name(unit)), &t).on_click(bump(false)))
         .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .h(px(26.))
-                .px(px(8.))
-                .border_l_1()
-                .border_r_1()
-                .border_color(t.veil(0x14))
-                .map(|this| {
-                    if value > 0. {
-                        this.child(div().text_size(px(12.5)).text_color(t.text).child(super::usd_short(value)))
-                            .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(unit))
-                    } else {
-                        this.child(div().text_size(px(12.5)).text_color(t.text_muted).child("No limit"))
-                    }
-                }),
+            button("minus", IconName::Minus, 16.)
+                .control(accesskit::Role::Button, format!("Lower the {}", limit_name(unit)), &t)
+                .on_click(bump(false)),
         )
-        .child(button("plus", IconName::Plus, 15.).control(accesskit::Role::Button, format!("Raise the {}", limit_name(unit)), &t).on_click(bump(true)))
+        .child(div().flex().items_center().gap(px(4.)).h(px(26.)).px(px(8.)).border_l_1().border_r_1().border_color(t.veil(0x14)).map(
+            |this| {
+                if value > 0. {
+                    this.child(div().text_size(px(12.5)).text_color(t.text).child(super::usd_short(value)))
+                        .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(unit))
+                } else {
+                    this.child(div().text_size(px(12.5)).text_color(t.text_muted).child("No limit"))
+                }
+            },
+        ))
+        .child(
+            button("plus", IconName::Plus, 15.)
+                .control(accesskit::Role::Button, format!("Raise the {}", limit_name(unit)), &t)
+                .on_click(bump(true)),
+        )
         .into_any_element()
 }
 
@@ -607,30 +650,25 @@ fn price_card(provider: &str, model: &str, price: Option<Price>, window: &mut Wi
     };
     let input = field("in", price.map(|price| price.input), window, cx);
     let output = field("out", price.map(|price| price.output), window, cx);
-    let free = window.use_keyed_state(SharedString::from(format!("price-free-{key}")), cx, move |_, _| price.is_some_and(|price| price.free));
+    let free =
+        window.use_keyed_state(SharedString::from(format!("price-free-{key}")), cx, move |_, _| price.is_some_and(|price| price.free));
     let is_free = *free.read(cx);
     let error = window.use_keyed_state(SharedString::from(format!("price-error-{key}")), cx, |_, _| None::<SharedString>);
     let shown_error = error.read(cx).clone();
     let labelled = |label: &'static str, state: &Entity<InputState>| {
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .gap(px(4.))
-            .child(div().text_size(px(11.)).text_color(t.text_muted).child(label))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .h(px(28.))
-                    .px(px(8.))
-                    .rounded(px(6.))
-                    .bg(t.input_bg)
-                    .border_1()
-                    .border_color(t.veil(0x1a))
-                    .when(is_free, |this| this.opacity(0.4))
-                    .child(Input::new(state).appearance(false).px_0().py_0().text_size(px(12.5))),
-            )
+        div().flex().flex_col().flex_1().gap(px(4.)).child(div().text_size(px(11.)).text_color(t.text_muted).child(label)).child(
+            div()
+                .flex()
+                .items_center()
+                .h(px(28.))
+                .px(px(8.))
+                .rounded(px(6.))
+                .bg(t.input_bg)
+                .border_1()
+                .border_color(t.veil(0x1a))
+                .when(is_free, |this| this.opacity(0.4))
+                .child(Input::new(state).appearance(false).px_0().py_0().text_size(px(12.5))),
+        )
     };
     let save_key = key.clone();
     let (save_in, save_out, save_free, save_error) = (input.clone(), output.clone(), free.clone(), error.clone());
@@ -675,17 +713,22 @@ fn price_card(provider: &str, model: &str, price: Option<Price>, window: &mut Wi
                         .items_center()
                         .gap(px(7.))
                         .cursor_pointer()
-                        .on_click(move |_, _, cx| free.update(cx, |free, cx| {
-                            *free = !*free;
-                            cx.notify();
-                        }))
+                        .on_click(move |_, _, cx| {
+                            free.update(cx, |free, cx| {
+                                *free = !*free;
+                                cx.notify();
+                            })
+                        })
                         .child(kit::checkbox(is_free, t))
                         .child(div().text_size(px(11.5)).text_color(t.text_secondary).child("It's free: it runs on my own machine")),
                 )
                 .child(div().flex_1())
                 .when(price.is_some(), |this| {
                     let key = key.clone();
-                    this.child(Btn::new(SharedString::from(format!("price-clear-{key}")), "Remove").on_click(move |_, _, cx| super::set_price(&key, None, cx)))
+                    this.child(
+                        Btn::new(SharedString::from(format!("price-clear-{key}")), "Remove")
+                            .on_click(move |_, _, cx| super::set_price(&key, None, cx)),
+                    )
                 })
                 .child(Btn::new(SharedString::from(format!("price-save-{save_key}")), "Save").primary().on_click(move |_, _, cx| {
                     let free = *save_free.read(cx);
@@ -736,15 +779,9 @@ pub fn privacy(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
         .border_1()
         .border_color(t.veil(0x12))
         .child(Icon::new(IconName::Lock).size(px(15.)).text_color(t.text_muted))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(px(12.))
-                .line_height(px(17.))
-                .text_color(t.text_muted)
-                .child("Dove has no account, so nobody else sees this. Your provider's bill is the final word; this is an estimate from their prices."),
-        )
+        .child(div().flex_1().min_w_0().text_size(px(12.)).line_height(px(17.)).text_color(t.text_muted).child(
+            "Dove has no account, so nobody else sees this. Your provider's bill is the final word; this is an estimate from their prices.",
+        ))
         .into_any_element()
 }
 

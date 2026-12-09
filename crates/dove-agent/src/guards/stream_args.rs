@@ -125,17 +125,17 @@ impl ArgStream {
                 '[' => self.stack.push(Frame::Array),
                 '}' | ']' => {
                     self.stack.pop();
-                },
+                }
                 ',' => {
                     if let Some(Frame::Object { expecting_key, .. }) = self.stack.last_mut() {
                         *expecting_key = true;
                     }
-                },
+                }
                 ':' => {
                     if let Some(Frame::Object { expecting_key, .. }) = self.stack.last_mut() {
                         *expecting_key = false;
                     }
-                },
+                }
                 '"' => {
                     self.in_string = true;
                     self.is_key = matches!(self.stack.last(), Some(Frame::Object { expecting_key: true, .. }));
@@ -147,8 +147,8 @@ impl ArgStream {
                         self.line = Line::Start;
                         self.after_old_header = false;
                     }
-                },
-                _ => {},
+                }
+                _ => {}
             }
             return;
         }
@@ -163,10 +163,10 @@ impl ArgStream {
                 (None, 0xD800..=0xDBFF) => {
                     self.high = Some(unit);
                     return;
-                },
+                }
                 (Some(high), 0xDC00..=0xDFFF) => {
                     char::from_u32(0x10000 + ((u32::from(high) - 0xD800) << 10) + (u32::from(unit) - 0xDC00)).unwrap_or('\u{FFFD}')
-                },
+                }
                 (_, unit) => char::from_u32(u32::from(unit)).unwrap_or('\u{FFFD}'),
             }
         } else if self.escape {
@@ -180,7 +180,7 @@ impl ArgStream {
                 'u' => {
                     self.unicode = Some(String::new());
                     return;
-                },
+                }
                 other => other,
             }
         } else if ch == '\\' {
@@ -221,7 +221,7 @@ impl ArgStream {
             (Shape::Write, "content") | (Shape::Edit, "new" | "text" | "new_string") | (Shape::Bash, "command") => text.push(ch),
             (Shape::Edit, "diff" | "input") => self.patch_char(ch, text, out),
             (Shape::Other, _) => text.push(ch),
-            _ => {},
+            _ => {}
         }
     }
 
@@ -233,26 +233,26 @@ impl ArgStream {
                     '+' if after_old_header => {
                         self.header.clear();
                         Line::MaybeDiffHeader
-                    },
+                    }
                     '+' => Line::Plus,
                     '[' => {
                         self.header.clear();
                         Line::Header
-                    },
+                    }
                     '\n' => Line::Start,
                     _ => {
                         self.old_header = ch == '-';
                         self.skipped = 1;
                         Line::Skip
-                    },
+                    }
                 };
-            },
+            }
             Line::Plus => {
                 text.push(ch);
                 if ch == '\n' {
                     self.line = Line::Start;
                 }
-            },
+            }
             Line::MaybeDiffHeader => {
                 self.header.push(ch);
                 if self.header == "++ " {
@@ -262,7 +262,7 @@ impl ArgStream {
                     text.push_str(&self.header);
                     self.line = if ch == '\n' { Line::Start } else { Line::Plus };
                 }
-            },
+            }
             Line::Header | Line::DiffHeader => {
                 if ch == '\n' {
                     self.end_header(text, out);
@@ -270,7 +270,7 @@ impl ArgStream {
                 } else {
                     self.header.push(ch);
                 }
-            },
+            }
             Line::Skip => {
                 if ch == '\n' {
                     self.after_old_header = self.old_header && self.skipped >= 4;
@@ -279,7 +279,7 @@ impl ArgStream {
                     self.old_header &= ch == if self.skipped < 3 { '-' } else { ' ' };
                     self.skipped += 1;
                 }
-            },
+            }
         }
     }
 
@@ -303,22 +303,22 @@ impl ArgStream {
             (Shape::Write | Shape::Edit, "path") if !self.path.trim().is_empty() && self.stack.len() > 1 => {
                 flush(text, out);
                 out.push(ArgEvent::Section(PathBuf::from(self.path.trim())));
-            },
+            }
             (Shape::Write | Shape::Edit, "path") if !self.path.trim().is_empty() => {
                 flush(text, out);
                 out.push(ArgEvent::Path(PathBuf::from(self.path.trim())));
-            },
+            }
             (Shape::Edit, "diff" | "input") => {
                 match self.line {
                     Line::Header | Line::DiffHeader => self.end_header(text, out),
                     Line::MaybeDiffHeader => text.push_str(&self.header),
-                    _ => {},
+                    _ => {}
                 }
                 self.line = Line::Start;
                 self.after_old_header = false;
-            },
+            }
             (Shape::Other, _) => text.push('\n'),
-            _ => {},
+            _ => {}
         }
     }
 }

@@ -32,11 +32,7 @@ pub(crate) fn flow() -> OAuthFlow {
         client_secret: None,
         authorize_url: AUTHORIZE_URL.to_owned(),
         scopes: SCOPES.iter().map(|scope| (*scope).to_owned()).collect(),
-        authorize_params: &[
-            ("id_token_add_organizations", "true"),
-            ("codex_cli_simplified_flow", "true"),
-            ("originator", ORIGINATOR),
-        ],
+        authorize_params: &[("id_token_add_organizations", "true"), ("codex_cli_simplified_flow", "true"), ("originator", ORIGINATOR)],
         token_url: TOKEN_URL.to_owned(),
         resource_params: Vec::new(),
         timeout: Duration::from_secs(15),

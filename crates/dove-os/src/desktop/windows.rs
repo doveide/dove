@@ -19,13 +19,12 @@ use ::windows::{
             Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
             Gdi::{
                 BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap, CreateCompatibleDC,
-                DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, GetObjectW,
-                HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, ROP_CODE, ReleaseDC, SRCCOPY, SelectObject,
+                DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, GetObjectW, HBITMAP, HDC,
+                HGDIOBJ, HMONITOR, MONITORINFO, ROP_CODE, ReleaseDC, SRCCOPY, SelectObject,
             },
         },
         Security::{
-            GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
-            TokenIntegrityLevel,
+            GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
         },
         Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
         System::{
@@ -47,19 +46,18 @@ use ::windows::{
                 INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, IsWindowEnabled, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
                 KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOD_NOREPEAT, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
                 MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-                MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT,
-                RegisterHotKey, SendInput, UnregisterHotKey, VIRTUAL_KEY, VK_ESCAPE, VkKeyScanW,
+                MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, RegisterHotKey,
+                SendInput, UnregisterHotKey, VIRTUAL_KEY, VK_ESCAPE, VkKeyScanW,
             },
             WindowsAndMessaging::{
                 DC_HASDEFID, DM_GETDEFID, EnumChildWindows, EnumWindows, GA_ROOT, GCLP_HICON, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
-                GetAncestor, GetClassLongPtrW, GetClassNameW, GetCursorPos, GetDlgCtrlID, GetForegroundWindow, GetIconInfo,
-                GetMessageW, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
-                GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL2, ICONINFO, IsHungAppWindow, IsIconic, IsWindow,
-                IsWindowVisible, MSG, PM_NOREMOVE, PW_RENDERFULLCONTENT, PeekMessageW, PostThreadMessageW, SM_CXVIRTUALSCREEN,
-                SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SMTO_BLOCK,
-                SW_RESTORE, SendMessageTimeoutW, SetCursorPos, SetForegroundWindow, ShowWindow, SwitchToThisWindow, WM_APP,
-                WM_GETICON, WM_GETTEXT, WM_HOTKEY, WM_NULL, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-                WindowFromPoint,
+                GetAncestor, GetClassLongPtrW, GetClassNameW, GetCursorPos, GetDlgCtrlID, GetForegroundWindow, GetIconInfo, GetMessageW,
+                GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HICON, ICON_BIG,
+                ICON_SMALL2, ICONINFO, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, MSG, PM_NOREMOVE, PW_RENDERFULLCONTENT,
+                PeekMessageW, PostThreadMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN,
+                SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_RESTORE, SendMessageTimeoutW, SetCursorPos, SetForegroundWindow,
+                ShowWindow, SwitchToThisWindow, WM_APP, WM_GETICON, WM_GETTEXT, WM_HOTKEY, WM_NULL, WS_CAPTION, WS_EX_TOOLWINDOW,
+                WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WindowFromPoint,
             },
         },
     },
@@ -67,8 +65,8 @@ use ::windows::{
 };
 
 use super::{
-    Control, Controls, Image, Key, Monitor, MouseButton, Node, Part, Patience, Rect, TopWindow, VK_CONTROL, VK_MENU, VK_RETURN,
-    VK_SHIFT, VK_TAB, Window, WindowId, part,
+    Control, Controls, Image, Key, Monitor, MouseButton, Node, Part, Patience, Rect, TopWindow, VK_CONTROL, VK_MENU, VK_RETURN, VK_SHIFT,
+    VK_TAB, Window, WindowId, part,
 };
 use crate::{Error, Result};
 
@@ -236,8 +234,7 @@ pub(super) fn icon(id: WindowId) -> Option<Image> {
         GetIconInfo(HICON(icon as *mut _), &raw mut info).ok()?;
         let (color, mask) = (info.hbmColor, info.hbmMask);
         let mut size = BITMAP::default();
-        let measured = !color.is_invalid()
-            && GetObjectW(HGDIOBJ(color.0), size_of::<BITMAP>() as i32, Some((&raw mut size).cast())) != 0;
+        let measured = !color.is_invalid() && GetObjectW(HGDIOBJ(color.0), size_of::<BITMAP>() as i32, Some((&raw mut size).cast())) != 0;
         let (w, ht) = (size.bmWidth, size.bmHeight);
         let screen = GetDC(None);
         let pixels = if measured && w > 0 && ht > 0 && w <= ICON_MAX && ht <= ICON_MAX {
@@ -346,7 +343,7 @@ fn belongs(at: HWND, window: &Window) -> bool {
                     return true;
                 }
                 owner = next;
-            },
+            }
             _ => break,
         }
     }
@@ -498,8 +495,11 @@ fn print(h: HWND, outer: Rect, area: Rect) -> Option<Image> {
         cropped.extend_from_slice(&pixels[start..start + w * 4]);
     }
     // A composed surface PrintWindow couldn't render is black.
-    (w > 0 && h > 0 && !cropped.as_chunks::<4>().0.iter().all(|p| p[..3] == [0, 0, 0]))
-        .then_some(Image { width: w as u32, height: h as u32, rgba: cropped })
+    (w > 0 && h > 0 && !cropped.as_chunks::<4>().0.iter().all(|p| p[..3] == [0, 0, 0])).then_some(Image {
+        width: w as u32,
+        height: h as u32,
+        rgba: cropped,
+    })
 }
 
 pub(super) fn capture_screen(area: Rect) -> Result<Image> {
@@ -676,18 +676,18 @@ pub(super) fn type_text(text: &str) -> Result<()> {
             '\n' | '\r' => {
                 inputs.push(key_input(VK_RETURN, 0, vk_flags(VK_RETURN, false)));
                 inputs.push(key_input(VK_RETURN, 0, vk_flags(VK_RETURN, true)));
-            },
+            }
             '\t' => {
                 inputs.push(key_input(VK_TAB, 0, vk_flags(VK_TAB, false)));
                 inputs.push(key_input(VK_TAB, 0, vk_flags(VK_TAB, true)));
-            },
+            }
             c => {
                 let mut buffer = [0u16; 2];
                 for unit in c.encode_utf16(&mut buffer) {
                     inputs.push(key_input(0, *unit, KEYEVENTF_UNICODE));
                     inputs.push(key_input(0, *unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
                 }
-            },
+            }
         }
     }
     send(&inputs)
@@ -784,10 +784,47 @@ fn uia_error(what: &str) -> impl Fn(::windows::core::Error) -> Error + '_ {
 /// UI Automation control type ids (50000…) by name.
 fn role_name(control_type: i32) -> &'static str {
     const ROLES: [&str; 41] = [
-        "Button", "Calendar", "CheckBox", "ComboBox", "Edit", "Hyperlink", "Image", "ListItem", "List", "Menu", "MenuBar",
-        "MenuItem", "ProgressBar", "RadioButton", "ScrollBar", "Slider", "Spinner", "StatusBar", "Tab", "TabItem", "Text",
-        "ToolBar", "ToolTip", "Tree", "TreeItem", "Custom", "Group", "Thumb", "DataGrid", "DataItem", "Document",
-        "SplitButton", "Window", "Pane", "Header", "HeaderItem", "Table", "TitleBar", "Separator", "SemanticZoom", "AppBar",
+        "Button",
+        "Calendar",
+        "CheckBox",
+        "ComboBox",
+        "Edit",
+        "Hyperlink",
+        "Image",
+        "ListItem",
+        "List",
+        "Menu",
+        "MenuBar",
+        "MenuItem",
+        "ProgressBar",
+        "RadioButton",
+        "ScrollBar",
+        "Slider",
+        "Spinner",
+        "StatusBar",
+        "Tab",
+        "TabItem",
+        "Text",
+        "ToolBar",
+        "ToolTip",
+        "Tree",
+        "TreeItem",
+        "Custom",
+        "Group",
+        "Thumb",
+        "DataGrid",
+        "DataItem",
+        "Document",
+        "SplitButton",
+        "Window",
+        "Pane",
+        "Header",
+        "HeaderItem",
+        "Table",
+        "TitleBar",
+        "Separator",
+        "SemanticZoom",
+        "AppBar",
     ];
     usize::try_from(control_type - 50000).ok().and_then(|ix| ROLES.get(ix)).copied().unwrap_or("Element")
 }
@@ -975,9 +1012,7 @@ impl Element {
         let bounds = unsafe { self.0.CurrentBoundingRectangle() }.map(rect).ok().filter(|bounds| !bounds.is_empty())?;
         let center = bounds.center();
         let at_center = unsafe {
-            automation
-                .ElementFromPoint(POINT { x: center.0, y: center.1 })
-                .and_then(|hit| automation.CompareElements(&hit, &self.0))
+            automation.ElementFromPoint(POINT { x: center.0, y: center.1 }).and_then(|hit| automation.CompareElements(&hit, &self.0))
         }
         .is_ok_and(|same| same.as_bool());
         let mut point = POINT::default();
@@ -1272,8 +1307,7 @@ fn start_hotkey_thread() -> Option<u32> {
                     let register = msg.wParam.0 != 0;
                     if register != registered {
                         if register {
-                            registered =
-                                unsafe { RegisterHotKey(None, HOTKEY_ID, MOD_NOREPEAT, u32::from(VK_ESCAPE.0)) }.is_ok();
+                            registered = unsafe { RegisterHotKey(None, HOTKEY_ID, MOD_NOREPEAT, u32::from(VK_ESCAPE.0)) }.is_ok();
                             if !registered {
                                 log::warn!("Esc can't stop input driving: another app holds Esc as a hotkey");
                             }
@@ -1286,8 +1320,8 @@ fn start_hotkey_thread() -> Option<u32> {
                         let ack = unsafe { Box::from_raw(msg.lParam.0 as *mut mpsc::Sender<()>) };
                         let _ = ack.send(());
                     }
-                },
-                _ => {},
+                }
+                _ => {}
             }
         }
     });

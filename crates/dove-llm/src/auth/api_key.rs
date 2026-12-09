@@ -158,22 +158,9 @@ fn trusts(validate: &Validation, err: &ValidationError) -> bool {
 }
 
 /// Run one probe. `Ok(Some(n))` when it listed `n` models.
-pub(crate) fn run_validation(
-    validate: &Validation,
-    label: &str,
-    key: &str,
-    env: Env<'_>,
-) -> Result<Option<usize>, ValidationError> {
+pub(crate) fn run_validation(validate: &Validation, label: &str, key: &str, env: Env<'_>) -> Result<Option<usize>, ValidationError> {
     match validate {
-        Validation::ChatCompletions {
-            label: own,
-            base_url,
-            model,
-            tolerate_model_denied,
-            max_tokens_field,
-            max_tokens,
-            ..
-        } => {
+        Validation::ChatCompletions { label: own, base_url, model, tolerate_model_denied, max_tokens_field, max_tokens, .. } => {
             let label = own.as_deref().unwrap_or(label);
             let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
             let field = max_tokens_field.as_deref().unwrap_or("max_tokens");
@@ -194,10 +181,7 @@ pub(crate) fn run_validation(
             let label = own.as_deref().unwrap_or(label);
             let base = base_url.trim().trim_end_matches('/');
             let base = base.strip_suffix("/v1").unwrap_or(base);
-            let headers = [
-                ("x-api-key".to_owned(), key.to_owned()),
-                ("anthropic-version".to_owned(), ANTHROPIC_VERSION.to_owned()),
-            ];
+            let headers = [("x-api-key".to_owned(), key.to_owned()), ("anthropic-version".to_owned(), ANTHROPIC_VERSION.to_owned())];
             let body = json!({ "model": model, "messages": [{ "role": "user", "content": "ping" }], "max_tokens": 1 });
             send(label, "POST", &format!("{base}/v1/messages"), &headers, Some(&body)).map(|_| None).map_err(|(err, _)| err)
         }
@@ -254,11 +238,8 @@ fn send(
     headers: &[(String, String)],
     body: Option<&Json>,
 ) -> Result<Json, (ValidationError, Option<Json>)> {
-    let agent: ureq::Agent =
-        ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(CHECK_TIMEOUT)).build().into();
-    let unreachable = |err: ureq::Error| {
-        (ValidationError { status: None, message: format!("can't reach {}: {err}", host_of(url)) }, None)
-    };
+    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(CHECK_TIMEOUT)).build().into();
+    let unreachable = |err: ureq::Error| (ValidationError { status: None, message: format!("can't reach {}: {err}", host_of(url)) }, None);
     let mut response = match (method, body) {
         ("POST", Some(body)) => {
             let mut request = agent.post(url).header("Accept", "application/json");
@@ -562,9 +543,6 @@ mod tests {
             key_headers("https://generativelanguage.googleapis.com/v1beta/models", "k"),
             vec![("x-goog-api-key".to_owned(), "k".to_owned())]
         );
-        assert_eq!(key_headers("https://api.groq.com/openai/v1/models", "k"), vec![(
-            "Authorization".to_owned(),
-            "Bearer k".to_owned()
-        )]);
+        assert_eq!(key_headers("https://api.groq.com/openai/v1/models", "k"), vec![("Authorization".to_owned(), "Bearer k".to_owned())]);
     }
 }

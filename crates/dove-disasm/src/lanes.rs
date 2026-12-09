@@ -38,9 +38,7 @@ pub fn assign(arrows: &[Arrow], max_lanes: usize) -> Vec<usize> {
     let max_lanes = max_lanes.max(1);
     for ix in order {
         let (low, high) = arrows[ix].span();
-        let free = lanes
-            .iter()
-            .position(|taken| taken.iter().all(|&(a, b)| high < a || b < low));
+        let free = lanes.iter().position(|taken| taken.iter().all(|&(a, b)| high < a || b < low));
         let lane = match free {
             Some(lane) => lane,
             None => {

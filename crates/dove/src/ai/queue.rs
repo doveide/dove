@@ -263,12 +263,29 @@ pub fn resume_or_wait(session: &Entity<AgentSession>, cx: &mut App) {
         session.update(cx, |session, cx| session.resume_once_reopened(cx));
         return;
     }
-    push(Queued { session: session.downgrade(), prompt: RESUME_PROMPT.into(), attachments: Vec::new(), resume: true, kept: None, parked: false }, cx);
+    push(
+        Queued {
+            session: session.downgrade(),
+            prompt: RESUME_PROMPT.into(),
+            attachments: Vec::new(),
+            resume: true,
+            kept: None,
+            parked: false,
+        },
+        cx,
+    );
 }
 
 /// Hold `session` with `prompt` at the end of the wait; `parked`, until
 /// you start it.
-fn hold(session: &Entity<AgentSession>, prompt: String, attachments: Vec<Attachment>, project: Option<PathBuf>, parked: bool, cx: &mut App) {
+fn hold(
+    session: &Entity<AgentSession>,
+    prompt: String,
+    attachments: Vec<Attachment>,
+    project: Option<PathBuf>,
+    parked: bool,
+    cx: &mut App,
+) {
     let kept = kept_of(session, &prompt, &attachments, project, cx);
     push(Queued { session: session.downgrade(), prompt, attachments, resume: false, kept, parked }, cx);
 }
@@ -337,7 +354,10 @@ fn drain(cx: &mut App) -> bool {
 /// in its place, and starts as soon as there is one.
 pub fn start_now(session: &Entity<AgentSession>, cx: &mut App) {
     let id = session.entity_id();
-    let Some(queued) = cx.default_global::<Waiting>().list.iter_mut().find(|queued| queued.session.entity_id() == id && queued.parked) else { return };
+    let Some(queued) = cx.default_global::<Waiting>().list.iter_mut().find(|queued| queued.session.entity_id() == id && queued.parked)
+    else {
+        return;
+    };
     queued.parked = false;
     poll(cx);
     cx.refresh_windows();
@@ -493,7 +513,13 @@ fn reason(limit: usize, working: usize) -> String {
 /// waiting for you to start them: they need you).
 pub fn waiting_count(cx: &App, keep: impl Fn(&AgentSession) -> bool) -> usize {
     let Some(waiting) = cx.try_global::<Waiting>() else { return 0 };
-    waiting.list.iter().filter(|queued| !queued.parked).filter_map(|queued| queued.session.upgrade()).filter(|session| keep(session.read(cx))).count()
+    waiting
+        .list
+        .iter()
+        .filter(|queued| !queued.parked)
+        .filter_map(|queued| queued.session.upgrade())
+        .filter(|session| keep(session.read(cx)))
+        .count()
 }
 
 #[cfg(test)]
@@ -514,7 +540,14 @@ mod tests {
         let cx = gpui_test::TestAppContext::single();
         cx.update(|cx| {
             let session = cx.new(|_| crate::agents::tests::session());
-            let queued = Queued { session: session.downgrade(), prompt: "fix the gutter".into(), attachments: Vec::new(), resume: false, kept: None, parked: false };
+            let queued = Queued {
+                session: session.downgrade(),
+                prompt: "fix the gutter".into(),
+                attachments: Vec::new(),
+                resume: false,
+                kept: None,
+                parked: false,
+            };
             cx.default_global::<Waiting>().list.push(queued);
             assert_eq!(waiting_prompt(&session, cx).as_deref(), Some("fix the gutter"));
             session.update(cx, |session, cx| session.cancel(cx));
@@ -531,7 +564,14 @@ mod tests {
             crate::agents::tests::install_store(cx);
             let (held_one, other) = (cx.new(|_| crate::agents::tests::session()), cx.new(|_| crate::agents::tests::session()));
             assert_eq!(held(&held_one, cx), None, "a task that started waits for nothing");
-            let queued = Queued { session: held_one.downgrade(), prompt: "fix the gutter\nin the diff".into(), attachments: Vec::new(), resume: false, kept: None, parked: false };
+            let queued = Queued {
+                session: held_one.downgrade(),
+                prompt: "fix the gutter\nin the diff".into(),
+                attachments: Vec::new(),
+                resume: false,
+                kept: None,
+                parked: false,
+            };
             cx.default_global::<Waiting>().list.push(queued);
             let shown = held(&held_one, cx).expect("it waits");
             assert_eq!(shown.prompt, "fix the gutter\nin the diff");
@@ -584,10 +624,16 @@ mod tests {
             attachments: vec!["/shots/gutter.png".into()],
             always_allow: true,
             model: Some("anthropic/claude-sonnet".into()),
-            ..kept("/p/markov", "/data/task-trees/markov-1/task-markov", "Build a Markov text generator", Some(KeptFlow::Saved { id: "team".into() }))
+            ..kept(
+                "/p/markov",
+                "/data/task-trees/markov-1/task-markov",
+                "Build a Markov text generator",
+                Some(KeptFlow::Saved { id: "team".into() }),
+            )
         };
         let second = kept("/p/todo", "/p/todo", "Add a REST API", None);
-        let third = kept("/p/plot", "/p/plot", "Plot in ASCII", Some(KeptFlow::File { path: "/p/plot/.dove/flows/review.dove-flow".into() }));
+        let third =
+            kept("/p/plot", "/p/plot", "Plot in ASCII", Some(KeptFlow::File { path: "/p/plot/.dove/flows/review.dove-flow".into() }));
         let tasks = vec![first.clone(), second, third];
         write(&path, &tasks).unwrap();
         assert_eq!(read(&path), tasks, "every choice and the order come back");

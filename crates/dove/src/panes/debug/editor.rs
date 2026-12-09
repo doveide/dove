@@ -9,8 +9,8 @@ use std::{cell::RefCell, path::Path, rc::Rc};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{
-    DebugLaneClick, DebugLaneTooltip, DebugMark, DebugMarkCollection, DebugMarkKind, EditorState, InlineValue,
-    InlineValueCollection, LineBackground, LineGap, RopeExt as _,
+    DebugLaneClick, DebugLaneTooltip, DebugMark, DebugMarkCollection, DebugMarkKind, EditorState, InlineValue, InlineValueCollection,
+    LineBackground, LineGap, RopeExt as _,
 };
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::*;
@@ -81,9 +81,8 @@ impl EditorDebug {
         let overlay: Overlay = Rc::new(RefCell::new(None));
         let click_path = path.to_path_buf();
         let click_overlay = overlay.clone();
-        let handler: Rc<dyn Fn(&DebugLaneClick, &mut Window, &mut App)> = Rc::new(move |click, window, cx| {
-            on_lane_click(&click_path, click, &click_overlay, &host, window, cx)
-        });
+        let handler: Rc<dyn Fn(&DebugLaneClick, &mut Window, &mut App)> =
+            Rc::new(move |click, window, cx| on_lane_click(&click_path, click, &click_overlay, &host, window, cx));
         let (marks, values, current_line) = editor.update(cx, |editor, cx| {
             editor.set_debug_lane_click(Some(handler));
             // The ghost dot and "Add a breakpoint  F9" under the pointer
@@ -183,11 +182,7 @@ impl EditorDebug {
                 && let Some(message) = store.live().and_then(|live| live.panic())
             {
                 let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-                panic = Some(PanicCard {
-                    below: *line as usize,
-                    message,
-                    place: format!("{name}:{line}").into(),
-                });
+                panic = Some(PanicCard { below: *line as usize, message, place: format!("{name}:{line}").into() });
             }
         }
         self.marks.set(drawn, cx);
@@ -201,9 +196,8 @@ impl EditorDebug {
         if let Some((line, variables)) = frame_values.filter(|(line, _)| *line > 0) {
             let stop = (line as usize - 1).min(lines - 1);
             let first = stop.saturating_sub(INLINE_WINDOW);
-            let text: Vec<String> = (first..=stop)
-                .map(|row| rope.slice_line(row).to_string().trim_end_matches(['\n', '\r']).to_owned())
-                .collect();
+            let text: Vec<String> =
+                (first..=stop).map(|row| rope.slice_line(row).to_string().trim_end_matches(['\n', '\r']).to_owned()).collect();
             let borrowed: Vec<&str> = text.iter().map(String::as_str).collect();
             let language = language_for(path);
             for (row, parts) in inline::inline_values(&borrowed, stop - first, &variables, language) {
@@ -221,13 +215,8 @@ impl EditorDebug {
             return;
         }
         let rope = editor.read(cx).text().clone();
-        let moved: Vec<u32> = self
-            .marks
-            .get(cx)
-            .iter()
-            .take(self.lines.len())
-            .map(|mark| rope.offset_to_point(mark.range().start).row as u32 + 1)
-            .collect();
+        let moved: Vec<u32> =
+            self.marks.get(cx).iter().take(self.lines.len()).map(|mark| rope.offset_to_point(mark.range().start).row as u32 + 1).collect();
         if moved.len() == self.lines.len() && moved != self.lines {
             self.lines = moved.clone();
             let path = path.to_path_buf();
@@ -269,7 +258,16 @@ impl EditorDebug {
     /// conditional breakpoint…" and "Add logpoint…". `host` (the file pane)
     /// draws it.
     #[allow(clippy::too_many_arguments, reason = "one breakpoint, where it shows and who draws it")]
-    pub fn edit_breakpoint(&self, path: &Path, line: u32, field: BreakpointField, position: Point<Pixels>, host: AnyWeakEntity, window: &mut Window, cx: &mut App) {
+    pub fn edit_breakpoint(
+        &self,
+        path: &Path,
+        line: u32,
+        field: BreakpointField,
+        position: Point<Pixels>,
+        host: AnyWeakEntity,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         open_condition(path, line, field, position, &self.overlay, &host, window, cx);
     }
 
@@ -277,7 +275,15 @@ impl EditorDebug {
     /// placed by the line as a press on the breakpoint places it (frame
     /// "Run tab · debugger", Right-click a breakpoint); at `position` when
     /// the line isn't laid out. `false` when the line has none.
-    pub fn breakpoint_menu(&self, path: &Path, line: u32, position: Point<Pixels>, host: AnyWeakEntity, window: &mut Window, cx: &mut App) -> bool {
+    pub fn breakpoint_menu(
+        &self,
+        path: &Path,
+        line: u32,
+        position: Point<Pixels>,
+        host: AnyWeakEntity,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
         let enabled = store::store(cx)
             .read(cx)
             .breakpoints()
@@ -359,7 +365,16 @@ impl Placement {
 /// a breakpoint): its condition or log message, disable, remove, and the
 /// same for every breakpoint.
 #[allow(clippy::too_many_arguments, reason = "one breakpoint, where it shows and who draws it")]
-fn open_menu(path: &Path, line: u32, enabled: bool, place: Placement, overlay: &Overlay, host: &AnyWeakEntity, window: &mut Window, cx: &mut App) {
+fn open_menu(
+    path: &Path,
+    line: u32,
+    enabled: bool,
+    place: Placement,
+    overlay: &Overlay,
+    host: &AnyWeakEntity,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let count = store::store(cx).read(cx).breakpoints().len();
     let edit = |field: BreakpointField| {
         let (path, overlay, host) = (path.to_path_buf(), Rc::downgrade(overlay), host.clone());
@@ -373,9 +388,11 @@ fn open_menu(path: &Path, line: u32, enabled: bool, place: Placement, overlay: &
     let items = vec![
         MenuItem::new("Edit condition…").icon(IconName::Funnel).on_select(edit(BreakpointField::Condition)),
         MenuItem::new("Log a message instead").icon(IconName::Terminal).on_select(edit(BreakpointField::LogMessage)),
-        MenuItem::new(if enabled { "Disable" } else { "Enable" }).icon(if enabled { IconName::Minus } else { IconName::Power }).on_select(move |_, cx| {
-            store::store(cx).update(cx, |store, cx| store.set_enabled(&enable_path, line, !enabled, cx));
-        }),
+        MenuItem::new(if enabled { "Disable" } else { "Enable" }).icon(if enabled { IconName::Minus } else { IconName::Power }).on_select(
+            move |_, cx| {
+                store::store(cx).update(cx, |store, cx| store.set_enabled(&enable_path, line, !enabled, cx));
+            },
+        ),
         MenuItem::new("Remove").icon(IconName::X).kbd("F9").on_select(move |_, cx| {
             store::store(cx).update(cx, |store, cx| store.remove_breakpoint(&remove_path, line, cx));
         }),
@@ -416,7 +433,16 @@ fn open_menu(path: &Path, line: u32, enabled: bool, place: Placement, overlay: &
 
 /// The breakpoint editor for `line`'s `field` at `position`, drawn by `host`.
 #[allow(clippy::too_many_arguments, reason = "one breakpoint, where it shows and who draws it")]
-fn open_condition(path: &Path, line: u32, field: BreakpointField, position: Point<Pixels>, overlay: &Overlay, host: &AnyWeakEntity, window: &mut Window, cx: &mut App) {
+fn open_condition(
+    path: &Path,
+    line: u32,
+    field: BreakpointField,
+    position: Point<Pixels>,
+    overlay: &Overlay,
+    host: &AnyWeakEntity,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let path = path.to_path_buf();
     let editor = cx.new(|cx| ConditionEditor::new(path, line, field, position, window, cx));
     // Weak: the cell holds this subscription, and a callback that held the
@@ -514,12 +540,7 @@ fn panic_card(card: &PanicCard, cx: &App) -> AnyElement {
                         .child(card.message.clone()),
                 )
                 .child(
-                    div()
-                        .w_full()
-                        .truncate()
-                        .text_size(px(12.))
-                        .text_color(t.text_secondary)
-                        .child(format!("Panicked at {}", card.place)),
+                    div().w_full().truncate().text_size(px(12.)).text_color(t.text_secondary).child(format!("Panicked at {}", card.place)),
                 ),
         )
         .into_any_element()
@@ -539,8 +560,10 @@ mod tests {
         let cx = gpui_test::TestAppContext::single();
         let window = cx.update(|cx| {
             gpui_kit::init(cx);
-            cx.open_window(WindowOptions::default(), |window, cx| cx.new(|cx| EditorState::new(window, cx).default_value("int total = 0;\n")))
-                .expect("the test platform opens windows")
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                cx.new(|cx| EditorState::new(window, cx).default_value("int total = 0;\n"))
+            })
+            .expect("the test platform opens windows")
         });
         // What the pane holds: the cell its lane handler fills.
         let overlay: Overlay = Rc::new(RefCell::new(None));
@@ -557,10 +580,14 @@ mod tests {
             AnyWindowHandle::from(window)
                 .update(cx, |_, window, cx| on_lane_click(Path::new("src/main.c"), &click, &overlay, &host, window, cx))
                 .expect("the window is open");
-            overlay.borrow().as_ref().and_then(|(floating, _)| match floating {
-                Floating::Editor(editor) => Some(editor.downgrade()),
-                Floating::Menu(_) => None,
-            }).expect("a right click opens the editor")
+            overlay
+                .borrow()
+                .as_ref()
+                .and_then(|(floating, _)| match floating {
+                    Floating::Editor(editor) => Some(editor.downgrade()),
+                    Floating::Menu(_) => None,
+                })
+                .expect("a right click opens the editor")
         });
         cx.run_until_parked();
         assert_eq!(cx.update(entered), [floating::Kind::BreakpointEditor]);

@@ -29,21 +29,13 @@ pub(crate) fn to_esc_bytes(keystroke: &Keystroke, mode: TermMode) -> Option<Vec<
         }
     };
     let tilde_key = |code: u8| -> Vec<u8> {
-        if param > 1 {
-            format!("\x1b[{code};{param}~").into_bytes()
-        } else {
-            format!("\x1b[{code}~").into_bytes()
-        }
+        if param > 1 { format!("\x1b[{code};{param}~").into_bytes() } else { format!("\x1b[{code}~").into_bytes() }
     };
     let function_key = |n: u8| -> Vec<u8> {
         match n {
             1..=4 => {
                 let letter = (b'P' + n - 1) as char;
-                if param > 1 {
-                    format!("\x1b[1;{param}{letter}").into_bytes()
-                } else {
-                    format!("\x1bO{letter}").into_bytes()
-                }
+                if param > 1 { format!("\x1b[1;{param}{letter}").into_bytes() } else { format!("\x1bO{letter}").into_bytes() }
             }
             5 => tilde_key(15),
             6..=10 => tilde_key(n + 11),
@@ -102,11 +94,7 @@ pub(crate) fn to_esc_bytes(keystroke: &Keystroke, mode: TermMode) -> Option<Vec<
         key => {
             if mods.control {
                 let control = control_byte(key)?;
-                if mods.alt {
-                    vec![0x1b, control]
-                } else {
-                    vec![control]
-                }
+                if mods.alt { vec![0x1b, control] } else { vec![control] }
             } else {
                 let text = keystroke.key_char.as_deref().or_else(|| {
                     // Plain single characters arrive without key_char on some layouts.
@@ -164,18 +152,9 @@ mod tests {
 
     #[test]
     fn arrows_follow_cursor_mode() {
-        assert_eq!(
-            to_esc_bytes(&keystroke("up"), TermMode::empty()).unwrap(),
-            b"\x1b[A"
-        );
-        assert_eq!(
-            to_esc_bytes(&keystroke("up"), TermMode::APP_CURSOR).unwrap(),
-            b"\x1bOA"
-        );
-        assert_eq!(
-            to_esc_bytes(&keystroke("ctrl-right"), TermMode::empty()).unwrap(),
-            b"\x1b[1;5C"
-        );
+        assert_eq!(to_esc_bytes(&keystroke("up"), TermMode::empty()).unwrap(), b"\x1b[A");
+        assert_eq!(to_esc_bytes(&keystroke("up"), TermMode::APP_CURSOR).unwrap(), b"\x1bOA");
+        assert_eq!(to_esc_bytes(&keystroke("ctrl-right"), TermMode::empty()).unwrap(), b"\x1b[1;5C");
     }
 
     #[test]

@@ -60,7 +60,8 @@ impl Pause {
         let reason = lines.next().unwrap_or_default().to_owned();
         let said = lines.next().filter(|line| !line.starts_with("kind=")).unwrap_or_default().to_owned();
         let key_of = reason.strip_suffix(" key not valid").map(str::to_owned);
-        let via = approval.options.iter().find(|option| option.id.starts_with("via:")).map(|option| (option.id.clone(), option.label.clone()));
+        let via =
+            approval.options.iter().find(|option| option.id.starts_with("via:")).map(|option| (option.id.clone(), option.label.clone()));
         Self {
             reason,
             said,
@@ -109,12 +110,18 @@ fn run_of(session: &Entity<AgentSession>, cx: &mut App) -> Option<Arc<runs::RunR
 
 /// The node a flow task is paused at.
 fn paused_node(run: &runs::RunRecord) -> Option<String> {
-    run.marks().into_iter().rev().find_map(|(node, (mark, detail))| (mark == Mark::NeedsYou && detail.as_deref().is_some_and(|d| d.starts_with("Paused"))).then_some(node)).or_else(|| {
-        run.events.iter().rev().find_map(|stamped| match &stamped.ev {
-            runs::Ev::Paused { node, .. } => Some(node.clone()),
-            _ => None,
+    run.marks()
+        .into_iter()
+        .rev()
+        .find_map(|(node, (mark, detail))| {
+            (mark == Mark::NeedsYou && detail.as_deref().is_some_and(|d| d.starts_with("Paused"))).then_some(node)
         })
-    })
+        .or_else(|| {
+            run.events.iter().rev().find_map(|stamped| match &stamped.ev {
+                runs::Ev::Paused { node, .. } => Some(node.clone()),
+                _ => None,
+            })
+        })
 }
 
 /// The card in the task's column.
@@ -131,20 +138,28 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, cx: &mut App) -
     let steps = run.as_ref().map(|run| run.steps()).unwrap_or_default();
     let done: Vec<&runs::Step> = steps.iter().filter(|step| step.mark == Mark::Done && step.kind == runs::StepKind::Agent).collect();
     let spent = run.as_ref().map_or(0., |run| run.cost());
-    let since = run.as_ref().and_then(|run| run.events.iter().rev().find_map(|stamped| matches!(stamped.ev, runs::Ev::Paused { .. }).then_some(run.head.started_at + stamped.t as i64)));
-    let ago = since.map(|since| {
-        crate::pages::changes::gitkit::long_ago((chrono::Utc::now().timestamp_millis() - since) / 1000)
+    let since = run.as_ref().and_then(|run| {
+        run.events
+            .iter()
+            .rev()
+            .find_map(|stamped| matches!(stamped.ev, runs::Ev::Paused { .. }).then_some(run.head.started_at + stamped.t as i64))
     });
+    let ago = since.map(|since| crate::pages::changes::gitkit::long_ago((chrono::Utc::now().timestamp_millis() - since) / 1000));
     let header = match &step {
         Some(step) => format!("Paused at {step}"),
         None => format!("Paused: {}", pause.reason),
     };
     let mut kept: Vec<(IconName, String, Hsla)> = Vec::new();
     for step in &done {
-        let what = run.as_ref().and_then(|run| run.inputs_by(&node.clone().unwrap_or_default(), u64::MAX).into_iter().find(|(_, from)| from.contains(&step.name))).map(|(port, from)| {
-            let lines = from.rsplit(" · ").next().unwrap_or("").to_owned();
-            format!("{}'s {port} is kept ({lines})", step.name)
-        });
+        let what = run
+            .as_ref()
+            .and_then(|run| {
+                run.inputs_by(&node.clone().unwrap_or_default(), u64::MAX).into_iter().find(|(_, from)| from.contains(&step.name))
+            })
+            .map(|(port, from)| {
+                let lines = from.rsplit(" · ").next().unwrap_or("").to_owned();
+                format!("{}'s {port} is kept ({lines})", step.name)
+            });
         kept.push((IconName::Check, what.unwrap_or_else(|| format!("{}'s work is kept", step.name)), t.green));
     }
     if let Some(step) = &step {
@@ -170,7 +185,15 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, cx: &mut App) -
                 .child(div().flex_1())
                 .children(ago.map(|ago| div().text_size(px(11.5)).text_color(t.text_muted).child(ago))),
         )
-        .child(div().w_full().text_size(px(14.)).line_height(px(20.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(pause.title.clone()))
+        .child(
+            div()
+                .w_full()
+                .text_size(px(14.))
+                .line_height(px(20.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text)
+                .child(pause.title.clone()),
+        )
         .when(!pause.said.is_empty(), |this| {
             this.child(
                 div()
@@ -195,25 +218,39 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, cx: &mut App) -
         });
 
     // Ways to keep going.
-    let mut ways = v_flex().w_full().gap(px(7.)).child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.text_secondary).child("Ways to keep going"));
+    let mut ways = v_flex()
+        .w_full()
+        .gap(px(7.))
+        .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.text_secondary).child("Ways to keep going"));
     if let Some((option, label)) = pause.via.clone() {
         let (session, id) = (session.clone(), id.clone());
         ways = ways.child(way(
             label,
             "Same model, already connected. About the same price.".into(),
             true,
-            Btn::new("pause-resume", "Resume").primary().tall().on_click(move |_, _, cx| respond(&session, &id, &option, None, cx)).into_any_element(),
+            Btn::new("pause-resume", "Resume")
+                .primary()
+                .tall()
+                .on_click(move |_, _, cx| respond(&session, &id, &option, None, cx))
+                .into_any_element(),
             &t,
         ));
     }
     if let Some(provider) = &pause.key_of {
-        let others = super::paused_sessions(cx).into_iter().filter(|(_, approval)| Pause::of(approval).key_of.as_deref() == Some(provider)).count();
+        let others =
+            super::paused_sessions(cx).into_iter().filter(|(_, approval)| Pause::of(approval).key_of.as_deref() == Some(provider)).count();
         let line = match others {
             0 | 1 => "It resumes with it by itself.".to_owned(),
             2 => "Both paused tasks resume with it.".to_owned(),
             n => format!("All {n} paused tasks resume with it."),
         };
-        ways = ways.child(way(format!("Update the {provider} key"), line, false, Btn::new("pause-update-key", "Update key").tall().on_click(|_, window, cx| open_keys(window, cx)).into_any_element(), &t));
+        ways = ways.child(way(
+            format!("Update the {provider} key"),
+            line,
+            false,
+            Btn::new("pause-update-key", "Update key").tall().on_click(|_, window, cx| open_keys(window, cx)).into_any_element(),
+            &t,
+        ));
     }
     if pause.can_wait {
         ways = ways.child(way(
@@ -366,10 +403,17 @@ pub fn card_line(session: &Entity<AgentSession>, cx: &App) -> Option<String> {
 
 /// The board card's foot of a paused flow task: "Analyst's work is kept  [Fix]".
 pub fn card_foot(session: &Entity<AgentSession>, cx: &mut App) -> Option<AnyElement> {
-    session.read(cx).approvals().find(|approval| (is_pause(&approval.id) && !super::trouble::waits_by_itself(&approval.id)) || super::trouble::is_budget(&approval.id))?;
+    session.read(cx).approvals().find(|approval| {
+        (is_pause(&approval.id) && !super::trouble::waits_by_itself(&approval.id)) || super::trouble::is_budget(&approval.id)
+    })?;
     let run = run_of(session, cx)?;
     let t = tokens(cx);
-    let done: Vec<String> = run.steps().into_iter().filter(|step| step.mark == Mark::Done && step.kind == runs::StepKind::Agent).map(|step| step.name).collect();
+    let done: Vec<String> = run
+        .steps()
+        .into_iter()
+        .filter(|step| step.mark == Mark::Done && step.kind == runs::StepKind::Agent)
+        .map(|step| step.name)
+        .collect();
     let session = session.clone();
     Some(
         h_flex()
@@ -380,7 +424,12 @@ pub fn card_foot(session: &Entity<AgentSession>, cx: &mut App) -> Option<AnyElem
             .border_color(t.veil(0x12))
             .child(div().text_size(px(11.5)).text_color(t.text_muted).child(kept_line(&done)))
             .child(div().flex_1())
-            .child(Btn::new("card-pause-fix", "Fix").primary().tall().on_click(move |_, window, cx| super::open_task(session.clone(), window, cx)))
+            .child(
+                Btn::new("card-pause-fix", "Fix")
+                    .primary()
+                    .tall()
+                    .on_click(move |_, window, cx| super::open_task(session.clone(), window, cx)),
+            )
             .into_any_element(),
     )
 }
@@ -393,7 +442,8 @@ pub fn banner(cx: &mut App) -> Option<AnyElement> {
         let pause = Pause::of(approval);
         pause.key_of.clone().map(|key| (key, pause.via_provider().map(str::to_owned)))
     })?;
-    let on_key: Vec<(Entity<AgentSession>, Approval)> = paused.into_iter().filter(|(_, approval)| Pause::of(approval).key_of.as_deref() == Some(provider.as_str())).collect();
+    let on_key: Vec<(Entity<AgentSession>, Approval)> =
+        paused.into_iter().filter(|(_, approval)| Pause::of(approval).key_of.as_deref() == Some(provider.as_str())).collect();
     let t = tokens(cx);
     let n = on_key.len();
     let line = match n {
@@ -432,7 +482,13 @@ pub fn banner(cx: &mut App) -> Option<AnyElement> {
                     .border_1()
                     .border_color(with_alpha(t.red, 0x59))
                     .child(Icon::new(IconName::Key).size(px(15.)).text_color(t.red))
-                    .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(format!("Your {provider} key stopped working.")))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text)
+                            .child(format!("Your {provider} key stopped working.")),
+                    )
                     .child(div().text_size(px(12.5)).text_color(t.text_secondary).child(line))
                     .child(div().flex_1())
                     .children(switch)
@@ -456,7 +512,10 @@ mod tests {
             title: "Anthropic says the key is no longer valid.".into(),
             detail: Some(detail.into()),
             tool: None,
-            options: options.iter().map(|(id, label)| ApprovalOption { id: (*id).into(), label: (*label).into(), kind: ApprovalKind::Choice }).collect(),
+            options: options
+                .iter()
+                .map(|(id, label)| ApprovalOption { id: (*id).into(), label: (*label).into(), kind: ApprovalKind::Choice })
+                .collect(),
             request: None,
         }
     }
@@ -465,7 +524,12 @@ mod tests {
     fn a_pause_reads_its_reason_provider_and_ways() {
         let pause = Pause::of(&approval(
             "Anthropic key not valid\n401 · invalid x-api-key",
-            &[("via:openrouter/anthropic/claude-opus-5.5", "Use Opus 5.5 through OpenRouter"), ("key", "Update the Anthropic key"), ("model", "Use another model for Reverser"), ("stop", "Stop")],
+            &[
+                ("via:openrouter/anthropic/claude-opus-5.5", "Use Opus 5.5 through OpenRouter"),
+                ("key", "Update the Anthropic key"),
+                ("model", "Use another model for Reverser"),
+                ("stop", "Stop"),
+            ],
         ));
         assert_eq!(pause.reason, "Anthropic key not valid");
         assert_eq!(pause.said, "401 · invalid x-api-key");

@@ -23,11 +23,8 @@ const WRAP: &[Choice] = &[
     Choice::new(Def::Str("edge"), "At the edge").desc("Long lines continue on the next row, at the editor's right edge."),
 ];
 
-const LINE_NUMBERS: &[Choice] = &[
-    Choice::new(Def::Str("on"), "On"),
-    Choice::new(Def::Str("relative"), "Relative"),
-    Choice::new(Def::Str("off"), "Off"),
-];
+const LINE_NUMBERS: &[Choice] =
+    &[Choice::new(Def::Str("on"), "On"), Choice::new(Def::Str("relative"), "Relative"), Choice::new(Def::Str("off"), "Off")];
 
 const WHITESPACE: &[Choice] = &[
     Choice::new(Def::Str("none"), "Never").desc("Spaces and tabs stay invisible."),
@@ -71,9 +68,16 @@ pub const SETTINGS: &[Setting] = &[
         .words("indentation lines guides"),
     Setting::new("editor.whitespace", Page::Editor, "Showing", "Show spaces and tabs", Def::Str("selection"), Control::Select(WHITESPACE))
         .words("whitespace invisible characters dots"),
-    Setting::new("editor.git_gutter", Page::Editor, "Change markers in the gutter", "Show changes next to line numbers", Def::Bool(true), Control::Toggle)
-        .desc("Added, changed, and deleted lines, and which agent made them.")
-        .words("git gutter diff markers"),
+    Setting::new(
+        "editor.git_gutter",
+        Page::Editor,
+        "Change markers in the gutter",
+        "Show changes next to line numbers",
+        Def::Bool(true),
+        Control::Toggle,
+    )
+    .desc("Added, changed, and deleted lines, and which agent made them.")
+    .words("git gutter diff markers"),
     Setting::new(
         "editor.gutter_delay",
         Page::Editor,
@@ -85,9 +89,16 @@ pub const SETTINGS: &[Setting] = &[
     .desc("How long after you stop typing before markers update.")
     .words("debounce git gutter markers")
     .project(),
-    Setting::new("editor.gutter_on_save", Page::Editor, "Change markers in the gutter", "Only refresh when saving", Def::Bool(false), Control::Toggle)
-        .words("git gutter markers save")
-        .project(),
+    Setting::new(
+        "editor.gutter_on_save",
+        Page::Editor,
+        "Change markers in the gutter",
+        "Only refresh when saving",
+        Def::Bool(false),
+        Control::Toggle,
+    )
+    .words("git gutter markers save")
+    .project(),
     Setting::new("editor.complete_as_you_type", Page::Editor, "Suggestions", "Complete as I type", Def::Bool(true), Control::Toggle)
         .desc("Names from the language server.")
         .words("completion autocomplete intellisense"),
@@ -103,13 +114,27 @@ pub const SETTINGS: &[Setting] = &[
         Control::Number { min: 0., max: 2_000., step: 50., unit: "ms" },
     )
     .words("delay debounce ai suggestion"),
-    Setting::new(crate::lsp::suggest::OFF_IN, Page::Editor, "Suggestions", "AI suggestions off in", Def::Strs(&[]), Control::Chips { add: "Markdown, .env files" })
-        .desc("Languages by name, or files by pattern.")
-        .words("ai suggestions off disable language files"),
+    Setting::new(
+        crate::lsp::suggest::OFF_IN,
+        Page::Editor,
+        "Suggestions",
+        "AI suggestions off in",
+        Def::Strs(&[]),
+        Control::Chips { add: "Markdown, .env files" },
+    )
+    .desc("Languages by name, or files by pattern.")
+    .words("ai suggestions off disable language files"),
     Setting::new("editor.language_servers", Page::Editor, "Languages", "Language servers", Def::Null, Control::Block(controls::languages))
         .words("language server lsp rust-analyzer typescript python install update remove node runtime toolchain"),
-    Setting::new("editor.open_problems_on_failure", Page::Editor, "Languages", "Show problems when a build fails", Def::Bool(true), Control::Toggle)
-        .desc("A failed build, check or test opens the problems at the first error. Focus stays where it was.")
-        .words("build errors problems")
-        .legacy("/open_problems_on_failure"),
+    Setting::new(
+        "editor.open_problems_on_failure",
+        Page::Editor,
+        "Languages",
+        "Show problems when a build fails",
+        Def::Bool(true),
+        Control::Toggle,
+    )
+    .desc("A failed build, check or test opens the problems at the first error. Focus stays where it was.")
+    .words("build errors problems")
+    .legacy("/open_problems_on_failure"),
 ];

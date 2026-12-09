@@ -75,10 +75,9 @@ impl EditorServers {
 fn entry_server(entry: &Entry, key: usize) -> Result<Ready<Server>, String> {
     let name = entry.name();
     match &entry.status {
-        ServerStatus::Missing => Err(format!(
-            "{name} isn't installed (opening a {} file in dove offers to install it).",
-            entry.language.name
-        )),
+        ServerStatus::Missing => {
+            Err(format!("{name} isn't installed (opening a {} file in dove offers to install it).", entry.language.name))
+        }
         ServerStatus::Failed(reason) => Err(format!("{name} failed: {reason}")),
         ServerStatus::Stopped => Err(format!("{name} was stopped.")),
         ServerStatus::Disabled => Err(format!("{name} is switched off in dove's Settings › Toolchains.")),
@@ -86,9 +85,7 @@ fn entry_server(entry: &Entry, key: usize) -> Result<Ready<Server>, String> {
             Some((client, info)) => Ready::Ready(Server { id: key, name: name.to_owned(), client, info }),
             None => Ready::Starting(format!("{name} is starting")),
         }),
-        ServerStatus::Detecting | ServerStatus::Starting | ServerStatus::Restarting => {
-            Ok(Ready::Starting(format!("{name} is starting")))
-        }
+        ServerStatus::Detecting | ServerStatus::Starting | ServerStatus::Restarting => Ok(Ready::Starting(format!("{name} is starting"))),
     }
 }
 
@@ -102,8 +99,7 @@ type Wrote = (usize, String, bool, FileReport, bool);
 /// starts.
 fn running_for(store: &LspStore, path: &Path, root: &Path) -> Option<(usize, Server)> {
     let language = registry().language_for_path(path)?;
-    let keys: Vec<usize> =
-        (0..store.entries.len()).filter(|&key| std::ptr::eq(store.entries[key].language, language)).collect();
+    let keys: Vec<usize> = (0..store.entries.len()).filter(|&key| std::ptr::eq(store.entries[key].language, language)).collect();
     let key = keys[root_for(keys.iter().map(|&key| store.entries[key].root.as_path()), root, path)?];
     match entry_server(&store.entries[key], key) {
         Ok(Ready::Ready(server)) => Some((key, server)),

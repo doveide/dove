@@ -38,9 +38,14 @@ pub enum McpScope {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum McpTransport {
-    Stdio { command: String, args: Vec<String> },
+    Stdio {
+        command: String,
+        args: Vec<String>,
+    },
     /// Streamable HTTP or SSE.
-    Http { url: String },
+    Http {
+        url: String,
+    },
 }
 
 /// Every MCP server configured for `project` and for the user, grouped by
@@ -51,10 +56,7 @@ pub fn scan(project: &Path) -> Vec<McpServer> {
         return Vec::new();
     };
     let var_dir = |name: &str| env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let roots = Roots {
-        codex_home: var_dir("CODEX_HOME").unwrap_or_else(|| home.join(".codex")),
-        home,
-    };
+    let roots = Roots { codex_home: var_dir("CODEX_HOME").unwrap_or_else(|| home.join(".codex")), home };
     scan_in(&roots, project)
 }
 
@@ -84,9 +86,8 @@ fn scan_in(roots: &Roots, project: &Path) -> Vec<McpServer> {
     json_servers(&project.join(".mcp.json"), "mcpServers", "Claude Code", McpScope::Project, &mut out);
 
     codex_toml(&roots.codex_home.join("config.toml"), &mut out);
-    let global = |path: &Path, key: &str, source: &'static str, out: &mut Vec<McpServer>| {
-        json_servers(path, key, source, McpScope::Global, out)
-    };
+    let global =
+        |path: &Path, key: &str, source: &'static str, out: &mut Vec<McpServer>| json_servers(path, key, source, McpScope::Global, out);
     global(&home.join(".gemini").join("settings.json"), "mcpServers", "Gemini CLI", &mut out);
     let opencode = home.join(".config").join("opencode");
     global(&opencode.join("opencode.json"), "mcp", "opencode", &mut out);
@@ -107,13 +108,7 @@ fn servers_map(map: Option<&Value>, source: &'static str, config: &Path, scope: 
     let Some(map) = map.and_then(Value::as_object) else { return };
     for (name, server) in map {
         if let Some(transport) = server.as_object().and_then(json_transport) {
-            out.push(McpServer {
-                name: name.as_str().into(),
-                source,
-                config: config.to_path_buf(),
-                scope,
-                transport,
-            });
+            out.push(McpServer { name: name.as_str().into(), source, config: config.to_path_buf(), scope, transport });
         }
     }
 }
@@ -125,16 +120,11 @@ fn servers_map(map: Option<&Value>, source: &'static str, config: &Path, scope: 
 ///
 /// `enabled: false` or `disabled: true` drops it.
 fn json_transport(server: &Map<String, Value>) -> Option<McpTransport> {
-    if server.get("enabled").and_then(Value::as_bool) == Some(false)
-        || server.get("disabled").and_then(Value::as_bool) == Some(true)
-    {
+    if server.get("enabled").and_then(Value::as_bool) == Some(false) || server.get("disabled").and_then(Value::as_bool) == Some(true) {
         return None;
     }
     let strings = |value: Option<&Value>| -> Vec<String> {
-        value
-            .and_then(Value::as_array)
-            .map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect())
-            .unwrap_or_default()
+        value.and_then(Value::as_array).map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default()
     };
     match server.get("command") {
         Some(Value::String(command)) if !command.is_empty() => {
@@ -184,13 +174,7 @@ fn codex_toml(path: &Path, out: &mut Vec<McpServer>) {
         } else {
             continue;
         };
-        out.push(McpServer {
-            name: name.as_str().into(),
-            source: "Codex",
-            config: path.to_path_buf(),
-            scope: McpScope::Global,
-            transport,
-        });
+        out.push(McpServer { name: name.as_str().into(), source: "Codex", config: path.to_path_buf(), scope: McpScope::Global, transport });
     }
 }
 
@@ -324,11 +308,8 @@ mod tests {
     }
 
     fn found(servers: &[McpServer], source: &str) -> Vec<(String, McpTransport)> {
-        let mut found = servers
-            .iter()
-            .filter(|s| s.source == source)
-            .map(|s| (s.name.to_string(), s.transport.clone()))
-            .collect::<Vec<_>>();
+        let mut found =
+            servers.iter().filter(|s| s.source == source).map(|s| (s.name.to_string(), s.transport.clone())).collect::<Vec<_>>();
         // Map order depends on serde_json's `preserve_order` feature.
         found.sort_by(|a, b| a.0.cmp(&b.0));
         found
@@ -375,10 +356,7 @@ mod tests {
                 }}"#
             ),
         );
-        write(
-            &f.project.join(".mcp.json"),
-            r#"{ "mcpServers": { "sentry": { "type": "sse", "url": "https://mcp.sentry.dev/sse" } } }"#,
-        );
+        write(&f.project.join(".mcp.json"), r#"{ "mcpServers": { "sentry": { "type": "sse", "url": "https://mcp.sentry.dev/sse" } } }"#);
         let servers = scan_in(&f.roots, &f.project);
         assert_eq!(
             found(&servers, "Claude Code"),
@@ -423,10 +401,7 @@ enabled = false
         let servers = scan_in(&f.roots, &f.project);
         assert_eq!(
             found(&servers, "Codex"),
-            [
-                ("docs".to_owned(), stdio("npx", &["-y", "docs-mcp"])),
-                ("remote".to_owned(), http("https://example.com/mcp")),
-            ]
+            [("docs".to_owned(), stdio("npx", &["-y", "docs-mcp"])), ("remote".to_owned(), http("https://example.com/mcp")),]
         );
     }
 
@@ -455,10 +430,7 @@ enabled = false
         let servers = scan_in(&f.roots, &f.project);
         assert_eq!(
             found(&servers, "Gemini CLI"),
-            [
-                ("local".to_owned(), stdio("python", &["-m", "srv"])),
-                ("stream".to_owned(), http("https://example.com/mcp")),
-            ]
+            [("local".to_owned(), stdio("python", &["-m", "srv"])), ("stream".to_owned(), http("https://example.com/mcp")),]
         );
         assert_eq!(found(&servers, "Copilot CLI"), [("gh".to_owned(), stdio("gh-mcp", &[]))]);
         assert_eq!(found(&servers, "Cursor"), [("web".to_owned(), http("https://example.com/sse"))]);
@@ -481,10 +453,7 @@ enabled = false
         let servers = scan_in(&f.roots, &f.project);
         assert_eq!(
             found(&servers, "opencode"),
-            [
-                ("local".to_owned(), stdio("bun", &["x", "my-mcp"])),
-                ("remote".to_owned(), http("https://example.com/mcp")),
-            ]
+            [("local".to_owned(), stdio("bun", &["x", "my-mcp"])), ("remote".to_owned(), http("https://example.com/mcp")),]
         );
     }
 

@@ -25,11 +25,7 @@ use std::{
 
 use serde_json::{Map, Value};
 
-use crate::{
-    approval::Policy,
-    roles::update_config,
-    tools::Tier,
-};
+use crate::{approval::Policy, roles::update_config, tools::Tier};
 
 /// A kind of action a call is judged as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -105,13 +101,7 @@ impl Rules {
             allowed_commands: approvals
                 .get("allowedCommands")
                 .and_then(Value::as_array)
-                .map(|list| {
-                    list.iter()
-                        .filter_map(Value::as_str)
-                        .map(normalize)
-                        .filter(|command| !command.is_empty())
-                        .collect()
-                })
+                .map(|list| list.iter().filter_map(Value::as_str).map(normalize).filter(|command| !command.is_empty()).collect())
                 .unwrap_or_default(),
             mcp: mcp_rules(mcp),
             mcp_servers: mcp
@@ -190,9 +180,8 @@ pub fn project_rules(cwd: &Path) -> Arc<ProjectRules> {
     {
         return rules.clone();
     }
-    let root: Option<Value> = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok());
+    let root: Option<Value> =
+        std::fs::read_to_string(&path).ok().and_then(|text| serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok());
     let policy = |id: &str| root.as_ref().and_then(|root| root.get(id)).and_then(Value::as_str).and_then(Policy::parse);
     let rules = Arc::new(ProjectRules {
         commands: root
@@ -234,9 +223,7 @@ impl Rules {
             "edit" | "write" if deletes_a_file(args) => one(Category::Delete, None),
             "edit" | "write" => one(Category::Edit, None),
             "web" => one(Category::Internet, None),
-            "browser" if args.get("url").and_then(Value::as_str).is_some_and(|url| !is_local_url(url)) => {
-                one(Category::Internet, None)
-            },
+            "browser" if args.get("url").and_then(Value::as_str).is_some_and(|url| !is_local_url(url)) => one(Category::Internet, None),
             _ => match tier {
                 Tier::Read => read,
                 Tier::Write => one(Category::Edit, None),
@@ -281,10 +268,7 @@ impl Rules {
 
 /// The refusal a call set to Never gets.
 pub fn refusal(category: Category) -> String {
-    format!(
-        "{} is set to Never in Settings › Agents. Find another way to do this, or ask the user to do it.",
-        category.doing()
-    )
+    format!("{} is set to Never in Settings › Agents. Find another way to do this, or ask the user to do it.", category.doing())
 }
 
 /// Why a push or publish asks whatever else was allowed.
@@ -395,12 +379,12 @@ fn collect_parts(source: &str, depth: usize, out: &mut Vec<Part>) {
         let (mut at, mut end, mut redirects) = (node, node.end_byte(), vec![node]);
         while let Some(parent) = at.parent() {
             match parent.kind() {
-                "pipeline" if at.next_named_sibling().is_none() => {},
+                "pipeline" if at.next_named_sibling().is_none() => {}
                 "redirected_statement" if parent.child_by_field_name("body") == Some(at) => {
                     end = parent.end_byte();
                     let mut cursor = parent.walk();
                     redirects.extend(parent.children_by_field_name("redirect", &mut cursor));
-                },
+                }
                 _ => break,
             }
             at = parent;
@@ -455,13 +439,13 @@ fn words(segment: &str) -> Vec<String> {
             None if c == '\'' || c == '"' => {
                 quote = Some(c);
                 any = true;
-            },
+            }
             None if c.is_whitespace() => {
                 if !current.is_empty() || any {
                     out.push(std::mem::take(&mut current));
                 }
                 any = false;
-            },
+            }
             None => current.push(c),
         }
     }
@@ -536,7 +520,7 @@ fn command_category(words: &[String]) -> Option<Category> {
                     None if fields => Publish,
                     None => Internet,
                 }
-            },
+            }
             _ => Internet,
         },
         "cargo" => match first() {
@@ -546,7 +530,9 @@ fn command_category(words: &[String]) -> Option<Category> {
         },
         "npm" | "pnpm" | "bun" => match first() {
             Some("publish" | "unpublish" | "deprecate" | "dist-tag") => Publish,
-            Some("install" | "i" | "ci" | "add" | "update" | "up" | "upgrade" | "exec" | "dlx" | "x" | "create" | "init" | "login") => Internet,
+            Some("install" | "i" | "ci" | "add" | "update" | "up" | "upgrade" | "exec" | "dlx" | "x" | "create" | "init" | "login") => {
+                Internet
+            }
             None if name != "npm" => Internet,
             _ => Run,
         },
@@ -615,12 +601,10 @@ fn command_category(words: &[String]) -> Option<Category> {
             Some("install" | "require" | "update" | "create-project") => Internet,
             _ => Run,
         },
-        "brew" | "apt" | "apt-get" | "dnf" | "yum" | "pacman" | "winget" | "choco" | "scoop" | "conda" | "mamba" => {
-            match first() {
-                Some("install" | "upgrade" | "update" | "add" | "search" | "-s" | "-sy" | "-syu") => Internet,
-                _ if name == "pacman" && args.iter().any(|arg| arg.starts_with("-s")) => Internet,
-                _ => Run,
-            }
+        "brew" | "apt" | "apt-get" | "dnf" | "yum" | "pacman" | "winget" | "choco" | "scoop" | "conda" | "mamba" => match first() {
+            Some("install" | "upgrade" | "update" | "add" | "search" | "-s" | "-sy" | "-syu") => Internet,
+            _ if name == "pacman" && args.iter().any(|arg| arg.starts_with("-s")) => Internet,
+            _ => Run,
         },
         "rustup" => match first() {
             Some("update" | "install" | "toolchain" | "component" | "target" | "self") => Internet,
@@ -631,8 +615,8 @@ fn command_category(words: &[String]) -> Option<Category> {
             Some("publish") => Publish,
             _ => Run,
         },
-        "curl" | "wget" | "invoke-webrequest" | "iwr" | "invoke-restmethod" | "irm" | "start-bitstransfer" | "http" | "https"
-        | "ssh" | "sftp" | "ftp" | "telnet" | "nc" | "ncat" | "aria2c" => Internet,
+        "curl" | "wget" | "invoke-webrequest" | "iwr" | "invoke-restmethod" | "irm" | "start-bitstransfer" | "http" | "https" | "ssh"
+        | "sftp" | "ftp" | "telnet" | "nc" | "ncat" | "aria2c" => Internet,
         "scp" | "rsync" => {
             let remote = |arg: &String| {
                 !arg.starts_with('-')
@@ -643,7 +627,7 @@ fn command_category(words: &[String]) -> Option<Category> {
                 Some(target) if remote(target) => Publish,
                 _ => Internet,
             }
-        },
+        }
         _ => Run,
     };
     Some(category)
@@ -654,10 +638,9 @@ fn command_category(words: &[String]) -> Option<Category> {
 fn deletes_a_file(args: &Value) -> bool {
     match args {
         Value::Object(object) => {
-            (object.get("kind").and_then(Value::as_str) == Some("file")
-                && object.get("op").and_then(Value::as_str) == Some("delete"))
+            (object.get("kind").and_then(Value::as_str) == Some("file") && object.get("op").and_then(Value::as_str) == Some("delete"))
                 || object.values().any(deletes_a_file)
-        },
+        }
         Value::Array(items) => items.iter().any(deletes_a_file),
         _ => false,
     }
@@ -672,7 +655,11 @@ fn is_local_url(url: &str) -> bool {
     let rest = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
-    let host = if host.starts_with('[') { host.split(']').next().unwrap_or(host).trim_start_matches('[') } else { host.split(':').next().unwrap_or(host) };
+    let host = if host.starts_with('[') {
+        host.split(']').next().unwrap_or(host).trim_start_matches('[')
+    } else {
+        host.split(':').next().unwrap_or(host)
+    };
     matches!(host, "localhost" | "::1" | "0.0.0.0") || host.starts_with("127.") || host.ends_with(".localhost")
 }
 
@@ -709,10 +696,10 @@ pub fn save_policy(agent_dir: &Path, key: &str, policy: Option<Policy>) -> anyho
         match policy {
             Some(policy) => {
                 approvals.insert(key.to_owned(), policy.name().into());
-            },
+            }
             None => {
                 approvals.remove(key);
-            },
+            }
         }
     })
 }
@@ -738,10 +725,10 @@ pub fn save_mcp_policy(agent_dir: &Path, server: Option<&str>, read: bool, polic
         match policy {
             Some(policy) => {
                 target.insert(key.to_owned(), policy.name().into());
-            },
+            }
             None => {
                 target.remove(key);
-            },
+            }
         }
     })
 }
@@ -827,7 +814,10 @@ mod tests {
         assert_eq!(defaults.judge("edit", &json!({}), Tier::Write, true, &[]).policy, Policy::Prompt, "the old ask mode");
         assert_eq!(judge(&defaults, "web", json!({}), Tier::Read).policy, Policy::Prompt);
         assert_eq!(judge(&defaults, "browser", json!({ "op": "open", "url": "http://localhost:3000" }), Tier::Read).category, None);
-        assert_eq!(judge(&defaults, "browser", json!({ "op": "open", "url": "https://github.com" }), Tier::Read).category, Some(Category::Internet));
+        assert_eq!(
+            judge(&defaults, "browser", json!({ "op": "open", "url": "https://github.com" }), Tier::Read).category,
+            Some(Category::Internet)
+        );
     }
 
     #[test]
@@ -835,7 +825,10 @@ mod tests {
         let rules = rules(json!({ "mcp": { "read": "allow", "change": "ask", "servers": { "postgres_dev": { "change": "deny" } } } }));
         let verdict = |tool: &str, tier| judge(&rules, tool, json!({}), tier);
         assert_eq!(verdict("mcp__github_search_issues", Tier::Read).policy, Policy::Allow);
-        assert_eq!(verdict("mcp__github_create_issue", Tier::Write), Verdict { policy: Policy::Prompt, category: Some(Category::McpChange) });
+        assert_eq!(
+            verdict("mcp__github_create_issue", Tier::Write),
+            Verdict { policy: Policy::Prompt, category: Some(Category::McpChange) }
+        );
         assert_eq!(verdict("mcp__postgres_dev_query", Tier::Write).policy, Policy::Deny, "the server's own rule wins");
         assert_eq!(verdict("mcp__postgres_dev_query", Tier::Read).policy, Policy::Allow);
         assert_eq!(Rules::default().policy(Category::McpChange, None, false), Policy::Prompt);
@@ -861,7 +854,9 @@ mod tests {
     fn a_project_adds_its_own_allowed_commands() {
         let project = crate::session::testing::TempDir::new();
         let rules = rules(json!({ "allowedCommands": ["cargo check"] }));
-        let judged = |line: &str| rules.judge("bash", &json!({ "command": line }), Tier::Exec, false, &project_rules(project.path()).commands).policy;
+        let judged = |line: &str| {
+            rules.judge("bash", &json!({ "command": line }), Tier::Exec, false, &project_rules(project.path()).commands).policy
+        };
         assert_eq!(judged("make lint"), Policy::Prompt);
         project.write(".dove/settings.json", r#"{"agents.allowed_commands": ["make *"]}"#);
         assert_eq!(judged("make lint"), Policy::Allow, "the project's list is read");
@@ -898,7 +893,10 @@ mod tests {
     fn an_mcp_tools_command_argument_follows_its_servers_rules() {
         let rules = rules(json!({ "run": "allow", "allowedCommands": ["ls *"], "mcp": { "servers": { "ssh": { "change": "deny" } } } }));
         let exec = json!({ "command": "ls /srv" });
-        assert_eq!(judge(&rules, "mcp__ssh_exec", exec.clone(), Tier::Write), Verdict { policy: Policy::Deny, category: Some(Category::McpChange) });
+        assert_eq!(
+            judge(&rules, "mcp__ssh_exec", exec.clone(), Tier::Write),
+            Verdict { policy: Policy::Deny, category: Some(Category::McpChange) }
+        );
         assert_eq!(judge(&rules, "bash", exec.clone(), Tier::Exec).policy, Policy::Allow);
         assert_eq!(judge(&rules, "service", exec, Tier::Exec).category, Some(Category::Run));
         assert_eq!(shell_command("mcp__ssh_exec", &json!({ "command": "ls" })), None);

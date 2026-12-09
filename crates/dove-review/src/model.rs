@@ -317,7 +317,8 @@ impl Thread {
     pub fn first_line(&self) -> &str {
         let Some(comment) = self.comments.first() else { return "" };
         let body = comment.body.lines().map(str::trim).find(|line| !line.is_empty());
-        let suggested = || comment.suggestion.as_ref().and_then(|suggestion| suggestion.text.lines().map(str::trim).find(|line| !line.is_empty()));
+        let suggested =
+            || comment.suggestion.as_ref().and_then(|suggestion| suggestion.text.lines().map(str::trim).find(|line| !line.is_empty()));
         body.or_else(suggested).unwrap_or("")
     }
 

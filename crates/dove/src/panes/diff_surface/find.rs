@@ -53,7 +53,9 @@ impl DiffSurface {
     /// text when that is part of one line.
     pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_card(cx);
-        let seed = self.selected_text().filter(|text| !text.is_empty() && !text.contains('\n') && self.selection.is_some_and(|selection| !selection.lines));
+        let seed = self
+            .selected_text()
+            .filter(|text| !text.is_empty() && !text.contains('\n') && self.selection.is_some_and(|selection| !selection.lines));
         if self.find.is_none() {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in this change"));
             let subscription = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| match event {
@@ -61,7 +63,15 @@ impl DiffSurface {
                 InputEvent::PressEnter { shift, .. } => this.find_step(!*shift, cx),
                 _ => {}
             });
-            self.find = Some(Find { input, needle: String::new(), generation: 0, current: None, running: 0, searching: None, _subscription: subscription });
+            self.find = Some(Find {
+                input,
+                needle: String::new(),
+                generation: 0,
+                current: None,
+                running: 0,
+                searching: None,
+                _subscription: subscription,
+            });
         }
         let Some(find) = &self.find else {
             return;
@@ -253,7 +263,10 @@ impl DiffSurface {
                 if index > 0 {
                     Some((place, index - 1))
                 } else {
-                    (1..=files).map(|step| (place + files - step) % files).find(|&place| count(place) > 0).map(|place| (place, count(place) - 1))
+                    (1..=files)
+                        .map(|step| (place + files - step) % files)
+                        .find(|&place| count(place) > 0)
+                        .map(|place| (place, count(place) - 1))
                 }
             }
         };
@@ -307,7 +320,8 @@ impl DiffSurface {
         {
             let line = data.line(found.side, found.line);
             let advance = self.geometry.advance;
-            let (start, end) = (display_columns(&line[..found.range.start]) as f32 * advance, display_columns(&line[..found.range.end]) as f32 * advance);
+            let (start, end) =
+                (display_columns(&line[..found.range.start]) as f32 * advance, display_columns(&line[..found.range.end]) as f32 * advance);
             let room = self.geometry.code_width() - CODE_PAD;
             if start < self.scroll_x || end > self.scroll_x + room {
                 self.scroll_x = (start - MATCH_LEAD).max(0.);

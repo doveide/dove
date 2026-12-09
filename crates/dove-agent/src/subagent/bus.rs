@@ -398,8 +398,13 @@ enum Mark {
 /// nothing of theirs is offered to resume.
 fn create_schema(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(SCHEMA)?;
-    let newer =
-        [("flock_agents", "preamble"), ("flock_agents", "peers"), ("flock_agents", "parent"), ("flock_agents", "spec"), ("flock_tasks", "cut_from")];
+    let newer = [
+        ("flock_agents", "preamble"),
+        ("flock_agents", "peers"),
+        ("flock_agents", "parent"),
+        ("flock_agents", "spec"),
+        ("flock_tasks", "cut_from"),
+    ];
     for (table, column) in newer {
         let present = db.prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"))?.exists([column])?;
         if !present {
@@ -444,9 +449,9 @@ impl Store {
         let mut db = self.db();
         let tx = db.transaction()?;
         let thread: Option<i64> = match message.reply_to {
-            Some(parent) => tx
-                .query_row("SELECT COALESCE(thread_id, id) FROM messages WHERE id = ?1", [parent], |row| row.get(0))
-                .optional()?,
+            Some(parent) => {
+                tx.query_row("SELECT COALESCE(thread_id, id) FROM messages WHERE id = ?1", [parent], |row| row.get(0)).optional()?
+            }
             None => None,
         };
         tx.execute(
@@ -502,13 +507,11 @@ impl Store {
     fn mark(&self, session: &str, agent: &str, ids: &[i64], mark: Mark, at: i64) -> anyhow::Result<()> {
         let sql = match mark {
             Mark::Delivered => "UPDATE message_recipients SET delivered_at = COALESCE(delivered_at, ?4)",
-            Mark::Read => {
-                "UPDATE message_recipients SET delivered_at = COALESCE(delivered_at, ?4), read_at = COALESCE(read_at, ?4)"
-            },
+            Mark::Read => "UPDATE message_recipients SET delivered_at = COALESCE(delivered_at, ?4), read_at = COALESCE(read_at, ?4)",
             Mark::Acked => {
                 "UPDATE message_recipients SET delivered_at = COALESCE(delivered_at, ?4), read_at = COALESCE(read_at, ?4), \
                  acked_at = COALESCE(acked_at, ?4)"
-            },
+            }
         };
         let sql = format!("{sql} WHERE message_id = ?1 AND session_id = ?2 AND agent = ?3");
         let db = self.db();
@@ -585,7 +588,16 @@ impl Store {
 
     /// An agent of the run started (or was revived) under `parent` (`None`:
     /// the lead): `running`.
-    fn agent_started(&self, session: &str, name: &str, agent: &str, role: Option<&str>, task: &str, parent: Option<&str>, at: i64) -> anyhow::Result<()> {
+    fn agent_started(
+        &self,
+        session: &str,
+        name: &str,
+        agent: &str,
+        role: Option<&str>,
+        task: &str,
+        parent: Option<&str>,
+        at: i64,
+    ) -> anyhow::Result<()> {
         self.db().execute(
             "INSERT INTO flock_agents (session_id, name, agent, role, task, status, updated_at, parent) \
              VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, ?7) \
@@ -606,10 +618,8 @@ impl Store {
     /// Keep `text` in `column` (`preamble` or `peers`) of `name`'s row: what
     /// a revival needs to run with the system prompt it had.
     fn agent_prompt_part(&self, session: &str, name: &str, column: &str, text: &str) -> anyhow::Result<()> {
-        self.db().execute(
-            &format!("UPDATE flock_agents SET {column} = ?3 WHERE session_id = ?1 AND name = ?2"),
-            params![session, name, text],
-        )?;
+        self.db()
+            .execute(&format!("UPDATE flock_agents SET {column} = ?3 WHERE session_id = ?1 AND name = ?2"), params![session, name, text])?;
         Ok(())
     }
 
@@ -691,8 +701,7 @@ impl Store {
 
     fn entries(&self, session: &str, agent: &str) -> anyhow::Result<Vec<String>> {
         let db = self.db();
-        let mut statement =
-            db.prepare_cached("SELECT entry FROM flock_entries WHERE session_id = ?1 AND agent = ?2 ORDER BY seq")?;
+        let mut statement = db.prepare_cached("SELECT entry FROM flock_entries WHERE session_id = ?1 AND agent = ?2 ORDER BY seq")?;
         let rows = statement.query_map(params![session, agent], |row| row.get(0))?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
@@ -730,11 +739,8 @@ impl Store {
     fn task_add(&self, session: &str, title: &str, detail: Option<&str>, by: &str, at: i64) -> anyhow::Result<BoardTask> {
         let mut db = self.db();
         let tx = db.transaction()?;
-        let number: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(number), 0) + 1 FROM flock_tasks WHERE session_id = ?1",
-            [session],
-            |row| row.get(0),
-        )?;
+        let number: i64 =
+            tx.query_row("SELECT COALESCE(MAX(number), 0) + 1 FROM flock_tasks WHERE session_id = ?1", [session], |row| row.get(0))?;
         tx.execute(
             "INSERT INTO flock_tasks (session_id, number, title, detail, status, created_by, created_at, updated_at) \
              VALUES (?1, ?2, ?3, ?4, 'open', ?5, ?6, ?6)",
@@ -837,8 +843,8 @@ impl Store {
     /// The open tasks dove's closing took from `holder`.
     fn tasks_cut_from(&self, session: &str, holder: &str) -> anyhow::Result<Vec<i64>> {
         let db = self.db();
-        let mut statement =
-            db.prepare_cached("SELECT number FROM flock_tasks WHERE session_id = ?1 AND status = 'open' AND cut_from = ?2 ORDER BY number")?;
+        let mut statement = db
+            .prepare_cached("SELECT number FROM flock_tasks WHERE session_id = ?1 AND status = 'open' AND cut_from = ?2 ORDER BY number")?;
         let rows = statement.query_map(params![session, holder], |row| row.get(0))?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
@@ -1077,13 +1083,13 @@ impl Hub {
                     Some(Err(error)) => {
                         log::warn!("flock: can't create the bus tables: {error:#}; messages stay in memory");
                         Arc::new(Store::memory())
-                    },
+                    }
                     None => Arc::new(Store::memory()),
                 };
                 st.stores.retain(|_, weak| weak.strong_count() > 0);
                 st.stores.insert(slot, Arc::downgrade(&store));
                 store
-            },
+            }
         };
         st.next += 1;
         let key = st.next;
@@ -1125,7 +1131,15 @@ impl Hub {
         st.roster += 1;
         drop(st);
         self.changed.notify_all();
-        Arc::new(Member { hub: self.clone(), key, name, left: AtomicBool::new(false), told, prompt: OnceLock::new(), held: Mutex::default() })
+        Arc::new(Member {
+            hub: self.clone(),
+            key,
+            name,
+            left: AtomicBool::new(false),
+            told,
+            prompt: OnceLock::new(),
+            held: Mutex::default(),
+        })
     }
 
     fn join_child(self: &Arc<Self>, parent: u64, name: &str, role: &str, model: &str, node: Option<NodePath>) -> Arc<Member> {
@@ -1149,7 +1163,15 @@ impl Hub {
         st.roster += 1;
         drop(st);
         self.changed.notify_all();
-        Arc::new(Member { hub: self.clone(), key, name: unique, left: AtomicBool::new(false), told, prompt: OnceLock::new(), held: Mutex::default() })
+        Arc::new(Member {
+            hub: self.clone(),
+            key,
+            name: unique,
+            left: AtomicBool::new(false),
+            told,
+            prompt: OnceLock::new(),
+            held: Mutex::default(),
+        })
     }
 
     fn leave(&self, key: u64, end: End) {
@@ -1217,13 +1239,7 @@ impl Hub {
 
     /// Wait until `check` yields, `deadline` passes or `abort` fires; the
     /// member counts as waiting meanwhile.
-    fn wait_for<T>(
-        &self,
-        key: u64,
-        deadline: Instant,
-        abort: &AbortSignal,
-        mut check: impl FnMut(&mut State) -> Option<T>,
-    ) -> Waited<T> {
+    fn wait_for<T>(&self, key: u64, deadline: Instant, abort: &AbortSignal, mut check: impl FnMut(&mut State) -> Option<T>) -> Waited<T> {
         let mut st = self.lock();
         if let Some(seat) = st.seats.get_mut(&key) {
             seat.waiting += 1;
@@ -1323,7 +1339,15 @@ impl Hub {
         st.version += 1;
         drop(st);
         self.changed.notify_all();
-        Arc::new(Member { hub: self.clone(), key, name: unique, left: AtomicBool::new(false), told, prompt: OnceLock::new(), held: Mutex::default() })
+        Arc::new(Member {
+            hub: self.clone(),
+            key,
+            name: unique,
+            left: AtomicBool::new(false),
+            told,
+            prompt: OnceLock::new(),
+            held: Mutex::default(),
+        })
     }
 
     /// A line for every local lead's next briefing. It wakes nobody: an idle
@@ -1452,7 +1476,8 @@ fn recover(store: &Store, session: &str) -> Option<String> {
         let holder = task.claimed_by.as_deref().unwrap_or("?");
         let note = interrupted_note(holder);
         let number = parse_task_ref(&task.id).unwrap_or_default();
-        match store.set_task(session, number, TaskState::Open, None, Some(&note), at).and_then(|()| store.task_cut(session, number, holder)) {
+        match store.set_task(session, number, TaskState::Open, None, Some(&note), at).and_then(|()| store.task_cut(session, number, holder))
+        {
             Ok(()) => freed.push(format!("{} \"{}\" (was @{holder})", task.id, task.title)),
             Err(error) => log::warn!("flock: can't release {}: {error:#}", task.id),
         }
@@ -1599,8 +1624,7 @@ impl State {
 
     /// A lead: the orchestrator, or an agent that spawned workers.
     fn is_lead(&self, key: u64) -> bool {
-        self.seats.get(&key).is_some_and(|seat| seat.parent.is_none())
-            || self.seats.values().any(|seat| seat.parent == Some(key))
+        self.seats.get(&key).is_some_and(|seat| seat.parent.is_none()) || self.seats.values().any(|seat| seat.parent == Some(key))
     }
 
     /// Whether `from` may address `to` in its run's Flock flow: parents and
@@ -1693,19 +1717,16 @@ impl State {
                     return Err("Your parent has finished.".into());
                 }
                 return Ok(vec![parent]);
-            },
+            }
             "@children" | "children" => {
-                let children: Vec<u64> = self
-                    .members(me.run)
-                    .into_iter()
-                    .filter(|key| self.seats[key].parent == Some(from) && self.live(*key))
-                    .collect();
+                let children: Vec<u64> =
+                    self.members(me.run).into_iter().filter(|key| self.seats[key].parent == Some(from) && self.live(*key)).collect();
                 if children.is_empty() {
                     return Err("You have no live workers (spawn them with `task`).".into());
                 }
                 return Ok(children);
-            },
-            _ => {},
+            }
+            _ => {}
         }
         let in_run = self.members(me.run);
         // A live agent first: a finished one may share a revived agent's name.
@@ -1725,11 +1746,8 @@ impl State {
             return Ok(vec![*key]);
         }
         if address.starts_with('@') {
-            let by_role: Vec<u64> = in_run
-                .iter()
-                .copied()
-                .filter(|key| *key != from && self.live(*key) && same_name(&self.seats[key].role, bare))
-                .collect();
+            let by_role: Vec<u64> =
+                in_run.iter().copied().filter(|key| *key != from && self.live(*key) && same_name(&self.seats[key].role, bare)).collect();
             let reachable: Vec<u64> = by_role.iter().copied().filter(|key| !filtered || self.may_talk(from, *key)).collect();
             if !reachable.is_empty() {
                 return Ok(reachable);
@@ -1752,7 +1770,9 @@ impl State {
         let mut theirs: Vec<u64> = self
             .seats
             .iter()
-            .filter(|(_, seat)| seat.run != me.run && seat.proxy.as_ref().is_some_and(|proxy| proxy.remote.handle.eq_ignore_ascii_case(handle)))
+            .filter(|(_, seat)| {
+                seat.run != me.run && seat.proxy.as_ref().is_some_and(|proxy| proxy.remote.handle.eq_ignore_ascii_case(handle))
+            })
             .map(|(key, _)| *key)
             .collect();
         theirs.sort_unstable();
@@ -1763,7 +1783,7 @@ impl State {
                 let leads: Vec<u64> = theirs.iter().copied().filter(lead).collect();
                 match leads[..] {
                     [one] => return Ok(vec![one]),
-                    [] => {},
+                    [] => {}
                     _ => return Err(format!("@{handle} has several leads: {}; name one.", names(&leads))),
                 }
             }
@@ -1834,8 +1854,7 @@ impl State {
                 run_state.channels.entry(name.clone()).or_default().extend(added);
             }
             let Some(channel_members) = self.runs.get(&run).and_then(|run| run.channels.get(&name)) else {
-                let known: Vec<&str> =
-                    self.runs.get(&run).map(|run| run.channels.keys().map(String::as_str).collect()).unwrap_or_default();
+                let known: Vec<&str> = self.runs.get(&run).map(|run| run.channels.keys().map(String::as_str).collect()).unwrap_or_default();
                 return Err(format!(
                     "No channel {name}. Channels: #flock{}. A lead creates one by posting to it with `members`.",
                     known.iter().map(|c| format!(", {c}")).collect::<String>()
@@ -1978,8 +1997,7 @@ impl Member {
             let mut st = self.hub.lock();
             let parent = st.seat(self.key).and_then(|seat| seat.parent).filter(|parent| st.live(*parent));
             if let Some(parent) = parent
-                && let Err(error) =
-                    self.post_with(&mut st, Target::Direct(vec![parent]), MessageKind::Result, envelope, None, false, quiet)
+                && let Err(error) = self.post_with(&mut st, Target::Direct(vec![parent]), MessageKind::Result, envelope, None, false, quiet)
             {
                 log::warn!("flock: @{}'s result didn't reach its parent: {error}", self.name);
             }
@@ -1990,10 +2008,7 @@ impl Member {
     /// Agents below this one that haven't finished.
     pub fn running_descendants(&self) -> usize {
         let st = self.hub.lock();
-        st.seats
-            .iter()
-            .filter(|(key, seat)| seat.presence != Presence::Done && st.descends_from(**key, self.key))
-            .count()
+        st.seats.iter().filter(|(key, seat)| seat.presence != Presence::Done && st.descends_from(**key, self.key)).count()
     }
 
     /// Wait until `names` (default: every running worker of this agent)
@@ -2006,8 +2021,7 @@ impl Member {
         let (targets, (start_mail, start_urgent), waiting) = {
             let st = self.hub.lock();
             let (me, run) = st.run_of(self.key)?;
-            let children: Vec<u64> =
-                st.members(me.run).into_iter().filter(|key| st.seats[key].parent == Some(self.key)).collect();
+            let children: Vec<u64> = st.members(me.run).into_iter().filter(|key| st.seats[key].parent == Some(self.key)).collect();
             let mut targets = Vec::new();
             for name in names.iter().map(|name| name.trim()).filter(|name| !name.is_empty()) {
                 let found = children.iter().find(|key| same_name(&st.seats[*key].name, name));
@@ -2040,7 +2054,7 @@ impl Member {
                 (finished(st) || mail > start_mail).then_some(())
             });
             match waited {
-                Waited::Got(()) => {},
+                Waited::Got(()) => {}
                 Waited::TimedOut => timed_out = true,
                 Waited::Aborted => return Err("Aborted.".into()),
             }
@@ -2093,7 +2107,7 @@ impl Member {
                 for other in st.seats.values_mut().filter(|other| other.run == seat.run) {
                     other.pending.retain(|id| !sent.contains(id));
                 }
-            },
+            }
             Err(error) => log::warn!("flock: can't forget @{}: {error:#}", seat.name),
         }
         st.version += 1;
@@ -2211,18 +2225,14 @@ impl Member {
 
     /// The preamble it runs with, kept so that a revival runs with the same.
     pub fn record_preamble(&self, preamble: &str) {
-        if let Err(error) =
-            self.with_run(|run| run.store.agent_prompt_part(&run.session, &self.name, "preamble", preamble))
-        {
+        if let Err(error) = self.with_run(|run| run.store.agent_prompt_part(&run.session, &self.name, "preamble", preamble)) {
             log::warn!("flock: can't save @{}'s preamble: {error}", self.name);
         }
     }
 
     /// Its latest tool call, and the files it changed.
     pub fn record_activity(&self, activity: &str, files: &[String]) {
-        if let Err(error) =
-            self.with_run(|run| run.store.agent_activity(&run.session, &self.name, activity, files, now_ms()))
-        {
+        if let Err(error) = self.with_run(|run| run.store.agent_activity(&run.session, &self.name, activity, files, now_ms())) {
             log::warn!("flock: can't record @{}'s activity: {error}", self.name);
         }
         self.hub.touch();
@@ -2237,9 +2247,7 @@ impl Member {
             "createdAt": entry.created_at,
             "body": entry.body,
         });
-        if let Err(error) =
-            self.with_run(|run| run.store.save_entry(&run.session, &self.name, entry.seq, &json.to_string()))
-        {
+        if let Err(error) = self.with_run(|run| run.store.save_entry(&run.session, &self.name, entry.seq, &json.to_string())) {
             log::warn!("flock: can't save @{}'s transcript: {error}", self.name);
         }
     }
@@ -2394,7 +2402,7 @@ impl Member {
             Err(error) => {
                 log::warn!("flock: can't read @{}'s messages: {error:#}", self.name);
                 return None;
-            },
+            }
         };
         let mut rows: Vec<Stored> = rows.into_iter().filter(|row| row.read_at.is_none()).collect();
         if rows.is_empty() {
@@ -2432,7 +2440,14 @@ impl Member {
 
     /// Post `body`: to an address, or into the thread of `reply_to` when
     /// `to` is empty.
-    pub fn send(&self, to: Option<&str>, body: &str, reply_to: Option<i64>, requires_ack: bool, members: &[String]) -> Result<Sent, String> {
+    pub fn send(
+        &self,
+        to: Option<&str>,
+        body: &str,
+        reply_to: Option<i64>,
+        requires_ack: bool,
+        members: &[String],
+    ) -> Result<Sent, String> {
         self.send_filtered(to, body, reply_to, requires_ack, members, true)
     }
 
@@ -2477,12 +2492,8 @@ impl Member {
         if original.is_channel() {
             return st.resolve(self.key, &original.conversation, &[], filtered);
         }
-        let others: Vec<&str> = original
-            .conversation
-            .trim_start_matches("dm:")
-            .split(',')
-            .filter(|name| !same_name(&self.name, name))
-            .collect();
+        let others: Vec<&str> =
+            original.conversation.trim_start_matches("dm:").split(',').filter(|name| !same_name(&self.name, name)).collect();
         st.resolve(self.key, &others.join(","), &[], filtered)
     }
 
@@ -2645,7 +2656,7 @@ impl Member {
                 Err(error) => {
                     failure = Some(error);
                     return Some(Vec::new());
-                },
+                }
             };
             match run.store.inbox(&run.session, &name, true, limit) {
                 Ok(unread) if !unread.is_empty() => Some(unread),
@@ -2653,7 +2664,7 @@ impl Member {
                 Err(error) => {
                     failure = Some(db_error(error));
                     Some(Vec::new())
-                },
+                }
             }
         });
         if let Some(error) = failure {
@@ -2717,7 +2728,8 @@ impl Member {
         };
         let qid = slot.1;
         let target_name = self.hub.lock().seat(target).map_or_else(|| Arc::from("?"), |seat| seat.name.clone());
-        let mut revived = revive.map(|(reviver, revive)| self.revive(reviver, Revive { question: qid, body: question.to_owned(), ..revive }));
+        let mut revived =
+            revive.map(|(reviver, revive)| self.revive(reviver, Revive { question: qid, body: question.to_owned(), ..revive }));
         let deadline = Instant::now() + timeout;
         let waited = loop {
             let waited = self.hub.wait_for(self.key, deadline, abort, |st| match st.asks.get(&slot) {
@@ -2747,7 +2759,7 @@ impl Member {
                 }
                 let answer = rows.into_iter().next().ok_or("The answer went missing.")?;
                 Ok(Asked::Answered { question: qid, answer })
-            },
+            }
             Waited::Got(Err(())) => Err(format!("@{target_name} finished without answering question #{qid}.")),
             Waited::TimedOut => Ok(Asked::TimedOut { question: qid, to: target_name }),
             Waited::Aborted => Err("Aborted.".into()),
@@ -2894,9 +2906,7 @@ impl Member {
             }
             let number = parse_task_ref(&task.id).unwrap_or_default();
             let note = format!("Handed from @{} to @{target_name}.", self.name);
-            run.store
-                .set_task(&run.session, number, TaskState::Claimed, Some(&target_name), Some(&note), now_ms())
-                .map_err(db_error)?;
+            run.store.set_task(&run.session, number, TaskState::Claimed, Some(&target_name), Some(&note), now_ms()).map_err(db_error)?;
             body.push_str(&format!("Handoff: {} \"{}\" is now yours.\n", task.id, task.title));
             if let Some(detail) = task.detail.as_deref().filter(|d| !d.trim().is_empty()) {
                 body.push_str(&format!("Task: {detail}\n"));
@@ -2950,7 +2960,7 @@ impl Member {
         }
         match run.store.claim(&run.session, number, &self.name, now_ms()).map_err(db_error)? {
             Claim::Claimed => emit_board(run),
-            Claim::Yours => {},
+            Claim::Yours => {}
             Claim::HeldBy(holder) => return Err(format!("{} is already claimed by @{holder}; pick another open task.", task_ref(number))),
             Claim::Closed(state) => return Err(format!("{} is {}; pick an open task.", task_ref(number), state_name(state))),
             Claim::Missing => return Err(format!("There is no {} on the board (`tasks` lists it).", task_ref(number))),
@@ -3132,7 +3142,7 @@ impl Member {
                     log::warn!("flock: can't save @{}'s peers: {error:#}", self.name);
                 }
                 peers
-            },
+            }
         };
         format!(
             "You are @{name} ({role}) in a Flock run, started by @{parent_name}. Peers when you joined: {peers}. \
@@ -3192,32 +3202,22 @@ fn briefing_line(row: &Stored) -> String {
     let place = if row.is_channel() { format!(" in {}", row.conversation) } else { String::new() };
     let ack = if row.requires_ack { format!(" [ack requested: `ack` {}]", row.id) } else { String::new() };
     match row.kind {
-        MessageKind::Question => format!(
-            "- Question #{} from @{}: they wait for your `answer` (question_id {}): {body}\n",
-            row.id, row.from, row.id
-        ),
+        MessageKind::Question => {
+            format!("- Question #{} from @{}: they wait for your `answer` (question_id {}): {body}\n", row.id, row.from, row.id)
+        }
         MessageKind::Answer => format!("- Answer #{} from @{}{thread}: {body}\n", row.id, row.from),
         MessageKind::Handoff => format!("- Handoff #{} from @{}{ack}: {body}\n", row.id, row.from),
         MessageKind::Message => format!("- Message #{} from @{}{place}{thread}{ack}: {body}\n", row.id, row.from),
-        MessageKind::Result => format!(
-            "- Result #{} from @{}: {}. Its full report: `wait_agents` or `inbox`.\n",
-            row.id,
-            row.from,
-            result_summary(&row.body)
-        ),
+        MessageKind::Result => {
+            format!("- Result #{} from @{}: {}. Its full report: `wait_agents` or `inbox`.\n", row.id, row.from, result_summary(&row.body))
+        }
     }
 }
 
 /// `done: <the report's opening>` from a result envelope.
 fn result_summary(envelope: &str) -> String {
-    let status = envelope
-        .split("status=\"")
-        .nth(1)
-        .and_then(|rest| rest.split('"').next())
-        .unwrap_or("finished");
-    let output = envelope
-        .split_once("<output>")
-        .map_or(envelope, |(_, rest)| rest.split("</output>").next().unwrap_or(rest));
+    let status = envelope.split("status=\"").nth(1).and_then(|rest| rest.split('"').next()).unwrap_or("finished");
+    let output = envelope.split_once("<output>").map_or(envelope, |(_, rest)| rest.split("</output>").next().unwrap_or(rest));
     format!("{status}: {}", excerpt(output, RESULT_SUMMARY_CHARS))
 }
 

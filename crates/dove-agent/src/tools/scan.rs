@@ -128,9 +128,7 @@ impl Patterns {
         builder.case_insensitive(dove_os::paths::CASE_INSENSITIVE).map_err(|error| error.to_string())?;
         for pattern in patterns {
             let line = pattern.strip_prefix("./").unwrap_or(pattern);
-            builder
-                .add_line(None, line)
-                .map_err(|error| format!("`{pattern}` in `{what}` is not a usable glob: {error}"))?;
+            builder.add_line(None, line).map_err(|error| format!("`{pattern}` in `{what}` is not a usable glob: {error}"))?;
         }
         builder.build().map(Self).map_err(|error| format!("`{what}`: {error}"))
     }

@@ -79,7 +79,8 @@ impl Provider {
 
     /// The page its keys come from, else its API's site.
     pub fn site(&self) -> Option<String> {
-        let url = self.key_help().and_then(|help| help.url.clone()).or_else(|| (!self.base_url.is_empty()).then(|| self.base_url.clone()))?;
+        let url =
+            self.key_help().and_then(|help| help.url.clone()).or_else(|| (!self.base_url.is_empty()).then(|| self.base_url.clone()))?;
         url.starts_with("http").then_some(url)
     }
 }
@@ -122,7 +123,9 @@ fn load() -> anyhow::Result<Loaded> {
     let models = catalog.all();
     let mut entries: Vec<Entry> = specs.login_roster().map(Entry::from_spec).collect();
     for model in models.iter() {
-        if !entries.iter().any(|entry| *entry.id == *model.provider || **entry.credential() == *model.provider) && specs.get(&model.provider).is_none() {
+        if !entries.iter().any(|entry| *entry.id == *model.provider || **entry.credential() == *model.provider)
+            && specs.get(&model.provider).is_none()
+        {
             entries.push(Entry::extra(&model.provider));
         }
     }
@@ -190,7 +193,11 @@ pub fn changed(cx: &mut App) {
 }
 
 /// Run `work` off the UI thread, then [`changed`]; `done` gets its result.
-pub fn run(work: impl FnOnce() -> anyhow::Result<()> + Send + 'static, done: impl FnOnce(Result<(), String>, &mut App) + 'static, cx: &mut App) {
+pub fn run(
+    work: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+    done: impl FnOnce(Result<(), String>, &mut App) + 'static,
+    cx: &mut App,
+) {
     let work = cx.background_executor().spawn(async move { work().map_err(|error| format!("{error:#}")) });
     cx.spawn(async move |cx| {
         let result = work.await;
@@ -321,7 +328,10 @@ pub fn env_found(cx: &mut App) -> Vec<(Arc<str>, String)> {
         .into_iter()
         .filter(|id| !models::is_connected(id, cx) && !disconnected.iter().any(|known| **known == **id))
         .filter_map(|id| {
-            let var = list.iter().find(|provider| *provider.id() == id || provider.credential() == id).and_then(|provider| provider.env_var.clone())?;
+            let var = list
+                .iter()
+                .find(|provider| *provider.id() == id || provider.credential() == id)
+                .and_then(|provider| provider.env_var.clone())?;
             Some((id, var))
         })
         .collect()
@@ -342,11 +352,7 @@ pub fn status_line(provider: Option<&Provider>, id: &str, count: usize, shown: u
         (count, shown) if shown < count => format!("{count} models, {shown} shown"),
         (count, _) => format!("{count} models"),
     };
-    let spend = if local {
-        "free".to_string()
-    } else {
-        format!("${} this month", budget::money(budget::provider_spend(id, cx)))
-    };
+    let spend = if local { "free".to_string() } else { format!("${} this month", budget::money(budget::provider_spend(id, cx))) };
     format!("{how} · {models} · {spend}")
 }
 
@@ -369,7 +375,15 @@ pub fn tile(provider: &str, size: f32, t: &Tokens) -> Div {
 
 /// A small grey word after a name: "gateway", "local".
 pub fn name_tag(text: &'static str, t: &Tokens) -> Div {
-    div().flex_none().px(px(6.)).rounded(px(4.)).bg(t.veil(0x12)).text_size(px(11.)).line_height(px(13.)).text_color(t.text_secondary).child(text)
+    div()
+        .flex_none()
+        .px(px(6.))
+        .rounded(px(4.))
+        .bg(t.veil(0x12))
+        .text_size(px(11.))
+        .line_height(px(13.))
+        .text_color(t.text_secondary)
+        .child(text)
 }
 
 /// The open ⋯ menu: its provider.
@@ -395,7 +409,8 @@ pub fn header(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
     let count = connected(cx).len();
     ui::section_header(
         format!("Your providers · {count}"),
-        ui::small_button("add-provider", Some(IconName::Plus), "Add a provider", &t).on_click(|_, window, cx| dialog::open(dialog::Dialog::catalog(), window, cx)),
+        ui::small_button("add-provider", Some(IconName::Plus), "Add a provider", &t)
+            .on_click(|_, window, cx| dialog::open(dialog::Dialog::catalog(), window, cx)),
         &t,
     )
     .h(px(23.))
@@ -455,12 +470,9 @@ pub fn card(_: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
                                 .children(tag.map(|tag| name_tag(tag, &t))),
                         )
                         .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(div().flex_none().size(px(6.)).rounded_full().bg(t.green))
-                                .child(div().min_w_0().truncate().text_size(px(12.)).line_height(px(15.)).text_color(t.text_muted).child(line)),
+                            div().flex().items_center().gap(px(6.)).child(div().flex_none().size(px(6.)).rounded_full().bg(t.green)).child(
+                                div().min_w_0().truncate().text_size(px(12.)).line_height(px(15.)).text_color(t.text_muted).child(line),
+                            ),
                         ),
                 )
                 .child(ui::small_button(SharedString::from(format!("manage-{id}")), None, "Manage", &t).on_click(move |_, window, cx| {
@@ -524,7 +536,14 @@ pub fn card(_: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
                         .flex_col()
                         .gap(px(2.))
                         .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child(title))
-                        .child(div().font_family(t.mono_font.clone()).text_size(px(11.5)).line_height(px(15.)).text_color(t.text_muted).child(vars)),
+                        .child(
+                            div()
+                                .font_family(t.mono_font.clone())
+                                .text_size(px(11.5))
+                                .line_height(px(15.))
+                                .text_color(t.text_muted)
+                                .child(vars),
+                        ),
                 )
                 .child(ui::small_button("connect-found", None, button, &t).on_click(move |_, _, cx| {
                     for id in &ids {
@@ -551,9 +570,12 @@ pub fn card(_: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
         .flex()
         .flex_col()
         .w_full()
-        .children(cells.into_iter().enumerate().map(|(ix, cell)| {
-            div().w_full().when(ix < last, |this| this.border_b_1().border_color(t.veil(0x0f))).child(cell)
-        }))
+        .children(
+            cells
+                .into_iter()
+                .enumerate()
+                .map(|(ix, cell)| div().w_full().when(ix < last, |this| this.border_b_1().border_color(t.veil(0x0f))).child(cell)),
+        )
         .into_any_element()
 }
 
@@ -566,7 +588,15 @@ pub fn note(cx: &App) -> Option<String> {
     ))
 }
 
-fn menu_item(id: &'static str, icon: IconName, icon_size: f32, label: String, after: Option<String>, danger: bool, t: &Tokens) -> Stateful<Div> {
+fn menu_item(
+    id: &'static str,
+    icon: IconName,
+    icon_size: f32,
+    label: String,
+    after: Option<String>,
+    danger: bool,
+    t: &Tokens,
+) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -578,7 +608,11 @@ fn menu_item(id: &'static str, icon: IconName, icon_size: f32, label: String, af
         .rounded(px(6.))
         .cursor_pointer()
         .hover(|this| this.bg(t.veil(0x0f)))
-        .child(div().flex_none().w(px(15.)).flex().justify_center().child(Icon::new(icon).size(px(icon_size)).text_color(if danger { t.red } else { t.text_secondary })))
+        .child(div().flex_none().w(px(15.)).flex().justify_center().child(Icon::new(icon).size(px(icon_size)).text_color(if danger {
+            t.red
+        } else {
+            t.text_secondary
+        })))
         .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(if danger { t.red } else { t.text }).child(label))
         .children(after.map(|after| div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(after)))
 }
@@ -604,12 +638,20 @@ fn provider_menu(provider: Option<Provider>, id: &Arc<str>, count: usize, shown:
     let mut items: Vec<AnyElement> = Vec::new();
     let pick = id.clone();
     items.push(
-        menu_item("menu-choose", IconName::ListChecks, 15., "Choose which models show".into(), Some(format!("{shown} of {count}")), false, t)
-            .on_click(move |_, window, cx| {
-                close_menu(cx);
-                dialog::open(dialog::Dialog::models(pick.clone()), window, cx);
-            })
-            .into_any_element(),
+        menu_item(
+            "menu-choose",
+            IconName::ListChecks,
+            15.,
+            "Choose which models show".into(),
+            Some(format!("{shown} of {count}")),
+            false,
+            t,
+        )
+        .on_click(move |_, window, cx| {
+            close_menu(cx);
+            dialog::open(dialog::Dialog::models(pick.clone()), window, cx);
+        })
+        .into_any_element(),
     );
     items.push(
         menu_item("menu-refresh", IconName::RefreshCw, 15., "Refresh the model list".into(), None, false, t)
@@ -672,12 +714,20 @@ fn provider_menu(provider: Option<Provider>, id: &Arc<str>, count: usize, shown:
     items.push(div().w_full().py(px(4.)).px(px(6.)).child(div().w_full().h(px(1.)).bg(t.veil(0x14))).into_any_element());
     let gone = id.clone();
     items.push(
-        menu_item("menu-disconnect", IconName::EyeOff, 15., "Hide from pickers".into(), Some(if local { "stays installed".into() } else { "keeps the key".into() }), false, t)
-            .on_click(move |_, _, cx| {
-                close_menu(cx);
-                disconnect(&gone, cx);
-            })
-            .into_any_element(),
+        menu_item(
+            "menu-disconnect",
+            IconName::EyeOff,
+            15.,
+            "Hide from pickers".into(),
+            Some(if local { "stays installed".into() } else { "keeps the key".into() }),
+            false,
+            t,
+        )
+        .on_click(move |_, _, cx| {
+            close_menu(cx);
+            disconnect(&gone, cx);
+        })
+        .into_any_element(),
     );
     if let Some(provider) = provider
         && let Some((label, after)) = forget_item(provider.login, provider.key_hint.as_deref(), local)
@@ -765,7 +815,13 @@ pub fn key_field(
 }
 
 /// Check `key` after a pause in typing, into `owner`'s field.
-pub fn check_later(provider: Arc<str>, base_url: String, key: String, owner: impl Fn(&mut App) -> Option<&mut KeyField> + Copy + 'static, cx: &mut App) {
+pub fn check_later(
+    provider: Arc<str>,
+    base_url: String,
+    key: String,
+    owner: impl Fn(&mut App) -> Option<&mut KeyField> + Copy + 'static,
+    cx: &mut App,
+) {
     let Some(state) = owner(cx) else { return };
     if key.is_empty() {
         state.check = Check::Empty;
@@ -776,7 +832,10 @@ pub fn check_later(provider: Arc<str>, base_url: String, key: String, owner: imp
     state.check = Check::Checking;
     let task = cx.spawn(async move |cx| {
         cx.background_executor().timer(CHECK_DELAY).await;
-        let result = cx.background_executor().spawn(async move { flows::check(&provider, &base_url, &key).map_err(|error| format!("{error:#}")) }).await;
+        let result = cx
+            .background_executor()
+            .spawn(async move { flows::check(&provider, &base_url, &key).map_err(|error| format!("{error:#}")) })
+            .await;
         cx.update(|cx| {
             if let Some(state) = owner(cx) {
                 state.check = match result {
@@ -809,7 +868,8 @@ fn key_edit(cx: &mut App) -> Option<&mut KeyField> {
 fn start_key_edit(id: Arc<str>, window: &mut Window, cx: &mut App) {
     let provider = provider(&id, cx);
     let base_url = provider.as_ref().map(|provider| provider.base_url.clone()).unwrap_or_default();
-    let placeholder = provider.as_ref().and_then(|provider| provider.key_help()?.placeholder.clone()).unwrap_or_else(|| "Paste the new key".into());
+    let placeholder =
+        provider.as_ref().and_then(|provider| provider.key_help()?.placeholder.clone()).unwrap_or_else(|| "Paste the new key".into());
     let key = key_field(id.clone(), base_url, placeholder, key_edit, save_key_edit, window, cx);
     cx.set_global(KeyEdit { provider: id, key });
     cx.refresh_windows();
@@ -863,7 +923,9 @@ fn key_editor(provider: Option<&Provider>, id: &Arc<str>, _: &mut Window, cx: &m
     };
     let status = match &check {
         Check::Empty => None,
-        Check::Checking => Some(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_muted).child("Checking the key…").into_any_element()),
+        Check::Checking => {
+            Some(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_muted).child("Checking the key…").into_any_element())
+        }
         Check::Valid(count) => Some(
             div()
                 .flex()

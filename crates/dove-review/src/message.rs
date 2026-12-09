@@ -118,6 +118,7 @@ pub(crate) fn reply_hint(first: ThreadId) -> String {
 pub(crate) fn applied_notice(notices: &[&AppliedNotice]) -> String {
     let count = notices.len();
     let suggestions = if count == 1 { "suggestion" } else { "suggestions" };
-    let places: Vec<String> = notices.iter().map(|notice| format!("{}:{} (was {})", notice.path, line_span(&notice.now), line_span(&notice.was))).collect();
+    let places: Vec<String> =
+        notices.iter().map(|notice| format!("{}:{} (was {})", notice.path, line_span(&notice.now), line_span(&notice.was))).collect();
     format!("You applied {count} {suggestions} yourself: {}", places.join(", "))
 }

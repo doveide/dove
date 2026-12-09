@@ -302,10 +302,7 @@ impl FlowDoc {
     /// Apply a field's edit; typing into the same field within a moment
     /// joins the previous step.
     pub fn apply_typing(&mut self, key: FieldKey, edit: Edit, cx: &mut Context<Self>) {
-        let joins = self
-            .typing
-            .as_ref()
-            .is_some_and(|(last, at)| *last == key && at.elapsed() <= TYPING_GROUP && self.history.can_undo());
+        let joins = self.typing.as_ref().is_some_and(|(last, at)| *last == key && at.elapsed() <= TYPING_GROUP && self.history.can_undo());
         edit.apply(&mut self.flow);
         if joins {
             self.history.start_grouping();
@@ -321,13 +318,7 @@ impl FlowDoc {
 
     /// Change a node's fields in the shown graph (the inspector). `typing`
     /// groups keystrokes into one undo step.
-    pub fn update_node(
-        &mut self,
-        node: &NodeId,
-        typing: Option<&'static str>,
-        change: impl FnOnce(&mut NodeKind),
-        cx: &mut Context<Self>,
-    ) {
+    pub fn update_node(&mut self, node: &NodeId, typing: Option<&'static str>, change: impl FnOnce(&mut NodeKind), cx: &mut Context<Self>) {
         let Some(before) = self.node(node).map(|node| node.kind.clone()) else { return };
         let mut after = before.clone();
         change(&mut after);
@@ -569,9 +560,7 @@ impl FlowDoc {
 
     pub fn duplicate(&mut self, cx: &mut Context<Self>) {
         let Some(fragment) = Fragment::copy(&self.flow, &self.scope, &self.selection.nodes) else { return };
-        let min = fragment.nodes.iter().fold([f32::INFINITY, f32::INFINITY], |min, node| {
-            [min[0].min(node.at[0]), min[1].min(node.at[1])]
-        });
+        let min = fragment.nodes.iter().fold([f32::INFINITY, f32::INFINITY], |min, node| [min[0].min(node.at[0]), min[1].min(node.at[1])]);
         let (edit, pasted) = fragment.paste(&self.flow, &self.scope, [min[0] + 32., min[1] + 32.], &mut self.ids);
         self.apply(edit, cx);
         self.select(Selection { nodes: pasted, wires: BTreeSet::new() }, cx);
@@ -683,7 +672,8 @@ impl FlowDoc {
     pub fn add_team(&mut self, team: dove_flow::model::Swarm, at: geometry::Pos, cx: &mut Context<Self>) -> NodeId {
         let swarm = edit::swarm_id(&self.flow, &team.name);
         let id = self.ids.node();
-        let node = Node { name: String::new(), color: None, off: false, id: id.clone(), at, kind: NodeKind::Swarm { swarm: swarm.clone() } };
+        let node =
+            Node { name: String::new(), color: None, off: false, id: id.clone(), at, kind: NodeKind::Swarm { swarm: swarm.clone() } };
         let mut scratch = self.flow.clone();
         let put = Edit::PutSwarm { id: swarm, before: None, after: Some(team) };
         put.apply(&mut scratch);
@@ -719,8 +709,8 @@ impl FlowDoc {
     /// already is its Lead). `Err` says why the selection can't become one.
     pub fn make_swarm(&mut self, new_lead: bool, cx: &mut Context<Self>) -> Result<(), String> {
         let nodes = self.selection.nodes.clone();
-        let (edit, node) = edit::make_swarm(&self.flow, &self.scope, &nodes, new_lead, &mut self.ids, geometry::card_size)
-            .map_err(|refusal| refusal.0)?;
+        let (edit, node) =
+            edit::make_swarm(&self.flow, &self.scope, &nodes, new_lead, &mut self.ids, geometry::card_size).map_err(|refusal| refusal.0)?;
         self.apply(edit, cx);
         self.select(Selection::node(node), cx);
         Ok(())

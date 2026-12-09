@@ -93,8 +93,8 @@ fn lookahead_conjunction(source: &str) -> Option<Vec<&str>> {
                         end = Some(at);
                         break;
                     }
-                },
-                _ => {},
+                }
+                _ => {}
             }
             at += 1;
         }
@@ -154,10 +154,8 @@ fn glob_set(patterns: &[String]) -> Result<Option<GlobSet>, String> {
     }
     let mut builder = GlobSetBuilder::new();
     for pattern in patterns {
-        let glob = GlobBuilder::new(pattern)
-            .case_insensitive(true)
-            .build()
-            .map_err(|error| format!("`{pattern}` isn't a valid glob: {error}"))?;
+        let glob =
+            GlobBuilder::new(pattern).case_insensitive(true).build().map_err(|error| format!("`{pattern}` isn't a valid glob: {error}"))?;
         builder.add(glob);
     }
     builder.build().map(Some).map_err(|error| error.to_string())
@@ -193,9 +191,11 @@ impl Scope {
                     match (name, path) {
                         (None, None) => scope.any_tool = true,
                         // A guard written before a tool's rename still scopes it.
-                        (name, path) => scope.tools.push((name.map(|name| crate::tools::current_name(&name.to_ascii_lowercase()).to_owned()), path)),
+                        (name, path) => {
+                            scope.tools.push((name.map(|name| crate::tools::current_name(&name.to_ascii_lowercase()).to_owned()), path))
+                        }
                     }
-                },
+                }
             }
         }
         Ok(scope)
@@ -214,13 +214,12 @@ impl Scope {
                         name.as_deref().is_none_or(|name| Some(name) == tool)
                             && glob.as_ref().is_none_or(|glob| path.is_some_and(|path| path_matches(glob, path)))
                     })
-            },
+            }
         }
     }
 
     fn needs_path(&self, tool: &str) -> bool {
-        !self.any_tool
-            && !self.tools.iter().any(|(name, glob)| glob.is_none() && name.as_deref().is_none_or(|name| name == tool))
+        !self.any_tool && !self.tools.iter().any(|(name, glob)| glob.is_none() && name.as_deref().is_none_or(|name| name == tool))
     }
 }
 
@@ -383,16 +382,16 @@ impl PartState {
                     Ok(sid) if sid.is_match() => {
                         self.matched = Some(at);
                         return;
-                    },
+                    }
                     Ok(sid) if sid.is_quit() => {
                         self.fallback = Some(at);
                         break;
-                    },
+                    }
                     Ok(sid) => current = sid,
                     Err(_) => {
                         self.fallback = Some(at);
                         break;
-                    },
+                    }
                 }
             }
             self.sid = Some(current);
@@ -584,12 +583,12 @@ impl StreamScan {
                     scan.sub.path = Some(path);
                     self.start_runs(&mut scan.sub);
                     self.check_runs(&mut scan.sub)
-                },
+                }
                 ArgEvent::Section(path) => {
                     let hit = self.close(&mut scan.sub);
                     scan.sub = self.sub(GuardStream::Tool, block, scan.sub.tool.clone(), Some(path));
                     hit
-                },
+                }
             };
             if found.is_none() {
                 found = hit;
@@ -652,12 +651,7 @@ impl StreamScan {
     fn hit_at(&mut self, sub: &Sub, guard: usize, end: usize) -> Hit {
         self.hit.insert(guard);
         let compiled = &self.guards[guard];
-        let regex = compiled
-            .conditions
-            .iter()
-            .flat_map(|condition| condition.parts.last())
-            .map(|part| &part.regex)
-            .next();
+        let regex = compiled.conditions.iter().flat_map(|condition| condition.parts.last()).map(|part| &part.regex).next();
         let excerpt = match regex {
             Some(regex) => excerpt(regex, &sub.buffer, end),
             None => excerpt_span(&sub.buffer, end.saturating_sub(EXCERPT_MATCH_MAX), end),
@@ -735,18 +729,11 @@ pub(crate) fn test(guard: &Guard, sample: &Sample) -> TestOutcome {
         Err(error) => {
             outcome.errors.push(error);
             return outcome;
-        },
+        }
     };
-    let who = Who {
-        model: sample.model.clone().unwrap_or_default(),
-        roles: sample.role.iter().cloned().collect(),
-        node: sample.node.clone(),
-    };
-    let gate = if sample.model.is_none() && compiled.models.is_some() {
-        Ok(())
-    } else {
-        compiled.applies_to(&who)
-    };
+    let who =
+        Who { model: sample.model.clone().unwrap_or_default(), roles: sample.role.iter().cloned().collect(), node: sample.node.clone() };
+    let gate = if sample.model.is_none() && compiled.models.is_some() { Ok(()) } else { compiled.applies_to(&who) };
     if let Err(why) = gate {
         outcome.not_applicable = Some(why);
         return outcome;
@@ -759,23 +746,26 @@ pub(crate) fn test(guard: &Guard, sample: &Sample) -> TestOutcome {
     let tool = sample.tool.as_deref().map(str::to_ascii_lowercase);
     if !compiled.admits(stream, tool.as_deref(), sample.path.as_deref()) {
         outcome.not_applicable = Some(match (stream, &compiled.globs) {
-            (GuardStream::Tool, Some(_)) | (GuardStream::Tool, None) if sample.path.is_none() && compiled.waits_for_path(tool.as_deref().unwrap_or("")) => {
+            (GuardStream::Tool, Some(_)) | (GuardStream::Tool, None)
+                if sample.path.is_none() && compiled.waits_for_path(tool.as_deref().unwrap_or("")) =>
+            {
                 "it reads only calls on matching files: give the sample a path".into()
-            },
+            }
             _ => "out of its scope".into(),
         });
         return outcome;
     }
     let text = &sample.text;
     for condition in &compiled.conditions {
-        let found: Option<Vec<(usize, usize)>> = condition
-            .parts
-            .iter()
-            .map(|part| part.regex.find(text).map(|found| (found.start(), found.end())))
-            .collect();
+        let found: Option<Vec<(usize, usize)>> =
+            condition.parts.iter().map(|part| part.regex.find(text).map(|found| (found.start(), found.end()))).collect();
         if let Some(spans) = found {
             let (start, end) = spans.iter().fold((usize::MAX, 0), |(s, e), (a, b)| (s.min(*a), e.max(*b)));
-            outcome.matches.push(TestMatch { condition: condition.source.clone(), span: start..end, excerpt: excerpt_span(text, start, end) });
+            outcome.matches.push(TestMatch {
+                condition: condition.source.clone(),
+                span: start..end,
+                excerpt: excerpt_span(text, start, end),
+            });
         }
     }
     if stream == GuardStream::Tool
@@ -783,10 +773,13 @@ pub(crate) fn test(guard: &Guard, sample: &Sample) -> TestOutcome {
     {
         for pattern in &guard.ast_condition {
             if let Some((_, range)) = ast::find(std::slice::from_ref(pattern), text, lang, &mut outcome.errors) {
-                outcome.matches.push(TestMatch { condition: pattern.clone(), excerpt: excerpt_span(text, range.start, range.end), span: range });
+                outcome.matches.push(TestMatch {
+                    condition: pattern.clone(),
+                    excerpt: excerpt_span(text, range.start, range.end),
+                    span: range,
+                });
             }
         }
     }
     outcome
 }
-

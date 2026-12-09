@@ -45,12 +45,8 @@ pub fn agent_tool(cx: &mut App) -> Arc<dyn HostTool> {
                 }
             })
             .detach();
-            let backend = Arc::new(StoreBackend {
-                jobs,
-                changed: Arc::default(),
-                observing: AtomicBool::new(false),
-                starting: Mutex::default(),
-            });
+            let backend =
+                Arc::new(StoreBackend { jobs, changed: Arc::default(), observing: AtomicBool::new(false), starting: Mutex::default() });
             cx.set_global(BackendGlobal(backend.clone()));
             backend
         }
@@ -114,13 +110,10 @@ fn resolve(target: Target, cwd: &Path) -> Result<Option<LaunchConfig>, String> {
         Target::Config(name) => {
             let configs = launch::load_file(cwd, None)?;
             let names: Vec<String> = configs.iter().map(|config| config.name.clone()).collect();
-            configs
-                .into_iter()
-                .find(|config| config.name.eq_ignore_ascii_case(&name))
-                .ok_or_else(|| match names.is_empty() {
-                    true => format!("No launch configuration \"{name}\": there is no .dove/launch.json here."),
-                    false => format!("No launch configuration \"{name}\"; there are: {}.", names.join(", ")),
-                })?
+            configs.into_iter().find(|config| config.name.eq_ignore_ascii_case(&name)).ok_or_else(|| match names.is_empty() {
+                true => format!("No launch configuration \"{name}\": there is no .dove/launch.json here."),
+                false => format!("No launch configuration \"{name}\"; there are: {}.", names.join(", ")),
+            })?
         }
         Target::Program { program, args, cwd, stop_on_entry } => {
             if !program.exists() {
@@ -154,19 +147,13 @@ fn snapshot_of(store: &DebugStore) -> Snapshot {
         Phase::Starting { .. } => State::Starting("starting".to_owned()),
         Phase::Live(live) => match &live.status {
             Status::Running => State::Running,
-            Status::Paused { reason, text } => State::Paused {
-                thread: live.thread,
-                reason: reason.to_string(),
-                text: text.as_ref().map(ToString::to_string),
-            },
+            Status::Paused { reason, text } => {
+                State::Paused { thread: live.thread, reason: reason.to_string(), text: text.as_ref().map(ToString::to_string) }
+            }
         },
         Phase::Ended { message } => State::Ended(message.to_string()),
     };
-    Snapshot {
-        state,
-        stops: store.stops(),
-        session: store.live().and_then(|live| live.session().cloned()),
-    }
+    Snapshot { state, stops: store.stops(), session: store.live().and_then(|live| live.session().cloned()) }
 }
 
 impl DebugBackend for StoreBackend {

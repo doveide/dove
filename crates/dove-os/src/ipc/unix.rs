@@ -45,9 +45,7 @@ fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     // SAFETY: `cred` and `len` outlive the call, and `len` is `cred`'s size.
-    let read = unsafe {
-        libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut cred).cast(), &raw mut len)
-    };
+    let read = unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut cred).cast(), &raw mut len) };
     if read == 0 { Ok(cred.uid) } else { Err(io::Error::last_os_error()) }
 }
 
@@ -76,15 +74,12 @@ impl Listener {
             crate::paths::private_dir(dir)?;
         }
         if UnixStream::connect(path).is_ok() {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrInUse,
-                format!("another process serves {}", path.display()),
-            ));
+            return Err(io::Error::new(io::ErrorKind::AddrInUse, format!("another process serves {}", path.display())));
         }
         // A socket left by a process that ended: nobody answers on it.
         match std::fs::remove_file(path) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {},
+            _ => {}
         }
         Ok(Self { listener: UnixListener::bind(path)?, path: path.to_owned() })
     }

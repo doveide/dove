@@ -10,24 +10,23 @@ use windows::{
         Graphics::Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, ClientToScreen, CombineRgn, CreateCompatibleBitmap,
             CreateCompatibleDC, CreatePolygonRgn, CreateRectRgn, CreateRoundRectRgn, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-            EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, HRGN, MONITORINFO,
-            MONITORINFOEXW, RGN_OR, ROP_CODE, ReleaseDC, SRCCOPY, SelectObject, SetWindowRgn, WINDING,
+            EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, HRGN, MONITORINFO, MONITORINFOEXW,
+            RGN_OR, ROP_CODE, ReleaseDC, SRCCOPY, SelectObject, SetWindowRgn, WINDING,
         },
         Storage::Xps::{PRINT_WINDOW_FLAGS, PW_CLIENTONLY, PrintWindow},
         UI::{
             HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
             Shell::{
-                DefSubclassProc, GetWindowSubclass, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
-                RemoveWindowSubclass, SHQueryUserNotificationState, SetWindowSubclass,
+                DefSubclassProc, GetWindowSubclass, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, RemoveWindowSubclass,
+                SHQueryUserNotificationState, SetWindowSubclass,
             },
             WindowsAndMessaging::{
-                CreateIconFromResourceEx, DestroyIcon, GWL_EXSTYLE, GetClientRect, GetCursorPos, GetWindowLongPtrW,
-                GetWindowRect, HICON, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL,
-                InternalGetWindowText, IsIconic, IsWindow, IsWindowVisible, LR_DEFAULTCOLOR, LWA_ALPHA,
-                LookupIconIdFromDirectoryEx, MA_NOACTIVATE, MONITORINFOF_PRIMARY, PW_RENDERFULLCONTENT, SW_HIDE,
-                SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
-                SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_DPICHANGED, WM_MOUSEACTIVATE,
-                WM_NCDESTROY, WM_NCHITTEST, WM_SETICON, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+                CreateIconFromResourceEx, DestroyIcon, GWL_EXSTYLE, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HICON,
+                HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, InternalGetWindowText, IsIconic, IsWindow,
+                IsWindowVisible, LR_DEFAULTCOLOR, LWA_ALPHA, LookupIconIdFromDirectoryEx, MA_NOACTIVATE, MONITORINFOF_PRIMARY,
+                PW_RENDERFULLCONTENT, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+                SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_DPICHANGED, WM_MOUSEACTIVATE, WM_NCDESTROY,
+                WM_NCHITTEST, WM_SETICON, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
             },
         },
     },
@@ -158,11 +157,11 @@ pub fn set_region(handle: Handle, shapes: &[Shape]) -> Result<()> {
                         diameter,
                         diameter,
                     )
-                },
+                }
                 Shape::Polygon(points) => {
                     let points: Vec<POINT> = points.iter().map(|(x, y)| POINT { x: px(*x) + dx, y: px(*y) + dy }).collect();
                     CreatePolygonRgn(&points, WINDING)
-                },
+                }
             };
             CombineRgn(Some(region), Some(region), Some(part), RGN_OR);
             let _ = DeleteObject(HGDIOBJ(part.0));
@@ -199,21 +198,14 @@ pub fn never_activate(handle: Handle) -> Result<()> {
     Ok(())
 }
 
-unsafe extern "system" fn activate_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-    id: usize,
-    activates: usize,
-) -> LRESULT {
+unsafe extern "system" fn activate_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, id: usize, activates: usize) -> LRESULT {
     unsafe {
         match msg {
             WM_MOUSEACTIVATE if activates == 0 => LRESULT(MA_NOACTIVATE as isize),
             WM_NCDESTROY => {
                 let _ = RemoveWindowSubclass(hwnd, Some(activate_proc), id);
                 DefSubclassProc(hwnd, msg, wparam, lparam)
-            },
+            }
             _ => DefSubclassProc(hwnd, msg, wparam, lparam),
         }
     }
@@ -228,14 +220,7 @@ pub fn click_activates(handle: Handle, activates: bool) -> Result<()> {
     }
 }
 
-unsafe extern "system" fn through_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-    id: usize,
-    _: usize,
-) -> LRESULT {
+unsafe extern "system" fn through_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, id: usize, _: usize) -> LRESULT {
     unsafe {
         match msg {
             WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
@@ -243,7 +228,7 @@ unsafe extern "system" fn through_proc(
             WM_NCDESTROY => {
                 let _ = RemoveWindowSubclass(hwnd, Some(through_proc), id);
                 DefSubclassProc(hwnd, msg, wparam, lparam)
-            },
+            }
             _ => DefSubclassProc(hwnd, msg, wparam, lparam),
         }
     }
@@ -262,14 +247,14 @@ pub fn click_through(handle: Handle, through: Through) -> Result<()> {
             if !unsafe { SetWindowSubclass(hwnd, Some(through_proc), THROUGH_SUBCLASS, 0) }.as_bool() {
                 return Err(Error::Os("SetWindowSubclass failed".into()));
             }
-        },
+        }
         Through::AllWindows => {
             add_ex_style(hwnd, (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0) as isize);
             // A layered window shows nothing until it has an opacity; fully
             // opaque leaves what GPUI composes (its own alpha) as it is.
             unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) }
                 .map_err(|error| os("SetLayeredWindowAttributes", error))?;
-        },
+        }
     }
     Ok(())
 }
@@ -371,9 +356,7 @@ pub fn capture(window: WindowId) -> Result<Image> {
             ..Default::default()
         };
         let mut pixels = vec![0u8; width as usize * height as usize * 4];
-        let rows = unsafe {
-            GetDIBits(dc, bitmap, 0, height as u32, Some(pixels.as_mut_ptr().cast()), &raw mut info, DIB_RGB_COLORS)
-        };
+        let rows = unsafe { GetDIBits(dc, bitmap, 0, height as u32, Some(pixels.as_mut_ptr().cast()), &raw mut info, DIB_RGB_COLORS) };
         if rows != height {
             return None;
         }
@@ -419,23 +402,13 @@ pub fn capture(window: WindowId) -> Result<Image> {
                     let _ = ClientToScreen(hwnd, &raw mut origin);
                     let screen = GetDC(None);
                     let previous = SelectObject(memory_dc, bitmap.into());
-                    let copied = BitBlt(
-                        memory_dc,
-                        0,
-                        0,
-                        width,
-                        height,
-                        Some(screen),
-                        origin.x,
-                        origin.y,
-                        ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0),
-                    );
+                    let copied =
+                        BitBlt(memory_dc, 0, 0, width, height, Some(screen), origin.x, origin.y, ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0));
                     SelectObject(memory_dc, previous);
                     ReleaseDC(None, screen);
                     copied.map_err(|error| os("copying the window", error))?;
-                    read_bits(memory_dc, bitmap, width, height)
-                        .ok_or_else(|| Error::Os("can't read the screenshot's pixels".into()))
-                },
+                    read_bits(memory_dc, bitmap, width, height).ok_or_else(|| Error::Os("can't read the screenshot's pixels".into()))
+                }
             }
         })();
         if !bitmap.is_invalid() {
@@ -541,9 +514,7 @@ pub fn attach_icons(handle: Handle, icons: &'static Icons, light: bool) -> Resul
 fn icons_of<'a>(hwnd: HWND) -> Option<&'a WindowIcons> {
     let mut data = 0usize;
     unsafe {
-        GetWindowSubclass(hwnd, Some(icon_proc), ICON_SUBCLASS, Some(&raw mut data))
-            .as_bool()
-            .then(|| &*(data as *const WindowIcons))
+        GetWindowSubclass(hwnd, Some(icon_proc), ICON_SUBCLASS, Some(&raw mut data)).as_bool().then(|| &*(data as *const WindowIcons))
     }
 }
 
@@ -555,14 +526,14 @@ unsafe extern "system" fn icon_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 let result = DefSubclassProc(hwnd, msg, wparam, lparam);
                 refresh(hwnd, &*(data as *const WindowIcons));
                 result
-            },
+            }
             WM_NCDESTROY => {
                 let _ = RemoveWindowSubclass(hwnd, Some(icon_proc), id);
                 ICON_WINDOWS.with_borrow_mut(|windows| windows.retain(|&window| window != hwnd));
                 let result = DefSubclassProc(hwnd, msg, wparam, lparam);
                 drop(Box::from_raw(data as *mut WindowIcons));
                 result
-            },
+            }
             _ => DefSubclassProc(hwnd, msg, wparam, lparam),
         }
     }
@@ -588,7 +559,7 @@ fn refresh(hwnd: HWND, icons: &WindowIcons) {
                 destroy(icon);
             }
             return;
-        },
+        }
     };
     unsafe {
         SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(big.0 as isize)));

@@ -76,9 +76,9 @@ use crate::{
     },
 };
 pub(crate) use card::{SPLIT_CODE, Tone, UNIFIED_CODE, action, badge};
-use lanes::{LaneIndex, marker_line};
-pub(crate) use doc::{ReviewDoc, agent_store, has_threads};
 use doc::DocEvent;
+pub(crate) use doc::{ReviewDoc, agent_store, has_threads};
+use lanes::{LaneIndex, marker_line};
 pub(crate) use store::Store;
 
 /// The review's keys: they work anywhere in the Changes pane.
@@ -256,7 +256,9 @@ fn now() -> Timestamp {
 fn attachment_note(attachments: &[Attachment]) -> String {
     let names: Vec<String> = attachments
         .iter()
-        .map(|attachment| attachment.path.file_name().map_or_else(|| attachment.path.display().to_string(), |name| name.to_string_lossy().into_owned()))
+        .map(|attachment| {
+            attachment.path.file_name().map_or_else(|| attachment.path.display().to_string(), |name| name.to_string_lossy().into_owned())
+        })
         .collect();
     format!("Attached {}", names.join(", "))
 }
@@ -331,11 +333,16 @@ impl ReviewThreads {
         HostSlots {
             rows: Rc::new(move |file, _| rows.borrow().get(&file).cloned().unwrap_or_default()),
             row: Rc::new(move |key, room, window, cx| {
-                row.upgrade().map_or_else(|| div().into_any_element(), |this| this.update(cx, |this, cx| this.card(ThreadId(key), room, window, cx)))
+                row.upgrade()
+                    .map_or_else(|| div().into_any_element(), |this| this.update(cx, |this, cx| this.card(ThreadId(key), room, window, cx)))
             }),
             lane: Rc::new(move |cell, window, cx| lane.upgrade().and_then(|this| this.update(cx, |this, cx| this.lane(cell, window, cx)))),
-            fold: Rc::new(move |file, lines, window, cx| fold.upgrade().and_then(|this| this.update(cx, |this, cx| this.fold(file, lines, window, cx)))),
-            header: Rc::new(move |file, window, cx| header.upgrade().and_then(|this| this.update(cx, |this, cx| this.badge(file, window, cx)))),
+            fold: Rc::new(move |file, lines, window, cx| {
+                fold.upgrade().and_then(|this| this.update(cx, |this, cx| this.fold(file, lines, window, cx)))
+            }),
+            header: Rc::new(move |file, window, cx| {
+                header.upgrade().and_then(|this| this.update(cx, |this, cx| this.badge(file, window, cx)))
+            }),
         }
     }
 
@@ -413,7 +420,10 @@ impl ReviewThreads {
                 return;
             }
             doc.edit(cx, |review| {
-                let empty = review.thread(id).and_then(|thread| thread.comments.last()).is_none_or(|comment| comment.body.trim().is_empty() && comment.suggestion.is_none());
+                let empty = review
+                    .thread(id)
+                    .and_then(|thread| thread.comments.last())
+                    .is_none_or(|comment| comment.body.trim().is_empty() && comment.suggestion.is_none());
                 if empty {
                     let _ = review.discard(id);
                 } else {
@@ -426,7 +436,11 @@ impl ReviewThreads {
     /// How many threads `path` has, and whether one of them waits for the
     /// user's check.
     pub fn count_on(&self, path: &str) -> (usize, bool) {
-        self.review.threads().iter().filter(|thread| thread.anchor.path == path).fold((0, false), |(count, check), thread| (count + 1, check || thread.state == ThreadState::ToCheck))
+        self.review
+            .threads()
+            .iter()
+            .filter(|thread| thread.anchor.path == path)
+            .fold((0, false), |(count, check), thread| (count + 1, check || thread.state == ThreadState::ToCheck))
     }
 
     fn surface(&self) -> Option<Entity<DiffSurface>> {
@@ -444,7 +458,13 @@ impl ReviewThreads {
 
     /// Deliver `message` ([`ReviewDoc::deliver`]): the review follows the
     /// agent's answer, whatever becomes of this view.
-    fn deliver(&mut self, message: dove_review::Outgoing, follow: bool, attachments: Vec<Attachment>, cx: &mut Context<Self>) -> Result<(), SharedString> {
+    fn deliver(
+        &mut self,
+        message: dove_review::Outgoing,
+        follow: bool,
+        attachments: Vec<Attachment>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), SharedString> {
         let delivered = self.doc.update(cx, |doc, cx| doc.deliver(message, follow, attachments, cx));
         self.review = self.doc.read(cx).review().clone();
         delivered
@@ -460,7 +480,8 @@ impl ReviewThreads {
 
     /// The path and id of every file of the change.
     fn index_files(&mut self, cx: &mut Context<Self>) {
-        let files: Vec<(FileId, SharedString, bool)> = self.set.read(cx).files().iter().map(|file| (file.id, file.display.clone(), file.status == FileStatus::Deleted)).collect();
+        let files: Vec<(FileId, SharedString, bool)> =
+            self.set.read(cx).files().iter().map(|file| (file.id, file.display.clone(), file.status == FileStatus::Deleted)).collect();
         self.paths = files.iter().map(|(id, path, _)| (*id, path.clone())).collect();
         self.ids = files.iter().map(|(id, path, _)| (path.to_string(), *id)).collect();
         self.doc.update(cx, |doc, cx| {
@@ -566,7 +587,13 @@ impl ReviewThreads {
             .review
             .threads()
             .iter()
-            .flat_map(|thread| [Some(thread.anchor.edit), thread.applied.as_ref().map(|applied| applied.edit), thread.outdated.as_ref().map(|outdated| outdated.edit)])
+            .flat_map(|thread| {
+                [
+                    Some(thread.anchor.edit),
+                    thread.applied.as_ref().map(|applied| applied.edit),
+                    thread.outdated.as_ref().map(|outdated| outdated.edit),
+                ]
+            })
             .flatten()
             .max()
             .unwrap_or(0);
@@ -611,14 +638,21 @@ impl ReviewThreads {
                 let side = to_diff_side(thread.anchor.side);
                 by_lane.entry((file, side)).or_default().push((thread.id, marker, thread.anchor.range.clone()));
                 // A thread's row hangs under the last line of its range.
-                rows.entry(file).or_default().push(HostLine { side, line: marker_line(&thread.anchor.range), key: thread.id.0, height: self.estimate(thread) });
+                rows.entry(file).or_default().push(HostLine {
+                    side,
+                    line: marker_line(&thread.anchor.range),
+                    key: thread.id.0,
+                    height: self.estimate(thread),
+                });
             }
         }
         let review = &self.review;
         self.born.retain(|id, _| review.thread(*id).is_some());
         self.opened.retain(|id| review.thread(*id).is_some_and(|thread| thread.state.is_closed()));
         // A thread's field goes once nothing more can be said in it.
-        self.replies.retain(|id, _| review.thread(*id).is_some_and(|thread| matches!(thread.state, ThreadState::Open | ThreadState::Working | ThreadState::ToCheck)));
+        self.replies.retain(|id, _| {
+            review.thread(*id).is_some_and(|thread| matches!(thread.state, ThreadState::Open | ThreadState::Working | ThreadState::ToCheck))
+        });
         self.lanes = by_lane.into_iter().map(|(lane, threads)| (lane, LaneIndex::new(threads))).collect();
         *self.rows.borrow_mut() = rows;
     }
@@ -629,7 +663,11 @@ impl ReviewThreads {
         let set = self.set.read(cx);
         if let Some((session, who)) = set.agent_session() {
             let lead = session.read(cx).info().name.to_string();
-            let edited_by = path.and_then(|path| self.ids.get(path)).and_then(|&file| set.file(file)).map(|file| file.agents.as_slice()).unwrap_or_default();
+            let edited_by = path
+                .and_then(|path| self.ids.get(path))
+                .and_then(|&file| set.file(file))
+                .map(|file| file.agents.as_slice())
+                .unwrap_or_default();
             let name = link::author_of(who, edited_by, &lead);
             return Agent::new(link::agent_id(session, name, cx), name);
         }
@@ -763,8 +801,11 @@ impl ReviewThreads {
         let body_text = thread.comments.last().map(|comment| comment.body.clone()).unwrap_or_default();
         let suggestion_text = thread.own_suggestion().map(|suggestion| suggestion.text.clone());
         let name = thread.addressed_to.as_ref().map_or_else(|| "the agent".to_string(), |agent| agent.name.clone());
-        let commenting = self.ids.get(&thread.anchor.path).map(|&file| (file, to_diff_side(thread.anchor.side), thread.anchor.range.clone()));
-        let body = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).submit_on_enter(true).placeholder(format!("Tell {name} what to change\u{2026}")));
+        let commenting =
+            self.ids.get(&thread.anchor.path).map(|&file| (file, to_diff_side(thread.anchor.side), thread.anchor.range.clone()));
+        let body = cx.new(|cx| {
+            TextareaState::new(window, cx).auto_grow(1, 8).submit_on_enter(true).placeholder(format!("Tell {name} what to change\u{2026}"))
+        });
         body.update(cx, |input, cx| input.set_value(body_text, window, cx));
         let subscription = cx.subscribe_in(&body, window, move |this, input, event: &InputEvent, window, cx| match event {
             InputEvent::Change => {
@@ -777,7 +818,8 @@ impl ReviewThreads {
             InputEvent::PressEnter { secondary: true, .. } => this.send_now(id, window, cx),
             _ => {}
         });
-        self.composer = Some(Composer { thread: id, body: body.clone(), suggestion: None, shown: Instant::now(), _subscriptions: vec![subscription] });
+        self.composer =
+            Some(Composer { thread: id, body: body.clone(), suggestion: None, shown: Instant::now(), _subscriptions: vec![subscription] });
         // A comment is written in one view at a time: this one, now.
         let me = self.me;
         self.doc.update(cx, |doc, cx| doc.write_in(id, me, cx));
@@ -888,7 +930,11 @@ impl ReviewThreads {
         match self.edit(cx, |review| review.send_review(confirmed)) {
             Ok(sent) => self.dispatch(sent, true, cx),
             Err(Refused::PendingOutdated { count }) => {
-                let question = if count == 1 { "1 pending comment is outdated: its lines changed. Send anyway?".to_string() } else { format!("{count} pending comments are outdated: their lines changed. Send anyway?") };
+                let question = if count == 1 {
+                    "1 pending comment is outdated: its lines changed. Send anyway?".to_string()
+                } else {
+                    format!("{count} pending comments are outdated: their lines changed. Send anyway?")
+                };
                 let answer = Confirm::new(question).choice("Send").cancel("Cancel").ask(window, cx);
                 let this = cx.weak_entity();
                 window
@@ -975,7 +1021,11 @@ impl ReviewThreads {
             }
             return input.clone();
         }
-        let agent_name = self.review.thread(id).and_then(|thread| thread.addressed_to.as_ref()).map_or_else(|| SharedString::new_static("the agent"), |agent| SharedString::from(agent.name.clone()));
+        let agent_name = self
+            .review
+            .thread(id)
+            .and_then(|thread| thread.addressed_to.as_ref())
+            .map_or_else(|| SharedString::new_static("the agent"), |agent| SharedString::from(agent.name.clone()));
         let deps = ComposerDeps { cwd: self.doc.read(cx).root.clone(), agent_name };
         let look = SteerBox { lines: 6, scale: 1., framed: false, icon: Some((IconName::Reply, |t| t.text_muted)) };
         let input = cx.new(|cx| {
@@ -1232,7 +1282,14 @@ impl ReviewThreads {
 
     /// Write `text` over `file` through the change set; when that fails,
     /// the review goes back to `before`.
-    fn write(&mut self, file: FileId, revision: u64, text: String, before: (Arc<Review>, HashMap<String, Arc<str>>), cx: &mut Context<Self>) {
+    fn write(
+        &mut self,
+        file: FileId,
+        revision: u64,
+        text: String,
+        before: (Arc<Review>, HashMap<String, Arc<str>>),
+        cx: &mut Context<Self>,
+    ) {
         let write = self.set.update(cx, |set, cx| set.write_text(file, revision, text, cx));
         cx.spawn(async move |this, cx| {
             if let Err(error) = write.await {
@@ -1240,8 +1297,12 @@ impl ReviewThreads {
                     this.doc.update(cx, |doc, cx| doc.restore(before, cx));
                     this.review = this.doc.read(cx).review().clone();
                     let why = match error {
-                        crate::changes::WriteError::EditedSince => "The file changed on disk since it was read; nothing was written.".to_string(),
-                        crate::changes::WriteError::Stale => "The file changed while it was being written; nothing was written.".to_string(),
+                        crate::changes::WriteError::EditedSince => {
+                            "The file changed on disk since it was read; nothing was written.".to_string()
+                        }
+                        crate::changes::WriteError::Stale => {
+                            "The file changed while it was being written; nothing was written.".to_string()
+                        }
                         crate::changes::WriteError::Unsupported => "This change can't be written to.".to_string(),
                         crate::changes::WriteError::Failed(message) => message.to_string(),
                     };
@@ -1258,14 +1319,20 @@ impl ReviewThreads {
         let Some(thread) = self.review.thread(id) else {
             return;
         };
-        let result = if matches!(thread.state, ThreadState::Resolved | ThreadState::Dismissed) { self.edit(cx, |review| review.reopen(id)) } else { self.edit(cx, |review| review.resolve(id)) };
+        let result = if matches!(thread.state, ThreadState::Resolved | ThreadState::Dismissed) {
+            self.edit(cx, |review| review.reopen(id))
+        } else {
+            self.edit(cx, |review| review.resolve(id))
+        };
         match result {
             Ok(_) => {
                 self.opened.remove(&id);
                 self.current = Some(id);
                 self.changed(self.file_of(id), cx);
             }
-            Err(Refused::WrongState { .. }) => self.notice("Only a thread an agent answered, or one whose lines changed under it, can be resolved.", cx),
+            Err(Refused::WrongState { .. }) => {
+                self.notice("Only a thread an agent answered, or one whose lines changed under it, can be resolved.", cx)
+            }
             Err(refused) => self.notice(refused.to_string(), cx),
         }
     }
@@ -1410,7 +1477,10 @@ impl ReviewThreads {
     /// drawn on: every view of a review answers them the same way. `C` is
     /// the host's ([`CommentHere`]): a pull request's view takes it too.
     pub fn keys<E: InteractiveElement>(this: &Entity<Self>, host: E) -> E {
-        fn run<A: 'static>(this: &Entity<ReviewThreads>, act: fn(&mut ReviewThreads, &mut Window, &mut Context<ReviewThreads>)) -> impl Fn(&A, &mut Window, &mut App) + 'static {
+        fn run<A: 'static>(
+            this: &Entity<ReviewThreads>,
+            act: fn(&mut ReviewThreads, &mut Window, &mut Context<ReviewThreads>),
+        ) -> impl Fn(&A, &mut Window, &mut App) + 'static {
             let this = this.clone();
             move |_, window, cx| this.update(cx, |this, cx| act(this, window, cx))
         }
@@ -1464,7 +1534,10 @@ impl ReviewThreads {
         if let Some((thread, marker)) = look.marker {
             let (icon, color) = lanes::marker_face(marker, &t);
             let fade = motion::duration(MARKER_FADE, cx);
-            let shown = self.born.get(&thread).map_or(1., |(_, born)| if fade.is_zero() { 1. } else { (born.elapsed().as_secs_f32() / fade.as_secs_f32()).min(1.) });
+            let shown = self
+                .born
+                .get(&thread)
+                .map_or(1., |(_, born)| if fade.is_zero() { 1. } else { (born.elapsed().as_secs_f32() / fade.as_secs_f32()).min(1.) });
             if shown < 1. {
                 window.request_animation_frame();
             }
@@ -1473,16 +1546,11 @@ impl ReviewThreads {
             let breathe = motion::duration(BREATH, cx);
             if marker == Marker::Working && !breathe.is_zero() && motion::pace(cx) != motion::Pace::Fast {
                 lane = lane.child(
-                    div()
-                        .absolute()
-                        .left(px(3.))
-                        .top(px(0.5))
-                        .size(px(20.))
-                        .rounded_full()
-                        .bg(t.accent.opacity(0.16))
-                        .with_animation(("review-breathe", thread.0), Animation::new(breathe).repeat(), |disc, phase| {
-                            disc.opacity(0.25 + 0.75 * (0.5 - 0.5 * (phase * std::f32::consts::TAU).cos()))
-                        }),
+                    div().absolute().left(px(3.)).top(px(0.5)).size(px(20.)).rounded_full().bg(t.accent.opacity(0.16)).with_animation(
+                        ("review-breathe", thread.0),
+                        Animation::new(breathe).repeat(),
+                        |disc, phase| disc.opacity(0.25 + 0.75 * (0.5 - 0.5 * (phase * std::f32::consts::TAU).cos())),
+                    ),
                 );
             }
             lane = lane.child(

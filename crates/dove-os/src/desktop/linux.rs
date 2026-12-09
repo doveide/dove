@@ -32,8 +32,7 @@ use x11rb::{
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
 use super::{
-    Controls, Image, Key, Monitor, MouseButton, Node, Patience, Rect, TopWindow, VK_CONTROL, VK_MENU, VK_META, VK_SHIFT, Window,
-    WindowId,
+    Controls, Image, Key, Monitor, MouseButton, Node, Patience, Rect, TopWindow, VK_CONTROL, VK_MENU, VK_META, VK_SHIFT, Window, WindowId,
 };
 use crate::{Error, Result};
 
@@ -724,7 +723,7 @@ fn tap(d: &Display, keymap: &Keymap, sym: u32, held: &[u8]) -> Result<()> {
             // Apps read the new mapping before the key comes.
             thread::sleep(Duration::from_millis(20));
             (spare, false, true)
-        },
+        }
     };
     let shift = if shift { keymap.find(XK_SHIFT_L).map(|(code, _)| code) } else { None };
     for &code in held.iter().chain(shift.iter()) {
@@ -806,7 +805,7 @@ fn serve(owner: &Owner) {
         match event {
             Event::SelectionRequest(request) => answer(owner, &request),
             Event::SelectionClear(_) => *owner.text.lock().unwrap_or_else(PoisonError::into_inner) = None,
-            _ => {},
+            _ => {}
         }
     }
 }
@@ -820,17 +819,18 @@ fn answer(owner: &Owner, request: &SelectionRequestEvent) {
     let given = match text {
         Some(_) if request.target == atoms.TARGETS => owner
             .conn
-            .change_property32(PropMode::REPLACE, request.requestor, property, AtomEnum::ATOM, &[
-                atoms.TARGETS,
-                atoms.UTF8_STRING,
-                atoms.TEXT,
-                AtomEnum::STRING.into(),
-            ])
+            .change_property32(
+                PropMode::REPLACE,
+                request.requestor,
+                property,
+                AtomEnum::ATOM,
+                &[atoms.TARGETS, atoms.UTF8_STRING, atoms.TEXT, AtomEnum::STRING.into()],
+            )
             .is_ok(),
         Some(text) if [atoms.UTF8_STRING, atoms.TEXT, AtomEnum::STRING.into()].contains(&request.target) && text.len() < limit => {
             let kind = if request.target == atoms.TEXT { atoms.UTF8_STRING } else { request.target };
             owner.conn.change_property8(PropMode::REPLACE, request.requestor, property, kind, text.as_bytes()).is_ok()
-        },
+        }
         _ => false,
     };
     let notify = SelectionNotifyEvent {
@@ -896,13 +896,15 @@ pub(super) fn clipboard_text() -> Result<Option<String>> {
         bytes = Vec::new();
         loop {
             match next(&conn)? {
-                Some(Event::PropertyNotify(change)) if change.atom == atoms.DOVE_CLIPBOARD && change.state == xproto::Property::NEW_VALUE => {
+                Some(Event::PropertyNotify(change))
+                    if change.atom == atoms.DOVE_CLIPBOARD && change.state == xproto::Property::NEW_VALUE =>
+                {
                     let piece = read(&conn)?;
                     if piece.value.is_empty() {
                         break;
                     }
                     bytes.extend_from_slice(&piece.value);
-                },
+                }
                 Some(_) => continue,
                 None => return Err(os("The app that holds the clipboard stopped sending it; try again.")),
             }
@@ -1094,10 +1096,8 @@ fn atspi(patience: Patience) -> Result<&'static zbus::blocking::Connection> {
             .build()
             .map_err(|error| error.to_string())
     }
-    static DRIVING: LazyLock<std::result::Result<zbus::blocking::Connection, String>> =
-        LazyLock::new(|| open(Duration::from_secs(5)));
-    static GLANCE: LazyLock<std::result::Result<zbus::blocking::Connection, String>> =
-        LazyLock::new(|| open(Duration::from_millis(500)));
+    static DRIVING: LazyLock<std::result::Result<zbus::blocking::Connection, String>> = LazyLock::new(|| open(Duration::from_secs(5)));
+    static GLANCE: LazyLock<std::result::Result<zbus::blocking::Connection, String>> = LazyLock::new(|| open(Duration::from_millis(500)));
     let bus = match patience {
         Patience::Driving => &*DRIVING,
         Patience::Glance => &*GLANCE,
@@ -1307,7 +1307,8 @@ fn node(bus: &zbus::blocking::Connection, element: &Element, budget: &mut usize,
 fn frame_of(bus: &zbus::blocking::Connection, id: u32) -> Result<Element> {
     let d = display()?;
     let pid = d.pid(id).ok_or_else(|| os("The window doesn't say its process, so AT-SPI can't find it."))?;
-    let registry = Element { bus: "org.a11y.atspi.Registry".into(), path: OwnedObjectPath::try_from("/org/a11y/atspi/accessible/root").map_err(x)? };
+    let registry =
+        Element { bus: "org.a11y.atspi.Registry".into(), path: OwnedObjectPath::try_from("/org/a11y/atspi/accessible/root").map_err(x)? };
     let app = registry
         .children_on(bus)
         .into_iter()
@@ -1319,9 +1320,9 @@ fn frame_of(bus: &zbus::blocking::Connection, id: u32) -> Result<Element> {
     if let Some(frame) = frames.iter().find(|frame| !title.is_empty() && frame.name_on(bus) == title) {
         return Ok(frame.clone());
     }
-    if let Some(frame) = frames.iter().find(|frame| {
-        frame.extents(bus).zip(bounds).is_some_and(|(theirs, ours)| ours.contains(theirs.center()))
-    }) {
+    if let Some(frame) =
+        frames.iter().find(|frame| frame.extents(bus).zip(bounds).is_some_and(|(theirs, ours)| ours.contains(theirs.center())))
+    {
         return Ok(frame.clone());
     }
     match frames.as_slice() {

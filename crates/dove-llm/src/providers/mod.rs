@@ -40,8 +40,8 @@ use sha2::{Digest, Sha256};
 use crate::{
     http::Failure,
     types::{
-        AbortSignal, Api, AssistantMessage, CacheRetention, Content, Context, Effort, Json, Message, Model,
-        ResolvedAuth, StopReason, StreamEvent, StreamOptions, ToolResultMessage, Usage,
+        AbortSignal, Api, AssistantMessage, CacheRetention, Content, Context, Effort, Json, Message, Model, ResolvedAuth, StopReason,
+        StreamEvent, StreamOptions, ToolResultMessage, Usage,
     },
 };
 
@@ -154,13 +154,7 @@ pub trait Provider: Send + Sync {
 
     /// Search the web for `query` and answer it from the results, in one
     /// blocking request; the error is the reason, for the model.
-    fn web_search(
-        &self,
-        model: &Model,
-        _query: &str,
-        _opts: &StreamOptions,
-        _auth: &ResolvedAuth,
-    ) -> Result<crate::SearchAnswer, String> {
+    fn web_search(&self, model: &Model, _query: &str, _opts: &StreamOptions, _auth: &ResolvedAuth) -> Result<crate::SearchAnswer, String> {
         Err(format!("{} offers no web search", model.provider))
     }
 }
@@ -250,11 +244,7 @@ struct StreamGuard {
 }
 
 impl<'a> Turn<'a> {
-    pub fn new(
-        model: &Model,
-        abort: &'a AbortSignal,
-        sink: &'a mut dyn FnMut(StreamEvent) -> ControlFlow<()>,
-    ) -> Self {
+    pub fn new(model: &Model, abort: &'a AbortSignal, sink: &'a mut dyn FnMut(StreamEvent) -> ControlFlow<()>) -> Self {
         let guard = match loop_guard::loop_guard_level(model) {
             loop_guard::LoopGuardLevel::Off => None,
             level => {
@@ -672,11 +662,7 @@ pub(crate) fn thinking_budget(model: &Model, effort: Effort, defaults: &[u32; 6]
 /// bare prose for Claude, whose classifier rejects wrapped reasoning; a
 /// `<thinking>` block for everyone else.
 pub(crate) fn demote_thinking(model: &Model, thinking: &str) -> String {
-    if model.id.to_lowercase().contains("claude") {
-        thinking.to_owned()
-    } else {
-        format!("<thinking>\n{thinking}\n</thinking>")
-    }
+    if model.id.to_lowercase().contains("claude") { thinking.to_owned() } else { format!("<thinking>\n{thinking}\n</thinking>") }
 }
 
 /// Whether `msg` came from this exact model on this provider and API.
@@ -720,8 +706,7 @@ pub(crate) fn normalize_tool_id(id: &str, max_len: usize, prefix: &str) -> Strin
         return id.to_owned();
     }
     let call = id.split(['|', '\n']).next().unwrap_or_default();
-    let sanitized: String =
-        call.chars().map(|ch| if ch.is_ascii_alphanumeric() || ch == '-' { ch } else { '_' }).collect();
+    let sanitized: String = call.chars().map(|ch| if ch.is_ascii_alphanumeric() || ch == '-' { ch } else { '_' }).collect();
     if valid(&sanitized) {
         return sanitized;
     }
@@ -953,10 +938,7 @@ pub(crate) mod test_support {
     }
 
     pub fn user(text: &str) -> Message {
-        Message::User(crate::types::UserMessage {
-            content: vec![Content::Text { text: text.into(), text_signature: None }],
-            timestamp: 1,
-        })
+        Message::User(crate::types::UserMessage { content: vec![Content::Text { text: text.into(), text_signature: None }], timestamp: 1 })
     }
 
     /// Stream one turn; returns every delta event and the final message.
@@ -1010,10 +992,10 @@ mod tests {
         };
         let eu = shaped(&base, &auth);
         assert_eq!(eu.base_url.as_ref(), "https://api.eu.factory.ai/api/llm/o/v1");
-        assert_eq!(eu.headers, vec![
-            ("copilot-integration-id".to_owned(), "copilot-chat".to_owned()),
-            ("X-Extra".to_owned(), "1".to_owned())
-        ]);
+        assert_eq!(
+            eu.headers,
+            vec![("copilot-integration-id".to_owned(), "copilot-chat".to_owned()), ("X-Extra".to_owned(), "1".to_owned())]
+        );
         let whole = ResolvedAuth { base_url: Some("https://gateway.example/v1/acct/gw/compat".into()), ..api_key("k") };
         assert_eq!(shaped(&base, &whole).base_url.as_ref(), "https://gateway.example/v1/acct/gw/compat");
         let empty = model(Api::OpenAiChat, "copilot", "m", "");
@@ -1181,7 +1163,7 @@ mod tests {
             let expected = match api {
                 Api::AnthropicMessages => {
                     json!({ "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo=" } })
-                },
+                }
                 Api::OpenAiResponses => json!({ "type": "input_image", "image_url": data_url, "detail": "auto" }),
                 Api::OpenAiChat => json!({ "type": "image_url", "image_url": { "url": data_url } }),
                 _ => json!({ "inlineData": { "mimeType": "image/png", "data": "iVBORw0KGgo=" } }),

@@ -70,10 +70,15 @@ impl ChangesPage {
             self.conflict.picked = merge.conflicts.first().cloned();
             self.conflict.combined = None;
         }
-        let theirs = if merge.author.is_empty() { "Theirs".to_string() } else { format!("{}'s", merge.author.split_whitespace().next().unwrap_or("Theirs")) };
+        let theirs = if merge.author.is_empty() {
+            "Theirs".to_string()
+        } else {
+            format!("{}'s", merge.author.split_whitespace().next().unwrap_or("Theirs"))
+        };
         let left_count = merge.conflicts.len();
         // Every file the merge stopped on, those resolved since included.
-        let stopped_on: Vec<&String> = merge.conflicted.iter().chain(merge.conflicts.iter().filter(|path| !merge.conflicted.contains(path))).collect();
+        let stopped_on: Vec<&String> =
+            merge.conflicted.iter().chain(merge.conflicts.iter().filter(|path| !merge.conflicted.contains(path))).collect();
         let first = stopped_on.first().map(|path| model::name_and_folder(path).0).unwrap_or_default();
         let resolved = left_count == 0;
         // Pulling with Rebase (Settings › Git and GitHub) stops on a commit
@@ -104,7 +109,11 @@ impl ChangesPage {
         } else {
             ("merge", "Merge")
         };
-        let resolved_note = if merge.pull || merge.rebase || merge.am || merge.picking.is_some() { format!("{finish} to finish the {what}.") } else { format!("{finish} to finish.") };
+        let resolved_note = if merge.pull || merge.rebase || merge.am || merge.picking.is_some() {
+            format!("{finish} to finish the {what}.")
+        } else {
+            format!("{finish} to finish.")
+        };
 
         // Left.
         let mut left = div().flex().flex_col().size_full().bg(t.chrome_bg).child(self.render_branch_header(false, &t, cx)).child(
@@ -122,7 +131,11 @@ impl ChangesPage {
                         .flex()
                         .items_center()
                         .gap(px(7.))
-                        .child(Icon::new(if resolved { IconName::CircleCheck } else { IconName::TriangleAlert }).size(px(12.)).text_color(if resolved { t.green } else { t.red }))
+                        .child(
+                            Icon::new(if resolved { IconName::CircleCheck } else { IconName::TriangleAlert })
+                                .size(px(12.))
+                                .text_color(if resolved { t.green } else { t.red }),
+                        )
                         .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(match left_count {
                             0 => "Conflicts resolved".to_string(),
                             1 => format!("{title} paused: 1 conflict"),
@@ -132,13 +145,32 @@ impl ChangesPage {
                 .child(div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(if resolved {
                     format!("Every conflict is resolved. {resolved_note}")
                 } else {
-                    format!("{} changed the same lines as you in {first}. Pick what to keep, then finish the {what}.", theirs.trim_end_matches("'s"))
+                    format!(
+                        "{} changed the same lines as you in {first}. Pick what to keep, then finish the {what}.",
+                        theirs.trim_end_matches("'s")
+                    )
                 }))
-                .child(div().flex().child(div().flex_1()).child(link("changes-cancel-pull", format!("Cancel the {what}"), t.text_secondary, &t, cx.listener(move |this, _, window, cx| {
-                    this.ask_cancel_merge(what, window, cx)
-                })).text_size(px(12.)))),
+                .child(
+                    div().flex().child(div().flex_1()).child(
+                        link(
+                            "changes-cancel-pull",
+                            format!("Cancel the {what}"),
+                            t.text_secondary,
+                            &t,
+                            cx.listener(move |this, _, window, cx| this.ask_cancel_merge(what, window, cx)),
+                        )
+                        .text_size(px(12.)),
+                    ),
+                ),
         );
-        left = left.child(section(if resolved { section_label(format!("Resolved · {}", stopped_on.len()), t.green) } else { section_label(format!("Conflicts · {left_count}"), t.red) }, None));
+        left = left.child(section(
+            if resolved {
+                section_label(format!("Resolved · {}", stopped_on.len()), t.green)
+            } else {
+                section_label(format!("Conflicts · {left_count}"), t.red)
+            },
+            None,
+        ));
         for path in stopped_on.iter().copied() {
             let open = merge.conflicts.contains(path);
             let selected = self.conflict.picked.as_ref() == Some(path);
@@ -148,7 +180,11 @@ impl ChangesPage {
                 div().px(px(6.)).child(
                     div()
                         .id(SharedString::from(format!("conflict:{path}")))
-                        .control(accesskit::Role::ListItem, if open { format!("{path}, conflicts left") } else { format!("{path}, resolved") }, &t)
+                        .control(
+                            accesskit::Role::ListItem,
+                            if open { format!("{path}, conflicts left") } else { format!("{path}, resolved") },
+                            &t,
+                        )
                         .aria_selected(selected)
                         .flex()
                         .items_center()
@@ -166,16 +202,33 @@ impl ChangesPage {
                                 cx.notify();
                             }))
                         })
-                        .child(Icon::new(if open { IconName::TriangleAlert } else { IconName::CircleCheck }).size(px(12.)).text_color(if open { t.red } else { t.green }))
+                        .child(
+                            Icon::new(if open { IconName::TriangleAlert } else { IconName::CircleCheck })
+                                .size(px(12.))
+                                .text_color(if open { t.red } else { t.green }),
+                        )
                         .child(file_icon(&root.join(path), t.text_secondary, &t).size(px(14.)))
                         .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(name))
                         .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(folder))
                         .child(div().flex_1())
-                        .child(if open { div().text_size(px(11.5)).text_color(t.red).child(match conflicts_in(root, path) { 0 => "not resolved".to_string(), n => format!("{n} left") }) } else { div().text_size(px(11.5)).text_color(t.green).child("resolved") }),
+                        .child(if open {
+                            div().text_size(px(11.5)).text_color(t.red).child(match conflicts_in(root, path) {
+                                0 => "not resolved".to_string(),
+                                n => format!("{n} left"),
+                            })
+                        } else {
+                            div().text_size(px(11.5)).text_color(t.green).child("resolved")
+                        }),
                 ),
             );
         }
-        left = left.child(section(section_label(format!("Merged cleanly · {}", merge.merged.iter().filter(|(path, _)| !stopped_on.contains(&path)).count()), t.text_muted), None));
+        left = left.child(section(
+            section_label(
+                format!("Merged cleanly · {}", merge.merged.iter().filter(|(path, _)| !stopped_on.contains(&path)).count()),
+                t.text_muted,
+            ),
+            None,
+        ));
         // As the file tree lists them: folders first.
         let mut merged: Vec<&(String, char)> = merge.merged.iter().filter(|(path, _)| !stopped_on.contains(&path)).collect();
         merged.sort_by(|a, b| crate::changes::tree_order(&a.0, &b.0));
@@ -213,7 +266,15 @@ impl ChangesPage {
                 .items_center()
                 .justify_center()
                 .bg(t.panel_bg)
-                .child(super::files::empty_note(IconName::CircleCheck, with_alpha(t.green, 0x1f), t.green, "Every conflict is resolved", &resolved_note, 240., &t))
+                .child(super::files::empty_note(
+                    IconName::CircleCheck,
+                    with_alpha(t.green, 0x1f),
+                    t.green,
+                    "Every conflict is resolved",
+                    &resolved_note,
+                    240.,
+                    &t,
+                ))
                 .into_any_element(),
         };
 
@@ -248,66 +309,116 @@ impl ChangesPage {
                 )
         };
         let total = stopped_on.len().max(left_count).max(1);
-        let worker_prompt = format!("A {what} stopped on conflicts in {}. Resolve them keeping what both sides meant, mark them resolved with `git add`, and don't commit.", merge.conflicts.join(", "));
+        let worker_prompt = format!(
+            "A {what} stopped on conflicts in {}. Resolve them keeping what both sides meant, mark them resolved with `git add`, and don't commit.",
+            merge.conflicts.join(", ")
+        );
         let check_note = self.check_note(cx);
-        let right = div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .bg(t.chrome_bg)
-            .child(div().flex().flex_none().items_center().h(px(44.)).px(px(14.)).border_b_1().border_color(t.veil(0x0f)).child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(format!("Finish the {what}"))))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .py(px(6.))
-                    .child(step(1, if total == 1 { format!("Resolve the conflict in {first}") } else { format!("Resolve the conflicts in {total} files") }, &format!("{} of {total} done", total - left_count), !resolved, &t))
-                    .child(div().id("changes-check-builds").control(accesskit::Role::Button, "Check it builds", &t).cursor_pointer().on_click(cx.listener(|this, _, _, cx| this.check_builds(cx))).child(step(2, "Check it builds".into(), &check_note, false, &t)))
-                    .child(step(3, finish.into(), finish_note, resolved, &t)),
-            )
-            .child(
-                div()
-                    .id("changes-let-worker")
-                    .control(accesskit::Role::Button, "Let Worker resolve it", &t)
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .py(px(10.))
-                    .px(px(14.))
-                    .border_t_1()
-                    .border_color(t.veil(0x12))
-                    .cursor_pointer()
-                    .hover(|this| this.bg(t.veil(0x08)))
-                    .on_click(cx.listener(move |this, _, window, cx| this.give(worker_prompt.clone(), window, cx)))
-                    .child(Icon::new(IconName::Pencil).size(px(13.)).text_color(t.pink))
-                    .child(div().flex_1().text_size(px(12.5)).text_color(t.text).child("Let Worker resolve it"))
-                    .child(Icon::new(IconName::ChevronRight).size(px(12.)).text_color(t.text_muted)),
-            )
-            .child(div().flex_1())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .p(px(12.))
-                    .border_t_1()
-                    .border_color(t.veil(0x12))
-                    .child(div().flex_1().text_size(px(11.5)).text_color(t.text_muted).child(if resolved { "Ready to finish".to_string() } else if left_count == 1 { "Resolve 1 conflict first".to_string() } else { format!("Resolve {left_count} conflicts first") }))
-                    .child(if resolved {
-                        Btn::new("changes-commit-merge", finish_short)
-                            .primary()
-                            .large()
-                            .on_click(cx.listener(move |this, _, window, cx| this.run_git(finishing, |root| dove_git::sync::finish_merge(&root).map(drop), report, window, cx)))
-                            .into_any_element()
-                    } else {
-                        // Not yet: a grey button, as the design draws it.
-                        div().flex().items_center().h(px(25.)).px(px(12.)).rounded(px(7.)).bg(t.veil(0x1f)).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_muted).child(finish_short).into_any_element()
-                    }),
-            );
+        let right =
+            div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .bg(t.chrome_bg)
+                .child(div().flex().flex_none().items_center().h(px(44.)).px(px(14.)).border_b_1().border_color(t.veil(0x0f)).child(
+                    div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(format!("Finish the {what}")),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .py(px(6.))
+                        .child(step(
+                            1,
+                            if total == 1 {
+                                format!("Resolve the conflict in {first}")
+                            } else {
+                                format!("Resolve the conflicts in {total} files")
+                            },
+                            &format!("{} of {total} done", total - left_count),
+                            !resolved,
+                            &t,
+                        ))
+                        .child(
+                            div()
+                                .id("changes-check-builds")
+                                .control(accesskit::Role::Button, "Check it builds", &t)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| this.check_builds(cx)))
+                                .child(step(2, "Check it builds".into(), &check_note, false, &t)),
+                        )
+                        .child(step(3, finish.into(), finish_note, resolved, &t)),
+                )
+                .child(
+                    div()
+                        .id("changes-let-worker")
+                        .control(accesskit::Role::Button, "Let Worker resolve it", &t)
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .py(px(10.))
+                        .px(px(14.))
+                        .border_t_1()
+                        .border_color(t.veil(0x12))
+                        .cursor_pointer()
+                        .hover(|this| this.bg(t.veil(0x08)))
+                        .on_click(cx.listener(move |this, _, window, cx| this.give(worker_prompt.clone(), window, cx)))
+                        .child(Icon::new(IconName::Pencil).size(px(13.)).text_color(t.pink))
+                        .child(div().flex_1().text_size(px(12.5)).text_color(t.text).child("Let Worker resolve it"))
+                        .child(Icon::new(IconName::ChevronRight).size(px(12.)).text_color(t.text_muted)),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .p(px(12.))
+                        .border_t_1()
+                        .border_color(t.veil(0x12))
+                        .child(div().flex_1().text_size(px(11.5)).text_color(t.text_muted).child(if resolved {
+                            "Ready to finish".to_string()
+                        } else if left_count == 1 {
+                            "Resolve 1 conflict first".to_string()
+                        } else {
+                            format!("Resolve {left_count} conflicts first")
+                        }))
+                        .child(if resolved {
+                            Btn::new("changes-commit-merge", finish_short)
+                                .primary()
+                                .large()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.run_git(finishing, |root| dove_git::sync::finish_merge(&root).map(drop), report, window, cx)
+                                }))
+                                .into_any_element()
+                        } else {
+                            // Not yet: a grey button, as the design draws it.
+                            div()
+                                .flex()
+                                .items_center()
+                                .h(px(25.))
+                                .px(px(12.))
+                                .rounded(px(7.))
+                                .bg(t.veil(0x1f))
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text_muted)
+                                .child(finish_short)
+                                .into_any_element()
+                        }),
+                );
         [left.into_any_element(), middle, right.into_any_element()]
     }
 
-    fn render_conflict_file(&mut self, root: &Path, path: &str, theirs: &str, merge: &MergeState, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    fn render_conflict_file(
+        &mut self,
+        root: &Path,
+        path: &str,
+        theirs: &str,
+        merge: &MergeState,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         // A file that isn't text (or can't be read) shows no conflict.
         let read = std::fs::read_to_string(root.join(path));
         let readable = read.is_ok();
@@ -342,7 +453,16 @@ impl ChangesPage {
                 n => format!("{n} conflicts left"),
             }))
             .child(div().flex_1())
-            .child(link("changes-open-conflict", "Open in editor", t.text_secondary, t, cx.listener(move |this, _, window, cx| this.open_in_editor(open.clone(), 0, window, cx))).text_size(px(12.)));
+            .child(
+                link(
+                    "changes-open-conflict",
+                    "Open in editor",
+                    t.text_secondary,
+                    t,
+                    cx.listener(move |this, _, window, cx| this.open_in_editor(open.clone(), 0, window, cx)),
+                )
+                .text_size(px(12.)),
+            );
         let code = |range: Range<usize>, bg: Option<Hsla>| {
             div().flex().flex_col().children(range.filter_map(|ix| {
                 let line = shown.lines.get(ix)?.as_ref()?;
@@ -359,19 +479,31 @@ impl ChangesPage {
                 Region::Clean(range) => {
                     // Only the lines near a conflict: the six before the
                     // first one, the three after each.
-                    let near = if first { range.end.saturating_sub(6).max(range.start)..range.end } else { range.start..(range.start + 3).min(range.end) };
+                    let near = if first {
+                        range.end.saturating_sub(6).max(range.start)..range.end
+                    } else {
+                        range.start..(range.start + 3).min(range.end)
+                    };
                     body = body.child(code(near, None));
                 }
                 Region::Conflict { ours, theirs: their_lines, .. } if first => {
                     first = false;
                     // Keep both keeps the lines in the file's order.
-                    let both: Vec<String> = lines[ours.clone()].iter().chain(&lines[their_lines.clone()]).map(|line| line.to_string()).collect();
+                    let both: Vec<String> =
+                        lines[ours.clone()].iter().chain(&lines[their_lines.clone()]).map(|line| line.to_string()).collect();
                     // A rebase writes the upstream's lines first: yours are the second.
                     let (ours, their_lines) = merge.sides(ours.clone(), their_lines.clone());
                     let mine: Vec<String> = lines[ours.clone()].iter().map(|line| line.to_string()).collect();
                     let other: Vec<String> = lines[their_lines.clone()].iter().map(|line| line.to_string()).collect();
                     let first_number = shown.firsts.first().copied().unwrap_or(1);
-                    let side = |hue: Hsla, who: String, note: String, label: String, keep: Vec<String>, range: Range<usize>, id: &'static str, cx: &mut Context<Self>| {
+                    let side = |hue: Hsla,
+                                who: String,
+                                note: String,
+                                label: String,
+                                keep: Vec<String>,
+                                range: Range<usize>,
+                                id: &'static str,
+                                cx: &mut Context<Self>| {
                         let path = path.to_string();
                         div()
                             .flex()
@@ -393,7 +525,9 @@ impl ChangesPage {
                                     .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(who))
                                     .child(div().text_size(px(11.5)).text_color(t.text_muted).child(note))
                                     .child(div().flex_1())
-                                    .child(Btn::new(id, label).on_click(cx.listener(move |this, _, window, cx| this.resolve_with(path.clone(), keep.clone(), None, window, cx)))),
+                                    .child(Btn::new(id, label).on_click(cx.listener(move |this, _, window, cx| {
+                                        this.resolve_with(path.clone(), keep.clone(), None, window, cx)
+                                    }))),
                             )
                             .child(code(range, Some(with_alpha(hue, 0x0d))))
                     };
@@ -411,16 +545,29 @@ impl ChangesPage {
                                 .flex()
                                 .items_center()
                                 .gap(px(6.))
-                                .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child("Pick what to keep"))
+                                .child(
+                                    div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child("Pick what to keep"),
+                                )
                                 .child(div().flex_1())
-                                .child(Btn::new("changes-keep-both", "Keep both").on_click(cx.listener(move |this, _, window, cx| this.resolve_with(keep_both_path.clone(), both.clone(), None, window, cx))))
-                                .child(ai_button("changes-combine", "Combine with AI", t, cx.listener(move |this, _, window, cx| this.combine(combine_path.clone(), window, cx)))),
+                                .child(Btn::new("changes-keep-both", "Keep both").on_click(cx.listener(move |this, _, window, cx| {
+                                    this.resolve_with(keep_both_path.clone(), both.clone(), None, window, cx)
+                                })))
+                                .child(ai_button(
+                                    "changes-combine",
+                                    "Combine with AI",
+                                    t,
+                                    cx.listener(move |this, _, window, cx| this.combine(combine_path.clone(), window, cx)),
+                                )),
                         )
                         .child(side(t.blue, "Yours".into(), branch, "Keep yours".into(), mine, ours, "changes-keep-yours", cx))
                         .child(side(
                             t.yellow,
                             theirs.to_string(),
-                            format!("{} · {}", merge.theirs.split('/').next().unwrap_or("origin"), model::ago(Self::now_unix() - merge.time)),
+                            format!(
+                                "{} · {}",
+                                merge.theirs.split('/').next().unwrap_or("origin"),
+                                model::ago(Self::now_unix() - merge.time)
+                            ),
                             format!("Keep {theirs}"),
                             other,
                             their_lines,
@@ -476,7 +623,9 @@ impl ChangesPage {
                             let open = this.root.clone().unwrap_or_default().join(&edit_path);
                             this.open_in_editor(open, edit_line, window, cx)
                         })))
-                        .child(Btn::new("changes-combined-use", "Use this").primary().on_click(cx.listener(move |this, _, window, cx| this.resolve_with(use_path.clone(), keep.clone(), Some(conflict.clone()), window, cx)))),
+                        .child(Btn::new("changes-combined-use", "Use this").primary().on_click(cx.listener(move |this, _, window, cx| {
+                            this.resolve_with(use_path.clone(), keep.clone(), Some(conflict.clone()), window, cx)
+                        }))),
                 )
                 .child(div().flex().flex_col().children(rows))
             }
@@ -525,11 +674,28 @@ impl ChangesPage {
         let buttons = match deleted {
             // The file on disk is the side that changed it.
             Some(by_you) => buttons
-                .child(Btn::new("changes-keep-file", if by_you { format!("Keep {who}'s") } else { "Keep yours".to_string() }).on_click(cx.listener(move |this, _, window, cx| this.settle(keep_path.clone(), false, window, cx))))
-                .child(Btn::new("changes-delete-file", "Delete").on_click(cx.listener(move |this, _, window, cx| this.settle(delete_path.clone(), true, window, cx)))),
-            None => buttons.child(Btn::new("changes-mark-resolved", "Mark as resolved").primary().on_click(cx.listener(move |this, _, window, cx| this.settle(keep_path.clone(), false, window, cx)))),
+                .child(
+                    Btn::new("changes-keep-file", if by_you { format!("Keep {who}'s") } else { "Keep yours".to_string() })
+                        .on_click(cx.listener(move |this, _, window, cx| this.settle(keep_path.clone(), false, window, cx))),
+                )
+                .child(
+                    Btn::new("changes-delete-file", "Delete")
+                        .on_click(cx.listener(move |this, _, window, cx| this.settle(delete_path.clone(), true, window, cx))),
+                ),
+            None => buttons.child(
+                Btn::new("changes-mark-resolved", "Mark as resolved")
+                    .primary()
+                    .on_click(cx.listener(move |this, _, window, cx| this.settle(keep_path.clone(), false, window, cx))),
+            ),
         };
-        div().flex().flex_col().gap(px(8.)).py(px(8.)).px(px(14.)).child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text).child(note)).child(buttons)
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .py(px(8.))
+            .px(px(14.))
+            .child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text).child(note))
+            .child(buttons)
     }
 
     /// Mark `path` resolved as it is on disk, or resolve it by deleting it.
@@ -575,7 +741,12 @@ impl ChangesPage {
     /// Cancel the stopped pull, merge or rebase: everything goes back to
     /// before it, and servers check the files it had stopped on again.
     fn cancel_merge(&mut self, what: &'static str, window: &mut Window, cx: &mut Context<Self>) {
-        let stopped_on: Vec<String> = self.snapshot.as_ref().and_then(|snapshot| snapshot.merge.as_ref()).map(|merge| merge.conflicted.iter().chain(&merge.conflicts).cloned().collect()).unwrap_or_default();
+        let stopped_on: Vec<String> = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.merge.as_ref())
+            .map(|merge| merge.conflicted.iter().chain(&merge.conflicts).cloned().collect())
+            .unwrap_or_default();
         self.run_git(
             &format!("Cancelling the {what}"),
             |root| dove_git::sync::abort_merge(&root).map(|()| root),
@@ -689,10 +860,13 @@ fn conflicts_in(root: &Path, path: &str) -> usize {
     let file = root.join(path);
     let Ok(meta) = std::fs::metadata(&file) else { return 0 };
     let stamp = (meta.modified().ok(), meta.len());
-    if let Some(count) = COUNTED.with(|counted| counted.borrow().get(&file).filter(|(modified, len, _)| (*modified, *len) == stamp).map(|(_, _, count)| *count)) {
+    if let Some(count) = COUNTED
+        .with(|counted| counted.borrow().get(&file).filter(|(modified, len, _)| (*modified, *len) == stamp).map(|(_, _, count)| *count))
+    {
         return count;
     }
-    let count = std::fs::read_to_string(&file).map_or(0, |text| conflict_regions(&text).iter().filter(|region| matches!(region, Region::Conflict { .. })).count());
+    let count = std::fs::read_to_string(&file)
+        .map_or(0, |text| conflict_regions(&text).iter().filter(|region| matches!(region, Region::Conflict { .. })).count());
     COUNTED.with(|counted| counted.borrow_mut().insert(file, (stamp.0, stamp.1, count)));
     count
 }
@@ -762,7 +936,18 @@ fn code_row(number: usize, text: &str, colors: &Highlights, at: usize, bg: Optio
         .items_center()
         .h(px(20.))
         .when_some(bg, |this, bg| this.bg(bg))
-        .child(div().flex().flex_none().justify_end().w(px(44.)).pr(px(12.)).font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_faint).child(number.to_string()))
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .justify_end()
+                .w(px(44.))
+                .pr(px(12.))
+                .font_family(t.mono_font.clone())
+                .text_size(px(11.))
+                .text_color(t.text_faint)
+                .child(number.to_string()),
+        )
         .child(body)
 }
 

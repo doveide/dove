@@ -21,8 +21,7 @@ use regex_syntax::ast::{self, Ast, ClassSetItem};
 use serde_json::json;
 
 use super::{
-    Tier, Tool, ToolCx, ToolDetails, ToolOutput, ToolTier,
-    numbered,
+    Tier, Tool, ToolCx, ToolDetails, ToolOutput, ToolTier, numbered,
     scan::{self, Ended, Names, Patterns, Walk},
     util,
 };
@@ -277,7 +276,9 @@ fn compile(query: &str, as_regex: bool, case: Case) -> Result<Regex, String> {
             return Err(match &error {
                 regex_syntax::Error::Parse(error) => syntax_error(query, error.span(), error.kind()),
                 regex_syntax::Error::Translate(error) => syntax_error(query, error.span(), error.kind()),
-                other => format!("`query` is not a valid regex: {other}\nTo search for this text as written, use `regex: false` (the default)."),
+                other => {
+                    format!("`query` is not a valid regex: {other}\nTo search for this text as written, use `regex: false` (the default).")
+                }
             });
         }
         query.to_owned()
@@ -289,12 +290,9 @@ fn compile(query: &str, as_regex: bool, case: Case) -> Result<Regex, String> {
         Case::Ignore => true,
         Case::Smart => !has_capital(query, as_regex),
     };
-    RegexBuilder::new(&pattern)
-        .case_insensitive(ignore_case)
-        .multi_line(true)
-        .crlf(true)
-        .build()
-        .map_err(|error| format!("`query` can't be used as a regex: {error}\nSimplify it, or use `regex: false` to search for the text as written."))
+    RegexBuilder::new(&pattern).case_insensitive(ignore_case).multi_line(true).crlf(true).build().map_err(|error| {
+        format!("`query` can't be used as a regex: {error}\nSimplify it, or use `regex: false` to search for the text as written.")
+    })
 }
 
 /// The syntax error, its position as a character number with a caret

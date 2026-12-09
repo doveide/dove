@@ -5,7 +5,10 @@
 //! its result to reply instead. Commands that only wait or look change
 //! nothing, so they leave the checks settled.
 
-use std::{collections::HashSet, path::{Path, PathBuf}};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 use dove_llm::{Content, Json, ToolResultMessage};
 
@@ -37,12 +40,7 @@ impl Settled {
     /// results, in call order; the reminder goes on the first result that
     /// re-verifies settled work (an own file read back, a passed check run
     /// again), once a turn. Returns the index of the result it went on.
-    pub(crate) fn observe(
-        &mut self,
-        cwd: &Path,
-        calls: &[(String, String, Json)],
-        results: &mut [ToolResultMessage],
-    ) -> Option<usize> {
+    pub(crate) fn observe(&mut self, cwd: &Path, calls: &[(String, String, Json)], results: &mut [ToolResultMessage]) -> Option<usize> {
         // Settled before this step: a check in the same step as the edit
         // it verifies is the check, not a re-verification.
         let settled = !self.passed.is_empty();
@@ -59,21 +57,21 @@ impl Settled {
                 (_, Some((_, false))) => {
                     self.passed.clear();
                     false
-                },
+                }
                 ("write" | "edit", None) => {
                     if !result.is_error {
                         self.own.extend(paths(args).into_iter().map(|path| key(cwd, &path)));
                         self.passed.clear();
                     }
                     false
-                },
+                }
                 // Reading only own files back (one, or several in `paths`).
                 ("read", None) => {
                     !self.passed.is_empty() && {
                         let paths = paths_of(args);
                         !paths.is_empty() && paths.iter().all(|path| self.own.contains(&key(cwd, path)))
                     }
-                },
+                }
                 // Any other command may have changed files (a formatter, a
                 // script); one that only waits or looks changed nothing, and
                 // one that sleeps polls.
@@ -82,7 +80,7 @@ impl Settled {
                     None => {
                         self.passed.clear();
                         false
-                    },
+                    }
                 },
                 ("service", None) => matches!(service::op_of(args), "logs" | "list" | "wait") && !self.passed.is_empty(),
                 _ => false,
@@ -154,7 +152,8 @@ mod tests {
         let cwd = Path::new("C:/work/p");
         let mut settled = Settled::default();
         // Write, then test in the same step: that run is the check itself.
-        let calls = [call("write", json!({ "path": "src/a.py", "content": "x" })), call("bash", json!({ "command": "python -m pytest -q" }))];
+        let calls =
+            [call("write", json!({ "path": "src/a.py", "content": "x" })), call("bash", json!({ "command": "python -m pytest -q" }))];
         let mut results = [result("write", "Wrote src/a.py", false), result("bash", "3 passed in 0.1s", false)];
         settled.observe(cwd, &calls, &mut results);
         assert_eq!(reminded(&results), [false, false]);
@@ -208,7 +207,11 @@ mod tests {
         let cwd = Path::new("C:/work/p");
         let green = |settled: &mut Settled| {
             let mut results = [result("write", "ok", false), result("bash", "3 passed", false)];
-            settled.observe(cwd, &[call("write", json!({ "path": "src/a.py" })), call("bash", json!({ "command": "pytest" }))], &mut results);
+            settled.observe(
+                cwd,
+                &[call("write", json!({ "path": "src/a.py" })), call("bash", json!({ "command": "pytest" }))],
+                &mut results,
+            );
         };
         let reread = |settled: &mut Settled| {
             let mut results = [result("read", "x", false)];
@@ -219,7 +222,11 @@ mod tests {
         let mut settled = Settled::default();
         green(&mut settled);
         let mut results = [result("bash", "M src/a.py", false), result("service", "web: running", false)];
-        settled.observe(cwd, &[call("bash", json!({ "command": "git status" })), call("service", json!({ "op": "start", "command": "x" }))], &mut results);
+        settled.observe(
+            cwd,
+            &[call("bash", json!({ "command": "git status" })), call("service", json!({ "op": "start", "command": "x" }))],
+            &mut results,
+        );
         assert_eq!(reminded(&results), [false, false]);
         assert!(reread(&mut settled));
         // A sleep, a service's logs, a wait on it: polling, reminded once a turn.

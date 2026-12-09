@@ -10,16 +10,16 @@ use std::{
 use serde_json::{Value, json};
 
 use super::{
-    Ending, IMAGE_OMITTED, Provider, Turn, demote_thinking, merge_headers, now_ms, prepare_messages, resolve_effort,
-    result_text, same_model, thinking_budget,
+    Ending, IMAGE_OMITTED, Provider, Turn, demote_thinking, merge_headers, now_ms, prepare_messages, resolve_effort, result_text,
+    same_model, thinking_budget,
 };
 use crate::{
     http,
     search::{SEARCH_SYSTEM, SearchAnswer, markers},
     sse::SseReader,
     types::{
-        Api, AuthKind, Content, Context, Effort, Message, Model, ResolvedAuth, StopReason, StreamEvent, StreamOptions,
-        ThinkingMode, UserMessage,
+        Api, AuthKind, Content, Context, Effort, Message, Model, ResolvedAuth, StopReason, StreamEvent, StreamOptions, ThinkingMode,
+        UserMessage,
     },
 };
 
@@ -98,11 +98,7 @@ impl Provider for GeminiProvider {
         let body = serde_json::to_vec(&body).unwrap_or_default();
         let response = http::post(&generate_url(model), &headers(model, auth), &body, &opts.abort).map_err(|failure| failure.message())?;
         let mut raw = String::new();
-        response
-            .into_reader()
-            .take(SEARCH_REPLY_LIMIT)
-            .read_to_string(&mut raw)
-            .map_err(|error| format!("network error: {error}"))?;
+        response.into_reader().take(SEARCH_REPLY_LIMIT).read_to_string(&mut raw).map_err(|error| format!("network error: {error}"))?;
         let reply: Value = serde_json::from_str(&raw).map_err(|error| format!("Gemini sent an unreadable reply: {error}"))?;
         let mut answer = grounded_answer(&reply)?;
         crate::price(model, &mut answer.usage);
@@ -305,7 +301,9 @@ fn off_config(model: &Model) -> Option<Value> {
 /// Base64 (TYPE_BYTES): the only signatures Google accepts back.
 fn valid_signature(signature: Option<&str>) -> Option<&str> {
     signature.filter(|sig| {
-        !sig.is_empty() && sig.len() % 4 == 0 && sig.trim_end_matches('=').bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+        !sig.is_empty()
+            && sig.len() % 4 == 0
+            && sig.trim_end_matches('=').bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
     })
 }
 
@@ -417,7 +415,9 @@ fn convert_messages(model: &Model, messages: &[Message], shape: Shape) -> Vec<Va
                     })
                     .collect();
                 let value = match (text.is_empty(), images.is_empty(), model.images) {
-                    (_, false, false) => [text.as_str(), IMAGE_OMITTED].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join("\n"),
+                    (_, false, false) => {
+                        [text.as_str(), IMAGE_OMITTED].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join("\n")
+                    }
                     (true, false, true) => "(see attached image)".to_owned(),
                     _ => text,
                 };
@@ -562,10 +562,16 @@ pub(super) fn read_events(
                 open = None;
                 let name = call["name"].as_str().unwrap_or_default().to_owned();
                 let provided = call["id"].as_str().filter(|id| !id.is_empty());
-                let duplicate = provided.is_some_and(|id| turn.msg.content.iter().any(|b| matches!(b, Content::ToolCall { id: known, .. } if known == id)));
+                let duplicate = provided
+                    .is_some_and(|id| turn.msg.content.iter().any(|b| matches!(b, Content::ToolCall { id: known, .. } if known == id)));
                 let id = match provided {
                     Some(id) if !duplicate => id.to_owned(),
-                    _ => format!("{}_{}_{}", if name.is_empty() { "tool" } else { &name }, now_ms(), TOOL_CALL_COUNTER.fetch_add(1, Ordering::Relaxed) + 1),
+                    _ => format!(
+                        "{}_{}_{}",
+                        if name.is_empty() { "tool" } else { &name },
+                        now_ms(),
+                        TOOL_CALL_COUNTER.fetch_add(1, Ordering::Relaxed) + 1
+                    ),
                 };
                 let index = turn.start_tool_call(id, name);
                 turn.set_tool_arguments(index, if call["args"].is_object() { call["args"].clone() } else { json!({}) });
@@ -673,7 +679,12 @@ mod tests {
         let ctx = Context {
             system: vec!["sys".into()],
             messages: vec![user("read a and b")],
-            tools: vec![ToolSpec { name: "read".into(), description: "Read".into(), parameters: json!({ "$schema": "x", "type": "object" }), strict: false }],
+            tools: vec![ToolSpec {
+                name: "read".into(),
+                description: "Read".into(),
+                parameters: json!({ "$schema": "x", "type": "object" }),
+                strict: false,
+            }],
         };
         let opts = StreamOptions { effort: Some(Effort::Medium), max_tokens: Some(1000), ..Default::default() };
         let (events, message) = collect(&GeminiProvider, &model, &ctx, &opts, &api_key("g-key"));
@@ -685,7 +696,10 @@ mod tests {
         let Content::ToolCall { arguments, id, .. } = &message.content[3] else { panic!() };
         assert_eq!(arguments, &json!({ "path": "b" }));
         assert!(id.starts_with("read_"));
-        assert_eq!((message.usage.input, message.usage.cache_read, message.usage.output, message.usage.reasoning), (300, 600, 65, Some(25)));
+        assert_eq!(
+            (message.usage.input, message.usage.cache_read, message.usage.output, message.usage.reasoning),
+            (300, 600, 65, Some(25))
+        );
 
         let request = requests.recv().unwrap();
         assert_eq!(request.path, "/models/gemini-3-pro:streamGenerateContent?alt=sse");
@@ -756,19 +770,37 @@ mod tests {
 
         let safety = "data: {\"candidates\":[{\"finishReason\":\"SAFETY\"}]}\n\n";
         let (base, _requests) = serve(vec![sse(safety)]);
-        let (_, message) = collect(&GeminiProvider, &gemini(&base, "gemini-2.5-flash", ThinkingMode::Budget), &ctx, &StreamOptions::default(), &api_key("k"));
+        let (_, message) = collect(
+            &GeminiProvider,
+            &gemini(&base, "gemini-2.5-flash", ThinkingMode::Budget),
+            &ctx,
+            &StreamOptions::default(),
+            &api_key("k"),
+        );
         assert_eq!(message.stop_reason, StopReason::Error);
         assert_eq!(message.error_message.as_deref(), Some("Generation failed with finish reason: SAFETY"));
 
         let dropped = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"par\"}]}}]}\n\n";
         let (base, _requests) = serve(vec![sse(dropped)]);
-        let (_, message) = collect(&GeminiProvider, &gemini(&base, "gemini-2.5-flash", ThinkingMode::Budget), &ctx, &StreamOptions::default(), &api_key("k"));
+        let (_, message) = collect(
+            &GeminiProvider,
+            &gemini(&base, "gemini-2.5-flash", ThinkingMode::Budget),
+            &ctx,
+            &StreamOptions::default(),
+            &api_key("k"),
+        );
         assert_eq!(crate::classify_error(None, message.error_message.as_deref().unwrap()), crate::ErrorClass::Retryable);
 
         let empty = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\" \"}]},\"finishReason\":\"STOP\"}]}\n\n";
         let ok = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello\"}]},\"finishReason\":\"STOP\"}]}\n\n";
         let (base, _requests) = serve(vec![sse(empty), sse(ok)]);
-        let (_, message) = collect(&GeminiProvider, &gemini(&base, "gemini-2.5-flash", ThinkingMode::Budget), &ctx, &StreamOptions::default(), &api_key("k"));
+        let (_, message) = collect(
+            &GeminiProvider,
+            &gemini(&base, "gemini-2.5-flash", ThinkingMode::Budget),
+            &ctx,
+            &StreamOptions::default(),
+            &api_key("k"),
+        );
         assert_eq!(message.content, vec![Content::Text { text: "hello".into(), text_signature: None }]);
 
         let (base, _requests) = serve(vec![(
@@ -776,7 +808,13 @@ mod tests {
             "application/json",
             br#"{"error":{"code":400,"message":"The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).","status":"INVALID_ARGUMENT"}}"#.to_vec(),
         )]);
-        let (_, message) = collect(&GeminiProvider, &gemini(&base, "gemini-2.5-flash", ThinkingMode::Budget), &ctx, &StreamOptions::default(), &api_key("k"));
+        let (_, message) = collect(
+            &GeminiProvider,
+            &gemini(&base, "gemini-2.5-flash", ThinkingMode::Budget),
+            &ctx,
+            &StreamOptions::default(),
+            &api_key("k"),
+        );
         assert_eq!(crate::classify_error(None, message.error_message.as_deref().unwrap()), crate::ErrorClass::Overflow);
     }
 

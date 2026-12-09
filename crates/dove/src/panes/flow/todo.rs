@@ -57,10 +57,7 @@ impl TodoEntry {
 fn checkbox(line: &str) -> Option<(usize, bool, &str)> {
     let trimmed = line.trim_start();
     let indent = line.len() - trimmed.len();
-    let rest = trimmed
-        .strip_prefix("- ")
-        .or_else(|| trimmed.strip_prefix("* "))
-        .or_else(|| trimmed.strip_prefix("+ "))?;
+    let rest = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")).or_else(|| trimmed.strip_prefix("+ "))?;
     let rest = rest.trim_start();
     let (done, text) = if let Some(text) = rest.strip_prefix("[ ]") {
         (false, text)
@@ -245,10 +242,7 @@ pub fn append(text: &str, title: &str, labels: &[String]) -> String {
 pub fn slug(title: &str) -> String {
     let mut out = String::new();
     let mut words = 0;
-    for word in title
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-    {
+    for word in title.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()) {
         let word = word.to_lowercase();
         if !out.is_empty() && out.len() + 1 + word.len() > 24 {
             break;
@@ -285,10 +279,7 @@ mod tests {
         assert_eq!(first.title, "Batch queue submits per frame");
         assert_eq!(first.labels, ["render"]);
         assert_eq!(first.assignee.as_deref(), Some("wren"));
-        assert_eq!(
-            first.description,
-            "Submit once per frame instead of once per command buffer. Flush when the batch hits kMaxBatch."
-        );
+        assert_eq!(first.description, "Submit once per frame instead of once per command buffer. Flush when the batch hits kMaxBatch.");
         assert_eq!(first.subtasks.len(), 2);
         assert!(first.subtasks[0].done);
         assert_eq!(first.subtasks[1].line, 7);

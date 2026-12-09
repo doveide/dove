@@ -306,8 +306,40 @@ pub fn declaration(line: &str) -> Option<String> {
     if heading_level(trimmed).is_some() && !line.starts_with(' ') {
         return Some(trimmed.chars().take(48).collect());
     }
-    const MODIFIERS: &[&str] = &["pub", "async", "unsafe", "const", "export", "default", "static", "public", "private", "protected", "abstract", "final", "extern", "override", "virtual"];
-    const KEYWORDS: &[&str] = &["fn", "impl", "struct", "enum", "trait", "mod", "union", "class", "def", "function", "interface", "func", "type", "namespace", "macro_rules!"];
+    const MODIFIERS: &[&str] = &[
+        "pub",
+        "async",
+        "unsafe",
+        "const",
+        "export",
+        "default",
+        "static",
+        "public",
+        "private",
+        "protected",
+        "abstract",
+        "final",
+        "extern",
+        "override",
+        "virtual",
+    ];
+    const KEYWORDS: &[&str] = &[
+        "fn",
+        "impl",
+        "struct",
+        "enum",
+        "trait",
+        "mod",
+        "union",
+        "class",
+        "def",
+        "function",
+        "interface",
+        "func",
+        "type",
+        "namespace",
+        "macro_rules!",
+    ];
     let mut rest = trimmed;
     loop {
         let word_end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());

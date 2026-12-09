@@ -165,9 +165,7 @@ pub fn builds(root: &Path) -> Vec<PathBuf> {
         .map(|entry| entry.path())
         .filter(|path| {
             path.is_dir()
-                && path
-                    .file_name()
-                    .is_some_and(|name| name.len() == 16 && name.to_string_lossy().chars().all(|ch| ch.is_ascii_hexdigit()))
+                && path.file_name().is_some_and(|name| name.len() == 16 && name.to_string_lossy().chars().all(|ch| ch.is_ascii_hexdigit()))
         })
         .collect();
     dirs.sort();

@@ -31,7 +31,10 @@ use super::{Admission, Budget, Compiled, Gates, NodePath, RunId, RunMode, contro
 use crate::{
     agent_loop::{Emit, now_ms},
     runtime::Shared,
-    subagent::{TaskResult, registry::{Desk, Spawner}},
+    subagent::{
+        TaskResult,
+        registry::{Desk, Spawner},
+    },
 };
 
 /// How often `Spend` may go out per run (≤ 4/s).
@@ -378,7 +381,9 @@ impl FlowRun {
     /// results reach their inputs as they did), and the run starts at it.
     /// `false`: that run or step isn't there, so it runs from the start.
     fn start_again(&self, again: &Json) -> bool {
-        let (Some(run), Some(node)) = (again.get("run").and_then(Json::as_str), again.get("node").and_then(Json::as_str)) else { return false };
+        let (Some(run), Some(node)) = (again.get("run").and_then(Json::as_str), again.get("node").and_then(Json::as_str)) else {
+            return false;
+        };
         let Some(record) = dove_flow::runs::RunStore::open(&self.cx.shared.agent_dir).find(run) else { return false };
         let Some(start) = record.steps().into_iter().find(|step| step.node == node).map(|step| step.from) else { return false };
         if self.node(node).is_none() {
@@ -569,15 +574,7 @@ impl FlowRun {
             return result;
         }
         self.enter(&node);
-        let mut cont = Cont {
-            copy: &copy,
-            spawner,
-            flow_run,
-            result,
-            notes: Vec::new(),
-            retries: HashMap::new(),
-            siblings: Vec::new(),
-        };
+        let mut cont = Cont { copy: &copy, spawner, flow_run, result, notes: Vec::new(), retries: HashMap::new(), siblings: Vec::new() };
         let payload = Payload::from_result(&node, &cont.result);
         self.cont_after(&mut cont, &node, &payload);
         self.leave(&node);
@@ -611,7 +608,7 @@ impl FlowRun {
             match hop.kind {
                 WireKind::Results => self.deliver(&hop, payload),
                 WireKind::HandsWorkTo => self.give_work(&hop, payload),
-                WireKind::CanTalk => {},
+                WireKind::CanTalk => {}
                 WireKind::RunsNext => {
                     self.pulse(&hop, Pulse::Token, self.token_label(from, port, payload), payload);
                     if hop.to == *cont.copy.node {
@@ -627,16 +624,16 @@ impl FlowRun {
                             *self.lock().flow_pending.entry(hop.to.clone()).or_default() += 1;
                             let result = cont.spawner.run_node(&hop.to, task, "", cont.copy.abort);
                             cont.siblings.push(result);
-                        },
+                        }
                         NodeKind::Agent(_) | NodeKind::TeamLead(_) | NodeKind::Swarm { .. } => self.next(&hop, payload),
                         _ => {
                             let fires = self.exec(&hop.to, &hop.port, payload, cont.copy.cwd, cont.copy.abort);
                             for (out, payload) in fires {
                                 self.cont_fire(cont, &hop.to, &out, &payload);
                             }
-                        },
+                        }
                     }
-                },
+                }
             }
         }
     }
@@ -688,8 +685,8 @@ impl FlowRun {
                 WireKind::RunsNext => {
                     self.pulse(&hop, Pulse::Token, self.token_label(from, port, payload), payload);
                     self.next(&hop, payload);
-                },
-                WireKind::CanTalk => {},
+                }
+                WireKind::CanTalk => {}
             }
         }
     }
@@ -716,7 +713,9 @@ impl FlowRun {
                 *used
             };
             if used > allowed {
-                if self.goes_on(hop) && let Some(from) = payload.from.clone() {
+                if self.goes_on(hop)
+                    && let Some(from) = payload.from.clone()
+                {
                     // "After that: go on": the check's other way out, as if it passed.
                     self.fire(&from, "yes", payload);
                     return;
@@ -809,7 +808,11 @@ impl FlowRun {
             *used
         };
         if used > allowed {
-            self.fail(format!("{}: {from} no — gave up after {allowed} {}", self.title(&hop.to), if allowed == 1 { "retry" } else { "retries" }));
+            self.fail(format!(
+                "{}: {from} no — gave up after {allowed} {}",
+                self.title(&hop.to),
+                if allowed == 1 { "retry" } else { "retries" }
+            ));
             return;
         }
         {
@@ -878,10 +881,8 @@ impl FlowRun {
                 self.set_node(node, NodeState::Done, Some(format!("{} of {} arrived", all.len(), wired.len())));
                 self.fire(node, "all", &joined);
                 self.fire(node, "then", &joined);
-            },
-            Err(arrived) => {
-                self.set_node(node, NodeState::Waiting, Some(format!("{arrived} of {} arrived", wired.len())))
-            },
+            }
+            Err(arrived) => self.set_node(node, NodeState::Waiting, Some(format!("{arrived} of {} arrived", wired.len()))),
         }
     }
 
@@ -954,28 +955,26 @@ impl FlowRun {
                     self.run_agent(path, port, payload);
                 }
                 Vec::new()
-            },
+            }
             NodeKind::Swarm { .. } => {
                 self.start_swarm(path, payload);
                 Vec::new()
-            },
+            }
             NodeKind::SwarmOutput { .. } => {
                 if port == "done" {
                     let (prefix, _) = split(path);
                     self.complete_swarm(&prefix.trim_end_matches('/').into());
                 }
                 Vec::new()
-            },
+            }
             NodeKind::Parallel { lanes } => {
                 let work = self.lock().work.get(path).cloned().unwrap_or_else(|| payload.clone());
                 self.set_node(path, NodeState::Done, None);
                 let work = Payload { from: Some(path.clone()), ..work };
                 (0..*lanes).map(|lane| (dove_flow::ports::lane(lane), work.clone())).collect()
-            },
+            }
             NodeKind::Branch { condition } => control::branch(self, path, condition, payload, abort),
-            NodeKind::LoopUntil { condition, max_rounds } => {
-                control::loop_until(self, path, port, condition, *max_rounds, payload, abort)
-            },
+            NodeKind::LoopUntil { condition, max_rounds } => control::loop_until(self, path, port, condition, *max_rounds, payload, abort),
             NodeKind::AskMeFirst { .. } => control::ask_me_first(self, path, &node.kind, payload, abort),
             NodeKind::RunCommand { .. }
             | NodeKind::RunTests { .. }
@@ -987,7 +986,7 @@ impl FlowRun {
                 self.lock().reported = true;
                 self.set_node(path, NodeState::Waiting, Some("reports when the run ends".into()));
                 Vec::new()
-            },
+            }
             NodeKind::WaitForAll { .. }
             | NodeKind::SwarmInput
             | NodeKind::OnPrompt
@@ -1213,7 +1212,9 @@ impl FlowRun {
         let unreached: Vec<NodePath> = {
             let state = self.lock();
             let mut scopes = vec![String::new()];
-            scopes.extend(state.reached.iter().filter(|path| state.open_swarms.contains(*path) || self.is_swarm(path)).map(|path| format!("{path}/")));
+            scopes.extend(
+                state.reached.iter().filter(|path| state.open_swarms.contains(*path) || self.is_swarm(path)).map(|path| format!("{path}/")),
+            );
             scopes
                 .iter()
                 .filter_map(|prefix| graph_at(&self.compiled.flow, prefix).map(|graph| (prefix, graph)))
@@ -1337,7 +1338,7 @@ impl FlowRun {
             let Some(node) = self.compiled.flow.graph.nodes.iter().find_map(|node| match &node.kind {
                 NodeKind::Agent(agent) if agent.definition.as_deref() == Some(definition.as_str()) || agent.role == *definition => {
                     Some(NodePath::from(node.id.as_str()))
-                },
+                }
                 _ => None,
             }) else {
                 continue;
@@ -1492,17 +1493,17 @@ impl FlowRun {
                 NodeState::Running => copies.started += 1,
                 NodeState::Done => copies.done += 1,
                 NodeState::Failed(_) => copies.failed += 1,
-                _ => {},
+                _ => {}
             }
             let copies = *copies;
             match &state {
                 NodeState::Running => {
                     st.running.insert(agent.clone(), node.clone());
-                },
+                }
                 NodeState::Done | NodeState::Failed(_) | NodeState::Skipped => {
                     st.running.remove(&agent);
-                },
-                _ => {},
+                }
+                _ => {}
             }
             let running = st.running.values().filter(|running| *running == node).count();
             let node_state = match &state {
@@ -1669,7 +1670,11 @@ impl FlowRun {
             .filter(|(_, payload)| payload.from.as_ref().and_then(|from| self.node(from)).is_some_and(|from| from.kind.agent().is_some()))
             .max_by_key(|(_, payload)| payload.text.len())?;
         let from = payload.from?;
-        let named = self.node(&from).and_then(|node| node.kind.agent()).and_then(|agent| agent.returns.as_ref()).map(|returns| returns.name.trim().to_owned());
+        let named = self
+            .node(&from)
+            .and_then(|node| node.kind.agent())
+            .and_then(|agent| agent.returns.as_ref())
+            .map(|returns| returns.name.trim().to_owned());
         let name = named.filter(|name| !name.is_empty()).unwrap_or(port);
         Some((from.clone(), self.title(&from), name))
     }
@@ -1739,7 +1744,12 @@ impl FlowRun {
     /// pill and the run's record say it); else "result".
     fn result_label(&self, payload: &Payload) -> String {
         match &payload.data {
-            Some(Json::Array(items)) => format!("{} · {} {}", payload.from.as_ref().map_or("results".to_owned(), |from| self.port_name(from)), items.len(), if items.len() == 1 { "result" } else { "results" }),
+            Some(Json::Array(items)) => format!(
+                "{} · {} {}",
+                payload.from.as_ref().map_or("results".to_owned(), |from| self.port_name(from)),
+                items.len(),
+                if items.len() == 1 { "result" } else { "results" }
+            ),
             _ if !payload.text.is_empty() => dove_flow::runs::lines(&payload.text),
             _ => "result".to_owned(),
         }
@@ -1757,7 +1767,7 @@ impl FlowRun {
         match self.node(node).map(|node| &node.kind) {
             Some(NodeKind::Swarm { swarm }) => {
                 self.compiled.flow.swarms.get(swarm).map(dove_flow::ports::swarm_outputs).unwrap_or_default()
-            },
+            }
             _ => Vec::new(),
         }
     }
@@ -1796,10 +1806,7 @@ impl FlowRun {
             let total = self.budget.spent();
             let mut nodes: Vec<(Option<NodePath>, f64)> = st.spend.iter().map(|(node, usd)| (node.clone(), *usd)).collect();
             nodes.sort_by(|a, b| a.0.cmp(&b.0));
-            nodes
-                .into_iter()
-                .map(|(node, node_usd)| FlowEvent::Spend { run: self.id.clone(), node, node_usd, total_usd: total })
-                .collect()
+            nodes.into_iter().map(|(node, node_usd)| FlowEvent::Spend { run: self.id.clone(), node, node_usd, total_usd: total }).collect()
         };
         for event in events {
             self.event(event);
@@ -1823,7 +1830,8 @@ impl FlowRun {
             let prefix = format!("{team}/");
             let mut state = self.lock();
             if let Some(limit) = swarm.spend {
-                let spent: f64 = state.spend.iter().filter(|(at, _)| at.as_ref().is_some_and(|at| at.starts_with(&prefix))).map(|(_, usd)| usd).sum();
+                let spent: f64 =
+                    state.spend.iter().filter(|(at, _)| at.as_ref().is_some_and(|at| at.starts_with(&prefix))).map(|(_, usd)| usd).sum();
                 if spent >= limit {
                     drop(state);
                     let why = format!("{} spent its ${limit:.2} for this run: no more of its members start.", self.title(&team));
@@ -1975,7 +1983,7 @@ impl FlowRun {
                 if !title.trim().is_empty() =>
             {
                 title.clone()
-            },
+            }
             NodeKind::RunCommand { .. } => "Run command".to_owned(),
             NodeKind::RunTests { .. } => "Run tests".to_owned(),
             NodeKind::Build { .. } => "Build".to_owned(),

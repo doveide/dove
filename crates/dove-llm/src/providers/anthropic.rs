@@ -7,16 +7,16 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use super::{
-    Ending, IMAGE_OMITTED, Provider, Turn, copilot, demote_thinking, endpoint, install_id, merge_headers,
-    normalize_tool_id, prepare_messages, resolve_effort, same_model, sha256_hex, thinking_budget, with_auth,
+    Ending, IMAGE_OMITTED, Provider, Turn, copilot, demote_thinking, endpoint, install_id, merge_headers, normalize_tool_id,
+    prepare_messages, resolve_effort, same_model, sha256_hex, thinking_budget, with_auth,
 };
 use crate::{
     http::{self, Failure},
     search::{SEARCH_SYSTEM, SearchAnswer, markers},
     sse::SseReader,
     types::{
-        AbortSignal, Api, AuthKind, CacheRetention, Content, Context, Effort, Message, Model, ResolvedAuth, StopReason,
-        StreamEvent, StreamOptions, ThinkingMode, ToolSpec, Usage, UserMessage, VOLATILE_SYSTEM_MARKERS,
+        AbortSignal, Api, AuthKind, CacheRetention, Content, Context, Effort, Message, Model, ResolvedAuth, StopReason, StreamEvent,
+        StreamOptions, ThinkingMode, ToolSpec, Usage, UserMessage, VOLATILE_SYSTEM_MARKERS,
     },
 };
 
@@ -109,7 +109,9 @@ impl Provider for AnthropicProvider {
                         log::debug!("anthropic: strict tool schema rejected; retrying without strict");
                         shape.strict_tools = false;
                     }
-                    Err(Failure::Http { status: 400, body, .. }) if shape.thinking_display && request.has_display && body.contains("display") => {
+                    Err(Failure::Http { status: 400, body, .. })
+                        if shape.thinking_display && request.has_display && body.contains("display") =>
+                    {
                         log::debug!("anthropic: thinking.display rejected; retrying without it");
                         shape.thinking_display = false;
                     }
@@ -185,11 +187,7 @@ fn claude_code_version() -> String {
     {
         return pinned;
     }
-    ADOPTED_CLAUDE_CODE_VERSION
-        .lock()
-        .ok()
-        .and_then(|adopted| adopted.clone())
-        .unwrap_or_else(|| CLAUDE_CODE_VERSION.to_owned())
+    ADOPTED_CLAUDE_CODE_VERSION.lock().ok().and_then(|adopted| adopted.clone()).unwrap_or_else(|| CLAUDE_CODE_VERSION.to_owned())
 }
 
 /// Adopt the minimum version a `claude_code_version_too_old` rejection
@@ -1029,9 +1027,14 @@ fn map_stop_reason(reason: &str) -> (StopReason, Option<String>) {
 /// One wire block of a search reply.
 enum SearchBlock {
     /// Text, and the sources its citations name.
-    Text { text: String, cited: Vec<usize> },
+    Text {
+        text: String,
+        cited: Vec<usize>,
+    },
     /// A `server_tool_use`: the search's input JSON.
-    Query { json: String },
+    Query {
+        json: String,
+    },
     Other,
 }
 
@@ -1070,7 +1073,11 @@ fn read_search_stream(body: impl Read, abort: &AbortSignal) -> Result<(SearchAns
                         SearchBlock::Text { text: block["text"].as_str().unwrap_or_default().to_owned(), cited }
                     }
                     "server_tool_use" => SearchBlock::Query {
-                        json: block.get("input").filter(|input| input.as_object().is_some_and(|map| !map.is_empty())).map(Value::to_string).unwrap_or_default(),
+                        json: block
+                            .get("input")
+                            .filter(|input| input.as_object().is_some_and(|map| !map.is_empty()))
+                            .map(Value::to_string)
+                            .unwrap_or_default(),
                     },
                     "web_search_tool_result" => {
                         first_result.get_or_insert(at);
@@ -1104,7 +1111,9 @@ fn read_search_stream(body: impl Read, abort: &AbortSignal) -> Result<(SearchAns
                 match (blocks.get_mut(at), delta["type"].as_str().unwrap_or_default()) {
                     (Some(SearchBlock::Text { text, .. }), "text_delta") => text.push_str(delta["text"].as_str().unwrap_or_default()),
                     (Some(SearchBlock::Text { cited, .. }), "citations_delta") => cited.push(cite(&mut answer, &delta["citation"])),
-                    (Some(SearchBlock::Query { json }), "input_json_delta") => json.push_str(delta["partial_json"].as_str().unwrap_or_default()),
+                    (Some(SearchBlock::Query { json }), "input_json_delta") => {
+                        json.push_str(delta["partial_json"].as_str().unwrap_or_default())
+                    }
                     _ => {}
                 }
             }
@@ -1203,8 +1212,7 @@ fn xxh64(data: &[u8], seed: u64) -> u64 {
     let len = data.len();
     let mut at = 0;
     let mut hash = if len >= 32 {
-        let mut lanes =
-            [seed.wrapping_add(XXH_P1).wrapping_add(XXH_P2), seed.wrapping_add(XXH_P2), seed, seed.wrapping_sub(XXH_P1)];
+        let mut lanes = [seed.wrapping_add(XXH_P1).wrapping_add(XXH_P2), seed.wrapping_add(XXH_P2), seed, seed.wrapping_sub(XXH_P1)];
         while at + 32 <= len {
             for (lane_index, lane) in lanes.iter_mut().enumerate() {
                 *lane = round(*lane, read64(at + lane_index * 8));
@@ -1442,9 +1450,11 @@ data: {"type":"message_stop"}
         let mut model = claude(&base);
         model.id = "claude-sonnet-4".into();
         model.max_tokens = 64_000;
-        model.thinking = Some(ThinkingSpec { mode: ThinkingMode::Budget, efforts: vec![Effort::Low, Effort::Medium, Effort::High], budgets: None });
+        model.thinking =
+            Some(ThinkingSpec { mode: ThinkingMode::Budget, efforts: vec![Effort::Low, Effort::Medium, Effort::High], budgets: None });
         let ctx = Context { system: vec!["sys".into()], messages: vec![user("tell a story")], tools: vec![] };
-        let opts = StreamOptions { effort: Some(Effort::Medium), max_tokens: Some(4096), cache: CacheRetention::Long, ..Default::default() };
+        let opts =
+            StreamOptions { effort: Some(Effort::Medium), max_tokens: Some(4096), cache: CacheRetention::Long, ..Default::default() };
         let (events, message) = collect(&AnthropicProvider, &model, &ctx, &opts, &api_key("sk-ant-key"));
         assert_eq!(message.stop_reason, StopReason::Length);
         assert_eq!(text_of(&events), "Once upon a time");
@@ -1477,7 +1487,12 @@ data: {"type":"message_stop"}
             content: vec![
                 Content::Thinking { thinking: "plan".into(), thinking_signature: Some("sig".into()) },
                 Content::RedactedThinking { data: "opaque".into() },
-                Content::ToolCall { id: "call_1|fc_1".into(), name: "read".into(), arguments: json!({ "path": "a" }), thought_signature: None },
+                Content::ToolCall {
+                    id: "call_1|fc_1".into(),
+                    name: "read".into(),
+                    arguments: json!({ "path": "a" }),
+                    thought_signature: None,
+                },
                 Content::ToolCall { id: "toolu_2".into(), name: "read".into(), arguments: json!({ "path": "b" }), thought_signature: None },
             ],
             api: Api::AnthropicMessages,
@@ -1585,8 +1600,12 @@ data: {"type":"message_stop"}
         let system = vec![json!({ "type": "text", "text": "s", "cache_control": cache })];
         let tools = vec![json!({ "name": "t", "cache_control": cache })];
         apply_prompt_caching(&mut wire, &system, Some(&tools), Some(&cache));
-        let marked: Vec<usize> =
-            wire.iter().enumerate().filter(|(_, m)| m.value["content"].as_array().unwrap().iter().any(|b| b.get("cache_control").is_some())).map(|(i, _)| i).collect();
+        let marked: Vec<usize> = wire
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.value["content"].as_array().unwrap().iter().any(|b| b.get("cache_control").is_some()))
+            .map(|(i, _)| i)
+            .collect();
         // 33 user turns: tail (64) plus the checkpoint 3 turns back from it (index 58).
         assert_eq!(marked, vec![58, 64]);
     }
@@ -1629,7 +1648,8 @@ data: {"type":"message_stop"}
         let (base, _requests) = serve(vec![(
             400,
             "application/json",
-            br#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 250000 tokens > 200000 maximum"}}"#.to_vec(),
+            br#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 250000 tokens > 200000 maximum"}}"#
+                .to_vec(),
         )]);
         let model = claude(&base);
         let ctx = Context { system: vec![], messages: vec![user("hi")], tools: vec![] };
@@ -1658,7 +1678,11 @@ data: {"type":"message_stop"}
             event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n\
             event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
         let (base, requests) = serve(vec![
-            (400, "application/json", br#"{"type":"error","error":{"type":"invalid_request_error","message":"tools.0.strict: schema not supported"}}"#.to_vec()),
+            (
+                400,
+                "application/json",
+                br#"{"type":"error","error":{"type":"invalid_request_error","message":"tools.0.strict: schema not supported"}}"#.to_vec(),
+            ),
             sse(ok),
         ]);
         let ctx = Context { system: vec![], messages: vec![user("hi")], tools: vec![tool("edit", true)] };

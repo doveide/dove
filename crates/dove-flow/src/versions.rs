@@ -29,8 +29,12 @@ pub enum Source {
     /// The file now, not committed yet.
     Now,
     /// A save on this computer, with its note.
-    Save { note: Option<String> },
-    Commit { hash: String },
+    Save {
+        note: Option<String>,
+    },
+    Commit {
+        hash: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -114,12 +118,19 @@ pub fn compose(now: Option<&Flow>, commits: &[Commit], saves: &[Save], me: &Me, 
             Some(older) => {
                 let changes = diff::diff(&older.3, flow, model_name).changes;
                 (diff::summary(&changes), changes)
-            },
+            }
             None => match source {
                 Source::Commit { hash } => {
                     let subject = commits.iter().find(|commit| &commit.hash == hash).map(|commit| commit.subject.trim().to_owned());
-                    (if commits.last().is_some_and(|last| &last.hash == hash) { "First version".to_owned() } else { subject.unwrap_or_default() }, Vec::new())
-                },
+                    (
+                        if commits.last().is_some_and(|last| &last.hash == hash) {
+                            "First version".to_owned()
+                        } else {
+                            subject.unwrap_or_default()
+                        },
+                        Vec::new(),
+                    )
+                }
                 _ => ("First version".to_owned(), Vec::new()),
             },
         };
@@ -155,7 +166,14 @@ mod tests {
     }
 
     fn commit(hash: &str, at: i64, author: &str, flow: Flow) -> Commit {
-        Commit { hash: hash.into(), author: author.into(), email: format!("{}@x", author.to_lowercase()), at, subject: format!("subject {hash}"), flow: Some(flow) }
+        Commit {
+            hash: hash.into(),
+            author: author.into(),
+            email: format!("{}@x", author.to_lowercase()),
+            at,
+            subject: format!("subject {hash}"),
+            flow: Some(flow),
+        }
     }
 
     /// Now, the saves since the last commit, then the commits; each says
@@ -207,7 +225,8 @@ mod tests {
         let old = Flow { id: id(1), ..with_model("anthropic/claude-haiku-5") };
         let now = Flow { id: id(2), ..with_model("anthropic/claude-opus-5-5") };
         let commits = [commit("a1", 1_000, "Me", old.clone())];
-        let saves = [Save { at_ms: 2_000_000, note: None, flow: old }, Save { at_ms: 3_000_000, note: None, flow: Flow { id: id(2), ..base() } }];
+        let saves =
+            [Save { at_ms: 2_000_000, note: None, flow: old }, Save { at_ms: 3_000_000, note: None, flow: Flow { id: id(2), ..base() } }];
         let versions = compose(Some(&now), &commits, &saves, &Me::default(), &diff::model_label);
         assert_eq!(versions.len(), 2);
         assert!(versions.iter().all(|version| version.flow.id == id(2)));

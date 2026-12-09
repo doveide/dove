@@ -60,15 +60,12 @@ impl PlanState {
         let word: String = raw.trim().to_ascii_lowercase().chars().map(|c| if c == '-' || c == ' ' { '_' } else { c }).collect();
         match word.as_str() {
             "todo" | "to_do" | "pending" | "open" | "not_started" | "planned" | "queued" | "new" | "next" => Some(Self::Todo),
-            "doing" | "in_progress" | "inprogress" | "active" | "started" | "working" | "current" | "wip" | "ongoing"
-            | "running" => Some(Self::Doing),
-            "done" | "complete" | "completed" | "finished" | "closed" | "resolved" | "passed" | "checked" | "ok" => {
-                Some(Self::Done)
-            },
+            "doing" | "in_progress" | "inprogress" | "active" | "started" | "working" | "current" | "wip" | "ongoing" | "running" => {
+                Some(Self::Doing)
+            }
+            "done" | "complete" | "completed" | "finished" | "closed" | "resolved" | "passed" | "checked" | "ok" => Some(Self::Done),
             "blocked" | "stuck" | "waiting" | "on_hold" | "failed" => Some(Self::Blocked),
-            "dropped" | "cancelled" | "canceled" | "skipped" | "abandoned" | "removed" | "wontfix" | "obsolete" => {
-                Some(Self::Dropped)
-            },
+            "dropped" | "cancelled" | "canceled" | "skipped" | "abandoned" | "removed" | "wontfix" | "obsolete" => Some(Self::Dropped),
             _ => None,
         }
     }
@@ -148,20 +145,17 @@ impl Plan {
             (Some(set), None) => {
                 self.set(set)?;
                 Ok(self.whole())
-            },
+            }
             (None, Some(update)) => {
                 let changed = self.update(update)?;
                 if view {
                     return Ok(self.whole());
                 }
-                let mut rows: Vec<String> = changed
-                    .iter()
-                    .filter_map(|id| self.items.iter().find(|item| item.id == *id))
-                    .map(PlanItem::row)
-                    .collect();
+                let mut rows: Vec<String> =
+                    changed.iter().filter_map(|id| self.items.iter().find(|item| item.id == *id)).map(PlanItem::row).collect();
                 rows.push(count(&self.items));
                 Ok(rows.join("\n"))
-            },
+            }
             (None, None) if view => Ok(self.whole()),
             (None, None) => Err(USAGE.into()),
         }
@@ -214,7 +208,7 @@ impl Plan {
                     let id = next;
                     next = next.saturating_add(1);
                     id
-                },
+                }
             };
             items.push(PlanItem { id, text: text.to_owned(), status, note: note.map(str::to_owned) });
         }
@@ -241,10 +235,8 @@ impl Plan {
             if !change.is_object() {
                 return Err(format!("{at}: expected a change like {{\"id\": 2, \"status\": \"done\"}}."));
             }
-            let id = change
-                .get("id")
-                .and_then(item_id)
-                .ok_or_else(|| format!("{at}: `id` is missing: the number before an item's text."))?;
+            let id =
+                change.get("id").and_then(item_id).ok_or_else(|| format!("{at}: `id` is missing: the number before an item's text."))?;
             let Some(item) = items.iter_mut().find(|item| item.id == id) else {
                 return Err(match self.items.is_empty() {
                     true => format!("{at}: there is no plan yet; make one with `set`."),
@@ -256,15 +248,16 @@ impl Plan {
                 None => None,
             };
             let text = match change.get("text").filter(|raw| !raw.is_null()) {
-                Some(raw) => {
-                    Some(raw.as_str().map(str::trim).filter(|text| !text.is_empty()).ok_or_else(|| format!("{at}: `text` can't be empty."))?)
-                },
+                Some(raw) => Some(
+                    raw.as_str().map(str::trim).filter(|text| !text.is_empty()).ok_or_else(|| format!("{at}: `text` can't be empty."))?,
+                ),
                 None => None,
             };
             // `note: ""` clears it.
-            let note = change.get("note").filter(|raw| !raw.is_null()).map(|raw| {
-                raw.as_str().map(str::trim).filter(|note| !note.is_empty()).map(str::to_owned)
-            });
+            let note = change
+                .get("note")
+                .filter(|raw| !raw.is_null())
+                .map(|raw| raw.as_str().map(str::trim).filter(|note| !note.is_empty()).map(str::to_owned));
             if status.is_none() && text.is_none() && note.is_none() {
                 return Err(format!("{at}: nothing to change; send `status`, `text` or `note`."));
             }
@@ -333,7 +326,9 @@ fn count(items: &[PlanItem]) -> String {
 
 fn needs_note(at: &str, status: PlanState, head: &str) -> String {
     let name = status.name();
-    format!("{at}: a `{name}` item needs a `note` saying why, e.g. {{{head}, \"status\": \"{name}\", \"note\": \"waiting for the API key\"}}.")
+    format!(
+        "{at}: a `{name}` item needs a `note` saying why, e.g. {{{head}, \"status\": \"{name}\", \"note\": \"waiting for the API key\"}}."
+    )
 }
 
 /// `1, 2, 4`.
@@ -453,13 +448,13 @@ pub fn replay(branch: &[Entry]) -> Vec<PlanItem> {
                         calls.insert(id.as_str(), arguments);
                     }
                 }
-            },
+            }
             Message::ToolResult(result) if result.tool_name == NAME && !result.is_error => {
                 if let Some(args) = calls.get(result.tool_call_id.as_str()) {
                     let _ = plan.apply(args);
                 }
-            },
-            _ => {},
+            }
+            _ => {}
         }
     }
     plan.items
@@ -517,7 +512,8 @@ mod tests {
     fn set_numbers_new_items_and_keeps_numbers_sent() {
         let h = Harness::new();
         let tool = PlanTool::new();
-        let (text, failed, plan) = call(&h, &tool, json!({ "set": [{ "text": "Read the spec" }, "Write the parser", { "text": "Test it" }] }));
+        let (text, failed, plan) =
+            call(&h, &tool, json!({ "set": [{ "text": "Read the spec" }, "Write the parser", { "text": "Test it" }] }));
         assert!(!failed, "{text}");
         assert_eq!(text, "[ ] 1 Read the spec\n[ ] 2 Write the parser\n[ ] 3 Test it\n0/3 done");
         assert_eq!(plan.unwrap().len(), 3);
@@ -555,7 +551,11 @@ mod tests {
         );
         assert!(!failed, "{text}");
         assert_eq!(states(&plan.unwrap()), [(1, PlanState::Done), (2, PlanState::Doing), (3, PlanState::Todo)]);
-        let (text, failed, plan) = call(&h, &tool, json!({ "update": [{ "id": 3, "status": "cancelled", "note": "not needed" }, { "id": 2, "status": "complete" }] }));
+        let (text, failed, plan) = call(
+            &h,
+            &tool,
+            json!({ "update": [{ "id": 3, "status": "cancelled", "note": "not needed" }, { "id": 2, "status": "complete" }] }),
+        );
         assert!(!failed, "{text}");
         assert_eq!(states(&plan.unwrap()), [(1, PlanState::Done), (2, PlanState::Done), (3, PlanState::Dropped)]);
         assert_eq!(PlanState::parse("in-progress"), Some(PlanState::Doing));
@@ -571,15 +571,16 @@ mod tests {
         assert!(text.contains("needs a `note`") && text.contains("\"id\": 1, \"status\": \"blocked\""), "{text}");
         let (text, failed, _) = call(&h, &tool, json!({ "set": [{ "text": "Docs", "status": "dropped" }] }));
         assert!(failed && text.contains("`dropped` item needs a `note`"), "{text}");
-        let (text, failed, _) = call(&h, &tool, json!({ "update": [
+        let (text, failed, _) = call(
+            &h,
+            &tool,
+            json!({ "update": [
             { "id": 1, "status": "blocked", "note": "waiting for the API key" },
             { "id": 2, "status": "dropped", "note": "covered by the README" },
-        ] }));
-        assert!(!failed, "{text}");
-        assert_eq!(
-            text,
-            "[!] 1 Deploy — waiting for the API key\n[-] 2 Docs — covered by the README\n0/1 done, 1 blocked, 1 dropped"
+        ] }),
         );
+        assert!(!failed, "{text}");
+        assert_eq!(text, "[!] 1 Deploy — waiting for the API key\n[-] 2 Docs — covered by the README\n0/1 done, 1 blocked, 1 dropped");
         // Clearing the note of a blocked item is refused too.
         let (_, failed, _) = call(&h, &tool, json!({ "update": [{ "id": 1, "note": "" }] }));
         assert!(failed);
@@ -691,8 +692,14 @@ mod tests {
 
     #[test]
     fn stop_reminder_lists_open_items_unless_one_is_blocked() {
-        let item = |id: u32, status: PlanState, note: Option<&str>| PlanItem { id, text: format!("step {id}"), status, note: note.map(str::to_owned) };
-        let reminder = stop_reminder(&[item(1, PlanState::Done, None), item(2, PlanState::Doing, None), item(3, PlanState::Todo, None)]).unwrap();
+        let item = |id: u32, status: PlanState, note: Option<&str>| PlanItem {
+            id,
+            text: format!("step {id}"),
+            status,
+            note: note.map(str::to_owned),
+        };
+        let reminder =
+            stop_reminder(&[item(1, PlanState::Done, None), item(2, PlanState::Doing, None), item(3, PlanState::Todo, None)]).unwrap();
         assert!(reminder.contains("[>] 2 step 2\n[ ] 3 step 3"), "{reminder}");
         assert!(!reminder.contains("step 1"), "{reminder}");
         assert_eq!(stop_reminder(&[item(1, PlanState::Done, None), item(2, PlanState::Dropped, Some("not needed"))]), None);

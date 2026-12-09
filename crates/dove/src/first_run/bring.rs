@@ -91,14 +91,14 @@ impl BringDialog {
     }
 
     fn bring(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let picked: Vec<(&'static str, Value)> = self
-            .found
-            .settings
-            .iter()
-            .filter(|(id, _)| if FONT_IDS.contains(id) { self.font } else { self.settings })
-            .cloned()
-            .collect();
-        let said = import::apply(&self.found, self.source, Picks { settings: &picked, keys: self.keys, theme: self.theme, extensions: self.extensions }, cx);
+        let picked: Vec<(&'static str, Value)> =
+            self.found.settings.iter().filter(|(id, _)| if FONT_IDS.contains(id) { self.font } else { self.settings }).cloned().collect();
+        let said = import::apply(
+            &self.found,
+            self.source,
+            Picks { settings: &picked, keys: self.keys, theme: self.theme, extensions: self.extensions },
+            cx,
+        );
         crate::workspace::notify(window, cx, crate::project::NoticeLevel::Success, said);
         cx.emit(BringEvent::Close);
     }
@@ -182,11 +182,36 @@ impl Render for BringDialog {
                 .flex()
                 .flex_col()
                 .child(item("bring-theme", self.theme, found.theme.is_some(), "Theme", theme_line, |this| this.theme = !this.theme, false))
-                .child(item("bring-font", self.font, font_line.is_some(), "Font", font_line.unwrap_or_else(|| "Not set".into()), |this| this.font = !this.font, false))
+                .child(item(
+                    "bring-font",
+                    self.font,
+                    font_line.is_some(),
+                    "Font",
+                    font_line.unwrap_or_else(|| "Not set".into()),
+                    |this| this.font = !this.font,
+                    false,
+                ))
                 .child(item("bring-keys", self.keys, true, "Keyboard shortcuts", keys_line, |this| this.keys = !this.keys, false))
-                .child(item("bring-settings", self.settings, !other_labels.is_empty(), "Editor settings", other_line, |this| this.settings = !this.settings, false))
+                .child(item(
+                    "bring-settings",
+                    self.settings,
+                    !other_labels.is_empty(),
+                    "Editor settings",
+                    other_line,
+                    |this| this.settings = !this.settings,
+                    false,
+                ))
                 .child(
-                    item("bring-extensions", self.extensions, !found.built_in.is_empty(), "Extensions", extensions_line, |this| this.extensions = !this.extensions, true).child(
+                    item(
+                        "bring-extensions",
+                        self.extensions,
+                        !found.built_in.is_empty(),
+                        "Extensions",
+                        extensions_line,
+                        |this| this.extensions = !this.extensions,
+                        true,
+                    )
+                    .child(
                         div()
                             .id("bring-see-list")
                             .flex_none()
@@ -219,7 +244,13 @@ impl Render for BringDialog {
                 })
                 .into_any_element()
         } else {
-            div().py(px(10.)).text_size(px(12.5)).line_height(px(18.)).text_color(t.text_secondary).child("Dove didn't find VS Code or Cursor settings on this computer.").into_any_element()
+            div()
+                .py(px(10.))
+                .text_size(px(12.5))
+                .line_height(px(18.))
+                .text_color(t.text_secondary)
+                .child("Dove didn't find VS Code or Cursor settings on this computer.")
+                .into_any_element()
         };
         let present = found.present;
         ui::card("bring-dialog", 540., &t)
@@ -250,16 +281,16 @@ impl Render for BringDialog {
             .child(
                 ui::foot(&t)
                     .child(ui::foot_note("Nothing changes until you press Bring over", &t))
-                    .child(ui::outline_btn("bring-cancel", "Cancel", None, &t).on_click(cx.listener(|_, _, _, cx| cx.emit(BringEvent::Close))))
                     .child(
-                        ui::blue_btn("bring-over", "Bring over", None, &t)
-                            .when(!present, |this| this.opacity(0.5))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if present {
-                                    this.bring(window, cx);
-                                }
-                            })),
-                    ),
+                        ui::outline_btn("bring-cancel", "Cancel", None, &t).on_click(cx.listener(|_, _, _, cx| cx.emit(BringEvent::Close))),
+                    )
+                    .child(ui::blue_btn("bring-over", "Bring over", None, &t).when(!present, |this| this.opacity(0.5)).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            if present {
+                                this.bring(window, cx);
+                            }
+                        }),
+                    )),
             )
     }
 }
@@ -272,7 +303,12 @@ mod tests {
 
     #[test]
     fn the_font_reads_as_one_line() {
-        let settings = vec![("appearance.code_font", json!("'JetBrains Mono', Consolas, monospace")), ("appearance.code_size", json!(14.0)), ("appearance.ligatures", json!(true)), ("editor.tab_size", json!(2))];
+        let settings = vec![
+            ("appearance.code_font", json!("'JetBrains Mono', Consolas, monospace")),
+            ("appearance.code_size", json!(14.0)),
+            ("appearance.ligatures", json!(true)),
+            ("editor.tab_size", json!(2)),
+        ];
         assert_eq!(font_line(&settings).as_deref(), Some("JetBrains Mono, 14 px, ligatures on"));
         assert_eq!(font_line(&[("editor.tab_size", json!(2))]), None);
     }

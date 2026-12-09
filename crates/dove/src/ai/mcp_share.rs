@@ -175,8 +175,9 @@ pub fn row(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
         (false, 1) => "Add it",
         (false, _) => "Add them",
     };
-    let button = kit::primary_button("mcp-share-add", label, &t, |_, cx| add(cx))
-        .managed_tooltip(|window, cx| Tooltip::new("Adds each one's command or URL to Dove's own servers. Keys and secrets aren't copied.").build(window, cx));
+    let button = kit::primary_button("mcp-share-add", label, &t, |_, cx| add(cx)).managed_tooltip(|window, cx| {
+        Tooltip::new("Adds each one's command or URL to Dove's own servers. Keys and secrets aren't copied.").build(window, cx)
+    });
     div()
         .flex()
         .items_center()

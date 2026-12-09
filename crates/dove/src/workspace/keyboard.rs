@@ -140,7 +140,9 @@ impl Workspace {
         match area {
             Area::Files => self.code_part_focus(true, cx),
             Area::Agents => self.code_part_focus(false, cx),
-            Area::Terminal => self.active_terminal.as_ref().and_then(WeakEntity::upgrade).map(|terminal| terminal.read(cx).focus_handle(cx)),
+            Area::Terminal => {
+                self.active_terminal.as_ref().and_then(WeakEntity::upgrade).map(|terminal| terminal.read(cx).focus_handle(cx))
+            }
             Area::TopBar => self.keys.top_bar.clone(),
             Area::Editor => {
                 if self.views.current() == ViewKind::Code {
@@ -163,7 +165,9 @@ impl Workspace {
             areas.push(Area::Files);
         }
         areas.push(Area::Editor);
-        if self.dock_area.read(cx).is_dock_open(DockPlacement::Bottom) && self.active_terminal.as_ref().is_some_and(|terminal| terminal.upgrade().is_some()) {
+        if self.dock_area.read(cx).is_dock_open(DockPlacement::Bottom)
+            && self.active_terminal.as_ref().is_some_and(|terminal| terminal.upgrade().is_some())
+        {
             areas.push(Area::Terminal);
         }
         if layout.agents_panel {
@@ -248,9 +252,15 @@ impl Workspace {
             Area::Files => (left > px(0.)).then(|| Bounds::new(all.origin, size(left, all.size.height))),
             Area::Agents => (right > px(0.)).then(|| Bounds::new(point(all.right() - right, all.origin.y), size(right, all.size.height))),
             Area::Terminal if beside => Some(Bounds::new(point(all.right() - right - bottom, all.origin.y), size(bottom, all.size.height))),
-            Area::Terminal => Some(Bounds::new(point(all.origin.x + left, all.bottom() - bottom), size(all.size.width - left - right, bottom))),
+            Area::Terminal => {
+                Some(Bounds::new(point(all.origin.x + left, all.bottom() - bottom), size(all.size.width - left - right, bottom)))
+            }
             Area::Editor => {
-                let (width, height) = if beside { (all.size.width - left - right - bottom, all.size.height) } else { (all.size.width - left - right, all.size.height - bottom) };
+                let (width, height) = if beside {
+                    (all.size.width - left - right - bottom, all.size.height)
+                } else {
+                    (all.size.width - left - right, all.size.height - bottom)
+                };
                 Some(Bounds::new(point(all.origin.x + left, all.origin.y), size(width, height)))
             }
             Area::TopBar => None,
@@ -396,7 +406,11 @@ impl Workspace {
                 if self.keys.looked
                     && let Some(before) = self.keys.seen.get(&id).copied()
                 {
-                    let role = task.agents.iter().find(|agent| agent.activity.as_ref() == "needs you").map_or(crate::kit::Role::Ai, |agent| agent.role);
+                    let role = task
+                        .agents
+                        .iter()
+                        .find(|agent| agent.activity.as_ref() == "needs you")
+                        .map_or(crate::kit::Role::Ai, |agent| agent.role);
                     let request = task.request.as_ref().map(|request| crate::palette::request_label(role, request));
                     let hint = request_hint(shown == Some(id), &allow, &jump);
                     if let Some(said) = announcement(&task.title, before, now, request.as_deref(), &hint, level) {
@@ -444,7 +458,16 @@ mod tests {
         let working = Seen { column: Column::Working, done: 1 };
         let asks = Seen { column: Column::NeedsYou, done: 1 };
         let step = Seen { column: Column::Working, done: 2 };
-        let said = |before, now, level| announcement("gutter debounce", before, now, Some("Reviewer wants to run cargo test"), &request_hint(true, "Alt A", "Ctrl Shift N"), level);
+        let said = |before, now, level| {
+            announcement(
+                "gutter debounce",
+                before,
+                now,
+                Some("Reviewer wants to run cargo test"),
+                &request_hint(true, "Alt A", "Ctrl Shift N"),
+                level,
+            )
+        };
         assert_eq!(
             said(working, asks, ReadOut::Needs).as_deref(),
             Some("gutter debounce needs you: Reviewer wants to run cargo test. Alt A to allow.")

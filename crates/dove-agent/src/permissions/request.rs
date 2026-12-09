@@ -110,7 +110,7 @@ fn command(line: &str, cwd: Option<&Path>) -> PermissionRequest {
                 files,
                 ..Default::default()
             }
-        },
+        }
         Category::Internet if installs(words) => install(line, words, subject),
         Category::Internet => {
             let urls = rules::urls(words);
@@ -120,7 +120,10 @@ fn command(line: &str, cwd: Option<&Path>) -> PermissionRequest {
                 Some(url) if rules::only_reads(words) && segments(line).len() == 1 => PermissionRequest {
                     kind: RequestKind::Internet,
                     subject: format!("GET {url}"),
-                    facts: vec![fact(FactMark::Check, "Only reads the page"), fact(FactMark::Lock, "Sends the address, nothing from your code")],
+                    facts: vec![
+                        fact(FactMark::Check, "Only reads the page"),
+                        fact(FactMark::Lock, "Sends the address, nothing from your code"),
+                    ],
                     ..Default::default()
                 },
                 Some(url) => PermissionRequest {
@@ -129,9 +132,14 @@ fn command(line: &str, cwd: Option<&Path>) -> PermissionRequest {
                     facts: vec![fact(FactMark::Warn, format!("Sends data to {}", rules::host(url).unwrap_or_else(|| url.clone())))],
                     ..Default::default()
                 },
-                None => PermissionRequest { kind: RequestKind::Internet, subject, facts: vec![fact(FactMark::Online, "Uses the internet")], ..Default::default() },
+                None => PermissionRequest {
+                    kind: RequestKind::Internet,
+                    subject,
+                    facts: vec![fact(FactMark::Online, "Uses the internet")],
+                    ..Default::default()
+                },
             }
-        },
+        }
         _ => {
             let mut facts = Vec::new();
             if parts.iter().all(|(words, category)| *category == Category::Run && only_builds(words)) {
@@ -144,7 +152,7 @@ fn command(line: &str, cwd: Option<&Path>) -> PermissionRequest {
                 facts.push(fact(FactMark::Offline, "Doesn't use the internet"));
             }
             PermissionRequest { kind: RequestKind::Run, subject, facts, ..Default::default() }
-        },
+        }
     }
 }
 
@@ -176,8 +184,10 @@ fn installs(words: &[String]) -> bool {
         "npm" | "pnpm" | "bun" | "yarn" => matches!(first, Some("install" | "i" | "add" | "ci")) || (name == "yarn" && first.is_none()),
         "pip" | "pip3" | "cargo" | "gem" | "go" | "brew" | "winget" | "choco" | "scoop" | "apt" | "apt-get" | "dnf" | "yum" => {
             first == Some("install")
-        },
-        "python" | "python3" | "py" => args.windows(2).any(|pair| pair[0] == "-m" && pair[1] == "pip") && args.iter().any(|arg| arg == "install"),
+        }
+        "python" | "python3" | "py" => {
+            args.windows(2).any(|pair| pair[0] == "-m" && pair[1] == "pip") && args.iter().any(|arg| arg == "install")
+        }
         "uv" | "poetry" => matches!(first, Some("add" | "pip")),
         _ => false,
     }
@@ -225,12 +235,20 @@ fn only_builds(words: &[String]) -> bool {
     let (name, args) = command_words(words);
     let first = args.iter().find(|arg| !arg.starts_with('-')).map(String::as_str);
     match name.as_str() {
-        "cargo" => matches!(first, Some("check" | "build" | "b" | "test" | "t" | "bench" | "clippy" | "doc" | "tree" | "metadata" | "nextest")),
+        "cargo" => {
+            matches!(first, Some("check" | "build" | "b" | "test" | "t" | "bench" | "clippy" | "doc" | "tree" | "metadata" | "nextest"))
+        }
         "git" => matches!(first, Some("status" | "diff" | "log" | "show" | "blame" | "branch" | "rev-parse")),
         "go" => matches!(first, Some("build" | "test" | "vet")),
         "dotnet" => matches!(first, Some("build" | "test")),
-        "npm" | "pnpm" | "yarn" | "bun" => matches!(first, Some("test" | "t")) || (first == Some("run") && args.iter().any(|arg| matches!(arg.as_str(), "test" | "lint" | "build" | "check" | "typecheck"))),
-        "pytest" | "tsc" | "eslint" | "mypy" | "ruff" | "ls" | "dir" | "cat" | "type" | "head" | "tail" | "wc" | "grep" | "rg" | "tree" => true,
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            matches!(first, Some("test" | "t"))
+                || (first == Some("run")
+                    && args.iter().any(|arg| matches!(arg.as_str(), "test" | "lint" | "build" | "check" | "typecheck")))
+        }
+        "pytest" | "tsc" | "eslint" | "mypy" | "ruff" | "ls" | "dir" | "cat" | "type" | "head" | "tail" | "wc" | "grep" | "rg" | "tree" => {
+            true
+        }
         _ => false,
     }
 }
@@ -252,7 +270,11 @@ fn push(line: &str, parts: &[(Vec<String>, Category)], cwd: Option<&Path>) -> Pe
     let pull_request = parts.iter().find_map(|(words, _)| {
         let (name, args) = command_words(words);
         (name == "gh" && args.first().is_some_and(|arg| arg == "pr") && args.get(1).is_some_and(|arg| arg == "create")).then(|| {
-            words.windows(2).find(|pair| pair[0] == "--title" || pair[0] == "-t").map(|pair| pair[1].clone()).unwrap_or_else(|| "A new pull request".to_owned())
+            words
+                .windows(2)
+                .find(|pair| pair[0] == "--title" || pair[0] == "-t")
+                .map(|pair| pair[1].clone())
+                .unwrap_or_else(|| "A new pull request".to_owned())
         })
     });
     let info = match (git_push, cwd) {
@@ -268,7 +290,7 @@ fn push(line: &str, parts: &[(Vec<String>, Category)], cwd: Option<&Path>) -> Pe
             let mut info = info.unwrap_or_default();
             info.pull_request = pull_request;
             Some(info)
-        },
+        }
     };
     PermissionRequest { kind: RequestKind::Push, subject: line.trim().to_owned(), facts, push, ..Default::default() }
 }
@@ -278,8 +300,10 @@ const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 /// `feat/x → origin` and `3 commits · 4 files · +38 −11` for a `git push`.
 fn git_push_info(words: &[String], cwd: &Path) -> PushInfo {
-    let git = |args: &[&str]| crate::subagent::isolation::git(cwd, args).ok().map(|out| out.trim().to_owned()).filter(|out| !out.is_empty());
-    let after: Vec<&String> = words.iter().skip_while(|word| word.as_str() != "push").skip(1).filter(|word| !word.starts_with('-')).collect();
+    let git =
+        |args: &[&str]| crate::subagent::isolation::git(cwd, args).ok().map(|out| out.trim().to_owned()).filter(|out| !out.is_empty());
+    let after: Vec<&String> =
+        words.iter().skip_while(|word| word.as_str() != "push").skip(1).filter(|word| !word.starts_with('-')).collect();
     let branch = after
         .get(1)
         .map(|refspec| refspec.split(':').next().unwrap_or(refspec).to_owned())
@@ -288,11 +312,8 @@ fn git_push_info(words: &[String], cwd: &Path) -> PushInfo {
     let remote = after.first().map(|remote| (*remote).clone()).unwrap_or_else(|| "origin".to_owned());
     let base = format!("{remote}/{branch}");
     let range = if git(&["rev-parse", "--verify", "--quiet", &base]).is_some() { format!("{base}..{branch}") } else { String::new() };
-    let commits = if range.is_empty() {
-        git(&["rev-list", "--count", &branch, "--not", "--remotes"])
-    } else {
-        git(&["rev-list", "--count", &range])
-    };
+    let commits =
+        if range.is_empty() { git(&["rev-list", "--count", &branch, "--not", "--remotes"]) } else { git(&["rev-list", "--count", &range]) };
     // Nothing of the branch on the remote: what it sends is its commits
     // no remote has, from the parent of the oldest (or from nothing, when
     // the branch's first commit is among them).
@@ -327,7 +348,7 @@ fn parse_shortstat(text: &str) -> (usize, usize, usize) {
             Some(word) if word.starts_with("file") => out.0 = n,
             Some(word) if word.starts_with("insertion") => out.1 = n,
             Some(word) if word.starts_with("deletion") => out.2 = n,
-            _ => {},
+            _ => {}
         }
     }
     out
@@ -338,7 +359,8 @@ fn edit(tool: &str, args: &Value, cwd: Option<&Path>, project: Option<&str>) -> 
         Some(files) if !files.is_empty() => files.iter().collect(),
         _ => vec![args],
     };
-    let path_of = |entry: &Value| entry.get("path").and_then(Value::as_str).map(str::trim).filter(|path| !path.is_empty()).map(str::to_owned);
+    let path_of =
+        |entry: &Value| entry.get("path").and_then(Value::as_str).map(str::trim).filter(|path| !path.is_empty()).map(str::to_owned);
     let paths: Vec<String> = entries.iter().filter_map(|entry| path_of(entry)).collect();
     if deletes_a_file(args) {
         let files: Vec<String> = entries
@@ -368,7 +390,7 @@ fn edit(tool: &str, args: &Value, cwd: Option<&Path>, project: Option<&str>) -> 
                 diff,
                 ..Default::default()
             }
-        },
+        }
         None => {
             let mut subject = paths.first().map(|path| shown_path(path, cwd)).unwrap_or_default();
             if paths.len() > 1 {
@@ -381,7 +403,7 @@ fn edit(tool: &str, args: &Value, cwd: Option<&Path>, project: Option<&str>) -> 
                 diff,
                 ..Default::default()
             }
-        },
+        }
     }
 }
 
@@ -412,11 +434,17 @@ pub fn changes_rules(tool: &str, args: &Value, cwd: &Path, agent_dir: Option<&Pa
         return false;
     }
     let key = |path: &Path| crate::tools::util::lexical_normalize(path).to_string_lossy().replace('\\', "/").to_lowercase();
-    let guarded: Vec<String> = [Some(rules::project_file(cwd)), Some(cwd.join(".dove").join("settings.json")), agent_dir.map(rules::user_file), agent_dir.map(|dir| dir.join("config.json")), agent_dir.map(super::trust::file)]
-        .into_iter()
-        .flatten()
-        .map(|path| key(&path))
-        .collect();
+    let guarded: Vec<String> = [
+        Some(rules::project_file(cwd)),
+        Some(cwd.join(".dove").join("settings.json")),
+        agent_dir.map(rules::user_file),
+        agent_dir.map(|dir| dir.join("config.json")),
+        agent_dir.map(super::trust::file),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|path| key(&path))
+    .collect();
     paths(args).into_iter().any(|path| guarded.contains(&key(&crate::tools::util::resolve_path(cwd, path))))
 }
 
@@ -490,7 +518,10 @@ fn web(args: &Value) -> PermissionRequest {
         subject: if searches { format!("Search: {url}") } else { format!("GET {url}") },
         facts: vec![
             fact(FactMark::Check, if searches { "Only reads the results" } else { "Only reads the page" }),
-            fact(FactMark::Lock, if searches { "Sends the search, nothing from your code" } else { "Sends the address, nothing from your code" }),
+            fact(
+                FactMark::Lock,
+                if searches { "Sends the search, nothing from your code" } else { "Sends the address, nothing from your code" },
+            ),
         ],
         ..Default::default()
     }
@@ -510,7 +541,10 @@ fn computer(args: &Value) -> PermissionRequest {
     PermissionRequest {
         kind: RequestKind::Computer,
         subject: action.replace('_', " "),
-        facts: vec![fact(FactMark::Warn, "Moves the mouse and types in your other apps"), fact(FactMark::Eye, "Sees what's on your screen")],
+        facts: vec![
+            fact(FactMark::Warn, "Moves the mouse and types in your other apps"),
+            fact(FactMark::Eye, "Sees what's on your screen"),
+        ],
         ..Default::default()
     }
 }
@@ -528,10 +562,14 @@ fn mcp(tool: &str, args: &Value, tier: Tier) -> PermissionRequest {
                 })
                 .collect();
             format!("{name}  {}", shown.join(", "))
-        },
+        }
         _ => name.to_owned(),
     };
-    let facts = vec![if tier == Tier::Read { fact(FactMark::Check, "Only reads") } else { fact(FactMark::Warn, "Can change things through this tool") }];
+    let facts = vec![if tier == Tier::Read {
+        fact(FactMark::Check, "Only reads")
+    } else {
+        fact(FactMark::Warn, "Can change things through this tool")
+    }];
     PermissionRequest { kind: RequestKind::Mcp, subject: detail, facts, ..Default::default() }
 }
 
@@ -549,14 +587,20 @@ pub fn of_mcp_server(request: &mut PermissionRequest, card: &McpCard) {
     let title = server_title(server);
     let words = tool_words(mcp_name);
     let place = arguments.iter().find(|argument| MCP_PLACES.contains(&argument.name.as_str()));
-    let quote = arguments.iter().find(|argument| !argument.value.is_empty() && argument.value.chars().count() <= MCP_QUOTE && !argument.value.contains('\n'));
+    let quote = arguments
+        .iter()
+        .find(|argument| !argument.value.is_empty() && argument.value.chars().count() <= MCP_QUOTE && !argument.value.contains('\n'));
     request.subject = match (place, quote) {
         (Some(place), _) => format!("{words} in {}", place.value),
         (None, Some(quote)) => format!("{words} \"{}\"", quote.value),
         (None, None) => words,
     };
     let reads = request.facts.iter().any(|fact| fact.mark == FactMark::Check);
-    request.facts = vec![if reads { fact(FactMark::Check, format!("Only reads from {title}")) } else { fact(FactMark::Outside, format!("Can change things in {title}")) }];
+    request.facts = vec![if reads {
+        fact(FactMark::Check, format!("Only reads from {title}"))
+    } else {
+        fact(FactMark::Outside, format!("Can change things in {title}"))
+    }];
     if *signed_in {
         request.facts.push(fact(FactMark::Key, format!("Uses your {title} sign-in")));
     }
@@ -635,7 +679,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let git = |args: &[&str]| {
-            let out = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).current_dir(&dir).output().unwrap();
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         };
         git(&["init", "-q", "-b", "feat/x"]);
@@ -698,7 +747,12 @@ mod tests {
     fn an_mcp_request_names_its_server_what_it_does_and_where() {
         use dove_agent_model::McpArgument;
         let argument = |name: &str, value: &str| McpArgument { name: name.into(), value: value.into() };
-        let card = |arguments: Vec<McpArgument>, signed_in: bool| McpCard::Call { server: "github".into(), mcp_name: "create_issue".into(), arguments, signed_in };
+        let card = |arguments: Vec<McpArgument>, signed_in: bool| McpCard::Call {
+            server: "github".into(),
+            mcp_name: "create_issue".into(),
+            arguments,
+            signed_in,
+        };
         let asked = |card: &McpCard, tier: Tier| {
             let mut request = describe("mcp__github_create_issue", &json!({}), tier, None, None);
             of_mcp_server(&mut request, card);

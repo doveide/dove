@@ -16,13 +16,8 @@ use gpui_kit::*;
 use crate::theme::tokens;
 
 /// The numbers' column, its padding, the debug lane and the gap to the code.
-pub(super) const GEOMETRY: GutterGeometry = GutterGeometry {
-    min_column: px(44.),
-    number_left: px(18.),
-    number_right: px(12.),
-    lane_left: px(3.),
-    text_gap: px(10.),
-};
+pub(super) const GEOMETRY: GutterGeometry =
+    GutterGeometry { min_column: px(44.), number_left: px(18.), number_right: px(12.), lane_left: px(3.), text_gap: px(10.) };
 /// The gutter's width from the editor's left edge to the code: the numbers'
 /// column, the change bar and the gap.
 pub(super) const WIDTH: Pixels = px(44. + 3. + 10.);
@@ -83,9 +78,8 @@ fn scrollbar(context: EditorScrollbarContext, _: &mut Window, cx: &mut App) -> A
     let viewport = context.viewport_bounds();
     let inset = Bounds::new(viewport.origin, gpui_kit::size(viewport.size.width - TRACK_RIGHT, viewport.size.height));
     let bar = Scrollbar::new(&context).viewport_bounds(inset).axis(context.axis()).mode(ScrollbarMode::Always).styles(|styles| {
-        let thumb_style = |bg: Hsla| move |style: ScrollbarThumbStyle| {
-            style.bg(bg).width(TRACK_WIDTH).inset(px(0.)).radius(TRACK_WIDTH / 2.)
-        };
+        let thumb_style =
+            |bg: Hsla| move |style: ScrollbarThumbStyle| style.bg(bg).width(TRACK_WIDTH).inset(px(0.)).radius(TRACK_WIDTH / 2.);
         styles
             .track(|style| style.bg(track).width(TRACK_WIDTH))
             .track_hover(|style| style.bg(track).width(TRACK_WIDTH))

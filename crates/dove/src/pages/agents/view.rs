@@ -7,7 +7,11 @@ use gpui_kit::component::{Icon, input::Input};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{AgentsPage, OpenTask, Popup, TASK_WIDTH, board::{self, Day}, card::Card};
+use super::{
+    AgentsPage, OpenTask, Popup, TASK_WIDTH,
+    board::{self, Day},
+    card::Card,
+};
 use crate::{
     kit::{Btn, Control as _, IconBtn, section_label},
     tasks::{self, Column},
@@ -20,7 +24,15 @@ impl AgentsPage {
     /// the search and starts tasks from "New task" instead of the composer.
     /// `total` tasks, `found` of them by the search; `new_task` shows "New
     /// task" while the composer is hidden ([`super::Dock`]).
-    pub(super) fn render_header(&self, total: usize, found: usize, loading: bool, new_task: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_header(
+        &self,
+        total: usize,
+        found: usize,
+        loading: bool,
+        new_task: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = tokens(cx);
         let narrow = crate::narrow::Fit::of(window).board_tabs;
         let project = self.deps.project.read(cx);
@@ -61,7 +73,13 @@ impl AgentsPage {
             .w(px(if narrow && !focused && !searching { 112. } else { 240. }))
             .h(px(if narrow { 25. } else { 28. }))
             .pl(px(if narrow { 9. } else { 10. }))
-            .pr(px(if searching { 8. } else if narrow { 9. } else { 10. }))
+            .pr(px(if searching {
+                8.
+            } else if narrow {
+                9.
+            } else {
+                10.
+            }))
             .rounded(px(7.))
             .map(|this| {
                 if focused {
@@ -71,9 +89,15 @@ impl AgentsPage {
                 }
             })
             .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted))
-            .child(div().flex_1().min_w_0().child(Input::new(&self.search).appearance(false).px_0().py_0().text_size(px(if narrow { 12. } else { 12.5 }))))
+            .child(div().flex_1().min_w_0().child(Input::new(&self.search).appearance(false).px_0().py_0().text_size(px(if narrow {
+                12.
+            } else {
+                12.5
+            }))))
             .when(!narrow || searching, |this| {
-                this.child(div().flex_none().text_size(px(11.5)).text_color(if searching { t.text_muted } else { t.text_faint }).child(count))
+                this.child(
+                    div().flex_none().text_size(px(11.5)).text_color(if searching { t.text_muted } else { t.text_faint }).child(count),
+                )
             })
             .when(searching, |this| {
                 this.child(
@@ -123,7 +147,11 @@ impl AgentsPage {
 
     /// "New task": the board's composer, when nothing else shows it.
     fn new_task_button(&self, cx: &mut Context<Self>) -> Btn {
-        Btn::new("new-task", "New task").primary().tall().icon(IconName::Plus).on_click(cx.listener(|this, _, window, cx| this.compose(window, cx)))
+        Btn::new("new-task", "New task")
+            .primary()
+            .tall()
+            .icon(IconName::Plus)
+            .on_click(cx.listener(|this, _, window, cx| this.compose(window, cx)))
     }
 
     /// "You've reached your $50 budget for this month": while the budget
@@ -135,8 +163,11 @@ impl AgentsPage {
             return None;
         }
         let t = tokens(cx);
-        let held: Vec<Entity<crate::agents::AgentSession>> =
-            cards.iter().filter(|card| matches!(card.stall, Some((board::Stall::Budget, _)))).map(|card| card.task.session.clone()).collect();
+        let held: Vec<Entity<crate::agents::AgentSession>> = cards
+            .iter()
+            .filter(|card| matches!(card.stall, Some((board::Stall::Budget, _))))
+            .map(|card| card.task.session.clone())
+            .collect();
         // A model on this computer, from a held task's list, else the
         // first local one the model list has.
         let local: Option<std::sync::Arc<str>> = held
@@ -145,20 +176,36 @@ impl AgentsPage {
                 let models = session.read(cx).models().1;
                 models.iter().find(|info| info.provider.as_deref().is_some_and(crate::ai::is_local_provider)).map(|info| info.id.clone())
             })
-            .or_else(|| tasks::model_choices(cx).into_iter().find(|choice| crate::ai::is_local_provider(&choice.provider)).map(|choice| choice.id));
-        let over_task = held.iter().find_map(|session| crate::spending::limit_of(session, cx).filter(|_| crate::spending::task_over(session, cx)));
+            .or_else(|| {
+                tasks::model_choices(cx).into_iter().find(|choice| crate::ai::is_local_provider(&choice.provider)).map(|choice| choice.id)
+            });
+        let over_task =
+            held.iter().find_map(|session| crate::spending::limit_of(session, cx).filter(|_| crate::spending::task_over(session, cx)));
         // A provider's own budget: named, and "Raise the budget" opens it.
         let provider: Option<std::sync::Arc<str>> =
             over_task.is_none().then(|| crate::ai::budget::providers_over(cx).into_iter().next()).flatten().map(Into::into);
-        let (title, ends, set_in) = match (crate::spending::daily_limit(cx).filter(|_| crate::spending::daily_reached(cx)), over_task, &provider) {
-            (Some(limit), ..) => (format!("You've reached today's {} limit", board::dollars(limit)), "the day ends", "Settings › Spending".to_string()),
-            (None, Some(limit), _) => (format!("A task reached its {} limit", board::dollars(limit)), "you let it go on", "Settings › Spending".to_string()),
-            (None, None, Some(provider)) => {
-                let name = crate::ai::ui::name_of(&crate::ai::ui::provider_names(), provider);
-                (format!("You've reached {name}'s budget for this month"), "the month ends", format!("Settings › AI and models, in {name}'s ⋯ menu"))
-            }
-            (None, None, None) => ("You've reached a provider's budget for this month".to_string(), "the month ends", "Settings › AI and models".to_string()),
-        };
+        let (title, ends, set_in) =
+            match (crate::spending::daily_limit(cx).filter(|_| crate::spending::daily_reached(cx)), over_task, &provider) {
+                (Some(limit), ..) => {
+                    (format!("You've reached today's {} limit", board::dollars(limit)), "the day ends", "Settings › Spending".to_string())
+                }
+                (None, Some(limit), _) => {
+                    (format!("A task reached its {} limit", board::dollars(limit)), "you let it go on", "Settings › Spending".to_string())
+                }
+                (None, None, Some(provider)) => {
+                    let name = crate::ai::ui::name_of(&crate::ai::ui::provider_names(), provider);
+                    (
+                        format!("You've reached {name}'s budget for this month"),
+                        "the month ends",
+                        format!("Settings › AI and models, in {name}'s ⋯ menu"),
+                    )
+                }
+                (None, None, None) => (
+                    "You've reached a provider's budget for this month".to_string(),
+                    "the month ends",
+                    "Settings › AI and models".to_string(),
+                ),
+            };
         // Today's limit: sheet 151912's banner, with the tasks it paused.
         if let Some(limit) = crate::spending::daily_limit(cx).filter(|_| crate::spending::daily_reached(cx)) {
             return Some(crate::flow_runs::trouble::today_banner(limit, &held, cx));
@@ -185,23 +232,24 @@ impl AgentsPage {
                         .flex_col()
                         .gap(px(2.))
                         .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(t.text_secondary)
-                                .child(format!("You set it in {set_in}. Agents are paused until you raise it, switch to a local model, or {ends}.")),
-                        ),
+                        .child(div().text_size(px(12.)).text_color(t.text_secondary).child(format!(
+                            "You set it in {set_in}. Agents are paused until you raise it, switch to a local model, or {ends}."
+                        ))),
                 )
                 .child(div().flex_1())
-                .child(Btn::new("raise-budget", if crate::spending::daily_reached(cx) { "Raise for today" } else { "Raise the budget" }).primary().on_click(move |_, window, cx| {
-                    if crate::spending::daily_reached(cx) {
-                        crate::spending::raise_for_today(cx);
-                    } else if let Some(provider) = provider.clone() {
-                        crate::ai::dialog::open(crate::ai::dialog::Dialog::budget(provider), window, cx);
-                    } else {
-                        crate::spending::page::open(window, cx);
-                    }
-                }))
+                .child(
+                    Btn::new("raise-budget", if crate::spending::daily_reached(cx) { "Raise for today" } else { "Raise the budget" })
+                        .primary()
+                        .on_click(move |_, window, cx| {
+                            if crate::spending::daily_reached(cx) {
+                                crate::spending::raise_for_today(cx);
+                            } else if let Some(provider) = provider.clone() {
+                                crate::ai::dialog::open(crate::ai::dialog::Dialog::budget(provider), window, cx);
+                            } else {
+                                crate::spending::page::open(window, cx);
+                            }
+                        }),
+                )
                 .when_some(local, |this, local| {
                     let held = held.clone();
                     this.child(Btn::new("use-local", "Use a local model").on_click(move |_, _, cx| {
@@ -223,7 +271,9 @@ impl AgentsPage {
                             .cursor_pointer()
                             .hover(|this| this.text_color(t.text))
                             .child("Pick a cheaper model")
-                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| this.pick_model(session.clone(), event.position(), window, cx))),
+                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                this.pick_model(session.clone(), event.position(), window, cx)
+                            })),
                     )
                 })
                 .into_any_element(),
@@ -277,7 +327,10 @@ impl AgentsPage {
         let (title, line, icon, link) = if limited {
             let line = match board::resets_in(notice) {
                 Some(when) => format!("Resets in {when}. Agents are paused until you pick a way to continue."),
-                None => format!("{waiting} {} paused. Retrying in {retry}, or pick a way to continue.", if waiting == 1 { "agent is" } else { "agents are" }),
+                None => format!(
+                    "{waiting} {} paused. Retrying in {retry}, or pick a way to continue.",
+                    if waiting == 1 { "agent is" } else { "agents are" }
+                ),
             };
             (
                 format!("You've reached {} limit for {name}", board::limit_period(notice)),
@@ -300,10 +353,15 @@ impl AgentsPage {
         };
         // Out of a limit: another model of the same provider, and a local
         // one, when the list has them.
-        let (sibling, local_model) = if limited { board::limit_choices(&models, model.as_deref().unwrap_or_default()) } else { (None, None) };
+        let (sibling, local_model) =
+            if limited { board::limit_choices(&models, model.as_deref().unwrap_or_default()) } else { (None, None) };
         let (sibling, local_model) = (sibling.cloned(), local_model.cloned());
         let choices = sibling.is_some() || local_model.is_some();
-        let switch_to = |label: String, key: &'static str, primary: bool, to: std::sync::Arc<str>, retrying: Vec<Entity<crate::agents::AgentSession>>| {
+        let switch_to = |label: String,
+                         key: &'static str,
+                         primary: bool,
+                         to: std::sync::Arc<str>,
+                         retrying: Vec<Entity<crate::agents::AgentSession>>| {
             Btn::new(key, label).when(primary, Btn::primary).on_click(move |_, _, cx| {
                 for session in &retrying {
                     session.update(cx, |session, cx| {
@@ -338,7 +396,9 @@ impl AgentsPage {
                 .when_some(sibling, |this, sibling| {
                     this.child(switch_to(format!("Switch to {}", sibling.name), "switch-to", true, sibling.id.clone(), retrying.clone()))
                 })
-                .when_some(local_model, |this, local| this.child(switch_to("Use a local model".into(), "use-local", false, local.id.clone(), retrying.clone())))
+                .when_some(local_model, |this, local| {
+                    this.child(switch_to("Use a local model".into(), "use-local", false, local.id.clone(), retrying.clone()))
+                })
                 .when(!limited, |this| {
                     let retrying = retrying.clone();
                     this.child(Btn::new("retry-now", "Retry now").on_click(move |_, _, cx| {
@@ -348,9 +408,9 @@ impl AgentsPage {
                     }))
                 })
                 .when(!limited || !choices, |this| {
-                    this.child(Btn::new("switch-model", "Switch model").on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        this.pick_model(session.clone(), event.position(), window, cx)
-                    })))
+                    this.child(Btn::new("switch-model", "Switch model").on_click(cx.listener(
+                        move |this, event: &ClickEvent, window, cx| this.pick_model(session.clone(), event.position(), window, cx),
+                    )))
                 })
                 .when_some(link, |this, (label, url)| {
                     this.child(
@@ -500,9 +560,14 @@ impl AgentsPage {
                 let mark = match column {
                     Column::NeedsYou => div().size(px(8.)).rounded_full().bg(t.yellow).into_any_element(),
                     Column::Working if count > 0 => crate::kit::spinner(13., if on { t.text } else { t.text_secondary }).into_any_element(),
-                    Column::Working => Icon::new(IconName::LoaderCircle).size(px(13.)).text_color(if on { t.text } else { t.text_secondary }).into_any_element(),
+                    Column::Working => Icon::new(IconName::LoaderCircle)
+                        .size(px(13.))
+                        .text_color(if on { t.text } else { t.text_secondary })
+                        .into_any_element(),
                     Column::ReadyToReview => Icon::new(IconName::CircleCheck).size(px(12.)).text_color(t.green).into_any_element(),
-                    Column::Done => Icon::new(IconName::Check).size(px(14.)).text_color(if on { t.text } else { t.text_secondary }).into_any_element(),
+                    Column::Done => {
+                        Icon::new(IconName::Check).size(px(14.)).text_color(if on { t.text } else { t.text_secondary }).into_any_element()
+                    }
                 };
                 let label = if column == Column::Done { "Done today" } else { column.label() };
                 let hover = t.veil(0x0d);
@@ -557,7 +622,12 @@ impl AgentsPage {
                 // Two to a row; an odd last one keeps its half.
                 let second = tiles.next();
                 grid = grid.child(
-                    div().flex().w_full().gap(px(10.)).child(div().flex_1().min_w_0().child(first)).child(div().flex_1().min_w_0().children(second)),
+                    div()
+                        .flex()
+                        .w_full()
+                        .gap(px(10.))
+                        .child(div().flex_1().min_w_0().child(first))
+                        .child(div().flex_1().min_w_0().children(second)),
                 );
             }
             grid.into_any_element()
@@ -572,16 +642,9 @@ impl AgentsPage {
             .pt(px(12.))
             .px(px(16.))
             .pb(px(16.))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(switch)
-                    .child(div().flex_1())
-                    .child(div().text_size(px(11.5)).text_color(t.text_faint).whitespace_nowrap().child("Wider windows show all four side by side")),
-            )
+            .child(div().flex().flex_none().items_center().gap(px(8.)).child(switch).child(div().flex_1()).child(
+                div().text_size(px(11.5)).text_color(t.text_faint).whitespace_nowrap().child("Wider windows show all four side by side"),
+            ))
             .child(div().id("board-narrow-cards").flex_1().min_h_0().overflow_y_scroll().child(body))
             .into_any_element()
     }
@@ -593,7 +656,9 @@ impl AgentsPage {
         // Live and past tasks together: by day, the latest first.
         let mut items: Vec<(i64, Day, Option<&Card>, Option<usize>)> = shown
             .iter()
-            .map(|card| (card.finished.duration_since(std::time::UNIX_EPOCH).map_or(0, |at| at.as_millis() as i64), card.day, Some(*card), None))
+            .map(|card| {
+                (card.finished.duration_since(std::time::UNIX_EPOCH).map_or(0, |at| at.as_millis() as i64), card.day, Some(*card), None)
+            })
             .chain(past.iter().map(|(ix, day)| (self.past[*ix].updated_at, *day, None, Some(*ix))))
             .collect();
         items.sort_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)));
@@ -613,14 +678,14 @@ impl AgentsPage {
             };
         }
         if !grouped && !searching && earlier > 0 {
-            body = body.child(
-                div().flex().w_full().py(px(6.)).px(px(10.)).child(
-                    link("show-earlier", format!("Show {earlier} earlier {}", if earlier == 1 { "task" } else { "tasks" }), &t).on_click(cx.listener(|this, _, _, cx| {
+            body = body.child(div().flex().w_full().py(px(6.)).px(px(10.)).child(
+                link("show-earlier", format!("Show {earlier} earlier {}", if earlier == 1 { "task" } else { "tasks" }), &t).on_click(
+                    cx.listener(|this, _, _, cx| {
                         this.show_earlier = true;
                         cx.notify();
-                    })),
+                    }),
                 ),
-            );
+            ));
         }
         body
     }
@@ -649,7 +714,12 @@ impl AgentsPage {
                         .text_color(t.text_secondary)
                         .child(format!("{what} “{title}” · carries its brief and a summary")),
                 )
-                .child(IconBtn::new("drop-carry", IconName::X).size(20., 12.).tooltip("Start on its own").on_click(cx.listener(|this, _, _, cx| this.drop_carry(cx))))
+                .child(
+                    IconBtn::new("drop-carry", IconName::X)
+                        .size(20., 12.)
+                        .tooltip("Start on its own")
+                        .on_click(cx.listener(|this, _, _, cx| this.drop_carry(cx))),
+                )
         });
         div()
             .flex()
@@ -687,10 +757,21 @@ impl AgentsPage {
                     .pr(px(8.))
                     .border_b_1()
                     .border_color(t.veil(0x0f))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title))
-                    .child(Btn::new("open-in-code", "Open in Code").icon(IconName::FileText).on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_in_code(session.clone(), window, cx)
-                    })))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text)
+                            .child(title),
+                    )
+                    .child(
+                        Btn::new("open-in-code", "Open in Code")
+                            .icon(IconName::FileText)
+                            .on_click(cx.listener(move |this, _, window, cx| this.open_in_code(session.clone(), window, cx))),
+                    )
                     .child(
                         IconBtn::new("close-task", IconName::X)
                             .size(26., 16.)

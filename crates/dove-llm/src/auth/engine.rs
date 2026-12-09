@@ -8,9 +8,9 @@ use anyhow::bail;
 
 use super::{
     LoginOutcome, api_key, device,
-    oauth_code::OAuthCodeEngine,
     hooks::{self, Env, LoginContext},
     oauth::OAuthCredentials,
+    oauth_code::OAuthCodeEngine,
     refresh,
 };
 use crate::catalog::spec::{Login, ProviderSpec, Refresh, RequestRefresh};
@@ -33,11 +33,8 @@ pub(crate) trait RefreshEngine: Sync {
 }
 
 /// Engines by login kind.
-const ENGINES: &[(&str, &dyn Engine)] = &[
-    ("api-key", &api_key::ApiKeyEngine),
-    ("device-code", &device::DeviceEngine),
-    ("oauth-code", &OAuthCodeEngine),
-];
+const ENGINES: &[(&str, &dyn Engine)] =
+    &[("api-key", &api_key::ApiKeyEngine), ("device-code", &device::DeviceEngine), ("oauth-code", &OAuthCodeEngine)];
 
 /// The `request` refresh engine.
 const REFRESH_ENGINE: Option<&dyn RefreshEngine> = Some(&refresh::RequestRefreshEngine);

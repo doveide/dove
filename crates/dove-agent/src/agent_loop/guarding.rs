@@ -5,8 +5,8 @@
 use std::{collections::HashMap, sync::Arc};
 
 use dove_agent_model::{
-    Approval, ApprovalKind, ApprovalOption, Event, GUARD_CHANGE, GUARD_CONTINUE, GUARD_STOP, GuardAnswer, GuardFiring,
-    GuardResponse, ItemId, NoticeLevel, Status,
+    Approval, ApprovalKind, ApprovalOption, Event, GUARD_CHANGE, GUARD_CONTINUE, GUARD_STOP, GuardAnswer, GuardFiring, GuardResponse,
+    ItemId, NoticeLevel, Status,
 };
 use dove_llm::{AssistantMessage, Content, Json, Model, StopReason, StreamOptions, ToolResultMessage};
 
@@ -62,7 +62,7 @@ impl Agent {
             Some(name) => {
                 roles.push(name.to_lowercase());
                 roles.push("sub".to_owned());
-            },
+            }
         }
         if let Some(agent) = node_agent {
             roles.push(agent.def.name.to_lowercase());
@@ -112,9 +112,9 @@ impl Agent {
                             None => firings.push(firing),
                         }
                     }
-                },
+                }
                 EntryBody::Message { message: dove_llm::Message::Assistant(_) } => steps += 1,
-                _ => {},
+                _ => {}
             }
         }
         self.guards.set_session(self.log.session().map(|id| id.to_string()));
@@ -180,7 +180,6 @@ impl Agent {
         move |id: &str| items.get(id).cloned()
     }
 
-
     /// A guard cut the stream: the request is stopped and what it showed
     /// comes back to be dropped.
     pub(super) fn cut_stream(
@@ -199,7 +198,13 @@ impl Agent {
     /// before its calls run and the judges; then the ladder. Rewinds and a
     /// changed approach drop it (its cost is counted) and add the
     /// correction; a pause asks the user first.
-    pub(super) fn guard_response(&mut self, model: &Model, message: &mut AssistantMessage, cut: bool, dropped_items: Vec<ItemId>) -> Guarded {
+    pub(super) fn guard_response(
+        &mut self,
+        model: &Model,
+        message: &mut AssistantMessage,
+        cut: bool,
+        dropped_items: Vec<ItemId>,
+    ) -> Guarded {
         // DeepSeek markup the stream couldn't heal was removed from the
         // reply (`stream_with`); the tool-call-as-text guard tells the model.
         let dsml_leaked = std::mem::take(&mut self.dsml_leaked);
@@ -228,8 +233,7 @@ impl Agent {
             });
             let tools = self.callable_names();
             self.guards.set_tools(tools.clone());
-            let planned: Vec<Planned> =
-                calls.iter().map(|(id, name, args)| Planned { id, name, args }).collect();
+            let planned: Vec<Planned> = calls.iter().map(|(id, name, args)| Planned { id, name, args }).collect();
             let roots: Vec<std::path::PathBuf> = self
                 .run_ctx
                 .paths
@@ -271,14 +275,14 @@ impl Agent {
                 }
                 self.add_correction(correction);
                 Guarded::Retry
-            },
+            }
             Act::Pause { firing, sighting } => match self.guard_pause(firing, sighting) {
                 GuardAnswer::Continue => Guarded::Go,
                 GuardAnswer::ChangeApproach(text) => {
                     self.drop_step(model, message, &dropped_items, &mut []);
                     self.add_correction(text);
                     Guarded::Retry
-                },
+                }
                 GuardAnswer::Stop => Guarded::Stop,
             },
         }
@@ -345,12 +349,17 @@ impl Agent {
         let output = if message.usage.output > 0 {
             message.usage.output
         } else {
-            message.content.iter().map(|content| match content {
-                Content::Text { text, .. } => text.len() as u64,
-                Content::Thinking { thinking, .. } => thinking.len() as u64,
-                Content::ToolCall { arguments, .. } => arguments.to_string().len() as u64,
-                _ => 0,
-            }).sum::<u64>().div_ceil(4)
+            message
+                .content
+                .iter()
+                .map(|content| match content {
+                    Content::Text { text, .. } => text.len() as u64,
+                    Content::Thinking { thinking, .. } => thinking.len() as u64,
+                    Content::ToolCall { arguments, .. } => arguments.to_string().len() as u64,
+                    _ => 0,
+                })
+                .sum::<u64>()
+                .div_ceil(4)
         };
         let call_tokens: u64 = message
             .content
@@ -373,11 +382,8 @@ impl Agent {
     fn ask_judges(&mut self, calls: &[(String, String, Json)]) {
         let asks = self.guards.judge_asks(calls);
         for ask in asks {
-            let selector = ask
-                .model
-                .clone()
-                .or_else(|| self.shared.guards().settings.judge_model.clone())
-                .unwrap_or_else(|| "@smol".to_owned());
+            let selector =
+                ask.model.clone().or_else(|| self.shared.guards().settings.judge_model.clone()).unwrap_or_else(|| "@smol".to_owned());
             let model = self.shared.resolve_model_for(&selector, self.model.as_ref()).map(|(model, _)| model);
             let Some(model) = model.or_else(|| self.model.clone()) else { continue };
             let auth = match self.auth(&model) {
@@ -385,13 +391,9 @@ impl Agent {
                 Err(error) => {
                     log::warn!("guard judge: {error}");
                     continue;
-                },
+                }
             };
-            let options = StreamOptions {
-                max_tokens: Some(judge::MAX_TOKENS),
-                abort: self.abort.clone(),
-                ..StreamOptions::default()
-            };
+            let options = StreamOptions { max_tokens: Some(judge::MAX_TOKENS), abort: self.abort.clone(), ..StreamOptions::default() };
             let request = judge::request(&ask.rule, &ask.tool, &ask.args);
             let Some(replies) = self.complete_all(&model, vec![(request, options)], &auth, None) else { return };
             let Some(reply) = replies.into_iter().next() else { continue };
@@ -471,23 +473,26 @@ impl Agent {
                     }
                     self.guard_emit(&firing);
                 }
-            },
+            }
             None => {
                 for (_, firing, text) in nudges {
                     correction.get_or_insert_with(String::new).push_str(&text);
                     self.guard_emit(&firing);
                 }
-            },
+            }
         }
         if let Act::Pause { firing, sighting } = act {
             // The same failure while it keeps changing a file: "Looks stuck"
             // asks instead (sheet 151912), and "3 more tries" holds it off.
-            let stuck = sighting.as_ref().filter(|seen| seen.detector == dove_agent_model::Detector::SameFailure && self.can_pause()).and_then(|_| self.stuck.standing());
+            let stuck = sighting
+                .as_ref()
+                .filter(|seen| seen.detector == dove_agent_model::Detector::SameFailure && self.can_pause())
+                .and_then(|_| self.stuck.standing());
             match stuck {
-                Some(_) if self.stuck.holding() => {},
+                Some(_) if self.stuck.holding() => {}
                 Some((file, edits, line)) => stop = self.stuck_pause(&file, edits, &line),
                 None => match self.guard_pause(firing, sighting) {
-                    GuardAnswer::Continue => {},
+                    GuardAnswer::Continue => {}
                     GuardAnswer::ChangeApproach(text) => correction.get_or_insert_with(String::new).push_str(&text),
                     GuardAnswer::Stop => stop = true,
                 },
@@ -525,16 +530,16 @@ impl Agent {
                 (self.emit)(Event::ApprovalRequested(approval.clone()));
                 desk.request(approval, self.tx.clone());
                 true
-            },
+            }
             (None, true) => {
                 // Nobody can answer: never spend on silently.
                 self.notice(NoticeLevel::Warning, format!("Stopped by guard “{}”: {} (no one to ask).", firing.name, firing.summary));
                 return self.guard_answered(firing, sighting, GuardAnswer::Stop);
-            },
+            }
             _ => {
                 (self.emit)(Event::ApprovalRequested(approval));
                 false
-            },
+            }
         };
         self.set_status(Status::NeedsYou);
         let answer = loop {
@@ -581,11 +586,11 @@ impl Agent {
                 firing.message = direction.clone();
                 firing.answer = Some(GuardAnswer::ChangeApproach(text));
                 GuardAnswer::ChangeApproach(direction)
-            },
+            }
             other => {
                 firing.answer = Some(other.clone());
                 other
-            },
+            }
         };
         if firing.response == GuardResponse::Pause {
             self.guard_emit(&firing);

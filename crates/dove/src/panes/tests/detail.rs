@@ -118,15 +118,12 @@ impl TestDetailPanel {
     fn open(&self, location: Location, window: &mut Window, cx: &mut Context<Self>) {
         let workspace = self.deps.workspace.clone();
         window.defer(cx, move |window, cx| {
-            let _ = workspace.update(cx, |workspace, cx| {
-                workspace.open_file_at(location.path, location.line, location.col, window, cx)
-            });
+            let _ = workspace.update(cx, |workspace, cx| workspace.open_file_at(location.path, location.line, location.col, window, cx));
         });
     }
 
     fn rerun(&self, project: String, id: String, cx: &mut Context<Self>) {
-        self.store
-            .update(cx, |store, cx| store.run(Request::Cases(project, vec![id]), cx));
+        self.store.update(cx, |store, cx| store.run(Request::Cases(project, vec![id]), cx));
     }
 
     fn debug(&self, project: &str, case: &TestCase, window: &mut Window, cx: &mut Context<Self>) {
@@ -137,15 +134,7 @@ impl TestDetailPanel {
     }
 
     fn fix_with_agent(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let Showing::Case {
-            project_name,
-            root,
-            case,
-            result,
-            command,
-            ..
-        } = self.showing(cx)
-        else {
+        let Showing::Case { project_name, root, case, result, command, .. } = self.showing(cx) else {
             return;
         };
         let prompt = agent_prompt(&project_name, &root, &case, result.as_deref(), command.as_deref());
@@ -189,11 +178,7 @@ impl TestDetailPanel {
         match (state, failure) {
             (State::Failed, Some(failure)) => {
                 let has_values = failure.expected.is_some() && failure.actual.is_some();
-                let message = if has_values {
-                    format::first_line(&failure.message).to_owned()
-                } else {
-                    failure.message.trim().to_owned()
-                };
+                let message = if has_values { format::first_line(&failure.message).to_owned() } else { failure.message.trim().to_owned() };
                 if !message.is_empty() {
                     body = body.child(
                         div()
@@ -243,13 +228,7 @@ impl TestDetailPanel {
         if !output.is_empty() {
             let shown = &output[output.len().saturating_sub(MAX_OUTPUT)..];
             body = body
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.text_muted)
-                        .child("Captured output"),
-                )
+                .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_muted).child("Captured output"))
                 .child(
                     v_flex()
                         .w_full()
@@ -294,13 +273,7 @@ impl TestDetailPanel {
                 ),
             );
         }
-        div()
-            .id("tests-detail-body")
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .child(body)
-            .into_any_element()
+        div().id("tests-detail-body").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(body).into_any_element()
     }
 
     /// "⛓ crates/dove-terminal/src/grid.rs:214:9  panicked here", a link.
@@ -353,12 +326,9 @@ impl TestDetailPanel {
     fn render_hand_off(&mut self, location: Option<Location>, kind: Kind, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let source = location.as_ref().and_then(|location| self.source_line(location));
-        let file = location.as_ref().and_then(|location| {
-            location
-                .path
-                .file_name()
-                .map(|name| format!("{}:{}", name.to_string_lossy(), location.line))
-        });
+        let file = location
+            .as_ref()
+            .and_then(|location| location.path.file_name().map(|name| format!("{}:{}", name.to_string_lossy(), location.line)));
         let text: SharedString = match (source, file) {
             (Some(source), Some(file)) => format!("It fails at `{source}` ({file}). An agent can trace it and fix it.").into(),
             (None, Some(file)) => format!("It fails at {file}. An agent can trace it and fix it.").into(),
@@ -372,14 +342,7 @@ impl TestDetailPanel {
             .rounded(px(10.))
             .bg(t.accent_tint)
             .child(Icon::new(IconName::Sparkles).size(px(14.)).text_color(t.accent))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(12.5))
-                    .text_color(t.text)
-                    .child(text),
-            )
+            .child(div().flex_1().min_w_0().text_size(px(12.5)).text_color(t.text).child(text))
             .child(
                 div()
                     .id("tests-fix-with-agent")
@@ -424,12 +387,7 @@ impl TestDetailPanel {
                     .map(|line| {
                         let plain = dove_build::ansi::strip(&line);
                         let color = if format::is_alarming(&plain) { t.warning } else { t.text_secondary };
-                        div()
-                            .h(px(LOG_ROW))
-                            .px(px(16.))
-                            .whitespace_nowrap()
-                            .text_color(color)
-                            .child(SharedString::from(plain.into_owned()))
+                        div().h(px(LOG_ROW)).px(px(16.)).whitespace_nowrap().text_color(color).child(SharedString::from(plain.into_owned()))
                     })
                     .collect::<Vec<_>>()
             }),
@@ -489,40 +447,18 @@ fn value_boxes(expected: &str, actual: &str, t: &Tokens) -> impl IntoElement {
         .items_start()
         .gap(px(10.))
         .child(
-            card(t.status_done)
-                .child(div().text_size(px(11.5)).text_color(t.status_done).child("expected (right)"))
-                .child(value(expected)),
+            card(t.status_done).child(div().text_size(px(11.5)).text_color(t.status_done).child("expected (right)")).child(value(expected)),
         )
-        .child(
-            card(t.danger)
-                .child(div().text_size(px(11.5)).text_color(t.danger).child("actual (left)"))
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(value(actual))
-                        .when_some(delta, |this, delta| {
-                            this.child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(12.))
-                                    .text_color(t.danger)
-                                    .child(SharedString::from(delta)),
-                            )
-                        }),
-                ),
-        )
+        .child(card(t.danger).child(div().text_size(px(11.5)).text_color(t.danger).child("actual (left)")).child(
+            h_flex().items_center().gap(px(10.)).child(value(actual)).when_some(delta, |this, delta| {
+                this.child(div().flex_none().text_size(px(12.)).text_color(t.danger).child(SharedString::from(delta)))
+            }),
+        ))
 }
 
 /// What "Fix with agent" asks: the failing test, how it failed, its output,
 /// and how to run it again.
-pub fn agent_prompt(
-    project: &str,
-    root: &Path,
-    case: &TestCase,
-    result: Option<&TestResult>,
-    command: Option<&str>,
-) -> String {
+pub fn agent_prompt(project: &str, root: &Path, case: &TestCase, result: Option<&TestResult>, command: Option<&str>) -> String {
     let mut prompt = format!(
         "The test `{}` in {} ({}) fails. Find the cause and fix it (fix the code, or the test if the test is wrong), then run the test again to confirm it passes.\n",
         case.name,
@@ -540,12 +476,7 @@ pub fn agent_prompt(
             prompt.push_str(&format!("Expected: {expected}\nActual: {actual}\n"));
         }
         if let Some(location) = &failure.location {
-            prompt.push_str(&format!(
-                "It failed at {}:{}:{}.\n",
-                location.path.display(),
-                location.line,
-                location.col
-            ));
+            prompt.push_str(&format!("It failed at {}:{}:{}.\n", location.path.display(), location.line, location.col));
         }
     }
     if let Some(result) = result.filter(|result| !result.output.is_empty()) {
@@ -629,11 +560,7 @@ impl Panel for TestDetailPanel {
                 .into_any_element(),
             Showing::Nothing => {
                 let _ = window;
-                h_flex()
-                    .gap(px(8.))
-                    .child(tile(IconName::FlaskConical, t.accent))
-                    .child("Test result")
-                    .into_any_element()
+                h_flex().gap(px(8.)).child(tile(IconName::FlaskConical, t.accent)).child("Test result").into_any_element()
             }
         }
     }
@@ -650,9 +577,8 @@ impl Panel for TestDetailPanel {
             h_flex()
                 .gap(px(6.))
                 .child(
-                    Self::header_button("tests-detail-rerun", IconName::RotateCcw, "Rerun", &t).on_click(cx.listener(
-                        move |this, _, _, cx| this.rerun(rerun_project.clone(), rerun_id.clone(), cx),
-                    )),
+                    Self::header_button("tests-detail-rerun", IconName::RotateCcw, "Rerun", &t)
+                        .on_click(cx.listener(move |this, _, _, cx| this.rerun(rerun_project.clone(), rerun_id.clone(), cx))),
                 )
                 .when(kind != Kind::Custom, |this| {
                     this.child(
@@ -668,64 +594,42 @@ impl Panel for TestDetailPanel {
     fn dropdown_menu(&mut self, menu: PopupMenu, _: &mut Window, cx: &mut Context<Self>) -> PopupMenu {
         let weak = cx.weak_entity();
         match self.showing(cx) {
-            Showing::Case {
-                project,
-                case,
-                state,
-                result,
-                ..
-            } => {
+            Showing::Case { project, case, state, result, .. } => {
                 let location = case.location.clone();
                 let open = weak.clone();
                 let fix = weak.clone();
                 let log = self.store.clone();
                 let name = case.name.clone();
-                let failure_text = result
-                    .as_ref()
-                    .and_then(|result| result.failure.as_ref())
-                    .map(|failure| failure.message.clone());
-                menu.item(
-                    PopupMenuItem::new("Go to test")
-                        .icon(IconName::FileCode)
-                        .disabled(location.is_none())
-                        .on_click(move |_, window, cx| {
-                            if let Some(location) = location.clone() {
-                                let _ = open.update(cx, |this, cx| this.open(location, window, cx));
-                            }
-                        }),
-                )
+                let failure_text = result.as_ref().and_then(|result| result.failure.as_ref()).map(|failure| failure.message.clone());
+                menu.item(PopupMenuItem::new("Go to test").icon(IconName::FileCode).disabled(location.is_none()).on_click(
+                    move |_, window, cx| {
+                        if let Some(location) = location.clone() {
+                            let _ = open.update(cx, |this, cx| this.open(location, window, cx));
+                        }
+                    },
+                ))
                 .item(
                     PopupMenuItem::new("Copy test name")
                         .icon(IconName::Copy)
                         .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(name.clone()))),
                 )
-                .item(
-                    PopupMenuItem::new("Copy failure")
-                        .icon(IconName::ClipboardCopy)
-                        .disabled(failure_text.is_none())
-                        .on_click(move |_, _, cx| {
-                            if let Some(text) = failure_text.clone() {
-                                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                            }
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new("Fix with agent")
-                        .icon(IconName::Sparkles)
-                        .disabled(state != State::Failed)
-                        .on_click(move |_, window, cx| {
-                            let _ = fix.update(cx, |this, cx| this.fix_with_agent(window, cx));
-                        }),
-                )
+                .item(PopupMenuItem::new("Copy failure").icon(IconName::ClipboardCopy).disabled(failure_text.is_none()).on_click(
+                    move |_, _, cx| {
+                        if let Some(text) = failure_text.clone() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        }
+                    },
+                ))
+                .item(PopupMenuItem::new("Fix with agent").icon(IconName::Sparkles).disabled(state != State::Failed).on_click(
+                    move |_, window, cx| {
+                        let _ = fix.update(cx, |this, cx| this.fix_with_agent(window, cx));
+                    },
+                ))
                 .separator()
-                .item(
-                    PopupMenuItem::new("Show run output")
-                        .icon(IconName::ScrollText)
-                        .on_click(move |_, _, cx| {
-                            let project = project.clone();
-                            log.update(cx, |store, cx| store.select(Some(Selected::Project { project }), cx));
-                        }),
-                )
+                .item(PopupMenuItem::new("Show run output").icon(IconName::ScrollText).on_click(move |_, _, cx| {
+                    let project = project.clone();
+                    log.update(cx, |store, cx| store.select(Some(Selected::Project { project }), cx));
+                }))
             }
             Showing::Log { project, .. } => {
                 let store = self.store.clone();
@@ -751,15 +655,9 @@ impl Render for TestDetailPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let content = match self.showing(cx) {
-            Showing::Case {
-                project,
-                root,
-                kind,
-                case,
-                state,
-                result,
-                ..
-            } => self.render_case(project, &root, kind, &case, state, result.as_deref(), cx),
+            Showing::Case { project, root, kind, case, state, result, .. } => {
+                self.render_case(project, &root, kind, &case, state, result.as_deref(), cx)
+            }
             Showing::Log { project, lines, .. } => self.render_log(project, lines, cx),
             Showing::Nothing => v_flex()
                 .size_full()
@@ -767,19 +665,10 @@ impl Render for TestDetailPanel {
                 .justify_center()
                 .gap(px(8.))
                 .child(Icon::new(IconName::FlaskConical).size(px(22.)).text_color(t.text_muted))
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(t.text_muted)
-                        .child("Select a test in the explorer to see its result."),
-                )
+                .child(div().text_size(px(12.)).text_color(t.text_muted).child("Select a test in the explorer to see its result."))
                 .into_any_element(),
         };
-        div()
-            .id("dove-test-detail")
-            .track_focus(&self.focus_handle)
-            .size_full()
-            .child(content)
+        div().id("dove-test-detail").track_focus(&self.focus_handle).size_full().child(content)
     }
 }
 

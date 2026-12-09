@@ -24,8 +24,7 @@ pub struct Registry {
 
 /// The registry dove ships, parsed on first use. The tests parse the same
 /// text, so a broken registry fails them first.
-static REGISTRY: LazyLock<Registry> =
-    LazyLock::new(|| Registry::parse(SERVERS_TOML).unwrap_or_else(|err| panic!("servers.toml: {err}")));
+static REGISTRY: LazyLock<Registry> = LazyLock::new(|| Registry::parse(SERVERS_TOML).unwrap_or_else(|err| panic!("servers.toml: {err}")));
 
 pub fn registry() -> &'static Registry {
     &REGISTRY
@@ -64,10 +63,7 @@ impl Language {
 
     /// The `languageId` `didOpen` gives the server for the file called `name`.
     pub fn document_id(&self, name: &str) -> &str {
-        self.document_ids
-            .iter()
-            .find(|(glob, _)| glob_match(glob, name))
-            .map_or(self.id.as_str(), |(_, id)| id.as_str())
+        self.document_ids.iter().find(|(glob, _)| glob_match(glob, name)).map_or(self.id.as_str(), |(_, id)| id.as_str())
     }
 }
 
@@ -120,7 +116,12 @@ impl Server {
         let mut settings = self.settings.clone()?;
         let dir = servers.map_or_else(std::env::temp_dir, Path::to_path_buf).join("schemas");
         visit_dove_urls(&mut settings, &mut |name| {
-            let provided = PROVIDED.read().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().find(|(known, _)| known == name).map(|(_, text)| text.clone());
+            let provided = PROVIDED
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .find(|(known, _)| known == name)
+                .map(|(_, text)| text.clone());
             let text = match provided {
                 Some(text) => text,
                 None => SCHEMAS.iter().find(|(known, _)| *known == name)?.1.to_string(),
@@ -156,10 +157,7 @@ pub enum Install {
         with: Vec<String>,
     },
     /// A release file per platform, pinned by its SHA-256.
-    Download {
-        version: String,
-        download: BTreeMap<String, Asset>,
-    },
+    Download { version: String, download: BTreeMap<String, Asset> },
     /// `go install package@version`.
     Go { package: String, version: String },
     /// `pip install package==version` into a virtual environment, run as
@@ -293,11 +291,7 @@ impl Registry {
     pub fn parse(text: &str) -> Result<Registry, String> {
         let file: File = toml::from_str(text).map_err(|err| err.to_string())?;
         let registry = Registry {
-            languages: file
-                .language
-                .into_iter()
-                .map(|language| Language { origin: format!("lsp:{}", language.id), ..language })
-                .collect(),
+            languages: file.language.into_iter().map(|language| Language { origin: format!("lsp:{}", language.id), ..language }).collect(),
             servers: file.server,
             node: file.runtime.node,
         };
@@ -401,10 +395,7 @@ fn check_assets(owner: &str, assets: &BTreeMap<String, Asset>) -> Result<(), Str
 
 /// A path inside an install folder: relative, without `..` or drive syntax.
 fn check_relative(owner: &str, path: &str) -> Result<(), String> {
-    let bad = path.is_empty()
-        || path.starts_with(['/', '\\'])
-        || path.contains(':')
-        || path.split(['/', '\\']).any(|part| part == "..");
+    let bad = path.is_empty() || path.starts_with(['/', '\\']) || path.contains(':') || path.split(['/', '\\']).any(|part| part == "..");
     if bad {
         return Err(format!("{owner}: {path:?} must be a plain relative path"));
     }
@@ -443,8 +434,21 @@ mod tests {
     fn the_shipped_registry_parses_and_resolves() {
         let registry = Registry::parse(SERVERS_TOML).unwrap();
         for id in [
-            "c", "rust", "go", "typescript", "python", "json", "css", "html", "yaml", "toml", "markdown", "shell",
-            "dockerfile", "cmake", "lua",
+            "c",
+            "rust",
+            "go",
+            "typescript",
+            "python",
+            "json",
+            "css",
+            "html",
+            "yaml",
+            "toml",
+            "markdown",
+            "shell",
+            "dockerfile",
+            "cmake",
+            "lua",
         ] {
             let language = registry.language(id).unwrap_or_else(|| panic!("{id} is missing"));
             assert!(registry.servers_of(language).count() == language.servers.len());
@@ -455,8 +459,7 @@ mod tests {
         assert_eq!(clangd.args, ["--background-index", "--clang-tidy", "--header-insertion=never", "--log=error"]);
         assert!(clangd.compile_commands);
         assert_eq!(registry.server("tsserver").unwrap().command, "typescript-language-server");
-        let python: Vec<&str> =
-            registry.servers_of(registry.language("python").unwrap()).map(|server| server.command.as_str()).collect();
+        let python: Vec<&str> = registry.servers_of(registry.language("python").unwrap()).map(|server| server.command.as_str()).collect();
         assert_eq!(python, ["pyright-langserver", "pylsp"]);
         // Every server can be installed somewhere, and every download is
         // there for Windows on x86-64.

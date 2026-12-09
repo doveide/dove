@@ -86,13 +86,21 @@ pub struct Related {
 #[derive(Clone, Debug)]
 pub enum BuildEvent {
     /// The run began; `command` is the main command as a user would type it.
-    Started { command: String },
+    Started {
+        command: String,
+    },
     /// One line of output, possibly with ANSI colour sequences.
     Line(String),
     Diagnostic(Diagnostic),
     /// How far the build is: ninja's `[done/total]`, make's `[ 42%]` (out
     /// of 100) or cargo's finished crates (no total).
-    Progress { done: u32, total: Option<u32> },
+    Progress {
+        done: u32,
+        total: Option<u32>,
+    },
     /// Every step ran (or one failed, or the run was stopped).
-    Finished { success: bool, duration: Duration },
+    Finished {
+        success: bool,
+        duration: Duration,
+    },
 }

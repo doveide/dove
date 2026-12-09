@@ -160,10 +160,13 @@ fn model_chip(node: &str, selector: &str, z: f32, t: &Tokens, on_model: Option<&
         .child(div().flex_1().min_w_0().truncate().text_size(px(11.5 * z)).text_color(t.text).child(name))
         .child(Icon::new(IconName::ChevronDown).size(px(14. * z)).text_color(t.text_secondary));
     if let Some(on_model) = on_model.cloned() {
-        chip = chip.relative().child(crate::ai::picker::anchor(super::card_model_key(node))).cursor_pointer().on_mouse_down(MouseButton::Left, move |event, window, cx| {
-            cx.stop_propagation();
-            on_model(event.position, window, cx);
-        });
+        chip = chip.relative().child(crate::ai::picker::anchor(super::card_model_key(node))).cursor_pointer().on_mouse_down(
+            MouseButton::Left,
+            move |event, window, cx| {
+                cx.stop_propagation();
+                on_model(event.position, window, cx);
+            },
+        );
     }
     chip
 }
@@ -299,19 +302,12 @@ fn line_element(line: &Line, inner: f32, z: f32, t: &Tokens, view: &CardView) ->
         Line::TurnedOff { text, instead } => {
             let click = |id: &'static str, action: OffAction| {
                 let on_off = view.on_off.clone();
-                div()
-                    .id(id)
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .rounded(px(6. * z))
-                    .cursor_pointer()
-                    .when_some(on_off, |button, on_off| {
-                        button.on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                            cx.stop_propagation();
-                            on_off(action, window, cx);
-                        })
+                div().id(id).flex_none().flex().items_center().rounded(px(6. * z)).cursor_pointer().when_some(on_off, |button, on_off| {
+                    button.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_off(action, window, cx);
                     })
+                })
             };
             v_flex()
                 .w_full()
@@ -327,7 +323,9 @@ fn line_element(line: &Line, inner: f32, z: f32, t: &Tokens, view: &CardView) ->
                         .rounded(px(6. * z))
                         .bg(with_alpha(t.yellow, 0x1f))
                         .child(Icon::new(IconName::TriangleAlert).flex_none().size(px(12. * z)).text_color(t.yellow))
-                        .child(div().flex_1().min_w_0().text_size(px(11. * z)).line_height(px(15. * z)).text_color(t.text).child(text.clone())),
+                        .child(
+                            div().flex_1().min_w_0().text_size(px(11. * z)).line_height(px(15. * z)).text_color(t.text).child(text.clone()),
+                        ),
                 )
                 .child(
                     h_flex()
@@ -380,7 +378,15 @@ fn tag_element(tag: &str, color: NodeColor, z: f32, t: &Tokens) -> Div {
     if !(tag.starts_with("waits") || tag.starts_with("up to")) {
         return div().min_w_0().truncate().text_size(px(10.5 * z)).text_color(t.text_muted).child(tag.to_owned());
     }
-    div().min_w_0().truncate().px(px(6. * z)).rounded(px(4. * z)).bg(with_alpha(hue(color, t), 0x33)).text_size(px(10. * z)).text_color(t.text_secondary).child(tag.to_owned())
+    div()
+        .min_w_0()
+        .truncate()
+        .px(px(6. * z))
+        .rounded(px(4. * z))
+        .bg(with_alpha(hue(color, t), 0x33))
+        .text_size(px(10. * z))
+        .text_color(t.text_secondary)
+        .child(tag.to_owned())
 }
 
 pub fn render(view: CardView, t: &Tokens) -> AnyElement {
@@ -440,8 +446,12 @@ pub fn render(view: CardView, t: &Tokens) -> AnyElement {
     let state_icon = match state.filter(|_| !view.node.kind.is_trigger()) {
         Some(NodeState::Done) => Some(Icon::new(IconName::CircleCheck).flex_none().size(px(14. * z)).text_color(f.done).into_any_element()),
         Some(NodeState::Running) => Some(crate::kit::spinner(14. * z, f.running).into_any_element()),
-        Some(NodeState::Failed(_)) => Some(Icon::new(IconName::TriangleAlert).flex_none().size(px(14. * z)).text_color(f.failed).into_any_element()),
-        Some(NodeState::NeedsYou | NodeState::Waiting) => Some(Icon::new(IconName::Clock).flex_none().size(px(14. * z)).text_color(t.yellow).into_any_element()),
+        Some(NodeState::Failed(_)) => {
+            Some(Icon::new(IconName::TriangleAlert).flex_none().size(px(14. * z)).text_color(f.failed).into_any_element())
+        }
+        Some(NodeState::NeedsYou | NodeState::Waiting) => {
+            Some(Icon::new(IconName::Clock).flex_none().size(px(14. * z)).text_color(t.yellow).into_any_element())
+        }
         _ => None,
     };
     let tag = if view.ai { Some("added by AI".to_owned()) } else { card.tag.clone() };
@@ -521,7 +531,11 @@ pub fn render(view: CardView, t: &Tokens) -> AnyElement {
             .px(px(geometry::BODY_X * z))
             .gap(px(geometry::BODY_GAP * z));
         for line in &card.lines {
-            body = if lod == Lod::Full { body.child(line_element(line, inner, z, t, &view)) } else { body.child(div().h(px(line.height(inner) * z))) };
+            body = if lod == Lod::Full {
+                body.child(line_element(line, inner, z, t, &view))
+            } else {
+                body.child(div().h(px(line.height(inner) * z)))
+            };
         }
         el = el.child(body);
     }

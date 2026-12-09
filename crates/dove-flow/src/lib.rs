@@ -62,7 +62,9 @@ pub enum LoadError {
     Json(String),
     NotAFlow,
     /// Made by a newer dove.
-    Newer { version: u64 },
+    Newer {
+        version: u64,
+    },
 }
 
 impl std::fmt::Display for LoadError {
@@ -73,7 +75,7 @@ impl std::fmt::Display for LoadError {
             LoadError::NotAFlow => f.write_str("This isn't a Flock flow file (.dove-flow)."),
             LoadError::Newer { version } => {
                 write!(f, "This flow was made by a newer dove (format {version}). Update dove to open it.")
-            },
+            }
         }
     }
 }
@@ -107,7 +109,10 @@ pub fn to_json(flow: &Flow) -> String {
 pub fn version_of(flow: &Flow) -> u32 {
     let mut nodes = flow.graph.nodes.iter().chain(flow.swarms.values().flat_map(|swarm| swarm.graph.nodes.iter()));
     let newer = nodes.any(|node| {
-        matches!(node.kind, NodeKind::OpenPullRequest { .. } | NodeKind::OnMerge { .. } | NodeKind::OnIssue { .. } | NodeKind::OnPullRequest { .. })
+        matches!(
+            node.kind,
+            NodeKind::OpenPullRequest { .. } | NodeKind::OnMerge { .. } | NodeKind::OnIssue { .. } | NodeKind::OnPullRequest { .. }
+        )
     });
     if newer { 2 } else { 1 }
 }

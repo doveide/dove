@@ -90,14 +90,7 @@ pub fn parse(text: &str, arch: Arch) -> Vec<Insn> {
             Some(_) => strip_target(&operands),
             None => operands,
         };
-        insns.push(Insn {
-            addr,
-            mnemonic,
-            operands,
-            target,
-            comment,
-            source: source.clone(),
-        });
+        insns.push(Insn { addr, mnemonic, operands, target, comment, source: source.clone() });
     }
     insns
 }
@@ -152,13 +145,7 @@ fn arch_args(arch: Arch) -> &'static [&'static str] {
 }
 
 /// Disassemble `range` of `binary`.
-pub fn disassemble(
-    objdump: &Path,
-    binary: &Path,
-    arch: Arch,
-    range: Range<u64>,
-    cancel: &Cancel,
-) -> Result<Vec<Insn>, String> {
+pub fn disassemble(objdump: &Path, binary: &Path, arch: Arch, range: Range<u64>, cancel: &Cancel) -> Result<Vec<Insn>, String> {
     let mut command = process::hidden(objdump);
     command
         .args(["-d", "--no-show-raw-insn", "--print-imm-hex"])
@@ -173,22 +160,13 @@ pub fn disassemble(
     if !output.success && output.stdout.trim().is_empty() {
         return Err(first_line(&output.stderr, "llvm-objdump failed"));
     }
-    Ok(parse(&output.stdout, arch)
-        .into_iter()
-        .filter(|insn| range.contains(&insn.addr))
-        .collect())
+    Ok(parse(&output.stdout, arch).into_iter().filter(|insn| range.contains(&insn.addr)).collect())
 }
 
 /// Disassemble the symbol `symbol` (its mangled name) of an object file,
 /// with its source lines (`-l`). Used for the code a comparison build
 /// compiled, which is never linked.
-pub fn disassemble_symbol(
-    objdump: &Path,
-    object: &Path,
-    arch: Arch,
-    symbol: &str,
-    cancel: &Cancel,
-) -> Result<Vec<Insn>, String> {
+pub fn disassemble_symbol(objdump: &Path, object: &Path, arch: Arch, symbol: &str, cancel: &Cancel) -> Result<Vec<Insn>, String> {
     let mut command = process::hidden(objdump);
     command
         .args(["-d", "-l", "--no-show-raw-insn", "--print-imm-hex"])
@@ -204,11 +182,7 @@ pub fn disassemble_symbol(
 }
 
 pub(crate) fn first_line(text: &str, fallback: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| fallback.to_owned())
+    text.lines().map(str::trim).find(|line| !line.is_empty()).map(str::to_owned).unwrap_or_else(|| fallback.to_owned())
 }
 
 #[cfg(test)]
@@ -243,10 +217,7 @@ Disassembly of section .text:
         assert_eq!(insns[0].addr, 0x140001aa0);
         assert_eq!(insns[0].mnemonic, "sub");
         assert_eq!(insns[0].operands, "rsp, 0x38");
-        assert_eq!(
-            insns[0].source,
-            Some(("C:/Users/dev/code/kestrel-demo/src/render/queue.cpp".to_owned(), 7))
-        );
+        assert_eq!(insns[0].source, Some(("C:/Users/dev/code/kestrel-demo/src/render/queue.cpp".to_owned(), 7)));
         assert_eq!(insns[2].source.as_ref().map(|(_, line)| *line), Some(8));
         let call = &insns[3];
         assert_eq!(call.target, Some(0x140001b50));

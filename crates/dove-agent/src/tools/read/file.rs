@@ -37,7 +37,16 @@ struct Collector<'r> {
 
 impl<'r> Collector<'r> {
     fn new(request: &'r Request) -> Self {
-        Self { window: &request.window, raw: request.raw, kept: Vec::new(), bytes: 0, budget: request.budget, stopped: None, cut: Vec::new(), total: 0 }
+        Self {
+            window: &request.window,
+            raw: request.raw,
+            kept: Vec::new(),
+            bytes: 0,
+            budget: request.budget,
+            stopped: None,
+            cut: Vec::new(),
+            total: 0,
+        }
     }
 
     fn wants(&self, line: u32) -> bool {
@@ -90,7 +99,9 @@ impl<'r> Collector<'r> {
         let shown: BTreeSet<u32> = self.kept.iter().map(|(line, _)| *line).collect();
         if shown.is_empty() {
             return Err(match self.window {
-                Window::Page { offset, .. } => format!("offset {} is past the end: the text has {} lines.", thousands(*offset as usize), thousands(total as usize)),
+                Window::Page { offset, .. } => {
+                    format!("offset {} is past the end: the text has {} lines.", thousands(*offset as usize), thousands(total as usize))
+                }
                 Window::Ranges(_) => format!("Every range is past the end: the text has {} lines.", thousands(total as usize)),
             });
         }
@@ -123,7 +134,8 @@ impl<'r> Collector<'r> {
             }
             (Window::Ranges(_), Some(line)) => parts.push(format!("stopped at line {line} ({} KB per read)", MAX_BYTES / 1000)),
             (Window::Ranges(spans), None) => {
-                let past: Vec<String> = spans.iter().filter(|&&(from, _)| from > total).map(|&(from, to)| numbered::span(from, to)).collect();
+                let past: Vec<String> =
+                    spans.iter().filter(|&&(from, _)| from > total).map(|&(from, to)| numbered::span(from, to)).collect();
                 if !past.is_empty() {
                     parts.push(format!("past the end: {}", past.join(", ")));
                 }
@@ -278,11 +290,8 @@ pub(super) fn artifact(cx: &ToolCx, id: &str, request: &Request) -> ToolOutput {
     let bytes = match util::read_bytes(&path) {
         Ok(bytes) => bytes,
         Err(_) => {
-            return util::err(format!(
-                "artifact://{id} doesn't exist; saved output belongs to the session that made it.{}",
-                saved_ids(cx)
-            ));
-        },
+            return util::err(format!("artifact://{id} doesn't exist; saved output belongs to the session that made it.{}", saved_ids(cx)));
+        }
     };
     let text = util::normalize_to_lf(&String::from_utf8_lossy(&bytes)).into_owned();
     let mut collector = Collector::new(request);

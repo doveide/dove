@@ -14,7 +14,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow};
 
-use crate::{github::Thread, panes::flow::run::{git, git_checked}};
+use crate::{
+    github::Thread,
+    panes::flow::run::{git, git_checked},
+};
 
 /// What one job is at.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,7 +30,11 @@ pub enum JobState {
     Finishing,
     /// Committed and pushed; `reply` is the comment posted on the thread,
     /// or why it could not be.
-    Pushed { sha: String, files: Vec<FileStat>, reply: Result<String, String> },
+    Pushed {
+        sha: String,
+        files: Vec<FileStat>,
+        reply: Result<String, String>,
+    },
     Failed(String),
 }
 
@@ -180,7 +187,8 @@ pub fn task(job: &Job, pr: &PrRef) -> String {
 /// The lead's brief, attached to the user's message: the jobs, the worker
 /// names and tasks to start them with, and what dove does after.
 pub fn brief(pr: &PrRef, jobs: &[Job]) -> String {
-    let threads = if jobs.len() == 1 { "1 unresolved review thread".to_string() } else { format!("{} unresolved review threads", jobs.len()) };
+    let threads =
+        if jobs.len() == 1 { "1 unresolved review thread".to_string() } else { format!("{} unresolved review threads", jobs.len()) };
     let mut text = format!(
         "# Address the review on #{} \u{201c}{}\u{201d}\n\n\
          This checkout is the PR's branch `{}` (a worktree dove made for this run; the user's own checkout is not touched). \
@@ -415,7 +423,13 @@ mod tests {
     fn review() -> Vec<Thread> {
         vec![
             thread("T1", "crates/dove/src/gutter.rs", 38, &[("jonas", "Read the setting once, not on every edit.")], false),
-            thread("T2", "crates/dove/src/settings.rs", 118, &[("mira", "The project file should win over the user setting.\nSee #12."), ("whosstyler", "Agreed")], false),
+            thread(
+                "T2",
+                "crates/dove/src/settings.rs",
+                118,
+                &[("mira", "The project file should win over the user setting.\nSee #12."), ("whosstyler", "Agreed")],
+                false,
+            ),
             thread("T3", "crates/dove/src/gutter.rs", 90, &[("jonas", "Nit: typo")], true),
             thread("T4", "crates/dove/src/gutter.rs", 12, &[("jonas", "And a doc comment here?")], false),
             thread("T5", "web/index.js", 3, &[("mira", "Unused import")], false),
@@ -490,7 +504,10 @@ mod tests {
         assert_eq!(reply_text("  ", sha), "Addressed in a91c2f4.");
         assert_eq!(reply_text("done", sha), "Addressed in a91c2f4.");
         let job = &jobs_of(&review())[0];
-        assert_eq!(commit_message(job), "Address review on gutter.rs:38\n\njonas wrote: Read the setting once, not on every edit.\n\nMade with dove");
+        assert_eq!(
+            commit_message(job),
+            "Address review on gutter.rs:38\n\njonas wrote: Read the setting once, not on every edit.\n\nMade with dove"
+        );
     }
 
     /// Records what was asked of git and GitHub, in order.
@@ -533,11 +550,7 @@ mod tests {
         let state = finish(&mut fake, job, &["crates/dove/src/gutter.rs".into()], false, "Reads the setting once");
         assert_eq!(
             fake.calls,
-            [
-                "commit crates/dove/src/gutter.rs Address review on gutter.rs:38",
-                "push",
-                "reply T1: Reads the setting once. a91c2f4",
-            ]
+            ["commit crates/dove/src/gutter.rs Address review on gutter.rs:38", "push", "reply T1: Reads the setting once. a91c2f4",]
         );
         assert_eq!(
             state,
@@ -627,7 +640,10 @@ mod tests {
 
     #[test]
     fn git_output_is_read() {
-        assert_eq!(parse_status(" M src/a.rs\0?? new.rs\0R  moved.rs\0old.rs\0 D gone.rs\0"), ["src/a.rs", "new.rs", "moved.rs", "gone.rs"]);
+        assert_eq!(
+            parse_status(" M src/a.rs\0?? new.rs\0R  moved.rs\0old.rs\0 D gone.rs\0"),
+            ["src/a.rs", "new.rs", "moved.rs", "gone.rs"]
+        );
         assert_eq!(
             parse_numstat("4\t2\tsrc/gutter.rs\n-\t-\tlogo.png\n"),
             [FileStat { path: "src/gutter.rs".into(), added: 4, removed: 2 }, FileStat { path: "logo.png".into(), added: 0, removed: 0 }]

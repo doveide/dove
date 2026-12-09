@@ -54,7 +54,7 @@ fn look(cx: &mut App) {
         match &run.finished {
             None => going.push(run.id.to_string()),
             Some(finished) if matches!(finished.outcome, RunOutcome::Failure(_)) => failed.push(run.id.to_string()),
-            Some(_) => {},
+            Some(_) => {}
         }
     }
     let watch = cx.global_mut::<Watch>();

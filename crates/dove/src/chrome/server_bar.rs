@@ -115,9 +115,7 @@ pub fn render(missing: &MissingServer, id: EntityId, cx: &mut App) -> Option<Any
                 .child(link(id, format!("Don't ask for {language}"), &t, move |_, cx| {
                     installs::installs(cx).update(cx, |installs, cx| installs.never_ask(language_ref, cx))
                 }))
-                .child(close(id, &t, move |_, cx| {
-                    installs::installs(cx).update(cx, |installs, cx| installs.dismiss(language_ref, cx))
-                }))
+                .child(close(id, &t, move |_, cx| installs::installs(cx).update(cx, |installs, cx| installs.dismiss(language_ref, cx))))
         }
     };
     Some(bar.into_any_element())
@@ -165,13 +163,7 @@ fn row(id: EntityId, icon: IconName, tint: Hsla, text: String, detail: Option<St
 
 /// How far the install is, along the bar's bottom edge.
 fn progress_line(fraction: f32, t: &Tokens) -> Div {
-    div()
-        .absolute()
-        .left_0()
-        .bottom_0()
-        .h(px(PROGRESS_HEIGHT))
-        .w(relative(fraction.clamp(0., 1.)))
-        .bg(t.accent)
+    div().absolute().left_0().bottom_0().h(px(PROGRESS_HEIGHT)).w(relative(fraction.clamp(0., 1.))).bg(t.accent)
 }
 
 /// A button whose place is recorded for the automation.

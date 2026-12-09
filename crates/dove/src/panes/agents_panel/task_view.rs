@@ -182,9 +182,8 @@ impl TaskView {
     pub fn new(session: Entity<AgentSession>, host: Host, window: &mut Window, cx: &mut Context<Self>) -> Self {
         tasks::init(cx);
         let cwd = session.read(cx).cwd().to_path_buf();
-        let composer = cx.new(|cx| {
-            Composer::for_task(ComposerDeps { cwd, agent_name: "AI".into() }, "Ask AI, or describe a task", window, cx)
-        });
+        let composer =
+            cx.new(|cx| Composer::for_task(ComposerDeps { cwd, agent_name: "AI".into() }, "Ask AI, or describe a task", window, cx));
         let mut subscriptions = vec![cx.subscribe_in(&composer, window, Self::on_composer_event)];
         // A quote put in or taken out of the box frames its reply, or not.
         subscriptions.push(cx.observe(&composer, |this: &mut Self, composer, cx| {
@@ -370,7 +369,9 @@ impl TaskView {
     /// agent's chat "Message Parser", or "Steer Parser…" while it works.
     fn placeholder(&self, cx: &App) -> SharedString {
         match &self.agent {
-            Some(_) if self.agent_session.as_ref().is_some_and(|worker| worker.read(cx).is_working()) => format!("Steer {}…", self.agent_label(cx)).into(),
+            Some(_) if self.agent_session.as_ref().is_some_and(|worker| worker.read(cx).is_working()) => {
+                format!("Steer {}…", self.agent_label(cx)).into()
+            }
             Some(_) => format!("Message {}", self.agent_label(cx)).into(),
             None => "Ask AI, or describe a task".into(),
         }
@@ -423,7 +424,9 @@ impl TaskView {
                 session
                     .subagents()
                     .iter()
-                    .filter(|agent| !matches!(agent.status, Status::Working | Status::NeedsYou) && session.worker_session(&agent.name).is_none())
+                    .filter(|agent| {
+                        !matches!(agent.status, Status::Working | Status::NeedsYou) && session.worker_session(&agent.name).is_none()
+                    })
                     .map(|agent| Arc::from(agent.name.as_str()))
                     .collect()
             };
@@ -443,7 +446,9 @@ impl TaskView {
             .iter()
             .enumerate()
             .filter_map(|(ix, item)| match item {
-                Item::Assistant { text, .. } if !text.trim().is_empty() && self.replies.get(&ix).is_none_or(|reply| !reply.shows(text)) => Some((ix, text.clone())),
+                Item::Assistant { text, .. } if !text.trim().is_empty() && self.replies.get(&ix).is_none_or(|reply| !reply.shows(text)) => {
+                    Some((ix, text.clone()))
+                }
                 _ => None,
             })
             .collect();
@@ -470,8 +475,8 @@ impl TaskView {
                 Vec::new()
             };
             let agent = self.agent.as_deref().and_then(|agent| tasks::find_agent(session.subagents(), agent));
-            let brief =
-                agent.map(|agent| SharedString::from(format!("From the plan: {}", chat::lowercase_first(&chat::preview(&agent.task, 160)))));
+            let brief = agent
+                .map(|agent| SharedString::from(format!("From the plan: {}", chat::lowercase_first(&chat::preview(&agent.task, 160)))));
             let said = agent
                 .and_then(|agent| self.said.get(&(self.session.entity_id(), Arc::from(agent.name.as_str()))))
                 .map_or(&[][..], Vec::as_slice);
@@ -608,12 +613,16 @@ impl TaskView {
             }
             ComposerEvent::Stop { ask } => match self.agent.clone() {
                 Some(agent) => {
-                    let name = tasks::find_agent(self.session.read(cx).subagents(), &agent).map_or(agent, |found| Arc::from(found.name.as_str()));
+                    let name =
+                        tasks::find_agent(self.session.read(cx).subagents(), &agent).map_or(agent, |found| Arc::from(found.name.as_str()));
                     let question = ask.then(|| (format!("Stop {name}?"), "It stops where it is. What it changed is kept."));
                     let session = self.session.clone();
                     confirm_stop(question, window, cx, move |cx| {
                         session.update(cx, |session, cx| {
-                            session.command(dove_agents::Command::StopWorker { name, reason: "The user pressed Stop in this agent's chat.".into() }, cx);
+                            session.command(
+                                dove_agents::Command::StopWorker { name, reason: "The user pressed Stop in this agent's chat.".into() },
+                                cx,
+                            );
                         });
                     });
                 }
@@ -691,7 +700,13 @@ impl TaskView {
     // The chat's actions.
 
     pub(super) fn hover_row(&mut self, ix: usize, hovered: bool, cx: &mut Context<Self>) {
-        let now = if hovered { Some(ix) } else if self.hovered == Some(ix) { None } else { self.hovered };
+        let now = if hovered {
+            Some(ix)
+        } else if self.hovered == Some(ix) {
+            None
+        } else {
+            self.hovered
+        };
         if now == self.hovered || self.reply_menu.is_some() {
             return;
         }
@@ -878,7 +893,14 @@ impl TaskView {
         let option = |id: &'static str, label: &'static str, selected: bool, detail: Option<String>, undo: bool| {
             h_flex()
                 .id(id)
-                .control(accesskit::Role::RadioButton, match &detail { Some(detail) => format!("{label}, {detail}"), None => label.to_owned() }, t)
+                .control(
+                    accesskit::Role::RadioButton,
+                    match &detail {
+                        Some(detail) => format!("{label}, {detail}"),
+                        None => label.to_owned(),
+                    },
+                    t,
+                )
                 .aria_toggled(if selected { accesskit::Toggled::True } else { accesskit::Toggled::False })
                 .w_full()
                 .gap(px(8.))
@@ -919,12 +941,9 @@ impl TaskView {
             .border_1()
             .border_color(with_alpha(t.yellow, 0x73))
             .shadow(vec![t.drop_shadow(8., 24., 0x80)])
-            .child(
-                h_flex()
-                    .gap(px(7.))
-                    .child(Icon::new(IconName::Undo2).size(px(11.)).text_color(t.yellow))
-                    .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Go back to before this message?")),
-            )
+            .child(h_flex().gap(px(7.)).child(Icon::new(IconName::Undo2).size(px(11.)).text_color(t.yellow)).child(
+                div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Go back to before this message?"),
+            ))
             .child(div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(SharedString::from(detail)))
             .child(
                 h_flex()
@@ -936,7 +955,12 @@ impl TaskView {
                     .bg(t.shade(0x33))
                     .child(ring(14., 1.75, used, t.text, t))
                     .child(div().text_size(px(12.)).text_color(t.text_secondary).child("Context"))
-                    .child(div().text_size(px(12.)).text_color(t.text_muted).child(SharedString::from(format!("{}%", (used * 100.).round() as u32))))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(t.text_muted)
+                            .child(SharedString::from(format!("{}%", (used * 100.).round() as u32))),
+                    )
                     .child(Icon::new(IconName::ArrowRight).size(px(13.)).text_color(t.text_muted))
                     .child(ring(14., 1.75, after, t.text, t))
                     .child(
@@ -952,7 +976,9 @@ impl TaskView {
                     v_flex()
                         .w_full()
                         .gap(px(2.))
-                        .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.text_muted).child("Files they changed"))
+                        .child(
+                            div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.text_muted).child("Files they changed"),
+                        )
                         .child(option("rewind-undo-files", "Undo them too", draft.undo_files, Some(files_label), true))
                         .child(option("rewind-keep-files", "Keep them as they are", !draft.undo_files, None, false)),
                 )
@@ -1101,7 +1127,9 @@ impl TaskView {
         let (good, bad) = (weak.clone(), weak.clone());
         let quote_view = weak.clone();
         let items = vec![
-            MenuItem::new("Copy as Markdown").icon(IconName::Copy).on_select(move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))),
+            MenuItem::new("Copy as Markdown")
+                .icon(IconName::Copy)
+                .on_select(move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))),
             MenuItem::new("Quote in reply").icon(IconName::Reply).on_select(move |window, cx| {
                 quote_view.update(cx, |this, cx| this.reply_to(&quote, window, cx)).ok();
             }),
@@ -1118,7 +1146,8 @@ impl TaskView {
         ];
         // Its top-right corner 10px under the ⋯ (15832).
         let anchor = self.more_bounds.get();
-        let menu = cx.new(|cx| Menu::new(items, point(anchor.right(), anchor.bottom() + px(10.)), Anchor::TopRight, window, cx).width(270.));
+        let menu =
+            cx.new(|cx| Menu::new(items, point(anchor.right(), anchor.bottom() + px(10.)), Anchor::TopRight, window, cx).width(270.));
         self.open_menu(menu, window, cx);
         self.reply_menu = Some(item);
     }
@@ -1244,14 +1273,18 @@ impl TaskView {
             session.update(cx, |session, cx| session.command(dove_agents::Command::SetThinking { level: Some(level) }, cx));
         };
         let this = cx.weak_entity();
-        chat_picker(format!("task-model-{}", cx.entity_id()), current, effort, anchor, set_effort).open(window, cx, move |model, _, window, cx| {
-            let _ = this.update(cx, |this, cx| {
-                this.session.update(cx, |session, cx| session.set_model(model, cx));
-                this.sync_composer(cx);
-                this.focus_composer(window, cx);
-                cx.notify();
-            });
-        });
+        chat_picker(format!("task-model-{}", cx.entity_id()), current, effort, anchor, set_effort).open(
+            window,
+            cx,
+            move |model, _, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.session.update(cx, |session, cx| session.set_model(model, cx));
+                    this.sync_composer(cx);
+                    this.focus_composer(window, cx);
+                    cx.notify();
+                });
+            },
+        );
     }
 
     pub(super) fn redraw_in(&self, after: Duration, cx: &mut Context<Self>) {
@@ -1342,7 +1375,10 @@ impl TaskView {
     /// the plan card; the others always show above the box.
     pub fn show_request(&mut self, approval: &str, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
-        let held = session.subagents().iter().any(|agent| super::plan::approval_of(session.approvals(), agent).is_some_and(|request| &*request.id == approval));
+        let held = session
+            .subagents()
+            .iter()
+            .any(|agent| super::plan::approval_of(session.approvals(), agent).is_some_and(|request| &*request.id == approval));
         if held {
             self.show_plan(cx);
         }
@@ -1360,9 +1396,8 @@ impl TaskView {
         if self.host != Host::CodePanel {
             return None;
         }
-        let ready = tasks::tasks(cx)
-            .into_iter()
-            .find(|task| task.column == tasks::Column::ReadyToReview && task.session != self.session)?;
+        let ready =
+            tasks::tasks(cx).into_iter().find(|task| task.column == tasks::Column::ReadyToReview && task.session != self.session)?;
         let session = ready.session.clone();
         Some(
             h_flex()
@@ -1444,9 +1479,24 @@ impl TaskView {
                         .text_color(t.text_secondary)
                         .child(SharedString::from(format!("{} · {files} not in {} yet", branch.branch, branch.base))),
                 )
-                .child(action("task-branch-review", "Review".into(), t.text_secondary, Box::new(move |window, cx| crate::pages::changes::review_task(review.clone(), None, window, cx))))
-                .child(action("task-branch-merge", format!("Merge into {}", branch.base).into(), t.green, Box::new(move |window, cx| tasks::branch::merge(&merge, window, cx))))
-                .child(action("task-branch-discard", "Discard".into(), t.red, Box::new(move |window, cx| tasks::branch::discard(&discard, window, cx))))
+                .child(action(
+                    "task-branch-review",
+                    "Review".into(),
+                    t.text_secondary,
+                    Box::new(move |window, cx| crate::pages::changes::review_task(review.clone(), None, window, cx)),
+                ))
+                .child(action(
+                    "task-branch-merge",
+                    format!("Merge into {}", branch.base).into(),
+                    t.green,
+                    Box::new(move |window, cx| tasks::branch::merge(&merge, window, cx)),
+                ))
+                .child(action(
+                    "task-branch-discard",
+                    "Discard".into(),
+                    t.red,
+                    Box::new(move |window, cx| tasks::branch::discard(&discard, window, cx)),
+                ))
                 .into_any_element(),
         )
     }
@@ -1460,15 +1510,26 @@ impl TaskView {
             .filter_map(|agent| super::plan::approval_of(session.approvals(), agent).map(|approval| approval.id.clone()))
             .collect();
         let loose: Vec<dove_agents::Approval> = session.approvals().filter(|approval| !held.contains(&approval.id)).cloned().collect();
-        loose.iter().map(|approval| div().w_full().px(px(14.)).pb(px(10.)).child(self.render_request(approval, true, keyboard, t, cx)).into_any_element()).collect()
+        loose
+            .iter()
+            .map(|approval| {
+                div().w_full().px(px(14.)).pb(px(10.)).child(self.render_request(approval, true, keyboard, t, cx)).into_any_element()
+            })
+            .collect()
     }
 
     /// In an agent's own chat, its request (Allow, a question): no plan
     /// card holds it there.
     fn render_agent_requests(&self, agent: &str, keyboard: bool, t: &Tokens, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let session = self.session.read(cx);
-        let request = tasks::find_agent(session.subagents(), agent).and_then(|agent| super::plan::approval_of(session.approvals(), agent)).cloned();
-        request.iter().map(|approval| div().w_full().px(px(14.)).pb(px(10.)).child(self.render_request(approval, true, keyboard, t, cx)).into_any_element()).collect()
+        let request =
+            tasks::find_agent(session.subagents(), agent).and_then(|agent| super::plan::approval_of(session.approvals(), agent)).cloned();
+        request
+            .iter()
+            .map(|approval| {
+                div().w_full().px(px(14.)).pb(px(10.)).child(self.render_request(approval, true, keyboard, t, cx)).into_any_element()
+            })
+            .collect()
     }
 }
 
@@ -1613,10 +1674,12 @@ fn unsent(session: &AgentSession) -> Option<usize> {
         return None;
     }
     let items = session.items();
-    let last_user = items.iter().rposition(|item| matches!(item, Item::User { text, .. } if !crate::panes::agent::turns::is_injected(text)))?;
+    let last_user =
+        items.iter().rposition(|item| matches!(item, Item::User { text, .. } if !crate::panes::agent::turns::is_injected(text)))?;
     let after = &items[last_user + 1..];
     let errored = after.iter().any(|item| matches!(item, Item::Notice { level: NoticeLevel::Error, .. }));
-    let answered = after.iter().any(|item| matches!(item, Item::Assistant { text, .. } if !text.trim().is_empty()) || matches!(item, Item::Tool(_)));
+    let answered =
+        after.iter().any(|item| matches!(item, Item::Assistant { text, .. } if !text.trim().is_empty()) || matches!(item, Item::Tool(_)));
     (errored && !answered).then_some(last_user)
 }
 
@@ -1708,13 +1771,18 @@ pub(super) fn context_items(composer: &Entity<Composer>, symbols: Rc<dyn Fn(&mut
     let (problems, terminal) = (composer.clone(), composer.clone());
     let ran = output.as_ref().map(|(source, _)| source.clone()).unwrap_or_default();
     vec![
-        MenuItem::new("Files and folders…").icon(IconName::FileText).kbd("@").on_select(move |_, cx| files.update(cx, |composer, cx| composer.choose_files(cx))),
+        MenuItem::new("Files and folders…")
+            .icon(IconName::FileText)
+            .kbd("@")
+            .on_select(move |_, cx| files.update(cx, |composer, cx| composer.choose_files(cx))),
         MenuItem::new("Symbols…").icon(IconName::Braces).kbd("#").on_select(move |window, cx| symbols(window, cx)),
         MenuItem::separator(),
-        MenuItem::new("Open tabs").icon(IconName::Columns2).detail(open.len().to_string()).disabled(open.is_empty()).on_select(move |window, cx| {
-            let paths = open.clone();
-            tabs.update(cx, |composer, cx| composer.attach_paths(paths, window, cx));
-        }),
+        MenuItem::new("Open tabs").icon(IconName::Columns2).detail(open.len().to_string()).disabled(open.is_empty()).on_select(
+            move |window, cx| {
+                let paths = open.clone();
+                tabs.update(cx, |composer, cx| composer.attach_paths(paths, window, cx));
+            },
+        ),
         MenuItem::new("Terminal output").icon(IconName::Terminal).detail(ran).disabled(output.is_none()).on_select(move |window, cx| {
             if let Some((source, text)) = output.clone() {
                 let quote = Quote::text(&source, &text, Source::Output);
@@ -1747,7 +1815,10 @@ pub(super) fn context_items(composer: &Entity<Composer>, symbols: Rc<dyn Fn(&mut
                 composer.set_text(format!("{text}{}Read this page: https://", if text.is_empty() { "" } else { "\n" }), window, cx);
             })
         }),
-        MenuItem::new("An image or screenshot…").icon(IconName::Paperclip).kbd(crate::palette::keys_in(&gpui_kit::component::input::Paste, &["Input"], cx).unwrap_or_default()).on_select(move |_, cx| image.update(cx, |composer, cx| composer.choose_files(cx))),
+        MenuItem::new("An image or screenshot…")
+            .icon(IconName::Paperclip)
+            .kbd(crate::palette::keys_in(&gpui_kit::component::input::Paste, &["Input"], cx).unwrap_or_default())
+            .on_select(move |_, cx| image.update(cx, |composer, cx| composer.choose_files(cx))),
     ]
 }
 
@@ -1830,7 +1901,11 @@ impl Render for TaskView {
         let ready = self.render_ready(&t, cx);
         // Held by Settings › Agents › Tasks at once: nothing has read its
         // prompt yet, so the chat shows it and why it waits.
-        let held = if self.agent.is_none() { crate::ai::queue::held(&self.session, cx).map(|held| held_card(held, &self.session, &t)) } else { None };
+        let held = if self.agent.is_none() {
+            crate::ai::queue::held(&self.session, cx).map(|held| held_card(held, &self.session, &t))
+        } else {
+            None
+        };
         let branch = self.render_branch(&t, cx);
         let keyboard = window.last_input_was_keyboard();
         let loose = match self.agent.clone() {
@@ -1864,10 +1939,13 @@ impl Render for TaskView {
         let card = self.context_card.then(|| {
             let session = self.session.read(cx);
             let anchor = self.composer.read(cx).ring_anchor();
-            ContextCard::new(session.usage().clone(), session.items(), anchor).render(&t, cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                this.context_card = false;
-                cx.notify();
-            }))
+            ContextCard::new(session.usage().clone(), session.items(), anchor).render(
+                &t,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    this.context_card = false;
+                    cx.notify();
+                }),
+            )
         });
         // A flow task: its flow, its steps and what the flow asks you (flow_runs).
         let flow = if self.agent.is_none() { crate::flow_runs::task::section(&self.session, window, cx) } else { None };
@@ -1912,7 +1990,17 @@ impl Render for TaskView {
             .children(ready)
             .children(held)
             .children(branch)
-            .child(div().relative().flex_1().min_h_0().w_full().child(chat).child(watch).child(chat_scrollbar(&self.list, &t)).children(latest))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(chat)
+                    .child(watch)
+                    .child(chat_scrollbar(&self.list, &t))
+                    .children(latest),
+            )
             .children(loose)
             .children(if self.agent.is_none() { super::queued::queued_rows(&self.session, &self.composer, &t, cx) } else { None })
             .child(div().flex_none().w_full().px(px(10.)).pb(px(10.)).child(self.composer.clone()))
@@ -1929,7 +2017,11 @@ impl Render for TaskView {
 /// dove closed, it waits for you: Start sends its prompt as soon as a slot
 /// is free.
 pub(crate) fn held_card(held: crate::ai::queue::Held, session: &Entity<AgentSession>, t: &Tokens) -> AnyElement {
-    let (head, foot) = if held.parked { ("Waiting for you to start it", "Start sends its prompt once a slot is free.") } else { ("Waiting for a free slot", "It starts when one of them finishes.") };
+    let (head, foot) = if held.parked {
+        ("Waiting for you to start it", "Start sends its prompt once a slot is free.")
+    } else {
+        ("Waiting for a free slot", "It starts when one of them finishes.")
+    };
     let note = v_flex()
         .min_w_0()
         .gap(px(2.))
@@ -2016,17 +2108,15 @@ fn drop_target(t: &Tokens) -> Div {
 fn chat_scrollbar(list: &ListState, t: &Tokens) -> impl IntoElement {
     let (thumb, hover, active) = (t.veil(0x14), t.veil(0x24), t.veil(0x33));
     let thumb_style = |bg: Hsla| move |style: ScrollbarThumbStyle| style.bg(bg).width(px(6.)).inset(px(0.)).radius(px(3.));
-    div().absolute().top_0().left_0().size_full().child(
-        Scrollbar::vertical(list).mode(ScrollbarMode::Always).styles(|styles| {
-            styles
-                .track(|style| style.width(px(8.)))
-                .track_hover(|style| style.width(px(8.)))
-                .track_active(|style| style.width(px(8.)))
-                .thumb(thumb_style(thumb))
-                .thumb_hover(thumb_style(hover))
-                .thumb_active(thumb_style(active))
-        }),
-    )
+    div().absolute().top_0().left_0().size_full().child(Scrollbar::vertical(list).mode(ScrollbarMode::Always).styles(|styles| {
+        styles
+            .track(|style| style.width(px(8.)))
+            .track_hover(|style| style.width(px(8.)))
+            .track_active(|style| style.width(px(8.)))
+            .thumb(thumb_style(thumb))
+            .thumb_hover(thumb_style(hover))
+            .thumb_active(thumb_style(active))
+    }))
 }
 
 #[cfg(test)]
@@ -2074,7 +2164,10 @@ mod tests {
         let mut plan = crate::changes::edits::UndoPlan::default();
         assert_eq!(edited_since(&plan), None, "nothing of yours would go");
         plan.edited_since = vec!["/repo/src/foo.rs".into(), "/repo/bar.rs".into()];
-        assert_eq!(edited_since(&plan).as_deref(), Some("foo.rs and bar.rs changed since; putting the files back drops those changes too."));
+        assert_eq!(
+            edited_since(&plan).as_deref(),
+            Some("foo.rs and bar.rs changed since; putting the files back drops those changes too.")
+        );
     }
 
     #[test]
@@ -2104,9 +2197,18 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let made = dir.join("CHANGELOG.md");
         std::fs::write(&made, "# Changes\n").unwrap();
-        let files = vec![FileChanges { path: made.clone(), before: None, restorable: true, after: Some("# Changes\n".into()), added: 1, removed: 0, agents: Vec::new() }];
+        let files = vec![FileChanges {
+            path: made.clone(),
+            before: None,
+            restorable: true,
+            after: Some("# Changes\n".into()),
+            added: 1,
+            removed: 0,
+            agents: Vec::new(),
+        }];
         let cx = gpui_test::TestAppContext::single();
-        let window = cx.update(|cx| cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| EmptyView)).expect("the test platform opens windows"));
+        let window = cx
+            .update(|cx| cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| EmptyView)).expect("the test platform opens windows"));
         let chat = cx.update(|cx| cx.new(|_| (0, false)));
         cx.update(|cx| {
             window

@@ -110,9 +110,7 @@ pub fn local_name() -> String {
         .ok()
         .filter(|name| !name.is_empty())
         .map(|name| name.to_lowercase())
-        .or_else(|| {
-            std::fs::read_to_string("/etc/hostname").ok().map(|name| name.trim().to_lowercase())
-        })
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|name| name.trim().to_lowercase()))
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "this pc".into())
 }
@@ -190,11 +188,8 @@ pub fn probe(host: &SshHost, timeout: Duration) -> std::io::Result<Probe> {
             Ok(stream) => {
                 let latency = start.elapsed();
                 drop(stream);
-                let network = if host.host_name.to_ascii_lowercase().ends_with(".ts.net") {
-                    Network::Tailscale
-                } else {
-                    Network::of(address.ip())
-                };
+                let network =
+                    if host.host_name.to_ascii_lowercase().ends_with(".ts.net") { Network::Tailscale } else { Network::of(address.ip()) };
                 return Ok(Probe { latency, network });
             }
             Err(err) => last_error = err,
@@ -278,10 +273,7 @@ mod tests {
         }
         assert_eq!(HostKey::parse("ssh:"), None);
         assert_eq!(HostKey::of_path(&ssh_path("build-box", "/home/can")), HostKey::Ssh("build-box".into()));
-        assert_eq!(
-            HostKey::of_path(Path::new(r"\\wsl.localhost\Ubuntu\home")),
-            HostKey::Wsl("Ubuntu".into())
-        );
+        assert_eq!(HostKey::of_path(Path::new(r"\\wsl.localhost\Ubuntu\home")), HostKey::Wsl("Ubuntu".into()));
         assert_eq!(HostKey::of_path(Path::new("/home/can/kestrel")), HostKey::Local);
     }
 
@@ -291,10 +283,7 @@ mod tests {
         let file = root.join("src").join("render").join("queue.cpp");
         assert_eq!(file.file_name().unwrap(), "queue.cpp");
         assert_eq!(file.extension().unwrap(), "cpp");
-        assert_eq!(
-            split_ssh_path(&file),
-            Some(("build-box".into(), "/home/can/kestrel/src/render/queue.cpp".into()))
-        );
+        assert_eq!(split_ssh_path(&file), Some(("build-box".into(), "/home/can/kestrel/src/render/queue.cpp".into())));
         assert_eq!(split_ssh_path(&ssh_path("box", "/")), Some(("box".into(), "/".into())));
         assert!(file.starts_with(&root));
         assert_eq!(split_ssh_path(Path::new("dove-ssh:")), None);
@@ -351,8 +340,7 @@ mod tests {
     fn probes_a_listening_port() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let host = SshConfig::parse(&format!("Host me\n HostName 127.0.0.1\n Port {port}\n"), Path::new("/h"))
-            .resolve("me");
+        let host = SshConfig::parse(&format!("Host me\n HostName 127.0.0.1\n Port {port}\n"), Path::new("/h")).resolve("me");
         let probe = probe(&host, Duration::from_secs(2)).unwrap();
         assert_eq!(probe.network, Network::Loopback);
         assert!(probe.latency < Duration::from_secs(2));

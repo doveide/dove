@@ -12,8 +12,8 @@ use std::{
 
 use dove_agent_model::{Attachment, Command, Event, Item, MessageKind, Session, StartOptions, Status, TaskState, ToolStatus};
 use dove_llm::{
-    AbortSignal, Api, AssistantMessage, AuthKind, Catalog, Compat, Content, Context, CredentialSource, ErrorClass, Json,
-    Message, Model, Pricing, Provider, Providers, ResolvedAuth, StopReason, StreamEvent, StreamOptions, ToolSpec, Usage,
+    AbortSignal, Api, AssistantMessage, AuthKind, Catalog, Compat, Content, Context, CredentialSource, ErrorClass, Json, Message, Model,
+    Pricing, Provider, Providers, ResolvedAuth, StopReason, StreamEvent, StreamOptions, ToolSpec, Usage,
 };
 use serde_json::json;
 
@@ -295,9 +295,7 @@ fn results(ctx: &Context) -> Vec<(String, String, bool)> {
     ctx.messages
         .iter()
         .filter_map(|message| match message {
-            Message::ToolResult(result) => {
-                Some((result.tool_name.clone(), crate::agent_loop::text_of(&result.content), result.is_error))
-            },
+            Message::ToolResult(result) => Some((result.tool_name.clone(), crate::agent_loop::text_of(&result.content), result.is_error)),
             _ => None,
         })
         .collect()
@@ -325,7 +323,8 @@ fn question_id(ctx: &Context) -> Option<i64> {
 fn worker(ctx: &Context) -> (Vec<Content>, StopReason) {
     let name = me(ctx);
     let claims: Vec<(String, String, bool)> = results(ctx).into_iter().filter(|(tool, _, _)| tool == "task_claim").collect();
-    let Some(held) = claims.iter().find(|(_, _, failed)| !failed).map(|(_, text, _)| text["You hold ".len().."You hold ".len() + 3].to_owned())
+    let Some(held) =
+        claims.iter().find(|(_, _, failed)| !failed).map(|(_, text, _)| text["You hold ".len().."You hold ".len() + 3].to_owned())
     else {
         return tool("task_claim", json!({ "id": format!("T-{}", claims.len() + 1) }));
     };
@@ -345,7 +344,7 @@ fn worker(ctx: &Context) -> (Vec<Content>, StopReason) {
             } else {
                 finish("alpha done")
             }
-        },
+        }
         "Worker2" => {
             if !ran(ctx, "answer") {
                 match question_id(ctx) {
@@ -357,14 +356,14 @@ fn worker(ctx: &Context) -> (Vec<Content>, StopReason) {
             } else {
                 finish("beta done")
             }
-        },
+        }
         _ => {
             if !ran(ctx, "message") {
                 tool("message", json!({ "to": "Worker1", "body": "gamma needs alpha's API" }))
             } else {
                 finish("gamma done")
             }
-        },
+        }
     }
 }
 
@@ -430,10 +429,7 @@ fn a_lead_and_three_workers_split_the_board_talk_and_finish() {
     assert!(asked.1.starts_with("@Worker2 answered question #") && asked.1.ends_with(":\n8080"), "{asked:?}");
     // Worker3's note reached Worker1 as a briefing or through its `inbox` wait.
     let seen = seen_text(&w1);
-    assert!(
-        seen.contains("from @Worker3: gamma needs alpha's API") || seen.contains("from @Worker3:\ngamma needs alpha's API"),
-        "{seen}"
-    );
+    assert!(seen.contains("from @Worker3: gamma needs alpha's API") || seen.contains("from @Worker3:\ngamma needs alpha's API"), "{seen}");
     // Who it is comes last, in its own block, after everything the three workers share.
     let own = w1.system.last().unwrap();
     assert!(own.starts_with("<agent>\nWorking directory: ") && own.contains("\nYou are @Worker1 (worker)"), "{own}");
@@ -448,8 +444,7 @@ fn a_lead_and_three_workers_split_the_board_talk_and_finish() {
     let last = lead_requests.last().unwrap();
     let started = results(last).into_iter().find(|(tool, _, _)| tool == "task").unwrap().1;
     assert!(started.starts_with("Started in the background: Worker1 (worker, fake/m1), Worker2"), "{started}");
-    let waits: String =
-        results(last).into_iter().filter(|(tool, _, _)| tool == "wait_agents").map(|(_, text, _)| text).collect();
+    let waits: String = results(last).into_iter().filter(|(tool, _, _)| tool == "wait_agents").map(|(_, text, _)| text).collect();
     for name in ["Worker1", "Worker2", "Worker3"] {
         assert!(waits.contains(&format!("<agent-report from=\"{name}\" agent=\"worker\"")), "{name}: {waits}");
         assert!(waits.contains(&format!("{name} finished T-")), "{name}: {waits}");
@@ -576,11 +571,11 @@ fn a_background_worker_asks_the_idle_lead_which_answers_and_is_woken_by_the_resu
         |ctx| match me(ctx).as_str() {
             "Asker" if !ran(ctx, "ask_agent") => {
                 tool("ask_agent", json!({ "to": "@parent", "question": "which database?", "timeout_seconds": 30 }))
-            },
+            }
             "Asker" => {
                 let answer = results(ctx).into_iter().find(|(tool, _, _)| tool == "ask_agent").unwrap().1;
                 tool("yield", json!({ "result": format!("chose: {}", answer.lines().last().unwrap_or_default()) }))
-            },
+            }
             _ if !ran(ctx, "task") => tool("task", json!({ "context": "", "tasks": [{ "name": "Asker", "task": "ask" }] })),
             _ => match question_id(ctx).filter(|_| !ran(ctx, "answer")) {
                 Some(id) => tool("answer", json!({ "question_id": id, "text": "use sqlite" })),
@@ -610,13 +605,17 @@ fn a_background_worker_asks_the_idle_lead_which_answers_and_is_woken_by_the_resu
     // after it finished.
     assert!(subagent_lists(&h).iter().any(|list| list.iter().any(|s| s.name == "Asker" && s.status == Status::Working)));
     let done_at = h.seen.iter().position(|e| matches!(e, Event::Status(Status::Done))).unwrap();
-    let finished_at = h
+    let finished_at =
+        h.seen.iter().position(|e| matches!(e, Event::Subagents(list) if list.iter().all(|s| s.status == Status::Done))).unwrap();
+    assert!(finished_at < done_at, "the lead stays Working while its worker runs");
+    let statuses: Vec<&Status> = h
         .seen
         .iter()
-        .position(|e| matches!(e, Event::Subagents(list) if list.iter().all(|s| s.status == Status::Done)))
-        .unwrap();
-    assert!(finished_at < done_at, "the lead stays Working while its worker runs");
-    let statuses: Vec<&Status> = h.seen.iter().filter_map(|e| match e { Event::Status(s) => Some(s), _ => None }).collect();
+        .filter_map(|e| match e {
+            Event::Status(s) => Some(s),
+            _ => None,
+        })
+        .collect();
     assert_eq!(statuses.iter().filter(|s| ***s == Status::Done).count(), 1, "{statuses:?}");
 }
 
@@ -628,11 +627,11 @@ fn the_user_answers_a_worker_and_writes_to_it_as_the_lead() {
         |ctx| match me(ctx).as_str() {
             "Asker" if !ran(ctx, "ask_agent") => {
                 tool("ask_agent", json!({ "to": "@parent", "question": "which database?", "timeout_seconds": 30 }))
-            },
+            }
             "Asker" => {
                 let answer = results(ctx).into_iter().find(|(tool, _, _)| tool == "ask_agent").unwrap().1;
                 tool("yield", json!({ "result": format!("chose: {}", answer.lines().last().unwrap_or_default()) }))
-            },
+            }
             _ if !ran(ctx, "task") => tool("task", json!({ "context": "", "tasks": [{ "name": "Asker", "task": "ask" }] })),
             // The lead itself never answers: the user does.
             _ => say("noted"),
@@ -641,8 +640,7 @@ fn the_user_answers_a_worker_and_writes_to_it_as_the_lead() {
     );
     h.until_status(Status::Idle);
     h.send(Command::Prompt { text: "go".into(), attachments: Vec::new() });
-    let Event::AgentMessage { id, .. } =
-        h.until("the question", |e| matches!(e, Event::AgentMessage { kind: MessageKind::Question, .. }))
+    let Event::AgentMessage { id, .. } = h.until("the question", |e| matches!(e, Event::AgentMessage { kind: MessageKind::Question, .. }))
     else {
         unreachable!()
     };
@@ -684,7 +682,7 @@ fn a_blocking_item_returns_its_result_inside_the_call() {
             _ if !ran(ctx, "task") => {
                 let item = json!({ "name": "Quick", "task": "q", "blocking": true });
                 tool("task", json!({ "context": "", "tasks": [item] }))
-            },
+            }
             _ => say("done"),
         },
         lead_tools,
@@ -716,9 +714,10 @@ fn cancel_stops_the_background_workers_without_waking_the_lead() {
     );
     h.until_status(Status::Idle);
     h.send(Command::Prompt { text: "go".into(), attachments: Vec::new() });
-    h.until("the sleeper waits", |e| {
-        matches!(e, Event::Subagents(list) if list.iter().any(|s| s.activity.as_deref().is_some_and(|a| a.starts_with("inbox"))))
-    });
+    h.until(
+        "the sleeper waits",
+        |e| matches!(e, Event::Subagents(list) if list.iter().any(|s| s.activity.as_deref().is_some_and(|a| a.starts_with("inbox")))),
+    );
     // Its turn is over but the flock is not: still Working.
     let deadline = Instant::now() + Duration::from_secs(10);
     while h.requests().iter().filter(|ctx| me(ctx).starts_with("Flock")).count() < 2 && Instant::now() < deadline {
@@ -778,14 +777,15 @@ fn the_user_stops_one_workers_turn_its_lead_reads_why_and_can_resume_it() {
         |ctx| match me(ctx).as_str() {
             "Driver" if user_texts(ctx).iter().any(|u| u.contains("the user stopped you")) => {
                 tool("yield", json!({ "result": "picked up" }))
-            },
+            }
             "Driver" | "Other" => tool("inbox", json!({ "wait_seconds": 60 })),
-            _ if !ran(ctx, "task") => {
-                tool("task", json!({ "context": "", "tasks": [{ "name": "Driver", "task": "drive" }, { "name": "Other", "task": "wait" }] }))
-            },
+            _ if !ran(ctx, "task") => tool(
+                "task",
+                json!({ "context": "", "tasks": [{ "name": "Driver", "task": "drive" }, { "name": "Other", "task": "wait" }] }),
+            ),
             _ if seen_text(ctx).contains(WHY) && results(ctx).iter().filter(|(tool, _, _)| tool == "task").count() == 1 => {
                 tool("task", json!({ "context": "", "tasks": [{ "resume": "Driver", "task": "go on", "blocking": true }] }))
-            },
+            }
             _ => say("noted"),
         },
         lead_tools,
@@ -859,11 +859,11 @@ fn workers_approvals_reach_the_session_one_at_a_time_and_grants_are_shared() {
                 } else {
                     tool("yield", json!({ "result": "tested" }))
                 }
-            },
+            }
             _ if !ran(ctx, "task") => {
                 let tasks = json!([{ "name": "W1", "task": "test" }, { "name": "W2", "task": "test" }]);
                 tool("task", json!({ "context": "", "tasks": tasks }))
-            },
+            }
             _ => match results(ctx).last() {
                 Some((tool, text, _)) if tool == "wait_agents" && text.starts_with("Every awaited worker") => say("done"),
                 _ => tool("wait_agents", json!({ "timeout_seconds": 30 })),
@@ -883,9 +883,10 @@ fn workers_approvals_reach_the_session_one_at_a_time_and_grants_are_shared() {
     assert_eq!(first.title, format!("[{first_name}] $ cargo test --test {first_name}-0"));
     assert!(first.tool.is_none(), "it isn't one of the lead's items");
     // Both are blocked on it, and peers see that.
-    h.until("both waiting", |e| {
-        matches!(e, Event::Subagents(list) if list.len() == 2 && list.iter().all(|s| s.status == Status::NeedsYou))
-    });
+    h.until(
+        "both waiting",
+        |e| matches!(e, Event::Subagents(list) if list.len() == 2 && list.iter().all(|s| s.status == Status::NeedsYou)),
+    );
     std::thread::sleep(Duration::from_millis(200));
     let shown = h.seen.iter().filter(|e| matches!(e, Event::ApprovalRequested(_))).count();
     assert_eq!(shown, 1, "one prompt at a time");
@@ -919,15 +920,15 @@ fn revival(ctx: &Context) -> (Vec<Content>, StopReason) {
         "Digger" if users.last().is_some_and(|u| u.contains("Continue with this:\n\nfinish up")) => {
             let remembered = users.iter().any(|u| u == "Your assignment:\n\ndig");
             tool("yield", json!({ "result": format!("revived; remembers the assignment: {remembered}") }))
-        },
+        }
         "Digger" => tool("inbox", json!({ "wait_seconds": 60 })),
         _ if users.last().is_some_and(|u| u.contains("Interrupted agents")) && matches!(ctx.messages.last(), Some(Message::User(_))) => {
             let item = json!({ "resume": "Digger", "task": "finish up", "blocking": true });
             tool("task", json!({ "context": "", "tasks": [item] }))
-        },
+        }
         _ if users.first().is_some_and(|u| u == "start") && !ran(ctx, "task") => {
             tool("task", json!({ "context": "", "tasks": [{ "name": "Digger", "task": "dig" }] }))
-        },
+        }
         _ => say("ok"),
     }
 }
@@ -939,9 +940,10 @@ fn a_stopped_worker_is_revived_after_a_restart_with_its_own_history() {
     first.owns_dir = false;
     first.until_status(Status::Idle);
     first.send(Command::Prompt { text: "start".into(), attachments: Vec::new() });
-    first.until("the digger waits", |e| {
-        matches!(e, Event::Subagents(list) if list.iter().any(|s| s.activity.as_deref().is_some_and(|a| a.starts_with("inbox"))))
-    });
+    first.until(
+        "the digger waits",
+        |e| matches!(e, Event::Subagents(list) if list.iter().any(|s| s.activity.as_deref().is_some_and(|a| a.starts_with("inbox")))),
+    );
     // Its call is saved right after it shows; then the inbox wait starts.
     std::thread::sleep(Duration::from_millis(200));
     let session = first.sessions.list_recent(&dir.join("project"), 1).unwrap()[0].id.clone();
@@ -990,11 +992,11 @@ fn tree_sharers(ctx: &Context) -> (Vec<Content>, StopReason) {
                 { "name": "Alone", "task": "c", "isolated": true },
             ]);
             tool("task", json!({ "context": "Each owns a file.", "blocking": true, "tasks": tasks }))
-        },
+        }
         _ if batches == 1 => {
             let tasks = json!([{ "name": "Solo", "task": "d" }]);
             tool("task", json!({ "context": "Each owns a file.", "blocking": true, "tasks": tasks }))
-        },
+        }
         _ => say("done"),
     }
 }
@@ -1027,11 +1029,11 @@ fn sent_back(ctx: &Context) -> (Vec<Content>, StopReason) {
         _ if batches == 0 => {
             let tasks = json!([{ "name": "Fixer", "task": "fix a" }, { "name": "Other", "task": "fix b" }]);
             tool("task", json!({ "context": "Each owns a file.", "blocking": true, "tasks": tasks }))
-        },
+        }
         _ if batches == 1 => {
             let tasks = json!([{ "resume": "Fixer", "task": "test_a fails: fix it" }]);
             tool("task", json!({ "context": "The build is green now.", "blocking": true, "tasks": tasks }))
-        },
+        }
         _ => say("done"),
     }
 }
@@ -1065,9 +1067,7 @@ fn a_finished_worker_sent_a_failed_check_continues_from_the_cached_prompt() {
     let result = results(&last).into_iter().rfind(|(tool, _, _)| tool == "task").unwrap().1;
     assert!(result.starts_with("<agent-report from=\"Fixer\"") && result.contains("done after 2 messages"), "{result}");
     // What it used the first time stays in its total: each request reports 20 output tokens.
-    let Some(Event::Subagents(agents)) = h.seen.iter().rev().find(|e| matches!(e, Event::Subagents(_))) else {
-        panic!("no subagents")
-    };
+    let Some(Event::Subagents(agents)) = h.seen.iter().rev().find(|e| matches!(e, Event::Subagents(_))) else { panic!("no subagents") };
     let output = |name: &str| agents.iter().find(|agent| &*agent.id == name).map(|agent| agent.usage.output_tokens);
     assert_eq!((output("Fixer"), output("Other")), (Some(40), Some(20)), "{agents:#?}");
     // Its second run's items join the one transcript the IDE keeps for it
@@ -1097,7 +1097,7 @@ fn written_to(ctx: &Context) -> (Vec<Content>, StopReason) {
         "Quick" => {
             let told = user_texts(ctx).last().and_then(|text| text.lines().last().map(str::to_owned)).unwrap_or_default();
             tool("yield", json!({ "result": format!("answered: {told}") }))
-        },
+        }
         _ if !ran(ctx, "task") => tool("task", json!({ "context": "", "tasks": [{ "name": "Quick", "task": "q", "blocking": true }] })),
         _ => say("noted"),
     }
@@ -1121,7 +1121,10 @@ fn a_message_to_a_finished_worker_starts_it_again_with_the_message() {
     assert_eq!(quick.len(), 2, "its first run and the one the message started");
     let (first, resumed) = (user_texts(&quick[0]), user_texts(&quick[1]));
     assert_eq!(resumed.first(), first.first(), "{resumed:?}");
-    assert_eq!(resumed.last().map(String::as_str), Some(format!("{}add a doc comment too", crate::subagent::registry::USER_WROTE).as_str()));
+    assert_eq!(
+        resumed.last().map(String::as_str),
+        Some(format!("{}add a doc comment too", crate::subagent::registry::USER_WROTE).as_str())
+    );
     assert!(ran(&quick[1], "yield"), "it goes on from its own transcript");
     let warned = h.seen.iter().any(|e| matches!(e, Event::ItemAdded(Item::Notice { level: dove_agent_model::NoticeLevel::Warning, .. })));
     assert!(!warned, "{:#?}", h.seen);
@@ -1134,7 +1137,7 @@ fn wants_a_review(ctx: &Context) -> (Vec<Content>, StopReason) {
         _ if !ran(ctx, "task") => {
             let item = json!({ "name": "Checker", "agent": "reviewer", "task": "Review the change.", "blocking": true });
             tool("task", json!({ "context": "", "tasks": [item] }))
-        },
+        }
         _ => say("Done; the tests pass."),
     }
 }
@@ -1186,7 +1189,7 @@ fn a_helpers_request_starts_with_its_leads_static_and_project_blocks() {
             "Helper" => tool("yield", json!({ "result": "done" })),
             _ if !ran(ctx, "task") => {
                 tool("task", json!({ "context": "", "tasks": [{ "name": "Helper", "task": "h", "blocking": true }] }))
-            },
+            }
             _ => say("done"),
         },
         lead_tools,
@@ -1214,11 +1217,11 @@ fn dig(lead_waits: bool) -> impl Fn(&Context) -> (Vec<Content>, StopReason) + Se
             name @ ("W1" | "W2") if users.last().is_some_and(|u| u.starts_with("dove closed while you were working")) => {
                 let remembered = users.first().is_some_and(|u| u.starts_with("Your assignment:\n\ndig "));
                 tool("yield", json!({ "result": format!("{name} went on; remembers its assignment: {remembered}") }))
-            },
+            }
             "W1" | "W2" => tool("inbox", json!({ "wait_seconds": 60 })),
             _ if !ran(ctx, "task") => {
                 tool("task", json!({ "context": "", "tasks": [{ "name": "W1", "task": "dig one" }, { "name": "W2", "task": "dig two" }] }))
-            },
+            }
             _ if lead_waits && !ran(ctx, "inbox") => tool("inbox", json!({ "wait_seconds": 60 })),
             _ => say("ok"),
         }
@@ -1312,7 +1315,10 @@ fn a_session_dove_closed_on_is_interrupted_and_one_resume_brings_the_lead_and_it
     // Both results reached it.
     let last = second.requests().into_iter().rfind(|ctx| me(ctx).starts_with("Flock")).unwrap();
     let read = seen_text(&last);
-    assert!(read.contains("W1 went on; remembers its assignment: true") && read.contains("W2 went on; remembers its assignment: true"), "{read}");
+    assert!(
+        read.contains("W1 went on; remembers its assignment: true") && read.contains("W2 went on; remembers its assignment: true"),
+        "{read}"
+    );
     let ended = subagent_lists(&second).pop().unwrap();
     assert!(ended.iter().all(|s| s.status == Status::Done), "{ended:#?}");
     drop(second);
@@ -1334,7 +1340,10 @@ fn workers_cut_off_while_their_lead_waited_resume_and_wake_it() {
     let mut second = Harness::open(dir, None, Some(session), dig(false), lead_tools);
     assert_eq!(reopened(&mut second), Status::Interrupted);
     let said = notices(&second).join("\n");
-    assert!(said.contains("Interrupted: dove closed while @W") && said.contains("Resume starts them again from where they stopped"), "{said}");
+    assert!(
+        said.contains("Interrupted: dove closed while @W") && said.contains("Resume starts them again from where they stopped"),
+        "{said}"
+    );
     second.send(Command::Resume);
     second.until_status(Status::Done);
     assert_eq!((second.requests_of("W1").len(), second.requests_of("W2").len()), (1, 1));

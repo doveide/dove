@@ -45,11 +45,9 @@ impl ModelCache {
 
     /// The last models each local server reported.
     pub fn discovered(&self) -> anyhow::Result<BTreeMap<String, Vec<Model>>> {
-        let mut statement =
-            self.db.prepare("SELECT provider_id, models FROM model_cache WHERE source = ?1 AND version = ?2")?;
-        let rows = statement.query_map(params![SOURCE_DISCOVERY, VERSION], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
+        let mut statement = self.db.prepare("SELECT provider_id, models FROM model_cache WHERE source = ?1 AND version = ?2")?;
+        let rows =
+            statement.query_map(params![SOURCE_DISCOVERY, VERSION], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
         let mut discovered = BTreeMap::new();
         for row in rows {
             let (provider, json) = row?;
@@ -81,11 +79,9 @@ impl ModelCache {
     fn updated_at(&self, provider: &str, source: &str) -> Option<i64> {
         use rusqlite::OptionalExtension as _;
         self.db
-            .query_row(
-                "SELECT updated_at FROM model_cache WHERE provider_id = ?1 AND source = ?2",
-                params![provider, source],
-                |row| row.get(0),
-            )
+            .query_row("SELECT updated_at FROM model_cache WHERE provider_id = ?1 AND source = ?2", params![provider, source], |row| {
+                row.get(0)
+            })
             .optional()
             .ok()
             .flatten()

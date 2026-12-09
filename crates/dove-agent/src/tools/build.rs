@@ -28,9 +28,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dove_agent_model::{
-    BuildCard, BuildJob, BuildState, CardDiagnostic, Place, Severity as CardSeverity, TestFailure, ToolCard,
-};
+use dove_agent_model::{BuildCard, BuildJob, BuildState, CardDiagnostic, Place, Severity as CardSeverity, TestFailure, ToolCard};
 use dove_build::{BuildEvent, Diagnostic, Job, Plan, Scope, Severity, Step};
 use dove_llm::{Json, ToolSpec};
 use dove_tests::{Outcome, TestEvent, TestResult};
@@ -190,9 +188,7 @@ impl Tool for BuildTool {
                 run.tests(&tests, filter);
             }
             None if cmake => {
-                run.note(
-                    "No CTest tests: the project has no enable_testing()/add_test(), or CMake isn't configured.".into(),
-                );
+                run.note("No CTest tests: the project has no enable_testing()/add_test(), or CMake isn't configured.".into());
             }
             None => match project.plan_in(Job::Test, &scope) {
                 Ok(mut plan) => {
@@ -276,20 +272,12 @@ fn custom_plan(job: Job, command: &str, cwd: &Path, env: &[(String, String)]) ->
     let shell = shell();
     let args = match shell.kind {
         ShellKind::Bash => vec!["-c".to_owned(), line],
-        ShellKind::PowerShell => ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]
-            .into_iter()
-            .map(str::to_owned)
-            .chain([line])
-            .collect(),
+        ShellKind::PowerShell => {
+            ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"].into_iter().map(str::to_owned).chain([line]).collect()
+        }
     };
-    let step = Step {
-        program: shell.program.clone(),
-        args,
-        cwd: cwd.to_path_buf(),
-        display: command.trim().to_owned(),
-        tool,
-        env: env.to_vec(),
-    };
+    let step =
+        Step { program: shell.program.clone(), args, cwd: cwd.to_path_buf(), display: command.trim().to_owned(), tool, env: env.to_vec() };
     Plan { job, command: step.display.clone(), steps: vec![step] }
 }
 
@@ -336,11 +324,7 @@ struct Run<'a> {
 impl<'a> Run<'a> {
     fn new(cx: &ToolCx<'a>, job: Job, deadline: Instant, timeout: u64, watch: Option<Arc<dyn BuildWatch>>) -> Self {
         let _ = std::fs::create_dir_all(cx.artifacts_dir);
-        let id: String = cx
-            .call_id
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-            .collect();
+        let id: String = cx.call_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
         let log_path = cx.artifacts_dir.join(format!("build-{id}.log"));
         Self {
             job,
@@ -456,10 +440,11 @@ impl<'a> Run<'a> {
                     message: message.join("\n"),
                     expected: failure.expected.map(|value| util::truncate_chars(&value, MESSAGE_CHARS).0.into_owned()),
                     actual: failure.actual.map(|value| util::truncate_chars(&value, MESSAGE_CHARS).0.into_owned()),
-                    location: failure
-                        .location
-                        .or(case_location)
-                        .map(|location| Place { path: location.path, line: location.line, col: location.col }),
+                    location: failure.location.or(case_location).map(|location| Place {
+                        path: location.path,
+                        line: location.line,
+                        col: location.col,
+                    }),
                 }
             })
             .collect();
@@ -479,7 +464,8 @@ impl<'a> Run<'a> {
                 message: util::truncate_chars(model_line(&diagnostic.message), MESSAGE_CHARS).0.into_owned(),
             })
             .collect();
-        let severity_count = |severity: Severity| self.diagnostics.iter().filter(|diagnostic| diagnostic.severity == severity).count() as u32;
+        let severity_count =
+            |severity: Severity| self.diagnostics.iter().filter(|diagnostic| diagnostic.severity == severity).count() as u32;
         ToolCard::Build(BuildCard {
             job: match self.job {
                 Job::Build => BuildJob::Build,
@@ -604,9 +590,7 @@ impl<'a> Run<'a> {
                     let mirrored = match &event {
                         TestEvent::Line(line) => Some(BuildEvent::Line(line.clone())),
                         TestEvent::Diagnostic(diagnostic) => Some(BuildEvent::Diagnostic(diagnostic.clone())),
-                        TestEvent::Done { success, .. } => {
-                            Some(BuildEvent::Finished { success: *success, duration: started.elapsed() })
-                        }
+                        TestEvent::Done { success, .. } => Some(BuildEvent::Finished { success: *success, duration: started.elapsed() }),
                         _ => None,
                     };
                     if let (Some(mirror), Some(event)) = (&mirror, mirrored) {
@@ -852,7 +836,10 @@ mod tests {
         let text = h.text(&output);
         assert!(output.is_error);
         assert!(text.starts_with("cargo test — FAILED in "), "{text}");
-        assert!(text.contains("errors (1):\nsrc/lib.rs:3:5: error[E0308]: mismatched types\n    src/lib.rs:2:1: help: consider parsing it\n"), "{text}");
+        assert!(
+            text.contains("errors (1):\nsrc/lib.rs:3:5: error[E0308]: mismatched types\n    src/lib.rs:2:1: help: consider parsing it\n"),
+            "{text}"
+        );
         assert!(text.contains("warnings (1):\nsrc/lib.rs:9:5: warning[E0308]: unused variable: `x`\n"), "{text}");
         assert!(text.contains("tests: 1 passed, 2 failed, 0 skipped\n"), "{text}");
         assert!(

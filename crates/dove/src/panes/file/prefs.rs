@@ -8,10 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{
-    settings::store::get,
-    shell::indent::Indent,
-};
+use crate::{settings::store::get, shell::indent::Indent};
 
 use super::editorconfig::{self, EditorConfigIndent};
 

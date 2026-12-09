@@ -57,7 +57,9 @@ fn plain_path(path: &str) -> Option<String> {
     let mut path = path.trim();
     for _ in 0..2 {
         let Some((base, chunk)) = path.rsplit_once(':') else { break };
-        let lines = !chunk.is_empty() && chunk.chars().any(|c| c.is_ascii_digit()) && chunk.chars().all(|c| c.is_ascii_digit() || matches!(c, '-' | '+' | ',' | '.'));
+        let lines = !chunk.is_empty()
+            && chunk.chars().any(|c| c.is_ascii_digit())
+            && chunk.chars().all(|c| c.is_ascii_digit() || matches!(c, '-' | '+' | ',' | '.'));
         // `C:` is a drive, not a selector.
         if !(lines || chunk.eq_ignore_ascii_case("raw")) || base.len() <= 1 {
             break;
@@ -121,19 +123,27 @@ fn count(args: &Json, key: &str) -> Result<Option<u32>, String> {
 }
 
 fn parse(args: &Json) -> Result<Request<'_>, String> {
-    let path = util::str_arg(args, "path").map(str::trim).filter(|path| !path.is_empty()).ok_or("`path` is required: a file, a directory or artifact://<id>.")?;
+    let path = util::str_arg(args, "path")
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .ok_or("`path` is required: a file, a directory or artifact://<id>.")?;
     let offset = count(args, "offset")?;
     let limit = count(args, "limit")?;
     let ranges = args.get("ranges").filter(|ranges| !ranges.is_null());
     let window = match ranges {
         Some(_) if offset.is_some() || limit.is_some() => return Err("Give `offset`/`limit` or `ranges`, not both.".into()),
         Some(ranges) => {
-            let list = ranges.as_array().filter(|list| !list.is_empty()).ok_or("`ranges` is a list of [from, to] pairs, e.g. [[10, 40], [200, 230]].")?;
+            let list = ranges
+                .as_array()
+                .filter(|list| !list.is_empty())
+                .ok_or("`ranges` is a list of [from, to] pairs, e.g. [[10, 40], [200, 230]].")?;
             let mut spans = Vec::new();
             for (at, span) in list.iter().enumerate() {
                 let pair: Vec<f64> = span.as_array().map(|pair| pair.iter().filter_map(number).collect()).unwrap_or_default();
                 match pair.as_slice() {
-                    [from, to] if *from >= 1.0 && to >= from && from.fract() == 0.0 && to.fract() == 0.0 => spans.push((*from as u32, (*to).min(u32::MAX as f64) as u32)),
+                    [from, to] if *from >= 1.0 && to >= from && from.fract() == 0.0 && to.fract() == 0.0 => {
+                        spans.push((*from as u32, (*to).min(u32::MAX as f64) as u32))
+                    }
                     _ => return Err(format!("`ranges[{at}]` must be [from, to] with 1 <= from <= to.")),
                 }
             }

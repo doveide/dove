@@ -53,13 +53,17 @@ pub fn section(session: &Entity<AgentSession>, window: &mut Window, cx: &mut App
     let record: Option<Arc<RunRecord>> = run_view.as_ref().and_then(|run| super::record(&run.id, cx));
     let paused_at = record.as_ref().and_then(|record| {
         let marks = record.marks();
-        marks.into_iter().find_map(|(node, (mark, detail))| (mark == Mark::NeedsYou && detail.is_some_and(|d| d.starts_with("Paused"))).then_some(node))
+        marks
+            .into_iter()
+            .find_map(|(node, (mark, detail))| (mark == Mark::NeedsYou && detail.is_some_and(|d| d.starts_with("Paused"))).then_some(node))
     });
     let steps = runs::steps_of(&graph);
     let chips = h_flex().w_full().flex_wrap().gap(px(4.)).children(steps.iter().map(|node| {
         let state = run_view.as_ref().and_then(|run| run.nodes.get(node.as_str())).map(|node| &node.state);
         let look = if paused_at.as_deref() == Some(node.as_str()) { Chip::Stopped } else { chip(state) };
-        let name = super::find(Some(&*graph), node).map(|node| dove_flow::validate::node_title(node, &graph.swarms)).unwrap_or_else(|| node.clone());
+        let name = super::find(Some(&*graph), node)
+            .map(|node| dove_flow::validate::node_title(node, &graph.swarms))
+            .unwrap_or_else(|| node.clone());
         step_chip(&name, look, &t)
     }));
     let id: dove_flow::FlowId = dove_flow::FlowId::new(flow.id.to_string());
@@ -114,7 +118,10 @@ pub fn section(session: &Entity<AgentSession>, window: &mut Window, cx: &mut App
 /// The pauses of a task on no flow of its own (Flock, or no flow): the same
 /// cards over its chat, without the flow's head.
 pub fn loose(session: &Entity<AgentSession>, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
-    let mine: Vec<_> = super::mine(session, cx).into_iter().filter(|approval| paused::is_pause(&approval.id) || trouble::is_budget(&approval.id)).collect();
+    let mine: Vec<_> = super::mine(session, cx)
+        .into_iter()
+        .filter(|approval| paused::is_pause(&approval.id) || trouble::is_budget(&approval.id))
+        .collect();
     if mine.is_empty() {
         return None;
     }
@@ -131,7 +138,9 @@ fn step_chip(name: &str, look: Chip, t: &Tokens) -> Div {
         Chip::Done => (t.veil(0x0d), Icon::new(IconName::Check).size(px(14.)).text_color(t.green).into_any_element(), t.text),
         Chip::Running => (with_alpha(t.blue, 0x1f), crate::kit::spinner(12., t.blue).into_any_element(), t.text),
         Chip::NeedsYou => (with_alpha(t.yellow, 0x29), dot(t.yellow).size(px(6.)).into_any_element(), t.text),
-        Chip::Stopped => (with_alpha(t.red, 0x29), Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.red).into_any_element(), t.text),
+        Chip::Stopped => {
+            (with_alpha(t.red, 0x29), Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.red).into_any_element(), t.text)
+        }
         Chip::Ahead => (t.veil(0x0d), dot(t.text_faint).size(px(6.)).into_any_element(), t.text_muted),
     };
     chip.bg(bg).child(mark).child(div().text_size(px(11.)).text_color(text).child(name.to_owned()))
@@ -158,7 +167,12 @@ fn answered(record: &RunRecord, t: &Tokens) -> Option<AnyElement> {
             _ => None,
         });
         let name = record.name(&names, node);
-        let reused: Vec<String> = record.steps().into_iter().filter(|step| step.kind == StepKind::Agent && step.mark == Mark::Done && step.node != *node).map(|step| format!("{}'s", step.name)).collect();
+        let reused: Vec<String> = record
+            .steps()
+            .into_iter()
+            .filter(|step| step.kind == StepKind::Agent && step.mark == Mark::Done && step.node != *node)
+            .map(|step| format!("{}'s", step.name))
+            .collect();
         let mut lines: Vec<(IconName, String)> = Vec::new();
         if let Some((since, reason)) = paused {
             lines.push((IconName::Pause, format!("Paused {} min: {reason}", (record.events[at].t.saturating_sub(since)) / 60_000)));
@@ -175,9 +189,14 @@ fn answered(record: &RunRecord, t: &Tokens) -> Option<AnyElement> {
             v_flex()
                 .w_full()
                 .gap(px(8.))
-                .child(v_flex().w_full().gap(px(5.)).p(px(10.)).rounded(px(8.)).bg(t.veil(0x08)).children(lines.into_iter().map(|(icon, line)| {
-                    h_flex().gap(px(7.)).child(Icon::new(icon).size(px(12.)).text_color(t.text_muted)).child(div().text_size(px(11.5)).text_color(t.text_secondary).child(line))
-                })))
+                .child(v_flex().w_full().gap(px(5.)).p(px(10.)).rounded(px(8.)).bg(t.veil(0x08)).children(lines.into_iter().map(
+                    |(icon, line)| {
+                        h_flex()
+                            .gap(px(7.))
+                            .child(Icon::new(icon).size(px(12.)).text_color(t.text_muted))
+                            .child(div().text_size(px(11.5)).text_color(t.text_secondary).child(line))
+                    },
+                )))
                 .child(working_line(record, node, &names, flow.as_ref(), t))
                 .into_any_element(),
         );
@@ -215,14 +234,26 @@ fn answered(record: &RunRecord, t: &Tokens) -> Option<AnyElement> {
                                     .items_start()
                                     .gap(px(6.))
                                     .child(Icon::new(IconName::Undo2).size(px(12.)).text_color(t.text_muted))
-                                    .child(div().flex_1().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(format!("“{note}”")))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_size(px(11.5))
+                                            .line_height(px(16.))
+                                            .text_color(t.text_muted)
+                                            .child(format!("“{note}”")),
+                                    )
                             })),
                     )
                     .child(working_line(record, &target, &names, flow.as_ref(), t))
-                    .child(div().text_size(px(11.5)).text_color(t.text_muted).child(format!("The flow will ask you again when {name} is done.")))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(t.text_muted)
+                            .child(format!("The flow will ask you again when {name} is done.")),
+                    )
                     .into_any_element(),
             )
-        },
+        }
         "stopped" => None,
         // Approved, a choice or a typed answer: recorded, and the next step starts.
         answer => {
@@ -230,7 +261,9 @@ fn answered(record: &RunRecord, t: &Tokens) -> Option<AnyElement> {
                 asked
                     .and_then(|shows| shows.first().cloned())
                     .map(|shown| match &shown.from {
-                        Some(from) => format!("You approved {}'s {}", record.name(&names, from), super::ask::shown_name(&shown, flow.as_ref())),
+                        Some(from) => {
+                            format!("You approved {}'s {}", record.name(&names, from), super::ask::shown_name(&shown, flow.as_ref()))
+                        }
                         None => format!("You approved the {}", super::ask::shown_name(&shown, flow.as_ref())),
                     })
                     .unwrap_or_else(|| "You approved".to_owned())
@@ -266,13 +299,23 @@ fn answered(record: &RunRecord, t: &Tokens) -> Option<AnyElement> {
                     .children(next.map(|next| working_line(record, &next, &names, flow.as_ref(), t)))
                     .into_any_element(),
             )
-        },
+        }
     }
 }
 
 /// "● Coder ◌ writing crates/dove-re/src/checksum.rs": a step that works now.
-fn working_line(record: &RunRecord, node: &str, names: &std::collections::HashMap<String, String>, flow: Option<&dove_flow::Flow>, t: &Tokens) -> Div {
-    let doing = record.marks().get(node).and_then(|(mark, detail)| (*mark == Mark::Running).then(|| detail.clone()).flatten()).unwrap_or_else(|| "working".to_owned());
+fn working_line(
+    record: &RunRecord,
+    node: &str,
+    names: &std::collections::HashMap<String, String>,
+    flow: Option<&dove_flow::Flow>,
+    t: &Tokens,
+) -> Div {
+    let doing = record
+        .marks()
+        .get(node)
+        .and_then(|(mark, detail)| (*mark == Mark::Running).then(|| detail.clone()).flatten())
+        .unwrap_or_else(|| "working".to_owned());
     h_flex()
         .gap(px(7.))
         .child(dot(node_hue(flow, node, t)).size(px(7.)))
@@ -299,9 +342,18 @@ fn done_so_far(record: &RunRecord, flow: &dove_flow::Flow, t: &Tokens) -> Option
                     .child(Icon::new(IconName::Check).size(px(14.)).text_color(t.green))
                     .child(dot(node_hue(Some(flow), &step.node, t)).size(px(7.)))
                     .child(div().flex_none().text_size(px(12.)).text_color(t.text).child(step.name.clone()))
-                    .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(step.note.lines().find(|line| !line.trim().is_empty()).unwrap_or_default().to_owned()))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(t.text_muted)
+                            .child(step.note.lines().find(|line| !line.trim().is_empty()).unwrap_or_default().to_owned()),
+                    )
                     .child(div().flex_1())
-                    .when(step.cost > 0., |this| this.child(div().text_size(px(11.5)).text_color(t.text_muted).child(runs::money(step.cost))))
+                    .when(step.cost > 0., |this| {
+                        this.child(div().text_size(px(11.5)).text_color(t.text_muted).child(runs::money(step.cost)))
+                    })
             }))
             .into_any_element(),
     )
@@ -318,7 +370,9 @@ pub fn card_flow_line(session: &Entity<AgentSession>, cx: &App) -> Option<AnyEle
     let steps = runs::steps_of(graph);
     let at = flow.run.as_ref().and_then(|run| {
         // The furthest step that started.
-        steps.iter().rposition(|node| run.nodes.get(node.as_str()).is_some_and(|node| !matches!(node.state, NodeState::Idle | NodeState::Skipped)))
+        steps
+            .iter()
+            .rposition(|node| run.nodes.get(node.as_str()).is_some_and(|node| !matches!(node.state, NodeState::Idle | NodeState::Skipped)))
     });
     Some(
         h_flex()

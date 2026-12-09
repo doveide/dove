@@ -21,11 +21,7 @@ fn ring(color: Hsla, spread: f32) -> BoxShadow {
 /// The ring drawn around whatever has keyboard focus: 2 px of the accent,
 /// or 3 px with a 1 px gap under stronger rings.
 pub fn focus_ring(t: &Tokens) -> Vec<BoxShadow> {
-    if strong_rings() {
-        vec![ring(t.accent, 4.), ring(t.chrome_bg, 1.)]
-    } else {
-        vec![ring(t.accent, 2.)]
-    }
+    if strong_rings() { vec![ring(t.accent, 4.), ring(t.chrome_bg, 1.)] } else { vec![ring(t.accent, 2.)] }
 }
 
 /// A control reachable from the keyboard: a Tab stop (Enter and Space

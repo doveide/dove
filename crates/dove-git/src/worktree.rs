@@ -141,7 +141,8 @@ pub fn uncommitted_paths(dir: &Path) -> Vec<String> {
 pub fn of_branch(root: &Path, name: &str) -> Option<PathBuf> {
     let listed = git(root, &["worktree", "list", "--porcelain"]).ok()?;
     let here = git(root, &["rev-parse", "--show-toplevel"]).ok()?;
-    let same = |a: &Path, b: &Path| a.canonicalize().unwrap_or_else(|_| a.to_path_buf()) == b.canonicalize().unwrap_or_else(|_| b.to_path_buf());
+    let same =
+        |a: &Path, b: &Path| a.canonicalize().unwrap_or_else(|_| a.to_path_buf()) == b.canonicalize().unwrap_or_else(|_| b.to_path_buf());
     let wanted = format!("branch refs/heads/{name}");
     let mut folder: Option<&Path> = None;
     for line in listed.lines() {

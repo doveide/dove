@@ -22,9 +22,10 @@ use gpui_kit::*;
 
 use crate::{
     actions::{CommandPalette, OpenSettings, ShowAgentsView, ShowBranches, ShowChangesView, ShowCodeView, ShowRunView},
-    app_menu, lean, motion,
+    app_menu,
     chrome::top_strip::{caption_buttons, leading_inset, window_moves},
     kit::{self, Control as _, Segmented, Tone},
+    lean, motion,
     projects::ProjectSwitcher,
     shell::popups::{Anchors, Popup, ShellPopups, Slot, probe},
     theme::{Tokens, tokens, with_alpha},
@@ -218,7 +219,14 @@ fn project_chip(project: Option<(SharedString, SharedString, Hsla)>, open: bool,
 /// sits here. A narrow window (`crate::narrow`) shortens it to its icon and
 /// keys (`compact`), then to a search button (`button`); open, it takes
 /// its full width again.
-fn command_field(input: Option<AnyElement>, keys: Option<SharedString>, compact: bool, button: bool, slot: Slot, t: &Tokens) -> impl IntoElement {
+fn command_field(
+    input: Option<AnyElement>,
+    keys: Option<SharedString>,
+    compact: bool,
+    button: bool,
+    slot: Slot,
+    t: &Tokens,
+) -> impl IntoElement {
     let open = input.is_some();
     let hover = t.veil(0x12);
     let (compact, button) = (compact && !open, button && !open);
@@ -267,13 +275,7 @@ fn command_field(input: Option<AnyElement>, keys: Option<SharedString>, compact:
                 .when(!compact && !button, |this| {
                     this.child(match input {
                         Some(input) => div().flex_1().min_w_0().child(input),
-                        None => div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(12.5))
-                            .text_color(t.text_muted)
-                            .child(FIELD_PLACEHOLDER),
+                        None => div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(t.text_muted).child(FIELD_PLACEHOLDER),
                     })
                 })
                 // The design's key chips print in the secondary ink.
@@ -473,7 +475,9 @@ fn settings_button(
                                 .gap(px(6.))
                                 .child(div().text_size(px(11.5)).text_color(t.text_secondary).child("All settings"))
                                 .when_some(keys.clone(), |this, keys| {
-                                    this.child(div().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_secondary).child(keys))
+                                    this.child(
+                                        div().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_secondary).child(keys),
+                                    )
                                 }),
                         )
                 })
@@ -498,7 +502,8 @@ fn settings_button(
 impl RenderOnce for TopBar {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = tokens(cx);
-        let TopBarInfo { project, view, needs_you, changes, branch, input, field_bounds, popups, anchors, open, settings_page, views_off } = self.info;
+        let TopBarInfo { project, view, needs_you, changes, branch, input, field_bounds, popups, anchors, open, settings_page, views_off } =
+            self.info;
         // A narrow window (`crate::narrow`): the Agents tag is its count, the
         // tabs then lose their labels, the field shrinks and the branch
         // chip leaves.
@@ -563,7 +568,14 @@ impl RenderOnce for TopBar {
                         .when(views_off, |this| this.child(div().absolute().inset_0().occlude())),
                 )
                 .child(div().flex_1().min_w(px(0.)))
-                .child(command_field(input, crate::palette::keys_for(&CommandPalette, cx), fit.short_field, fit.icon_tabs, field_bounds, &t))
+                .child(command_field(
+                    input,
+                    crate::palette::keys_for(&CommandPalette, cx),
+                    fit.short_field,
+                    fit.icon_tabs,
+                    field_bounds,
+                    &t,
+                ))
                 .child(div().flex_1().min_w(px(0.)))
                 .when_some(branch.filter(|_| !fit.compact_bar), |this, branch| this.child(branch_chip(branch, anchors.branch.clone(), &t)))
                 .child(bell_button(popups.clone(), open == Some(Popup::Notifications), anchors.bell.clone(), &t, cx))

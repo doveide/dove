@@ -138,10 +138,7 @@ pub struct DesktopDockPage {
 
 impl DesktopDockPage {
     pub fn new(_: &mut Context<Self>) -> Self {
-        Self {
-            spans: vec![None; Choice::ALL.len()],
-            generation: 0,
-        }
+        Self { spans: vec![None; Choice::ALL.len()], generation: 0 }
     }
 
     /// The page was opened: replay the entrance.
@@ -157,12 +154,17 @@ impl DesktopDockPage {
 
     fn spans(&mut self, choice: Choice, window: &Window, t: &Tokens) -> Rc<[(Pixels, Pixels)]> {
         let ix = Choice::ALL.iter().position(|candidate| *candidate == choice).unwrap_or(0);
-        self.spans[ix]
-            .get_or_insert_with(|| measure(choice.labels(), window, t))
-            .clone()
+        self.spans[ix].get_or_insert_with(|| measure(choice.labels(), window, t)).clone()
     }
 
-    fn render_choice(&mut self, choice: Choice, settings: &DockSettings, window: &Window, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    fn render_choice(
+        &mut self,
+        choice: Choice,
+        settings: &DockSettings,
+        window: &Window,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let selected = choice.selected(settings);
         let spans = self.spans(choice, window, t);
         let thumb = spans.clone();
@@ -203,9 +205,7 @@ impl DesktopDockPage {
                             let fraction = position - low as f32;
                             let (left0, width0) = thumb[low];
                             let (left1, width1) = thumb[high];
-                            thumb_el
-                                .left(left0 + (left1 - left0) * fraction)
-                                .w(width0 + (width1 - width0) * fraction)
+                            thumb_el.left(left0 + (left1 - left0) * fraction).w(width0 + (width1 - width0) * fraction)
                         },
                     ),
             )
@@ -224,12 +224,9 @@ impl DesktopDockPage {
                     .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
                     .text_color(if active { t.text } else { t.text_muted })
                     .when(!active, |segment| {
-                        segment
-                            .cursor_pointer()
-                            .hover(move |style| style.text_color(hover))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.change(cx, |settings| choice.apply(option, settings))
-                            }))
+                        segment.cursor_pointer().hover(move |style| style.text_color(hover)).on_click(
+                            cx.listener(move |this, _: &ClickEvent, _, cx| this.change(cx, |settings| choice.apply(option, settings))),
+                        )
                     })
                     .child(*label)
             }))
@@ -251,21 +248,11 @@ impl DesktopDockPage {
             .rounded(px(TOGGLE_H / 2.))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.change(cx, |settings| switch.flip(settings))))
-            .with_spring(
-                ("dock-switch-knob", switch as usize),
-                SpringAnimation::new(motion::spring_move()).to(on),
-                move |track, phase| {
-                    track.bg(phase.interpolate_clamped(track_off, track_on)).child(
-                        div()
-                            .absolute()
-                            .top(px(2.))
-                            .left(px(2. + travel * phase.0.clamp(0., 1.)))
-                            .size(px(KNOB))
-                            .rounded_full()
-                            .bg(knob),
-                    )
-                },
-            )
+            .with_spring(("dock-switch-knob", switch as usize), SpringAnimation::new(motion::spring_move()).to(on), move |track, phase| {
+                track.bg(phase.interpolate_clamped(track_off, track_on)).child(
+                    div().absolute().top(px(2.)).left(px(2. + travel * phase.0.clamp(0., 1.))).size(px(KNOB)).rounded_full().bg(knob),
+                )
+            })
             .into_any_element()
     }
 
@@ -329,13 +316,7 @@ impl DesktopDockPage {
             .border_1()
             .border_color(t.border_strong)
             .child(step("dock-opacity-down", IconName::Minus, false, cx))
-            .child(
-                div()
-                    .font_family(t.mono_font.clone())
-                    .text_size(px(12.5))
-                    .text_color(t.text)
-                    .child(format!("{} %", settings.opacity)),
-            )
+            .child(div().font_family(t.mono_font.clone()).text_size(px(12.5)).text_color(t.text).child(format!("{} %", settings.opacity)))
             .child(step("dock-opacity-up", IconName::Plus, true, cx))
             .into_any_element()
     }
@@ -401,13 +382,7 @@ impl DesktopDockPage {
         let opacity = self.render_opacity(settings, t, cx);
         vec![
             card(t)
-                .child(row(
-                    "Show the desktop dock",
-                    Some("Appears when you minimize Dove while agents are running."),
-                    show,
-                    false,
-                    t,
-                ))
+                .child(row("Show the desktop dock", Some("Appears when you minimize Dove while agents are running."), show, false, t))
                 .child(row(
                     "Snap",
                     Some("Magnet to screen corners and edge centres. Left and right edges turn it vertical."),
@@ -415,20 +390,8 @@ impl DesktopDockPage {
                     false,
                     t,
                 ))
-                .child(row(
-                    "Position",
-                    Some("Where it sits on this monitor. Drag the dock to put it anywhere."),
-                    position,
-                    false,
-                    t,
-                ))
-                .child(row(
-                    "Stay on top",
-                    Some("Keep it above other windows, except full-screen apps and games."),
-                    on_top,
-                    false,
-                    t,
-                ))
+                .child(row("Position", Some("Where it sits on this monitor. Drag the dock to put it anywhere."), position, false, t))
+                .child(row("Stay on top", Some("Keep it above other windows, except full-screen apps and games."), on_top, false, t))
                 .child(row("Double-click opens", None, double, true, t)),
             card(t)
                 .child(row(
@@ -453,15 +416,13 @@ impl DesktopDockPage {
                     true,
                     t,
                 )),
-            card(t)
-                .child(row("Size", None, size, false, t))
-                .child(row(
-                    "Opacity",
-                    Some("How much of the desktop shows through the glass."),
-                    opacity,
-                    true,
-                    t,
-                )),
+            card(t).child(row("Size", None, size, false, t)).child(row(
+                "Opacity",
+                Some("How much of the desktop shows through the glass."),
+                opacity,
+                true,
+                t,
+            )),
         ]
     }
 }
@@ -469,10 +430,7 @@ impl DesktopDockPage {
 /// `(left, width)` of each option inside its track, measured from the
 /// labels so the highlight can slide between them.
 fn measure(labels: &[&str], window: &Window, t: &Tokens) -> Rc<[(Pixels, Pixels)]> {
-    let label_font = Font {
-        weight: FontWeight::MEDIUM,
-        ..font(t.ui_font.clone())
-    };
+    let label_font = Font { weight: FontWeight::MEDIUM, ..font(t.ui_font.clone()) };
     let mut left = px(SEG_PAD);
     labels
         .iter()
@@ -485,10 +443,7 @@ fn measure(labels: &[&str], window: &Window, t: &Tokens) -> Rc<[(Pixels, Pixels)
                 underline: None,
                 strikethrough: None,
             };
-            let text_width = window
-                .text_system()
-                .shape_line(SharedString::from(*label), t.row_size, &[run], None)
-                .width();
+            let text_width = window.text_system().shape_line(SharedString::from(*label), t.row_size, &[run], None).width();
             let width = px(f32::from(text_width).ceil() + 2. * SEG_PAD_X);
             let span = (left, width);
             left += width + px(SEG_GAP);
@@ -511,32 +466,17 @@ fn row(title: &'static str, description: Option<&'static str>, control: AnyEleme
                 .flex_1()
                 .min_w_0()
                 .gap(px(3.))
-                .child(
-                    div()
-                        .text_size(px(ROW_TITLE))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.text)
-                        .child(title),
-                )
-                .children(description.map(|description| {
-                    div()
-                        .text_size(t.row_size)
-                        .line_height(px(18.))
-                        .text_color(t.text_muted)
-                        .child(description)
-                })),
+                .child(div().text_size(px(ROW_TITLE)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(title))
+                .children(
+                    description
+                        .map(|description| div().text_size(t.row_size).line_height(px(18.)).text_color(t.text_muted).child(description)),
+                ),
         )
         .child(div().flex_none().child(control))
 }
 
 fn card(t: &Tokens) -> Div {
-    v_flex()
-        .w_full()
-        .rounded(t.radius_popover)
-        .bg(t.panel_bg)
-        .border_1()
-        .border_color(t.border_strong)
-        .overflow_hidden()
+    v_flex().w_full().rounded(t.radius_popover).bg(t.panel_bg).border_1().border_color(t.border_strong).overflow_hidden()
 }
 
 impl Render for DesktopDockPage {
@@ -556,25 +496,18 @@ impl Render for DesktopDockPage {
             ))]
         };
         let generation = self.generation;
-        v_flex()
-            .w_full()
-            .gap(px(16.))
-            .children(cards.into_iter().enumerate().map(|(ix, card)| {
-                let delay = motion::stagger(ix, cx);
-                let total = (delay + motion::duration(ROW_IN, cx)).max(Duration::from_millis(1));
-                div()
-                    .relative()
-                    .w_full()
-                    .child(card)
-                    .with_animation(
-                        ElementId::NamedInteger("dock-settings-card".into(), (generation << 8) | ix as u64),
-                        Animation::new(total),
-                        move |card, t| {
-                            let t = motion::delayed(t, delay, total);
-                            let eased = 1. - (1. - t).powi(5);
-                            card.opacity(eased).top(px(4. * (1. - eased)))
-                        },
-                    )
-            }))
+        v_flex().w_full().gap(px(16.)).children(cards.into_iter().enumerate().map(|(ix, card)| {
+            let delay = motion::stagger(ix, cx);
+            let total = (delay + motion::duration(ROW_IN, cx)).max(Duration::from_millis(1));
+            div().relative().w_full().child(card).with_animation(
+                ElementId::NamedInteger("dock-settings-card".into(), (generation << 8) | ix as u64),
+                Animation::new(total),
+                move |card, t| {
+                    let t = motion::delayed(t, delay, total);
+                    let eased = 1. - (1. - t).powi(5);
+                    card.opacity(eased).top(px(4. * (1. - eased)))
+                },
+            )
+        }))
     }
 }

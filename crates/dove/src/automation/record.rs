@@ -140,7 +140,7 @@ impl Taken {
                 to_pool.send(job).map_err(|_| "the PNG writers stopped".to_owned())?;
                 self.previous = Some((frame, index));
                 index
-            },
+            }
         };
         self.samples.push(json!({ "t": at.as_secs_f64() * 1000., "file": frame_name(index) }));
         Ok(())
@@ -188,7 +188,7 @@ impl Other {
                 to_pool.send(job).map_err(|_| "the PNG writers stopped".to_owned())?;
                 self.previous = Some((frame, index));
                 index
-            },
+            }
         };
         self.samples.push(json!({ "t": at.as_secs_f64() * 1000., "file": frame_name(index), "rect": rect }));
         Ok(())
@@ -313,7 +313,7 @@ fn run(
                     None => {
                         other.push(Other::new(window, dir)?);
                         other.len() - 1
-                    },
+                    }
                 };
                 other[at].take(frame, start, dir, &to_pool)?;
             }
@@ -350,7 +350,7 @@ fn run(
         let Some(left) = flush_until.checked_duration_since(now) else { break };
         match frames_in.recv_timeout(left) {
             Ok((window, frame)) if frame.at <= stopped => outcome = take(Some((window, frame))),
-            Ok(_) => {},
+            Ok(_) => {}
             Err(mpsc::RecvTimeoutError::Timeout) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
@@ -402,7 +402,9 @@ fn straight_rgba(bgra: &[u8]) -> Vec<u8> {
         0 => 0,
         a => ((u32::from(value) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8,
     };
-    bgra.as_chunks::<4>().0.iter()
+    bgra.as_chunks::<4>()
+        .0
+        .iter()
         .flat_map(|pixel| [straight(pixel[2], pixel[3]), straight(pixel[1], pixel[3]), straight(pixel[0], pixel[3]), pixel[3]])
         .collect()
 }

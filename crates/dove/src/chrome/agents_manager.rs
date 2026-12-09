@@ -31,8 +31,8 @@ use crate::{
     agents::{AgentSession, AgentStore, AgentStoreEvent, status_color},
     chrome::{
         agent_stack::{
-            ButtonKind, activity_label, activity_line, agent_button, agent_logo, context_bar, format_cost,
-            format_elapsed, format_tokens, session_color, status_pill, total_tokens, worker_logo,
+            ButtonKind, activity_label, activity_line, agent_button, agent_logo, context_bar, format_cost, format_elapsed, format_tokens,
+            session_color, status_pill, total_tokens, worker_logo,
         },
         flight_bar::key_chip,
         workers,
@@ -69,14 +69,7 @@ enum Filter {
 }
 
 impl Filter {
-    const ALL: [Filter; 6] = [
-        Filter::All,
-        Filter::Running,
-        Filter::Waiting,
-        Filter::NeedsYou,
-        Filter::Done,
-        Filter::Ended,
-    ];
+    const ALL: [Filter; 6] = [Filter::All, Filter::Running, Filter::Waiting, Filter::NeedsYou, Filter::Done, Filter::Ended];
 
     fn label(self) -> &'static str {
         match self {
@@ -354,12 +347,9 @@ impl AgentsManager {
 
     fn observe_sessions(&mut self, cx: &mut Context<Self>) {
         let sessions: Vec<Entity<AgentSession>> = self.store.read(cx).sessions().to_vec();
-        self.observed
-            .retain(|id, _| sessions.iter().any(|session| session.entity_id() == *id));
+        self.observed.retain(|id, _| sessions.iter().any(|session| session.entity_id() == *id));
         for session in sessions {
-            self.observed
-                .entry(session.entity_id())
-                .or_insert_with(|| cx.observe(&session, |_, _, cx| cx.notify()));
+            self.observed.entry(session.entity_id()).or_insert_with(|| cx.observe(&session, |_, _, cx| cx.notify()));
         }
     }
 
@@ -400,11 +390,7 @@ impl AgentsManager {
                 if !own && children.is_empty() {
                     continue;
                 }
-                entries.push(Entry {
-                    key: Selection::Session(id),
-                    session: session.clone(),
-                    depth: 0,
-                });
+                entries.push(Entry { key: Selection::Session(id), session: session.clone(), depth: 0 });
                 entries.extend(children.into_iter().map(|(ix, depth)| Entry {
                     key: Selection::Subagent(id, ix),
                     session: session.clone(),
@@ -412,11 +398,7 @@ impl AgentsManager {
                 }));
             } else {
                 if own {
-                    entries.push(Entry {
-                        key: Selection::Session(id),
-                        session: session.clone(),
-                        depth: 0,
-                    });
+                    entries.push(Entry { key: Selection::Session(id), session: session.clone(), depth: 0 });
                 }
                 entries.extend((0..subagents.len()).filter(|ix| passes(*ix)).map(|ix| Entry {
                     key: Selection::Subagent(id, ix),
@@ -530,12 +512,7 @@ impl AgentsManager {
                     elapsed += now.saturating_duration_since(session.started_at());
                 }
             }
-            let summary = format!(
-                "{} · {} · {} tok",
-                format_cost(store.total_cost(cx)),
-                format_total(elapsed),
-                format_tokens(tokens_used)
-            );
+            let summary = format!("{} · {} · {} tok", format_cost(store.total_cost(cx)), format_total(elapsed), format_tokens(tokens_used));
             let logos: Vec<AnyElement> = sessions
                 .iter()
                 .take(MAX_HEADER_LOGOS)
@@ -546,11 +523,7 @@ impl AgentsManager {
         // The design rings each logo in the sheet's colour, opaque.
         let ring = Hsla { a: 1., ..t.sheet_bg };
         let slots = logos.len() + usize::from(more > 0);
-        let stack_width = if slots == 0 {
-            0.
-        } else {
-            (slots - 1) as f32 * HEADER_STEP + HEADER_LOGO
-        };
+        let stack_width = if slots == 0 { 0. } else { (slots - 1) as f32 * HEADER_STEP + HEADER_LOGO };
         let mut stack = div().relative().flex_none().h(px(HEADER_LOGO)).w(px(stack_width));
         // Back to front, so the first logo is on top.
         if more > 0 {
@@ -596,14 +569,7 @@ impl AgentsManager {
             .gap(px(14.))
             .border_b_1()
             .border_color(t.border)
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(px(TITLE_SIZE))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.text)
-                    .child("Agents"),
-            )
+            .child(div().flex_none().text_size(px(TITLE_SIZE)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Agents"))
             .child(
                 div()
                     .flex_1()
@@ -668,15 +634,7 @@ impl AgentsManager {
                         .justify_center()
                         .child(Icon::new(IconName::Plus).size(px(14.)).text_color(t.text_secondary)),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(t.row_size)
-                        .text_color(t.text)
-                        .child("New agent"),
-                )
+                .child(div().flex_1().min_w_0().truncate().text_size(t.row_size).text_color(t.text).child("New agent"))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.new_agent(cx))),
         )
     }
@@ -685,37 +643,22 @@ impl AgentsManager {
     fn render_bar(&self, t: &Tokens, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let by_parent = self.by_parent;
         let hover = t.hover_bg;
-        h_flex()
-            .flex_none()
-            .w_full()
-            .px(px(2.))
-            .pb(px(8.))
-            .justify_end()
-            .child(
-                h_flex()
-                    .id("agents-manager-by-parent")
-                    .flex_none()
-                    .px(px(10.))
-                    .py(px(4.))
-                    .gap(px(6.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(if by_parent { t.border_strong } else { t.border })
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(hover))
-                    .child(
-                        Icon::new(IconName::GitFork)
-                            .size(px(13.))
-                            .text_color(if by_parent { t.text_secondary } else { t.text_muted }),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(if by_parent { t.text } else { t.text_muted })
-                            .child("By parent"),
-                    )
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_by_parent(cx))),
-            )
+        h_flex().flex_none().w_full().px(px(2.)).pb(px(8.)).justify_end().child(
+            h_flex()
+                .id("agents-manager-by-parent")
+                .flex_none()
+                .px(px(10.))
+                .py(px(4.))
+                .gap(px(6.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(if by_parent { t.border_strong } else { t.border })
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .child(Icon::new(IconName::GitFork).size(px(13.)).text_color(if by_parent { t.text_secondary } else { t.text_muted }))
+                .child(div().text_size(px(12.)).text_color(if by_parent { t.text } else { t.text_muted }).child("By parent"))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_by_parent(cx))),
+        )
     }
 
     fn render_tree(&self, rows: Vec<TreeRow>, selected: Option<Selection>, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
@@ -730,11 +673,7 @@ impl AgentsManager {
 
         if rows.is_empty() {
             let any = !self.store.read(cx).sessions().is_empty();
-            let message = if any {
-                "No agents match this filter."
-            } else {
-                "No agents are running."
-            };
+            let message = if any { "No agents match this filter." } else { "No agents are running." };
             let empty = v_flex()
                 .w_full()
                 .py(px(40.))
@@ -761,21 +700,15 @@ impl AgentsManager {
             };
             let element_id = match row.key {
                 Selection::Session(id) => ElementId::NamedInteger("agents-manager-row".into(), id.as_u64()),
-                Selection::Subagent(id, ix) => {
-                    ElementId::NamedInteger("agents-manager-sub".into(), (id.as_u64() << 16) | ix as u64)
-                }
+                Selection::Subagent(id, ix) => ElementId::NamedInteger("agents-manager-sub".into(), (id.as_u64() << 16) | ix as u64),
             };
             let spring_id = match row.key {
                 Selection::Session(id) => ElementId::NamedInteger("agents-manager-row-on".into(), id.as_u64()),
-                Selection::Subagent(id, ix) => {
-                    ElementId::NamedInteger("agents-manager-sub-on".into(), (id.as_u64() << 16) | ix as u64)
-                }
+                Selection::Subagent(id, ix) => ElementId::NamedInteger("agents-manager-sub-on".into(), (id.as_u64() << 16) | ix as u64),
             };
             let ctx_id = match row.key {
                 Selection::Session(id) => ElementId::NamedInteger("agents-manager-ctx".into(), id.as_u64()),
-                Selection::Subagent(id, ix) => {
-                    ElementId::NamedInteger("agents-manager-sub-ctx".into(), (id.as_u64() << 16) | ix as u64)
-                }
+                Selection::Subagent(id, ix) => ElementId::NamedInteger("agents-manager-sub-ctx".into(), (id.as_u64() << 16) | ix as u64),
             };
             let hover = t.hover_bg;
             let rest = t.accent_tint.opacity(0.);
@@ -787,15 +720,7 @@ impl AgentsManager {
                     .w(px(CONNECTOR))
                     .h(px(ROW_HEIGHT))
                     .child(div().absolute().left_0().top_0().w(px(1.)).h_full().bg(t.border_strong))
-                    .child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .top(px(ROW_HEIGHT / 2.))
-                            .w(px(CONNECTOR))
-                            .h(px(1.))
-                            .bg(t.border_strong),
-                    )
+                    .child(div().absolute().left_0().top(px(ROW_HEIGHT / 2.)).w(px(CONNECTOR)).h(px(1.)).bg(t.border_strong))
             });
             let element = h_flex()
                 .id(element_id)
@@ -813,22 +738,17 @@ impl AgentsManager {
                 .when(!is_selected, |row| row.hover(move |style| style.bg(hover)))
                 .children(connector)
                 .child(
-                    div()
-                        .relative()
-                        .flex_none()
-                        .size(px(ROW_LOGO))
-                        .child(row.logo)
-                        .child(
-                            div()
-                                .absolute()
-                                .right(px(-1.))
-                                .bottom(px(-1.))
-                                .size(px(ROW_DOT))
-                                .rounded_full()
-                                .bg(row.color)
-                                .border_2()
-                                .border_color(t.panel_bg),
-                        ),
+                    div().relative().flex_none().size(px(ROW_LOGO)).child(row.logo).child(
+                        div()
+                            .absolute()
+                            .right(px(-1.))
+                            .bottom(px(-1.))
+                            .size(px(ROW_DOT))
+                            .rounded_full()
+                            .bg(row.color)
+                            .border_2()
+                            .border_color(t.panel_bg),
+                    ),
                 )
                 .child(
                     div()
@@ -845,13 +765,7 @@ impl AgentsManager {
                 .child(numeric(row.cost.map(format_cost).unwrap_or_default(), COST_COLUMN, t.text, t))
                 .child(numeric(row.elapsed.unwrap_or_default(), TIME_COLUMN, t.text_secondary, t))
                 .child(numeric(row.tokens, TOKENS_COLUMN, t.text_secondary, t))
-                .child(
-                    h_flex()
-                        .flex_none()
-                        .w(px(CONTEXT_COLUMN))
-                        .justify_end()
-                        .child(context_bar(ctx_id, row.context, CONTEXT_BAR, t)),
-                )
+                .child(h_flex().flex_none().w(px(CONTEXT_COLUMN)).justify_end().child(context_bar(ctx_id, row.context, CONTEXT_BAR, t)))
                 .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                     this.selected = Some(key);
                     cx.notify();
@@ -860,11 +774,9 @@ impl AgentsManager {
                         cx.emit(AgentsManagerEvent::OpenAgent(session.clone(), agent.clone()));
                     }
                 }))
-                .with_spring(
-                    spring_id,
-                    SpringAnimation::new(motion::spring_move()).to(is_selected),
-                    move |row, phase| row.bg(phase.interpolate_clamped(rest, on)),
-                );
+                .with_spring(spring_id, SpringAnimation::new(motion::spring_move()).to(is_selected), move |row, phase| {
+                    row.bg(phase.interpolate_clamped(rest, on))
+                });
             list = list.child(self.enter(element, &mut index, cx));
         }
         list.overflow_y_scrollbar().into_any_element()
@@ -899,19 +811,9 @@ impl AgentsManager {
             .children(detail.model.map(|(logo, model)| {
                 detail_line(
                     "Model",
-                    h_flex()
-                        .min_w_0()
-                        .gap(px(6.))
-                        .child(logo)
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(t.mono_font.clone())
-                                .text_size(t.row_size)
-                                .text_color(t.text)
-                                .child(model),
-                        ),
+                    h_flex().min_w_0().gap(px(6.)).child(logo).child(
+                        div().min_w_0().truncate().font_family(t.mono_font.clone()).text_size(t.row_size).text_color(t.text).child(model),
+                    ),
                     t,
                 )
             }))
@@ -937,13 +839,11 @@ impl AgentsManager {
                     t,
                 )
             }))
-            .children(detail.failure.map(|failure| {
-                detail_line(
-                    "Error",
-                    div().flex_1().min_w_0().text_size(t.row_size).text_color(t.danger).child(failure),
-                    t,
-                )
-            }))
+            .children(
+                detail.failure.map(|failure| {
+                    detail_line("Error", div().flex_1().min_w_0().text_size(t.row_size).text_color(t.danger).child(failure), t)
+                }),
+            )
             .children(detail.interrupted.map(|(session, title, text)| {
                 v_flex()
                     .w_full()
@@ -986,35 +886,24 @@ impl AgentsManager {
                             .child(div().text_size(t.ui_size).font_weight(FontWeight::MEDIUM).text_color(t.text).child(title)),
                     )
                     .children(text.map(|text| {
-                        div()
-                            .font_family(t.mono_font.clone())
-                            .text_size(t.status_size)
-                            .text_color(t.text_secondary)
-                            .child(text)
+                        div().font_family(t.mono_font.clone()).text_size(t.status_size).text_color(t.text_secondary).child(text)
                     }))
-                    .child(h_flex().flex_wrap().gap(px(6.)).children(options.into_iter().enumerate().map(
-                        |(n, (option, label, kind))| {
-                            let allow = matches!(
-                                kind,
-                                ApprovalKind::AllowOnce | ApprovalKind::AllowAlways | ApprovalKind::Choice
-                            );
-                            let style = if allow && first_allow {
-                                first_allow = false;
-                                ButtonKind::Warning
-                            } else {
-                                ButtonKind::Plain
-                            };
-                            let session = session.clone();
+                    .child(h_flex().flex_wrap().gap(px(6.)).children(options.into_iter().enumerate().map(|(n, (option, label, kind))| {
+                        let allow = matches!(kind, ApprovalKind::AllowOnce | ApprovalKind::AllowAlways | ApprovalKind::Choice);
+                        let style = if allow && first_allow {
+                            first_allow = false;
+                            ButtonKind::Warning
+                        } else {
+                            ButtonKind::Plain
+                        };
+                        let session = session.clone();
+                        let approval = approval.clone();
+                        agent_button(("agents-manager-answer", n), label, None, style, true, t).on_click(move |_, _, cx| {
                             let approval = approval.clone();
-                            agent_button(("agents-manager-answer", n), label, None, style, true, t).on_click(
-                                move |_, _, cx| {
-                                    let approval = approval.clone();
-                                    let option = option.clone();
-                                    session.update(cx, |session, cx| session.respond(approval, option, cx));
-                                },
-                            )
-                        },
-                    )))
+                            let option = option.clone();
+                            session.update(cx, |session, cx| session.respond(approval, option, cx));
+                        })
+                    })))
             }));
 
         // The context window, pinned to the bottom.
@@ -1024,20 +913,13 @@ impl AgentsManager {
             h_flex()
                 .w_full()
                 .gap(px(10.))
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(DETAIL_BAR))
-                        .h(px(6.))
-                        .rounded(px(3.))
-                        .bg(t.border)
-                        .overflow_hidden()
-                        .child(div().h_full().rounded(px(3.)).bg(fill).with_spring(
-                            "agents-manager-detail-ctx",
-                            SpringAnimation::new(motion::spring_move()).to(px(DETAIL_BAR * fraction)),
-                            |bar, width| bar.w(width),
-                        )),
-                )
+                .child(div().flex_none().w(px(DETAIL_BAR)).h(px(6.)).rounded(px(3.)).bg(t.border).overflow_hidden().child(
+                    div().h_full().rounded(px(3.)).bg(fill).with_spring(
+                        "agents-manager-detail-ctx",
+                        SpringAnimation::new(motion::spring_move()).to(px(DETAIL_BAR * fraction)),
+                        |bar, width| bar.w(width),
+                    ),
+                ))
                 .child(
                     div()
                         .font_family(t.mono_font.clone())
@@ -1212,9 +1094,9 @@ impl Render for AgentsManager {
                                 color: status_color(&sub.status, &t),
                                 ended: is_ended(&sub.status),
                                 cost: sub.usage.cost_usd,
-                                elapsed: session.subagent_span(&sub.id).map(|(start, end)| {
-                                    format_elapsed(end.unwrap_or(now).saturating_duration_since(start))
-                                }),
+                                elapsed: session
+                                    .subagent_span(&sub.id)
+                                    .map(|(start, end)| format_elapsed(end.unwrap_or(now).saturating_duration_since(start))),
                                 tokens: format_tokens(total_tokens(&sub.usage)),
                                 context: sub.usage.context_used,
                             }
@@ -1232,11 +1114,7 @@ impl Render for AgentsManager {
                     if filter.matches(session.status(), session.needs_you(), waiting) {
                         *count += 1;
                     }
-                    *count += session
-                        .subagents()
-                        .iter()
-                        .filter(|sub| filter.matches(&sub.status, false, false))
-                        .count();
+                    *count += session.subagents().iter().filter(|sub| filter.matches(&sub.status, false, false)).count();
                 }
             }
 
@@ -1248,12 +1126,10 @@ impl Render for AgentsManager {
                         let usage = session.usage();
                         let (current_model, models) = session.models();
                         let model = current_model.as_ref().map(|current| {
-                            let name = models
-                                .iter()
-                                .find(|model| model.id == *current)
-                                .map_or_else(|| SharedString::from(current.to_string()), |model| {
-                                    SharedString::from(model.name.to_string())
-                                });
+                            let name = models.iter().find(|model| model.id == *current).map_or_else(
+                                || SharedString::from(current.to_string()),
+                                |model| SharedString::from(model.name.to_string()),
+                            );
                             (agent_logo(info, px(16.), &t), name)
                         });
                         let tools = session.items().iter().filter(|item| matches!(item, Item::Tool(_))).count();
@@ -1267,7 +1143,11 @@ impl Render for AgentsManager {
                             format_cost(usage.cost_usd.unwrap_or(0.)),
                             format_tokens(total_tokens(usage))
                         );
-                        let now_line = if waiting.is_some() { SharedString::from(crate::ai::queue::label_of(entity, cx)) } else { activity_line(session) };
+                        let now_line = if waiting.is_some() {
+                            SharedString::from(crate::ai::queue::label_of(entity, cx))
+                        } else {
+                            activity_line(session)
+                        };
                         Detail {
                             logo: agent_logo(info, px(28.), &t),
                             name: crate::tasks::title_of(entity, cx),
@@ -1288,9 +1168,9 @@ impl Render for AgentsManager {
                                 Status::Failed(reason) => Some(SharedString::from(reason.to_string())),
                                 _ => None,
                             },
-                            interrupted: session.interruption().map(|cut| {
-                                (entity.clone(), "Interrupted when dove closed".into(), format!("{}.", cut.hint()).into())
-                            }),
+                            interrupted: session
+                                .interruption()
+                                .map(|cut| (entity.clone(), "Interrupted when dove closed".into(), format!("{}.", cut.hint()).into())),
                             approval: session.approval().map(|approval| {
                                 (
                                     entity.clone(),
@@ -1303,9 +1183,7 @@ impl Render for AgentsManager {
                                             .iter()
                                             // "Other…" needs a field: the chat and Needs you take it.
                                             .filter(|option| option.kind != ApprovalKind::Typed)
-                                            .map(|option| {
-                                                (option.id.clone(), SharedString::from(option.label.clone()), option.kind)
-                                            })
+                                            .map(|option| (option.id.clone(), SharedString::from(option.label.clone()), option.kind))
                                             .collect(),
                                     ),
                                 )
@@ -1315,11 +1193,8 @@ impl Render for AgentsManager {
                     }
                     Selection::Subagent(_, ix) => {
                         let sub = session.subagents().get(ix)?;
-                        let usage_line = format!(
-                            "{} · {} tok",
-                            format_cost(sub.usage.cost_usd.unwrap_or(0.)),
-                            format_tokens(total_tokens(&sub.usage))
-                        );
+                        let usage_line =
+                            format!("{} · {} tok", format_cost(sub.usage.cost_usd.unwrap_or(0.)), format_tokens(total_tokens(&sub.usage)));
                         Detail {
                             logo: worker_logo(info, sub, px(28.), &t),
                             name: SharedString::from(sub.name.clone()),
@@ -1381,16 +1256,7 @@ impl Render for AgentsManager {
                     .min_h_0()
                     .items_start()
                     .child(sidebar)
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .p(px(12.))
-                            .gap(px(2.))
-                            .child(bar)
-                            .child(list),
-                    )
+                    .child(v_flex().flex_1().min_w_0().h_full().p(px(12.)).gap(px(2.)).child(bar).child(list))
                     .child(
                         div()
                             .flex_none()
@@ -1404,11 +1270,8 @@ impl Render for AgentsManager {
             )
             .child(footer);
 
-        let (rise, rise_from, spring) = if open {
-            (px(0.), px(RISE_FROM), motion::spring_pop())
-        } else {
-            (px(RISE_FROM / 2.), px(0.), motion::spring_move())
-        };
+        let (rise, rise_from, spring) =
+            if open { (px(0.), px(RISE_FROM), motion::spring_pop()) } else { (px(RISE_FROM / 2.), px(0.), motion::spring_move()) };
         let sheet = sheet.with_spring(
             ("agents-manager-rise", self.generation),
             SpringAnimation::new(spring).to(rise).from(rise_from),
@@ -1422,36 +1285,14 @@ impl Render for AgentsManager {
             .inset_0()
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(Self::on_key_down))
-            .child(
-                div()
-                    .id("agents-manager-scrim")
-                    .absolute()
-                    .inset_0()
-                    .bg(t.scrim)
-                    .when(open, |scrim| {
-                        scrim.occlude().on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _: &MouseDownEvent, _, cx| this.dismiss(cx)),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(sheet),
-            )
-            .with_animation(
-                ("agents-manager-fade", self.generation),
-                Animation::new(fade),
-                move |overlay, t| {
-                    let eased = 1. - (1. - t).powi(5);
-                    overlay.opacity(if open { eased } else { 1. - eased })
-                },
-            )
+            .child(div().id("agents-manager-scrim").absolute().inset_0().bg(t.scrim).when(open, |scrim| {
+                scrim.occlude().on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, cx| this.dismiss(cx)))
+            }))
+            .child(div().absolute().inset_0().flex().items_center().justify_center().child(sheet))
+            .with_animation(("agents-manager-fade", self.generation), Animation::new(fade), move |overlay, t| {
+                let eased = 1. - (1. - t).powi(5);
+                overlay.opacity(if open { eased } else { 1. - eased })
+            })
             .into_any_element()
     }
 }
@@ -1572,13 +1413,7 @@ fn nav_item(
 
 fn column_header(t: &Tokens) -> Div {
     let column = |label: &'static str, width: f32| {
-        div()
-            .flex_none()
-            .w(px(width))
-            .text_right()
-            .text_size(t.status_size)
-            .text_color(t.text_muted)
-            .child(label)
+        div().flex_none().w(px(width)).text_right().text_size(t.status_size).text_color(t.text_muted).child(label)
     };
     h_flex()
         .flex_none()
@@ -1595,14 +1430,7 @@ fn column_header(t: &Tokens) -> Div {
 
 /// A right-aligned mono column cell.
 fn numeric(text: SharedString, width: f32, color: Hsla, t: &Tokens) -> Div {
-    div()
-        .flex_none()
-        .w(px(width))
-        .text_right()
-        .font_family(t.mono_font.clone())
-        .text_size(px(12.))
-        .text_color(color)
-        .child(text)
+    div().flex_none().w(px(width)).text_right().font_family(t.mono_font.clone()).text_size(px(12.)).text_color(color).child(text)
 }
 
 /// A detail line: the muted 86px label, then `value`.
@@ -1611,38 +1439,20 @@ fn detail_line(label: &'static str, value: impl IntoElement, t: &Tokens) -> Div 
         .w_full()
         .items_start()
         .gap(px(14.))
-        .child(
-            div()
-                .flex_none()
-                .w(px(DETAIL_LABEL))
-                .text_size(t.row_size)
-                .text_color(t.text_muted)
-                .child(label),
-        )
+        .child(div().flex_none().w(px(DETAIL_LABEL)).text_size(t.row_size).text_color(t.text_muted).child(label))
         .child(div().flex_1().min_w_0().child(value))
 }
 
 fn detail_row(label: &'static str, value: SharedString, mono: bool, t: &Tokens) -> Div {
     detail_line(
         label,
-        div()
-            .text_size(t.row_size)
-            .when(mono, |value| value.font_family(t.mono_font.clone()))
-            .text_color(t.text)
-            .child(value),
+        div().text_size(t.row_size).when(mono, |value| value.font_family(t.mono_font.clone())).text_color(t.text).child(value),
         t,
     )
 }
 
 fn detail_empty(message: &'static str, t: &Tokens) -> AnyElement {
-    v_flex()
-        .size_full()
-        .items_center()
-        .justify_center()
-        .text_size(t.row_size)
-        .text_color(t.text_muted)
-        .child(message)
-        .into_any_element()
+    v_flex().size_full().items_center().justify_center().text_size(t.row_size).text_color(t.text_muted).child(message).into_any_element()
 }
 
 #[cfg(test)]
@@ -1697,7 +1507,11 @@ mod tests {
             (SharedString::from("lisp"), p("/data/task-trees/lisp-0000beef"), p("/projects/lisp")),
         ];
         assert_eq!(project_of(&p("/projects/lisp/src"), &projects).as_deref(), Some("lisp"));
-        assert_eq!(project_of(&p("/data/task-trees/tiny-git-165da611/task-implement-tiny"), &projects).as_deref(), Some("tiny-git"), "a task worktree is its project's");
+        assert_eq!(
+            project_of(&p("/data/task-trees/tiny-git-165da611/task-implement-tiny"), &projects).as_deref(),
+            Some("tiny-git"),
+            "a task worktree is its project's"
+        );
         assert_eq!(project_of(&p("/elsewhere"), &projects), None);
     }
 }

@@ -92,7 +92,8 @@ pub(crate) fn rename(before: &str, after: &str) -> Option<(String, String)> {
     }
     // Out to the whole words on both sides.
     let start = before[..prefix].char_indices().rev().take_while(|(_, ch)| is_word(*ch)).last().map_or(prefix, |(at, _)| at);
-    let tail = before[before.len() - suffix..].char_indices().take_while(|(_, ch)| is_word(*ch)).map(|(_, ch)| ch.len_utf8()).sum::<usize>();
+    let tail =
+        before[before.len() - suffix..].char_indices().take_while(|(_, ch)| is_word(*ch)).map(|(_, ch)| ch.len_utf8()).sum::<usize>();
     let suffix = suffix - tail;
     let old = &before[start..before.len() - suffix];
     let new = &after[start..after.len() - suffix];
@@ -121,7 +122,8 @@ pub(crate) fn places(text: &str, name: &str, skip: &Range<usize>, from: usize) -
 /// What the place at `at` of `line` becomes, as its line's tag shows it:
 /// the name with what leads to it ("self.debounce" → "self.wait").
 pub(crate) fn becomes(line: &str, at: usize, new: &str) -> String {
-    let lead = line[..at].char_indices().rev().take_while(|(_, ch)| is_word(*ch) || matches!(ch, '.' | ':')).last().map_or(at, |(start, _)| start);
+    let lead =
+        line[..at].char_indices().rev().take_while(|(_, ch)| is_word(*ch) || matches!(ch, '.' | ':')).last().map_or(at, |(start, _)| start);
     format!("{}{new}", &line[lead..at])
 }
 
@@ -194,7 +196,11 @@ impl FilePanel {
     /// hint under it says what Tab does there, so no selection toolbar
     /// covers it.
     pub(super) fn is_next_edit_selection(&self, range: &Range<usize>) -> bool {
-        self.ai.typing.rename.as_ref().is_some_and(|rename| rename.jumped && rename.places.first() == Some(&range.start) && range.len() == rename.old.len())
+        self.ai
+            .typing
+            .rename
+            .as_ref()
+            .is_some_and(|rename| rename.jumped && rename.places.first() == Some(&range.start) && range.len() == rename.old.len())
     }
 
     /// The row the jump hint sits under while the caret is on it: the
@@ -423,10 +429,12 @@ fn render_note(lines: &Range<usize>, role: Role, cx: &mut App) -> AnyElement {
         .gap(px(7.))
         .font_family(t.ui_font.clone())
         .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.text_muted))
-        .child(div().text_size(px(11.5)).text_color(t.text_muted).child(format!(
-            "No suggestions on {on} while {} changes them. Ctrl+I there asks to wait or take over.",
-            role.label()
-        )))
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(t.text_muted)
+                .child(format!("No suggestions on {on} while {} changes them. Ctrl+I there asks to wait or take over.", role.label())),
+        )
         .into_any_element()
 }
 

@@ -29,7 +29,10 @@ fn holding(dir: &Path, name: &str) -> Option<PathBuf> {
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
         .find(|path| {
-            std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str::<Swarm>(&text).ok()).is_some_and(|team| team.name == name)
+            std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Swarm>(&text).ok())
+                .is_some_and(|team| team.name == name)
         })
 }
 
@@ -108,7 +111,8 @@ mod tests {
     }
 
     fn names(dir: &Path) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        let mut names: Vec<String> =
+            std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
         names.sort();
         names
     }

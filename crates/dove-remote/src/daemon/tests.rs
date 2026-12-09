@@ -17,11 +17,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new() -> TempDir {
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "dove-daemon-test-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
+        let dir = std::env::temp_dir().join(format!("dove-daemon-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         let _ = std::fs::remove_dir_all(&dir);
         TempDir(dir)
     }
@@ -49,11 +45,7 @@ fn spec(program: &str, args: &[&str]) -> SpawnSpec {
 
 /// Prints `dove-marker-1`, then echoes input lines.
 fn shell_spec() -> SpawnSpec {
-    if cfg!(windows) {
-        spec("cmd.exe", &["/q", "/k", "echo dove-marker-1"])
-    } else {
-        spec("sh", &["-c", "echo dove-marker-1; exec cat"])
-    }
+    if cfg!(windows) { spec("cmd.exe", &["/q", "/k", "echo dove-marker-1"]) } else { spec("sh", &["-c", "echo dove-marker-1; exec cat"]) }
 }
 
 // The markers as printed. ConPTY also puts the running command (marker
@@ -69,11 +61,7 @@ fn input_line() -> &'static [u8] {
 }
 
 fn exit3_spec() -> SpawnSpec {
-    if cfg!(windows) {
-        spec("cmd.exe", &["/c", "echo dove-bye& exit 3"])
-    } else {
-        spec("sh", &["-c", "echo dove-bye; exit 3"])
-    }
+    if cfg!(windows) { spec("cmd.exe", &["/c", "echo dove-bye& exit 3"]) } else { spec("sh", &["-c", "echo dove-bye; exit 3"]) }
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -179,9 +167,7 @@ fn session_survives_detach_and_replays() {
     {
         // ConPTY reports the new size to console programs.
         first.link.write(b"mode con\r").unwrap();
-        read_until(&first.events, "mode con columns", |out| {
-            find(out, b"Columns:").is_some_and(|at| contains(&out[at..], b"100"))
-        });
+        read_until(&first.events, "mode con columns", |out| find(out, b"Columns:").is_some_and(|at| contains(&out[at..], b"100")));
     }
 
     first.link.detach();

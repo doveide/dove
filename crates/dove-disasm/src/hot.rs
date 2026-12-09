@@ -53,18 +53,10 @@ impl HotSamples {
     /// recorded from a copy of the binary).
     pub fn module(&self, binary: &Path) -> Option<&ModuleHits> {
         let key = crate::binary::normalize(binary);
-        self.modules
-            .iter()
-            .find(|module| crate::binary::normalize(&module.module) == key)
-            .or_else(|| {
-                let name = binary.file_name()?.to_string_lossy().to_lowercase();
-                self.modules.iter().find(|module| {
-                    module
-                        .module
-                        .file_name()
-                        .is_some_and(|other| other.to_string_lossy().to_lowercase() == name)
-                })
-            })
+        self.modules.iter().find(|module| crate::binary::normalize(&module.module) == key).or_else(|| {
+            let name = binary.file_name()?.to_string_lossy().to_lowercase();
+            self.modules.iter().find(|module| module.module.file_name().is_some_and(|other| other.to_string_lossy().to_lowercase() == name))
+        })
     }
 }
 
@@ -79,10 +71,7 @@ mod tests {
             rva_samples: BTreeMap::from([(0x1000, 5), (0x1004, 20), (0x2000, 1)]),
             total: 100,
         };
-        let samples = HotSamples {
-            label: "samply".into(),
-            modules: vec![module],
-        };
+        let samples = HotSamples { label: "samply".into(), modules: vec![module] };
         let hits = samples.module(Path::new("/build/kestrel")).unwrap();
         assert_eq!(hits.within(0x1000..0x1010), 25);
         assert_eq!(hits.at(0x1004), 20);

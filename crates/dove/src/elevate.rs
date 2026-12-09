@@ -88,16 +88,9 @@ mod tests {
 
     #[test]
     fn relaunch_keeps_flags_folder_and_where_it_came_from() {
-        let args = Args {
-            new_instance: true,
-            folder: Some(PathBuf::from(r"C:\code\kestrel")),
-            ..Args::default()
-        };
+        let args = Args { new_instance: true, folder: Some(PathBuf::from(r"C:\code\kestrel")), ..Args::default() };
         let relaunch = relaunch_args(&args, Path::new(r"C:\Users\me"));
-        assert_eq!(
-            relaunch,
-            [r"--new-instance", r"--cwd=C:\Users\me", r"C:\code\kestrel"].map(OsString::from)
-        );
+        assert_eq!(relaunch, [r"--new-instance", r"--cwd=C:\Users\me", r"C:\code\kestrel"].map(OsString::from));
         // A launch that was itself relaunched keeps its original directory.
         let again = crate::projects::instance::parse_args(relaunch);
         assert_eq!(again.cwd.as_deref(), Some(Path::new(r"C:\Users\me")));

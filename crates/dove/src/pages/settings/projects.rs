@@ -36,9 +36,23 @@ pub const SETTINGS: &[Setting] = &[
     Setting::new("projects.header", Page::Projects, "Projects", "Add a project", Def::Null, Control::Header(projects_header)),
     Setting::new("projects.list", Page::Projects, "Projects", "Projects", Def::Null, Control::Block(project_list))
         .words("recent folders open add"),
-    Setting::new("projects.changes.header", Page::Projects, "Project settings", "Project settings", Def::Null, Control::Header(changes_header)),
-    Setting::new("projects.changes", Page::Projects, "Project settings", "Settings this project changes", Def::Null, Control::Block(project_changes))
-        .words(".dove/settings.json override reset project only"),
+    Setting::new(
+        "projects.changes.header",
+        Page::Projects,
+        "Project settings",
+        "Project settings",
+        Def::Null,
+        Control::Header(changes_header),
+    ),
+    Setting::new(
+        "projects.changes",
+        Page::Projects,
+        "Project settings",
+        "Settings this project changes",
+        Def::Null,
+        Control::Block(project_changes),
+    )
+    .words(".dove/settings.json override reset project only"),
     Setting::new("projects.changes.note", Page::Projects, "Project settings", "", Def::Null, Control::NoteWith(saved_note)),
     Setting::new("projects.own", Page::Projects, "Project settings", "Its own flows and rules", Def::Null, Control::Block(own_files))
         .words("trust .dove flows triggers permissions.json rules own allow"),
@@ -174,7 +188,11 @@ fn project_list(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
                                 .flex()
                                 .items_center()
                                 .gap(px(6.))
-                                .child(Icon::new(IconName::FolderOpen).size(px(14.)).text_color(if current { t.blue } else { t.text_secondary }))
+                                .child(Icon::new(IconName::FolderOpen).size(px(14.)).text_color(if current {
+                                    t.blue
+                                } else {
+                                    t.text_secondary
+                                }))
                                 .child(kit::label(name, &t)),
                         )
                         .child(kit::description(format!("{place} \u{b7} {when}"), &t).truncate()),
@@ -251,8 +269,13 @@ fn project_changes(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
     };
     let name = kit::project_name(&root);
     if !store::has_project_settings(&root) {
-        return kit::plain_row("dove can't keep this project's own settings on the host yet: every setting applies to it as to all projects.", None, None, &t)
-            .into_any_element();
+        return kit::plain_row(
+            "dove can't keep this project's own settings on the host yet: every setting applies to it as to all projects.",
+            None,
+            None,
+            &t,
+        )
+        .into_any_element();
     }
     let values = store::project_values(&root);
     if values.is_empty() {
@@ -285,9 +308,13 @@ fn project_changes(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
                             .items_center()
                             .gap(px(10.))
                             .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child(own_value(setting, &own)))
-                            .child(kit::link(ElementId::Name(format!("project-reset-{}", setting.id).into()), "Reset", 12.5, &t, move |_, cx| {
-                                store::set(setting.id, &Scope::Project(root.clone()), None, cx)
-                            }))
+                            .child(kit::link(
+                                ElementId::Name(format!("project-reset-{}", setting.id).into()),
+                                "Reset",
+                                12.5,
+                                &t,
+                                move |_, cx| store::set(setting.id, &Scope::Project(root.clone()), None, cx),
+                            ))
                             .into_any_element(),
                     ),
                     &t,

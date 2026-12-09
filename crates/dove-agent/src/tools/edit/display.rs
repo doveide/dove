@@ -86,7 +86,10 @@ fn lines(text: &str) -> Vec<String> {
 
 fn is_legacy(arguments: &Json) -> bool {
     ["input", "old_string", "new_string", "oldText", "newText", "old_str", "new_str"].iter().any(|key| arguments.get(*key).is_some())
-        || arguments.get("edits").and_then(Json::as_array).is_some_and(|edits| edits.iter().any(|edit| edit.get("old_string").is_some() || edit.get("new_string").is_some()))
+        || arguments
+            .get("edits")
+            .and_then(Json::as_array)
+            .is_some_and(|edits| edits.iter().any(|edit| edit.get("old_string").is_some() || edit.get("new_string").is_some()))
 }
 
 fn files(arguments: &Json) -> Vec<File> {
@@ -113,12 +116,17 @@ fn entry_files(entry: &args::Entry) -> Vec<File> {
     let path = entry.path.clone().unwrap_or_default();
     let one = |action: String, hunks: Vec<Hunk>| vec![File { path: path.clone(), also: Vec::new(), action, hunks }];
     match &entry.kind {
-        Kind::Replace(pairs) => one("replace".into(), pairs.iter().map(|pair| Hunk { removed: lines(&pair.old), added: lines(&pair.new) }).collect()),
+        Kind::Replace(pairs) => {
+            one("replace".into(), pairs.iter().map(|pair| Hunk { removed: lines(&pair.old), added: lines(&pair.new) }).collect())
+        }
         Kind::Lines { changes, .. } => {
-            let spans: Vec<String> = changes
-                .iter()
-                .map(|change| if change.to < change.from { format!("insert at {}", change.from) } else { numbered::span(change.from, change.to) })
-                .collect();
+            let spans: Vec<String> =
+                changes
+                    .iter()
+                    .map(|change| {
+                        if change.to < change.from { format!("insert at {}", change.from) } else { numbered::span(change.from, change.to) }
+                    })
+                    .collect();
             let hunks = changes
                 .iter()
                 .map(|change| {
@@ -199,7 +207,12 @@ fn legacy(arguments: &Json) -> Vec<File> {
     for (old, new) in [("old_string", "new_string"), ("oldText", "newText"), ("old_str", "new_str")] {
         if arguments.get(old).is_some() || arguments.get(new).is_some() {
             let text = |key| util::str_arg(arguments, key).map(lines).unwrap_or_default();
-            out.push(File { path: path.clone(), also: Vec::new(), action: "replace".into(), hunks: vec![Hunk { removed: text(old), added: text(new) }] });
+            out.push(File {
+                path: path.clone(),
+                also: Vec::new(),
+                action: "replace".into(),
+                hunks: vec![Hunk { removed: text(old), added: text(new) }],
+            });
         }
     }
     if let Some(edits) = arguments.get("edits").and_then(Json::as_array) {
@@ -318,17 +331,25 @@ mod tests {
         ] });
         assert_eq!(
             introduced_text(&args),
-            [("a.rs".to_owned(), "x.unwrap()".to_owned()), ("b.rs".into(), "let y = 2;".into()), ("c.rs".into(), "fn f() {}".into()), ("d.rs".into(), "new".into())]
+            [
+                ("a.rs".to_owned(), "x.unwrap()".to_owned()),
+                ("b.rs".into(), "let y = 2;".into()),
+                ("c.rs".into(), "fn f() {}".into()),
+                ("d.rs".into(), "new".into())
+            ]
         );
         let stored = json!({ "input": "[x.rs#ABCDE]\nINSERT AFTER 3\n+Box::leak(b)\n" });
         assert_eq!(introduced_text(&stored), [("x.rs".to_owned(), "Box::leak(b)".to_owned())]);
-        let stored = json!({ "path": "y.rs", "edits": [{ "old_string": "a", "new_string": "b1" }, { "old_string": "c", "new_string": "b2" }] });
+        let stored =
+            json!({ "path": "y.rs", "edits": [{ "old_string": "a", "new_string": "b1" }, { "old_string": "c", "new_string": "b2" }] });
         assert_eq!(introduced_text(&stored), [("y.rs".to_owned(), "b1\nb2".to_owned())]);
     }
 
     #[test]
     fn cards_show_new_calls_and_stored_ones() {
-        let Some(ToolCard::Edit(card)) = card_from_args(&json!({ "kind": "replace", "path": "a.py", "edits": [{ "old": "x = 1", "new": "x = 2" }] })) else {
+        let Some(ToolCard::Edit(card)) =
+            card_from_args(&json!({ "kind": "replace", "path": "a.py", "edits": [{ "old": "x = 1", "new": "x = 2" }] }))
+        else {
             panic!("a card")
         };
         assert!(!card.legacy);
@@ -336,7 +357,8 @@ mod tests {
         assert_eq!(card.files[0].hunks[0].removed, ["x = 1"]);
         assert_eq!(card.files[0].hunks[0].added, ["x = 2"]);
 
-        let Some(ToolCard::Edit(card)) = card_from_args(&json!({ "input": "[src/a.rs#K3F9Q]\nREPLACE 2\n+    let total = items.len();" })) else {
+        let Some(ToolCard::Edit(card)) = card_from_args(&json!({ "input": "[src/a.rs#K3F9Q]\nREPLACE 2\n+    let total = items.len();" }))
+        else {
             panic!("a card")
         };
         assert!(card.legacy);
@@ -344,7 +366,9 @@ mod tests {
         assert_eq!(card.files[0].action, "REPLACE 2");
         assert_eq!(card.files[0].hunks[0].added, ["    let total = items.len();"]);
 
-        let Some(ToolCard::Edit(card)) = card_from_args(&json!({ "path": "b.rs", "old_string": "a", "new_string": "b" })) else { panic!("a card") };
+        let Some(ToolCard::Edit(card)) = card_from_args(&json!({ "path": "b.rs", "old_string": "a", "new_string": "b" })) else {
+            panic!("a card")
+        };
         assert!(card.legacy);
         assert_eq!(card.files[0].hunks[0].removed, ["a"]);
         assert!(card_from_args(&json!({})).is_none());

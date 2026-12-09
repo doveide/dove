@@ -285,19 +285,15 @@ impl Disasm {
         let cancel = Cancel::new();
         self.load_cancel = Some(cancel.clone());
         self.status = Status::Loading(match &request.source {
-            Some((path, line)) => format!(
-                "Finding line {line} of {} in the build…",
-                path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default()
-            )
-            .into(),
+            Some((path, line)) => {
+                format!("Finding line {line} of {} in the build…", path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default())
+                    .into()
+            }
             None => "Reading the binary…".into(),
         });
         cx.notify();
         self.load_task = Some(cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { resolve(&root, &request, selected, reuse, &objdump, &cancel) })
-                .await;
+            let result = cx.background_executor().spawn(async move { resolve(&root, &request, selected, reuse, &objdump, &cancel) }).await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok((binary, listing)) => this.set_listing(binary, listing, cx),
                 Err(message) => {
@@ -316,14 +312,7 @@ impl Disasm {
         let Some(function) = binary.functions.get(index) else {
             return;
         };
-        self.show(
-            Request {
-                binary: Some(binary.path.clone()),
-                source: None,
-                function: Some(function.name.clone()),
-            },
-            cx,
-        );
+        self.show(Request { binary: Some(binary.path.clone()), source: None, function: Some(function.name.clone()) }, cx);
     }
 
     /// Read the binary again (after a rebuild).
@@ -395,11 +384,7 @@ impl Disasm {
 
 /// The listing laid out as rows, with labels, names for jump targets and
 /// source bands, and the jump arrows between them.
-pub(crate) fn layout_rows(
-    listing: &Listing,
-    binary: Option<&Binary>,
-    main_file: Option<u32>,
-) -> (Vec<Row>, Vec<ArrowRow>) {
+pub(crate) fn layout_rows(listing: &Listing, binary: Option<&Binary>, main_file: Option<u32>) -> (Vec<Row>, Vec<ArrowRow>) {
     let mut rows = Vec::with_capacity(listing.insns.len() + listing.labels.len() + 1);
     rows.push(Row {
         kind: RowKind::Function,
@@ -421,10 +406,7 @@ pub(crate) fn layout_rows(
             && let Some(label) = &listing.labels[block]
         {
             rows.push(Row {
-                kind: RowKind::Label {
-                    block,
-                    label: label.clone().into(),
-                },
+                kind: RowKind::Label { block, label: label.clone().into() },
                 line: None,
                 band: None,
                 line_label: None,
@@ -441,10 +423,7 @@ pub(crate) fn layout_rows(
             if Some(file) == main_file {
                 SharedString::from(format!(":{number}"))
             } else {
-                let name = listing.files[file as usize]
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+                let name = listing.files[file as usize].file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
                 SharedString::from(format!("{name}:{number}"))
             }
         });
@@ -466,27 +445,16 @@ pub(crate) fn layout_rows(
         if !matches!(flow, Flow::Jump | Flow::Branch) {
             continue;
         }
-        let Some(target) = insn
-            .target
-            .and_then(|target| listing.insns.binary_search_by_key(&target, |insn| insn.addr).ok())
-        else {
+        let Some(target) = insn.target.and_then(|target| listing.insns.binary_search_by_key(&target, |insn| insn.addr).ok()) else {
             continue;
         };
-        arrows.push(Arrow {
-            from: row_of_insn[ix],
-            to: row_of_insn[target],
-        });
+        arrows.push(Arrow { from: row_of_insn[ix], to: row_of_insn[target] });
     }
     let lanes = lanes::assign(&arrows, super::asm::MAX_LANES);
     let arrows = arrows
         .iter()
         .zip(lanes)
-        .map(|(arrow, lane)| ArrowRow {
-            from: arrow.from,
-            to: arrow.to,
-            lane,
-            backward: arrow.is_backward(),
-        })
+        .map(|(arrow, lane)| ArrowRow { from: arrow.from, to: arrow.to, lane, backward: arrow.is_backward() })
         .collect();
     (rows, arrows)
 }
@@ -504,10 +472,8 @@ impl Disasm {
         };
         let root = self.root(cx);
         self.tasks.push(cx.spawn(async move |this, cx| {
-            let source = cx
-                .background_executor()
-                .spawn(async move { compile::source_for(&root, &binary, &listing.function, &main_file) })
-                .await;
+            let source =
+                cx.background_executor().spawn(async move { compile::source_for(&root, &binary, &listing.function, &main_file) }).await;
             let _ = this.update(cx, |this, cx| {
                 this.flags = match &source {
                     Some(Source::C { command, .. }) => compile::c_flags(command),
@@ -555,10 +521,7 @@ impl Disasm {
         let cancel = self.load_cancel.clone().unwrap_or_default();
         self.tasks.push(cx.spawn(async move |this, cx| {
             let function = listing.function.clone();
-            let result = cx
-                .background_executor()
-                .spawn(async move { compile::llvm_ir(&source, &function, &cancel) })
-                .await;
+            let result = cx.background_executor().spawn(async move { compile::llvm_ir(&source, &function, &cancel) }).await;
             let _ = this.update(cx, |this, cx| {
                 this.ir = match result {
                     Ok(lines) => Lazy::Ready(this.ir_rows(lines)),
@@ -582,11 +545,7 @@ impl Disasm {
             .collect();
         lines
             .into_iter()
-            .map(|line| IrRow {
-                band: line.line.and_then(|number| band_of.get(&number).copied()),
-                text: line.text.into(),
-                line: line.line,
-            })
+            .map(|line| IrRow { band: line.line.and_then(|number| band_of.get(&number).copied()), text: line.text.into(), line: line.line })
             .collect()
     }
 
@@ -598,10 +557,7 @@ impl Disasm {
         self.remarks = Lazy::Loading;
         let cancel = self.load_cancel.clone().unwrap_or_default();
         self.tasks.push(cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { compile::remarks(&source, &cancel) })
-                .await;
+            let result = cx.background_executor().spawn(async move { compile::remarks(&source, &cancel) }).await;
             let _ = this.update(cx, |this, cx| {
                 this.remarks = match result {
                     Ok(remarks) => Lazy::Ready(remarks),
@@ -637,10 +593,8 @@ impl Disasm {
             return Vec::new();
         };
         let span = self.line_span(file);
-        let mut out: Vec<&Remark> = remarks
-            .iter()
-            .filter(|remark| remark.is_for(path) && span.as_ref().is_some_and(|span| span.contains(&remark.line)))
-            .collect();
+        let mut out: Vec<&Remark> =
+            remarks.iter().filter(|remark| remark.is_for(path) && span.as_ref().is_some_and(|span| span.contains(&remark.line))).collect();
         out.sort_by_key(|remark| (remark.line, remark.col));
         out.dedup_by(|a, b| a.line == b.line && a.message == b.message);
         out
@@ -698,10 +652,7 @@ impl Disasm {
         let cancel = self.load_cancel.clone().unwrap_or_default();
         self.analysis_task = Some(cx.spawn(async move |this, cx| {
             let mca = tools::find(Tool::Mca);
-            let analysis = cx
-                .background_executor()
-                .spawn(async move { analysis::analyze(&listing, lp, mca.as_deref(), &cancel) })
-                .await;
+            let analysis = cx.background_executor().spawn(async move { analysis::analyze(&listing, lp, mca.as_deref(), &cancel) }).await;
             let _ = this.update(cx, |this, cx| {
                 this.analyses.insert(lp, Lazy::Ready(Arc::new(analysis)));
                 this.decorate_editor(cx);
@@ -717,9 +668,7 @@ impl Disasm {
     }
 
     pub(crate) fn analysis_loading(&self) -> bool {
-        self.loop_ix
-            .and_then(|lp| self.analyses.get(&lp))
-            .is_some_and(|state| matches!(state, Lazy::Loading))
+        self.loop_ix.and_then(|lp| self.analyses.get(&lp)).is_some_and(|state| matches!(state, Lazy::Loading))
     }
 
     /// The current loop's instructions and the label of its header.
@@ -728,9 +677,12 @@ impl Disasm {
         let lp = self.loop_ix?;
         let (body, _) = listing.loop_body(lp);
         let header = listing.cfg.loops.get(lp)?.header;
-        let label = listing.labels.get(header).cloned().flatten().unwrap_or_else(|| {
-            format!("0x{:x}", listing.insns[listing.cfg.blocks[header].start].addr)
-        });
+        let label = listing
+            .labels
+            .get(header)
+            .cloned()
+            .flatten()
+            .unwrap_or_else(|| format!("0x{:x}", listing.insns[listing.cfg.blocks[header].start].addr));
         Some((body, label.into()))
     }
 
@@ -767,11 +719,7 @@ impl Disasm {
             }
             return Some(rope.slice_line(row).to_string().trim_end_matches(['\n', '\r']).to_owned());
         }
-        std::fs::read_to_string(path)
-            .ok()?
-            .lines()
-            .nth(line.checked_sub(1)? as usize)
-            .map(str::to_owned)
+        std::fs::read_to_string(path).ok()?.lines().nth(line.checked_sub(1)? as usize).map(str::to_owned)
     }
 
     /// The timing of instruction `insn`: from the loop's simulation when it
@@ -849,20 +797,16 @@ impl Disasm {
         self.compare = Some((variant, Lazy::Loading));
         let cancel = self.load_cancel.clone().unwrap_or_default();
         self.tasks.push(cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { compare_build(&source, variant, &listing, header_line, &cancel) })
-                .await;
+            let result =
+                cx.background_executor().spawn(async move { compare_build(&source, variant, &listing, header_line, &cancel) }).await;
             let _ = this.update(cx, |this, cx| {
                 if this.compare.as_ref().is_some_and(|(current, _)| *current == variant) {
                     this.compare = Some((
                         variant,
                         match result {
-                            Ok((analysis, note)) => Lazy::Ready(Compared {
-                                label: label.clone(),
-                                analysis: analysis.map(Arc::new),
-                                note: note.map(Into::into),
-                            }),
+                            Ok((analysis, note)) => {
+                                Lazy::Ready(Compared { label: label.clone(), analysis: analysis.map(Arc::new), note: note.map(Into::into) })
+                            }
                             Err(message) => Lazy::Failed(message.into()),
                         },
                     ));
@@ -875,10 +819,7 @@ impl Disasm {
 
     /// The comparison builds offered, the button's first.
     pub(crate) fn variants(&self) -> Vec<Variant> {
-        self.source
-            .as_ref()
-            .map(|source| source.variants(&self.flags))
-            .unwrap_or_default()
+        self.source.as_ref().map(|source| source.variants(&self.flags)).unwrap_or_default()
     }
 
     pub(crate) fn is_rust(&self) -> bool {
@@ -887,10 +828,7 @@ impl Disasm {
 
     /// Which tools are missing for the full view.
     pub(crate) fn missing_tools(&self) -> Vec<Tool> {
-        [Tool::Objdump, Tool::Mca]
-            .into_iter()
-            .filter(|tool| tools::find(*tool).is_none())
-            .collect()
+        [Tool::Objdump, Tool::Mca].into_iter().filter(|tool| tools::find(*tool).is_none()).collect()
     }
 
     /// Install the missing LLVM tools, visibly and stoppably.
@@ -902,12 +840,7 @@ impl Disasm {
             return;
         };
         let cancel = Cancel::new();
-        self.install = Some(Install {
-            plan: plan.clone(),
-            cancel: cancel.clone(),
-            started: Instant::now(),
-            error: None,
-        });
+        self.install = Some(Install { plan: plan.clone(), cancel: cancel.clone(), started: Instant::now(), error: None });
         // A ticker redraws the elapsed time.
         self.install_tasks.push(cx.spawn(async move |this, cx| {
             loop {
@@ -993,11 +926,7 @@ impl Disasm {
             cx.notify();
             return;
         };
-        self.hot = listing
-            .insns
-            .iter()
-            .map(|insn| module.share(module.at(insn.addr.saturating_sub(binary.image_base))))
-            .collect();
+        self.hot = listing.insns.iter().map(|insn| module.share(module.at(insn.addr.saturating_sub(binary.image_base)))).collect();
         if self.hot.iter().all(|share| *share == 0.) {
             self.hot.clear();
         }
@@ -1030,10 +959,7 @@ impl Disasm {
         };
         let editor = file.read(cx).editor().clone();
         let (backgrounds, annotations) = editor.update(cx, |editor, cx| {
-            (
-                editor.create_line_backgrounds_collection(Vec::new(), cx),
-                editor.create_line_annotations_collection(Vec::new(), cx),
-            )
+            (editor.create_line_backgrounds_collection(Vec::new(), cx), editor.create_line_annotations_collection(Vec::new(), cx))
         });
         let observe = cx.observe(&editor, |this, editor, cx| {
             let line = editor.read(cx).cursor_position().line + 1;
@@ -1124,11 +1050,7 @@ impl Disasm {
         let mut backgrounds: Vec<LineBackground> = seen
             .iter()
             .filter_map(|(line, band)| {
-                let color = if Some(*line) == focus_line {
-                    band_emphasis(*band, &t)
-                } else {
-                    band_color(*band, &t)
-                };
+                let color = if Some(*line) == focus_line { band_emphasis(*band, &t) } else { band_color(*band, &t) };
                 Some(LineBackground::new(range_of(*line)?, color))
             })
             .collect();
@@ -1149,8 +1071,7 @@ impl Disasm {
                 let (body, _) = listing.loop_body(*lp);
                 let insns: Vec<&Insn> = body.iter().map(|&ix| &listing.insns[ix]).collect();
                 for (position, &insn) in body.iter().enumerate() {
-                    if let Some((_, InsightKind::BranchKeepsScalar)) =
-                        analysis::insight(listing.arch, analysis, &insns, position, None)
+                    if let Some((_, InsightKind::BranchKeepsScalar)) = analysis::insight(listing.arch, analysis, &insns, position, None)
                         && let Some((f, line)) = listing.lines[insn]
                         && f == file
                     {
@@ -1215,10 +1136,7 @@ impl Disasm {
         }
         let analysis = self.analysis().map(|analysis| {
             let facts = &analysis.facts;
-            let mut text = format!(
-                "{} instructions, {} branches, {} loads",
-                facts.instructions, facts.branches, facts.loads
-            );
+            let mut text = format!("{} instructions, {} branches, {} loads", facts.instructions, facts.branches, facts.loads);
             if let Some(cycles) = analysis.cycles_per_iteration() {
                 text.push_str(&format!(", {cycles:.2} cycles/iteration"));
             }
@@ -1227,12 +1145,7 @@ impl Disasm {
             }
             text
         });
-        let place = self
-            .deps
-            .project
-            .read(cx)
-            .relative(path)
-            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let place = self.deps.project.read(cx).relative(path).unwrap_or_else(|| path.to_string_lossy().into_owned());
         let lang = crate::panes::language_for(path);
         let mut prompt = format!(
             "{ask}\n\n`{}` in `{place}:{}-{}`, built with `{}`:\n\n```{lang}\n{source}```\n\nIts assembly ({}):\n\n```asm\n{asm}```\n",
@@ -1251,11 +1164,7 @@ impl Disasm {
 
 fn objdump_first_line(stderr: &str, stdout: &str) -> String {
     let text = if stderr.trim().is_empty() { stdout } else { stderr };
-    text.lines()
-        .map(str::trim)
-        .rfind(|line| !line.is_empty())
-        .unwrap_or("The installer failed")
-        .to_owned()
+    text.lines().map(str::trim).rfind(|line| !line.is_empty()).unwrap_or("The installer failed").to_owned()
 }
 
 pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
@@ -1269,34 +1178,26 @@ fn pad_mnemonic(mnemonic: &str) -> String {
 
 /// The operands, with a jump's target named: a label in this function, the
 /// called function's name, else its address.
-fn display_operands(
-    insn: &Insn,
-    listing: &Listing,
-    binary: Option<&Binary>,
-    label_of: &impl Fn(u64) -> Option<String>,
-) -> String {
+fn display_operands(insn: &Insn, listing: &Listing, binary: Option<&Binary>, label_of: &impl Fn(u64) -> Option<String>) -> String {
     let Some(target) = insn.target else {
         return insn.operands.clone();
     };
-    let name = if listing.function.range().contains(&target) {
-        label_of(target).unwrap_or_else(|| format!("0x{target:x}"))
-    } else {
-        binary
-            .and_then(|binary| binary.function_at(target).map(|ix| &binary.functions[ix]))
-            .map(|function| {
-                if function.addr == target {
-                    function.name.clone()
-                } else {
-                    format!("{}+0x{:x}", function.name, target - function.addr)
-                }
-            })
-            .unwrap_or_else(|| format!("0x{target:x}"))
-    };
-    if insn.operands.is_empty() {
-        name
-    } else {
-        format!("{}, {name}", insn.operands)
-    }
+    let name =
+        if listing.function.range().contains(&target) {
+            label_of(target).unwrap_or_else(|| format!("0x{target:x}"))
+        } else {
+            binary
+                .and_then(|binary| binary.function_at(target).map(|ix| &binary.functions[ix]))
+                .map(|function| {
+                    if function.addr == target {
+                        function.name.clone()
+                    } else {
+                        format!("{}+0x{:x}", function.name, target - function.addr)
+                    }
+                })
+                .unwrap_or_else(|| format!("0x{target:x}"))
+        };
+    if insn.operands.is_empty() { name } else { format!("{}, {name}", insn.operands) }
 }
 
 /// Find the binary and function `request` names, and disassemble it.
@@ -1356,11 +1257,7 @@ fn resolve(
                 binary.path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default()
             ),
         }),
-        (None, Some(binary)) => Err(format!(
-            "{} has no function {}",
-            binary.path.display(),
-            request.function.as_deref().unwrap_or("")
-        )),
+        (None, Some(binary)) => Err(format!("{} has no function {}", binary.path.display(), request.function.as_deref().unwrap_or(""))),
         _ => Err(format!(
             "None of the build outputs is a native binary ({})",
             candidates
@@ -1393,18 +1290,12 @@ fn build_outputs(root: &Path, source: Option<&Path>, selected: Option<PathBuf>, 
     }
     if let Some(project) = dove_build::detect(root) {
         let options = project.run_options();
-        let configs: Vec<Option<String>> = if options.configs.is_empty() {
-            vec![None]
-        } else {
-            options.configs.iter().map(|config| Some(config.name.clone())).collect()
-        };
+        let configs: Vec<Option<String>> =
+            if options.configs.is_empty() { vec![None] } else { options.configs.iter().map(|config| Some(config.name.clone())).collect() };
         let mut outputs: Vec<PathBuf> = Vec::new();
         for target in &options.targets {
             for config in &configs {
-                let selection = dove_build::Selection {
-                    target: Some(target.name.clone()),
-                    config: config.clone(),
-                };
+                let selection = dove_build::Selection { target: Some(target.name.clone()), config: config.clone() };
                 if let Ok(command) = options.run_command(&project, &selection)
                     && command.program.is_absolute()
                 {
@@ -1435,11 +1326,8 @@ fn go_build(root: &Path, source: &Path, cancel: &Cancel) -> Option<PathBuf> {
     let go = dove_os::paths::find_program("go")?;
     let dir = source.parent()?;
     let relative = dir.strip_prefix(root).ok()?;
-    let package = if relative.as_os_str().is_empty() {
-        ".".to_owned()
-    } else {
-        format!("./{}", relative.to_string_lossy().replace('\\', "/"))
-    };
+    let package =
+        if relative.as_os_str().is_empty() { ".".to_owned() } else { format!("./{}", relative.to_string_lossy().replace('\\', "/")) };
     let out_dir = std::env::temp_dir().join("dove-disasm");
     std::fs::create_dir_all(&out_dir).ok()?;
     let name = format!(
@@ -1485,11 +1373,7 @@ fn compare_build(
             compared.cfg.loops.iter().position(|lp| {
                 let start = compared.cfg.blocks[lp.header].start;
                 compared.lines[start].is_some_and(|(file, number)| {
-                    number == line
-                        && compared
-                            .files
-                            .get(file as usize)
-                            .is_some_and(|other| other.file_name() == path.file_name())
+                    number == line && compared.files.get(file as usize).is_some_and(|other| other.file_name() == path.file_name())
                 })
             })
         })
@@ -1528,12 +1412,7 @@ mod tests {
 
     #[test]
     fn rows_have_labels_bands_and_arrows() {
-        let function = Function {
-            name: "sum(int const*, int)".to_owned(),
-            symbol: None,
-            addr: 0x140001000,
-            size: 0x10,
-        };
+        let function = Function { name: "sum(int const*, int)".to_owned(), symbol: None, addr: 0x140001000, size: 0x10 };
         let listing = Listing::from_objdump(function, Arch::X86_64, objdump::parse(LOOP, Arch::X86_64));
         assert_eq!(listing.insns.len(), 8);
         let main_file = listing.main_file().map(|(ix, _)| ix);
@@ -1548,11 +1427,7 @@ mod tests {
         assert_eq!(labels.len(), 2);
 
         // One band per source line, labelled with the line in the main file.
-        let row_of = |insn: usize| {
-            rows.iter()
-                .position(|row| row.kind == RowKind::Insn { insn })
-                .unwrap()
-        };
+        let row_of = |insn: usize| rows.iter().position(|row| row.kind == RowKind::Insn { insn }).unwrap();
         assert_eq!(rows[row_of(0)].line_label.as_deref(), Some(":3"));
         assert_eq!(rows[row_of(0)].band, rows[row_of(1)].band);
         assert_ne!(rows[row_of(1)].band, rows[row_of(2)].band);

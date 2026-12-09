@@ -79,9 +79,17 @@ enum Kind {
     Row(Row),
     Separator,
     Section(SharedString),
-    Header { icon: Option<(IconName, f32, Option<Role>)>, label: SharedString, detail: Option<SharedString> },
+    Header {
+        icon: Option<(IconName, f32, Option<Role>)>,
+        label: SharedString,
+        detail: Option<SharedString>,
+    },
     /// What was typed to filter the rows, and how many of all match.
-    Filter { typed: SharedString, found: usize, of: usize },
+    Filter {
+        typed: SharedString,
+        found: usize,
+        of: usize,
+    },
 }
 
 #[derive(Clone, Default)]
@@ -564,8 +572,7 @@ impl Menu {
     /// labels line up in a menu where some rows have one (12875's Peek and
     /// Git have none, and their labels start at the padding).
     fn render_row(&self, ix: usize, row: &Row, icon_column: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
-        let highlighted = self.highlighted == Some(ix)
-            || self.submenu.as_ref().is_some_and(|(open, _, _)| *open == ix);
+        let highlighted = self.highlighted == Some(ix) || self.submenu.as_ref().is_some_and(|(open, _, _)| *open == ix);
         let label_color = match (row.disabled, row.tone) {
             (true, _) => t.text_faint,
             (false, Tone::Ai) => t.purple,
@@ -605,9 +612,7 @@ impl Menu {
             .rounded(px(6.))
             .when(highlighted, |this| this.bg(t.veil(0x17)))
             .when(!disabled, |this| this.cursor_pointer())
-            .when_some(row.icon, |this, (icon, size)| {
-                this.child(Icon::new(icon).flex_none().size(px(size)).text_color(icon_color))
-            })
+            .when_some(row.icon, |this, (icon, size)| this.child(Icon::new(icon).flex_none().size(px(size)).text_color(icon_color)))
             .when_some(row.logo, |this, logo| this.child(Icon::default().path(logo).flex_none().size(px(12.)).text_color(icon_color)))
             .when(row.icon.is_none() && row.logo.is_none() && icon_column, |this| this.child(div().flex_none().w(px(14.))))
             .child(div().flex_none().text_size(px(12.5)).text_color(label_color).whitespace_nowrap().child(row.label.clone()))
@@ -624,9 +629,7 @@ impl Menu {
                 this.child(Icon::new(IconName::Check).flex_none().size(px(14.)).text_color(t.text_secondary))
             })
             .when_some(row.kbd.clone(), |this, kbd| this.child(super::keys(kbd, None, t)))
-            .when(has_submenu, |this| {
-                this.child(Icon::new(IconName::ChevronRight).flex_none().size(px(12.)).text_color(t.text_muted))
-            })
+            .when(has_submenu, |this| this.child(Icon::new(IconName::ChevronRight).flex_none().size(px(12.)).text_color(t.text_muted)))
             .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
                 if !*hovered {
                     return;
@@ -704,13 +707,7 @@ impl Render for Menu {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             // The bounds are the card's outer edge, border included.
-            .child(
-                canvas(move |bounds, _, _| bounds_cell.set(bounds), |_, _, _, _| {})
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full(),
-            )
+            .child(canvas(move |bounds, _, _| bounds_cell.set(bounds), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
             // The card is a sibling of the submenu, not its parent: a parent's
             // border is painted over its children, and 12875's submenus
             // cover the menu's edge.
@@ -727,66 +724,66 @@ impl Render for Menu {
                     .rounded(px(10.))
                     .shadow(vec![Tokens::drop_shadow(&t, 14., 36., 0xb0)])
                     .children(view.iter().enumerate().map(|(at, (origin, item))| {
-                // At its top inside the padding box.
-                let place = div().absolute().left(px(PAD)).right(px(PAD)).top(px(tops[at] - BORDER));
-                place.child(match &item.kind {
-                Kind::Row(row) => self.render_row(origin.unwrap_or(at), row, icon_column, &t, cx),
-                Kind::Filter { typed, found, of } => h_flex_row()
-                    .h(px(ROW))
-                    .px(px(9.))
-                    .gap(px(8.))
-                    .rounded(px(6.))
-                    .bg(t.veil(0x0a))
-                    .child(Icon::new(IconName::Search).flex_none().size(px(13.)).text_color(t.text_secondary))
-                    .child(div().flex_none().text_size(px(12.5)).text_color(t.text).whitespace_nowrap().child(typed.clone()))
-                    .child(div().flex_none().w(px(1.5)).h(px(15.)).bg(t.blue))
-                    .child(div().flex_1())
-                    .child(div().flex_none().text_size(px(11.)).text_color(t.text_muted).child(format!("{found} of {of}")))
-                    .into_any_element(),
-                Kind::Separator => div()
-                    .flex_none()
-                    .h(px(SEPARATOR))
-                    .px(px(6.))
-                    .flex()
-                    .items_center()
-                    .child(div().w_full().h(px(1.)).bg(t.veil(0x14)))
-                    .into_any_element(),
-                Kind::Section(label) => div()
-                    .flex_none()
-                    .h(px(SECTION))
-                    .pt(px(7.))
-                    .pb(px(3.))
-                    .px(px(9.))
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.text_muted)
-                    .whitespace_nowrap()
-                    .child(SharedString::from(label.to_uppercase()))
-                    .into_any_element(),
-                Kind::Header { icon, label, detail } => h_flex_row()
-                    .h(px(HEADER))
-                    .pt(px(6.))
-                    .pb(px(5.))
-                    .px(px(9.))
-                    .gap(px(7.))
-                    .when_some(*icon, |this, (icon, size, role)| {
-                        let color = role.map_or(t.text_secondary, |role| role.color(&t));
-                        this.child(Icon::new(icon).flex_none().size(px(size)).text_color(color))
-                    })
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .whitespace_nowrap()
-                            .child(label.clone()),
-                    )
-                    .when_some(detail.clone(), |this, detail| {
-                        this.child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(detail))
-                    })
-                    .into_any_element(),
-            })
-            })),
+                        // At its top inside the padding box.
+                        let place = div().absolute().left(px(PAD)).right(px(PAD)).top(px(tops[at] - BORDER));
+                        place.child(match &item.kind {
+                            Kind::Row(row) => self.render_row(origin.unwrap_or(at), row, icon_column, &t, cx),
+                            Kind::Filter { typed, found, of } => h_flex_row()
+                                .h(px(ROW))
+                                .px(px(9.))
+                                .gap(px(8.))
+                                .rounded(px(6.))
+                                .bg(t.veil(0x0a))
+                                .child(Icon::new(IconName::Search).flex_none().size(px(13.)).text_color(t.text_secondary))
+                                .child(div().flex_none().text_size(px(12.5)).text_color(t.text).whitespace_nowrap().child(typed.clone()))
+                                .child(div().flex_none().w(px(1.5)).h(px(15.)).bg(t.blue))
+                                .child(div().flex_1())
+                                .child(div().flex_none().text_size(px(11.)).text_color(t.text_muted).child(format!("{found} of {of}")))
+                                .into_any_element(),
+                            Kind::Separator => div()
+                                .flex_none()
+                                .h(px(SEPARATOR))
+                                .px(px(6.))
+                                .flex()
+                                .items_center()
+                                .child(div().w_full().h(px(1.)).bg(t.veil(0x14)))
+                                .into_any_element(),
+                            Kind::Section(label) => div()
+                                .flex_none()
+                                .h(px(SECTION))
+                                .pt(px(7.))
+                                .pb(px(3.))
+                                .px(px(9.))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text_muted)
+                                .whitespace_nowrap()
+                                .child(SharedString::from(label.to_uppercase()))
+                                .into_any_element(),
+                            Kind::Header { icon, label, detail } => h_flex_row()
+                                .h(px(HEADER))
+                                .pt(px(6.))
+                                .pb(px(5.))
+                                .px(px(9.))
+                                .gap(px(7.))
+                                .when_some(*icon, |this, (icon, size, role)| {
+                                    let color = role.map_or(t.text_secondary, |role| role.color(&t));
+                                    this.child(Icon::new(icon).flex_none().size(px(size)).text_color(color))
+                                })
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .whitespace_nowrap()
+                                        .child(label.clone()),
+                                )
+                                .when_some(detail.clone(), |this, detail| {
+                                    this.child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(detail))
+                                })
+                                .into_any_element(),
+                        })
+                    })),
             )
             .children(submenu)
     }
@@ -798,14 +795,7 @@ pub fn menu_overlay(menu: &Entity<Menu>, cx: &App) -> impl IntoElement {
         let menu = menu.read(cx);
         (menu.position, menu.anchor)
     };
-    deferred(
-        anchored()
-            .position(position)
-            .anchor(anchor)
-            .snap_to_window_with_margin(px(MARGIN))
-            .child(menu.clone()),
-    )
-    .with_priority(2)
+    deferred(anchored().position(position).anchor(anchor).snap_to_window_with_margin(px(MARGIN)).child(menu.clone())).with_priority(2)
 }
 
 #[cfg(test)]
@@ -834,7 +824,11 @@ mod tests {
         ];
         assert_eq!(matching(&items, "DUP"), [1, 3]);
         let view = filtered_view(&items, "dup");
-        assert_eq!(view.iter().map(|(origin, _)| *origin).collect::<Vec<_>>(), [None, Some(1), Some(3)], "the filter's line, then the rows");
+        assert_eq!(
+            view.iter().map(|(origin, _)| *origin).collect::<Vec<_>>(),
+            [None, Some(1), Some(3)],
+            "the filter's line, then the rows"
+        );
         assert_eq!(filtered_view(&items, "").len(), items.len());
         assert!(matching(&items, "zz").is_empty());
     }

@@ -56,7 +56,8 @@ pub fn describe(id: AdapterId) -> String {
     };
     match id {
         AdapterId::LldbDap => {
-            "lldb-dap comes with LLVM: install LLVM (https://github.com/llvm/llvm-project/releases) and put its bin folder on PATH".to_owned()
+            "lldb-dap comes with LLVM: install LLVM (https://github.com/llvm/llvm-project/releases) and put its bin folder on PATH"
+                .to_owned()
         }
         AdapterId::Delve => format!("go install {DELVE_PACKAGE}"),
         AdapterId::Debugpy => format!("python -m pip install --upgrade --target {} debugpy", into(id)),
@@ -81,13 +82,8 @@ pub fn install(id: AdapterId, on_progress: &mut dyn FnMut(Progress), cancel: &At
     match id {
         AdapterId::LldbDap => bail!("{}", describe(id)),
         AdapterId::Delve => {
-            let go = env
-                .which("go")
-                .ok_or_else(|| anyhow!("Delve is installed with Go: install Go (https://go.dev/dl) and try again"))?;
-            on_progress(Progress {
-                message: format!("go install {DELVE_PACKAGE}"),
-                fraction: None,
-            });
+            let go = env.which("go").ok_or_else(|| anyhow!("Delve is installed with Go: install Go (https://go.dev/dl) and try again"))?;
+            on_progress(Progress { message: format!("go install {DELVE_PACKAGE}"), fraction: None });
             let mut command = Command::new(go);
             command.args(["install", DELVE_PACKAGE]);
             run(command, on_progress, cancel)?;
@@ -96,10 +92,7 @@ pub fn install(id: AdapterId, on_progress: &mut dyn FnMut(Progress), cancel: &At
             let python = adapter::find_python(&env)
                 .ok_or_else(|| anyhow!("debugpy needs Python 3: install it (https://www.python.org/downloads) and try again"))?;
             install_into(&adapters, id, cancel, |staging| {
-                on_progress(Progress {
-                    message: "pip install debugpy".to_owned(),
-                    fraction: None,
-                });
+                on_progress(Progress { message: "pip install debugpy".to_owned(), fraction: None });
                 let mut command = Command::new(&python);
                 command
                     .args(["-m", "pip", "install", "--upgrade", "--disable-pip-version-check", "--no-input", "--target"])
@@ -204,10 +197,7 @@ fn pick_asset(id: AdapterId, release: &Value, os: &str, arch: &str) -> Result<As
 }
 
 fn install_release(adapters: &Path, id: AdapterId, on_progress: &mut dyn FnMut(Progress), cancel: &AtomicBool) -> Result<()> {
-    on_progress(Progress {
-        message: format!("Looking up the latest {} release", id.label()),
-        fraction: None,
-    });
+    on_progress(Progress { message: format!("Looking up the latest {} release", id.label()), fraction: None });
     let url = format!("https://api.github.com/repos/{}/releases/latest", repo(id));
     let text = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
@@ -231,10 +221,7 @@ fn install_release(adapters: &Path, id: AdapterId, on_progress: &mut dyn FnMut(P
     let archive = adapters.join(format!("{}.download", id.dir_name()));
     let result = install_into(adapters, id, cancel, |staging| {
         download(&asset, &archive, on_progress, cancel)?;
-        on_progress(Progress {
-            message: format!("Unpacking {}", asset.name),
-            fraction: None,
-        });
+        on_progress(Progress { message: format!("Unpacking {}", asset.name), fraction: None });
         let file = File::open(&archive).with_context(|| format!("opening {}", archive.display()))?;
         if asset.name.ends_with(".tar.gz") || asset.name.ends_with(".tgz") {
             untar(flate2::read::GzDecoder::new(file), staging, cancel)
@@ -283,11 +270,7 @@ fn download(asset: &Asset, dest: &Path, on_progress: &mut dyn FnMut(Progress), c
         .timeout_per_read(Some(Duration::from_secs(30)))
         .build()
         .new_agent();
-    let mut response = agent
-        .get(&asset.url)
-        .header("User-Agent", "dove")
-        .call()
-        .with_context(|| format!("requesting {}", asset.url))?;
+    let mut response = agent.get(&asset.url).header("User-Agent", "dove").call().with_context(|| format!("requesting {}", asset.url))?;
     let total = response.body().content_length().or(asset.size).filter(|&total| total > 0);
     let mut reader = response.body_mut().as_reader();
     let mut file = File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
@@ -321,10 +304,7 @@ fn download_progress(name: &str, done: u64, total: Option<u64>) -> Progress {
             message: format!("Downloading {name} ({:.1} of {:.1} MB)", mb(done), mb(total)),
             fraction: Some((done as f64 / total as f64).min(1.0) as f32),
         },
-        None => Progress {
-            message: format!("Downloading {name} ({:.1} MB)", mb(done)),
-            fraction: None,
-        },
+        None => Progress { message: format!("Downloading {name} ({:.1} MB)", mb(done)), fraction: None },
     }
 }
 
@@ -363,10 +343,7 @@ fn run(mut command: Command, on_progress: &mut dyn FnMut(Progress), cancel: &Ato
                     last.remove(0);
                 }
                 last.push(line.clone());
-                on_progress(Progress {
-                    message: line,
-                    fraction: None,
-                });
+                on_progress(Progress { message: line, fraction: None });
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -517,10 +494,7 @@ mod tests {
             assert_eq!(asset.name, name);
             assert!(asset.url.ends_with(name));
         }
-        assert_eq!(
-            pick(AdapterId::CodeLldb, CODELLDB, "windows", "x86_64").unwrap().size,
-            Some(46000000)
-        );
+        assert_eq!(pick(AdapterId::CodeLldb, CODELLDB, "windows", "x86_64").unwrap().size, Some(46000000));
 
         for (os, arch, name) in [
             ("windows", "x86_64", "netcoredbg-win64.zip"),
@@ -592,11 +566,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
 
         let vsix = dir.path().join("codelldb.vsix");
-        fs::write(
-            &vsix,
-            zip_bytes(&[("extension.vsixmanifest", b"<x/>"), ("extension/adapter/codelldb.exe", b"MZ")]),
-        )
-        .unwrap();
+        fs::write(&vsix, zip_bytes(&[("extension.vsixmanifest", b"<x/>"), ("extension/adapter/codelldb.exe", b"MZ")])).unwrap();
         let out = dir.path().join("zip");
         unzip(File::open(&vsix).unwrap(), &out, &cancel).unwrap();
         assert_eq!(fs::read(out.join("extension").join("adapter").join("codelldb.exe")).unwrap(), b"MZ");
@@ -659,11 +629,8 @@ mod tests {
     #[test]
     fn cancelling_kills_the_tool() {
         let cancel = AtomicBool::new(false);
-        let mut command = dove_os::spawn::shell_line(if cfg!(windows) {
-            "echo started && ping -n 30 127.0.0.1"
-        } else {
-            "echo started; sleep 30"
-        });
+        let mut command =
+            dove_os::spawn::shell_line(if cfg!(windows) { "echo started && ping -n 30 127.0.0.1" } else { "echo started; sleep 30" });
         command.current_dir(std::env::temp_dir());
         let started = Instant::now();
         let mut lines = Vec::new();

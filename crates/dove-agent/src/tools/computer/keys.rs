@@ -3,7 +3,7 @@
 //! ([`dove_os::desktop::Key`]).
 
 pub use dove_os::desktop::Key;
-use dove_os::desktop::{COMMAND_KEY, VK_CONTROL, VK_META, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB};
+use dove_os::desktop::{COMMAND_KEY, VK_CONTROL, VK_MENU, VK_META, VK_RETURN, VK_SHIFT, VK_TAB};
 
 /// Modifiers held, then the key pressed `repeat` times.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,7 +62,7 @@ fn named(name: &str) -> Option<u16> {
                 return Some(0x70 + n - 1);
             }
             return None;
-        },
+        }
     })
 }
 
@@ -92,7 +92,7 @@ pub fn parse(spec: &str) -> Result<Vec<Chord>, String> {
                     return Err(format!("Repeat a key 1 to {MAX_REPEAT} times (`{word}`)."));
                 }
                 (head, repeat)
-            },
+            }
             _ => (word, 1),
         };
         let lower = word.to_lowercase();

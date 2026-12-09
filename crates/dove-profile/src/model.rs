@@ -161,31 +161,17 @@ pub struct Builder {
 
 impl Builder {
     pub fn new(name: impl Into<String>, source: Source, kind: &'static str) -> Self {
-        Self {
-            profile: Profile {
-                name: name.into(),
-                source: Some(source),
-                kind,
-                ..Profile::default()
-            },
-            ..Self::default()
-        }
+        Self { profile: Profile { name: name.into(), source: Some(source), kind, ..Profile::default() }, ..Self::default() }
     }
 
     /// The module with this name (and path), added the first time.
     pub fn module(&mut self, name: &str, path: Option<PathBuf>, debug_path: Option<PathBuf>) -> u32 {
-        let key = path
-            .as_ref()
-            .map_or_else(|| name.to_owned(), |path| path.to_string_lossy().into_owned());
+        let key = path.as_ref().map_or_else(|| name.to_owned(), |path| path.to_string_lossy().into_owned());
         if let Some(&index) = self.modules.get(&key) {
             return index;
         }
         let index = self.profile.modules.len() as u32;
-        self.profile.modules.push(Module {
-            name: name.to_owned(),
-            path,
-            debug_path,
-        });
+        self.profile.modules.push(Module { name: name.to_owned(), path, debug_path });
         self.modules.insert(key, index);
         index
     }
@@ -203,12 +189,7 @@ impl Builder {
             return index;
         }
         let index = self.profile.funcs.len() as u32;
-        self.profile.funcs.push(Func {
-            name: key.0.clone(),
-            file: key.1.clone(),
-            line,
-            module,
-        });
+        self.profile.funcs.push(Func { name: key.0.clone(), file: key.1.clone(), line, module });
         self.funcs.insert(key, index);
         index
     }
@@ -250,12 +231,7 @@ impl Builder {
     }
 
     pub fn sample(&mut self, stack: u32, time: f64, weight: f64, thread: u32) {
-        self.profile.samples.push(Sample {
-            stack,
-            time,
-            weight,
-            thread,
-        });
+        self.profile.samples.push(Sample { stack, time, weight, thread });
     }
 
     pub fn finish(mut self) -> Profile {
@@ -263,9 +239,10 @@ impl Builder {
         if profile.duration <= 0. {
             profile.duration = match profile.has_times() {
                 true => {
-                    let (first, last) = profile.samples.iter().fold((f64::MAX, f64::MIN), |(lo, hi), sample| {
-                        (lo.min(sample.time), hi.max(sample.time + sample.weight))
-                    });
+                    let (first, last) = profile
+                        .samples
+                        .iter()
+                        .fold((f64::MAX, f64::MIN), |(lo, hi), sample| (lo.min(sample.time), hi.max(sample.time + sample.weight)));
                     (last - first).max(0.)
                 }
                 false => profile.total_weight(),

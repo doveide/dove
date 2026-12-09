@@ -24,7 +24,7 @@ fn main() {
         Err(e) => {
             eprintln!("{e}");
             std::process::exit(1);
-        },
+        }
     };
     println!("Listening. Speak, then press Enter to finish.");
     {
@@ -42,23 +42,23 @@ fn main() {
             VoiceEvent::Level(l) => {
                 level = l;
                 status(level, &partial);
-            },
+            }
             VoiceEvent::Partial(text) => {
                 partial = text;
                 status(level, &partial);
-            },
+            }
             VoiceEvent::Downloading { done, total } => {
                 print!("\r\x1b[2KDownloading the speech model: {:.1} of {:.1} MB", done as f64 / 1e6, total as f64 / 1e6);
                 let _ = std::io::stdout().flush();
-            },
+            }
             VoiceEvent::Final(text) => {
                 println!("\r\x1b[2KFinal: {text}");
                 return;
-            },
+            }
             VoiceEvent::Error(message) => {
                 eprintln!("\r\x1b[2K{message}");
                 std::process::exit(1);
-            },
+            }
         }
     }
 }

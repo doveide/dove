@@ -57,11 +57,8 @@ fn list_models(url: &str, key: &str) -> anyhow::Result<Option<usize>> {
 }
 
 fn models_body(url: &str, key: &str) -> anyhow::Result<Json> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_global(Some(std::time::Duration::from_secs(15)))
-        .build()
-        .into();
+    let agent: ureq::Agent =
+        ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(std::time::Duration::from_secs(15))).build().into();
     let mut call = agent.get(url).header("Accept", "application/json");
     if !key.is_empty() {
         for (name, value) in api_key::key_headers(url, key) {

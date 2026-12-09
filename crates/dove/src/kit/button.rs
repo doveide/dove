@@ -12,7 +12,10 @@
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, tooltip::{ManagedTooltipExt as _, Tooltip}};
+use gpui_kit::component::{
+    Icon,
+    tooltip::{ManagedTooltipExt as _, Tooltip},
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -159,11 +162,7 @@ impl RenderOnce for Btn {
             Kind::Soft => (t.veil(0x12), t.veil(0x1a), t.text, FontWeight::MEDIUM),
         };
         // A small outline button reads secondary ("Undo" beside "Keep").
-        let text = if self.kind == Kind::Outline && self.size == Size::Small && self.kbd.is_none() {
-            t.text_secondary
-        } else {
-            text
-        };
+        let text = if self.kind == Kind::Outline && self.size == Size::Small && self.kbd.is_none() { t.text_secondary } else { text };
         let stroke = match (self.kind, self.size) {
             (Kind::Outline, Size::Small) => Some(t.veil(0x1f)),
             (Kind::Outline, _) => Some(t.veil(0x24)),
@@ -200,21 +199,15 @@ impl RenderOnce for Btn {
             .when(!disabled, |this| this.control(accesskit::Role::Button, name, &t))
             .when_some(keys, |this, keys| this.aria_keyshortcuts(keys))
             .when(!disabled, |this| {
-                this.cursor_pointer()
-                    .hover(move |this| this.bg(hover_bg))
-                    .when_some(on_click, |this, on_click| {
-                        this.on_click(move |event, window, cx| {
-                            cx.stop_propagation();
-                            on_click(event, window, cx)
-                        })
+                this.cursor_pointer().hover(move |this| this.bg(hover_bg)).when_some(on_click, |this, on_click| {
+                    this.on_click(move |event, window, cx| {
+                        cx.stop_propagation();
+                        on_click(event, window, cx)
                     })
+                })
             })
-            .when_some(tooltip, |this, tooltip| {
-                this.managed_tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-            })
-            .when_some(self.icon, |this, icon| {
-                this.child(Icon::new(icon).size(px(icon_size)).text_color(icon_color))
-            })
+            .when_some(tooltip, |this, tooltip| this.managed_tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx)))
+            .when_some(self.icon, |this, icon| this.child(Icon::new(icon).size(px(icon_size)).text_color(icon_color)))
             .child(self.label)
             .when_some(self.kbd, |this, kbd| {
                 this.child(

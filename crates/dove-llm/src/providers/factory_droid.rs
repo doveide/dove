@@ -34,16 +34,16 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    Ending, Provider, Turn, anthropic::AnthropicProvider, gemini, openai_chat::ChatProvider,
-    openai_responses::ResponsesProvider, sha256_hex, uuid_v4,
+    Ending, Provider, Turn, anthropic::AnthropicProvider, gemini, openai_chat::ChatProvider, openai_responses::ResponsesProvider,
+    sha256_hex, uuid_v4,
 };
 use crate::{
     auth::hooks::factory_droid::{CLIENT_VERSION, client_headers},
     catalog::bundled::parse_effort,
     http,
     types::{
-        Api, AuthKind, Compat, Context, Effort, Message, Model, Pricing, ResolvedAuth, StreamEvent, StreamOptions,
-        ThinkingMode, ThinkingSpec,
+        Api, AuthKind, Compat, Context, Effort, Message, Model, Pricing, ResolvedAuth, StreamEvent, StreamOptions, ThinkingMode,
+        ThinkingSpec,
     },
 };
 
@@ -187,8 +187,11 @@ pub fn catalog_models() -> Vec<Model> {
                 context_window: entry.context_window.unwrap_or(200_000),
                 max_tokens: entry.max_tokens.unwrap_or(32_000),
                 images: entry.images,
-                thinking: (entry.reasoning && !efforts.is_empty())
-                    .then_some(ThinkingSpec { mode: ThinkingMode::Effort, efforts, budgets: None }),
+                thinking: (entry.reasoning && !efforts.is_empty()).then_some(ThinkingSpec {
+                    mode: ThinkingMode::Effort,
+                    efforts,
+                    budgets: None,
+                }),
                 pricing: Pricing::default(),
                 compat: Compat::default(),
                 headers: Vec::new(),
@@ -227,8 +230,18 @@ fn any(id: &str, patterns: &[&str]) -> bool {
 /// The models whose routes default to no reasoning field unless the
 /// upstream takes one.
 const OPEN_WEIGHT: &[&str] = &[
-    "glm-*", "kimi-*", "deepseek-*", "nemotron-*", "muse-spark-open", "muse-spark-1.2", "beam-1.0", "inkling",
-    "mistral-medium-3.5", "mistral-large-4", "qwen3.8-max", "minimax-m3",
+    "glm-*",
+    "kimi-*",
+    "deepseek-*",
+    "nemotron-*",
+    "muse-spark-open",
+    "muse-spark-1.2",
+    "beam-1.0",
+    "inkling",
+    "mistral-medium-3.5",
+    "mistral-large-4",
+    "qwen3.8-max",
+    "minimax-m3",
 ];
 
 pub(crate) fn completions_reasoning(id: &str, upstream: &str) -> CompletionsReasoning {
@@ -298,13 +311,7 @@ fn origin(url: &str) -> &str {
 /// thinking is off.
 fn clamp_effort(requested: Option<Effort>, efforts: &[Effort]) -> Option<Effort> {
     let requested = requested?;
-    efforts
-        .iter()
-        .copied()
-        .filter(|effort| *effort <= requested)
-        .max()
-        .or_else(|| efforts.iter().copied().min())
-        .or(Some(requested))
+    efforts.iter().copied().filter(|effort| *effort <= requested).max().or_else(|| efforts.iter().copied().min()).or(Some(requested))
 }
 
 /// One request bound to the account and route serving it.
@@ -329,9 +336,7 @@ fn bind(model: &Model, ctx: &Context, opts: &StreamOptions, auth: &ResolvedAuth)
     let entry = entry(&model.id);
     let wire = entry.map_or(Wire::Completions, Entry::wire);
     let upstream = match entry {
-        Some(entry) => entry
-            .upstream(region)
-            .ok_or_else(|| "Factory Droid model is unavailable in this account region.".to_owned())?,
+        Some(entry) => entry.upstream(region).ok_or_else(|| "Factory Droid model is unavailable in this account region.".to_owned())?,
         None => "fireworks",
     };
     // Custom gateways keep their URL; Factory's own hosts follow residency.
@@ -397,7 +402,8 @@ fn bind(model: &Model, ctx: &Context, opts: &StreamOptions, auth: &ResolvedAuth)
     }
     context.system.insert(0, DROID_IDENTITY.to_owned());
     // The bearer only: identity headers are this wire's.
-    let auth = ResolvedAuth { kind: AuthKind::ApiKey, token: auth.token.clone(), credential_id: auth.credential_id, ..ResolvedAuth::default() };
+    let auth =
+        ResolvedAuth { kind: AuthKind::ApiKey, token: auth.token.clone(), credential_id: auth.credential_id, ..ResolvedAuth::default() };
     Ok(Attempt { entry, wire, upstream: upstream.to_owned(), host, headers, auth, context, opts: opts.clone(), max_tokens })
 }
 
@@ -411,7 +417,8 @@ impl Attempt {
         inner.headers = self.headers.clone();
         // Native declares every tool non-strict; Anthropic routes reject strict schemas.
         inner.compat.strict_tools = false;
-        let efforts = self.entry.map(Entry::efforts).unwrap_or_else(|| model.thinking.as_ref().map(|spec| spec.efforts.clone()).unwrap_or_default());
+        let efforts =
+            self.entry.map(Entry::efforts).unwrap_or_else(|| model.thinking.as_ref().map(|spec| spec.efforts.clone()).unwrap_or_default());
         inner.thinking = match api {
             Api::AnthropicMessages => anthropic_thinking(&model.id, efforts),
             Api::OpenAiChat => match completions_reasoning(&model.id, &self.upstream) {

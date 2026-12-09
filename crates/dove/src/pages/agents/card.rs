@@ -3,12 +3,15 @@
 //! full its context is; a done task's smaller card with what it came to.
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, Sizable as _, input::{Input, Textarea}};
+use gpui_kit::component::{
+    Icon, Sizable as _,
+    input::{Input, Textarea},
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{
-    AgentsPage, ALLOWED_FOR, Pending, Phase, Popup,
+    ALLOWED_FOR, AgentsPage, Pending, Phase, Popup,
     board::{self, Day},
     history::Past,
 };
@@ -102,9 +105,13 @@ impl AgentsPage {
         let banner = match (mark, card.phase) {
             (Mark::Allowed, _) => Some((IconName::Check, t.green, "Allowed · moved from Needs you")),
             // "Pause all agents" (or one paused by name) from its ⋯ menu.
-            _ if !crate::tasks::paused(&session, cx).is_empty() => Some((IconName::Pause, t.text_muted, "Paused by you · Resume agents in ⋯")),
+            _ if !crate::tasks::paused(&session, cx).is_empty() => {
+                Some((IconName::Pause, t.text_muted, "Paused by you · Resume agents in ⋯"))
+            }
             // Held before it began (the budget), it isn't planning yet.
-            (_, Phase::Planning) if working && card.stall.is_none() => Some((IconName::Sparkles, t.purple, "Planning · splitting it into steps")),
+            (_, Phase::Planning) if working && card.stall.is_none() => {
+                Some((IconName::Sparkles, t.purple, "Planning · splitting it into steps"))
+            }
             _ => None,
         };
         let section = self.render_section(card, &t, cx);
@@ -133,11 +140,13 @@ impl AgentsPage {
             .aria_selected(matches!(mark, Mark::Selected | Mark::Open))
             .map(|this| match mark {
                 Mark::Open => this.bg(with_alpha(t.blue, 0x12)).border(px(1.5)).border_color(t.blue),
-                Mark::Selected => this
-                    .bg(t.raised_bg)
-                    .border(px(1.5))
-                    .border_color(t.blue)
-                    .shadow(vec![BoxShadow { color: with_alpha(t.blue, 0x55), offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(3.), inset: false }]),
+                Mark::Selected => this.bg(t.raised_bg).border(px(1.5)).border_color(t.blue).shadow(vec![BoxShadow {
+                    color: with_alpha(t.blue, 0x55),
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(3.),
+                    inset: false,
+                }]),
                 Mark::Allowed => this.bg(t.raised_bg).border(px(1.5)).border_color(with_alpha(t.green, 0x99)),
                 Mark::Hovered => this.bg(t.raised_bg.blend(t.veil(0x08))).border_1().border_color(t.veil(0x24)),
                 Mark::None => this.bg(t.raised_bg).border_1().border_color(t.veil(0x12)),
@@ -237,7 +246,8 @@ impl AgentsPage {
                 body = body.children(flow_line);
             }
             _ => {
-                body = body.children(card.agents.iter().enumerate().map(|(row, (agent, lit))| self.render_agent(card, row, agent, *lit, &t, cx)));
+                body = body
+                    .children(card.agents.iter().enumerate().map(|(row, (agent, lit))| self.render_agent(card, row, agent, *lit, &t, cx)));
             }
         }
         // Servers its agents left running, for the user to open: they run
@@ -261,11 +271,9 @@ impl AgentsPage {
     fn render_top(&self, card: &Card, hovered: bool, t: &Tokens, cx: &mut Context<Self>) -> Div {
         let session = card.task.session.clone();
         let title = match self.renaming.as_ref().filter(|(id, ..)| *id == card.id) {
-            Some((_, input, _)) => div()
-                .flex_1()
-                .min_w_0()
-                .child(Input::new(input).appearance(false).px_0().py_0().text_size(px(13.)))
-                .into_any_element(),
+            Some((_, input, _)) => {
+                div().flex_1().min_w_0().child(Input::new(input).appearance(false).px_0().py_0().text_size(px(13.))).into_any_element()
+            }
             // One line: hovering swaps the age for wider buttons, and a title
             // that wrapped then would move the whole card (and a menu open
             // on it) under the mouse.
@@ -308,13 +316,16 @@ impl AgentsPage {
                             this.open_in_code(session.clone(), window, cx)
                         })),
                 )
-                .child(more_button(card.id, matches!(self.popup, Some(Popup::CardMenu { ref session, .. }) if session.entity_id() == card.id), t, cx.listener(
-                    move |this, event: &ClickEvent, _, cx| {
+                .child(more_button(
+                    card.id,
+                    matches!(self.popup, Some(Popup::CardMenu { ref session, .. }) if session.entity_id() == card.id),
+                    t,
+                    cx.listener(move |this, event: &ClickEvent, _, cx| {
                         cx.stop_propagation();
                         this.popup = Some(Popup::CardMenu { session: more.clone(), anchor: event.position() });
                         cx.notify();
-                    },
-                )))
+                    }),
+                ))
                 .into_any_element()
         } else {
             age(crate::tasks::age(card.started.elapsed().unwrap_or_default(), false), t.text_muted).into_any_element()
@@ -354,7 +365,12 @@ impl AgentsPage {
                         // Its steps come from its own transcript: load it.
                         session.watch_worker(&name, cx);
                     });
-                    this.popup = Some(Popup::Agent { session: session.clone(), agent: name.clone(), row, anchor: point(anchor.x, anchor.y + px(14.)) });
+                    this.popup = Some(Popup::Agent {
+                        session: session.clone(),
+                        agent: name.clone(),
+                        row,
+                        anchor: point(anchor.x, anchor.y + px(14.)),
+                    });
                     cx.notify();
                 } else if matches!(this.popup, Some(Popup::Agent { .. })) {
                     // Close unless the pointer went on into the popover.
@@ -371,18 +387,35 @@ impl AgentsPage {
                 }
             }))
             .child(role_icon(agent.role, size, t))
-            .child(div().flex_none().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(SharedString::from(agent.name.clone())))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text)
+                    .child(SharedString::from(agent.name.clone())),
+            )
             .map(|this| {
                 // An agent idle while the task compacts waits for it; a
                 // working task's agents wait on a provider it retries.
                 let (activity, color) = match (&card.compacting, &card.stall) {
                     (Some(_), _) if !lit => (SharedString::from("paused while compacting"), t.text_muted),
-                    (_, Some((stall, _))) if card.task.column == Column::Working => (SharedString::from(format!("paused · {}", stall.reason())), t.text_muted),
+                    (_, Some((stall, _))) if card.task.column == Column::Working => {
+                        (SharedString::from(format!("paused · {}", stall.reason())), t.text_muted)
+                    }
                     _ => (agent.activity.clone(), if lit { t.text_secondary } else { t.text_muted }),
                 };
                 // One line, cut short: a worker's whole brief would lay out
                 // a word wide and stretch the card down the window.
-                this.child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(color).child(board::summary(&activity, SUMMARY_CHARS)))
+                this.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(color)
+                        .child(board::summary(&activity, SUMMARY_CHARS)),
+                )
             })
             .into_any_element()
     }
@@ -399,18 +432,14 @@ impl AgentsPage {
             return Some(
                 section(8., 9.)
                     .child(
-                        div()
-                            .flex()
-                            .gap(px(6.))
-                            .child(Icon::new(IconName::X).size(px(16.)).text_color(t.text_secondary))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_size(px(12.))
-                                    .line_height(px(17.))
-                                    .text_color(t.text_secondary)
-                                    .child(format!("Denied. Tell {} why, or what to do instead", denied.who)),
-                            ),
+                        div().flex().gap(px(6.)).child(Icon::new(IconName::X).size(px(16.)).text_color(t.text_secondary)).child(
+                            div()
+                                .flex_1()
+                                .text_size(px(12.))
+                                .line_height(px(17.))
+                                .text_color(t.text_secondary)
+                                .child(format!("Denied. Tell {} why, or what to do instead", denied.who)),
+                        ),
                     )
                     .child(
                         div()
@@ -426,7 +455,11 @@ impl AgentsPage {
                             // The input's own 4px padding and 10px caret margin sit
                             // outside the text column: reach past both so the text
                             // starts 9px in and wraps where 42906's does.
-                            .child(div().ml(px(-4.)).mr(px(-14.)).child(Textarea::new(&denied.input).appearance(false).xsmall().text_size(px(12.5)).line_height(px(18.)))),
+                            .child(
+                                div().ml(px(-4.)).mr(px(-14.)).child(
+                                    Textarea::new(&denied.input).appearance(false).xsmall().text_size(px(12.5)).line_height(px(18.)),
+                                ),
+                            ),
                     )
                     .child(
                         div()
@@ -435,8 +468,15 @@ impl AgentsPage {
                             .gap(px(6.))
                             .child(div().text_size(px(11.5)).text_color(t.text_faint).child("Optional"))
                             .child(div().flex_1())
-                            .child(Btn::new("skip", "Skip").on_click(cx.listener(move |this, _, window, cx| this.skip_reason(&skip, window, cx))))
-                            .child(Btn::new("send", "Send").primary().on_click(cx.listener(move |this, _, window, cx| this.send_reason(&send, window, cx)))),
+                            .child(
+                                Btn::new("skip", "Skip")
+                                    .on_click(cx.listener(move |this, _, window, cx| this.skip_reason(&skip, window, cx))),
+                            )
+                            .child(
+                                Btn::new("send", "Send")
+                                    .primary()
+                                    .on_click(cx.listener(move |this, _, window, cx| this.send_reason(&send, window, cx))),
+                            ),
                     )
                     .into_any_element(),
             );
@@ -444,9 +484,16 @@ impl AgentsPage {
         if let Some(pending) = &card.pending {
             // A call asking permission: the card every request has (149755),
             // at the card's width; clicks on it stay off the task's card.
-            let approval = session.read(cx).approvals().find(|approval| approval.id == pending.id && crate::approvals::has_card(approval)).cloned();
-            if let Some(request) = approval.and_then(|approval| crate::approvals::card(&session, &approval, crate::approvals::At::Board, cx)) {
-                return Some(section(7., 9.).child(div().id("request-card").w_full().on_click(|_, _, cx| cx.stop_propagation()).child(request)).into_any_element());
+            let approval =
+                session.read(cx).approvals().find(|approval| approval.id == pending.id && crate::approvals::has_card(approval)).cloned();
+            if let Some(request) =
+                approval.and_then(|approval| crate::approvals::card(&session, &approval, crate::approvals::At::Board, cx))
+            {
+                return Some(
+                    section(7., 9.)
+                        .child(div().id("request-card").w_full().on_click(|_, _, cx| cx.stop_propagation()).child(request))
+                        .into_any_element(),
+                );
             }
             let request = pending.id.clone();
             let who = pending.who.clone();
@@ -477,14 +524,17 @@ impl AgentsPage {
             if pending.deny.is_some() && pending.choices.is_empty() {
                 let session = session.clone();
                 let request = request.clone();
-                actions = actions.child(Btn::new("deny", "Deny").on_click(cx.listener(move |this, _, window, cx| {
-                    this.deny(&session, &request, who.clone(), window, cx)
-                })));
+                actions = actions.child(
+                    Btn::new("deny", "Deny")
+                        .on_click(cx.listener(move |this, _, window, cx| this.deny(&session, &request, who.clone(), window, cx))),
+                );
             }
             if pending.allow.is_some() {
                 let session = session.clone();
                 let request = request.clone();
-                actions = actions.child(Btn::new("allow", "Allow").primary().on_click(cx.listener(move |this, _, _, cx| this.allow(&session, &request, cx))));
+                actions = actions.child(
+                    Btn::new("allow", "Allow").primary().on_click(cx.listener(move |this, _, _, cx| this.allow(&session, &request, cx))),
+                );
             }
             return Some(
                 section(7., 9.)
@@ -494,7 +544,15 @@ impl AgentsPage {
                             .w_full()
                             .gap(px(6.))
                             .child(div().flex_none().mt(px(5.5)).size(px(6.)).rounded_full().bg(t.yellow))
-                            .child(div().flex_1().min_w_0().text_size(px(12.)).line_height(px(17.)).text_color(t.text).child(pending.ask.line.clone())),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.))
+                                    .line_height(px(17.))
+                                    .text_color(t.text)
+                                    .child(pending.ask.line.clone()),
+                            ),
                     )
                     .when_some(pending.ask.command.clone(), |this, command| this.child(command_box(command, t.text, 11.5, t)))
                     .child(actions)
@@ -545,8 +603,13 @@ impl AgentsPage {
                             .items_center()
                             .gap(px(6.))
                             .child(div().flex_1())
-                            .child(Btn::new("take-over", "Take over").on_click(cx.listener(move |this, _, window, cx| this.open_in_code(take_over.clone(), window, cx))))
-                            .child(Btn::new("retry", "Retry").primary().on_click(cx.listener(move |this, _, _, cx| this.retry(&retry, cx)))),
+                            .child(
+                                Btn::new("take-over", "Take over")
+                                    .on_click(cx.listener(move |this, _, window, cx| this.open_in_code(take_over.clone(), window, cx))),
+                            )
+                            .child(
+                                Btn::new("retry", "Retry").primary().on_click(cx.listener(move |this, _, _, cx| this.retry(&retry, cx))),
+                            ),
                     )
                     .into_any_element(),
             );
@@ -565,12 +628,9 @@ impl AgentsPage {
                             .child(div().flex_1().min_w_0().text_size(px(12.)).line_height(px(17.)).text_color(t.text).child(cut.line())),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(div().flex_1())
-                            .child(Btn::new("resume", "Resume").primary().on_click(cx.listener(move |this, _, _, cx| this.retry(&resume, cx)))),
+                        div().flex().items_center().gap(px(6.)).child(div().flex_1()).child(
+                            Btn::new("resume", "Resume").primary().on_click(cx.listener(move |this, _, _, cx| this.retry(&resume, cx))),
+                        ),
                     )
                     .into_any_element(),
             );
@@ -600,9 +660,16 @@ impl AgentsPage {
                             .gap(px(6.))
                             .child(div().flex_1())
                             .when(files > 0, |this| {
-                                this.child(Btn::new("stopped-review", "Review").on_click(cx.listener(move |this, _, window, cx| this.review(review.clone(), window, cx))))
+                                this.child(
+                                    Btn::new("stopped-review", "Review")
+                                        .on_click(cx.listener(move |this, _, window, cx| this.review(review.clone(), window, cx))),
+                                )
                             })
-                            .child(Btn::new("stopped-resume", "Resume").primary().on_click(cx.listener(move |this, _, _, cx| this.resume_stopped(&resume, cx)))),
+                            .child(
+                                Btn::new("stopped-resume", "Resume")
+                                    .primary()
+                                    .on_click(cx.listener(move |this, _, _, cx| this.resume_stopped(&resume, cx))),
+                            ),
                     )
                     .into_any_element(),
             );
@@ -648,10 +715,12 @@ impl AgentsPage {
                     .child(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.yellow))
                     .child(div().text_size(px(12.)).text_color(t.yellow).child("Context almost full"))
                     .child(div().flex_1())
-                    .child(Btn::new("compact", "Compact").when(open, Btn::soft).on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                        this.popup = Some(Popup::Compact { session: session.clone(), anchor: event.position() });
-                        cx.notify();
-                    })))
+                    .child(Btn::new("compact", "Compact").when(open, Btn::soft).on_click(cx.listener(
+                        move |this, event: &ClickEvent, _, cx| {
+                            this.popup = Some(Popup::Compact { session: session.clone(), anchor: event.position() });
+                            cx.notify();
+                        },
+                    )))
                     .into_any_element(),
             );
         }
@@ -665,7 +734,8 @@ impl AgentsPage {
         let task = &card.task;
         let session = task.session.clone();
         let branch = crate::tasks::branch::unmerged(&session, cx);
-        let (files, added, removed) = branch.as_ref().map_or((task.files, task.added, task.removed), |branch| (branch.files, branch.added, branch.removed));
+        let (files, added, removed) =
+            branch.as_ref().map_or((task.files, task.added, task.removed), |branch| (branch.files, branch.added, branch.removed));
         let merge = session.clone();
         // Untracked files of the project too many or too large to copy in
         // when it started: say so where Merge is offered.
@@ -703,7 +773,10 @@ impl AgentsPage {
                             .ml_auto()
                             .items_center()
                             .gap(px(8.))
-                            .child(Btn::new("review", "Review").on_click(cx.listener(move |this, _, window, cx| this.review(session.clone(), window, cx))))
+                            .child(
+                                Btn::new("review", "Review")
+                                    .on_click(cx.listener(move |this, _, window, cx| this.review(session.clone(), window, cx))),
+                            )
                             .when_some(branch, |this, branch| {
                                 this.child(
                                     Btn::new("merge", format!("Merge into {}", branch.base))
@@ -713,7 +786,9 @@ impl AgentsPage {
                             }),
                     ),
             )
-            .when_some(left_out, |this, left_out| this.child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(left_out.to_string())))
+            .when_some(left_out, |this, left_out| {
+                this.child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(left_out.to_string()))
+            })
             .when_some(card.tests, |this, (passed, failed)| {
                 let (icon, color, line) = if failed > 0 {
                     (IconName::CircleX, t.red, format!("{failed} {} fail", if failed == 1 { "test" } else { "tests" }))
@@ -793,7 +868,11 @@ impl AgentsPage {
                             .flex()
                             .items_center()
                             .gap(px(5.))
-                            .children(roles.into_iter().map(|role| role_icon(role, if role == Role::Worker || role == Role::Ai { 13. } else { 15. }, &t)))
+                            .children(
+                                roles
+                                    .into_iter()
+                                    .map(|role| role_icon(role, if role == Role::Worker || role == Role::Ai { 13. } else { 15. }, &t)),
+                            )
                             .child(div().text_size(px(11.5)).text_color(t.text_muted).child(card.task.outcome.label()))
                             .when(matches!(card.task.outcome, Outcome::Stopped { .. }), |this| {
                                 let resume = card.task.session.clone();
@@ -859,7 +938,13 @@ impl AgentsPage {
             .px(px(10.))
             .rounded(px(8.))
             .cursor_pointer()
-            .map(|this| if hovered { this.bg(t.veil(0x08)).border_1().border_color(t.veil(0x1a)) } else { this.border_1().border_color(t.veil(0x0f)) })
+            .map(|this| {
+                if hovered {
+                    this.bg(t.veil(0x08)).border_1().border_color(t.veil(0x1a))
+                } else {
+                    this.border_1().border_color(t.veil(0x0f))
+                }
+            })
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 if *hovered {
                     this.hovered_past = Some(hover.clone());
@@ -891,9 +976,21 @@ impl AgentsPage {
                             .flex()
                             .items_center()
                             .gap(px(5.))
-                            .children(past.roles.iter().map(|role| role_icon(*role, if matches!(role, Role::Worker | Role::Ai) { 13. } else { 15. }, &t)))
+                            .children(
+                                past.roles
+                                    .iter()
+                                    .map(|role| role_icon(*role, if matches!(role, Role::Worker | Role::Ai) { 13. } else { 15. }, &t)),
+                            )
                             // The whole line, wrapped: what was cut off.
-                            .child(div().flex_1().min_w_0().text_size(px(11.5)).line_height(px(15.)).text_color(t.text_muted).child(past.label())),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(11.5))
+                                    .line_height(px(15.))
+                                    .text_color(t.text_muted)
+                                    .child(past.label()),
+                            ),
                     )
                     .when_some(resume, |this, resume| {
                         this.child(div().flex().pt(px(3.)).child(div().flex_1()).child(
@@ -971,17 +1068,13 @@ fn render_foot(card: &Card, t: &Tokens) -> Div {
                     step => *step,
                 })
                 .collect();
-            this.child(steps(&states, 18., t))
-                .child(div().text_size(px(11.5)).text_color(t.text_muted).child(format!("{done} of {all}")))
+            this.child(steps(&states, 18., t)).child(div().text_size(px(11.5)).text_color(t.text_muted).child(format!("{done} of {all}")))
         })
         .child(div().flex_1())
         .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .child(ring(12., 1.75, task.context, color, t))
-                .child(div().text_size(px(11.5)).text_color(if full { t.yellow } else { t.text_muted }).child(board::percent(task.context))),
+            div().flex().items_center().gap(px(4.)).child(ring(12., 1.75, task.context, color, t)).child(
+                div().text_size(px(11.5)).text_color(if full { t.yellow } else { t.text_muted }).child(board::percent(task.context)),
+            ),
         )
 }
 

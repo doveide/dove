@@ -153,9 +153,7 @@ pub fn render(popups: WeakEntity<ShellPopups>, window: &mut Window, cx: &mut App
                 .text_color(t.text)
                 .child("Notifications"),
         )
-        .when(paused.is_none() && !entries.is_empty(), |this| {
-            this.child(segment(needs_only, needs, &t))
-        })
+        .when(paused.is_none() && !entries.is_empty(), |this| this.child(segment(needs_only, needs, &t)))
         .child(div().flex_1())
         .map(|this| match paused {
             Some(_) => this.child(
@@ -185,30 +183,28 @@ pub fn render(popups: WeakEntity<ShellPopups>, window: &mut Window, cx: &mut App
             None => this.child(gear),
         });
 
-    let strip = paused.map(|until| {
-        let until = if until >= super::FOREVER_MS { "you resume".to_string() } else { super::clock(until) };
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(8.))
-            .w_full()
-            .py(px(10.))
-            .px(px(14.))
-            .bg(with_alpha(t.yellow, 0x0f))
-            .border_b_1()
-            .border_color(t.veil(0x0f))
-            .child(Icon::new(IconName::Clock).size(px(15.)).text_color(t.yellow))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(12.))
-                    .line_height(px(17.))
-                    .text_color(t.text_secondary)
-                    .child(format!("Paused until {until}. They still collect here, but {} won't show any.", dove_os::notify::SYSTEM_NAME)),
-            )
-    });
+    let strip =
+        paused.map(|until| {
+            let until = if until >= super::FOREVER_MS { "you resume".to_string() } else { super::clock(until) };
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.))
+                .w_full()
+                .py(px(10.))
+                .px(px(14.))
+                .bg(with_alpha(t.yellow, 0x0f))
+                .border_b_1()
+                .border_color(t.veil(0x0f))
+                .child(Icon::new(IconName::Clock).size(px(15.)).text_color(t.yellow))
+                .child(
+                    div().flex_1().min_w_0().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(format!(
+                        "Paused until {until}. They still collect here, but {} won't show any.",
+                        dove_os::notify::SYSTEM_NAME
+                    )),
+                )
+        });
 
     if entries.is_empty() {
         let working: usize = crate::tasks::tasks(cx).iter().map(|task| task.working_agents()).sum();
@@ -374,7 +370,14 @@ fn section(label: &'static str, t: &Tokens) -> Div {
 }
 
 /// One notification.
-fn row(entry: &Entry, popups: &WeakEntity<ShellPopups>, now: chrono::DateTime<Local>, t: &Tokens, _: &mut Window, _: &mut App) -> AnyElement {
+fn row(
+    entry: &Entry,
+    popups: &WeakEntity<ShellPopups>,
+    now: chrono::DateTime<Local>,
+    t: &Tokens,
+    _: &mut Window,
+    _: &mut App,
+) -> AnyElement {
     let id = entry.id;
     let notice = &entry.notice;
     let kind = notice.kind;
@@ -385,15 +388,16 @@ fn row(entry: &Entry, popups: &WeakEntity<ShellPopups>, now: chrono::DateTime<Lo
         .enumerate()
         .map(|(ix, action)| {
             let popups = popups.clone();
-            let button = Btn::new(SharedString::from(format!("notify-act-{id}-{ix}")), action.label.clone()).on_click(move |_, window, cx| {
-                // What needs you is answered in place (Allow, Deny, a
-                // pause's Continue); the rest, Open among them, open something.
-                let stays = kind == Kind::NeedsYou && entry_label(id, ix, cx).is_some_and(|label| label != "Open");
-                if !stays {
-                    close_popover(&popups, window, cx);
-                }
-                super::act(id, ix, window, cx);
-            });
+            let button =
+                Btn::new(SharedString::from(format!("notify-act-{id}-{ix}")), action.label.clone()).on_click(move |_, window, cx| {
+                    // What needs you is answered in place (Allow, Deny, a
+                    // pause's Continue); the rest, Open among them, open something.
+                    let stays = kind == Kind::NeedsYou && entry_label(id, ix, cx).is_some_and(|label| label != "Open");
+                    if !stays {
+                        close_popover(&popups, window, cx);
+                    }
+                    super::act(id, ix, window, cx);
+                });
             if action.primary { button.primary().into_any_element() } else { button.into_any_element() }
         })
         .collect();
@@ -479,7 +483,10 @@ fn row(entry: &Entry, popups: &WeakEntity<ShellPopups>, now: chrono::DateTime<Lo
                 .cursor_pointer()
                 .on_click(move |event, window, cx| {
                     cx.stop_propagation();
-                    let mut items = vec![MenuItem::new("Mark as read").icon(IconName::Check).on_select(move |_, cx| super::mark_read(id, cx)), MenuItem::separator()];
+                    let mut items = vec![
+                        MenuItem::new("Mark as read").icon(IconName::Check).on_select(move |_, cx| super::mark_read(id, cx)),
+                        MenuItem::separator(),
+                    ];
                     if let Some((key, name)) = source.clone() {
                         let what = match kind {
                             Kind::Scheduled | Kind::SharedFlow => "this flow only",
@@ -496,7 +503,10 @@ fn row(entry: &Entry, popups: &WeakEntity<ShellPopups>, now: chrono::DateTime<Lo
                     if kind != Kind::NeedsYou {
                         items.push(MenuItem::new(kind.every()).icon(kind.icon()).on_select(move |_, cx| super::mute_kind(kind, cx)));
                     }
-                    items.extend([MenuItem::separator(), MenuItem::new("Notification settings").icon(IconName::Settings).on_select(open_settings)]);
+                    items.extend([
+                        MenuItem::separator(),
+                        MenuItem::new("Notification settings").icon(IconName::Settings).on_select(open_settings),
+                    ]);
                     open_menu(items, event.position(), window, cx);
                 })
                 .child(Icon::new(IconName::Ellipsis).size(px(14.)).text_color(t.text_secondary)),

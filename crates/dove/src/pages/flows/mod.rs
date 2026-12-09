@@ -9,13 +9,13 @@
 
 pub mod add;
 pub mod conflict;
-mod dialog;
 pub mod data;
+mod dialog;
 pub mod first_run;
-pub mod project_trust;
-mod git;
-pub mod pulled;
 mod gallery_view;
+mod git;
+pub mod project_trust;
+pub mod pulled;
 pub mod share;
 pub mod thumb;
 pub mod versions;
@@ -151,7 +151,8 @@ pub struct FlowsPage {
 impl FlowsPage {
     pub fn new(deps: PaneDeps, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search flows"));
-        let describe = cx.new(|cx| InputState::new(window, cx).placeholder("Describe a flow: who does what, with which model, and what each one sees"));
+        let describe = cx
+            .new(|cx| InputState::new(window, cx).placeholder("Describe a flow: who does what, with which model, and what each one sees"));
         let gallery = gallery_view::GalleryState::new(window, cx);
         let mut subscriptions = vec![
             cx.subscribe(&search, |this, input, event: &InputEvent, cx| {
@@ -183,7 +184,14 @@ impl FlowsPage {
                 cx.background_executor().timer(Duration::from_secs(4)).await;
                 let Ok(root) = this.update(cx, |this, cx| this.root(cx)) else { break };
                 let stamp = cx.background_executor().spawn(async move { stamp(root.as_deref()) }).await;
-                if this.update(cx, |this, cx| if this.stamp != stamp { this.reload(cx) }).is_err() {
+                if this
+                    .update(cx, |this, cx| {
+                        if this.stamp != stamp {
+                            this.reload(cx)
+                        }
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -285,7 +293,7 @@ impl FlowsPage {
                 crate::flow_triggers::FlowLibrary::refresh_global(cx);
                 self.reload(cx);
                 Self::edit(&at, window, cx);
-            },
+            }
             Err(error) => notify(window, cx, NoticeLevel::Error, format!("The flow couldn't be saved: {error}")),
         }
     }
@@ -332,7 +340,7 @@ impl FlowsPage {
             Ok(()) => {
                 crate::flow_triggers::FlowLibrary::refresh_global(cx);
                 self.reload(cx);
-            },
+            }
             Err(error) => notify(window, cx, NoticeLevel::Error, format!("That couldn't be saved: {error}")),
         }
     }
@@ -363,7 +371,7 @@ impl FlowsPage {
                 Box::new(move |_| {
                     let _ = FlowStore::open(&dir).restore(&id);
                 })
-            },
+            }
             FlowRef::Project(path) => {
                 let text = std::fs::read(path).unwrap_or_default();
                 if let Err(error) = project::delete(path) {
@@ -374,7 +382,7 @@ impl FlowsPage {
                 Box::new(move |_| {
                     let _ = dove_flow::store::write_atomic(&path, &text);
                 })
-            },
+            }
         };
         crate::flow_triggers::FlowLibrary::refresh_global(cx);
         self.reload(cx);
@@ -410,7 +418,9 @@ impl FlowsPage {
             if let Err(error) = written {
                 cx.update(|cx| {
                     if let Some(window) = cx.active_window() {
-                        let _ = window.update(cx, |_, window, cx| notify(window, cx, NoticeLevel::Error, format!("The flow wasn't exported: {error}")));
+                        let _ = window.update(cx, |_, window, cx| {
+                            notify(window, cx, NoticeLevel::Error, format!("The flow wasn't exported: {error}"))
+                        });
                     }
                 });
             }
@@ -449,7 +459,9 @@ impl FlowsPage {
         }
         if entry.at == FlowRef::Builtin {
             let at = entry.at.clone();
-            items.push(MenuItem::new("Change who does what").icon(IconName::Pencil).on_select(move |window, cx| Self::edit(&at, window, cx)));
+            items.push(
+                MenuItem::new("Change who does what").icon(IconName::Pencil).on_select(move |window, cx| Self::edit(&at, window, cx)),
+            );
         }
         if entry.flow.is_some() {
             items.push(
@@ -470,7 +482,11 @@ impl FlowsPage {
         if let (Some(flow), false) = (entry.flow.clone(), entry.at == FlowRef::Builtin) {
             let text = dove_flow::to_json(&flow);
             items.push(MenuItem::new("Export as a file…").icon(IconName::ArrowDown).on_select(move |_, cx| Self::export(flow.clone(), cx)));
-            items.push(MenuItem::new("Copy as text").icon(IconName::Copy).on_select(move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))));
+            items.push(
+                MenuItem::new("Copy as text")
+                    .icon(IconName::Copy)
+                    .on_select(move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))),
+            );
             if let Some(root) = self.root(cx) {
                 let (at, page) = (entry.at.clone(), page.clone());
                 let label = if matches!(at, FlowRef::Project(_)) { "Keep it just for me" } else { "Move into this project" };
@@ -531,7 +547,13 @@ impl FlowsPage {
             .border_b_1()
             .border_color(t.veil(0x0f))
             .child(tasks_flows_switch(true, &t))
-            .child(div().text_size(px(12.5)).text_color(t.text_muted).whitespace_nowrap().child("Who works on a task, with which model, and in what order."))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(t.text_muted)
+                    .whitespace_nowrap()
+                    .child("Who works on a task, with which model, and in what order."),
+            )
             .child(div().flex_1())
             .child(search_field(&self.search, 220., 28., &t))
             .child(
@@ -709,7 +731,14 @@ impl FlowsPage {
                                     .flex()
                                     .items_center()
                                     .gap(px(7.))
-                                    .child(div().truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(entry.name.clone()))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(14.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.text)
+                                            .child(entry.name.clone()),
+                                    )
                                     .when(used, |this| {
                                         this.child(
                                             div()
@@ -725,7 +754,16 @@ impl FlowsPage {
                                         )
                                     }),
                             )
-                            .child(div().h(px(30.)).overflow_hidden().line_clamp(2).text_size(px(12.)).line_height(px(15.)).text_color(t.text_muted).child(summary)),
+                            .child(
+                                div()
+                                    .h(px(30.))
+                                    .overflow_hidden()
+                                    .line_clamp(2)
+                                    .text_size(px(12.))
+                                    .line_height(px(15.))
+                                    .text_color(t.text_muted)
+                                    .child(summary),
+                            ),
                     )
                     .child(
                         div()
@@ -744,12 +782,10 @@ impl FlowsPage {
                             })),
                     ),
             )
-            .child(
-                div().w_full().h(px(108.)).child(match entry.flow.as_deref() {
-                    Some(flow) => thumb::thumbnail(flow, 418., 108., &self.models, &BTreeMap::new(), true, cx),
-                    None => div().size_full().rounded(px(8.)).bg(gpui_kit::black().opacity(0.22)).into_any_element(),
-                }),
-            )
+            .child(div().w_full().h(px(108.)).child(match entry.flow.as_deref() {
+                Some(flow) => thumb::thumbnail(flow, 418., 108., &self.models, &BTreeMap::new(), true, cx),
+                None => div().size_full().rounded(px(8.)).bg(gpui_kit::black().opacity(0.22)).into_any_element(),
+            }))
             .child(
                 div()
                     .flex()
@@ -811,16 +847,27 @@ impl FlowsPage {
     fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let used = self.used_for_new_tasks();
-        let entries: Vec<Entry> = self.loaded.as_ref().map_or_else(Vec::new, |loaded| loaded.entries.iter().filter(|entry| data::matches(entry, &self.query)).cloned().collect());
+        let entries: Vec<Entry> = self
+            .loaded
+            .as_ref()
+            .map_or_else(Vec::new, |loaded| loaded.entries.iter().filter(|entry| data::matches(entry, &self.query)).cloned().collect());
         let total = self.loaded.as_ref().map_or(0, |loaded| loaded.entries.len());
-        let mut cells: Vec<AnyElement> =
-            entries.iter().enumerate().map(|(ix, entry)| self.render_card(ix, entry, used.as_ref() == Some(&entry.at.index_id()), cx)).collect();
+        let mut cells: Vec<AnyElement> = entries
+            .iter()
+            .enumerate()
+            .map(|(ix, entry)| self.render_card(ix, entry, used.as_ref() == Some(&entry.at.index_id()), cx))
+            .collect();
         if self.query.trim().is_empty() {
             cells.push(self.render_blank(cx));
         }
         // A grid, so every column is a third whatever its card holds.
-        let grid = (!cells.is_empty()).then(|| div().grid().grid_cols(3).items_start().gap_x(px(14.)).gap_y(px(10.)).w_full().children(cells));
-        let label = if self.query.trim().is_empty() { format!("YOUR FLOWS · {total}") } else { format!("YOUR FLOWS · {} OF {total}", entries.len()) };
+        let grid =
+            (!cells.is_empty()).then(|| div().grid().grid_cols(3).items_start().gap_x(px(14.)).gap_y(px(10.)).w_full().children(cells));
+        let label = if self.query.trim().is_empty() {
+            format!("YOUR FLOWS · {total}")
+        } else {
+            format!("YOUR FLOWS · {} OF {total}", entries.len())
+        };
         div()
             .id("flows-body")
             .flex()
@@ -839,9 +886,13 @@ impl FlowsPage {
                     .flex_none()
                     .gap(px(10.))
                     .child(div().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_muted).child(label))
-                    .when(self.loaded.is_none(), |this| this.child(div().text_size(px(12.5)).text_color(t.text_muted).child("Reading your flows…")))
+                    .when(self.loaded.is_none(), |this| {
+                        this.child(div().text_size(px(12.5)).text_color(t.text_muted).child("Reading your flows…"))
+                    })
                     .when(self.loaded.is_some() && entries.is_empty() && !self.query.trim().is_empty(), |this| {
-                        this.child(div().text_size(px(12.5)).text_color(t.text_muted).child(format!("No flow matches “{}”.", self.query.trim())))
+                        this.child(
+                            div().text_size(px(12.5)).text_color(t.text_muted).child(format!("No flow matches “{}”.", self.query.trim())),
+                        )
                     })
                     .children(grid),
             )
@@ -862,7 +913,9 @@ impl FlowsPage {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_muted).child("START FROM A TEMPLATE"))
+                    .child(
+                        div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_muted).child("START FROM A TEMPLATE"),
+                    )
                     .child(div().flex_1())
                     .child(
                         div()
@@ -902,7 +955,15 @@ impl FlowsPage {
                                 .min_w_0()
                                 .gap(px(2.))
                                 .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(entry.name))
-                                .child(div().h(px(32.)).line_clamp(2).text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(entry.short)),
+                                .child(
+                                    div()
+                                        .h(px(32.))
+                                        .line_clamp(2)
+                                        .text_size(px(11.5))
+                                        .line_height(px(16.))
+                                        .text_color(t.text_muted)
+                                        .child(entry.short),
+                                ),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.gallery.chosen = gallery_view::Chosen::Dove(id);
@@ -1018,10 +1079,8 @@ fn stamp(root: Option<&Path>) -> Vec<(PathBuf, std::time::SystemTime)> {
     let Some(root) = root else { return Vec::new() };
     let mut out = vec![(root.to_path_buf(), std::time::SystemTime::UNIX_EPOCH)];
     let Ok(entries) = std::fs::read_dir(project::dir(root)) else { return out };
-    let mut files: Vec<(PathBuf, std::time::SystemTime)> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| Some((entry.path(), entry.metadata().ok()?.modified().ok()?)))
-        .collect();
+    let mut files: Vec<(PathBuf, std::time::SystemTime)> =
+        entries.filter_map(Result::ok).filter_map(|entry| Some((entry.path(), entry.metadata().ok()?.modified().ok()?))).collect();
     files.sort();
     out.extend(files);
     out
@@ -1103,11 +1162,23 @@ pub(crate) enum Look {
 }
 
 pub(crate) fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, look: Look, t: &Tokens) -> Stateful<Div> {
-    let base = div().id(id).flex().flex_none().items_center().gap(px(5.)).h(px(23.)).rounded(px(6.)).text_size(px(12.)).cursor_pointer().whitespace_nowrap();
+    let base = div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(5.))
+        .h(px(23.))
+        .rounded(px(6.))
+        .text_size(px(12.))
+        .cursor_pointer()
+        .whitespace_nowrap();
     match look {
         Look::Outline => base.px(px(10.)).border_1().border_color(t.veil(0x24)).text_color(t.text).hover(|this| this.bg(t.veil(0x0d))),
         Look::Light => base.px(px(9.)).bg(t.text).text_color(t.chrome_bg).font_weight(FontWeight::SEMIBOLD).hover(|this| this.opacity(0.9)),
-        Look::Blue => base.px(px(9.)).bg(t.blue).text_color(gpui_kit::white()).font_weight(FontWeight::SEMIBOLD).hover(|this| this.opacity(0.9)),
+        Look::Blue => {
+            base.px(px(9.)).bg(t.blue).text_color(gpui_kit::white()).font_weight(FontWeight::SEMIBOLD).hover(|this| this.opacity(0.9))
+        }
     }
     .child(label.into())
 }

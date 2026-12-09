@@ -103,12 +103,23 @@ pub fn notification_for(batch: &Batch, details: bool, buttons: bool, cx: &App) -
             let entry = super::entry(*id, cx)?;
             let notice = &entry.notice;
             let (title, body) = if details {
-                notice.windows.clone().map_or_else(|| (notice.title.to_string(), notice.detail.to_string()), |(title, body)| (title.to_string(), body.to_string()))
+                notice.windows.clone().map_or_else(
+                    || (notice.title.to_string(), notice.detail.to_string()),
+                    |(title, body)| (title.to_string(), body.to_string()),
+                )
             } else {
                 (notice.kind.plain().to_string(), String::new())
             };
-            let shown = if buttons { buttons_for(*id, notice.kind, notice.actions.iter().map(|action| action.label.as_ref())) } else { Vec::new() };
-            Some(notification(id.to_string(), title, body, notice.project.as_ref().map(ToString::to_string), &Activation::Open(*id), &shown))
+            let shown =
+                if buttons { buttons_for(*id, notice.kind, notice.actions.iter().map(|action| action.label.as_ref())) } else { Vec::new() };
+            Some(notification(
+                id.to_string(),
+                title,
+                body,
+                notice.project.as_ref().map(ToString::to_string),
+                &Activation::Open(*id),
+                &shown,
+            ))
         }
         Batch::Finished(ids) => {
             let titles: Vec<String> = ids

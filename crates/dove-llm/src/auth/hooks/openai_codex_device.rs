@@ -173,6 +173,8 @@ mod tests {
         let err = login_with(&endpoints, &openai_codex::flow(), &TestUi::default()).unwrap_err();
         assert_eq!(err.to_string(), "Device token polling failed: 500");
         let endpoints = Endpoints { usercode: format!("{base}/missing"), ..endpoints };
-        assert!(login_with(&endpoints, &openai_codex::flow(), &TestUi::default()).unwrap_err().to_string().contains("initiation failed: 500"));
+        assert!(
+            login_with(&endpoints, &openai_codex::flow(), &TestUi::default()).unwrap_err().to_string().contains("initiation failed: 500")
+        );
     }
 }

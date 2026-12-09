@@ -142,10 +142,7 @@ pub fn init(cx: &mut App) {
 pub fn steps(keystroke: &Keystroke, window: &Window) -> bool {
     let actions: [&dyn Action; 4] = [&StartDebugging, &StepOver, &StepInto, &StepOut];
     actions.into_iter().any(|action| {
-        window
-            .bindings_for_action(action)
-            .iter()
-            .any(|binding| binding.match_keystrokes(std::slice::from_ref(keystroke)) == Some(false))
+        window.bindings_for_action(action).iter().any(|binding| binding.match_keystrokes(std::slice::from_ref(keystroke)) == Some(false))
     })
 }
 

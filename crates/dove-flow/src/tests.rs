@@ -67,10 +67,7 @@ fn fixtures_hold_what_the_slices_test_against() {
 fn newer_and_foreign_files_are_refused() {
     let newer = DEFAULT.replacen("\"version\": 1", "\"version\": 3", 1);
     assert_eq!(parse(&newer), Err(LoadError::Newer { version: 3 }));
-    assert_eq!(
-        LoadError::Newer { version: 3 }.to_string(),
-        "This flow was made by a newer dove (format 3). Update dove to open it."
-    );
+    assert_eq!(LoadError::Newer { version: 3 }.to_string(), "This flow was made by a newer dove (format 3). Update dove to open it.");
     assert_eq!(parse(r#"{"format":"something","version":1}"#), Err(LoadError::NotAFlow));
     assert!(matches!(parse("not json"), Err(LoadError::Json(_))));
 }
@@ -127,7 +124,13 @@ fn the_default_flow_adds_a_node_and_wires_per_user_definition() {
         mcp: true,
     });
     // A definition named like one of the fixed nodes gets its own id.
-    definitions.push(Definition { name: "Lead".into(), description: "Second opinion.".into(), role: Some("lead".into()), tools: None, mcp: false });
+    definitions.push(Definition {
+        name: "Lead".into(),
+        description: "Second opinion.".into(),
+        role: Some("lead".into()),
+        tools: None,
+        mcp: false,
+    });
     let flow = default_flow(&definitions, true);
     let ids: Vec<&str> = flow.graph.nodes.iter().map(|node| node.id.as_str()).collect();
     assert_eq!(ids, ["prompt", "lead", "worker", "runner", "reviewer", "ida-helper", "lead-2", "report"]);
@@ -202,7 +205,14 @@ fn every_kind() -> (Vec<Node>, BTreeMap<SwarmId, Swarm>) {
         name: "S".into(),
         graph: Graph {
             comments: Vec::new(),
-            nodes: vec![Node { name: String::new(), color: None, off: false, id: NodeId::new("o"), at: [0.0, 0.0], kind: NodeKind::SwarmOutput { outputs: vec!["findings".into()] } }],
+            nodes: vec![Node {
+                name: String::new(),
+                color: None,
+                off: false,
+                id: NodeId::new("o"),
+                at: [0.0, 0.0],
+                kind: NodeKind::SwarmOutput { outputs: vec!["findings".into()] },
+            }],
             wires: Vec::new(),
         },
         ..Swarm::default()
@@ -235,7 +245,11 @@ fn every_kind() -> (Vec<Node>, BTreeMap<SwarmId, Swarm>) {
         NodeKind::OnIssue { label: Some("bug".into()) },
         NodeKind::Branch { condition: Condition::Judge { question: "Safe?".into(), model: String::new() } },
     ];
-    let nodes = kinds.into_iter().enumerate().map(|(i, kind)| Node { name: String::new(), color: None, off: false, id: NodeId::new(format!("k{i}")), at: [0.0, 0.0], kind }).collect();
+    let nodes = kinds
+        .into_iter()
+        .enumerate()
+        .map(|(i, kind)| Node { name: String::new(), color: None, off: false, id: NodeId::new(format!("k{i}")), at: [0.0, 0.0], kind })
+        .collect();
     (nodes, swarms)
 }
 
@@ -271,7 +285,8 @@ fn every_kind_has_the_designed_ports() {
     ];
     assert_eq!(nodes.len(), table.len());
     for (node, expected) in nodes.iter().zip(table) {
-        let found: Vec<(String, ports::PortDir)> = ports::ports(&node.kind, &swarms).into_iter().map(|port| (port.id.0, port.dir)).collect();
+        let found: Vec<(String, ports::PortDir)> =
+            ports::ports(&node.kind, &swarms).into_iter().map(|port| (port.id.0, port.dir)).collect();
         let expected: Vec<(String, ports::PortDir)> = expected.into_iter().map(|(id, dir)| (id.to_owned(), dir)).collect();
         assert_eq!(found, expected, "{:?}", node.kind);
     }
@@ -320,13 +335,43 @@ fn the_full_connect_matrix() {
     // One-wire inputs refuse a second wire; multi inputs, task and exec inputs take more.
     let mut wired = graph.clone();
     let at = |node: &str, port: &str| PortRef { node: NodeId::new(node), port: PortId::new(port) };
-    wired.wires.push(Wire { after_limit: Default::default(), ask: None, via: Vec::new(), id: WireId::new("w1"), kind: WireKind::Results, from: at("k0", "result"), to: at("k5", "value"), retry: None });
+    wired.wires.push(Wire {
+        after_limit: Default::default(),
+        ask: None,
+        via: Vec::new(),
+        id: WireId::new("w1"),
+        kind: WireKind::Results,
+        from: at("k0", "result"),
+        to: at("k5", "value"),
+        retry: None,
+    });
     assert_eq!(ports::connect(&wired, &swarms, &at("k1", "result"), &at("k5", "value")), Err(Refusal::Taken { port: "value".into() }));
-    wired.wires.push(Wire { after_limit: Default::default(), ask: None, via: Vec::new(), id: WireId::new("w2"), kind: WireKind::Results, from: at("k0", "result"), to: at("k19", "results"), retry: None });
+    wired.wires.push(Wire {
+        after_limit: Default::default(),
+        ask: None,
+        via: Vec::new(),
+        id: WireId::new("w2"),
+        kind: WireKind::Results,
+        from: at("k0", "result"),
+        to: at("k19", "results"),
+        retry: None,
+    });
     assert_eq!(ports::connect(&wired, &swarms, &at("k1", "result"), &at("k19", "results")), Ok(WireKind::Results));
-    wired.wires.push(Wire { after_limit: Default::default(), ask: None, via: Vec::new(), id: WireId::new("w3"), kind: WireKind::RunsNext, from: at("k15", "then"), to: at("k0", "start"), retry: None });
+    wired.wires.push(Wire {
+        after_limit: Default::default(),
+        ask: None,
+        via: Vec::new(),
+        id: WireId::new("w3"),
+        kind: WireKind::RunsNext,
+        from: at("k15", "then"),
+        to: at("k0", "start"),
+        retry: None,
+    });
     assert_eq!(ports::connect(&wired, &swarms, &at("k16", "then"), &at("k0", "start")), Ok(WireKind::RunsNext));
-    assert_eq!(ports::connect(&wired, &swarms, &at("k9", "nope"), &at("k0", "start")), Err(Refusal::MissingPort { node: "k9".into(), port: "nope".into() }));
+    assert_eq!(
+        ports::connect(&wired, &swarms, &at("k9", "nope"), &at("k0", "start")),
+        Err(Refusal::MissingPort { node: "k9".into(), port: "nope".into() })
+    );
     assert_eq!(ports::connect(&wired, &swarms, &at("zz", "then"), &at("k0", "start")), Err(Refusal::MissingNode("zz".into())));
 }
 

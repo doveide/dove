@@ -109,16 +109,7 @@ pub fn show_for_file(file: &Entity<FilePanel>, window: &mut Window, cx: &mut App
         (panel.path().to_path_buf(), line, panel.workspace())
     };
     let session = session(cx);
-    session.update(cx, |session, cx| {
-        session.show(
-            Request {
-                binary: None,
-                source: Some((path, line)),
-                function: None,
-            },
-            cx,
-        )
-    });
+    session.update(cx, |session, cx| session.show(Request { binary: None, source: Some((path, line)), function: None }, cx));
     let beside = file.entity_id();
     window.defer(cx, move |window, cx| {
         let _ = workspace.update(cx, |workspace, cx| open_panes(workspace, Some(beside), window, cx));
@@ -127,19 +118,9 @@ pub fn show_for_file(file: &Entity<FilePanel>, window: &mut Window, cx: &mut App
 
 /// The assembly pane right of `beside` (or brought forward) and the loop
 /// analysis pane in the bottom dock.
-pub(crate) fn open_panes(
-    workspace: &mut Workspace,
-    beside: Option<EntityId>,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
+pub(crate) fn open_panes(workspace: &mut Workspace, beside: Option<EntityId>, window: &mut Window, cx: &mut Context<Workspace>) {
     workspace.show_pane_beside::<asm::AsmPanel>(beside, asm::AsmPanel::new, window, cx);
-    workspace.show_pane::<loops::LoopPanel>(
-        gpui_kit::component::dock::DockPlacement::Bottom,
-        loops::LoopPanel::new,
-        window,
-        cx,
-    );
+    workspace.show_pane::<loops::LoopPanel>(gpui_kit::component::dock::DockPlacement::Bottom, loops::LoopPanel::new, window, cx);
 }
 
 fn read_state(info: &PanelInfo) -> DisasmState {
@@ -159,14 +140,7 @@ pub fn register(cx: &mut App) {
             let session = session(cx);
             session.update(cx, |session, cx| {
                 if session.listing.is_none() {
-                    session.show(
-                        Request {
-                            binary: state.binary,
-                            source: None,
-                            function: state.function,
-                        },
-                        cx,
-                    );
+                    session.show(Request { binary: state.binary, source: None, function: state.function }, cx);
                 }
             });
         }

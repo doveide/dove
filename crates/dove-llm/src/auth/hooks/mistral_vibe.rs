@@ -252,12 +252,15 @@ mod tests {
                     ("POST", "/api/vibe/sign-in") => {
                         assert_eq!(request.json()["code_challenge_method"], "S256");
                         *challenge_seen.lock().unwrap() = request.json()["code_challenge"].as_str().unwrap().to_owned();
-                        Reply::json(200, json!({
-                            "process_id": "p 1",
-                            "sign_in_url": format!("{origin}/vibe/sign-in/p1"),
-                            "poll_url": format!("{origin}/api/vibe/sign-in/p1"),
-                            "expires_at": expires,
-                        }))
+                        Reply::json(
+                            200,
+                            json!({
+                                "process_id": "p 1",
+                                "sign_in_url": format!("{origin}/vibe/sign-in/p1"),
+                                "poll_url": format!("{origin}/api/vibe/sign-in/p1"),
+                                "expires_at": expires,
+                            }),
+                        )
                     }
                     ("GET", "/api/vibe/sign-in/p1") => match polls.fetch_add(1, Ordering::SeqCst) {
                         0 => Reply::status(429).header("retry-after", "0"),
@@ -288,7 +291,10 @@ mod tests {
     #[test]
     fn foreign_urls_and_denials_fail() {
         let (origin, _) = serve(|_| {
-            Reply::json(200, json!({"process_id": "p", "sign_in_url": "https://evil.example/x", "poll_url": "https://evil.example/api", "expires_at": "2099-01-01T00:00:00Z"}))
+            Reply::json(
+                200,
+                json!({"process_id": "p", "sign_in_url": "https://evil.example/x", "poll_url": "https://evil.example/api", "expires_at": "2099-01-01T00:00:00Z"}),
+            )
         });
         let err = login_at(&ScriptUi::default(), &origin, Duration::from_millis(1)).unwrap_err();
         assert!(err.to_string().contains("unexpected URL"), "{err}");

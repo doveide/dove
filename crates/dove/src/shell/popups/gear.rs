@@ -93,7 +93,9 @@ impl ShellPopups {
         vec![
             Line::Row(Row::new(Glyph::None, "Layout", Target::Sub(Sub::Layout)).detail(layout_name(layout)).sub()),
             Line::Row(Row::new(Glyph::None, "Model for new tasks", Target::PickModel).sub()),
-            Line::Row(Row::new(Glyph::Icon(IconName::Settings, 19.), "All settings", Target::action(OpenSettings)).keys(keys(&OpenSettings))),
+            Line::Row(
+                Row::new(Glyph::Icon(IconName::Settings, 19.), "All settings", Target::action(OpenSettings)).keys(keys(&OpenSettings)),
+            ),
             Line::Row(
                 Row::new(Glyph::Icon(IconName::Keyboard, 15.), "Keyboard shortcuts", Target::action(OpenKeyboardShortcuts))
                     .keys(Some(compact_chord(&crate::palette::shortcuts_keys()).into())),
@@ -102,7 +104,9 @@ impl ShellPopups {
                 Row::new(Glyph::Icon(IconName::LayoutGrid, 19.), "Tools and MCP servers", Target::action(OpenMcpSettings))
                     .detail(format!("{} on", ai::tool_servers_on(cx))),
             ),
-            Line::Row(Row::new(Glyph::Icon(IconName::RefreshCw, 15.), "Check for updates", Target::CheckUpdates).detail(updates::summary(cx))),
+            Line::Row(
+                Row::new(Glyph::Icon(IconName::RefreshCw, 15.), "Check for updates", Target::CheckUpdates).detail(updates::summary(cx)),
+            ),
             Line::Row(Row::new(Glyph::Icon(IconName::FileText, 13.), "Docs", Target::action(OpenDocs)).external()),
             Line::Row(Row::new(Glyph::Logo(GITHUB_LOGO, 14.), "GitHub", Target::Url(GITHUB_URL)).detail("issues and releases").external()),
             Line::Row(Row::new(Glyph::Logo(DISCORD_LOGO, 14.), "Discord", Target::Url(DISCORD_URL)).detail("ask and chat").external()),
@@ -130,15 +134,19 @@ impl ShellPopups {
     pub(super) fn pick_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_sub(None, NONE, window, cx);
         let this = self.this.clone();
-        picker::Request::new(MODEL_KEY, tasks::default_model(cx)).tools().side(picker::Side::Left).open(window, cx, move |model, _, window, cx| {
-            tasks::use_model(model, cx);
-            // After the picker gave the focus back to the popover, which
-            // then gives it back to what had it.
-            let this = this.clone();
-            window.defer(cx, move |window, cx| {
-                let _ = this.update(cx, |this, cx| this.close(window, cx));
-            });
-        });
+        picker::Request::new(MODEL_KEY, tasks::default_model(cx)).tools().side(picker::Side::Left).open(
+            window,
+            cx,
+            move |model, _, window, cx| {
+                tasks::use_model(model, cx);
+                // After the picker gave the focus back to the popover, which
+                // then gives it back to what had it.
+                let this = this.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = this.update(cx, |this, cx| this.close(window, cx));
+                });
+            },
+        );
     }
 
     // Drawing.
@@ -181,7 +189,9 @@ impl ShellPopups {
             .child(gear_separator(&t))
             .child(item(9));
         let submenu = self.sub.map(|(sub, selected)| match sub {
-            Sub::Layout => self.menu("gear-layout-menu", &self.sub_lines(sub, cx), LAYOUT_MENU_WIDTH, Some(selected), true, &t).into_any_element(),
+            Sub::Layout => {
+                self.menu("gear-layout-menu", &self.sub_lines(sub, cx), LAYOUT_MENU_WIDTH, Some(selected), true, &t).into_any_element()
+            }
         });
         div()
             .relative()
@@ -246,14 +256,9 @@ impl ShellPopups {
         let auto_tip: SharedString = format!("Follows {} · {now} right now", system_name()).into();
         self.control_row("gear-theme", "Theme", false, t)
             .on_mouse_move(self.hover_row(None, None))
-            .child(seg(
-                "gear-theme-seg",
-                &["Dark", "Light", "Auto"],
-                selected,
-                Some((2, auto_tip)),
-                t,
-                move |ix, _, cx| theme::set_preference(options[ix], cx),
-            ))
+            .child(seg("gear-theme-seg", &["Dark", "Light", "Auto"], selected, Some((2, auto_tip)), t, move |ix, _, cx| {
+                theme::set_preference(options[ix], cx)
+            }))
             .into_any_element()
     }
 
@@ -285,7 +290,15 @@ impl ShellPopups {
             .border_color(t.veil(0x1a))
             .rounded(px(6.))
             .managed_tooltip_aligned(Placement::Bottom, Align::End, |window, cx| {
-                Tooltip::new(concat!(crate::actions::secondary_name!(), " + and ", crate::actions::secondary_name!(), " − work anywhere · ", crate::actions::secondary_name!(), " 0 resets")).build(window, cx)
+                Tooltip::new(concat!(
+                    crate::actions::secondary_name!(),
+                    " + and ",
+                    crate::actions::secondary_name!(),
+                    " − work anywhere · ",
+                    crate::actions::secondary_name!(),
+                    " 0 resets"
+                ))
+                .build(window, cx)
             })
             .child(button("gear-text-smaller", IconName::Minus, 16., -1.))
             .child(
@@ -502,16 +515,8 @@ fn seg(
     on_select: impl Fn(usize, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     let on_select = Rc::new(on_select);
-    div()
-        .id(id)
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(2.))
-        .p(px(2.))
-        .rounded(px(7.))
-        .bg(t.veil(0x0f))
-        .children(options.iter().enumerate().map(|(ix, label)| {
+    div().id(id).flex().flex_none().items_center().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)).children(
+        options.iter().enumerate().map(|(ix, label)| {
             let on = selected == Some(ix);
             let on_select = on_select.clone();
             let hover = t.veil(0x0d);
@@ -532,11 +537,14 @@ fn seg(
                 .when(on, |this| this.bg(t.veil(0x24)).font_weight(FontWeight::MEDIUM).text_color(t.text))
                 .when(!on, |this| this.text_color(t.text_secondary).hover(move |this| this.bg(hover)))
                 .when_some(tip.clone().filter(|(at, _)| *at == ix), |this, (_, tip)| {
-                    this.managed_tooltip_aligned(Placement::Bottom, Align::End, move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    this.managed_tooltip_aligned(Placement::Bottom, Align::End, move |window, cx| {
+                        Tooltip::new(tip.clone()).build(window, cx)
+                    })
                 })
                 .on_click(move |_, window, cx| on_select(ix, window, cx))
                 .child(*label)
-        }))
+        }),
+    )
 }
 
 #[cfg(test)]

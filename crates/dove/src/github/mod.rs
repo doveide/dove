@@ -447,9 +447,9 @@ pub fn submit_review(root: &Path, number: u64, event: ReviewEvent, body: &str, d
     let payload = review_payload(event, body, drafts)?.to_string();
     let endpoint = format!("repos/{{owner}}/{{repo}}/pulls/{number}/reviews");
     gh(&["api", "--method", "POST", &endpoint, "--input", "-"], root, Some(&payload)).map(drop).map_err(|err| match err {
-        GhError::Other(message) if message.to_ascii_lowercase().contains("pending review") => GhError::Other(
-            "You have a review of this PR pending on github.com. Submit or discard it there first.".into(),
-        ),
+        GhError::Other(message) if message.to_ascii_lowercase().contains("pending review") => {
+            GhError::Other("You have a review of this PR pending on github.com. Submit or discard it there first.".into())
+        }
         err => err,
     })
 }
@@ -526,7 +526,10 @@ mod tests {
             GhError::classify("none of the git remotes configured for this repository point to a known GitHub host"),
             GhError::NoRemote
         );
-        assert_eq!(GhError::classify("failed to run git: fatal: not a git repository (or any of the parent directories): .git"), GhError::NoRemote);
+        assert_eq!(
+            GhError::classify("failed to run git: fatal: not a git repository (or any of the parent directories): .git"),
+            GhError::NoRemote
+        );
         assert_eq!(GhError::classify("{\"message\":\"Bad credentials\"}\ngh: Bad credentials (HTTP 401)"), GhError::SignedOut);
         assert_eq!(GhError::classify("You are not logged into any GitHub hosts. To log in, run: gh auth login"), GhError::SignedOut);
         assert_eq!(GhError::classify("gh: To use GitHub CLI in automation, set the GH_TOKEN environment variable."), GhError::SignedOut);

@@ -10,12 +10,12 @@
 use std::ops::Range;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::component::{
     Icon, h_flex,
     input::{Escape, Input, InputEvent, InputState, LineBackground, OverviewRulerDecoration, OverviewRulerLane, RopeExt as _},
     v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{Ask, FilePanel};
@@ -110,11 +110,19 @@ struct Choice {
 }
 
 pub(crate) enum PromptEvent {
-    Dismissed { refocus: bool },
+    Dismissed {
+        refocus: bool,
+    },
     /// Change: the words, and the roles whose model makes the change.
-    Change { instruction: String, role: &'static str },
+    Change {
+        instruction: String,
+        role: &'static str,
+    },
     /// Wait for the agent changing the lines, then change them.
-    Wait { instruction: String, role: &'static str },
+    Wait {
+        instruction: String,
+        role: &'static str,
+    },
     AskInstead(String),
 }
 
@@ -166,7 +174,8 @@ impl InlinePrompt {
                     // Ask AI's own model (`roles.ask`, First launch's "Who
                     // does what › Ask AI"): not one of the runtime's roles.
                     let ask = (|| {
-                        let (dir, catalog, auth) = (dove_agents::native::agent_dir()?, dove_agents::native::catalog().ok()?, dove_agents::native::auth().ok()?);
+                        let (dir, catalog, auth) =
+                            (dove_agents::native::agent_dir()?, dove_agents::native::catalog().ok()?, dove_agents::native::auth().ok()?);
                         dove_agent::assigned_model(&catalog, &*auth, &dir, "ask")
                     })();
                     (dove_agents::native::roles(), ask)
@@ -295,7 +304,8 @@ impl InlinePrompt {
 impl Render for InlinePrompt {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
-        let title = if self.write { format!("Write code at {}", lines_label(&self.lines)) } else { format!("Change {}", lines_label(&self.lines)) };
+        let title =
+            if self.write { format!("Write code at {}", lines_label(&self.lines)) } else { format!("Change {}", lines_label(&self.lines)) };
         let (status, status_color): (SharedString, Hsla) = match self.agent {
             Some(role) => (format!("{} is changing these lines", role.label()).into(), role.color(&t)),
             None => ("Esc to close".into(), t.text_muted),
@@ -412,7 +422,14 @@ impl Render for InlinePrompt {
                                 (false, true) => "Write",
                                 (false, false) => "Change",
                             })
-                            .child(div().font_family(t.mono_font.clone()).font_weight(FontWeight::NORMAL).text_size(px(10.)).text_color(t.text_faint).child("Enter"))
+                            .child(
+                                div()
+                                    .font_family(t.mono_font.clone())
+                                    .font_weight(FontWeight::NORMAL)
+                                    .text_size(px(10.))
+                                    .text_color(t.text_faint)
+                                    .child("Enter"),
+                            )
                             .on_click(move |_, window, cx| {
                                 cx.stop_propagation();
                                 let _ = this_change.update(cx, |this, cx| this.change(window, cx));

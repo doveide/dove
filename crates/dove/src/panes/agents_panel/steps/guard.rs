@@ -34,7 +34,16 @@ impl Kind for Guard {
         let firing = source.read(cx).guards().iter().find(|firing| acts_on(firing, call))?;
         let reason = reason(firing)?;
         let t = body.t;
-        Some(div().w_full().pl(px(body.indent)).text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(reason).into_any_element())
+        Some(
+            div()
+                .w_full()
+                .pl(px(body.indent))
+                .text_size(px(11.5))
+                .line_height(px(16.))
+                .text_color(t.text_muted)
+                .child(reason)
+                .into_any_element(),
+        )
     }
 }
 
@@ -172,7 +181,19 @@ mod tests {
     use super::*;
 
     fn call(id: &str, kind: ToolKind, title: &str, status: ToolStatus, output: &str) -> ToolCall {
-        ToolCall { id: id.into(), kind, title: title.into(), status, output: output.into(), locations: Vec::new(), diff: None, duration: None, card: None, input: None, exit: None }
+        ToolCall {
+            id: id.into(),
+            kind,
+            title: title.into(),
+            status,
+            output: output.into(),
+            locations: Vec::new(),
+            diff: None,
+            duration: None,
+            card: None,
+            input: None,
+            exit: None,
+        }
     }
 
     fn step(item: usize, end: End) -> Step {
@@ -218,7 +239,10 @@ mod tests {
     }
 
     fn lines(steps: &[Step]) -> Vec<(String, Option<String>, End)> {
-        steps.iter().map(|step| (step.verb.to_string(), step.badge.as_ref().map(|badge| badge.label.to_string()), step.end.clone())).collect()
+        steps
+            .iter()
+            .map(|step| (step.verb.to_string(), step.badge.as_ref().map(|badge| badge.label.to_string()), step.end.clone()))
+            .collect()
     }
 
     #[test]
@@ -239,15 +263,20 @@ mod tests {
     fn a_push_you_let_go_on_ran_and_its_guard_says_so() {
         let push = call("c1", ToolKind::Execute, "$ git push origin main", ToolStatus::Done, "");
         let items = vec![Item::Tool(push)];
-        let steps = with_guards(vec![step(0, End::Took(None))], &items, &[firing(Some("c1"), GuardResponse::Pause, Some(GuardAnswer::Continue))]);
-        assert_eq!(lines(&steps), vec![("Ran".into(), None, End::Took(None)), ("Guard".into(), Some("paused · you let it go on".into()), End::Took(None))]);
+        let steps =
+            with_guards(vec![step(0, End::Took(None))], &items, &[firing(Some("c1"), GuardResponse::Pause, Some(GuardAnswer::Continue))]);
+        assert_eq!(
+            lines(&steps),
+            vec![("Ran".into(), None, End::Took(None)), ("Guard".into(), Some("paused · you let it go on".into()), End::Took(None))]
+        );
         assert!(steps[1].shows_body, "why it paused, once answered");
         assert!(!super::super::waits_on_you(&steps[1]));
     }
 
     #[test]
     fn a_rewound_edit_names_its_tool_and_file_and_others_stay() {
-        let edit = call("c2", ToolKind::Edit, "edit: crates/dove-git/src/gutter.rs", ToolStatus::Failed, "Dropped by a guard before it ran.");
+        let edit =
+            call("c2", ToolKind::Edit, "edit: crates/dove-git/src/gutter.rs", ToolStatus::Failed, "Dropped by a guard before it ran.");
         let read = call("c3", ToolKind::Read, "read: a.rs", ToolStatus::Done, "");
         let items = vec![Item::Tool(read), Item::Tool(edit)];
         let mut rewind = firing(None, GuardResponse::Rewind, None);

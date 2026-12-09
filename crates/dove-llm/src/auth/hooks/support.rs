@@ -102,12 +102,7 @@ impl HttpResponse {
 
 impl Http {
     pub fn new(timeout: Duration) -> Self {
-        let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(timeout))
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .build()
-            .into();
+        let agent = ureq::Agent::config_builder().timeout_global(Some(timeout)).http_status_as_error(false).max_redirects(0).build().into();
         Self { agent }
     }
 
@@ -473,7 +468,10 @@ mod tests {
         let mut credentials = OAuthCredentials { access: "tok".into(), refresh: "r".into(), expires: 5, ..Default::default() };
         credentials.extra.insert("enterpriseUrl".into(), json!("https://acct.snowflakecomputing.com"));
         let key: Json = serde_json::from_str(&structured_api_key(&credentials)).unwrap();
-        assert_eq!(key, json!({"token": "tok", "refreshToken": "r", "expiresAt": 5, "enterpriseUrl": "https://acct.snowflakecomputing.com"}));
+        assert_eq!(
+            key,
+            json!({"token": "tok", "refreshToken": "r", "expiresAt": 5, "enterpriseUrl": "https://acct.snowflakecomputing.com"})
+        );
         assert_eq!(encode_uri_component("a b/c~"), "a%20b%2Fc~");
     }
 }

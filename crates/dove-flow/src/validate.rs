@@ -21,8 +21,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::{
     model::{
-        AgentNode, Builtin, Destination, Effort, Flow, Graph, Node, NodeId, NodeKind, PortRef, PrCommentFilter, Schedule, Swarm,
-        SwarmId, Wire, WireId, WireKind,
+        AgentNode, Builtin, Destination, Effort, Flow, Graph, Node, NodeId, NodeKind, PortRef, PrCommentFilter, Schedule, Swarm, SwarmId,
+        Wire, WireId, WireKind,
     },
     ports::{self, Port, PortType},
 };
@@ -38,8 +38,14 @@ pub enum Severity {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
     /// A node, inside the swarm `scope` when there is one.
-    Node { scope: Option<SwarmId>, node: NodeId },
-    Wire { scope: Option<SwarmId>, wire: WireId },
+    Node {
+        scope: Option<SwarmId>,
+        node: NodeId,
+    },
+    Wire {
+        scope: Option<SwarmId>,
+        wire: WireId,
+    },
     /// The flow's own settings (limits, messaging).
     Flow,
 }
@@ -142,7 +148,10 @@ pub fn check_models(flow: &Flow, models: &dyn ModelAvailability) -> Vec<Problem>
             ModelStatus::SignedOut { model, provider } => problems.push(error(
                 "C02",
                 at,
-                format!("{model} needs {} {provider} sign-in. Sign in under Settings › Providers, or pick another model.", article(&provider)),
+                format!(
+                    "{model} needs {} {provider} sign-in. Sign in under Settings › Providers, or pick another model.",
+                    article(&provider)
+                ),
             )),
             ModelStatus::Ready { model, max_effort: Some(max) } => {
                 let asked = agent.effort.or_else(|| selector_effort(selector));
@@ -150,8 +159,8 @@ pub fn check_models(flow: &Flow, models: &dyn ModelAvailability) -> Vec<Problem>
                     let (asked, max) = (effort_name(asked), effort_name(max));
                     problems.push(warning("C06", at, format!("{model} thinks at most ‘{max}’; {asked} runs as {max}.")));
                 }
-            },
-            ModelStatus::Ready { .. } | ModelStatus::Parent => {},
+            }
+            ModelStatus::Ready { .. } | ModelStatus::Parent => {}
         }
     }
     problems
@@ -234,7 +243,7 @@ impl<'a> Scope<'a> {
                 Err(message) => {
                     let at = vec![scope.wire_target(&wire.id)];
                     scope.broken.push(error("F05", at, message));
-                },
+                }
             }
         }
         // Inputs that take one results wire.
@@ -258,13 +267,9 @@ impl<'a> Scope<'a> {
 
     fn link(&self, wire: &'a Wire) -> Result<Link<'a>, String> {
         let end = |end: &crate::model::PortRef| -> Result<(&'a Node, Port), String> {
-            let node = self
-                .graph
-                .node(&end.node)
-                .ok_or_else(|| "A wire leads to a node that isn't there. Remove it.".to_owned())?;
-            let port = ports::find(&node.kind, &self.flow.swarms, &end.port).ok_or_else(|| {
-                format!("A wire leads to ‘{}’, which ‘{}’ doesn't have. Remove it.", end.port, self.label(&node.id))
-            })?;
+            let node = self.graph.node(&end.node).ok_or_else(|| "A wire leads to a node that isn't there. Remove it.".to_owned())?;
+            let port = ports::find(&node.kind, &self.flow.swarms, &end.port)
+                .ok_or_else(|| format!("A wire leads to ‘{}’, which ‘{}’ doesn't have. Remove it.", end.port, self.label(&node.id)))?;
             Ok((node, port))
         };
         let (from, out) = end(&wire.from)?;
@@ -358,7 +363,7 @@ pub fn activates(kind: &NodeKind, port: &str) -> bool {
     match kind {
         NodeKind::Agent(_) | NodeKind::TeamLead(_) | NodeKind::Swarm { .. } | NodeKind::Parallel { .. } => {
             matches!(port, "start" | "task")
-        },
+        }
         NodeKind::Branch { .. } | NodeKind::RunTests { .. } | NodeKind::Build { .. } => port == "check",
         NodeKind::LoopUntil { .. } => port == "start",
         NodeKind::AskMeFirst { .. } => port == "ask",
@@ -445,7 +450,7 @@ pub fn node_label(kind: &NodeKind, swarms: &BTreeMap<SwarmId, Swarm>) -> String 
             } else {
                 or(title, "MCP tool")
             }
-        },
+        }
         NodeKind::OnPrompt => "On prompt".to_owned(),
         NodeKind::OnPrComment { .. } => "On PR comment".to_owned(),
         NodeKind::OnFileSave { .. } => "On file save".to_owned(),
@@ -488,7 +493,7 @@ fn front<'a>(scope: &Scope<'a>, from: &'a NodeId) -> Vec<&'a Node> {
             }
             match link.to.kind {
                 ref kind if is_unit(kind) => found.push(link.to),
-                NodeKind::Parallel { .. } => {},
+                NodeKind::Parallel { .. } => {}
                 _ => stack.push(&link.to.id),
             }
         }
@@ -586,8 +591,8 @@ fn flow_rules(flow: &Flow, top: &Scope, problems: &mut Vec<Problem>) {
         None => problems.push(warning("W07", vec![Target::Flow], "No budget: this flow runs until it is done.".into())),
         Some(budget) if !(budget.is_finite() && budget > 0.0) => {
             problems.push(error("F07", vec![Target::Flow], "A budget needs an amount above $0.".into()));
-        },
-        Some(_) => {},
+        }
+        Some(_) => {}
     }
     if flow.limits.max_agents == 0 {
         problems.push(error("F13", vec![Target::Flow], "The flow allows no agents at once; set max agents to 1 or more.".into()));
@@ -600,9 +605,14 @@ fn flow_rules(flow: &Flow, top: &Scope, problems: &mut Vec<Problem>) {
 /// conductor joins exactly these (`run.rs` `all_arrived`).
 fn waits_for_all(scope: &Scope, front: &[&Node]) -> bool {
     let then = |link: &&Link| link.kind() == WireKind::RunsNext && link.wire.retry.is_none() && link.wire.from.port.as_str() == "then";
-    let all_from = |pin: &PortRef| front.iter().all(|node| scope.links.iter().filter(then).any(|link| link.wire.from == *pin && link.to.id == node.id));
-    let all_into = |pin: &PortRef| front.iter().all(|node| scope.links.iter().filter(then).any(|link| link.wire.to == *pin && link.from.id == node.id));
-    scope.links.iter().filter(then).any(|link| all_from(&link.wire.from)) && scope.links.iter().filter(then).any(|link| all_into(&link.wire.to))
+    let all_from = |pin: &PortRef| {
+        front.iter().all(|node| scope.links.iter().filter(then).any(|link| link.wire.from == *pin && link.to.id == node.id))
+    };
+    let all_into = |pin: &PortRef| {
+        front.iter().all(|node| scope.links.iter().filter(then).any(|link| link.wire.to == *pin && link.from.id == node.id))
+    };
+    scope.links.iter().filter(then).any(|link| all_from(&link.wire.from))
+        && scope.links.iter().filter(then).any(|link| all_into(&link.wire.to))
 }
 
 // ---------------------------------------------------------------------------
@@ -623,11 +633,19 @@ fn graph_rules(scope: &Scope, problems: &mut Vec<Problem>) {
     // takes both.
     let mut ids = HashSet::new();
     for node in graph.nodes.iter().filter(|node| !ids.insert(&node.id)) {
-        problems.push(error("F19", vec![scope.node_target(&node.id)], format!("Two nodes have the id ‘{}’; give one of them another.", node.id)));
+        problems.push(error(
+            "F19",
+            vec![scope.node_target(&node.id)],
+            format!("Two nodes have the id ‘{}’; give one of them another.", node.id),
+        ));
     }
     let mut ids = HashSet::new();
     for wire in graph.wires.iter().filter(|wire| !ids.insert(&wire.id)) {
-        problems.push(error("F19", vec![scope.wire_target(&wire.id)], format!("Two wires have the id ‘{}’; give one of them another.", wire.id)));
+        problems.push(error(
+            "F19",
+            vec![scope.wire_target(&wire.id)],
+            format!("Two wires have the id ‘{}’; give one of them another.", wire.id),
+        ));
     }
 
     let reached = scope.reach(None);
@@ -706,10 +724,8 @@ fn cycles(scope: &Scope, problems: &mut Vec<Problem>) {
         wires.reverse();
         let mut names: Vec<String> = path.iter().map(|i| scope.label(&nodes[*i].id)).collect();
         names.push(names[0].clone());
-        let message = format!(
-            "These run each other in a circle: {}. Route it through Loop until, or make the wire back a retry.",
-            names.join(" → ")
-        );
+        let message =
+            format!("These run each other in a circle: {}. Route it through Loop until, or make the wire back a retry.", names.join(" → "));
         let mut at: Vec<Target> = path.iter().map(|i| scope.node_target(&nodes[*i].id)).collect();
         at.extend(wires.into_iter().map(|wire| scope.wire_target(wire)));
         problems.push(error("F06", at, message));
@@ -739,9 +755,9 @@ fn sccs(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
                     None => {
                         self.visit(w);
                         self.low[v] = self.low[v].min(self.low[w]);
-                    },
+                    }
                     Some(index) if self.on_stack[w] => self.low[v] = self.low[v].min(index),
-                    Some(_) => {},
+                    Some(_) => {}
                 }
             }
             if Some(self.low[v]) == self.index[v] {
@@ -793,14 +809,14 @@ fn numbers(scope: &Scope, problems: &mut Vec<Problem>) {
         match &node.kind {
             NodeKind::LoopUntil { max_rounds, .. } if !(1..=20).contains(max_rounds) => {
                 problems.push(error("F07", at(), "Loop until needs ‘at most’ (1–20 rounds).".into()));
-            },
+            }
             NodeKind::Parallel { lanes } if !(2..=8).contains(lanes) => {
                 problems.push(error("F07", at(), "Parallel needs 2 to 8 lanes.".into()));
-            },
+            }
             NodeKind::WaitForAll { inputs } if !(2..=8).contains(inputs) => {
                 problems.push(error("F07", at(), "Wait for all takes 2 to 8 inputs.".into()));
-            },
-            _ => {},
+            }
+            _ => {}
         }
     }
 }
@@ -832,8 +848,7 @@ fn work_rules(scope: &Scope, node: &Node, problems: &mut Vec<Problem>) {
         problems.push(error("F08", at(), format!("‘{name}’ gets no work: wire its task from a trigger or another agent.")));
     }
     let delegators = scope.delegators(&node.id);
-    let parents: Vec<String> =
-        delegators.iter().filter(|parent| parent.id != node.id).map(|parent| scope.label(&parent.id)).collect();
+    let parents: Vec<String> = delegators.iter().filter(|parent| parent.id != node.id).map(|parent| scope.label(&parent.id)).collect();
     if !parents.is_empty() && scope.flow_run(&node.id) {
         let message = format!("‘{name}’ gets work from {} and from the flow. Pick one.", and_list(&parents));
         problems.push(error("F09", at(), message));
@@ -846,8 +861,7 @@ fn work_rules(scope: &Scope, node: &Node, problems: &mut Vec<Problem>) {
         if purpose.is_none_or(|purpose| purpose.trim().is_empty()) {
             let readers: Vec<String> = delegators.iter().map(|parent| scope.label(&parent.id)).collect();
             let verb = if readers.len() == 1 { "reads" } else { "read" };
-            let message =
-                format!("‘{name}’ has no purpose. {} {verb} it to decide when to hand it work.", and_list(&readers));
+            let message = format!("‘{name}’ has no purpose. {} {verb} it to decide when to hand it work.", and_list(&readers));
             problems.push(error("F10", at(), message));
         }
     }
@@ -860,7 +874,7 @@ fn config_rules(scope: &Scope, node: &Node, problems: &mut Vec<Problem>) {
     match &node.kind {
         NodeKind::OnFileSave { pattern, .. } if pattern.trim().is_empty() => {
             problems.push(error("F16", at(), "On file save needs a pattern.".into()));
-        },
+        }
         NodeKind::OnSchedule { schedule } => {
             let message = match schedule {
                 Schedule::EveryMinutes { minutes: 0 } => Some("On schedule needs a number of minutes."),
@@ -870,25 +884,25 @@ fn config_rules(scope: &Scope, node: &Node, problems: &mut Vec<Problem>) {
             if let Some(message) = message {
                 problems.push(error("F16", at(), message.into()));
             }
-        },
+        }
         NodeKind::OnPrComment { filter: PrCommentFilter::Label { label } } if label.trim().is_empty() => {
             problems.push(error("F16", at(), "On PR comment needs a label.".into()));
-        },
+        }
         NodeKind::RunCommand { command, .. } if command.trim().is_empty() => {
             problems.push(error("F17", at(), format!("‘{}’ needs a command.", scope.label(&node.id))));
-        },
+        }
         NodeKind::McpTool { server, tool, args, .. } => {
             if let Some(message) = mcp_missing(server, tool, args) {
                 problems.push(error("F17", at(), message));
             }
-        },
+        }
         NodeKind::ReportToYou(report) => {
             for Destination { server, tool, args, .. } in report.destinations.iter().filter(|destination| destination.enabled) {
                 if let Some(message) = mcp_missing(server, tool, args) {
                     problems.push(error("F17", at(), message));
                 }
             }
-        },
+        }
         NodeKind::WaitForAll { .. } => {
             let mut wired: Vec<&str> = scope.incoming(&node.id).map(|link| link.into.id.as_str()).collect();
             wired.sort_unstable();
@@ -901,8 +915,8 @@ fn config_rules(scope: &Scope, node: &Node, problems: &mut Vec<Problem>) {
             if let Some(message) = message {
                 problems.push(error("F18", at(), message.into()));
             }
-        },
-        _ => {},
+        }
+        _ => {}
     }
 }
 
@@ -962,12 +976,12 @@ fn swarm_rules(flow: &Flow, problems: &mut Vec<Problem>) {
                 NodeKind::Swarm { swarm } if flow.swarms.contains_key(swarm) => placed.entry(swarm).or_default().push(at),
                 NodeKind::Swarm { .. } => {
                     problems.push(error("F15", vec![at], "This swarm's definition is missing from the flow. Remove it.".into()));
-                },
+                }
                 NodeKind::SwarmInput | NodeKind::SwarmOutput { .. } if scope.is_none() => {
                     let what = node_label(&node.kind, &flow.swarms);
                     problems.push(error("F15", vec![at], format!("{what} only works inside a swarm.")));
-                },
-                _ => {},
+                }
+                _ => {}
             }
         }
     }
@@ -976,12 +990,15 @@ fn swarm_rules(flow: &Flow, problems: &mut Vec<Problem>) {
         let placements = placed.get(id).cloned().unwrap_or_else(|| vec![Target::Flow]);
         let inside = |node: &Node| Target::Node { scope: Some(id.clone()), node: node.id.clone() };
         let inputs: Vec<&Node> = swarm.graph.nodes.iter().filter(|node| matches!(node.kind, NodeKind::SwarmInput)).collect();
-        let outputs: Vec<&Node> =
-            swarm.graph.nodes.iter().filter(|node| matches!(node.kind, NodeKind::SwarmOutput { .. })).collect();
+        let outputs: Vec<&Node> = swarm.graph.nodes.iter().filter(|node| matches!(node.kind, NodeKind::SwarmOutput { .. })).collect();
         match inputs.len() {
             0 => problems.push(error("F15", placements.clone(), format!("‘{name}’ has no Swarm input."))),
-            1 => {},
-            _ => problems.push(error("F15", inputs.iter().map(|node| inside(node)).collect(), format!("‘{name}’ has more than one Swarm input."))),
+            1 => {}
+            _ => problems.push(error(
+                "F15",
+                inputs.iter().map(|node| inside(node)).collect(),
+                format!("‘{name}’ has more than one Swarm input."),
+            )),
         }
         if outputs.is_empty() {
             problems.push(error("F15", placements.clone(), format!("‘{name}’ has no Swarm output.")));
@@ -1058,12 +1075,12 @@ fn agent_rules(flow: &Flow, problems: &mut Vec<Problem>) {
         match (agent.limits.budget_per_task, flow.limits.budget) {
             (Some(task), _) if !(task.is_finite() && task > 0.0) => {
                 problems.push(error("F07", at(), "A budget needs an amount above $0.".into()));
-            },
+            }
             (Some(task), Some(run)) if run.is_finite() && run > 0.0 && task > run => {
                 let message = format!("Budget per task ({}) is more than the whole run's ({}).", usd(task), usd(run));
                 problems.push(warning("W03", at(), message));
-            },
-            _ => {},
+            }
+            _ => {}
         }
 
         if agent.tools.builtin.contains(&Builtin::Debugger) && copies > 1 {
@@ -1113,10 +1130,8 @@ fn depth_rule(flow: &Flow, problems: &mut Vec<Problem>) {
     chain.reverse();
     let depth = units[deepest].depth;
     let levels = if depth == 1 { "level" } else { "levels" };
-    let message = format!(
-        "Hands work {depth} {levels} deep ({}); this flow allows {max}. Raise max nesting depth or flatten it.",
-        chain.join(" → ")
-    );
+    let message =
+        format!("Hands work {depth} {levels} deep ({}); this flow allows {max}. Raise max nesting depth or flatten it.", chain.join(" → "));
     let mut targets: Vec<Target> = Vec::new();
     for i in deep {
         let target = Target::Node { scope: units[i].scope.clone(), node: units[i].node.clone() };
@@ -1152,13 +1167,7 @@ fn place<'a>(
             edges[a].push(b);
         }
     }
-    let seed = |node: &Node| -> Option<usize> {
-        if entry == Some(&node.id) {
-            Some(0)
-        } else {
-            scope.flow_run(&node.id).then_some(base)
-        }
-    };
+    let seed = |node: &Node| -> Option<usize> { if entry == Some(&node.id) { Some(0) } else { scope.flow_run(&node.id).then_some(base) } };
     let mut depth: Vec<Option<(usize, Option<usize>)>> = vec![None; local.len()];
     let components = sccs(&edges);
     let mut component = vec![0; local.len()];

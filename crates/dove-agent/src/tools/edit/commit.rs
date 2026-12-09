@@ -24,7 +24,11 @@ pub(super) enum After {
     Write(Vec<u8>),
     Delete,
     /// Write `content` at `dest`, then remove the target.
-    Move { dest: PathBuf, display: String, content: Vec<u8> },
+    Move {
+        dest: PathBuf,
+        display: String,
+        content: Vec<u8>,
+    },
 }
 
 /// Targets whose phase-2 step fails, for tests of the rollback.
@@ -33,7 +37,12 @@ pub(super) static FAIL_AT: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::ne
 
 fn injected(path: &Path) -> io::Result<()> {
     #[cfg(test)]
-    if FAIL_AT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|failing| util::canonical_key(failing) == util::canonical_key(path)) {
+    if FAIL_AT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|failing| util::canonical_key(failing) == util::canonical_key(path))
+    {
         return Err(io::Error::other("injected failure"));
     }
     let _ = path;
@@ -84,7 +93,11 @@ pub(super) fn commit(changes: &[Change]) -> Result<(), String> {
             Ok(temp) => temps.push(Some(temp)),
             Err(error) => {
                 cleanup(&temps);
-                return Err(format!("Nothing was written: preparing {} failed ({}).", change.display, util::io_message(&error, &change.display)));
+                return Err(format!(
+                    "Nothing was written: preparing {} failed ({}).",
+                    change.display,
+                    util::io_message(&error, &change.display)
+                ));
             }
         }
     }

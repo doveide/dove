@@ -29,7 +29,9 @@ fn last_version(text: &str) -> String {
     text.match_indices(" v")
         .chain(text.match_indices("\"v"))
         .filter_map(|(at, _)| text.get(at + 1..at + 8))
-        .filter(|candidate| candidate.starts_with('v') && candidate[1..].chars().all(|c| c.is_ascii_alphanumeric() && !c.is_ascii_lowercase()))
+        .filter(|candidate| {
+            candidate.starts_with('v') && candidate[1..].chars().all(|c| c.is_ascii_alphanumeric() && !c.is_ascii_lowercase())
+        })
         .last()
         .map(str::to_owned)
         .expect("a version")
@@ -97,9 +99,7 @@ fn a_stale_lines_edit_is_refused_and_the_retry_lands() {
         }
         let done = results(ctx);
         let edits = edit_results(ctx);
-        let change = |version: &str| {
-            json!({ "kind": "lines", "path": "a.txt", "version": version, "changes": [{ "from": 5, "to": 5, "expect": ["line 5"], "text": "line 5 edited" }] })
-        };
+        let change = |version: &str| json!({ "kind": "lines", "path": "a.txt", "version": version, "changes": [{ "from": 5, "to": 5, "expect": ["line 5"], "text": "line 5 edited" }] });
         match (done.len(), edits.last()) {
             (0, _) => reply(sink, vec![call("r1", "read", json!({ "path": "a.txt" }))], StopReason::ToolUse),
             (1, None) => {

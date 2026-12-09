@@ -28,11 +28,7 @@ impl Scrollback {
         }
         let excess = self.buf.len() - self.cap;
         let search_end = (excess + NEWLINE_SEARCH).min(self.buf.len());
-        let cut = self
-            .buf
-            .range(excess..search_end)
-            .position(|&b| b == b'\n')
-            .map_or(excess, |i| excess + i + 1);
+        let cut = self.buf.range(excess..search_end).position(|&b| b == b'\n').map_or(excess, |i| excess + i + 1);
         self.buf.drain(..cut);
     }
 

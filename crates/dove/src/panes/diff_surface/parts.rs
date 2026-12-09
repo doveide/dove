@@ -292,8 +292,17 @@ impl DiffSurface {
         }
         let saving = edited.map(|(conflict, unsaved)| {
             let (text, color) = match (conflict, unsaved) {
-                (true, true) => (concat!("Changed on disk: not saved. ", crate::actions::secondary_name!(), "+S saves your text over it"), t.warning),
-                (true, false) => (concat!("Changed on disk. Esc shows what it holds now; ", crate::actions::secondary_name!(), "+S saves the text here over it"), t.warning),
+                (true, true) => {
+                    (concat!("Changed on disk: not saved. ", crate::actions::secondary_name!(), "+S saves your text over it"), t.warning)
+                }
+                (true, false) => (
+                    concat!(
+                        "Changed on disk. Esc shows what it holds now; ",
+                        crate::actions::secondary_name!(),
+                        "+S saves the text here over it"
+                    ),
+                    t.warning,
+                ),
                 (false, _) => ("Saved to the file as you type", t.text_muted),
             };
             div().min_w_0().truncate().text_size(px(12.)).text_color(color).child(text)
@@ -363,7 +372,11 @@ impl DiffSurface {
                     .rounded(px(5.))
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
-                    .child(Icon::new(if closed { IconName::ChevronRight } else { IconName::ChevronDown }).size(px(12.)).text_color(t.text_muted))
+                    .child(
+                        Icon::new(if closed { IconName::ChevronRight } else { IconName::ChevronDown })
+                            .size(px(12.))
+                            .text_color(t.text_muted),
+                    )
                     .tooltip(move |window, cx| Tooltip::new(if closed { "Show this file" } else { "Collapse this file" }).build(window, cx))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();
@@ -381,14 +394,7 @@ impl DiffSurface {
                 h_flex()
                     .min_w_0()
                     .child(div().min_w_0().flex_shrink(FOLDER_SHRINK).truncate().text_color(t.text_muted).child(directory))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(name_weight)
-                            .when(!viewed, |this| this.text_color(t.text))
-                            .child(name),
-                    ),
+                    .child(div().min_w_0().truncate().font_weight(name_weight).when(!viewed, |this| this.text_color(t.text)).child(name)),
             )
             .children(file.counts.map(|file_counts| counts(file_counts.added, file_counts.removed, 11.5, &t).ml(px(5.))))
             .children(stat)
@@ -403,21 +409,19 @@ impl DiffSurface {
                 None => this.child(self.viewed_chip(id, serial, viewed, !short, &t, cx)),
             })
             .when(can_edit, |this| {
-                this.child(
-                    icon_button(("diff-edit", serial), IconName::Pencil, "Edit this file here (E)", &t)
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.edit_file(id, window, cx);
-                        })),
-                )
-            })
-            .child(
-                icon_button(("diff-open", serial), IconName::SquareArrowOutUpRight, "Open in the editor", &t)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.child(icon_button(("diff-edit", serial), IconName::Pencil, "Edit this file here (E)", &t).on_click(cx.listener(
+                    move |this, _: &ClickEvent, window, cx| {
                         cx.stop_propagation();
-                        this.open_in_editor(id, cx);
-                    })),
-            )
+                        this.edit_file(id, window, cx);
+                    },
+                )))
+            })
+            .child(icon_button(("diff-open", serial), IconName::SquareArrowOutUpRight, "Open in the editor", &t).on_click(cx.listener(
+                move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_in_editor(id, cx);
+                },
+            )))
             .child({
                 use gpui_kit::component::{
                     Sizable as _,
@@ -524,8 +528,12 @@ impl DiffSurface {
                     .when(viewed, |this| this.bg(t.accent).child(Icon::new(IconName::Check).size(px(11.)).text_color(t.on_primary)))
                     .when(!viewed, |this| this.border_1().border_color(t.text_muted.opacity(0.7))),
             )
-            .when(label, |this| this.child(div().text_size(px(12.)).text_color(if viewed { t.text } else { t.text_secondary }).child("Viewed")))
-            .tooltip(move |window, cx| Tooltip::new(if viewed { "Look at this file again" } else { "Mark as viewed and go to the next file" }).build(window, cx))
+            .when(label, |this| {
+                this.child(div().text_size(px(12.)).text_color(if viewed { t.text } else { t.text_secondary }).child("Viewed"))
+            })
+            .tooltip(move |window, cx| {
+                Tooltip::new(if viewed { "Look at this file again" } else { "Mark as viewed and go to the next file" }).build(window, cx)
+            })
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 cx.stop_propagation();
                 this.set_viewed(id, !viewed, cx);
@@ -575,27 +583,28 @@ impl DiffSurface {
         let note = self.host.as_ref().and_then(|host| (host.fold)(id, lines.clone(), window, cx));
         let group = SharedString::from(format!("diff-fold-{serial}-{region}"));
         let key = serial * 4096 + region as u64;
-        let button = |name: &'static str, icon: IconName, tip: &'static str, how: fn(bool) -> FoldStep, t: &Tokens, cx: &mut Context<Self>| {
-            let (hover, pressed, ink) = (t.text.opacity(0.07), t.text.opacity(0.10), t.text_secondary);
-            div()
-                .id((name, key))
-                .flex_none()
-                .size(px(20.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(5.))
-                .cursor_pointer()
-                .text_color(t.text_muted)
-                .hover(move |style| style.bg(hover).text_color(ink))
-                .active(move |style| style.bg(pressed))
-                .child(Icon::new(icon).size(px(13.)))
-                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.open_fold(id, region, how(event.modifiers().shift), cx);
-                }))
-        };
+        let button =
+            |name: &'static str, icon: IconName, tip: &'static str, how: fn(bool) -> FoldStep, t: &Tokens, cx: &mut Context<Self>| {
+                let (hover, pressed, ink) = (t.text.opacity(0.07), t.text.opacity(0.10), t.text_secondary);
+                div()
+                    .id((name, key))
+                    .flex_none()
+                    .size(px(20.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .text_color(t.text_muted)
+                    .hover(move |style| style.bg(hover).text_color(ink))
+                    .active(move |style| style.bg(pressed))
+                    .child(Icon::new(icon).size(px(13.)))
+                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.open_fold(id, region, how(event.modifiers().shift), cx);
+                    }))
+            };
         let mut hints = Vec::new();
         if has_up {
             hints.push(format!("Up {up}"));
@@ -624,10 +633,24 @@ impl DiffSurface {
                     .justify_center()
                     .gap(px(4.))
                     .when(has_up, |this| {
-                        this.child(button("diff-fold-up", IconName::ChevronUp, "Show the lines above the next change (Shift: 50)", |shift| FoldStep::Up(if shift { FOLD_STEP_LARGE } else { FOLD_STEP }), &t, cx))
+                        this.child(button(
+                            "diff-fold-up",
+                            IconName::ChevronUp,
+                            "Show the lines above the next change (Shift: 50)",
+                            |shift| FoldStep::Up(if shift { FOLD_STEP_LARGE } else { FOLD_STEP }),
+                            &t,
+                            cx,
+                        ))
                     })
                     .when(has_down, |this| {
-                        this.child(button("diff-fold-down", IconName::ChevronDown, "Show the lines after the change above (Shift: 50)", |shift| FoldStep::Down(if shift { FOLD_STEP_LARGE } else { FOLD_STEP }), &t, cx))
+                        this.child(button(
+                            "diff-fold-down",
+                            IconName::ChevronDown,
+                            "Show the lines after the change above (Shift: 50)",
+                            |shift| FoldStep::Down(if shift { FOLD_STEP_LARGE } else { FOLD_STEP }),
+                            &t,
+                            cx,
+                        ))
                     })
                     .child(button("diff-fold-all", IconName::UnfoldVertical, "Show all of these lines", |_| FoldStep::All, &t, cx)),
             )
@@ -795,18 +818,27 @@ impl DiffSurface {
     fn picture_body(&self, place: usize, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let state = &self.files[place];
         let (id, serial, mode, at) = (state.id, state.serial, state.picture_mode, state.picture_at);
-        let row = h_flex().size_full().block_mouse_except_scroll().pl(px(self.text_inset())).pr(px(12.)).gap(px(16.)).items_start().pt(px(12.));
+        let row =
+            h_flex().size_full().block_mouse_except_scroll().pl(px(self.text_inset())).pr(px(12.)).gap(px(16.)).items_start().pt(px(12.));
         let pictures = match &state.pictures {
             Some((_, Ok(pictures))) => pictures,
             Some((_, Err(message))) => {
-                return row.child(div().text_size(px(12.5)).text_color(t.text_secondary).child(format!("This picture could not be read: {message}"))).into_any_element();
+                return row
+                    .child(
+                        div().text_size(px(12.5)).text_color(t.text_secondary).child(format!("This picture could not be read: {message}")),
+                    )
+                    .into_any_element();
             }
             None => return row.child(div().w(px(TILE.0)).h(px(TILE.1)).rounded(px(8.)).bg(t.text.opacity(0.06))).into_any_element(),
         };
         let backdrop = t.text.opacity(0.92);
         let caption = |picture: &Picture| {
             let size = picture.size.map(|(width, height)| format!("{width}\u{d7}{height} \u{b7} ")).unwrap_or_default();
-            div().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child(format!("{size}{}", size_label(picture.bytes)))
+            div()
+                .font_family(t.mono_font.clone())
+                .text_size(px(11.))
+                .text_color(t.text_muted)
+                .child(format!("{size}{}", size_label(picture.bytes)))
         };
         let tile = |picture: &Picture, (width, height): (f32, f32)| {
             div()
@@ -818,21 +850,34 @@ impl DiffSurface {
                 .child(img(picture.image.clone()).size_full().object_fit(ObjectFit::Contain))
         };
         let missing = |what: &'static str| {
-            div().w(px(TILE.0)).h(px(TILE.1)).flex().items_center().justify_center().rounded(px(8.)).border_1().border_color(t.border).text_size(px(11.5)).text_color(t.text_muted).child(what)
+            div()
+                .w(px(TILE.0))
+                .h(px(TILE.1))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(t.border)
+                .text_size(px(11.5))
+                .text_color(t.text_muted)
+                .child(what)
         };
         let both = matches!(pictures, [Some(_), Some(_)]);
         let shown = match (mode, pictures) {
             (PictureMode::Swipe | PictureMode::Onion, [Some(old), Some(new)]) => {
                 let over = match mode {
                     // The new picture right of the pointer, the old one left of it.
-                    PictureMode::Swipe => div()
-                        .absolute()
-                        .top_0()
-                        .right_0()
-                        .h_full()
-                        .w(px(STAGE.0 * (1. - at)))
-                        .overflow_hidden()
-                        .child(div().absolute().top_0().right_0().w(px(STAGE.0)).h(px(STAGE.1)).bg(backdrop).child(img(new.image.clone()).size_full().object_fit(ObjectFit::Contain))),
+                    PictureMode::Swipe => div().absolute().top_0().right_0().h_full().w(px(STAGE.0 * (1. - at))).overflow_hidden().child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .w(px(STAGE.0))
+                            .h(px(STAGE.1))
+                            .bg(backdrop)
+                            .child(img(new.image.clone()).size_full().object_fit(ObjectFit::Contain)),
+                    ),
                     _ => div().absolute().inset_0().opacity(at).child(img(new.image.clone()).size_full().object_fit(ObjectFit::Contain)),
                 };
                 let weak = cx.weak_entity();
@@ -846,7 +891,9 @@ impl DiffSurface {
                     .bg(backdrop)
                     .child(img(old.image.clone()).size_full().object_fit(ObjectFit::Contain))
                     .child(over)
-                    .when(mode == PictureMode::Swipe, |this| this.child(div().absolute().top_0().h_full().left(px(STAGE.0 * at)).w(px(1.)).bg(t.accent)))
+                    .when(mode == PictureMode::Swipe, |this| {
+                        this.child(div().absolute().top_0().h_full().left(px(STAGE.0 * at)).w(px(1.)).bg(t.accent))
+                    })
                     .child(
                         canvas(
                             |_, _, _| {},
@@ -854,7 +901,8 @@ impl DiffSurface {
                                 let weak = weak.clone();
                                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
                                     if phase == DispatchPhase::Bubble && bounds.contains(&event.position) {
-                                        let at = (f32::from(event.position.x - bounds.origin.x) / f32::from(bounds.size.width)).clamp(0., 1.);
+                                        let at =
+                                            (f32::from(event.position.x - bounds.origin.x) / f32::from(bounds.size.width)).clamp(0., 1.);
                                         let _ = weak.update(cx, |this, cx| this.picture_at(id, at, cx));
                                     }
                                 });
@@ -953,7 +1001,11 @@ impl DiffSurface {
             .child(crate::kit::spinner(14., t.accent))
             .child(div().font_weight(FontWeight::MEDIUM).text_size(px(12.5)).child("Reading the change"))
             .when(!listing, |this| {
-                this.child(div().text_size(px(12.)).text_color(t.text_muted).child(format!("{} of {}", count_label(progress.read), plural(progress.known, "file", "files"))))
+                this.child(div().text_size(px(12.)).text_color(t.text_muted).child(format!(
+                    "{} of {}",
+                    count_label(progress.read),
+                    plural(progress.known, "file", "files")
+                )))
             })
             .child(div().flex_1())
             .child(
@@ -974,7 +1026,15 @@ impl DiffSurface {
         let set = self.change_set().read(cx);
         let center = v_flex().absolute().inset_0().items_center().justify_center().gap(px(8.)).occlude();
         let tile = |icon: IconName, color: Hsla| {
-            div().size(px(40.)).mb(px(6.)).flex().items_center().justify_center().rounded(px(12.)).bg(t.text.opacity(0.05)).child(Icon::new(icon).size(px(18.)).text_color(color))
+            div()
+                .size(px(40.))
+                .mb(px(6.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(12.))
+                .bg(t.text.opacity(0.05))
+                .child(Icon::new(icon).size(px(18.)).text_color(color))
         };
         let title = |text: &'static str| div().font_weight(FontWeight::MEDIUM).text_size(px(14.)).child(text);
         let detail = |text: SharedString| div().max_w(px(460.)).text_center().text_size(px(12.5)).text_color(t.text_muted).child(text);

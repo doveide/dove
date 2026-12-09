@@ -191,7 +191,9 @@ impl ChangesPage {
                     cx.notify();
                 }))
                 .child(label)
-                .when_some(count, |this, count| this.child(div().text_size(px(11.5)).font_weight(FontWeight::NORMAL).text_color(t.text_muted).child(count.to_string())))
+                .when_some(count, |this, count| {
+                    this.child(div().text_size(px(11.5)).font_weight(FontWeight::NORMAL).text_color(t.text_muted).child(count.to_string()))
+                })
         };
         let filtering = self.side.filtering || self.side.file.is_some();
         // Nothing to filter: no commits yet, or the pull requests asking
@@ -216,35 +218,39 @@ impl ChangesPage {
                     .when(self.shows_prs(), |this| this.child(tab("changes-tab-prs", "Pull requests", Tab::PullRequests, prs, cx))),
             )
             .child(div().flex_1())
-            .when(!unborn && !signed_out, |this| this.child(
-                div()
-                    .id("changes-filter")
-                    .control(accesskit::Role::Button, "Filter commits", t)
-                    .aria_toggled(if filtering { accesskit::Toggled::True } else { accesskit::Toggled::False })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(22.))
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .when(filtering, |this| this.bg(t.veil(0x1a)))
-                    .hover(|this| this.bg(t.veil(0x0d)))
-                    .managed_tooltip_at(gpui_kit::component::Placement::Bottom, |window, cx| Tooltip::new("Filter commits").build(window, cx))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.side.tab = Tab::History;
-                        if this.side.file.take().is_some() {
-                            this.read_repo(cx);
-                        }
-                        this.side.filtering = !this.side.filtering;
-                        if this.side.filtering {
-                            this.side.filter.update(cx, |input, cx| input.focus(window, cx));
-                        } else {
-                            this.side.filter.update(cx, |input, cx| input.set_value("", window, cx));
-                        }
-                        cx.notify();
-                    }))
-                    .child(Icon::new(IconName::Funnel).size(px(15.)).text_color(if filtering { t.text } else { t.text_secondary })),
-            ))
+            .when(!unborn && !signed_out, |this| {
+                this.child(
+                    div()
+                        .id("changes-filter")
+                        .control(accesskit::Role::Button, "Filter commits", t)
+                        .aria_toggled(if filtering { accesskit::Toggled::True } else { accesskit::Toggled::False })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(22.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .when(filtering, |this| this.bg(t.veil(0x1a)))
+                        .hover(|this| this.bg(t.veil(0x0d)))
+                        .managed_tooltip_at(gpui_kit::component::Placement::Bottom, |window, cx| {
+                            Tooltip::new("Filter commits").build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.side.tab = Tab::History;
+                            if this.side.file.take().is_some() {
+                                this.read_repo(cx);
+                            }
+                            this.side.filtering = !this.side.filtering;
+                            if this.side.filtering {
+                                this.side.filter.update(cx, |input, cx| input.focus(window, cx));
+                            } else {
+                                this.side.filter.update(cx, |input, cx| input.set_value("", window, cx));
+                            }
+                            cx.notify();
+                        }))
+                        .child(Icon::new(IconName::Funnel).size(px(15.)).text_color(if filtering { t.text } else { t.text_secondary })),
+                )
+            })
     }
 
     fn render_history(&mut self, groups: &[Group], mine: &[Mine], t: &Tokens, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -255,16 +261,22 @@ impl ChangesPage {
                 .gap(px(10.))
                 .p(px(14.))
                 .flex_1()
-                .children((0..5usize).map(|ix| crate::kit::skeleton(("changes-history-skeleton", ix), relative(0.5 + (ix % 3) as f32 * 0.15).into(), 10., t, cx)))
+                .children((0..5usize).map(|ix| {
+                    crate::kit::skeleton(("changes-history-skeleton", ix), relative(0.5 + (ix % 3) as f32 * 0.15).into(), 10., t, cx)
+                }))
                 .into_any_element();
         };
         let mut list = div().id("changes-history").flex().flex_col().flex_1().min_h_0().overflow_y_scroll();
         if self.side.filtering {
             list = list.child(
                 div().pt(px(10.)).pb(px(4.)).px(px(10.)).child(
-                    crate::kit::field(t).h(px(28.)).px(px(10.)).gap(px(7.)).rounded(px(7.)).child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted)).child(
-                        div().flex_1().child(Input::new(&self.side.filter).appearance(false).px_0().py_0().text_size(px(12.5))),
-                    ),
+                    crate::kit::field(t)
+                        .h(px(28.))
+                        .px(px(10.))
+                        .gap(px(7.))
+                        .rounded(px(7.))
+                        .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted))
+                        .child(div().flex_1().child(Input::new(&self.side.filter).appearance(false).px_0().py_0().text_size(px(12.5)))),
                 ),
             );
         }
@@ -282,11 +294,17 @@ impl ChangesPage {
                     .px(px(14.))
                     .bg(t.veil(0x08))
                     .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.text_secondary).child(what))
-                    .child(link("changes-history-all", "Show all", t.blue, t, cx.listener(|this, _, _, cx| {
-                        this.side.file = None;
-                        this.read_repo(cx);
-                        cx.notify();
-                    }))),
+                    .child(link(
+                        "changes-history-all",
+                        "Show all",
+                        t.blue,
+                        t,
+                        cx.listener(|this, _, _, cx| {
+                            this.side.file = None;
+                            this.read_repo(cx);
+                            cx.notify();
+                        }),
+                    )),
             );
         }
         // What waits on the remote.
@@ -306,7 +324,11 @@ impl ChangesPage {
                     .border_b_1()
                     .border_color(t.veil(0x0f))
                     .child(Icon::new(IconName::ArrowDown).size(px(12.)).text_color(t.blue))
-                    .child(div().flex_1().text_size(px(12.5)).text_color(t.text).child(if count == 1 { format!("1 new commit on {remote}") } else { format!("{count} new commits on {remote}") }))
+                    .child(div().flex_1().text_size(px(12.5)).text_color(t.text).child(if count == 1 {
+                        format!("1 new commit on {remote}")
+                    } else {
+                        format!("{count} new commits on {remote}")
+                    }))
                     .child(
                         div()
                             .id("changes-pull")
@@ -329,9 +351,15 @@ impl ChangesPage {
         }
         let now = Self::now_unix();
         let query = self.side.filter.read(cx).value().to_lowercase();
-        let matches = |commit: &CommitInfo| query.is_empty() || commit.summary.to_lowercase().contains(&query) || commit.author.to_lowercase().contains(&query) || commit.id.starts_with(&query);
+        let matches = |commit: &CommitInfo| {
+            query.is_empty()
+                || commit.summary.to_lowercase().contains(&query)
+                || commit.author.to_lowercase().contains(&query)
+                || commit.id.starts_with(&query)
+        };
         let mut graph = div().flex().flex_col().py(px(8.));
-        let incoming: Vec<&CommitInfo> = if self.side.file.is_none() { snapshot.incoming.iter().filter(|commit| matches(commit)).collect() } else { Vec::new() };
+        let incoming: Vec<&CommitInfo> =
+            if self.side.file.is_none() { snapshot.incoming.iter().filter(|commit| matches(commit)).collect() } else { Vec::new() };
         let uncommitted = self.side.file.is_none() && (!mine.is_empty() || !groups.is_empty());
         let commits: Vec<&CommitInfo> = snapshot.log.iter().filter(|commit| matches(commit)).collect();
         let total = incoming.len() + usize::from(uncommitted) + commits.len() + self.undone().len();
@@ -349,24 +377,36 @@ impl ChangesPage {
             let (first, last) = next(&mut at);
             // The files under "From agents · not kept yet"; a task ready to
             // review is counted on its own row.
-            let agents: usize = groups.iter().filter(|group| group.task.column != crate::tasks::Column::ReadyToReview).map(|group| group.files.len()).sum();
-            graph = graph.child(rail_row(
-                "changes-uncommitted",
-                Node::Uncommitted,
-                first,
-                last,
-                div().text_size(px(12.5)).text_color(t.text_secondary).child("Not committed yet"),
-                div().flex().items_center().gap(px(6.)).text_size(px(11.5)).text_color(t.text_muted).child(model::uncommitted(mine.len(), agents)).child(dot_sep(t)).child("now"),
-                t,
-            )
-            .control(accesskit::Role::Button, "Not committed yet: show the changes", t)
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.mode = Mode::Changes;
-                cx.notify();
-            })));
+            let agents: usize =
+                groups.iter().filter(|group| group.task.column != crate::tasks::Column::ReadyToReview).map(|group| group.files.len()).sum();
+            graph = graph.child(
+                rail_row(
+                    "changes-uncommitted",
+                    Node::Uncommitted,
+                    first,
+                    last,
+                    div().text_size(px(12.5)).text_color(t.text_secondary).child("Not committed yet"),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(11.5))
+                        .text_color(t.text_muted)
+                        .child(model::uncommitted(mine.len(), agents))
+                        .child(dot_sep(t))
+                        .child("now"),
+                    t,
+                )
+                .control(accesskit::Role::Button, "Not committed yet: show the changes", t)
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.mode = Mode::Changes;
+                    cx.notify();
+                })),
+            );
         }
-        let undone: Vec<(String, SystemTime)> = self.undone.iter().map(|undone| (undone.path.clone(), SystemTime::now() - undone.at.elapsed())).collect();
+        let undone: Vec<(String, SystemTime)> =
+            self.undone.iter().map(|undone| (undone.path.clone(), SystemTime::now() - undone.at.elapsed())).collect();
         for (ix, (path, when)) in undone.into_iter().enumerate() {
             let (first, last) = next(&mut at);
             let (name, _) = model::name_and_folder(&path);
@@ -384,39 +424,73 @@ impl ChangesPage {
                     .text_color(t.text_muted)
                     .child(model::ago(Self::seconds_since(when)))
                     .child(dot_sep(t))
-                    .child(link(("changes-bring-back", ix), "Bring back", t.blue, t, cx.listener(move |this, _, window, cx| this.bring_back(ix, window, cx)))),
+                    .child(link(
+                        ("changes-bring-back", ix),
+                        "Bring back",
+                        t.blue,
+                        t,
+                        cx.listener(move |this, _, window, cx| this.bring_back(ix, window, cx)),
+                    )),
                 t,
             ));
         }
         for commit in commits {
             let (first, last) = next(&mut at);
-            graph = graph.child(self.commit_row(commit, if commit.parents.len() > 1 { Node::Merge } else { Node::Commit }, first, last, now, &snapshot, t, cx));
+            graph = graph.child(self.commit_row(
+                commit,
+                if commit.parents.len() > 1 { Node::Merge } else { Node::Commit },
+                first,
+                last,
+                now,
+                &snapshot,
+                t,
+                cx,
+            ));
         }
         if snapshot.unborn {
             let staged = mine.iter().filter(|file| file.staged != model::Staged::No).count();
             list = list.child(
-                empty_note(IconName::RotateCcwClock, t.veil(0x0f), t.text_secondary, "No commits yet", "This is a new repository. Commit your changes to start the history.", 240., t).pt(px(40.)).child(
-                    Btn::new("changes-first-commit", model::commit_label(staged.max(mine.len()), false)).primary().on_click(cx.listener(|this, _, window, cx| {
-                        this.commit.focus(window, cx);
-                    })),
+                empty_note(
+                    IconName::RotateCcwClock,
+                    t.veil(0x0f),
+                    t.text_secondary,
+                    "No commits yet",
+                    "This is a new repository. Commit your changes to start the history.",
+                    240.,
+                    t,
+                )
+                .pt(px(40.))
+                .child(
+                    Btn::new("changes-first-commit", model::commit_label(staged.max(mine.len()), false)).primary().on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.commit.focus(window, cx);
+                        },
+                    )),
                 ),
             );
         } else {
             list = list.child(graph);
             // More of the history, when there is more than is listed.
             if snapshot.log.len() >= self.side.history {
-                list = list.child(div().flex().justify_center().pb(px(8.)).child(link("changes-history-more", "Show more", t.blue, t, cx.listener(|this, _, _, cx| {
-                    this.side.history += super::repo::HISTORY;
-                    this.read_repo(cx);
-                    cx.notify();
-                }))));
+                list = list.child(div().flex().justify_center().pb(px(8.)).child(link(
+                    "changes-history-more",
+                    "Show more",
+                    t.blue,
+                    t,
+                    cx.listener(|this, _, _, cx| {
+                        this.side.history += super::repo::HISTORY;
+                        this.read_repo(cx);
+                        cx.notify();
+                    }),
+                )));
             }
         }
         // The pull requests under the history.
         if self.side.file.is_none()
             && let Prs::Read(inbox) = &self.side.prs
         {
-            let prs: Vec<(PrSummary, bool)> = inbox.mine.iter().map(|pr| (pr.clone(), true)).chain(inbox.review_requested.iter().map(|pr| (pr.clone(), false))).collect();
+            let prs: Vec<(PrSummary, bool)> =
+                inbox.mine.iter().map(|pr| (pr.clone(), true)).chain(inbox.review_requested.iter().map(|pr| (pr.clone(), false))).collect();
             if !prs.is_empty() {
                 list = list.child(
                     div()
@@ -439,11 +513,22 @@ impl ChangesPage {
     }
 
     #[allow(clippy::too_many_arguments)] // A row is drawn from its commit, its place on the rail and the repository's state.
-    fn commit_row(&self, commit: &CommitInfo, node: Node, first: bool, last: bool, now: i64, snapshot: &super::repo::Snapshot, t: &Tokens, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn commit_row(
+        &self,
+        commit: &CommitInfo,
+        node: Node,
+        first: bool,
+        last: bool,
+        now: i64,
+        snapshot: &super::repo::Snapshot,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let id: SharedString = commit.id.clone().into();
         let hovered = self.side.hovered.as_ref() == Some(&id);
         let you = snapshot.me.as_deref().is_some_and(|me| me.eq_ignore_ascii_case(&commit.email));
-        let helpers: Vec<Role> = snapshot.assisted.get(&commit.id).map(|agents| agents.iter().map(|agent| Role::of_agent(agent)).collect()).unwrap_or_default();
+        let helpers: Vec<Role> =
+            snapshot.assisted.get(&commit.id).map(|agents| agents.iter().map(|agent| Role::of_agent(agent)).collect()).unwrap_or_default();
         let who = match (you, helpers.first()) {
             (true, Some(role)) => format!("you, with {}", role.label()),
             (false, Some(role)) => format!("{}, with {}", commit.author, role.label()),
@@ -455,7 +540,13 @@ impl ChangesPage {
             .refs
             .by_commit
             .get(&commit.id)
-            .map(|labels| labels.iter().filter(|label| !label.head && label.kind == dove_git::log::RefKind::Branch && !snapshot.done.contains(&label.name)).map(|label| label.name.clone()).collect())
+            .map(|labels| {
+                labels
+                    .iter()
+                    .filter(|label| !label.head && label.kind == dove_git::log::RefKind::Branch && !snapshot.done.contains(&label.name))
+                    .map(|label| label.name.clone())
+                    .collect()
+            })
             .unwrap_or_default();
         let short: SharedString = commit.short_id().to_string().into();
         let title = div()
@@ -464,7 +555,19 @@ impl ChangesPage {
             .gap(px(6.))
             .min_w_0()
             .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).child(commit.summary.clone()))
-            .children(labels.into_iter().take(2).map(|label| div().flex_none().px(px(6.)).h(px(13.)).flex().items_center().rounded(px(4.)).bg(t.veil(0x14)).text_size(px(11.)).text_color(t.text_secondary).child(label)));
+            .children(labels.into_iter().take(2).map(|label| {
+                div()
+                    .flex_none()
+                    .px(px(6.))
+                    .h(px(13.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(4.))
+                    .bg(t.veil(0x14))
+                    .text_size(px(11.))
+                    .text_color(t.text_secondary)
+                    .child(label)
+            }));
         let mut meta = div().flex().items_center().gap(px(6.)).text_size(px(11.5)).text_color(t.text_muted);
         if let Some(role) = helpers.first() {
             meta = meta.child(role_icon(*role, 15., t));
@@ -504,8 +607,22 @@ impl ChangesPage {
                         .flex_none()
                         .gap(px(2.))
                         .pt(px(6.))
-                        .child(small_icon(("changes-copy-hash", 0usize), IconName::Copy, 13., tips.then_some("Copy hash"), t, move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))))
-                        .child(small_icon(("changes-commit-more", 0usize), IconName::Ellipsis, 15., tips.then_some("More"), t, cx.listener(move |this, event: &ClickEvent, _, cx| this.open_commit_menu(&menu_commit, event.position(), cx)))),
+                        .child(small_icon(
+                            ("changes-copy-hash", 0usize),
+                            IconName::Copy,
+                            13.,
+                            tips.then_some("Copy hash"),
+                            t,
+                            move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone())),
+                        ))
+                        .child(small_icon(
+                            ("changes-commit-more", 0usize),
+                            IconName::Ellipsis,
+                            15.,
+                            tips.then_some("More"),
+                            t,
+                            cx.listener(move |this, event: &ClickEvent, _, cx| this.open_commit_menu(&menu_commit, event.position(), cx)),
+                        )),
                 )
             })
     }
@@ -513,9 +630,12 @@ impl ChangesPage {
     /// ⋯ on a commit.
     fn open_commit_menu(&mut self, commit: &CommitInfo, at: Point<Pixels>, cx: &mut Context<Self>) {
         let short = commit.short_id().to_string();
-        let (show, explain, checkout, branch, revert, copy, github) = (commit.clone(), commit.clone(), commit.id.clone(), commit.id.clone(), commit.id.clone(), commit.id.clone(), commit.id.clone());
+        let (show, explain, checkout, branch, revert, copy, github) =
+            (commit.clone(), commit.clone(), commit.id.clone(), commit.id.clone(), commit.id.clone(), commit.id.clone(), commit.id.clone());
         let rows = vec![
-            Row::Item(Item::new("Show changes", move |this, _, _, cx| this.open_commit(&show, cx)).icon(IconName::GitCompare, 12.).keys("Enter")),
+            Row::Item(
+                Item::new("Show changes", move |this, _, _, cx| this.open_commit(&show, cx)).icon(IconName::GitCompare, 12.).keys("Enter"),
+            ),
             Row::Item(
                 Item::new("Explain this commit", move |this, _, window, cx| {
                     this.open_commit(&explain, cx);
@@ -550,8 +670,15 @@ impl ChangesPage {
                 .note("adds a new commit"),
             ),
             Row::Sep,
-            Row::Item(Item::new("Copy hash", move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))).icon(IconName::Copy, 13.).note(short)),
-            Row::Item(Item::new("Open on GitHub", move |this, _, window, cx| this.open_on_github(github.clone(), window, cx)).icon(IconName::ExternalLink, 13.)),
+            Row::Item(
+                Item::new("Copy hash", move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone())))
+                    .icon(IconName::Copy, 13.)
+                    .note(short),
+            ),
+            Row::Item(
+                Item::new("Open on GitHub", move |this, _, window, cx| this.open_on_github(github.clone(), window, cx))
+                    .icon(IconName::ExternalLink, 13.),
+            ),
         ];
         // From a click on the ⋯: 6px under it, its right edge on the menu's.
         self.open_menu(point(at.x - px(249.), at.y + px(17.)), 260., rows, cx);
@@ -653,7 +780,9 @@ impl ChangesPage {
             "Pushing",
             |root| match dove_git::sync::push(&root) {
                 Ok(()) => Ok(None),
-                Err(error) if dove_git::sync::push_was_rejected(&format!("{error:#}")) => Ok(Some(dove_git::sync::replaced_upstream(&root))),
+                Err(error) if dove_git::sync::push_was_rejected(&format!("{error:#}")) => {
+                    Ok(Some(dove_git::sync::replaced_upstream(&root)))
+                }
                 Err(error) => Err(error),
             },
             |this, result, window, cx| {
@@ -744,11 +873,19 @@ impl ChangesPage {
                     .gap(px(7.))
                     .rounded(px(7.))
                     .when(problem.is_some(), |this| this.border_color(t.red))
-                    .child(Icon::new(if making.is_some() { IconName::GitBranch } else { IconName::Search }).size(px(14.)).text_color(t.text_muted))
+                    .child(
+                        Icon::new(if making.is_some() { IconName::GitBranch } else { IconName::Search })
+                            .size(px(14.))
+                            .text_color(t.text_muted),
+                    )
                     .child(div().flex_1().child(Input::new(input).appearance(false).px_0().py_0().text_size(px(12.5)))),
             )
             .child(match making {
-                Some(_) => Btn::new("changes-branch-make", "Make").primary().disabled(!can_make).on_click(cx.listener(|this, _, window, cx| this.make_branch(window, cx))).into_any_element(),
+                Some(_) => Btn::new("changes-branch-make", "Make")
+                    .primary()
+                    .disabled(!can_make)
+                    .on_click(cx.listener(|this, _, window, cx| this.make_branch(window, cx)))
+                    .into_any_element(),
                 None => Btn::new("changes-branch-new", "New")
                     .icon(IconName::Plus)
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -760,23 +897,57 @@ impl ChangesPage {
                     .into_any_element(),
             });
         let top = div().flex().flex_col().flex_none().child(field).when_some(problem, |this, problem| {
-            this.child(div().id("changes-branch-problem").control(accesskit::Role::Label, problem.clone(), t).pl(px(16.)).pr(px(10.)).pb(px(4.)).text_size(px(11.5)).text_color(t.red).child(problem))
+            this.child(
+                div()
+                    .id("changes-branch-problem")
+                    .control(accesskit::Role::Label, problem.clone(), t)
+                    .pl(px(16.))
+                    .pr(px(10.))
+                    .pb(px(4.))
+                    .text_size(px(11.5))
+                    .text_color(t.red)
+                    .child(problem),
+            )
         });
         let branches = match &self.side.branches {
             None => return div().flex().flex_col().flex_1().child(top).into_any_element(),
-            Some(Err(error)) => return div().flex().flex_col().flex_1().child(top).child(div().p(px(14.)).text_size(px(12.)).text_color(t.text_muted).child(error.clone())).into_any_element(),
+            Some(Err(error)) => {
+                return div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .child(top)
+                    .child(div().p(px(14.)).text_size(px(12.)).text_color(t.text_muted).child(error.clone()))
+                    .into_any_element();
+            }
             Some(Ok(branches)) => branches.clone(),
         };
         let query = self.side.branch_query.read(cx).value().to_lowercase();
         let matches = |name: &str| query.is_empty() || name.to_lowercase().contains(&query);
         let now = Self::now_unix();
-        let mut list = div().id("changes-branches").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().child(top).children(self.render_compare(t, cx)).children(self.render_stashes(t, cx));
-        let sub = |label: &'static str| div().flex().flex_none().items_center().pt(px(12.)).pb(px(4.)).px(px(14.)).child(section_label(label, t.text_muted));
+        let mut list = div()
+            .id("changes-branches")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(top)
+            .children(self.render_compare(t, cx))
+            .children(self.render_stashes(t, cx));
+        let sub = |label: &'static str| {
+            div().flex().flex_none().items_center().pt(px(12.)).pb(px(4.)).px(px(14.)).child(section_label(label, t.text_muted))
+        };
         if let Some(current) = branches.local.iter().find(|branch| branch.current && matches(&branch.name)) {
             let push = self.snapshot.as_ref().map_or(0, |snapshot| snapshot.push);
-            list = list.child(sub("Current")).child(
-                branch_row(("changes-branch-current", 0usize), IconName::Check, &current.name, if push > 0 { format!("\u{2191}{push} to push") } else { String::new() }, true, t),
-            );
+            list = list.child(sub("Current")).child(branch_row(
+                ("changes-branch-current", 0usize),
+                IconName::Check,
+                &current.name,
+                if push > 0 { format!("\u{2191}{push} to push") } else { String::new() },
+                true,
+                t,
+            ));
         }
         let local: Vec<_> = branches.local.iter().filter(|branch| !branch.current && matches(&branch.name)).collect();
         if !local.is_empty() {
@@ -789,7 +960,11 @@ impl ChangesPage {
                 } else if branch.merged {
                     "merged · can delete".to_string()
                 } else if branch.behind > 0 {
-                    format!("\u{2193}{} behind {}", branch.behind, branch.upstream.as_deref().and_then(|up| up.split('/').next()).unwrap_or("origin"))
+                    format!(
+                        "\u{2193}{} behind {}",
+                        branch.behind,
+                        branch.upstream.as_deref().and_then(|up| up.split('/').next()).unwrap_or("origin")
+                    )
                 } else if branch.ahead > 0 {
                     format!("\u{2191}{} to push", branch.ahead)
                 } else {
@@ -798,9 +973,17 @@ impl ChangesPage {
                 let id: SharedString = format!("branch:{}", branch.name).into();
                 let hovered = self.side.hovered.as_ref() == Some(&id);
                 let (name, delete, compare) = (branch.name.clone(), branch.name.clone(), branch.name.clone());
-                list = list.child(
-                    // Hovered, its buttons take the note's place, so the name keeps its room.
-                    branch_row(("changes-branch-local", ix), IconName::GitBranch, &branch.name, if hovered { String::new() } else { note }, false, t)
+                list =
+                    list.child(
+                        // Hovered, its buttons take the note's place, so the name keeps its room.
+                        branch_row(
+                            ("changes-branch-local", ix),
+                            IconName::GitBranch,
+                            &branch.name,
+                            if hovered { String::new() } else { note },
+                            false,
+                            t,
+                        )
                         .when(hovered, |this| this.bg(t.veil(0x0d)))
                         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                             if *hovered {
@@ -816,27 +999,44 @@ impl ChangesPage {
                                     .flex()
                                     .flex_none()
                                     .gap(px(6.))
-                                    .child(Btn::new(("changes-branch-compare", ix), "Compare").on_click(cx.listener(move |this, _, _, cx| this.compare_with(compare.clone(), cx))))
+                                    .child(
+                                        Btn::new(("changes-branch-compare", ix), "Compare")
+                                            .on_click(cx.listener(move |this, _, _, cx| this.compare_with(compare.clone(), cx))),
+                                    )
                                     // A branch whose deleting loses nothing goes at once; otherwise
                                     // Delete asks first, naming what goes.
-                                    .child(Btn::new(("changes-branch-delete", ix), "Delete").on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                                        this.ask_delete_branch(delete.clone(), point(event.position().x - px(280.), event.position().y + px(14.)), window, cx)
-                                    })))
-                                    .child(Btn::new(("changes-branch-switch", ix), "Switch").on_click(cx.listener(move |this, _, window, cx| this.switch_branch(name.clone(), false, window, cx)))),
+                                    .child(Btn::new(("changes-branch-delete", ix), "Delete").on_click(cx.listener(
+                                        move |this, event: &ClickEvent, window, cx| {
+                                            this.ask_delete_branch(
+                                                delete.clone(),
+                                                point(event.position().x - px(280.), event.position().y + px(14.)),
+                                                window,
+                                                cx,
+                                            )
+                                        },
+                                    )))
+                                    .child(Btn::new(("changes-branch-switch", ix), "Switch").on_click(
+                                        cx.listener(move |this, _, window, cx| this.switch_branch(name.clone(), false, window, cx)),
+                                    )),
                             )
                         }),
-                );
+                    );
             }
         }
         let remote: Vec<_> = branches.remote.iter().filter(|branch| matches(&branch.name)).collect();
         if !remote.is_empty() {
-            list = list.child(sub(if self.snapshot.as_ref().and_then(|snapshot| snapshot.upstream.as_ref()).is_some() { "On GitHub" } else { "On the remote" }));
+            list = list.child(sub(if self.snapshot.as_ref().and_then(|snapshot| snapshot.upstream.as_ref()).is_some() {
+                "On GitHub"
+            } else {
+                "On the remote"
+            }));
             let me = self.snapshot.as_ref().and_then(|snapshot| snapshot.me.clone());
             for (ix, branch) in remote.into_iter().enumerate() {
                 let author = if me.is_some() { branch.author.clone() } else { String::new() };
                 let name = branch.name.clone();
                 let mine_branch = branches.local.iter().any(|local| local.upstream.as_deref() == Some(branch.name.as_str()));
-                let author = if mine_branch || branch.name.ends_with("/main") || branch.name.ends_with("/master") { String::new() } else { author };
+                let author =
+                    if mine_branch || branch.name.ends_with("/main") || branch.name.ends_with("/master") { String::new() } else { author };
                 list = list.child(
                     branch_row(("changes-branch-remote", ix), IconName::GitBranch, &branch.name, author, false, t)
                         .hover(|this| this.bg(t.veil(0x0d)))
@@ -936,14 +1136,29 @@ impl ChangesPage {
                 .flex_col()
                 .flex_1()
                 .child(
-                    empty_note(IconName::GitPullRequest, t.veil(0x0f), t.text_secondary, "Sign in to see pull requests", "Dove signs in through GitHub CLI (gh), which asks GitHub for access to all your repositories.", 250., t)
-                        .pt(px(40.))
-                        .child(div().flex().pt(px(4.)).child(if self.side.signing_in {
-                            div().text_size(px(12.)).text_color(t.text_secondary).child("Waiting for the sign-in in the terminal\u{2026}").into_any_element()
-                        } else {
-                            Btn::new("changes-gh-sign-in", "Sign in with GitHub").primary().on_click(cx.listener(|this, _, window, cx| this.sign_in(window, cx))).into_any_element()
-                        }))
-                        .child(div().text_size(px(11.5)).text_color(t.text_faint).child("You can still commit and push without it.")),
+                    empty_note(
+                        IconName::GitPullRequest,
+                        t.veil(0x0f),
+                        t.text_secondary,
+                        "Sign in to see pull requests",
+                        "Dove signs in through GitHub CLI (gh), which asks GitHub for access to all your repositories.",
+                        250.,
+                        t,
+                    )
+                    .pt(px(40.))
+                    .child(div().flex().pt(px(4.)).child(if self.side.signing_in {
+                        div()
+                            .text_size(px(12.))
+                            .text_color(t.text_secondary)
+                            .child("Waiting for the sign-in in the terminal\u{2026}")
+                            .into_any_element()
+                    } else {
+                        Btn::new("changes-gh-sign-in", "Sign in with GitHub")
+                            .primary()
+                            .on_click(cx.listener(|this, _, window, cx| this.sign_in(window, cx)))
+                            .into_any_element()
+                    }))
+                    .child(div().text_size(px(11.5)).text_color(t.text_faint).child("You can still commit and push without it.")),
                 )
                 .into_any_element(),
             Prs::Failed(error) => div()
@@ -952,8 +1167,21 @@ impl ChangesPage {
                 .items_center()
                 .justify_center()
                 .child(
-                    empty_note(IconName::GitPullRequest, t.veil(0x0f), t.text_secondary, "No pull requests here", &error.to_string(), 240., t)
-                        .child(div().flex().pt(px(4.)).child(Btn::new("changes-prs-refresh", "Refresh").on_click(cx.listener(|this, _, _, cx| this.read_prs(cx))))),
+                    empty_note(
+                        IconName::GitPullRequest,
+                        t.veil(0x0f),
+                        t.text_secondary,
+                        "No pull requests here",
+                        &error.to_string(),
+                        240.,
+                        t,
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .pt(px(4.))
+                            .child(Btn::new("changes-prs-refresh", "Refresh").on_click(cx.listener(|this, _, _, cx| this.read_prs(cx)))),
+                    ),
                 )
                 .into_any_element(),
             Prs::Read(inbox) => {
@@ -971,11 +1199,15 @@ impl ChangesPage {
                 if filter != 0 {
                     inbox.review_requested.iter().for_each(|pr| push(pr, false));
                 }
-                inbox.merged.iter().filter(|pr| match filter {
-                    0 => pr.author.eq_ignore_ascii_case(&inbox.login),
-                    1 => false,
-                    _ => true,
-                }).for_each(|pr| push(pr, pr.author.eq_ignore_ascii_case(&inbox.login)));
+                inbox
+                    .merged
+                    .iter()
+                    .filter(|pr| match filter {
+                        0 => pr.author.eq_ignore_ascii_case(&inbox.login),
+                        1 => false,
+                        _ => true,
+                    })
+                    .for_each(|pr| push(pr, pr.author.eq_ignore_ascii_case(&inbox.login)));
                 let labels: [SharedString; 3] = ["Mine".into(), "To review".into(), "All".into()];
                 let bar = div()
                     .flex()
@@ -1003,7 +1235,13 @@ impl ChangesPage {
                         1 => ("Nothing to review", "Pull requests waiting for your review show here."),
                         _ => ("No pull requests", "Open ones and those merged lately show here."),
                     };
-                    div().flex().flex_1().items_center().justify_center().child(empty_note(IconName::GitPullRequest, t.veil(0x0f), t.text_secondary, title, detail, 240., t)).into_any_element()
+                    div()
+                        .flex()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .child(empty_note(IconName::GitPullRequest, t.veil(0x0f), t.text_secondary, title, detail, 240., t))
+                        .into_any_element()
                 } else {
                     let mut list = div().id("changes-prs").flex().flex_col().flex_1().min_h_0().overflow_y_scroll();
                     for (pr, mine) in prs {
@@ -1021,7 +1259,14 @@ impl ChangesPage {
                     .border_t_1()
                     .border_color(t.veil(0x12))
                     .child(Icon::new(IconName::Github).size(px(14.)).text_color(t.text_muted))
-                    .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(format!("Uses gh on this computer \u{b7} signed in as {}", inbox.login)));
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(t.text_muted)
+                            .child(format!("Uses gh on this computer \u{b7} signed in as {}", inbox.login)),
+                    );
                 div().flex().flex_col().flex_1().min_h_0().child(bar).child(body).child(foot).into_any_element()
             }
         }
@@ -1072,7 +1317,10 @@ impl ChangesPage {
         let action: Option<AnyElement> = if !mine && !merged && review.is_none() {
             Some(prereview_link())
         } else if !full {
-            Some(link(("changes-pr-open", number as usize), "Open", t.blue, t, cx.listener(move |this, _, _, cx| this.open_pull(open, cx))).into_any_element())
+            Some(
+                link(("changes-pr-open", number as usize), "Open", t.blue, t, cx.listener(move |this, _, _, cx| this.open_pull(open, cx)))
+                    .into_any_element(),
+            )
         } else {
             None
         };
@@ -1084,7 +1332,15 @@ impl ChangesPage {
             .items_center()
             .gap(px(7.))
             .child(Icon::new(IconName::GitPullRequest).size(px(12.)).text_color(icon_color))
-            .child(div().min_w_0().truncate().text_size(px(12.5)).when(expanded || picked, |this| this.font_weight(FontWeight::MEDIUM)).text_color(t.text).child(pr.title.clone()))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.5))
+                    .when(expanded || picked, |this| this.font_weight(FontWeight::MEDIUM))
+                    .text_color(t.text)
+                    .child(pr.title.clone()),
+            )
             .child(div().flex_1())
             .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(format!("#{}", pr.number)));
         // Pre-reviewed, it says who made it and how big it is.
@@ -1095,7 +1351,13 @@ impl ChangesPage {
             None => format!("{} comments", pr.comments),
         };
         let second = match size {
-            Some(size) => div().text_size(px(11.5)).text_color(t.text_muted).child(format!("{} · {} · +{} \u{2212}{}", pr.author, model::files(size.files), size.added, size.removed)),
+            Some(size) => div().text_size(px(11.5)).text_color(t.text_muted).child(format!(
+                "{} · {} · +{} \u{2212}{}",
+                pr.author,
+                model::files(size.files),
+                size.added,
+                size.removed
+            )),
             None => div()
                 .flex()
                 .gap(px(6.))
@@ -1120,21 +1382,46 @@ impl ChangesPage {
         match review {
             Some(review) => {
                 // Clicks in the pre-review (Post as comments) don't open the pull request.
-                let card = div().id(("changes-prereview-card", number as usize)).on_click(|_, _, cx| cx.stop_propagation()).child(self.render_prereview(number, &review, t, cx));
+                let card = div()
+                    .id(("changes-prereview-card", number as usize))
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(self.render_prereview(number, &review, t, cx));
                 row.gap(px(10.)).pb(px(12.)).bg(t.veil(0x08)).child(card).into_any_element()
             }
-            None => row.gap(px(3.)).pb(px(10.)).when(picked, |this| this.bg(with_alpha(t.blue, 0x24))).when(!picked, |this| this.hover(|this| this.bg(t.veil(0x05)))).into_any_element(),
+            None => row
+                .gap(px(3.))
+                .pb(px(10.))
+                .when(picked, |this| this.bg(with_alpha(t.blue, 0x24)))
+                .when(!picked, |this| this.hover(|this| this.bg(t.veil(0x05))))
+                .into_any_element(),
         }
     }
 
     fn render_prereview(&self, number: u64, review: &PreReview, t: &Tokens, cx: &mut Context<Self>) -> Div {
-        let card = div().flex().flex_col().gap(px(2.)).py(px(10.)).px(px(12.)).rounded(px(9.)).bg(t.raised_bg).border_1().border_color(with_alpha(t.purple, 0x4d));
+        let card = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .py(px(10.))
+            .px(px(12.))
+            .rounded(px(9.))
+            .bg(t.raised_bg)
+            .border_1()
+            .border_color(with_alpha(t.purple, 0x4d));
         let heading = |words: String| {
-            div().flex().items_center().gap(px(6.)).pb(px(4.)).child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple)).child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(words))
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .pb(px(4.))
+                .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple))
+                .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(words))
         };
         match review {
             PreReview::Running => card.child(heading("Reading the pull request\u{2026}".into())),
-            PreReview::Failed(error) => card.child(heading("The pre-review didn't finish".into())).child(div().text_size(px(12.)).text_color(t.text_muted).child(error.clone())),
+            PreReview::Failed(error) => card
+                .child(heading("The pre-review didn't finish".into()))
+                .child(div().text_size(px(12.)).text_color(t.text_muted).child(error.clone())),
             PreReview::Posted => card.child(heading("Posted as comments".into())),
             PreReview::Found(findings) => {
                 let mut card = card.child(heading(match findings.len() {
@@ -1162,7 +1449,14 @@ impl ChangesPage {
                                     .flex_col()
                                     .gap(px(2.))
                                     .child(div().text_size(px(12.5)).line_height(px(17.)).text_color(t.text).child(finding.title.clone()))
-                                    .child(div().font_family(t.mono_font.clone()).text_size(px(11.)).line_height(px(15.)).text_color(t.blue).child(format!("{}:{}", finding.path, finding.line))),
+                                    .child(
+                                        div()
+                                            .font_family(t.mono_font.clone())
+                                            .text_size(px(11.))
+                                            .line_height(px(15.))
+                                            .text_color(t.blue)
+                                            .child(format!("{}:{}", finding.path, finding.line)),
+                                    ),
                             ),
                     );
                 }
@@ -1175,7 +1469,11 @@ impl ChangesPage {
                         .pt(px(8.))
                         .child(div().flex_1().text_size(px(11.5)).text_color(t.text_muted).child("Only you see this"))
                         .when(!findings.is_empty(), |this| {
-                            this.child(Btn::new(("changes-post-review", number as usize), "Post as comments").on_click(cx.listener(move |this, _, window, cx| this.post_prereview(number, post.clone(), window, cx))))
+                            this.child(
+                                Btn::new(("changes-post-review", number as usize), "Post as comments").on_click(
+                                    cx.listener(move |this, _, window, cx| this.post_prereview(number, post.clone(), window, cx)),
+                                ),
+                            )
                         }),
                 )
             }
@@ -1214,7 +1512,8 @@ impl ChangesPage {
         let cwd = self.root.clone().unwrap_or_default();
         let workspace = self.deps.workspace.clone();
         window.defer(cx, move |window, cx| {
-            let _ = workspace.update(cx, |workspace, cx| workspace.type_in_new_terminal(&dove_build::RunCommand { program, args, cwd }, window, cx));
+            let _ = workspace
+                .update(cx, |workspace, cx| workspace.type_in_new_terminal(&dove_build::RunCommand { program, args, cwd }, window, cx));
         });
         // The sign-in goes on in the browser: ask again until gh is signed
         // in, for as long as a sign-in takes.
@@ -1293,19 +1592,23 @@ impl ChangesPage {
         self.side.tab = Tab::PullRequests;
         let job = cx.background_executor().spawn(async move {
             let diff = github::pr_diff(&root, number).map_err(|error| error.to_string())?;
-            let answer = dove_agents::native::complete(ai::ROLE, ai::PREREVIEW_SYSTEM, &ai::prereview_prompt(&title, &diff)).map_err(|error| format!("{error:#}"))?;
+            let answer = dove_agents::native::complete(ai::ROLE, ai::PREREVIEW_SYSTEM, &ai::prereview_prompt(&title, &diff))
+                .map_err(|error| format!("{error:#}"))?;
             Ok::<_, String>((ai::findings(&answer), model::diff_size(&diff)))
         });
         cx.spawn_in(window, async move |this, cx| {
             let found = job.await;
             let _ = this.update(cx, |this, cx| {
-                this.side.prereview.insert(number, match found {
-                    Ok((findings, size)) => {
-                        this.side.pr_sizes.insert(number, size);
-                        PreReview::Found(findings)
-                    }
-                    Err(error) => PreReview::Failed(error.into()),
-                });
+                this.side.prereview.insert(
+                    number,
+                    match found {
+                        Ok((findings, size)) => {
+                            this.side.pr_sizes.insert(number, size);
+                            PreReview::Found(findings)
+                        }
+                        Err(error) => PreReview::Failed(error.into()),
+                    },
+                );
                 cx.notify();
             });
         })
@@ -1316,7 +1619,15 @@ impl ChangesPage {
     /// Post the pre-review's findings as one review of line comments.
     fn post_prereview(&mut self, number: u64, findings: Vec<Finding>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone() else { return };
-        let drafts: Vec<github::Draft> = findings.iter().map(|finding| github::Draft { path: finding.path.clone(), line: finding.line, side: github::Side::Right, body: finding.title.clone() }).collect();
+        let drafts: Vec<github::Draft> = findings
+            .iter()
+            .map(|finding| github::Draft {
+                path: finding.path.clone(),
+                line: finding.line,
+                side: github::Side::Right,
+                body: finding.title.clone(),
+            })
+            .collect();
         let job = cx.background_executor().spawn(async move { github::submit_review(&root, number, ReviewEvent::Comment, "", &drafts) });
         cx.spawn_in(window, async move |this, cx| {
             let posted = job.await;
@@ -1369,7 +1680,8 @@ fn bring_back_files(files: Vec<crate::changes::Snapshot>) -> Option<(Vec<crate::
         let why = match crate::changes::put_back(&file) {
             Ok(_) => continue,
             Err(crate::changes::PutBackError::Changed) => {
-                let name = file.path.file_name().map_or_else(|| file.path.display().to_string(), |name| name.to_string_lossy().into_owned());
+                let name =
+                    file.path.file_name().map_or_else(|| file.path.display().to_string(), |name| name.to_string_lossy().into_owned());
                 format!("{name} changed since, where its lines were undone, so they weren't brought back. Your edits are untouched.")
             }
             Err(crate::changes::PutBackError::Failed(message)) => message,
@@ -1401,7 +1713,15 @@ pub enum Node {
 }
 
 /// A history row: the rail with its node, a title line and a meta line.
-fn rail_row(id: impl Into<ElementId>, node: Node, first: bool, last: bool, title: impl IntoElement, meta: impl IntoElement, t: &Tokens) -> Stateful<Div> {
+fn rail_row(
+    id: impl Into<ElementId>,
+    node: Node,
+    first: bool,
+    last: bool,
+    title: impl IntoElement,
+    meta: impl IntoElement,
+    t: &Tokens,
+) -> Stateful<Div> {
     let line = t.veil(0x24);
     let dot = div().size(px(10.)).rounded(px(5.)).map(|this| match node {
         Node::Commit => this.bg(t.text_secondary),
@@ -1447,12 +1767,27 @@ fn branch_row(id: impl Into<ElementId>, icon: IconName, name: &str, note: String
         .pl(px(14.))
         .pr(px(10.))
         .child(Icon::new(icon).size(px(14.)).text_color(if current { t.blue } else { t.text_secondary }))
-        .child(div().min_w_0().truncate().text_size(px(12.5)).when(current, |this| this.font_weight(FontWeight::MEDIUM)).text_color(t.text).child(name.to_string()))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(12.5))
+                .when(current, |this| this.font_weight(FontWeight::MEDIUM))
+                .text_color(t.text)
+                .child(name.to_string()),
+        )
         .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(note))
         .child(div().flex_1())
 }
 
-fn small_icon(id: impl Into<ElementId>, icon: IconName, size: f32, tip: Option<&'static str>, t: &Tokens, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Stateful<Div> {
+fn small_icon(
+    id: impl Into<ElementId>,
+    icon: IconName,
+    size: f32,
+    tip: Option<&'static str>,
+    t: &Tokens,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -1461,7 +1796,9 @@ fn small_icon(id: impl Into<ElementId>, icon: IconName, size: f32, tip: Option<&
         .size(px(22.))
         .rounded(px(5.))
         .hover(|this| this.bg(t.veil(0x12)))
-        .when_some(tip, |this, tip| this.managed_tooltip(move |window, cx| Tooltip::new(tip).build(window, cx)).control(accesskit::Role::Button, tip, t))
+        .when_some(tip, |this, tip| {
+            this.managed_tooltip(move |window, cx| Tooltip::new(tip).build(window, cx)).control(accesskit::Role::Button, tip, t)
+        })
         .on_click(move |event, window, cx| {
             cx.stop_propagation();
             on_click(event, window, cx)
@@ -1472,8 +1809,8 @@ fn small_icon(id: impl Into<ElementId>, icon: IconName, size: f32, tip: Option<&
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::prelude::v1::test;
     use crate::changes::Snapshot;
+    use core::prelude::v1::test;
 
     fn lines(numbers: impl IntoIterator<Item = usize>) -> String {
         numbers.into_iter().map(|n| format!("line {n}\n")).collect()
@@ -1486,7 +1823,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.rs");
         let (before, after) = (lines(1..=12), lines((1..=12).filter(|n| *n != 4)));
-        let undone = || vec![Snapshot { path: path.clone(), before: Some(before.clone().into_bytes()), after: Some(after.clone().into_bytes()) }];
+        let undone =
+            || vec![Snapshot { path: path.clone(), before: Some(before.clone().into_bytes()), after: Some(after.clone().into_bytes()) }];
 
         // Edited elsewhere since: the undone line comes back, the edit stays.
         let edited = after.replace("line 10\n", "line ten\n");

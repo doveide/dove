@@ -325,12 +325,8 @@ impl Render for KeysOverlay {
         let mut index = 0;
         let columns = shown.into_iter().enumerate().map(|(column, groups)| {
             div().flex().flex_col().flex_1().min_w_0().gap(px(16.)).children(groups.into_iter().map(|(title, rows)| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(div().pb(px(4.)).child(kit::section_label(title, t.text_muted)))
-                    .children(rows.into_iter().map(|row| {
+                div().flex().flex_col().gap(px(2.)).child(div().pb(px(4.)).child(kit::section_label(title, t.text_muted))).children(
+                    rows.into_iter().map(|row| {
                         let ix = index;
                         index += 1;
                         let on = ix == self.selected;
@@ -359,7 +355,8 @@ impl Render for KeysOverlay {
                             .on_click(cx.listener(move |this, _, window, cx| this.run(make, window, cx)))
                             .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).child(row.label.clone()))
                             .child(chips(&row.keys, &t))
-                    }))
+                    }),
+                )
             }))
         });
         let columns: Vec<_> = columns.collect();
@@ -444,7 +441,9 @@ impl Render for KeysOverlay {
                     .pb(px(16.))
                     .px(px(18.))
                     .when(nothing, |this| {
-                        this.child(div().py(px(14.)).text_size(px(12.5)).text_color(t.text_muted).child("No key does that. Try other words."))
+                        this.child(
+                            div().py(px(14.)).text_size(px(12.5)).text_color(t.text_muted).child("No key does that. Try other words."),
+                        )
                     })
                     .children(columns),
             )
@@ -480,14 +479,7 @@ impl Render for KeysOverlay {
                             .child("Open shortcuts"),
                     ),
             );
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(panel)
-            .into_any_element()
+        div().absolute().inset_0().flex().items_center().justify_center().child(panel).into_any_element()
     }
 }
 
@@ -719,7 +711,9 @@ mod tests {
 
     #[test]
     fn every_place_lists_its_own_keys_then_answering_and_moving_around() {
-        for place in [Place::Editor, Place::Terminal, Place::Files, Place::AgentsPanel, Place::Board, Place::Changes, Place::Run, Place::Elsewhere] {
+        for place in
+            [Place::Editor, Place::Terminal, Place::Files, Place::AgentsPanel, Place::Board, Place::Changes, Place::Run, Place::Elsewhere]
+        {
             let [left, right] = groups(place);
             assert_eq!(left.len(), 2, "{place:?}: its own group and Answer agents");
             assert_eq!(left[1].title, "Answer agents");

@@ -28,10 +28,7 @@ fn restart_now(cx: &mut App) {
             return;
         }
     };
-    let spawned = std::process::Command::new(exe)
-        .args(std::env::args_os().skip(1))
-        .env(WAIT_FOR, std::process::id().to_string())
-        .spawn();
+    let spawned = std::process::Command::new(exe).args(std::env::args_os().skip(1)).env(WAIT_FOR, std::process::id().to_string()).spawn();
     match spawned {
         Ok(_) => cx.quit(),
         Err(err) => log::warn!("can't restart dove: {err}"),

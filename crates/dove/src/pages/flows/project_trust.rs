@@ -52,7 +52,12 @@ pub fn brings(root: &Path, flows: Vec<String>) -> Brings {
     }
     let project = permissions::project_rules(root);
     out.commands.extend(project.commands.iter().cloned());
-    let kinds = [(project.edit, "edit files"), (project.run, "run commands"), (project.delete, "delete files"), (project.internet, "use the internet")];
+    let kinds = [
+        (project.edit, "edit files"),
+        (project.run, "run commands"),
+        (project.delete, "delete files"),
+        (project.internet, "use the internet"),
+    ];
     out.kinds = kinds.into_iter().filter(|(policy, _)| *policy == Some(dove_agent::Policy::Allow)).map(|(_, kind)| kind).collect();
     for list in [&mut out.flows, &mut out.commands, &mut out.sites] {
         let mut seen = HashSet::new();
@@ -109,11 +114,12 @@ pub fn offer(root: PathBuf, brings: Brings, cx: &mut App) {
 pub fn check(root: &Path, window: &mut Window, cx: &mut App) {
     let Some(agent_dir) = dove_agents::native::agent_dir() else { return };
     match trust::answer(&agent_dir, root) {
-        Some(true) => {},
+        Some(true) => {}
         Some(false) => {
-            let text = format!("Saved, but {}'s own rules are off, so it doesn't apply there yet. Settings › Projects turns them on.", name(root));
+            let text =
+                format!("Saved, but {}'s own rules are off, so it doesn't apply there yet. Settings › Projects turns them on.", name(root));
             crate::workspace::notify(window, cx, crate::project::NoticeLevel::Info, text);
-        },
+        }
         None => {
             let flows = dove_flow::project::list(root)
                 .into_iter()
@@ -129,7 +135,7 @@ pub fn check(root: &Path, window: &mut Window, cx: &mut App) {
                     move |cx| show(root, brings, cx)
                 });
             }
-        },
+        }
     }
 }
 
@@ -188,14 +194,16 @@ impl Render for Question {
                     .pt(px(18.))
                     .px(px(20.))
                     .pb(px(20.))
+                    .child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text_secondary).child(format!(
+                        "{name} has settings of its own in its .dove folder. Until you say yes, they stay off. With them on, dove will:"
+                    )))
                     .child(
                         div()
-                            .text_size(px(12.5))
-                            .line_height(px(18.))
-                            .text_color(t.text_secondary)
-                            .child(format!("{name} has settings of its own in its .dove folder. Until you say yes, they stay off. With them on, dove will:")),
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .children(lines(&self.brings).into_iter().map(|(icon, words)| line(icon, words))),
                     )
-                    .child(div().flex().flex_col().gap(px(5.)).children(lines(&self.brings).into_iter().map(|(icon, words)| line(icon, words))))
                     .child(
                         div()
                             .flex()
@@ -222,8 +230,14 @@ impl Render for Question {
                     .border_t_1()
                     .border_color(t.veil(0x12))
                     .child(div().flex_1())
-                    .child(button("project-trust-off", "Keep them off", Look::Outline, &t).on_click(cx.listener(|this, _, _, cx| this.answer(false, cx))))
-                    .child(button("project-trust-on", "Use them", Look::Light, &t).on_click(cx.listener(|this, _, _, cx| this.answer(true, cx)))),
+                    .child(
+                        button("project-trust-off", "Keep them off", Look::Outline, &t)
+                            .on_click(cx.listener(|this, _, _, cx| this.answer(false, cx))),
+                    )
+                    .child(
+                        button("project-trust-on", "Use them", Look::Light, &t)
+                            .on_click(cx.listener(|this, _, _, cx| this.answer(true, cx))),
+                    ),
             )
     }
 }
@@ -242,7 +256,8 @@ mod tests {
         rules::add(&file, rule(rules::Target::Command, rules::Effect::Allow, "cargo bench *")).unwrap();
         rules::add(&file, rule(rules::Target::Command, rules::Effect::Deny, "git clean *")).unwrap();
         rules::add(&file, rule(rules::Target::Site, rules::Effect::Allow, "docs.rs")).unwrap();
-        let settings = r#"{ "agents.allowed_commands": ["make *", "cargo bench *"], "agents.allow.run": "allow", "agents.allow.delete": "deny" }"#;
+        let settings =
+            r#"{ "agents.allowed_commands": ["make *", "cargo bench *"], "agents.allow.run": "allow", "agents.allow.delete": "deny" }"#;
         std::fs::write(root.join(".dove").join("settings.json"), settings).unwrap();
         let found = brings(&root, vec!["Review on save".to_owned()]);
         assert_eq!(found.commands, ["cargo bench *", "make *"], "allows only, each once");

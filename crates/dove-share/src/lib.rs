@@ -82,10 +82,8 @@ impl fmt::Debug for Identity {
 fn read_key(path: &Path) -> Result<Option<Identity>> {
     match std::fs::read(path) {
         Ok(bytes) => {
-            let bytes: [u8; 32] = bytes
-                .as_slice()
-                .try_into()
-                .map_err(|_| anyhow!("{} isn't a Live Share key (it should be 32 bytes)", path.display()))?;
+            let bytes: [u8; 32] =
+                bytes.as_slice().try_into().map_err(|_| anyhow!("{} isn't a Live Share key (it should be 32 bytes)", path.display()))?;
             Ok(Some(Identity { key: SecretKey::from_bytes(&bytes) }))
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -183,7 +181,10 @@ pub enum ShareEvent {
     JoinRequest(PeerInfo),
     /// Guest: the host let us in. Comes again after a reconnect, with
     /// everyone in the session now (resend what teammates should have).
-    Admitted { host: PeerInfo, peers: Vec<PeerInfo> },
+    Admitted {
+        host: PeerInfo,
+        peers: Vec<PeerInfo>,
+    },
     /// Guest: the host turned us away; the session is over.
     Denied(String),
     /// Someone is in the session. May repeat for a peer that reconnected
@@ -191,11 +192,21 @@ pub enum ShareEvent {
     PeerJoined(PeerInfo),
     /// Someone left. On the host it also ends a [`ShareEvent::JoinRequest`]
     /// that went away unanswered.
-    PeerLeft { peer: PeerId, reason: String },
-    Payload { from: PeerId, payload: Value },
+    PeerLeft {
+        peer: PeerId,
+        reason: String,
+    },
+    Payload {
+        from: PeerId,
+        payload: Value,
+    },
     /// A ping's round trip to a peer, and whether the path is direct
     /// (otherwise relayed).
-    Link { peer: PeerId, rtt_ms: u64, direct: bool },
+    Link {
+        peer: PeerId,
+        rtt_ms: u64,
+        direct: bool,
+    },
     /// The session is over for this dove; no events follow.
     Ended(String),
 }
@@ -219,7 +230,11 @@ struct Inner {
 pub(crate) enum Api {
     Admit(PeerId, bool),
     Remove(PeerId),
-    Send { to: Option<PeerId>, payload: Value, bulk: bool },
+    Send {
+        to: Option<PeerId>,
+        payload: Value,
+        bulk: bool,
+    },
     End,
     /// Drop the connection without a goodbye, as a network failure would.
     #[cfg(test)]
@@ -252,16 +267,7 @@ impl Session {
         let peers = Peers::default();
         let host = host::Host::new(endpoint, me.clone(), events_tx, peers.clone());
         runtime.spawn(host.run(api_rx));
-        Ok(Session {
-            inner: Arc::new(Inner {
-                role: Role::Host,
-                me,
-                link: Some(format!("{LINK_PREFIX}{ticket}")),
-                api,
-                events,
-                peers,
-            }),
-        })
+        Ok(Session { inner: Arc::new(Inner { role: Role::Host, me, link: Some(format!("{LINK_PREFIX}{ticket}")), api, events, peers }) })
     }
 
     /// Joins the session behind `link` (anything [`parse_link`] accepts).
@@ -282,9 +288,7 @@ impl Session {
         let peers = Peers::default();
         let guest = guest::Guest::new(endpoint, addr, me.clone(), events_tx, peers.clone());
         runtime.spawn(guest.run(api_rx));
-        Ok(Session {
-            inner: Arc::new(Inner { role: Role::Guest, me, link: None, api, events, peers }),
-        })
+        Ok(Session { inner: Arc::new(Inner { role: Role::Guest, me, link: None, api, events, peers }) })
     }
 
     pub fn role(&self) -> Role {

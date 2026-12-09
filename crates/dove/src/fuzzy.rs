@@ -24,29 +24,13 @@ pub struct Hit {
 
 /// Rank `candidates` against `query`, best first, keeping at most `limit`.
 /// Returns indexes into `candidates`. An empty query keeps the input order.
-pub fn rank<'a>(
-    query: &str,
-    candidates: impl IntoIterator<Item = &'a str>,
-    paths: bool,
-    limit: usize,
-) -> Vec<usize> {
-    sorted(query, candidates, paths, limit, Scorer::plain)
-        .into_iter()
-        .map(|scored| scored.ix)
-        .collect()
+pub fn rank<'a>(query: &str, candidates: impl IntoIterator<Item = &'a str>, paths: bool, limit: usize) -> Vec<usize> {
+    sorted(query, candidates, paths, limit, Scorer::plain).into_iter().map(|scored| scored.ix).collect()
 }
 
 /// [`rank`], with each candidate's score.
-pub fn rank_scored<'a>(
-    query: &str,
-    candidates: impl IntoIterator<Item = &'a str>,
-    paths: bool,
-    limit: usize,
-) -> Vec<Hit> {
-    sorted(query, candidates, paths, limit, Scorer::plain)
-        .into_iter()
-        .map(Scored::hit)
-        .collect()
+pub fn rank_scored<'a>(query: &str, candidates: impl IntoIterator<Item = &'a str>, paths: bool, limit: usize) -> Vec<Hit> {
+    sorted(query, candidates, paths, limit, Scorer::plain).into_iter().map(Scored::hit).collect()
 }
 
 /// Rank `(label, text)` candidates against `query`, best first, keeping at
@@ -56,23 +40,17 @@ pub fn rank_scored<'a>(
 /// written: a scattered subsequence through a long description matches
 /// almost anything ("orch" in "…on-device LLM…"). An empty query keeps the
 /// input order.
-pub fn rank_labeled<'a>(
-    query: &str,
-    candidates: impl IntoIterator<Item = (&'a str, &'a str)>,
-    limit: usize,
-) -> Vec<Hit> {
+pub fn rank_labeled<'a>(query: &str, candidates: impl IntoIterator<Item = (&'a str, &'a str)>, limit: usize) -> Vec<Hit> {
     const LABEL_TIER: u64 = 1 << 32;
     let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-    sorted(query, candidates, false, limit, |scorer, (label, text)| {
-        match scorer.score(label) {
-            Some(score) => Some((LABEL_TIER | u64::from(score), score)),
-            None => {
-                let lower = text.to_lowercase();
-                if !words.iter().all(|word| lower.contains(word.as_str())) {
-                    return None;
-                }
-                scorer.score(text).map(|score| (u64::from(score), 0))
+    sorted(query, candidates, false, limit, |scorer, (label, text)| match scorer.score(label) {
+        Some(score) => Some((LABEL_TIER | u64::from(score), score)),
+        None => {
+            let lower = text.to_lowercase();
+            if !words.iter().all(|word| lower.contains(word.as_str())) {
+                return None;
             }
+            scorer.score(text).map(|score| (u64::from(score), 0))
         }
     })
     .into_iter()
@@ -105,8 +83,7 @@ struct Scorer {
 
 impl Scorer {
     fn score(&mut self, haystack: &str) -> Option<u32> {
-        self.pattern
-            .score(Utf32Str::new(haystack, &mut self.buffer), &mut self.matcher)
+        self.pattern.score(Utf32Str::new(haystack, &mut self.buffer), &mut self.matcher)
     }
 
     /// A plain candidate's sort key and score: just its score.
@@ -125,10 +102,7 @@ struct Scored {
 
 impl Scored {
     fn hit(self) -> Hit {
-        Hit {
-            ix: self.ix,
-            score: self.score,
-        }
+        Hit { ix: self.ix, score: self.score }
     }
 }
 
@@ -143,23 +117,9 @@ fn sorted<C: Candidate>(
 ) -> Vec<Scored> {
     let query = query.trim();
     if query.is_empty() {
-        return candidates
-            .into_iter()
-            .take(limit)
-            .enumerate()
-            .map(|(ix, _)| Scored {
-                key: 0,
-                score: 0,
-                len: 0,
-                ix,
-            })
-            .collect();
+        return candidates.into_iter().take(limit).enumerate().map(|(ix, _)| Scored { key: 0, score: 0, len: 0, ix }).collect();
     }
-    let config = if paths {
-        Config::DEFAULT.match_paths()
-    } else {
-        Config::DEFAULT
-    };
+    let config = if paths { Config::DEFAULT.match_paths() } else { Config::DEFAULT };
     let mut scorer = Scorer {
         matcher: Matcher::new(config),
         pattern: Pattern::parse(query, CaseMatching::Smart, Normalization::Smart),
@@ -168,14 +128,7 @@ fn sorted<C: Candidate>(
     let mut scored: Vec<Scored> = candidates
         .into_iter()
         .enumerate()
-        .filter_map(|(ix, candidate)| {
-            score(&mut scorer, candidate).map(|(key, score)| Scored {
-                key,
-                score,
-                len: candidate.tie_len(),
-                ix,
-            })
-        })
+        .filter_map(|(ix, candidate)| score(&mut scorer, candidate).map(|(key, score)| Scored { key, score, len: candidate.tie_len(), ix }))
         .collect();
     // Higher key first; shorter candidates, then input order, break ties.
     scored.sort_unstable_by(|a, b| b.key.cmp(&a.key).then(a.len.cmp(&b.len)).then(a.ix.cmp(&b.ix)));
@@ -206,10 +159,7 @@ mod tests {
     #[test]
     fn word_prefix_beats_scattered_match() {
         let commands = [
-            (
-                "New terminal: split right",
-                "New terminal: split right beside the focused pane",
-            ),
+            ("New terminal: split right", "New terminal: split right beside the focused pane"),
             ("Nest overview", "Nest overview every block as a card"),
         ];
         assert_eq!(position("nest", &commands, "Nest overview"), Some(0));
@@ -218,10 +168,7 @@ mod tests {
 
     #[test]
     fn contiguous_label_match_ranks_first() {
-        let commands = [
-            ("Toggle git panel", "Toggle git panel"),
-            ("New terminal", "New terminal pwsh"),
-        ];
+        let commands = [("Toggle git panel", "Toggle git panel"), ("New terminal", "New terminal pwsh")];
         let new_terminal = position("term", &commands, "New terminal");
         assert_eq!(new_terminal, Some(0));
         let toggle = position("term", &commands, "Toggle git panel");
@@ -230,10 +177,7 @@ mod tests {
 
     #[test]
     fn label_matches_beat_detail_matches() {
-        let commands = [
-            ("Terminal: split down", "Terminal: split down below the focused pane"),
-            ("Maximize pane", "Maximize pane"),
-        ];
+        let commands = [("Terminal: split down", "Terminal: split down below the focused pane"), ("Maximize pane", "Maximize pane")];
         assert_eq!(position("pane", &commands, "Maximize pane"), Some(0));
         // A detail-only match still matches, below the label ones.
         assert_eq!(position("pane", &commands, "Terminal: split down"), Some(1));
@@ -256,11 +200,7 @@ mod tests {
 
     #[test]
     fn path_word_starts_beat_scattered_match() {
-        let files = [
-            "crates/dove/src/markdown/parse.rs",
-            "docs/migration_archive/rust_setup.md",
-            "crates/dove/src/main.rs",
-        ];
+        let files = ["crates/dove/src/markdown/parse.rs", "docs/migration_archive/rust_setup.md", "crates/dove/src/main.rs"];
         let ranked = rank("mars", files.iter().copied(), true, 10);
         assert_eq!(ranked.first(), Some(&2));
     }

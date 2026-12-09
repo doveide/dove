@@ -22,8 +22,7 @@ use gpui_kit::*;
 use super::menus::{self, MenuSlot, with_keys};
 use crate::{
     actions::{
-        BuildProject, CheckProject, MaximizeBottomPanel, NewTerminal, RunProject, SplitDown, SplitRight, TestProject,
-        ToggleTerminalDock,
+        BuildProject, CheckProject, MaximizeBottomPanel, NewTerminal, RunProject, SplitDown, SplitRight, TestProject, ToggleTerminalDock,
     },
     kit::{self, Btn, Control as _, MenuItem, Role},
     palette::keys_for,
@@ -39,9 +38,16 @@ use crate::{
 enum Look {
     /// A shell of yours: "Terminal", or its shell's name while it starts or
     /// after it exited.
-    Shell { label: SharedString, state: ShellState },
+    Shell {
+        label: SharedString,
+        state: ShellState,
+    },
     /// An agent's run.
-    Agent { name: SharedString, role: Role, status: RunStatus },
+    Agent {
+        name: SharedString,
+        role: Role,
+        status: RunStatus,
+    },
     Problems(usize),
     Other(SharedString),
 }
@@ -67,9 +73,7 @@ fn look(panel: &std::sync::Arc<dyn BasePanelView>, shells: usize, cx: &App) -> L
         return Look::Problems(errors + warnings);
     }
     Look::Other(
-        PanelHandle::of(panel)
-            .and_then(|handle| handle.tab_name(cx))
-            .unwrap_or_else(|| SharedString::new_static(panel.panel_name(cx))),
+        PanelHandle::of(panel).and_then(|handle| handle.tab_name(cx)).unwrap_or_else(|| SharedString::new_static(panel.panel_name(cx))),
     )
 }
 
@@ -83,11 +87,7 @@ struct Cover {
 }
 
 fn cover_state(group: &TabGroupContext, window: &mut Window, cx: &mut App) -> Entity<Cover> {
-    window.use_keyed_state(
-        ElementId::NamedInteger("dove-panel-cover".into(), group.node().as_u64()),
-        cx,
-        |_, _| Cover::default(),
-    )
+    window.use_keyed_state(ElementId::NamedInteger("dove-panel-cover".into(), group.node().as_u64()), cx, |_, _| Cover::default())
 }
 
 fn terminals(group: &TabGroupContext, _: &App) -> usize {
@@ -137,9 +137,7 @@ pub(super) fn render(
     let shells = group
         .panels()
         .iter()
-        .filter(|panel| {
-            panel.view().downcast::<TerminalPanel>().is_ok_and(|terminal| terminal.read(cx).agent_run(cx).is_none())
-        })
+        .filter(|panel| panel.view().downcast::<TerminalPanel>().is_ok_and(|terminal| terminal.read(cx).agent_run(cx).is_none()))
         .count();
 
     let mut plain = Vec::new();
@@ -192,9 +190,7 @@ pub(super) fn render(
                 .min_w_0()
                 .overflow_x_scroll()
                 .children(plain)
-                .when(!agents.is_empty(), |this| {
-                    this.child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.veil(0x1a))).children(agents)
-                }),
+                .when(!agents.is_empty(), |this| this.child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.veil(0x1a))).children(agents)),
         )
         .child(div().flex_1())
         .child(new_button(node.as_u64() as usize, workspace, &menu, cx))
@@ -268,36 +264,26 @@ fn render_tab(
         })
         .aria_selected(selected)
         .map(|tab| match look {
-            Look::Shell { label, state } => tab
-                .when_some(state_icon(*state, &t), |tab, icon| tab.child(icon))
-                .child(label.clone()),
-            Look::Agent { name, role, status } => tab
-                .child(kit::role_icon(*role, if *role == Role::Reviewer { 15. } else { 13. }, &t))
-                .child(name.clone())
-                .map(|tab| match status {
-                    RunStatus::Waiting => tab.child(
-                        div().text_size(px(11.5)).font_weight(FontWeight::NORMAL).text_color(t.yellow).child("waiting for you"),
-                    ),
-                    RunStatus::Failed => tab.child(
-                        div().text_size(px(11.5)).font_weight(FontWeight::NORMAL).text_color(t.red).child("failed"),
-                    ),
-                    RunStatus::Finished => {
-                        tab.child(Icon::new(IconName::CircleCheck).size(px(12.)).text_color(t.green))
+            Look::Shell { label, state } => tab.when_some(state_icon(*state, &t), |tab, icon| tab.child(icon)).child(label.clone()),
+            Look::Agent { name, role, status } => {
+                tab.child(kit::role_icon(*role, if *role == Role::Reviewer { 15. } else { 13. }, &t)).child(name.clone()).map(|tab| {
+                    match status {
+                        RunStatus::Waiting => tab
+                            .child(div().text_size(px(11.5)).font_weight(FontWeight::NORMAL).text_color(t.yellow).child("waiting for you")),
+                        RunStatus::Failed => {
+                            tab.child(div().text_size(px(11.5)).font_weight(FontWeight::NORMAL).text_color(t.red).child("failed"))
+                        }
+                        RunStatus::Finished => tab.child(Icon::new(IconName::CircleCheck).size(px(12.)).text_color(t.green)),
+                        RunStatus::Running => tab,
                     }
-                    RunStatus::Running => tab,
-                }),
-            Look::Problems(count) => tab.child("Problems").child(
-                div()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::NORMAL)
-                    .text_color(t.text_muted)
-                    .child(count.to_string()),
-            ),
+                })
+            }
+            Look::Problems(count) => tab
+                .child("Problems")
+                .child(div().text_size(px(11.5)).font_weight(FontWeight::NORMAL).text_color(t.text_muted).child(count.to_string())),
             Look::Other(name) => tab.child(name.clone()),
         })
-        .when(selected, |tab| {
-            tab.child(div().absolute().left_0().right_0().bottom_0().h(px(2.)).bg(underline))
-        })
+        .when(selected, |tab| tab.child(div().absolute().left_0().right_0().bottom_0().h(px(2.)).bg(underline)))
         .on_click({
             let group = group.clone();
             let cover = cover.clone();
@@ -480,9 +466,8 @@ fn new_button(key: usize, workspace: &WeakEntity<Workspace>, menu: &Entity<MenuS
             ]));
             let settings = workspace.clone();
             items.push(MenuItem::new("Terminal settings…").icon(IconName::Settings).on_select(move |window, cx| {
-                let _ = settings.update(cx, |workspace, cx| {
-                    workspace.open_settings_page(crate::settings::registry::Page::Terminal, window, cx)
-                });
+                let _ = settings
+                    .update(cx, |workspace, cx| workspace.open_settings_page(crate::settings::registry::Page::Terminal, window, cx));
             }));
             let button = menus::trigger(&slot, MENU_NEW, cx);
             menus::open(&slot, MENU_NEW, items, button.top_right(), Anchor::BottomRight, 250., window, cx);
@@ -511,9 +496,11 @@ fn maximize_button(key: usize, maximized: bool, workspace: &WeakEntity<Workspace
                 .when(maximized, |this| this.bg(t.veil(0x1f)))
                 .hover(|this| this.bg(t.veil(0x14)))
                 .child(
-                    Icon::new(if maximized { IconName::Minimize2 } else { IconName::Maximize2 })
-                        .size(px(17.))
-                        .text_color(if maximized { t.text } else { t.text_secondary }),
+                    Icon::new(if maximized { IconName::Minimize2 } else { IconName::Maximize2 }).size(px(17.)).text_color(if maximized {
+                        t.text
+                    } else {
+                        t.text_secondary
+                    }),
                 ),
         )
         .cursor_pointer()
@@ -532,12 +519,7 @@ fn maximize_button(key: usize, maximized: bool, workspace: &WeakEntity<Workspace
 }
 
 /// "No terminals open": one button to start, and the commands you ran most.
-pub(super) fn render_cover(
-    group: &TabGroupContext,
-    workspace: &WeakEntity<Workspace>,
-    _: &mut Window,
-    cx: &mut App,
-) -> AnyElement {
+pub(super) fn render_cover(group: &TabGroupContext, workspace: &WeakEntity<Workspace>, _: &mut Window, cx: &mut App) -> AnyElement {
     let t = tokens(cx);
     let commands = terminal::frequent_commands(2);
     let key = group.node().as_u64() as usize;
@@ -551,13 +533,7 @@ pub(super) fn render_cover(
         .justify_center()
         .gap(px(10.))
         .bg(t.panel_bg)
-        .child(
-            div()
-                .text_size(px(13.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(t.text)
-                .child("No terminals open"),
-        )
+        .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("No terminals open"))
         .child(
             Btn::new("dove-cover-new", "New terminal")
                 .primary()

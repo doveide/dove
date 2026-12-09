@@ -176,10 +176,19 @@ pub enum Control {
     Segmented(&'static [Choice]),
     /// A stepper with a unit; a typed value outside `min..=max` is refused
     /// inline and the old one stays.
-    Number { min: f64, max: f64, step: f64, unit: &'static str },
+    Number {
+        min: f64,
+        max: f64,
+        step: f64,
+        unit: &'static str,
+    },
     /// A list of strings, each with ×, and Add (its field's placeholder).
-    Chips { add: &'static str },
-    Text { placeholder: &'static str },
+    Chips {
+        add: &'static str,
+    },
+    Text {
+        placeholder: &'static str,
+    },
     /// The page's own control in the standard row.
     Custom(Render),
     /// The page's own element in place of the whole row.
@@ -230,14 +239,7 @@ pub struct Setting {
 }
 
 impl Setting {
-    pub const fn new(
-        id: &'static str,
-        page: Page,
-        section: &'static str,
-        label: &'static str,
-        default: Def,
-        control: Control,
-    ) -> Self {
+    pub const fn new(id: &'static str, page: Page, section: &'static str, label: &'static str, default: Def, control: Control) -> Self {
         Self {
             id,
             page,
@@ -318,7 +320,8 @@ impl Setting {
     /// Whether it is a value at all (custom blocks and custom controls
     /// with no default keep their state elsewhere).
     pub fn has_value(&self) -> bool {
-        !matches!(self.control, Control::Block(_) | Control::Header(_) | Control::Note(_) | Control::NoteWith(_)) && self.default != Def::Null
+        !matches!(self.control, Control::Block(_) | Control::Header(_) | Control::Note(_) | Control::NoteWith(_))
+            && self.default != Def::Null
     }
 
     /// Whether it shows in this app.
@@ -353,11 +356,9 @@ impl Setting {
             (_, Value::Number(n)) => number(n),
             (_, Value::String(text)) => text.clone(),
             (_, Value::Array(items)) if items.is_empty() => "none".to_string(),
-            (_, Value::Array(items)) => items
-                .iter()
-                .map(|item| item.as_str().map_or_else(|| item.to_string(), str::to_string))
-                .collect::<Vec<_>>()
-                .join(", "),
+            (_, Value::Array(items)) => {
+                items.iter().map(|item| item.as_str().map_or_else(|| item.to_string(), str::to_string)).collect::<Vec<_>>().join(", ")
+            }
             (_, value) => value.to_string(),
         }
     }
@@ -406,8 +407,7 @@ pub fn all() -> impl Iterator<Item = &'static Setting> {
     pages().iter().flat_map(|page| page.settings.iter())
 }
 
-static BY_ID: LazyLock<HashMap<&'static str, &'static Setting>> =
-    LazyLock::new(|| all().map(|setting| (setting.id, setting)).collect());
+static BY_ID: LazyLock<HashMap<&'static str, &'static Setting>> = LazyLock::new(|| all().map(|setting| (setting.id, setting)).collect());
 
 /// The setting `id`.
 pub fn find(id: &str) -> Option<&'static Setting> {
@@ -430,11 +430,8 @@ pub fn sections<'a>(settings: impl IntoIterator<Item = &'a Setting>) -> Vec<(&'s
 /// Whether `setting` (on page `page_title`) matches every word of `query`,
 /// case-insensitively, in its label, description, words, section or page.
 pub fn matches(setting: &Setting, page_title: &str, query: &str) -> bool {
-    let haystack = format!(
-        "{} {} {} {} {} {}",
-        setting.label, setting.description, setting.words, setting.section, page_title, setting.id
-    )
-    .to_lowercase();
+    let haystack = format!("{} {} {} {} {} {}", setting.label, setting.description, setting.words, setting.section, page_title, setting.id)
+        .to_lowercase();
     let mut words = query.split_whitespace().peekable();
     words.peek().is_some() && words.all(|word| haystack.contains(&word.to_lowercase()))
 }
@@ -496,10 +493,18 @@ mod tests {
 
     #[test]
     fn values_read_as_the_row_says_them() {
-        let stepper = Setting::new("a.b", Page::Editor, "", "", Def::Int(300), Control::Number { min: 0., max: 2000., step: 50., unit: "ms" });
+        let stepper =
+            Setting::new("a.b", Page::Editor, "", "", Def::Int(300), Control::Number { min: 0., max: 2000., step: 50., unit: "ms" });
         assert_eq!(stepper.describe(&serde_json::json!(300.0)), "300 ms");
         assert_eq!(stepper.describe(&serde_json::json!(1500)), "1,500 ms");
-        let lines = Setting::new("a.e", Page::Terminal, "", "", Def::Int(10_000), Control::Number { min: 100., max: 100_000., step: 1_000., unit: "" });
+        let lines = Setting::new(
+            "a.e",
+            Page::Terminal,
+            "",
+            "",
+            Def::Int(10_000),
+            Control::Number { min: 100., max: 100_000., step: 1_000., unit: "" },
+        );
         assert_eq!(lines.describe(&serde_json::json!(10_000)), "10,000");
         let chips = Setting::new("a.f", Page::Agents, "", "", Def::Strs(&[]), Control::Chips { add: "" });
         assert_eq!(chips.describe(&serde_json::json!([])), "none");

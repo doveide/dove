@@ -86,7 +86,8 @@ fn tolerant(text: &str, old: &str, new: &str) -> Tolerant {
             None => line.to_owned(),
         }
     };
-    let new_lines: Vec<String> = if new.is_empty() { Vec::new() } else { new.strip_suffix('\n').unwrap_or(new).split('\n').map(fit).collect() };
+    let new_lines: Vec<String> =
+        if new.is_empty() { Vec::new() } else { new.strip_suffix('\n').unwrap_or(new).split('\n').map(fit).collect() };
     let mut out: Vec<String> = lines[..at].iter().map(|line| (*line).to_owned()).collect();
     out.extend(new_lines);
     out.extend(lines[at + old_lines.len()..].iter().map(|line| (*line).to_owned()));
@@ -139,7 +140,12 @@ fn no_match(which: &str, display: &str, text: &str, old: &str) -> Failure {
             let last = (at + old_lines.len()) as u32;
             let differs = old_lines.iter().enumerate().find(|(k, line)| lines.get(at + k).is_none_or(|have| have != *line));
             let detail = differs.map_or(String::new(), |(k, line)| {
-                format!("\nFirst difference, line {}:\n  old:  {}\n  file: {}", at + k + 1, quote(line), quote(lines.get(at + k).copied().unwrap_or("")))
+                format!(
+                    "\nFirst difference, line {}:\n  old:  {}\n  file: {}",
+                    at + k + 1,
+                    quote(line),
+                    quote(lines.get(at + k).copied().unwrap_or(""))
+                )
             });
             let rows: BTreeSet<u32> = (first..=last.min(first + 11)).collect();
             format!(
@@ -166,10 +172,8 @@ fn ambiguous(which: &str, display: &str, text: &str, old: &str, count: usize) ->
             break;
         }
     }
-    let shown: Vec<String> = places
-        .iter()
-        .map(|&line| numbered::rows(&lines, &(line.saturating_sub(1).max(1)..=line + 1).collect()).0)
-        .collect();
+    let shown: Vec<String> =
+        places.iter().map(|&line| numbered::rows(&lines, &(line.saturating_sub(1).max(1)..=line + 1).collect()).0).collect();
     Failure::new(
         kind::AMBIGUOUS_MATCH,
         format!(

@@ -107,12 +107,7 @@ pub fn layout<K: Eq + Hash + Clone>(commits: &[GraphCommit<K>], pins: &[Pin<K>])
             .collect();
         let pinned = pin_of.get(&commit.id).copied();
         let lane = pinned
-            .or_else(|| {
-                expecting
-                    .iter()
-                    .copied()
-                    .find(|&lane| lanes[lane].as_ref().is_some_and(|slot| slot.first))
-            })
+            .or_else(|| expecting.iter().copied().find(|&lane| lanes[lane].as_ref().is_some_and(|slot| slot.first)))
             .or_else(|| expecting.first().copied())
             .unwrap_or_else(|| free_lane(&mut lanes, row, &reserved, None));
         let color = match pinned {
@@ -129,25 +124,12 @@ pub fn layout<K: Eq + Hash + Clone>(commits: &[GraphCommit<K>], pins: &[Pin<K>])
         let mut segments = Vec::with_capacity(lanes.len() + commit.parents.len() + 1);
         for (ix, slot) in lanes.iter().enumerate() {
             match slot {
-                Some(slot) if slot.expect == commit.id => segments.push(Segment {
-                    from: ix,
-                    to: lane,
-                    span: Span::Top,
-                    color: slot.color,
-                }),
-                Some(slot) => segments.push(Segment {
-                    from: ix,
-                    to: ix,
-                    span: Span::Full,
-                    color: slot.color,
-                }),
+                Some(slot) if slot.expect == commit.id => segments.push(Segment { from: ix, to: lane, span: Span::Top, color: slot.color }),
+                Some(slot) => segments.push(Segment { from: ix, to: ix, span: Span::Full, color: slot.color }),
                 // A pinned rail above its chain's first commit.
-                None if ix < pin_count && pins[ix].rail && row < pin_first[ix] => segments.push(Segment {
-                    from: ix,
-                    to: ix,
-                    span: Span::Full,
-                    color: ix,
-                }),
+                None if ix < pin_count && pins[ix].rail && row < pin_first[ix] => {
+                    segments.push(Segment { from: ix, to: ix, span: Span::Full, color: ix })
+                }
                 None => {}
             }
         }
@@ -158,12 +140,7 @@ pub fn layout<K: Eq + Hash + Clone>(commits: &[GraphCommit<K>], pins: &[Pin<K>])
             && row > 0
             && !expecting.contains(&lane)
         {
-            segments.push(Segment {
-                from: lane,
-                to: lane,
-                span: Span::Top,
-                color: pin,
-            });
+            segments.push(Segment { from: lane, to: lane, span: Span::Top, color: pin });
         }
         for &ix in &expecting {
             lanes[ix] = None;
@@ -174,22 +151,11 @@ pub fn layout<K: Eq + Hash + Clone>(commits: &[GraphCommit<K>], pins: &[Pin<K>])
 
         let mut parents = commit.parents.iter();
         if let Some(first) = parents.next() {
-            lanes[lane] = Some(Slot {
-                expect: first.clone(),
-                color,
-                first: true,
-            });
-            segments.push(Segment {
-                from: lane,
-                to: lane,
-                span: Span::Bottom,
-                color,
-            });
+            lanes[lane] = Some(Slot { expect: first.clone(), color, first: true });
+            segments.push(Segment { from: lane, to: lane, span: Span::Bottom, color });
         }
         for parent in parents {
-            let waiting = lanes
-                .iter()
-                .position(|slot| slot.as_ref().is_some_and(|slot| slot.expect == *parent));
+            let waiting = lanes.iter().position(|slot| slot.as_ref().is_some_and(|slot| slot.expect == *parent));
             let (target, target_color) = match waiting {
                 Some(ix) => (ix, lanes[ix].as_ref().map_or(color, |slot| slot.color)),
                 None => match pin_of.get(parent).copied() {
@@ -197,11 +163,7 @@ pub fn layout<K: Eq + Hash + Clone>(commits: &[GraphCommit<K>], pins: &[Pin<K>])
                     // the chain has not reached this row yet.
                     Some(pin) if pin != lane => {
                         if lanes[pin].is_none() {
-                            lanes[pin] = Some(Slot {
-                                expect: parent.clone(),
-                                color: pin,
-                                first: false,
-                            });
+                            lanes[pin] = Some(Slot { expect: parent.clone(), color: pin, first: false });
                         }
                         (pin, pin)
                     }
@@ -209,39 +171,19 @@ pub fn layout<K: Eq + Hash + Clone>(commits: &[GraphCommit<K>], pins: &[Pin<K>])
                         let ix = free_lane(&mut lanes, row, &reserved, Some(lane));
                         let new_color = next_color;
                         next_color += 1;
-                        lanes[ix] = Some(Slot {
-                            expect: parent.clone(),
-                            color: new_color,
-                            first: false,
-                        });
+                        lanes[ix] = Some(Slot { expect: parent.clone(), color: new_color, first: false });
                         (ix, new_color)
                     }
                 },
             };
-            segments.push(Segment {
-                from: lane,
-                to: target,
-                span: Span::Bottom,
-                color: target_color,
-            });
+            segments.push(Segment { from: lane, to: target, span: Span::Bottom, color: target_color });
         }
 
         while lanes.len() > pin_count && lanes.last().is_some_and(Option::is_none) {
             lanes.pop();
         }
-        let width = segments
-            .iter()
-            .map(|segment| segment.from.max(segment.to))
-            .chain([lane])
-            .max()
-            .unwrap_or(0)
-            + 1;
-        rows.push(GraphRow {
-            lane,
-            color,
-            segments,
-            width,
-        });
+        let width = segments.iter().map(|segment| segment.from.max(segment.to)).chain([lane]).max().unwrap_or(0) + 1;
+        rows.push(GraphRow { lane, color, segments, width });
     }
     rows
 }
@@ -270,16 +212,11 @@ mod tests {
     use super::*;
 
     fn commit(id: &'static str, parents: &[&'static str]) -> GraphCommit<&'static str> {
-        GraphCommit {
-            id,
-            parents: parents.to_vec(),
-        }
+        GraphCommit { id, parents: parents.to_vec() }
     }
 
     fn has(row: &GraphRow, from: usize, to: usize, span: Span) -> bool {
-        row.segments
-            .iter()
-            .any(|segment| segment.from == from && segment.to == to && segment.span == span)
+        row.segments.iter().any(|segment| segment.from == from && segment.to == to && segment.span == span)
     }
 
     #[test]
@@ -297,12 +234,7 @@ mod tests {
     #[test]
     fn branch_and_merge_open_and_close_a_lane() {
         // m merges f into the line through b; f and b both come from a.
-        let commits = [
-            commit("m", &["b", "f"]),
-            commit("f", &["a"]),
-            commit("b", &["a"]),
-            commit("a", &[]),
-        ];
+        let commits = [commit("m", &["b", "f"]), commit("f", &["a"]), commit("b", &["a"]), commit("a", &[])];
         let rows = layout(&commits, &[]);
         assert_eq!(rows[0].lane, 0);
         assert!(has(&rows[0], 0, 1, Span::Bottom), "the merge opens lane 1 for its second parent");
@@ -320,13 +252,7 @@ mod tests {
 
     #[test]
     fn freed_lanes_are_reused() {
-        let commits = [
-            commit("x", &["a"]),
-            commit("y", &["a"]),
-            commit("a", &["r"]),
-            commit("z", &["r"]),
-            commit("r", &[]),
-        ];
+        let commits = [commit("x", &["a"]), commit("y", &["a"]), commit("a", &["r"]), commit("z", &["r"]), commit("r", &[])];
         let rows = layout(&commits, &[]);
         assert_eq!(rows[0].lane, 0);
         assert_eq!(rows[1].lane, 1);
@@ -350,16 +276,7 @@ mod tests {
             commit("m1", &["m0"]),
             commit("m0", &[]),
         ];
-        let pins = [
-            Pin {
-                chain: vec!["work", "s3", "s2", "s1"],
-                rail: false,
-            },
-            Pin {
-                chain: vec!["m2", "m1", "m0"],
-                rail: true,
-            },
-        ];
+        let pins = [Pin { chain: vec!["work", "s3", "s2", "s1"], rail: false }, Pin { chain: vec!["m2", "m1", "m0"], rail: true }];
         let rows = layout(&commits, &pins);
         for row in &rows[..4] {
             assert_eq!(row.lane, 0);

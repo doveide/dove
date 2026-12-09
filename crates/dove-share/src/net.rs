@@ -79,15 +79,36 @@ pub(crate) fn is_direct(conn: &Connection) -> bool {
 /// What the connection tasks tell the session task.
 pub(crate) enum Net {
     /// Host: someone said hello.
-    Hello { conn: Connection, send: SendStream, recv: RecvStream, info: PeerInfo },
+    Hello {
+        conn: Connection,
+        send: SendStream,
+        recv: RecvStream,
+        info: PeerInfo,
+    },
     /// Guest: a connection attempt to the host worked.
-    Connected { conn: Connection, send: SendStream, recv: RecvStream },
+    Connected {
+        conn: Connection,
+        send: SendStream,
+        recv: RecvStream,
+    },
     /// Guest: a connection attempt to the host failed.
     ConnectFailed(String),
-    Frame { peer: PeerId, wire: u64, frame: Frame },
-    Bulk { peer: PeerId, wire: u64, frame: Frame },
+    Frame {
+        peer: PeerId,
+        wire: u64,
+        frame: Frame,
+    },
+    Bulk {
+        peer: PeerId,
+        wire: u64,
+        frame: Frame,
+    },
     /// The connection is gone.
-    Gone { peer: PeerId, wire: u64, reason: String },
+    Gone {
+        peer: PeerId,
+        wire: u64,
+        reason: String,
+    },
 }
 
 /// One connection to a peer: its control stream's writer and reader, and
@@ -253,9 +274,7 @@ impl Budget {
     /// Holds `len` bytes, or `None` (with a log line when it starts
     /// turning things away) when they'd go over the cap.
     fn hold(&self, len: usize, peer: &PeerId, what: &str) -> Option<Held> {
-        let fits = self
-            .used
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| (used + len <= self.cap).then_some(used + len));
+        let fits = self.used.try_update(Ordering::AcqRel, Ordering::Acquire, |used| (used + len <= self.cap).then_some(used + len));
         if fits.is_ok() {
             self.full.store(false, Ordering::Relaxed);
             return Some(Held { used: self.used.clone(), len });
@@ -337,11 +356,7 @@ impl Pings {
     /// The [`ShareEvent::Link`] a pong from `peer` completes.
     pub(crate) fn pong(&mut self, peer: &PeerId, nonce: u64, conn: &Connection) -> Option<ShareEvent> {
         let (pinged, at) = self.sent.remove(&nonce)?;
-        (&pinged == peer).then(|| ShareEvent::Link {
-            peer: pinged,
-            rtt_ms: at.elapsed().as_millis() as u64,
-            direct: is_direct(conn),
-        })
+        (&pinged == peer).then(|| ShareEvent::Link { peer: pinged, rtt_ms: at.elapsed().as_millis() as u64, direct: is_direct(conn) })
     }
 
     /// Forgets pings that never got an answer.

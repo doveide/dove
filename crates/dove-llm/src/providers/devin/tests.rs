@@ -73,13 +73,7 @@ fn assistant(api: Api, provider: &str, model_id: &str, stop: StopReason, content
 }
 
 fn tool_result(id: &str, content: Vec<Content>) -> Message {
-    Message::ToolResult(ToolResultMessage {
-        tool_call_id: id.into(),
-        tool_name: "read".into(),
-        content,
-        is_error: false,
-        timestamp: 2,
-    })
+    Message::ToolResult(ToolResultMessage { tool_call_id: id.into(), tool_name: "read".into(), content, is_error: false, timestamp: 2 })
 }
 
 fn text(text: &str) -> Content {
@@ -100,10 +94,13 @@ fn streams_thinking_text_and_tool_calls_with_the_cli_identity() {
             msg.string(3, "Hel");
         }),
         // A gzipped data frame.
-        frame(&gzip(&response(|msg| {
-            msg.string(3, "lo");
-        }))
-        .unwrap(), COMPRESSED_FLAG),
+        frame(
+            &gzip(&response(|msg| {
+                msg.string(3, "lo");
+            }))
+            .unwrap(),
+            COMPRESSED_FLAG,
+        ),
         data(|msg| {
             msg.bytes_always(6, &tool_call("call-1", "read", r#"{"path":"#));
         }),
@@ -131,25 +128,20 @@ fn streams_thinking_text_and_tool_calls_with_the_cli_identity() {
             strict: false,
         }],
     };
-    let opts = StreamOptions {
-        session_id: Some("cascade-1".into()),
-        max_tokens: Some(1000),
-        temperature: Some(0.0),
-        ..Default::default()
-    };
+    let opts = StreamOptions { session_id: Some("cascade-1".into()), max_tokens: Some(1000), temperature: Some(0.0), ..Default::default() };
     let (events, message) = collect(&DevinProvider, &model, &ctx, &opts, &api_key("aaa.bbb.ccc"));
 
     assert_eq!(message.stop_reason, StopReason::ToolUse, "{:?}", message.error_message);
-    assert_eq!(message.content, vec![
-        Content::Thinking { thinking: "plan".into(), thinking_signature: Some("sig".into()) },
-        text("Hello"),
-        Content::ToolCall { id: "call-1".into(), name: "read".into(), arguments: json!({ "path": "a.rs" }), thought_signature: None },
-    ]);
-    assert_eq!(message.response_id.as_deref(), Some("bot-1"));
     assert_eq!(
-        (message.usage.input, message.usage.output, message.usage.cache_read, message.usage.cache_write),
-        (100, 20, 50, 5)
+        message.content,
+        vec![
+            Content::Thinking { thinking: "plan".into(), thinking_signature: Some("sig".into()) },
+            text("Hello"),
+            Content::ToolCall { id: "call-1".into(), name: "read".into(), arguments: json!({ "path": "a.rs" }), thought_signature: None },
+        ]
     );
+    assert_eq!(message.response_id.as_deref(), Some("bot-1"));
+    assert_eq!((message.usage.input, message.usage.output, message.usage.cache_read, message.usage.cache_write), (100, 20, 50, 5));
     assert!(message.usage.cost.total > 0.0, "priced");
     assert_eq!(text_of(&events), "Hello");
     let arguments: Vec<&str> = events
@@ -312,7 +304,8 @@ fn foreign_tool_ids_are_capped_and_stay_paired_with_their_results() {
     let model = devin("");
     for call_id in [format!("call_{}", "a".repeat(32)), format!("call_{}", "a".repeat(80))] {
         let composite = format!("{call_id}|fc_{}", "b".repeat(50));
-        let call = Content::ToolCall { id: composite.clone(), name: "read".into(), arguments: json!({ "path": "a.ts" }), thought_signature: None };
+        let call =
+            Content::ToolCall { id: composite.clone(), name: "read".into(), arguments: json!({ "path": "a.ts" }), thought_signature: None };
         let messages = vec![
             user("start"),
             assistant(Api::OpenAiCodexResponses, "openai-codex", "gpt-5.6-sol", StopReason::ToolUse, vec![call]),
@@ -330,8 +323,12 @@ fn foreign_tool_ids_are_capped_and_stay_paired_with_their_results() {
     }
 
     // Opaque pipe-bearing ids from other APIs keep every segment.
-    let calls = ["call_A|first", "call_A|second"]
-        .map(|id| Content::ToolCall { id: id.into(), name: "read".into(), arguments: json!({}), thought_signature: None });
+    let calls = ["call_A|first", "call_A|second"].map(|id| Content::ToolCall {
+        id: id.into(),
+        name: "read".into(),
+        arguments: json!({}),
+        thought_signature: None,
+    });
     let messages = vec![
         user("start"),
         assistant(Api::OpenAiChat, "openrouter", "some-model", StopReason::ToolUse, calls.to_vec()),
@@ -352,12 +349,13 @@ fn images_ride_as_image_data_or_become_the_placeholder() {
     let shot = || vec![text("shot"), Content::Image { data: "iVBORw0KGgo=".into(), mime_type: "image/png".into() }];
     let messages = vec![
         Message::User(UserMessage { content: shot(), timestamp: 1 }),
-        assistant(Api::DevinAgent, "devin", "swe-1-6", StopReason::ToolUse, vec![Content::ToolCall {
-            id: "t1".into(),
-            name: "read".into(),
-            arguments: json!({}),
-            thought_signature: None,
-        }]),
+        assistant(
+            Api::DevinAgent,
+            "devin",
+            "swe-1-6",
+            StopReason::ToolUse,
+            vec![Content::ToolCall { id: "t1".into(), name: "read".into(), arguments: json!({}), thought_signature: None }],
+        ),
         tool_result("t1", shot()),
     ];
     let mut vision = devin("");
@@ -396,13 +394,7 @@ fn error_of(message: &AssistantMessage) -> &str {
 #[test]
 fn trailer_errors_end_the_turn_and_large_histories_overflow() {
     let big = "x".repeat(600 * 1024);
-    let history = || {
-        vec![
-            user(&big),
-            assistant(Api::DevinAgent, "devin", "swe-1-6", StopReason::Stop, vec![text("ok")]),
-            user("now"),
-        ]
-    };
+    let history = || vec![user(&big), assistant(Api::DevinAgent, "devin", "swe-1-6", StopReason::Stop, vec![text("ok")]), user("now")];
 
     let (_, message) = stream_turn(history(), vec![trailer(INTERNAL)]);
     let error = error_of(&message);
@@ -436,9 +428,12 @@ fn trailer_errors_end_the_turn_and_large_histories_overflow() {
     assert_eq!(error_of(&message), format!("Devin Connect frame length 4294967295 exceeds {MAX_FRAME_PAYLOAD}-byte cap"));
 
     // A clean end without a trailer is a normal stop.
-    let (events, message) = stream_turn(vec![user("hi")], vec![data(|msg| {
-        msg.string(3, "done");
-    })]);
+    let (events, message) = stream_turn(
+        vec![user("hi")],
+        vec![data(|msg| {
+            msg.string(3, "done");
+        })],
+    );
     assert_eq!((message.stop_reason, text_of(&events).as_str()), (StopReason::Stop, "done"));
 }
 
@@ -452,12 +447,18 @@ fn trailer_details_are_summarized_and_bounded() {
         { "type": "google.rpc.DebugInfo", "debug": { "detail": "field X rejected" } }
     ] } });
     let debug = trailer_error(&debug.to_string()).unwrap();
-    assert_eq!(debug.formatted, r#"Devin stream error invalid_argument: Error [details: google.rpc.DebugInfo: {"detail":"field X rejected"}]"#);
+    assert_eq!(
+        debug.formatted,
+        r#"Devin stream error invalid_argument: Error [details: google.rpc.DebugInfo: {"detail":"field X rejected"}]"#
+    );
 
-    let malformed = trailer_error(r#"{"error":{"code":"invalid_argument","message":"boom","details":[null,42,{},{"type":"grpc-status-details-bin"}]}}"#);
+    let malformed = trailer_error(
+        r#"{"error":{"code":"invalid_argument","message":"boom","details":[null,42,{},{"type":"grpc-status-details-bin"}]}}"#,
+    );
     assert_eq!(malformed.unwrap().formatted, "Devin stream error invalid_argument: boom [details: grpc-status-details-bin]");
 
-    let value = trailer_error(r#"{"error":{"code":"x","message":"Error","details":[{"type":"google.rpc.ErrorInfo","value":"encoded-evidence"}]}}"#);
+    let value =
+        trailer_error(r#"{"error":{"code":"x","message":"Error","details":[{"type":"google.rpc.ErrorInfo","value":"encoded-evidence"}]}}"#);
     assert!(value.unwrap().formatted.ends_with("[details: google.rpc.ErrorInfo: encoded-evidence]"));
 
     let huge = json!({ "error": { "code": "invalid_argument", "message": "Error", "details": [

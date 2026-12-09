@@ -127,14 +127,7 @@ impl Cdp {
 
     /// Call `method` (on a tab's session, or the browser) and wait for the
     /// answer, at most `timeout`; the error is the model-facing reason.
-    pub fn call(
-        &self,
-        method: &str,
-        params: Json,
-        session: Option<&str>,
-        timeout: Duration,
-        abort: &AbortSignal,
-    ) -> Result<Json, String> {
+    pub fn call(&self, method: &str, params: Json, session: Option<&str>, timeout: Duration, abort: &AbortSignal) -> Result<Json, String> {
         if self.closed() {
             return Err(CLOSED.into());
         }
@@ -195,12 +188,7 @@ impl Cdp {
 
     /// Wait until `ready` returns a value (checked on every event and at
     /// least every 100 ms), at most `timeout`.
-    pub fn wait_for<T>(
-        &self,
-        timeout: Duration,
-        abort: &AbortSignal,
-        mut ready: impl FnMut(&Events) -> Option<T>,
-    ) -> Result<T, Waited> {
+    pub fn wait_for<T>(&self, timeout: Duration, abort: &AbortSignal, mut ready: impl FnMut(&Events) -> Option<T>) -> Result<T, Waited> {
         let deadline = Instant::now() + timeout;
         let mut state = lock(&self.inner.state);
         loop {
@@ -487,10 +475,7 @@ impl TabEvents {
 
     /// Requests that keep the network busy.
     pub fn busy(&self, now: Instant) -> usize {
-        self.requests
-            .values()
-            .filter(|request| !request.long_lived && now.duration_since(request.seen) < LONG_POLL)
-            .count()
+        self.requests.values().filter(|request| !request.long_lived && now.duration_since(request.seen) < LONG_POLL).count()
     }
 
     /// The console errors and failed requests since the last `console`
@@ -617,10 +602,8 @@ impl TabEvents {
                     "assert" => "error",
                     other => other,
                 };
-                let text = params["args"]
-                    .as_array()
-                    .map(|args| args.iter().map(remote_text).collect::<Vec<_>>().join(" "))
-                    .unwrap_or_default();
+                let text =
+                    params["args"].as_array().map(|args| args.iter().map(remote_text).collect::<Vec<_>>().join(" ")).unwrap_or_default();
                 let frame = &params["stackTrace"]["callFrames"][0];
                 let at = location(frame["url"].as_str(), frame["lineNumber"].as_i64());
                 self.push_console(format!("[{level}] {text}{at}"), level == "error");
@@ -1010,7 +993,8 @@ mod tests {
         tab.apply("Runtime.exceptionThrown", &json!({ "exceptionDetails": { "text": "Uncaught on the old page" } }), now);
         assert_eq!(tab.untold().0, 1, "the console error; all 502 exceptions are told");
         let (news, dropped) = tab.take_news();
-        let told = |text: &str, times, earlier| Told { news: News::Threw(format!("[page error] Uncaught {text}")), times, earlier, local: false };
+        let told =
+            |text: &str, times, earlier| Told { news: News::Threw(format!("[page error] Uncaught {text}")), times, earlier, local: false };
         assert_eq!(news, [told("on the old page", 1, true), told("again", 500, false), told("on the old page", 1, false)]);
         assert_eq!((dropped, tab.untold().0), (0, 1));
 
@@ -1086,9 +1070,7 @@ mod tests {
         events.tabs.insert("S1".into(), TabEvents::new("T1", "about:blank", false));
         let mut sends = Vec::new();
         let mut observed = Vec::new();
-        let created = |opener: &str, id: &str| {
-            json!({ "targetInfo": { "targetId": id, "type": "page", "openerId": opener } })
-        };
+        let created = |opener: &str, id: &str| json!({ "targetInfo": { "targetId": id, "type": "page", "openerId": opener } });
         events.apply("Target.targetCreated", &created("other", "T9"), None, Instant::now(), &mut sends, &mut observed);
         assert!(sends.is_empty(), "not opened by one of our tabs");
         events.apply("Target.targetCreated", &created("T1", "T2"), None, Instant::now(), &mut sends, &mut observed);
@@ -1136,7 +1118,14 @@ mod tests {
             &mut sends,
             &mut observed,
         );
-        events.apply("Runtime.exceptionThrown", &json!({ "exceptionDetails": { "text": "Uncaught" } }), Some("S1"), now, &mut sends, &mut observed);
+        events.apply(
+            "Runtime.exceptionThrown",
+            &json!({ "exceptionDetails": { "text": "Uncaught" } }),
+            Some("S1"),
+            now,
+            &mut sends,
+            &mut observed,
+        );
         let last = Tally { errors: 1, requests: 1, failed: 1 };
         assert_eq!(observed.last(), Some(&Observed::Tally(last)), "a redirect is no new request");
         assert_eq!(observed.len(), 3, "only changes are told");

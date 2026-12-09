@@ -248,8 +248,7 @@ pub struct McpServerAuth {
 /// servers and restart those whose config changed ([`McpHub::refresh`]).
 pub fn mcp_servers(cwd: &Path) -> anyhow::Result<Vec<McpServerAuth>> {
     let runtime = runtime()?;
-    let hubs: Vec<Arc<McpHub>> =
-        runtime.hubs.lock().unwrap_or_else(PoisonError::into_inner).iter().filter_map(Weak::upgrade).collect();
+    let hubs: Vec<Arc<McpHub>> = runtime.hubs.lock().unwrap_or_else(PoisonError::into_inner).iter().filter_map(Weak::upgrade).collect();
     let configs = load_mcp_configs(cwd, &runtime.agent_dir);
     for hub in hubs.iter().filter(|hub| hub.runs_in(cwd)) {
         hub.refresh(&configs);
@@ -258,9 +257,10 @@ pub fn mcp_servers(cwd: &Path) -> anyhow::Result<Vec<McpServerAuth>> {
         .into_iter()
         .map(|config| {
             let url = config.url().map(str::to_owned);
-            let status = hubs.iter().rev().find_map(|hub| {
-                hub.statuses().into_iter().find(|(name, _)| *name == config.name).map(|(_, status)| status)
-            });
+            let status = hubs
+                .iter()
+                .rev()
+                .find_map(|hub| hub.statuses().into_iter().find(|(name, _)| *name == config.name).map(|(_, status)| status));
             McpServerAuth {
                 signed_in: url.as_deref().is_some_and(|url| runtime.auth.mcp_signed_in(url)),
                 needs_approval: config.needs_approval.then(|| command_line(&config.transport)).flatten(),
@@ -406,7 +406,7 @@ fn project_hub(runtime: &Runtime, cwd: &Path) -> Option<(Arc<McpHub>, bool)> {
         None => {
             let auth = Some(runtime.mcp_auth.clone() as Arc<dyn McpAuth>);
             (McpHub::start(configs, vec![cwd.to_path_buf()], auth), true)
-        },
+        }
     })
 }
 
@@ -625,10 +625,7 @@ fn keep_cost(runtime: &Runtime, label: &str, reply: &dove_llm::AssistantMessage)
 /// `model`'s sign-in and the API that talks to it.
 fn sign_in<'a>(runtime: &'a Runtime, model: &dove_llm::Model) -> anyhow::Result<(dove_llm::ResolvedAuth, &'a dyn dove_llm::Provider)> {
     use dove_llm::CredentialSource as _;
-    let auth = runtime
-        .auth
-        .resolve(&model.provider)?
-        .with_context(|| format!("Not signed in to {}.", model.provider))?;
+    let auth = runtime.auth.resolve(&model.provider)?.with_context(|| format!("Not signed in to {}.", model.provider))?;
     let provider = runtime.providers.get(model.api).with_context(|| format!("dove can't talk to {}'s API.", model.provider))?;
     Ok((auth, provider))
 }
@@ -715,10 +712,7 @@ mod tests {
     #[test]
     fn installed_only_with_a_credential_or_local_model() {
         assert_eq!(install_state(Ok(true)), (InstallState::Installed, Some(true)));
-        assert_eq!(
-            install_state(Ok(false)),
-            (InstallState::Unavailable("Sign in or add an API key".into()), Some(false))
-        );
+        assert_eq!(install_state(Ok(false)), (InstallState::Unavailable("Sign in or add an API key".into()), Some(false)));
         let (state, signed_in) = install_state(Err(anyhow::anyhow!("no configuration directory")));
         assert_eq!((state, signed_in), (InstallState::Unavailable("no configuration directory".into()), None));
         assert!(agent_dir().is_some_and(|dir| dir.ends_with("dove/agent")));

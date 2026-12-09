@@ -9,8 +9,8 @@
 
 use std::{sync::Arc, time::Instant};
 
-use dove_os::desktop::{self, Control, Node, Part, Patience, part};
 pub(crate) use dove_os::desktop::TopWindow;
+use dove_os::desktop::{self, Control, Node, Part, Patience, part};
 
 use super::{downscale_rgb, encode_png, fit_scale};
 
@@ -346,11 +346,27 @@ mod tests {
         let labels = control("Static", 0, 65535, "Disk full.");
         let plain = |controls: &[Control]| from_controls(controls, None).plain;
         assert!(plain(&[labels.clone(), control("Button", 1, 1, "OK")]));
-        assert!(plain(&[labels.clone(), control("Button", 0, 4, "&Retry"), control("Button", 0, 2, "Cancel"), control("Button", 0, 9, "Help")]));
+        assert!(plain(&[
+            labels.clone(),
+            control("Button", 0, 4, "&Retry"),
+            control("Button", 0, 2, "Cancel"),
+            control("Button", 0, 9, "Help")
+        ]));
         // A task dialog: its answers are buttons, its text is drawn on a surface of its own.
-        assert!(plain(&[control("DirectUIHWND", 0, 0, ""), control("CtrlNotifySink", 0, 0, ""), control("Button", 0, 6, "&Yes"), control("Button", 0, 7, "&No")]));
+        assert!(plain(&[
+            control("DirectUIHWND", 0, 0, ""),
+            control("CtrlNotifySink", 0, 0, ""),
+            control("Button", 0, 6, "&Yes"),
+            control("Button", 0, 7, "&No")
+        ]));
         // A wizard's page inside its window, with Back, Next and Cancel.
-        assert!(plain(&[control("#32770", 0, 0, ""), labels.clone(), control("Button", 0, 3, "< &Back"), control("Button", 1, 1, "&Next >"), control("Button", 0, 2, "Cancel")]));
+        assert!(plain(&[
+            control("#32770", 0, 0, ""),
+            labels.clone(),
+            control("Button", 0, 3, "< &Back"),
+            control("Button", 1, 1, "&Next >"),
+            control("Button", 0, 2, "Cancel")
+        ]));
         assert!(!plain(std::slice::from_ref(&labels)), "nothing to press");
         assert!(!plain(&[labels.clone(), control("Button", 0, 1000, "&Add")]), "a button of the program's own");
         assert!(!plain(&[labels.clone(), control("Button", 1, 1, "OK"), control("Edit", 0x80, 1001, "")]), "something to type into");
@@ -472,7 +488,11 @@ mod tests {
         // tree fills in what the controls don't say, and no more.
         let button = |name: &str, default| Button { name: name.into(), default };
         let controls = Contents { buttons: vec![button("Yes", false), button("No", false)], plain: true, ..Contents::default() };
-        let tree = Contents { text: "Save changes?".into(), buttons: vec![button("Yes", false), button("No", true), button("Close", false)], ..Contents::default() };
+        let tree = Contents {
+            text: "Save changes?".into(),
+            buttons: vec![button("Yes", false), button("No", true), button("Close", false)],
+            ..Contents::default()
+        };
         assert!(!controls.complete());
         let read = controls.with(tree.clone());
         assert_eq!((read.text.as_str(), names(&read)), ("Save changes?", vec![("Yes", false), ("No", true)]));

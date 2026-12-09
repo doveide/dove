@@ -65,20 +65,25 @@ pub struct Filters {
     pub free: bool,
 }
 
-const FILTERS: [(&str, fn(&mut Filters) -> &mut bool); 4] = [
-    ("Tools", |f| &mut f.tools),
-    ("Vision", |f| &mut f.vision),
-    ("Fast", |f| &mut f.fast),
-    ("Free", |f| &mut f.free),
-];
+const FILTERS: [(&str, fn(&mut Filters) -> &mut bool); 4] =
+    [("Tools", |f| &mut f.tools), ("Vision", |f| &mut f.vision), ("Fast", |f| &mut f.fast), ("Free", |f| &mut f.free)];
 
 /// One line of the list.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Line {
     Section(SharedString),
-    Model { choice: ModelChoice, starred: bool, hidden: bool, connected: bool },
+    Model {
+        choice: ModelChoice,
+        starred: bool,
+        hidden: bool,
+        connected: bool,
+    },
     /// A provider to open: its id, name and how many models it shows.
-    Provider { provider: Arc<str>, name: SharedString, count: SharedString },
+    Provider {
+        provider: Arc<str>,
+        name: SharedString,
+        count: SharedString,
+    },
 }
 
 impl Line {
@@ -456,7 +461,16 @@ impl ModelPicker {
                     .child(ui::brand(&choice.provider, t))
                     // A long name gives way (ellipsis) past 160 px, the
                     // provider after it first: the price and Connect stay.
-                    .child(div().flex_shrink_0().max_w(px(160.)).truncate().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child(choice.name.clone()))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .max_w(px(160.))
+                            .truncate()
+                            .text_size(px(12.5))
+                            .line_height(px(15.))
+                            .text_color(t.text)
+                            .child(choice.name.clone()),
+                    )
                     // A model not connected yet always says through which
                     // provider, by its full name: its twin may be connected
                     // through another of the same maker (Claude Pro/Max in,
@@ -469,12 +483,21 @@ impl ModelPicker {
                                 .get(&choice.provider)
                                 .map_or_else(|| choice.group.clone(), |spec| SharedString::from(spec.name.clone()))
                         };
-                        this.child(div().min_w_0().truncate().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(group))
+                        this.child(
+                            div().min_w_0().truncate().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(group),
+                        )
                     })
                     .children(tag)
                     .child(div().flex_1())
                     .when(!compact, |this| {
-                        this.child(div().flex_none().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(ui::context_label(choice.context)))
+                        this.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(11.5))
+                                .line_height(px(14.))
+                                .text_color(t.text_muted)
+                                .child(ui::context_label(choice.context)),
+                        )
                     })
                     .child(
                         div()
@@ -566,15 +589,7 @@ impl Render for ModelPicker {
             .border_1()
             .border_color(if focused && !query.is_empty() { t.blue } else { t.veil(0x14) })
             .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted))
-            .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&self.search)
-                        .appearance(false)
-                        .px_0()
-                        .py_0()
-                        .text_size(px(12.5)),
-                ),
-            )
+            .child(div().flex_1().min_w_0().child(Input::new(&self.search).appearance(false).px_0().py_0().text_size(px(12.5))))
             .when(!query.trim().is_empty(), |this| {
                 this.child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(format!("{results} results")))
             });
@@ -651,27 +666,29 @@ impl Render for ModelPicker {
                 .border_t_1()
                 .border_color(t.veil(0x12))
                 .child(div().flex_1().text_size(px(12.5)).text_color(t.text).child("Effort"))
-                .child(div().flex().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)).children(["low", "medium", "high"].into_iter().map(|option| {
-                    let on = &*level == option;
-                    div()
-                        .id(SharedString::from(format!("model-picker-effort-{option}")))
-                        .role(accesskit::Role::RadioButton)
-                        .aria_label(ui::capitalized(option))
-                        .aria_selected(on)
-                        .px(px(10.))
-                        .py(px(2.))
-                        .rounded(px(5.))
-                        .when(on, |this| this.bg(t.veil(0x24)))
-                        .cursor_pointer()
-                        .text_size(px(12.))
-                        .text_color(if on { t.text } else { t.text_secondary })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.effort = Some(option.into());
-                            cx.emit(ModelPickerEvent::Effort(option.into()));
-                            cx.notify();
-                        }))
-                        .child(ui::capitalized(option))
-                })))
+                .child(div().flex().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)).children(
+                    ["low", "medium", "high"].into_iter().map(|option| {
+                        let on = &*level == option;
+                        div()
+                            .id(SharedString::from(format!("model-picker-effort-{option}")))
+                            .role(accesskit::Role::RadioButton)
+                            .aria_label(ui::capitalized(option))
+                            .aria_selected(on)
+                            .px(px(10.))
+                            .py(px(2.))
+                            .rounded(px(5.))
+                            .when(on, |this| this.bg(t.veil(0x24)))
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .text_color(if on { t.text } else { t.text_secondary })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.effort = Some(option.into());
+                                cx.emit(ModelPickerEvent::Effort(option.into()));
+                                cx.notify();
+                            }))
+                            .child(ui::capitalized(option))
+                    }),
+                ))
         });
         let scope = self.scopes.clone().map(|(label, options)| {
             let chosen = self.scope;
@@ -686,28 +703,31 @@ impl Render for ModelPicker {
                 .border_t_1()
                 .border_color(t.veil(0x12))
                 .child(div().flex_1().text_size(px(12.5)).text_color(t.text).child(label))
-                .child(div().flex().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)).children(options.into_iter().enumerate().map(|(ix, option)| {
-                    let on = ix == chosen;
-                    div()
-                        .id(("model-picker-scope", ix))
-                        .role(accesskit::Role::RadioButton)
-                        .aria_label(option.clone())
-                        .aria_selected(on)
-                        .px(px(10.))
-                        .py(px(2.))
-                        .rounded(px(5.))
-                        .when(on, |this| this.bg(t.veil(0x24)))
-                        .cursor_pointer()
-                        .text_size(px(12.))
-                        .text_color(if on { t.text } else { t.text_secondary })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.scope = ix;
-                            cx.notify();
-                        }))
-                        .child(option)
-                })))
+                .child(div().flex().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)).children(options.into_iter().enumerate().map(
+                    |(ix, option)| {
+                        let on = ix == chosen;
+                        div()
+                            .id(("model-picker-scope", ix))
+                            .role(accesskit::Role::RadioButton)
+                            .aria_label(option.clone())
+                            .aria_selected(on)
+                            .px(px(10.))
+                            .py(px(2.))
+                            .rounded(px(5.))
+                            .when(on, |this| this.bg(t.veil(0x24)))
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .text_color(if on { t.text } else { t.text_secondary })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.scope = ix;
+                                cx.notify();
+                            }))
+                            .child(option)
+                    },
+                )))
         });
-        let keys = if self.scopes.is_some() { "↑↓ move · Tab where · Enter pick · S star" } else { "↑↓ move · Enter pick · S star" };
+        let keys =
+            if self.scopes.is_some() { "↑↓ move · Tab where · Enter pick · S star" } else { "↑↓ move · Enter pick · S star" };
         div()
             .id("model-picker")
             .flex()
@@ -810,7 +830,16 @@ impl Request {
     /// `key` names the control: a second click on it closes the picker, and
     /// [`anchor`] in it records where it opens. `current` is checked.
     pub fn new(key: impl Into<SharedString>, current: Option<Arc<str>>) -> Self {
-        Self { key: key.into(), current, filters: Filters::default(), effort: None, scopes: None, at: None, side: Side::Auto, shift: px(0.) }
+        Self {
+            key: key.into(),
+            current,
+            filters: Filters::default(),
+            effort: None,
+            scopes: None,
+            at: None,
+            side: Side::Auto,
+            shift: px(0.),
+        }
     }
 
     /// Starts with the Tools filter on (an agent's model).
@@ -966,7 +995,10 @@ pub fn open_key(cx: &App) -> Option<SharedString> {
 /// Whether a press at `position` lands in the open picker: what closes
 /// when pressed outside it keeps open then.
 pub fn holds(position: Point<Pixels>, cx: &App) -> bool {
-    cx.try_global::<Opened>().and_then(|opened| opened.0.as_ref()).and_then(|open| open.drawn.get()).is_some_and(|drawn| drawn.contains(&position))
+    cx.try_global::<Opened>()
+        .and_then(|opened| opened.0.as_ref())
+        .and_then(|open| open.drawn.get())
+        .is_some_and(|drawn| drawn.contains(&position))
 }
 
 /// Close the open picker, giving the focus back to what had it (`restore`:
@@ -1078,13 +1110,36 @@ mod tests {
         ];
         let starred = vec!["anthropic/opus".to_owned(), "ollama/llama3.3".to_owned()];
         let recent = vec!["anthropic/opus".to_owned(), "openrouter/gpt-5".to_owned()];
-        let base = Inputs { models: &models, unconnected: &[], starred: &starred, recent: &recent, query: "", filters: Filters::default(), provider: None, compact: false };
+        let base = Inputs {
+            models: &models,
+            unconnected: &[],
+            starred: &starred,
+            recent: &recent,
+            query: "",
+            filters: Filters::default(),
+            provider: None,
+            compact: false,
+        };
         assert_eq!(
             names(&lines(&base)),
-            ["# STARRED", "Opus 5.5", "llama 3.3 70B", "# RECENT", "GPT-5", "# ALL MODELS", "Anthropic 2", "OpenRouter 1 shown of 2", "Ollama 1"]
+            [
+                "# STARRED",
+                "Opus 5.5",
+                "llama 3.3 70B",
+                "# RECENT",
+                "GPT-5",
+                "# ALL MODELS",
+                "Anthropic 2",
+                "OpenRouter 1 shown of 2",
+                "Ollama 1"
+            ]
         );
         let compact = Inputs { compact: true, ..base };
-        assert_eq!(names(&lines(&compact)), ["# STARRED", "Opus 5.5", "llama 3.3 70B", "# RECENT", "GPT-5"], "the compact list leaves the rest to search");
+        assert_eq!(
+            names(&lines(&compact)),
+            ["# STARRED", "Opus 5.5", "llama 3.3 70B", "# RECENT", "GPT-5"],
+            "the compact list leaves the rest to search"
+        );
         let nothing_starred = Inputs { compact: true, starred: &[], recent: &[], ..base };
         assert_eq!(names(&lines(&nothing_starred))[0], "# ALL MODELS", "with nothing starred or recent it lists every provider");
         let free = Inputs { filters: Filters { free: true, ..Filters::default() }, ..base };
@@ -1102,10 +1157,27 @@ mod tests {
         ];
         let unconnected = vec![choice("groq", "llama-3.3-70b", "Llama 3.3 70B", "Groq", Some(0.59))];
         let starred = vec!["ollama/llama3.3".to_owned()];
-        let input = Inputs { models: &models, unconnected: &unconnected, starred: &starred, recent: &[], query: "llama", filters: Filters::default(), provider: None, compact: false };
+        let input = Inputs {
+            models: &models,
+            unconnected: &unconnected,
+            starred: &starred,
+            recent: &[],
+            query: "llama",
+            filters: Filters::default(),
+            provider: None,
+            compact: false,
+        };
         assert_eq!(
             names(&lines(&input)),
-            ["# STARRED", "llama 3.3 70B", "# OPENROUTER", "Llama 4 Maverick", "Llama 3.1 405B (hidden)", "# NOT CONNECTED YET", "Llama 3.3 70B (connect)"]
+            [
+                "# STARRED",
+                "llama 3.3 70B",
+                "# OPENROUTER",
+                "Llama 4 Maverick",
+                "Llama 3.1 405B (hidden)",
+                "# NOT CONNECTED YET",
+                "Llama 3.3 70B (connect)"
+            ]
         );
         assert!(is_fast(&unconnected[0]), "Groq is fast");
         assert!(is_free(&models[2].0));

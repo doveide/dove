@@ -20,7 +20,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{
-    At, Badge, Body, End, Facts, GroupLine, LONG, Object, Step, Tone, agents, console, groups, group_line, guard, header, icon_size, kind,
+    At, Badge, Body, End, Facts, GroupLine, LONG, Object, Step, Tone, agents, console, group_line, groups, guard, header, icon_size, kind,
     span, steps, thought, took_label,
 };
 use crate::{
@@ -55,7 +55,14 @@ struct Model {
 
 impl TaskView {
     /// Row [`Row::Log`]: the work of item `range` of `from`'s transcript.
-    pub(in crate::panes::agents_panel) fn render_log(&mut self, from: From, range: Range<usize>, live: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    pub(in crate::panes::agents_panel) fn render_log(
+        &mut self,
+        from: From,
+        range: Range<usize>,
+        live: bool,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(source) = self.source(from, cx) else { return div().into_any_element() };
         let key = (from, range.start);
         let toggled = self.logs_toggled.get(&key).copied();
@@ -66,14 +73,26 @@ impl TaskView {
             let waiting: Vec<ItemId> = session.approvals().filter_map(|approval| approval.tool.clone()).collect();
             let ended = |id: &ItemId| session.thought_end(id);
             let began = |id: &ItemId| session.ran_from(id);
-            let facts = Facts { items, times: session.times(), working: live || turn_runs(session), waiting: &waiting, ended: &ended, began: &began };
+            let facts = Facts {
+                items,
+                times: session.times(),
+                working: live || turn_runs(session),
+                waiting: &waiting,
+                ended: &ended,
+                began: &began,
+            };
             let mut steps = guard::with_guards(steps(range.clone(), &facts), items, session.guards());
             agents::name_agents(&mut steps, self.session.read(cx).subagents());
             // A log waiting on you, or one you stopped, stays open on where
             // it is; so does the last one of a run you stopped, whatever
             // its own calls say (the lead stopped waiting on its agents).
             let waiting = steps.iter().any(super::waits_on_you);
-            let run_stopped = !live && !waiting && from == From::Shown && self.agent.is_none() && crate::tasks::was_stopped(session) && last_of_turn(items, range.end);
+            let run_stopped = !live
+                && !waiting
+                && from == From::Shown
+                && self.agent.is_none()
+                && crate::tasks::was_stopped(session)
+                && last_of_turn(items, range.end);
             let stopped = run_stopped || (!live && !waiting && super::turn_stopped(&steps, items));
             let open = toggled.unwrap_or(live || stopped || waiting);
             let took = span(items, session.times(), range.clone(), live, SystemTime::now());
@@ -104,7 +123,8 @@ impl TaskView {
                 chips(files.into_iter().map(|file| (file.path, (file.added, file.removed))).collect(), &steps, items)
             };
             let shown = |step: &Step| step.shows_body || (step.opens && self.open_steps.contains(&(from, step.item)));
-            let bodies = steps.iter().filter(|step| shown(step)).filter_map(|step| Some((step.item, items.get(step.item)?.clone()))).collect();
+            let bodies =
+                steps.iter().filter(|step| shown(step)).filter_map(|step| Some((step.item, items.get(step.item)?.clone()))).collect();
             (Model { steps, title, rest, groups: folded, chips, bodies }, open, stopped, run_stopped, waiting)
         };
         let stop_card = if stopped { self.stopped_card(from, range.clone(), run_stopped, t, cx) } else { None };
@@ -130,7 +150,14 @@ impl TaskView {
             .child(div().flex_none().w(px(14.)).flex().justify_center().child(chevron(open, t)))
             .children(role.map(|role| role_icon(role, 13., t)))
             .when(live && !waiting, |this| this.child(crate::kit::spinner(13., t.blue)))
-            .child(div().flex_none().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(SharedString::from(model.title.clone())))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text)
+                    .child(SharedString::from(model.title.clone())),
+            )
             .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(SharedString::from(model.rest.clone())))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_log(key, live || stopped || waiting, cx)));
         let mut log = v_flex().w_full().child(head);
@@ -152,7 +179,8 @@ impl TaskView {
                     let open_group = self.open_groups.contains(&(from, range.start, group_key.clone()));
                     rows.push(self.render_group(key, group_key.clone(), line, open_group, t, cx));
                     if open_group {
-                        let inner: Vec<AnyElement> = members.iter().map(|ix| self.render_log_step(&model.steps[*ix], from, true, &model.bodies, t, cx)).collect();
+                        let inner: Vec<AnyElement> =
+                            members.iter().map(|ix| self.render_log_step(&model.steps[*ix], from, true, &model.bodies, t, cx)).collect();
                         rows.push(v_flex().w_full().pl(px(21.)).children(inner).into_any_element());
                     }
                 }
@@ -168,7 +196,12 @@ impl TaskView {
             }
         }
         if !rows.is_empty() {
-            log = log.child(div().w_full().pl(px(7.)).child(v_flex().w_full().border_l_1().border_color(t.veil(0x14)).pt(px(1.)).pb(px(1.)).pl(px(11.)).children(rows)));
+            log = log.child(
+                div()
+                    .w_full()
+                    .pl(px(7.))
+                    .child(v_flex().w_full().border_l_1().border_color(t.veil(0x14)).pt(px(1.)).pb(px(1.)).pl(px(11.)).children(rows)),
+            );
         }
         if live {
             log = log.children(self.after_log(from, range.clone(), t, cx));
@@ -193,7 +226,15 @@ impl TaskView {
     }
 
     /// One step: its line and, opened (or always, for some), its body.
-    fn render_log_step(&self, step: &Step, from: From, chevrons: bool, bodies: &HashMap<usize, Item>, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    fn render_log_step(
+        &self,
+        step: &Step,
+        from: From,
+        chevrons: bool,
+        bodies: &HashMap<usize, Item>,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let at = At { from, item: step.item };
         let open = step.opens && self.open_steps.contains(&(from, step.item));
         let chevron = (chevrons && step.opens).then(|| chevron(open, t).text_color(t.text_faint));
@@ -226,7 +267,15 @@ impl TaskView {
     }
 
     /// A kind's line in a long log: "› Read  12 files  3.1s".
-    fn render_group(&self, key: (From, usize), group: SharedString, line: &GroupLine, open: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    fn render_group(
+        &self,
+        key: (From, usize),
+        group: SharedString,
+        line: &GroupLine,
+        open: bool,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let step = Step {
             item: key.1,
             kind: "",
@@ -278,7 +327,15 @@ impl TaskView {
                 }
                 Chip::Command(command, badge, end) => {
                     row = row
-                        .child(div().min_w_0().truncate().font_family(t.mono_font.clone()).text_size(px(11.5)).text_color(t.text_secondary).child(command))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(t.mono_font.clone())
+                                .text_size(px(11.5))
+                                .text_color(t.text_secondary)
+                                .child(command),
+                        )
                         .children(badge.map(|badge| badge_view(&badge, t)))
                         .children(end_view(&end, t).filter(|_| !matches!(end, End::Took(_))));
                 }
@@ -331,7 +388,9 @@ impl TaskView {
 
     /// The log of `from`'s item `item` changed its height.
     fn remeasure_log(&mut self, from: From, item: usize) {
-        let row = self.rows.iter().position(|row| matches!(row, Row::Log { from: at, range, .. } if *at == from && (range.contains(&item) || range.start == item)));
+        let row = self.rows.iter().position(
+            |row| matches!(row, Row::Log { from: at, range, .. } if *at == from && (range.contains(&item) || range.start == item)),
+        );
         if let Some(row) = row {
             self.list.remeasure_items(row..row + 1);
         }
@@ -366,16 +425,24 @@ fn chips(changed: Vec<(PathBuf, (usize, usize))>, steps: &[Step], items: &[Item]
     if let Some(step) = steps.iter().rev().find(|step| step.kind == console::ID) {
         let command = match &step.object {
             Object::Code(command) => command.clone(),
-            _ => items.get(step.item).and_then(|item| if let Item::Tool(call) = item { Some(console::command(call).into()) } else { None }).unwrap_or_default(),
+            _ => items
+                .get(step.item)
+                .and_then(|item| if let Item::Tool(call) = item { Some(console::command(call).into()) } else { None })
+                .unwrap_or_default(),
         };
         chips.push(Chip::Command(command, step.badge.clone(), step.end.clone()));
     }
     if chips.is_empty() {
         let mut read: Vec<PathBuf> = Vec::new();
-        for path in steps.iter().filter(|step| step.kind == "read").flat_map(|step| items.get(step.item)).filter_map(|item| match item {
-            Item::Tool(call) => Some(super::paths_of(call)),
-            _ => None,
-        }).flatten()
+        for path in steps
+            .iter()
+            .filter(|step| step.kind == "read")
+            .flat_map(|step| items.get(step.item))
+            .filter_map(|item| match item {
+                Item::Tool(call) => Some(super::paths_of(call)),
+                _ => None,
+            })
+            .flatten()
         {
             if !read.contains(&path) {
                 read.push(path);
@@ -391,7 +458,12 @@ fn step_label(step: &Step) -> String {
     let object = match &step.object {
         Object::Nothing => String::new(),
         Object::Files(paths) => paths.iter().map(|path| super::file_name(path)).collect::<Vec<_>>().join(", "),
-        Object::Code(text) | Object::Note(text) | Object::Struck(text) | Object::Name(text) | Object::Place(text) | Object::Agent { name: text, .. } => text.to_string(),
+        Object::Code(text)
+        | Object::Note(text)
+        | Object::Struck(text)
+        | Object::Name(text)
+        | Object::Place(text)
+        | Object::Agent { name: text, .. } => text.to_string(),
     };
     [step.verb.to_string(), object].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
 }
@@ -414,7 +486,11 @@ fn step_line(step: &Step, object: &Object, chevrons: bool, chevron: Option<Icon>
         .when(chevrons, |this| this.child(div().flex_none().w(px(14.)).flex().justify_center().children(chevron)))
         // A guard's shield is yellow while its pause waits for you.
         .child(Icon::new(step.icon).size(px(icon_size(step.icon))).text_color(
-            if step.kind == guard::ID && step.badge.as_ref().is_some_and(|badge| badge.tone == Tone::Needs) { t.yellow } else { t.text_muted },
+            if step.kind == guard::ID && step.badge.as_ref().is_some_and(|badge| badge.tone == Tone::Needs) {
+                t.yellow
+            } else {
+                t.text_muted
+            },
         ))
         .child(
             div()
@@ -457,12 +533,26 @@ fn object_view(object: &Object, t: &Tokens) -> Option<AnyElement> {
             .gap(px(7.))
             .children(paths.iter().map(|path| file_chip(path, SharedString::from(super::file_name(path)), t)))
             .into_any_element(),
-        Object::Code(text) => {
-            div().min_w_0().truncate().font_family(t.mono_font.clone()).text_size(px(11.5)).text_color(t.text_secondary).child(text.clone()).into_any_element()
+        Object::Code(text) => div()
+            .min_w_0()
+            .truncate()
+            .font_family(t.mono_font.clone())
+            .text_size(px(11.5))
+            .text_color(t.text_secondary)
+            .child(text.clone())
+            .into_any_element(),
+        Object::Note(text) => {
+            div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(text.clone()).into_any_element()
         }
-        Object::Note(text) => div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(text.clone()).into_any_element(),
         Object::Name(text) => div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text).child(text.clone()).into_any_element(),
-        Object::Place(text) => div().min_w_0().truncate().font_family(t.mono_font.clone()).text_size(px(11.5)).text_color(t.blue).child(text.clone()).into_any_element(),
+        Object::Place(text) => div()
+            .min_w_0()
+            .truncate()
+            .font_family(t.mono_font.clone())
+            .text_size(px(11.5))
+            .text_color(t.blue)
+            .child(text.clone())
+            .into_any_element(),
         Object::Agent { name, role } => h_flex()
             .min_w_0()
             .gap(px(5.))
@@ -550,7 +640,9 @@ pub(super) fn pill(label: SharedString, tone: Tone, t: &Tokens) -> AnyElement {
 fn end_view(end: &End, t: &Tokens) -> Option<AnyElement> {
     Some(match end {
         End::Running => div().flex_none().child(crate::kit::spinner(13., t.blue)).into_any_element(),
-        End::Took(Some(took)) => div().flex_none().text_size(px(11.)).text_color(t.text_faint).child(SharedString::from(took_label(*took))).into_any_element(),
+        End::Took(Some(took)) => {
+            div().flex_none().text_size(px(11.)).text_color(t.text_faint).child(SharedString::from(took_label(*took))).into_any_element()
+        }
         End::Took(None) => return None,
         End::Failed(label) => pill(label.clone().unwrap_or_else(|| "failed".into()), Tone::Bad, t),
         End::NeedsYou => pill("needs you".into(), Tone::Needs, t),

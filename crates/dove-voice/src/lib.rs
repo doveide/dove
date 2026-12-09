@@ -146,9 +146,9 @@ impl Voice {
                     if let Err(e) = warmed {
                         log::warn!("voice: warming up the speech model failed: {e}");
                     }
-                },
+                }
                 Err(DownloadError::Failed(message)) => log::warn!("voice: warming up the speech model failed: {message}"),
-                Err(DownloadError::Cancelled) => {},
+                Err(DownloadError::Cancelled) => {}
             }
             voice.inner.warming.store(false, Ordering::SeqCst);
         });
@@ -210,7 +210,7 @@ impl Voice {
             Err(DownloadError::Failed(message)) => {
                 log::warn!("voice: no VAD, decoding whole recordings: {message}");
                 return None;
-            },
+            }
         };
         Vad::new(&path)
             .inspect_err(|e| {
@@ -358,7 +358,7 @@ fn run(voice: Voice, control: Arc<Control>, events: Sender<VoiceEvent>) {
         Err(message) => {
             let _ = events.try_send(VoiceEvent::Error(message));
             return;
-        },
+        }
     };
     // The microphone records while the models download and load.
     let model = match voice.model(&control, &events) {
@@ -367,7 +367,7 @@ fn run(voice: Voice, control: Arc<Control>, events: Sender<VoiceEvent>) {
         Err(DownloadError::Failed(message)) => {
             let _ = events.try_send(VoiceEvent::Error(message));
             return;
-        },
+        }
     };
     let mut vad = voice.vad(&control);
     let mut transcriber = match Transcriber::new(&model) {
@@ -376,14 +376,14 @@ fn run(voice: Voice, control: Arc<Control>, events: Sender<VoiceEvent>) {
             voice.release(vad);
             let _ = events.try_send(VoiceEvent::Error(format!("Speech recognition couldn't start: {e}.")));
             return;
-        },
+        }
     };
     let text = transcribe_stream(&mut transcriber, vad.as_mut(), &audio, &control, &events, move || drop(capture));
     voice.release(vad);
     match text {
         Some(text) => {
             let _ = events.try_send(VoiceEvent::Final(text));
-        },
+        }
         None => end_failed(&control, &events),
     }
 }
@@ -422,17 +422,17 @@ fn transcribe_stream(
                         let _ = events.try_send(VoiceEvent::Partial(text.clone()));
                         last = text;
                     }
-                },
+                }
                 // Stopped or ended mid-pass: the loop condition decides.
-                Ok(None) => {},
+                Ok(None) => {}
                 Err(e) if chunks.is_some() => {
                     log::warn!("voice: decoding in chunks failed, decoding the whole recording instead: {e}");
                     chunks = None;
-                },
+                }
                 Err(e) => {
                     let _ = events.try_send(VoiceEvent::Error(format!("Speech recognition failed: {e}.")));
                     return None;
-                },
+                }
             }
         }
         control.wait_until(started + PARTIAL_INTERVAL);
@@ -455,7 +455,7 @@ fn transcribe_stream(
         Err(e) => {
             let _ = events.try_send(VoiceEvent::Error(format!("Speech recognition failed: {e}.")));
             None
-        },
+        }
     }
 }
 
@@ -796,11 +796,8 @@ mod tests {
             let dictated = dictate(clip, 1., Some(&mut vad));
             // How far each partial trails the audio fed, by its words: the
             // fixture's 22 words take 11 s.
-            let mut lags: Vec<f32> = dictated
-                .partials
-                .iter()
-                .map(|(fed, text)| fed.min(seconds) - words(text).split(' ').count() as f32 * 0.5)
-                .collect();
+            let mut lags: Vec<f32> =
+                dictated.partials.iter().map(|(fed, text)| fed.min(seconds) - words(text).split(' ').count() as f32 * 0.5).collect();
             lags.sort_by(f32::total_cmp);
             let expected = vec![JFK; repeats].join(" ");
             let recall = recall(&dictated.text, &expected);

@@ -297,9 +297,7 @@ impl LanguageServerSettings {
 }
 
 pub fn config_dir() -> PathBuf {
-    dove_home::config_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("dove")
+    dove_home::config_dir().unwrap_or_else(std::env::temp_dir).join("dove")
 }
 
 fn settings_path() -> PathBuf {
@@ -423,17 +421,9 @@ pub fn project_key(root: &Path) -> String {
 pub fn layout_path(root: &Path) -> PathBuf {
     let mut hasher = DefaultHasher::new();
     root.to_string_lossy().to_lowercase().hash(&mut hasher);
-    let name = root
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "root".into());
-    let safe: String = name
-        .chars()
-        .map(|ch| if ch.is_alphanumeric() || ch == '-' || ch == '_' { ch } else { '_' })
-        .collect();
-    config_dir()
-        .join("layouts")
-        .join(format!("{safe}-{:016x}.json", hasher.finish()))
+    let name = root.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| "root".into());
+    let safe: String = name.chars().map(|ch| if ch.is_alphanumeric() || ch == '-' || ch == '_' { ch } else { '_' }).collect();
+    config_dir().join("layouts").join(format!("{safe}-{:016x}.json", hasher.finish()))
 }
 
 /// Write `value` as pretty JSON, atomically (write a sibling then rename).

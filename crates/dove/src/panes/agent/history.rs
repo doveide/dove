@@ -94,15 +94,7 @@ impl Chat {
             model.as_deref().unwrap_or_default().to_lowercase(),
             cwd.to_string_lossy().to_lowercase()
         );
-        Self {
-            id: summary.session.id,
-            title,
-            cwd,
-            updated_at: summary.session.updated_at,
-            model,
-            messages: summary.messages,
-            haystack,
-        }
+        Self { id: summary.session.id, title, cwd, updated_at: summary.session.updated_at, model, messages: summary.messages, haystack }
     }
 }
 
@@ -147,10 +139,8 @@ pub(crate) fn when(updated_ms: i64, now_ms: i64) -> String {
         1440..=2879 => "yesterday".into(),
         2880..=10079 => format!("{}d ago", minutes / 1440),
         _ => {
-            let (Some(then), Some(now)) = (
-                Local.timestamp_millis_opt(updated_ms).single(),
-                Local.timestamp_millis_opt(now_ms).single(),
-            ) else {
+            let (Some(then), Some(now)) = (Local.timestamp_millis_opt(updated_ms).single(), Local.timestamp_millis_opt(now_ms).single())
+            else {
                 return String::new();
             };
             if then.year() == now.year() { then.format("%-d %b").to_string() } else { then.format("%-d %b %Y").to_string() }
@@ -448,9 +438,9 @@ impl ChatHistory {
         chat.title = clip(&title, TITLE_MAX);
         let title = chat.title.clone();
         cx.emit(ChatHistoryEvent::Renamed { id: id.clone(), title: title.clone() });
-        let save = cx.background_executor().spawn(async move {
-            dove_agents::native::sessions().and_then(|store| store.set_title(&id, &title, false))
-        });
+        let save = cx
+            .background_executor()
+            .spawn(async move { dove_agents::native::sessions().and_then(|store| store.set_title(&id, &title, false)) });
         self._load = Some(cx.spawn(async move |this, cx| {
             if let Err(error) = save.await {
                 log::error!("renaming the chat failed: {error:#}");
@@ -490,9 +480,7 @@ impl ChatHistory {
             self.current = None;
         }
         self.refilter(cx);
-        let delete = cx.background_executor().spawn(async move {
-            dove_agents::native::sessions().and_then(|store| store.delete(&id))
-        });
+        let delete = cx.background_executor().spawn(async move { dove_agents::native::sessions().and_then(|store| store.delete(&id)) });
         self._load = Some(cx.spawn(async move |this, cx| {
             if let Err(error) = delete.await {
                 log::error!("deleting the chat failed: {error:#}");
@@ -521,15 +509,7 @@ impl ChatHistory {
                     .h(px(14.))
                     .rounded(px(7.))
                     .bg(mix(t.border_strong, t.accent, on))
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(2.))
-                            .left(px(2. + 10. * on))
-                            .size(px(10.))
-                            .rounded_full()
-                            .bg(t.on_primary),
-                    ),
+                    .child(div().absolute().top(px(2.)).left(px(2. + 10. * on)).size(px(10.)).rounded_full().bg(t.on_primary)),
             )
             .child(div().text_size(px(11.5)).text_color(t.text_secondary).child("All projects"))
     }
@@ -625,28 +605,17 @@ impl ChatHistory {
                 }
             }))
             .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(3.))
-                    .child(title)
-                    .child(
-                        div()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .text_size(px(11.5))
-                            .text_color(t.text_muted)
-                            .child(meta.join(" · ")),
-                    ),
+                v_flex().flex_1().min_w_0().gap(px(3.)).child(title).child(
+                    div()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_size(px(11.5))
+                        .text_color(t.text_muted)
+                        .child(meta.join(" · ")),
+                ),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(px(11.5))
-                    .text_color(t.text_muted)
-                    .child(when(chat.updated_at, now)),
-            )
+            .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(when(chat.updated_at, now)))
             .child(
                 h_flex()
                     .flex_none()
@@ -671,14 +640,7 @@ impl ChatHistory {
 
     fn render_list(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let note = |text: SharedString| {
-            div()
-                .w_full()
-                .py(px(18.))
-                .text_center()
-                .text_size(t.row_size)
-                .text_color(t.text_muted)
-                .child(text)
-                .into_any_element()
+            div().w_full().py(px(18.)).text_center().text_size(t.row_size).text_color(t.text_muted).child(text).into_any_element()
         };
         match &self.load {
             Load::Loading => return note("Reading the chats…".into()),
@@ -765,12 +727,7 @@ impl Render for ChatHistory {
             .border_1()
             .border_color(t.border)
             .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&self.search).appearance(false).px_0().py_0().text_size(t.row_size)),
-            );
+            .child(div().flex_1().min_w_0().child(Input::new(&self.search).appearance(false).px_0().py_0().text_size(t.row_size)));
         let card = v_flex()
             .id(("chat-history", cx.entity_id().as_u64()))
             .relative()

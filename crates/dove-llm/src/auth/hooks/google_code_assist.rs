@@ -23,9 +23,7 @@ use serde_json::{Value, json};
 
 use crate::{
     auth::oauth::{OAuthCredentials, Phase},
-    providers::code_assist::{
-        self, ANTIGRAVITY, ANTIGRAVITY_DAILY_ENDPOINT, DEFAULT_ENDPOINT, GEMINI_CLI, GEMINI_CLI_CLIENT_METADATA,
-    },
+    providers::code_assist::{self, ANTIGRAVITY, ANTIGRAVITY_DAILY_ENDPOINT, DEFAULT_ENDPOINT, GEMINI_CLI, GEMINI_CLI_CLIENT_METADATA},
 };
 
 /// Every provisioning request.
@@ -257,7 +255,9 @@ fn default_tier(allowed: &Value) -> String {
 /// A VPC Service Controls refusal: the account works on the standard tier.
 fn is_vpc_sc_affected(body: &str) -> bool {
     serde_json::from_str::<Value>(body).ok().is_some_and(|payload| {
-        payload["error"]["details"].as_array().is_some_and(|details| details.iter().any(|detail| detail["reason"] == "SECURITY_POLICY_VIOLATED"))
+        payload["error"]["details"]
+            .as_array()
+            .is_some_and(|details| details.iter().any(|detail| detail["reason"] == "SECURITY_POLICY_VIOLATED"))
     })
 }
 
@@ -512,7 +512,12 @@ mod tests {
             _ => (404, "{}".into()),
         });
         // What the oauth-code engine hands the hook after the exchange.
-        let mut credentials = OAuthCredentials { access: "ya29.access".into(), refresh: "1//refresh".into(), email: Some("dev@example.com".into()), ..Default::default() };
+        let mut credentials = OAuthCredentials {
+            access: "ya29.access".into(),
+            refresh: "1//refresh".into(),
+            email: Some("dev@example.com".into()),
+            ..Default::default()
+        };
         let token = json!({ "access_token": "ya29.access", "refresh_token": "1//refresh", "expires_in": 3599 });
         project_hook(&hook(Login::GeminiCli, &base), &mut credentials, &token, Phase::Login, None).unwrap();
         assert_eq!(credentials.project_id.as_deref(), Some("free-proj-42"));
@@ -524,7 +529,10 @@ mod tests {
         assert!(load.header("user-agent").unwrap().starts_with("GeminiCLI/"));
         assert_eq!(load.json()["metadata"]["pluginType"], "GEMINI");
         let onboard = requests.iter().find(|r| r.path == "/v1internal:onboardUser").unwrap();
-        assert_eq!(onboard.json(), json!({ "tierId": "free-tier", "metadata": { "ideType": "IDE_UNSPECIFIED", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI" } }));
+        assert_eq!(
+            onboard.json(),
+            json!({ "tierId": "free-tier", "metadata": { "ideType": "IDE_UNSPECIFIED", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI" } })
+        );
 
         // Refresh: the stored project carries over, nothing is provisioned.
         let before = log.lock().unwrap().len();
@@ -539,7 +547,8 @@ mod tests {
         let hook = |base: &str| hook(Login::GeminiCli, base);
         let no_env = |_: &str| None;
         // An onboarded account answers with its project.
-        let (base, _) = server(|_| (200, json!({ "currentTier": { "id": "free-tier" }, "cloudaicompanionProject": "known-1" }).to_string()));
+        let (base, _) =
+            server(|_| (200, json!({ "currentTier": { "id": "free-tier" }, "cloudaicompanionProject": "known-1" }).to_string()));
         assert_eq!(discover_gemini_cli(&hook(&base), "t", &no_env).unwrap(), "known-1");
 
         // A Workspace account on the standard tier without a project needs the env var.
@@ -562,9 +571,8 @@ mod tests {
         assert_eq!(requests[1].json()["tierId"], "standard-tier");
 
         // VPC-SC: loadCodeAssist is refused; the standard tier with the env project.
-        let (base, _) = server(|_| {
-            (403, json!({ "error": { "code": 403, "details": [{ "reason": "SECURITY_POLICY_VIOLATED" }] } }).to_string())
-        });
+        let (base, _) =
+            server(|_| (403, json!({ "error": { "code": 403, "details": [{ "reason": "SECURITY_POLICY_VIOLATED" }] } }).to_string()));
         let env = |name: &str| (name == "GOOGLE_CLOUD_PROJECT").then(|| "vpc-proj".to_owned());
         assert_eq!(discover_gemini_cli(&hook(&base), "t", &env).unwrap(), "vpc-proj");
         // Any other refusal is an error.
@@ -579,7 +587,10 @@ mod tests {
         let (base, log) = server(move |request| match (request.method.as_str(), request.path.as_str()) {
             ("POST", "/v1internal:loadCodeAssist") => {
                 if *state.lock().unwrap() {
-                    (200, json!({ "currentTier": { "id": "free-tier" }, "paidTier": null, "cloudaicompanionProject": "ag-proj" }).to_string())
+                    (
+                        200,
+                        json!({ "currentTier": { "id": "free-tier" }, "paidTier": null, "cloudaicompanionProject": "ag-proj" }).to_string(),
+                    )
                 } else {
                     (200, json!({ "allowedTiers": [{ "id": "free-tier" }] }).to_string())
                 }
@@ -630,7 +641,10 @@ mod tests {
         let mut credentials = OAuthCredentials { access: "t".into(), email: Some("x@example.com".into()), ..Default::default() };
         let raw = json!({ "access_token": "t", "refresh_token": "r" });
         let error = project_hook(&hook(&base), &mut credentials, &raw, Phase::Login, None).unwrap_err().to_string();
-        assert_eq!(error, "Account verification required for x@example.com. Visit https://accounts.google.com/v to continue, then sign in again.");
+        assert_eq!(
+            error,
+            "Account verification required for x@example.com. Visit https://accounts.google.com/v to continue, then sign in again."
+        );
 
         let error = project_hook(&hook(&base), &mut credentials, &json!({ "access_token": "t" }), Phase::Login, None).unwrap_err();
         assert_eq!(error.to_string(), "No refresh token received. Please try again.");

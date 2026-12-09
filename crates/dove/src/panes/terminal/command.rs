@@ -39,7 +39,13 @@ pub(crate) struct CommandFeed {
 impl CommandFeed {
     /// Command item `item` of `source`'s transcript, run by `agent` of task
     /// `lead`; `None` when there is no such command.
-    pub(crate) fn new(lead: Entity<AgentSession>, agent: Option<Arc<str>>, source: Entity<AgentSession>, item: ItemId, cx: &App) -> Option<Self> {
+    pub(crate) fn new(
+        lead: Entity<AgentSession>,
+        agent: Option<Arc<str>>,
+        source: Entity<AgentSession>,
+        item: ItemId,
+        cx: &App,
+    ) -> Option<Self> {
         let session = source.read(cx);
         let call = find(session.items(), &item)?;
         let command = call.title.strip_prefix("$ ")?.lines().next().unwrap_or_default().trim().to_string();
@@ -130,8 +136,9 @@ pub(super) fn view(feed: &CommandFeed, cx: &mut Context<TerminalPanel>) -> (Resu
     if ended {
         let _ = sender.send(StreamEvent::Exited(exit_of(&feed.status(cx))));
     }
-    let view = TerminalView::attach_stream(Arc::new(Watched), events.into_iter(), (120, 24), feed.label(), Some(feed.cwd.clone()), style(cx), cx)
-        .map_err(|err| SharedString::from(format!("{err:#}")));
+    let view =
+        TerminalView::attach_stream(Arc::new(Watched), events.into_iter(), (120, 24), feed.label(), Some(feed.cwd.clone()), style(cx), cx)
+            .map_err(|err| SharedString::from(format!("{err:#}")));
     if let Ok(view) = &view {
         view.update(cx, |view, _| view.set_read_only(true));
     }

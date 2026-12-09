@@ -9,8 +9,8 @@
 use std::{collections::HashSet, sync::Arc};
 
 use dove_agents::{Approval, RequestKind};
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::component::h_flex;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{ago, asker, short};
@@ -36,7 +36,14 @@ pub fn needs(cx: &App) -> Vec<(Entity<AgentSession>, Approval)> {
         .sessions()
         .iter()
         .filter(|session| shown.contains(&session.entity_id()))
-        .flat_map(|session| session.read(cx).approvals().filter(|approval| super::has_card(approval)).map(|approval| (session.clone(), approval.clone())).collect::<Vec<_>>())
+        .flat_map(|session| {
+            session
+                .read(cx)
+                .approvals()
+                .filter(|approval| super::has_card(approval))
+                .map(|approval| (session.clone(), approval.clone()))
+                .collect::<Vec<_>>()
+        })
         .collect()
 }
 
@@ -45,9 +52,13 @@ pub fn needs(cx: &App) -> Vec<(Entity<AgentSession>, Approval)> {
 pub fn render_needs(cx: &App) -> AnyElement {
     let t = tokens(cx);
     let needs = needs(cx);
-    let others: Vec<TaskSummary> = crate::tasks::tasks(cx).into_iter().filter(|task| task.column == Column::NeedsYou && !task.session.read(cx).approvals().any(super::has_card)).collect();
+    let others: Vec<TaskSummary> = crate::tasks::tasks(cx)
+        .into_iter()
+        .filter(|task| task.column == Column::NeedsYou && !task.session.read(cx).approvals().any(super::has_card))
+        .collect();
     let first_other = needs.len();
-    let tasks: HashSet<EntityId> = needs.iter().map(|(session, _)| session.entity_id()).chain(others.iter().map(|task| task.session.entity_id())).collect();
+    let tasks: HashSet<EntityId> =
+        needs.iter().map(|(session, _)| session.entity_id()).chain(others.iter().map(|task| task.session.entity_id())).collect();
     let count = needs.len() + others.len();
     let mut card = div()
         .id("needs-popover")
@@ -69,9 +80,18 @@ pub fn render_needs(cx: &App) -> AnyElement {
                 .border_b_1()
                 .border_color(t.veil(0x0f))
                 .child(dot(t.yellow).size(px(7.)))
-                .child(div().text_size(px(13.)).line_height(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(if count == 1 { "1 needs you".to_owned() } else { format!("{count} need you") }))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .line_height(px(16.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text)
+                        .child(if count == 1 { "1 needs you".to_owned() } else { format!("{count} need you") }),
+                )
                 .child(div().flex_1())
-                .when(tasks.len() > 1, |this| this.child(div().text_size(px(11.5)).text_color(t.text_muted).child(format!("across {} tasks", tasks.len())))),
+                .when(tasks.len() > 1, |this| {
+                    this.child(div().text_size(px(11.5)).text_color(t.text_muted).child(format!("across {} tasks", tasks.len())))
+                }),
         );
     for (ix, (session, approval)) in needs.into_iter().enumerate() {
         let Some(request) = approval.request.as_deref().cloned() else { continue };
@@ -153,8 +173,13 @@ pub fn render_needs(cx: &App) -> AnyElement {
                         .w_full()
                         .gap(px(6.))
                         .child(div().flex_1())
-                        .child(button(format!("needs-open-{key}"), "Open").on_click(move |_, window, cx| crate::panes::agents_panel::open_task(show.clone(), window, cx)))
-                        .child(button(format!("needs-deny-{key}"), "Deny").on_click(move |_, _, cx| super::deny(&deny.0, &deny.1, None, cx)))
+                        .child(
+                            button(format!("needs-open-{key}"), "Open")
+                                .on_click(move |_, window, cx| crate::panes::agents_panel::open_task(show.clone(), window, cx)),
+                        )
+                        .child(
+                            button(format!("needs-deny-{key}"), "Deny").on_click(move |_, _, cx| super::deny(&deny.0, &deny.1, None, cx)),
+                        )
                         .when(whole, |this| {
                             this.child(
                                 div()
@@ -195,7 +220,11 @@ pub fn render_needs(cx: &App) -> AnyElement {
                 request
                     .offers
                     .iter()
-                    .filter(move |offer| offer.does != Does::Open && offer.answer != Some(Answer::AlwaysAllow) && (fits || offer.answer != Some(Answer::Allow)))
+                    .filter(move |offer| {
+                        offer.does != Does::Open
+                            && offer.answer != Some(Answer::AlwaysAllow)
+                            && (fits || offer.answer != Some(Answer::Allow))
+                    })
                     .map(move |offer| (request.id.clone(), offer.clone()))
             })
             .collect();
@@ -218,28 +247,33 @@ pub fn render_needs(cx: &App) -> AnyElement {
             .hover(move |this| this.bg(hover))
             .child("Open")
             .on_click(move |_, window, cx| crate::panes::agents_panel::open_task(show.clone(), window, cx));
-        let head = h_flex()
-            .w_full()
-            .gap(px(6.))
-            .child(role_icon(role, if role == Role::Worker { 13. } else { 15. }, &t))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(2.))
-                    .child(
-                        h_flex()
-                            .gap(px(6.))
-                            .child(div().flex_none().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(role.label()))
-                            .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(task.title.clone()))
-                            .child(div().flex_1())
-                            .child(div().flex_none().text_size(px(11.)).text_color(t.text_faint).child(since)),
-                    )
-                    .child(div().min_w_0().text_size(px(12.)).line_height(px(15.)).text_color(t.text_secondary).child(what)),
-            );
-        let row = div().flex().flex_col().gap(px(6.)).py(px(9.)).px(px(10.)).when(!last, |this| this.border_b_1().border_color(t.veil(0x0f)));
+        let head = h_flex().w_full().gap(px(6.)).child(role_icon(role, if role == Role::Worker { 13. } else { 15. }, &t)).child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap(px(2.))
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(12.))
+                                .line_height(px(15.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text)
+                                .child(role.label()),
+                        )
+                        .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(task.title.clone()))
+                        .child(div().flex_1())
+                        .child(div().flex_none().text_size(px(11.)).text_color(t.text_faint).child(since)),
+                )
+                .child(div().min_w_0().text_size(px(12.)).line_height(px(15.)).text_color(t.text_secondary).child(what)),
+        );
+        let row =
+            div().flex().flex_col().gap(px(6.)).py(px(9.)).px(px(10.)).when(!last, |this| this.border_b_1().border_color(t.veil(0x0f)));
         card = card.child(if answers.is_empty() {
             row.child(head.child(open))
         } else {

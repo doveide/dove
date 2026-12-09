@@ -82,8 +82,8 @@ static NAMED: LazyLock<Regex> = LazyLock::new(|| {
 
 const STOPWORDS: [&str; 40] = [
     "the", "and", "for", "you", "that", "this", "with", "not", "dont", "don", "stop", "never", "instead", "please", "use", "using",
-    "again", "any", "are", "was", "but", "from", "into", "its", "it's", "your", "just", "should", "shouldn", "avoid", "rather",
-    "than", "more", "all", "can", "will", "have", "has", "what", "there",
+    "again", "any", "are", "was", "but", "from", "into", "its", "it's", "your", "just", "should", "shouldn", "avoid", "rather", "than",
+    "more", "all", "can", "will", "have", "has", "what", "there",
 ];
 
 /// Lowercase words of three letters or more, minus the steering ones.
@@ -149,9 +149,7 @@ pub fn reverted(old: Option<&str>, new: &str, now: Option<&str>) -> bool {
     if Some(now) == old {
         return true;
     }
-    let lines = |text: &str| -> Vec<String> {
-        text.lines().map(str::trim).filter(|line| line.len() >= 3).map(str::to_owned).collect()
-    };
+    let lines = |text: &str| -> Vec<String> { text.lines().map(str::trim).filter(|line| line.len() >= 3).map(str::to_owned).collect() };
     let before = old.map(lines).unwrap_or_default();
     let after = lines(new);
     let current = lines(now);
@@ -196,14 +194,14 @@ pub(crate) fn request(correction: &Correction, retry: Option<&str>) -> Context {
         for block in &step.blocks {
             match block {
                 Block::Text(text) => step_text.push_str(&format!("<reply>{}</reply>\n", clip(text, MAX_ARGS))),
-                Block::Thinking(_) => {},
+                Block::Thinking(_) => {}
                 Block::Call(call) => {
                     let args = serde_json::to_string(&call.args).unwrap_or_default();
                     step_text.push_str(&format!("<call tool=\"{}\">{}</call>\n", call.name, clip(&args, MAX_ARGS)));
                     if let Some(result) = &call.result {
                         step_text.push_str(&format!("<result error=\"{}\">{}</result>\n", result.is_error, clip(&result.output, 600)));
                     }
-                },
+                }
             }
         }
         step_text.push_str("</step>\n");
@@ -255,11 +253,14 @@ fn guard_id(raw: &str) -> String {
 pub fn parse_draft(reply: &str) -> Result<Guard, String> {
     let start = reply.find('{').ok_or("the draft isn't JSON")?;
     let end = reply.rfind('}').ok_or("the draft isn't JSON")?;
-    let json: Json = serde_json::from_str(reply.get(start..=end).unwrap_or_default()).map_err(|error| format!("the draft isn't JSON: {error}"))?;
+    let json: Json =
+        serde_json::from_str(reply.get(start..=end).unwrap_or_default()).map_err(|error| format!("the draft isn't JSON: {error}"))?;
     let text = |key: &str| json.get(key).and_then(Json::as_str).map(str::trim).filter(|text| !text.is_empty());
     let list = |key: &str| -> Vec<String> {
         match json.get(key) {
-            Some(Json::Array(items)) => items.iter().filter_map(Json::as_str).map(str::to_owned).filter(|item| !item.trim().is_empty()).collect(),
+            Some(Json::Array(items)) => {
+                items.iter().filter_map(Json::as_str).map(str::to_owned).filter(|item| !item.trim().is_empty()).collect()
+            }
             Some(Json::String(item)) if !item.trim().is_empty() => vec![item.clone()],
             _ => Vec::new(),
         }
@@ -359,7 +360,10 @@ pub(crate) struct DraftJob {
 /// first draft is turned down). `ask` sends a request to the light model
 /// and returns its priced reply. Returns the suggestion, if any, and every
 /// reply (their cost is the session's).
-pub(crate) fn draft(job: &DraftJob, ask: &mut dyn FnMut(Context) -> Option<AssistantMessage>) -> (Option<GuardSuggestion>, Vec<AssistantMessage>) {
+pub(crate) fn draft(
+    job: &DraftJob,
+    ask: &mut dyn FnMut(Context) -> Option<AssistantMessage>,
+) -> (Option<GuardSuggestion>, Vec<AssistantMessage>) {
     let key = job.correction.key();
     if is_known(&job.agent_dir, &key) {
         return (None, Vec::new());
@@ -381,7 +385,7 @@ pub(crate) fn draft(job: &DraftJob, ask: &mut dyn FnMut(Context) -> Option<Assis
                 log::info!("learned guard turned down: {error}");
                 why = Some(error);
                 continue;
-            },
+            }
         };
         // An id no guard has yet.
         let base = guard.id.to_string();
@@ -472,9 +476,8 @@ fn store_suggestion(agent_dir: &Path, key: &str, suggestion: &GuardSuggestion) -
 pub fn suggestions(agent_dir: &Path, cwd: Option<&Path>) -> Vec<GuardSuggestion> {
     let read = || -> anyhow::Result<Vec<GuardSuggestion>> {
         let db = super::stats::open(agent_dir)?;
-        let mut statement = db.prepare(
-            "SELECT body FROM suggestions WHERE status = 'open' AND (?1 IS NULL OR cwd IS NULL OR cwd = ?1) ORDER BY at DESC",
-        )?;
+        let mut statement =
+            db.prepare("SELECT body FROM suggestions WHERE status = 'open' AND (?1 IS NULL OR cwd IS NULL OR cwd = ?1) ORDER BY at DESC")?;
         let rows = statement.query_map([cwd.map(|cwd| cwd.to_string_lossy().into_owned())], |row| row.get::<_, String>(0))?;
         Ok(rows.filter_map(|row| serde_json::from_str(&row.ok()?).ok()).collect())
     };
@@ -528,7 +531,5 @@ pub fn dismiss_suggestion(agent_dir: &Path, id: &str) -> anyhow::Result<()> {
 /// Where suggestions `ids` stand now, by id (unknown ones left out).
 pub fn statuses<'a>(agent_dir: &Path, ids: impl IntoIterator<Item = &'a str>) -> std::collections::HashMap<String, SuggestionStatus> {
     let Ok(db) = super::stats::open(agent_dir) else { return Default::default() };
-    ids.into_iter()
-        .filter_map(|id| Some((id.to_owned(), suggestion(&db, id).ok()?.status)))
-        .collect()
+    ids.into_iter().filter_map(|id| Some((id.to_owned(), suggestion(&db, id).ok()?.status))).collect()
 }

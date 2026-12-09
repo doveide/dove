@@ -11,13 +11,19 @@ pub enum TeamPayload {
     /// changes. Large: sent on a bulk stream.
     Work(WorkState),
     /// This dove's live agents: on joining and whenever they change.
-    Agents { agents: Vec<AgentInfo> },
+    Agents {
+        agents: Vec<AgentInfo>,
+    },
     /// Mail between agents.
     Mail(Mail),
     /// The bridge's own reachability check, answered by the receiving
     /// bridge without involving a model.
-    Ping { nonce: u64 },
-    Pong { nonce: u64 },
+    Ping {
+        nonce: u64,
+    },
+    Pong {
+        nonce: u64,
+    },
 }
 
 /// What a dove has changed in its repository, against where its branch

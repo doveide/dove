@@ -14,16 +14,16 @@ use base64::Engine;
 use serde_json::{Value, json};
 
 use super::{
-    Ending, IMAGE_OMITTED, Provider, Turn, copilot, demote_thinking, effort_str, endpoint, install_id, merge_headers,
-    prepare_messages, resolve_effort, result_text, same_model, sha256_hex, with_auth,
+    Ending, IMAGE_OMITTED, Provider, Turn, copilot, demote_thinking, effort_str, endpoint, install_id, merge_headers, prepare_messages,
+    resolve_effort, result_text, same_model, sha256_hex, with_auth,
 };
 use crate::{
     http::{self, Failure},
     search::{SEARCH_SYSTEM, SearchAnswer},
     sse::SseReader,
     types::{
-        AbortSignal, Api, AuthKind, Content, Context, Effort, Message, Model, ResolvedAuth, StopReason, StreamEvent,
-        StreamOptions, UserMessage,
+        AbortSignal, Api, AuthKind, Content, Context, Effort, Message, Model, ResolvedAuth, StopReason, StreamEvent, StreamOptions,
+        UserMessage,
     },
 };
 
@@ -32,8 +32,7 @@ const CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
 /// Pinned Codex client version (`@openai/codex`), sent as `version`.
 const CODEX_CLIENT_VERSION: &str = "0.159.0";
 const JWT_AUTH_CLAIM: &str = "https://api.openai.com/auth";
-const CODEX_INTERRUPTED_TOOL_OUTPUT: &str =
-    "[No tool output recorded: the tool call was interrupted before it produced a result.]";
+const CODEX_INTERRUPTED_TOOL_OUTPUT: &str = "[No tool output recorded: the tool call was interrupted before it produced a result.]";
 const ORPHAN_OUTPUT_LIMIT: usize = 16_000;
 /// The API's `web_search` fee: $10 per 1,000 calls, on top of the tokens.
 const SEARCH_FEE_USD: f64 = 0.01;
@@ -393,7 +392,9 @@ fn repair_tool_pairs(input: Vec<Value>) -> Vec<Value> {
                 text.truncate(cut);
                 text.push_str("\n...[truncated]");
             }
-            repaired.push(json!({ "type": "message", "role": "assistant", "content": format!("[Previous tool result; call_id={call_id}]: {text}") }));
+            repaired.push(
+                json!({ "type": "message", "role": "assistant", "content": format!("[Previous tool result; call_id={call_id}]: {text}") }),
+            );
             continue;
         }
         let orphan_call = item["type"] == "function_call" && !output_ids.contains(&call_id);
@@ -489,7 +490,11 @@ fn convert_input(model: &Model, messages: &[Message], codex: bool) -> Vec<Value>
                             } else {
                                 text_signature_id(text_signature.as_deref()).or_else(|| {
                                     unsigned_text += 1;
-                                    Some(if unsigned_text == 1 { format!("msg_{message_index}") } else { format!("msg_{message_index}_{unsigned_text}") })
+                                    Some(if unsigned_text == 1 {
+                                        format!("msg_{message_index}")
+                                    } else {
+                                        format!("msg_{message_index}_{unsigned_text}")
+                                    })
                                 })
                             };
                             input.push(assistant_text(text, id));
@@ -557,10 +562,8 @@ fn assistant_text(text: &str, id: Option<String>) -> Value {
 // ----- headers ---------------------------------------------------------------
 
 fn openai_headers(model: &Model, ctx: &Context, auth: &ResolvedAuth) -> Vec<(String, String)> {
-    let mut headers = vec![
-        ("content-type".to_owned(), "application/json".to_owned()),
-        ("accept".to_owned(), "text/event-stream".to_owned()),
-    ];
+    let mut headers =
+        vec![("content-type".to_owned(), "application/json".to_owned()), ("accept".to_owned(), "text/event-stream".to_owned())];
     if auth.kind != AuthKind::None && !auth.token.is_empty() {
         headers.push(("authorization".to_owned(), format!("Bearer {}", auth.token)));
     }
@@ -702,7 +705,10 @@ pub(super) fn read_stream(turn: &mut Turn<'_>, body: impl Read) -> Result<StopRe
                     }
                 }
             }
-            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" | "response.output_text.delta" | "response.refusal.delta" => {
+            "response.reasoning_summary_text.delta"
+            | "response.reasoning_text.delta"
+            | "response.output_text.delta"
+            | "response.refusal.delta" => {
                 if let Some(open) = lookup(&by_output, &by_item_id).and_then(|key| by_output.get(&key)) {
                     turn.delta(open.index, data["delta"].as_str().unwrap_or_default());
                 }
@@ -820,7 +826,10 @@ fn read_search_stream(body: impl Read, abort: &AbortSignal) -> Result<(SearchAns
                     "web_search_call" => {
                         searches += 1;
                         let action = &item["action"];
-                        let queries = action["query"].as_str().into_iter().chain(action["queries"].as_array().into_iter().flatten().filter_map(Value::as_str));
+                        let queries = action["query"]
+                            .as_str()
+                            .into_iter()
+                            .chain(action["queries"].as_array().into_iter().flatten().filter_map(Value::as_str));
                         for query in queries {
                             if !answer.queries.iter().any(|known| known == query) {
                                 answer.queries.push(query.to_owned());
@@ -963,8 +972,13 @@ data: {"type":"response.completed","response":{"id":"resp_1","status":"completed
     fn streams_reasoning_text_and_parallel_calls() {
         let (base, requests) = serve(vec![sse(PARALLEL_SSE)]);
         let model = gpt(&base, Api::OpenAiResponses, "openai");
-        let ctx = Context { system: vec!["sys".into(), "<project-context>x</project-context>".into()], messages: vec![user("go")], tools: vec![read_tool()] };
-        let opts = StreamOptions { effort: Some(Effort::High), session_id: Some("s-1".into()), temperature: Some(0.2), ..Default::default() };
+        let ctx = Context {
+            system: vec!["sys".into(), "<project-context>x</project-context>".into()],
+            messages: vec![user("go")],
+            tools: vec![read_tool()],
+        };
+        let opts =
+            StreamOptions { effort: Some(Effort::High), session_id: Some("s-1".into()), temperature: Some(0.2), ..Default::default() };
         let (events, message) = collect(&ResponsesProvider::openai(), &model, &ctx, &opts, &api_key("sk"));
         assert_eq!(message.stop_reason, StopReason::ToolUse);
         assert_eq!(message.response_id.as_deref(), Some("resp_1"));
@@ -976,7 +990,10 @@ data: {"type":"response.completed","response":{"id":"resp_1","status":"completed
         assert_eq!((id.as_str(), arguments), ("call_A|fc_1", &json!({ "path": "a" })));
         let Content::ToolCall { id, arguments, .. } = &message.content[3] else { panic!() };
         assert_eq!((id.as_str(), arguments), ("call_B|fc_2", &json!({ "path": "b" })));
-        assert_eq!((message.usage.input, message.usage.cache_read, message.usage.output, message.usage.reasoning), (200, 1000, 90, Some(40)));
+        assert_eq!(
+            (message.usage.input, message.usage.cache_read, message.usage.output, message.usage.reasoning),
+            (200, 1000, 90, Some(40))
+        );
 
         let request = requests.recv().unwrap();
         assert_eq!(request.path, "/responses");
@@ -999,7 +1016,12 @@ data: {"type":"response.completed","response":{"id":"resp_1","status":"completed
             content: vec![
                 Content::Thinking { thinking: "t".into(), thinking_signature: Some(item.to_string()) },
                 Content::Text { text: "hi".into(), text_signature: Some(json!({ "v": 1, "id": "msg_9" }).to_string()) },
-                Content::ToolCall { id: "call_A|fc_9".into(), name: "read".into(), arguments: json!({ "path": "a" }), thought_signature: None },
+                Content::ToolCall {
+                    id: "call_A|fc_9".into(),
+                    name: "read".into(),
+                    arguments: json!({ "path": "a" }),
+                    thought_signature: None,
+                },
             ],
             api: Api::OpenAiResponses,
             provider: "openai".into(),
@@ -1021,7 +1043,10 @@ data: {"type":"response.completed","response":{"id":"resp_1","status":"completed
         let input = convert_input(&model, &messages, false);
         assert_eq!(input[1], item);
         assert_eq!(input[2]["id"], "msg_9");
-        assert_eq!(input[3], json!({ "type": "function_call", "id": "fc_9", "call_id": "call_A", "name": "read", "arguments": "{\"path\":\"a\"}" }));
+        assert_eq!(
+            input[3],
+            json!({ "type": "function_call", "id": "fc_9", "call_id": "call_A", "name": "read", "arguments": "{\"path\":\"a\"}" })
+        );
         assert_eq!(input[4], json!({ "type": "function_call_output", "call_id": "call_A", "output": "file" }));
     }
 
@@ -1039,9 +1064,20 @@ data: {"type":"response.incomplete","response":{"id":"resp_2","status":"incomple
         let claims = json!({ JWT_AUTH_CLAIM: { "chatgpt_account_id": "acct-from-jwt", "chatgpt_data_residency": "eu" } });
         let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
         let token = format!("header.{payload}.sig");
-        let auth = ResolvedAuth { kind: AuthKind::OAuth, token: token.clone(), account_id: Some("acct-1".into()), credential_id: Some(2), ..Default::default() };
+        let auth = ResolvedAuth {
+            kind: AuthKind::OAuth,
+            token: token.clone(),
+            account_id: Some("acct-1".into()),
+            credential_id: Some(2),
+            ..Default::default()
+        };
         let orphan = Message::Assistant(AssistantMessage {
-            content: vec![Content::ToolCall { id: "call x|fc_1".into(), name: "read".into(), arguments: json!({}), thought_signature: None }],
+            content: vec![Content::ToolCall {
+                id: "call x|fc_1".into(),
+                name: "read".into(),
+                arguments: json!({}),
+                thought_signature: None,
+            }],
             api: Api::OpenAiCodexResponses,
             provider: "openai-codex".into(),
             model: "gpt-5.5".into(),
@@ -1056,7 +1092,13 @@ data: {"type":"response.incomplete","response":{"id":"resp_2","status":"incomple
             messages: vec![user("first"), orphan, user("go on")],
             tools: vec![read_tool()],
         };
-        let opts = StreamOptions { effort: Some(Effort::Medium), temperature: Some(0.5), max_tokens: Some(1000), session_id: Some("sess".into()), ..Default::default() };
+        let opts = StreamOptions {
+            effort: Some(Effort::Medium),
+            temperature: Some(0.5),
+            max_tokens: Some(1000),
+            session_id: Some("sess".into()),
+            ..Default::default()
+        };
         let (events, message) = collect(&ResponsesProvider::codex(), &model, &ctx, &opts, &auth);
         assert_eq!(message.stop_reason, StopReason::Length);
         assert_eq!(text_of(&events), "Partial answer");
@@ -1119,13 +1161,25 @@ data: {"type":"response.incomplete","response":{"id":"resp_2","status":"incomple
 
         let failed = "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"boom\"}}}\n\n";
         let (base, _requests) = serve(vec![sse(failed)]);
-        let (_, message) = collect(&ResponsesProvider::openai(), &gpt(&base, Api::OpenAiResponses, "openai"), &ctx, &StreamOptions::default(), &api_key("k"));
+        let (_, message) = collect(
+            &ResponsesProvider::openai(),
+            &gpt(&base, Api::OpenAiResponses, "openai"),
+            &ctx,
+            &StreamOptions::default(),
+            &api_key("k"),
+        );
         let error = message.error_message.unwrap();
         assert_eq!(error, "OpenAI response failed: server_error: boom");
         assert_eq!(crate::classify_error(None, &error), crate::ErrorClass::Retryable);
 
         let (base, _requests) = serve(vec![(401, "application/json", br#"{"error":{"message":"Incorrect API key provided"}}"#.to_vec())]);
-        let (_, message) = collect(&ResponsesProvider::openai(), &gpt(&base, Api::OpenAiResponses, "openai"), &ctx, &StreamOptions::default(), &api_key("k"));
+        let (_, message) = collect(
+            &ResponsesProvider::openai(),
+            &gpt(&base, Api::OpenAiResponses, "openai"),
+            &ctx,
+            &StreamOptions::default(),
+            &api_key("k"),
+        );
         assert_eq!(crate::classify_error(None, message.error_message.as_deref().unwrap()), crate::ErrorClass::Auth);
     }
 

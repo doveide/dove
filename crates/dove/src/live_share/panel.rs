@@ -18,7 +18,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{LiveShare, Live, Mate, State, health};
+use super::{Live, LiveShare, Mate, State, health};
 use crate::{
     panes::{PaneDeps, file_icon, problems::tile},
     theme::{Tokens, tokens},
@@ -45,12 +45,7 @@ impl TeamPanel {
 
 /// A section's muted label.
 fn label(text: impl Into<SharedString>, t: &Tokens) -> Div {
-    div()
-        .px(px(4.))
-        .text_size(t.row_size)
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(t.text_muted)
-        .child(text.into())
+    div().px(px(4.)).text_size(t.row_size).font_weight(FontWeight::MEDIUM).text_color(t.text_muted).child(text.into())
 }
 
 /// The rounded box a section's rows sit in.
@@ -205,9 +200,12 @@ impl TeamPanel {
                 )
                 .child(button("team-stop", stop_label, t, super::stop)),
         );
-        card = card.child(row(t).child(meta("You", t)).child(div().flex_1()).child(
-            div().text_size(px(12.)).text_color(t.text_secondary).child(format!("{} (@{})", me.name, live.my_handle)),
-        ));
+        card = card.child(
+            row(t)
+                .child(meta("You", t))
+                .child(div().flex_1())
+                .child(div().text_size(px(12.)).text_color(t.text_secondary).child(format!("{} (@{})", me.name, live.my_handle))),
+        );
         if let Some(link) = live.link() {
             card = card.child(
                 row(t)
@@ -313,7 +311,13 @@ impl TeamPanel {
                             .child(
                                 h_flex()
                                     .gap(px(6.))
-                                    .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(mate.person.name.clone()))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.text)
+                                            .child(mate.person.name.clone()),
+                                    )
                                     .child(meta(format!("@{}", mate.person.handle), t)),
                             )
                             .child(meta(work, t)),
@@ -377,7 +381,14 @@ impl TeamPanel {
                         .gap(px(7.))
                         .min_w_0()
                         .child(file_icon(path, t.text_muted, t).size(px(14.)).flex_none())
-                        .child(div().flex_none().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(overlap.path.clone()))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text)
+                                .child(overlap.path.clone()),
+                        )
                         .child(meta(with, t).truncate()),
                 )
                 .when_some(overlap.task.clone(), |body, task| body.child(meta(format!("Their task: {task}"), t)));
@@ -398,22 +409,17 @@ impl TeamPanel {
 
     fn render_region(&self, region: &Region, t: &Tokens) -> Div {
         let side = |name: String, text: &str| {
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap(px(2.))
-                .child(meta(name, t))
-                .child(
-                    div()
-                        .p(px(6.))
-                        .rounded(px(6.))
-                        .bg(t.well_bg)
-                        .font_family(t.mono_font.clone())
-                        .text_size(px(11.))
-                        .text_color(t.text_secondary)
-                        .overflow_hidden()
-                        .child(excerpt(text)),
-                )
+            v_flex().flex_1().min_w_0().gap(px(2.)).child(meta(name, t)).child(
+                div()
+                    .p(px(6.))
+                    .rounded(px(6.))
+                    .bg(t.well_bg)
+                    .font_family(t.mono_font.clone())
+                    .text_size(px(11.))
+                    .text_color(t.text_secondary)
+                    .overflow_hidden()
+                    .child(excerpt(text)),
+            )
         };
         h_flex()
             .items_start()
@@ -450,19 +456,13 @@ impl TeamPanel {
             live.checked_at.map_or_else(|| "Not checked yet".to_owned(), |at| format!("Checked {}", ago(at)))
         };
         let service = self.service.clone();
-        let footer = h_flex()
-            .w_full()
-            .px(px(10.))
-            .py(px(7.))
-            .gap(px(8.))
-            .child(meta(status, t).flex_1())
-            .when(live.admitted, |footer| {
-                footer.child(button("team-check", "Check again", t, move |cx| {
-                    if let Some(service) = &service {
-                        service.update(cx, |this, cx| this.check_now(cx));
-                    }
-                }))
-            });
+        let footer = h_flex().w_full().px(px(10.)).py(px(7.)).gap(px(8.)).child(meta(status, t).flex_1()).when(live.admitted, |footer| {
+            footer.child(button("team-check", "Check again", t, move |cx| {
+                if let Some(service) = &service {
+                    service.update(cx, |this, cx| this.check_now(cx));
+                }
+            }))
+        });
         let card = if mates.is_empty() { card } else { card.child(footer) };
         v_flex().gap(px(6.)).child(label("Health", t)).child(card).into_any_element()
     }
@@ -498,13 +498,11 @@ impl Panel for TeamPanel {
             State::On(live) => Some(live.persons.len() + 1),
             _ => None,
         });
-        h_flex()
-            .gap(px(8.))
-            .child(tile(IconName::Users, t.accent))
-            .child("Team")
-            .when_some(count, |title, count| {
-                title.child(div().font_weight(FontWeight::NORMAL).text_size(px(12.)).text_color(t.text_secondary).child(format!("Live · {count}")))
-            })
+        h_flex().gap(px(8.)).child(tile(IconName::Users, t.accent)).child("Team").when_some(count, |title, count| {
+            title.child(
+                div().font_weight(FontWeight::NORMAL).text_size(px(12.)).text_color(t.text_secondary).child(format!("Live · {count}")),
+            )
+        })
     }
 
     fn zoom_control(&self, _: &App) -> Option<PanelControl> {

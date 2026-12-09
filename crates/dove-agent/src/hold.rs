@@ -39,13 +39,13 @@ impl Hold {
             (None, false) => {
                 state.all = false;
                 state.agents.clear();
-            },
+            }
             (Some(agent), true) => {
                 state.agents.insert(agent.into());
-            },
+            }
             (Some(agent), false) => {
                 state.agents.remove(agent);
-            },
+            }
         }
     }
 

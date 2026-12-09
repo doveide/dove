@@ -59,7 +59,7 @@ pub(super) fn fits(schema: &Json, value: &Json) -> bool {
             match properties.and_then(|properties| properties.get(key)) {
                 Some(property) if !fits(property, field) => return false,
                 None if schema["additionalProperties"] == false => return false,
-                _ => {},
+                _ => {}
             }
         }
     }
@@ -118,11 +118,11 @@ pub(super) fn salvage_files(raw: &str) -> Option<(Json, Option<String>)> {
             Some(Ok(entry)) if is_file(&entry) => {
                 kept.push(entry);
                 at += stream.byte_offset();
-            },
+            }
             Some(Ok(_)) => {
                 broken.push(format!("files[{index}] is not an object with `path` and `content` ({})", place(raw, at)));
                 at += stream.byte_offset();
-            },
+            }
             Some(Err(error)) => {
                 let fault = at + offset(&raw[at..], &error);
                 // The next entry starts at the next `{"path"` past the break.
@@ -135,18 +135,14 @@ pub(super) fn salvage_files(raw: &str) -> Option<(Json, Option<String>)> {
                     Some(fixed) => kept.push(fixed.value),
                     None => {
                         let path = entry_path(&raw[at..]).map_or_else(String::new, |path| format!(" (`{path}`)"));
-                        broken.push(format!(
-                            "files[{index}]{path} breaks ({}) {}",
-                            error_kind(&error),
-                            place(raw, fault)
-                        ));
-                    },
+                        broken.push(format!("files[{index}]{path} breaks ({}) {}", error_kind(&error), place(raw, fault)));
+                    }
                 }
                 match next {
                     Some(next) => at = next,
                     None => break,
                 }
-            },
+            }
             None => break,
         }
         index += 1;
@@ -267,7 +263,7 @@ fn relax(raw: &str) -> (String, Vec<&'static str>) {
                     Some(&next) => {
                         out.extend([byte, next]);
                         i += 1;
-                    },
+                    }
                     // A cut stream's last byte: dropped.
                     None => fix(&mut fixes, "closed a cut-off string"),
                 },
@@ -275,27 +271,27 @@ fn relax(raw: &str) -> (String, Vec<&'static str>) {
                     out.push(byte);
                     last = Some((byte, out.len() - 1));
                     string = None;
-                },
+                }
                 b'"' => {
                     out.extend(b"\\\"");
                     fix(&mut fixes, "escaped a quote inside a string");
-                },
+                }
                 b'\n' => {
                     out.extend(b"\\n");
                     fix(&mut fixes, "escaped a line break inside a string");
-                },
+                }
                 b'\r' => {
                     out.extend(b"\\r");
                     fix(&mut fixes, "escaped a line break inside a string");
-                },
+                }
                 b'\t' => {
                     out.extend(b"\\t");
                     fix(&mut fixes, "escaped a tab inside a string");
-                },
+                }
                 control if control < 0x20 => {
                     out.extend(format!("\\u{control:04x}").bytes());
                     fix(&mut fixes, "escaped a control character inside a string");
-                },
+                }
                 _ => out.push(byte),
             },
             None => {
@@ -303,7 +299,7 @@ fn relax(raw: &str) -> (String, Vec<&'static str>) {
                     b'"' => {
                         let key = stack.last() == Some(&b'{') && matches!(last, Some((b'{' | b',', _)));
                         string = Some(key);
-                    },
+                    }
                     b'{' | b'[' => stack.push(byte),
                     b'}' | b']' => {
                         if let Some((b',', at)) = last {
@@ -311,14 +307,14 @@ fn relax(raw: &str) -> (String, Vec<&'static str>) {
                             fix(&mut fixes, "dropped a trailing comma");
                         }
                         stack.pop();
-                    },
-                    _ => {},
+                    }
+                    _ => {}
                 }
                 out.push(byte);
                 if !byte.is_ascii_whitespace() {
                     last = Some((byte, out.len() - 1));
                 }
-            },
+            }
         }
         i += 1;
     }
@@ -356,7 +352,7 @@ fn closes(bytes: &[u8], at: usize, key: bool, container: Option<u8>) -> bool {
             (Some(b'{'), Some(item)) => bytes[item] == b'}' || (bytes[item] == b'"' && key_follows(bytes, item)),
             (Some(b'['), Some(item)) => {
                 matches!(bytes[item], b']' | b'"' | b'{' | b'[' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n')
-            },
+            }
             _ => false,
         },
         _ => false,
@@ -464,7 +460,10 @@ mod tests {
         let note = note.expect("says what broke");
         let kept: Vec<&str> = args["files"].as_array().unwrap().iter().map(|entry| entry["path"].as_str().unwrap()).collect();
         assert_eq!(kept, ["src/file0.cpp", "src/file1.cpp", "src/file3.cpp", "src/file4.cpp", "src/file5.cpp"]);
-        assert!(note.starts_with("The call's JSON was broken: files[2] (`src/file2.cpp`) breaks (expected `,` or `}`) at character "), "{note}");
+        assert!(
+            note.starts_with("The call's JSON was broken: files[2] (`src/file2.cpp`) breaks (expected `,` or `}`) at character "),
+            "{note}"
+        );
         assert!(note.contains("⟨here⟩ \"hi\\\", \\\"there\\\": ok"), "{note}");
         assert!(note.contains("Wrote the 5 entries that parsed (src/file0.cpp, src/file1.cpp, src/file3.cpp"), "{note}");
         // Nothing parsed: no salvage. An entry its own repair fixes runs quietly.

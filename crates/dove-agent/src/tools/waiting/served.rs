@@ -209,7 +209,8 @@ impl Head {
         }
         let mut body = Vec::new();
         while let Some(line) = rest.windows(2).position(|window| window == b"\r\n") {
-            let size = std::str::from_utf8(&rest[..line]).ok().and_then(|size| usize::from_str_radix(size.split(';').next()?.trim(), 16).ok());
+            let size =
+                std::str::from_utf8(&rest[..line]).ok().and_then(|size| usize::from_str_radix(size.split(';').next()?.trim(), 16).ok());
             let Some(size) = size.filter(|size| *size > 0) else { break };
             let chunk = &rest[line + 2..];
             body.extend_from_slice(&chunk[..size.min(chunk.len())]);
@@ -346,7 +347,8 @@ fn html_message(page: &str) -> Vec<String> {
     let mut lines: Vec<String> = html::lines(&document).into_iter().filter(|line| seen.insert(line.clone())).collect();
     // A title the page repeats (`Error`, before `ReferenceError: …`), or
     // that repeats the page's message with a suffix, adds nothing.
-    let repeats = |title: &str| lines.iter().any(|line| line.contains(title) || (title.contains(line.as_str()) && line.len() * 2 >= title.len()));
+    let repeats =
+        |title: &str| lines.iter().any(|line| line.contains(title) || (title.contains(line.as_str()) && line.len() * 2 >= title.len()));
     if let Some(title) = title
         && !repeats(&title)
     {
@@ -370,7 +372,8 @@ struct Response {
 impl Response {
     /// `GET http://localhost:5173/ → 302 Found, to /login`.
     fn line(&self) -> String {
-        let reason = if self.reason.is_empty() { String::new() } else { format!(" {}", util::truncate_chars(&self.reason, REASON_CHARS).0) };
+        let reason =
+            if self.reason.is_empty() { String::new() } else { format!(" {}", util::truncate_chars(&self.reason, REASON_CHARS).0) };
         let to = match &self.location {
             Some(location) if (300..400).contains(&self.status) => format!(", to {}", util::truncate_chars(location, LOCATION_CHARS).0),
             _ => String::new(),
@@ -676,10 +679,22 @@ mod tests {
 
     #[test]
     fn json_and_text_errors_are_read_as_they_are() {
-        assert_eq!(excerpt("application/json", br#"{"statusCode":500,"error":"Internal Server Error","message":"relation \"users\" does not exist"}"#), "relation \"users\" does not exist");
-        assert_eq!(excerpt("application/problem+json", br#"{"error":{"code":"E_DB","message":"no such table: carts"}}"#), "no such table: carts");
+        assert_eq!(
+            excerpt(
+                "application/json",
+                br#"{"statusCode":500,"error":"Internal Server Error","message":"relation \"users\" does not exist"}"#
+            ),
+            "relation \"users\" does not exist"
+        );
+        assert_eq!(
+            excerpt("application/problem+json", br#"{"error":{"code":"E_DB","message":"no such table: carts"}}"#),
+            "no such table: carts"
+        );
         assert_eq!(excerpt("", br#"{"code":17}"#), r#"{"code":17}"#);
-        assert_eq!(excerpt("text/plain", b"Internal Server Error\n\n  KeyError: 'DATABASE_URL'\n"), "Internal Server Error\nKeyError: 'DATABASE_URL'");
+        assert_eq!(
+            excerpt("text/plain", b"Internal Server Error\n\n  KeyError: 'DATABASE_URL'\n"),
+            "Internal Server Error\nKeyError: 'DATABASE_URL'"
+        );
         assert_eq!(excerpt("text/plain", b""), "");
         let long: String = (1..=9).map(|n| format!("line {n}\n")).collect();
         assert_eq!(excerpt("text/plain", long.as_bytes()), "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\n[…]");
@@ -710,7 +725,8 @@ mod tests {
             report(&hop),
             FirstPage::Answered("GET http://localhost:3000/ → 302 Found, to /login; GET http://localhost:3000/login → 200 OK".into())
         );
-        let failed = report(&[response("/", 500, "Internal Server Error", None, "ReferenceError: db is not defined\nat /app/server.js:7:3")]);
+        let failed =
+            report(&[response("/", 500, "Internal Server Error", None, "ReferenceError: db is not defined\nat /app/server.js:7:3")]);
         let FirstPage::Error(reason) = failed else { panic!("{failed:?}") };
         assert_eq!(
             reason.says("It"),
@@ -830,7 +846,8 @@ mod tests {
         std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             std::thread::sleep(Duration::from_millis(1600));
-            let _ = stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nbuild failed");
+            let _ = stream
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nbuild failed");
         });
         let (page, took) = ask(port, &mut || true);
         let FirstPage::Error(WaitReason::ServesError { status, excerpt, .. }) = page else { panic!("{page:?}") };
@@ -888,7 +905,8 @@ mod tests {
         let FirstPage::Error(WaitReason::ServesError { status, .. }) = page else { panic!("{page:?}") };
         assert_eq!(status, 503);
         assert!(took >= Duration::from_millis(1500) - RETRY * 2 && took < Duration::from_secs(5), "{took:?}");
-        let (port, requests) = serve(vec![once(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"), once(b"HTTP/1.1 200 OK\r\n\r\n")]);
+        let (port, requests) =
+            serve(vec![once(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"), once(b"HTTP/1.1 200 OK\r\n\r\n")]);
         let (page, _) = ask(port, &mut || false);
         assert!(matches!(page, FirstPage::Error(WaitReason::ServesError { status: 500, .. })), "{page:?}");
         assert_eq!(requests.try_iter().count(), 1, "a 500 is not asked for again");

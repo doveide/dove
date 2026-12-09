@@ -258,15 +258,10 @@ pub fn parse(bytes: &[u8], name: &str) -> Result<Profile, String> {
         .iter()
         .position(|kind| string(kind.kind) == "cpu")
         .or_else(|| {
-            (raw.default_sample_type != 0)
-                .then(|| raw.sample_types.iter().position(|kind| kind.kind == raw.default_sample_type))
-                .flatten()
+            (raw.default_sample_type != 0).then(|| raw.sample_types.iter().position(|kind| kind.kind == raw.default_sample_type)).flatten()
         })
         .unwrap_or(raw.sample_types.len().saturating_sub(1));
-    let (kind_name, unit) = raw
-        .sample_types
-        .get(pick)
-        .map_or(("samples", "count"), |kind| (string(kind.kind), string(kind.unit)));
+    let (kind_name, unit) = raw.sample_types.get(pick).map_or(("samples", "count"), |kind| (string(kind.kind), string(kind.unit)));
     let period_ns = match string(raw.period_type.unit) {
         "nanoseconds" => raw.period as f64,
         "microseconds" => raw.period as f64 * 1e3,
@@ -338,10 +333,7 @@ pub fn parse(bytes: &[u8], name: &str) -> Result<Profile, String> {
         location_frames.insert(location.id, frames);
     }
 
-    let thread = builder.thread(Thread {
-        name: "all goroutines".into(),
-        ..Thread::default()
-    });
+    let thread = builder.thread(Thread { name: "all goroutines".into(), ..Thread::default() });
     let mut frames = Vec::new();
     for sample in &raw.samples {
         let value = sample.values.get(pick).copied().unwrap_or(0);
@@ -475,10 +467,7 @@ mod tests {
                 .collect()
         };
         // Inlined frames expand outermost first.
-        assert_eq!(
-            names(profile.samples[0].stack),
-            [("main".into(), 3), ("work".into(), 7), ("leaf".into(), 12)]
-        );
+        assert_eq!(names(profile.samples[0].stack), [("main".into(), 3), ("work".into(), 7), ("leaf".into(), 12)]);
         assert_eq!(names(profile.samples[1].stack), [("main".into(), 4), ("leaf".into(), 12)]);
         let main = profile.funcs.iter().find(|func| func.name == "main").unwrap();
         assert_eq!(main.file.as_deref(), Some(std::path::Path::new("main.go")));

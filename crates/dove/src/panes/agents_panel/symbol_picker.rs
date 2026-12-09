@@ -201,7 +201,18 @@ impl Render for SymbolPicker {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let hover = t.veil(0x17);
-        let note = |text: SharedString, t: &Tokens| div().w_full().h(px(26.)).px(px(9.)).flex().items_center().text_size(px(12.)).text_color(t.text_muted).child(text).into_any_element();
+        let note = |text: SharedString, t: &Tokens| {
+            div()
+                .w_full()
+                .h(px(26.))
+                .px(px(9.))
+                .flex()
+                .items_center()
+                .text_size(px(12.))
+                .text_color(t.text_muted)
+                .child(text)
+                .into_any_element()
+        };
         let rows: Vec<AnyElement> = match &self.found {
             Found::Searching => vec![note("Searching…".into(), &t)],
             Found::NoServer => vec![note("No language server here finds symbols".into(), &t)],

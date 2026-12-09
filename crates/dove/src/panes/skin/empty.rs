@@ -33,10 +33,8 @@ pub(super) fn render(
     cx: &mut App,
 ) -> AnyElement {
     let t = tokens(cx);
-    let recent: Vec<(PathBuf, PathBuf)> = workspace
-        .upgrade()
-        .map(|workspace| workspace.read(cx).recent_files(RECENT, cx))
-        .unwrap_or_default();
+    let recent: Vec<(PathBuf, PathBuf)> =
+        workspace.upgrade().map(|workspace| workspace.read(cx).recent_files(RECENT, cx)).unwrap_or_default();
     // A big project still being read: what already works (147295's
     // "Opening a big project").
     let reading = workspace.upgrade().is_some_and(|workspace| welcome::reading_big(workspace.read(cx).project().read(cx)));
@@ -70,15 +68,7 @@ pub(super) fn render(
             let _ = area.update(cx, |area, cx| area.move_panel(panel, target, window, cx));
         })
         .drag_over::<DragPanel>(move |style, _, _, _| style.bg(blue))
-        .child(
-            div()
-                .flex_none()
-                .h(t.editor_bar())
-                .w_full()
-                .bg(t.chrome_bg)
-                .border_b_1()
-                .border_color(t.veil(0x0f)),
-        )
+        .child(div().flex_none().h(t.editor_bar()).w_full().bg(t.chrome_bg).border_b_1().border_color(t.veil(0x0f)))
         .child(div().flex_1().flex().flex_col().items_center().justify_center().pb(px(30.)).map(|this| {
             if reading {
                 this.child(welcome::reading_note(&t))
@@ -90,15 +80,19 @@ pub(super) fn render(
                         .flex_col()
                         .gap(px(4.))
                         .when(!recent.is_empty(), |this| {
-                            this.child(caps("Recent", &t)).children(recent.into_iter().enumerate().map(|(ix, (path, shown))| {
-                                recent_row(ix, path, shown, &workspace, &t)
-                            }))
-                            .child(div().h(px(12.)))
+                            this.child(caps("Recent", &t))
+                                .children(
+                                    recent.into_iter().enumerate().map(|(ix, (path, shown))| recent_row(ix, path, shown, &workspace, &t)),
+                                )
+                                .child(div().h(px(12.)))
                         })
                         .child(caps("Shortcuts", &t))
-                        .children(shortcuts.into_iter().enumerate().map(|(ix, (label, action))| {
-                            shortcut_row(ix, label, action, &workspace, window, &t)
-                        })),
+                        .children(
+                            shortcuts
+                                .into_iter()
+                                .enumerate()
+                                .map(|(ix, (label, action))| shortcut_row(ix, label, action, &workspace, window, &t)),
+                        ),
                 )
             }
         }))
@@ -107,11 +101,7 @@ pub(super) fn render(
 
 /// "RECENT", "SHORTCUTS".
 fn caps(label: &str, t: &Tokens) -> Div {
-    div()
-        .text_size(px(10.5))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(t.text_muted)
-        .child(label.to_uppercase())
+    div().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_muted).child(label.to_uppercase())
 }
 
 fn recent_row(ix: usize, path: PathBuf, shown: PathBuf, workspace: &WeakEntity<Workspace>, t: &Tokens) -> impl IntoElement {

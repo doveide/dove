@@ -98,11 +98,7 @@ pub(crate) struct Endpoints {
 
 impl Default for Endpoints {
     fn default() -> Self {
-        Self {
-            token_url: OAUTH_TOKEN_URL.to_owned(),
-            metadata_url: METADATA_TOKEN_URL.to_owned(),
-            iam_url: IAM_CREDENTIALS_URL.to_owned(),
-        }
+        Self { token_url: OAUTH_TOKEN_URL.to_owned(), metadata_url: METADATA_TOKEN_URL.to_owned(), iam_url: IAM_CREDENTIALS_URL.to_owned() }
     }
 }
 
@@ -237,7 +233,8 @@ fn jwt_grant(endpoints: &Endpoints, credentials: &Value) -> anyhow::Result<Value
         "exp": now + 3600,
         "iat": now,
     });
-    let assertion = sign_jwt_rs256(&claims, credentials["private_key"].as_str().unwrap_or_default(), credentials["private_key_id"].as_str())?;
+    let assertion =
+        sign_jwt_rs256(&claims, credentials["private_key"].as_str().unwrap_or_default(), credentials["private_key_id"].as_str())?;
     let body = form_encode([("grant_type", JWT_BEARER_GRANT), ("assertion", assertion.as_str())]);
     post(&endpoints.token_url, "application/x-www-form-urlencoded", &body, &[]).context("Google OAuth token exchange failed")
 }
@@ -334,7 +331,11 @@ mod tests {
                 let path = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
                 let (status, reply) = handler(&path, &body);
                 seen.lock().unwrap().push((path, authorization, body));
-                let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
             }
         });
         (base, log)
@@ -358,7 +359,8 @@ mod tests {
         assert!(super::super::env("google-vertex-adc").is_some(), "registered");
         let file = adc_file("env", &json!({ "type": "authorized_user" }));
         let path = file.display().to_string();
-        let vars = |pairs: Vec<(&'static str, String)>| move |name: &str| pairs.iter().find(|(key, _)| *key == name).map(|(_, v)| v.clone());
+        let vars =
+            |pairs: Vec<(&'static str, String)>| move |name: &str| pairs.iter().find(|(key, _)| *key == name).map(|(_, v)| v.clone());
         let key = env_auth(spec, &vars(vec![("GOOGLE_CLOUD_API_KEY", "AIza-k".into())])).unwrap();
         assert_eq!((key.kind, key.token.as_str()), (AuthKind::ApiKey, "AIza-k"));
         assert_eq!(key.base_url.as_deref(), Some("https://aiplatform.googleapis.com/v1beta1"));
@@ -386,10 +388,13 @@ mod tests {
     fn authorized_user_refresh_is_cached() {
         let (base, log) = server(|path, body| {
             let form = parse_query(body);
-            let ok = path == "/token" && form.iter().any(|(k, v)| k == "refresh_token" && v == "1//user") && form.iter().any(|(k, v)| k == "client_secret" && v == "s");
+            let ok = path == "/token"
+                && form.iter().any(|(k, v)| k == "refresh_token" && v == "1//user")
+                && form.iter().any(|(k, v)| k == "client_secret" && v == "s");
             if ok { (200, json!({ "access_token": "ya29.user", "expires_in": 3600 }).to_string()) } else { (400, "{}".into()) }
         });
-        let file = adc_file("user", &json!({ "type": "authorized_user", "client_id": "c", "client_secret": "s", "refresh_token": "1//user" }));
+        let file =
+            adc_file("user", &json!({ "type": "authorized_user", "client_id": "c", "client_secret": "s", "refresh_token": "1//user" }));
         let path = file.display().to_string();
         let var = move |name: &str| (name == "GOOGLE_APPLICATION_CREDENTIALS").then(|| path.clone());
         assert_eq!(access_token_with(&endpoints(&base), &var).unwrap(), "ya29.user");
@@ -403,9 +408,16 @@ mod tests {
         let (base, log) = server(|_, body| {
             let form = parse_query(body);
             let grant = form.iter().find(|(k, _)| k == "grant_type").map(|(_, v)| v.as_str());
-            if grant == Some(JWT_BEARER_GRANT) { (200, json!({ "access_token": "ya29.sa", "expires_in": 3600 }).to_string()) } else { (400, "{}".into()) }
+            if grant == Some(JWT_BEARER_GRANT) {
+                (200, json!({ "access_token": "ya29.sa", "expires_in": 3600 }).to_string())
+            } else {
+                (400, "{}".into())
+            }
         });
-        let file = adc_file("sa", &json!({ "type": "service_account", "client_email": "bot@p.iam.gserviceaccount.com", "private_key": TEST_KEY, "private_key_id": "kid-1" }));
+        let file = adc_file(
+            "sa",
+            &json!({ "type": "service_account", "client_email": "bot@p.iam.gserviceaccount.com", "private_key": TEST_KEY, "private_key_id": "kid-1" }),
+        );
         let path = file.display().to_string();
         let var = move |name: &str| (name == "GOOGLE_APPLICATION_CREDENTIALS").then(|| path.clone());
         assert_eq!(access_token_with(&endpoints(&base), &var).unwrap(), "ya29.sa");
@@ -434,11 +446,14 @@ mod tests {
             }
             _ => (404, "{}".into()),
         });
-        let file = adc_file("imp", &json!({
-            "type": "impersonated_service_account",
-            "service_account_impersonation_url": "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/target@p.iam.gserviceaccount.com:generateAccessToken",
-            "source_credentials": { "type": "authorized_user", "client_id": "c", "client_secret": "s", "refresh_token": "r" }
-        }));
+        let file = adc_file(
+            "imp",
+            &json!({
+                "type": "impersonated_service_account",
+                "service_account_impersonation_url": "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/target@p.iam.gserviceaccount.com:generateAccessToken",
+                "source_credentials": { "type": "authorized_user", "client_id": "c", "client_secret": "s", "refresh_token": "r" }
+            }),
+        );
         let path = file.display().to_string();
         let var = move |name: &str| (name == "GOOGLE_APPLICATION_CREDENTIALS").then(|| path.clone());
         assert_eq!(access_token_with(&endpoints(&base), &var).unwrap(), "impersonated");
@@ -447,7 +462,10 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&iam.2).unwrap()["lifetime"], "3600s");
         let _ = std::fs::remove_file(file);
 
-        let workforce = adc_file("wf", &json!({ "type": "external_account_authorized_user", "client_id": "c", "client_secret": "s", "refresh_token": "wf-1", "token_url": format!("{base}/token") }));
+        let workforce = adc_file(
+            "wf",
+            &json!({ "type": "external_account_authorized_user", "client_id": "c", "client_secret": "s", "refresh_token": "wf-1", "token_url": format!("{base}/token") }),
+        );
         let path = workforce.display().to_string();
         let var = move |name: &str| (name == "GOOGLE_APPLICATION_CREDENTIALS").then(|| path.clone());
         assert_eq!(access_token_with(&endpoints(&base), &var).unwrap(), "source-token");

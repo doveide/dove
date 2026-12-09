@@ -191,7 +191,8 @@ pub fn unread<'a>(stamps: impl IntoIterator<Item = (DateTime<Utc>, Option<&'a st
 /// row's "3 comments" are the reviewers' to answer, not yours. Only the
 /// newest are fetched with their authors, so yours further back count.
 fn by_others(total: u32, stamps: &[Stamp], login: &str) -> u32 {
-    let mine = stamps.iter().filter(|stamp| stamp.author.as_ref().is_some_and(|author| author.login.eq_ignore_ascii_case(login))).count() as u32;
+    let mine =
+        stamps.iter().filter(|stamp| stamp.author.as_ref().is_some_and(|author| author.login.eq_ignore_ascii_case(login))).count() as u32;
     total.saturating_sub(mine)
 }
 
@@ -318,10 +319,8 @@ struct RawDetail {
 pub fn pr(json: &str, seen: Option<DateTime<Utc>>) -> Result<PrDetail, GhError> {
     let raw: RawDetail = data(json)?;
     let login = raw.viewer.login;
-    let detail = raw
-        .repository
-        .and_then(|repo| repo.pull_request)
-        .ok_or_else(|| GhError::Other("GitHub has no such pull request".into()))?;
+    let detail =
+        raw.repository.and_then(|repo| repo.pull_request).ok_or_else(|| GhError::Other("GitHub has no such pull request".into()))?;
     let threads: Vec<Thread> = detail
         .review_threads
         .nodes
@@ -374,15 +373,7 @@ pub fn pr(json: &str, seen: Option<DateTime<Utc>>) -> Result<PrDetail, GhError> 
         .into_iter()
         .map(|file| PrFile { path: file.path, additions: file.additions, deletions: file.deletions, change: file.change_type })
         .collect();
-    Ok(PrDetail {
-        id: detail.id,
-        login,
-        summary,
-        base_sha: detail.base_ref_oid,
-        head_sha: detail.head_ref_oid,
-        files,
-        threads,
-    })
+    Ok(PrDetail { id: detail.id, login, summary, base_sha: detail.base_ref_oid, head_sha: detail.head_ref_oid, files, threads })
 }
 
 #[derive(Deserialize)]
@@ -529,7 +520,10 @@ mod tests {
         // The search's non-PR node (`{}`) is skipped.
         assert_eq!(inbox.review_requested.len(), 1);
         let asked = &inbox.review_requested[0];
-        assert_eq!((asked.number, asked.author.as_str(), asked.head.as_str(), asked.base.as_str()), (15003, "williammartin", "wm/report", "trunk"));
+        assert_eq!(
+            (asked.number, asked.author.as_str(), asked.head.as_str(), asked.base.as_str()),
+            (15003, "williammartin", "wm/report", "trunk")
+        );
         assert_eq!(asked.review, ReviewState::Requested);
         assert_eq!(asked.checks, Checks { passed: 2, failed: 0, pending: 2, total: 4 });
         // Comments by others only: the viewer's own reply doesn't count.
@@ -596,11 +590,17 @@ mod tests {
         assert_eq!(detail.summary.number, 14926);
         assert_eq!(detail.summary.checks, Checks { passed: 2, failed: 1, pending: 0, total: 3 });
         assert_eq!(detail.files.len(), 2);
-        assert_eq!((detail.files[1].path.as_str(), detail.files[1].additions, detail.files[1].change.as_str()), ("internal/identity/explanation.go", 57, "ADDED"));
+        assert_eq!(
+            (detail.files[1].path.as_str(), detail.files[1].additions, detail.files[1].change.as_str()),
+            ("internal/identity/explanation.go", 57, "ADDED")
+        );
         // The thread made only of a pending comment is not shown.
         assert_eq!(detail.threads.len(), 2);
         let open = &detail.threads[0];
-        assert_eq!((open.path.as_str(), open.line, open.side, open.resolved, open.outdated), ("pkg/cmd/auth/use/use.go", Some(235), Side::Right, false, false));
+        assert_eq!(
+            (open.path.as_str(), open.line, open.side, open.resolved, open.outdated),
+            ("pkg/cmd/auth/use/use.go", Some(235), Side::Right, false, false)
+        );
         assert_eq!(open.comments.len(), 1, "the pending comment is dropped");
         assert_eq!(open.comments[0].author, "copilot-pull-request-reviewer");
         let old = &detail.threads[1];

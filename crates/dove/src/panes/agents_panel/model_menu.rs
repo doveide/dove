@@ -85,17 +85,18 @@ impl<'a> ContextCard<'a> {
         };
         let filling = filling(&self.usage, self.items);
         let parts: Vec<(&str, u64, Hsla)> = match filling {
-            Some(filling) => vec![("Tool output and logs", filling.tools, t.pink), ("Conversation", filling.conversation, t.blue), ("Open files", filling.files, t.green)],
+            Some(filling) => vec![
+                ("Tool output and logs", filling.tools, t.pink),
+                ("Conversation", filling.conversation, t.blue),
+                ("Open files", filling.files, t.green),
+            ],
             None => Vec::new(),
         };
         let size = window_size.unwrap_or_else(|| parts.iter().map(|(_, tokens, _)| tokens).sum::<u64>().max(1)) as f32;
-        let bar = h_flex()
-            .w_full()
-            .h(px(6.))
-            .rounded(px(3.))
-            .bg(t.veil(0x14))
-            .overflow_hidden()
-            .children(parts.iter().map(|(_, tokens, color)| div().h_full().w(relative((*tokens as f32 / size).clamp(0., 1.))).bg(*color)));
+        let bar =
+            h_flex().w_full().h(px(6.)).rounded(px(3.)).bg(t.veil(0x14)).overflow_hidden().children(
+                parts.iter().map(|(_, tokens, color)| div().h_full().w(relative((*tokens as f32 / size).clamp(0., 1.))).bg(*color)),
+            );
         let rows = parts.iter().map(|(label, tokens, color)| {
             h_flex()
                 .w_full()
@@ -131,9 +132,13 @@ impl<'a> ContextCard<'a> {
             )
             .child(bar)
             .children(rows)
-            .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(
-                "Compacting summarizes tool output first. Your messages and the plan are kept word for word.",
-            ))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(16.))
+                    .text_color(t.text_muted)
+                    .child("Compacting summarizes tool output first. Your messages and the plan are kept word for word."),
+            )
             .on_mouse_down_out(dismiss);
         deferred(
             anchored()
@@ -155,10 +160,8 @@ mod tests {
 
     #[test]
     fn the_context_splits_into_tools_conversation_and_files() {
-        let usage = Usage {
-            context_breakdown: Some(ContextBreakdown { system: 4_000, conversation: 158_000, files: 26_000 }),
-            ..Usage::default()
-        };
+        let usage =
+            Usage { context_breakdown: Some(ContextBreakdown { system: 4_000, conversation: 158_000, files: 26_000 }), ..Usage::default() };
         let said = Item::Assistant { id: "a".into(), text: "x".repeat(148_000) };
         assert_eq!(filling(&usage, &[said]), Some(Filling { tools: 121_000, conversation: 41_000, files: 26_000 }));
         assert_eq!(filling(&Usage::default(), &[]), None);

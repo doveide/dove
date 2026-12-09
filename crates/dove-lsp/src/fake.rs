@@ -102,17 +102,12 @@ impl Peer {
                 }
             }
         });
-        Self {
-            incoming,
-            writer: Some(writer),
-        }
+        Self { incoming, writer: Some(writer) }
     }
 
     /// The next message the client sent.
     pub(crate) fn recv(&mut self) -> Value {
-        self.incoming
-            .recv_timeout(TIMEOUT)
-            .expect("the client sent nothing")
+        self.incoming.recv_timeout(TIMEOUT).expect("the client sent nothing")
     }
 
     /// The next message, if one comes within `timeout`.

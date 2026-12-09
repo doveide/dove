@@ -82,7 +82,9 @@ impl ChangedPath {
 pub enum Content {
     Text(String),
     /// Not text by [`dove_diff::is_binary`], the rule the diff itself uses.
-    Binary { size: u64 },
+    Binary {
+        size: u64,
+    },
 }
 
 impl Content {
@@ -202,10 +204,7 @@ fn slashed(path: &Path) -> String {
 }
 
 fn version(file: &DiffFile<'_>) -> Version {
-    Version {
-        id: (!file.id().is_zero()).then(|| file.id().to_string()),
-        mode: u32::from(file.mode()),
-    }
+    Version { id: (!file.id().is_zero()).then(|| file.id().to_string()), mode: u32::from(file.mode()) }
 }
 
 /// The score in a raw-format line's status column: `92` from
@@ -256,12 +255,9 @@ fn list(diff: &Diff<'_>) -> Result<Vec<ChangedPath>> {
         let old_path = old_file.path().filter(|_| has_old).map(slashed);
         let new_path = new_file.path().filter(|_| has_new).map(slashed);
         let similarity = match (kind, &new_path) {
-            (ChangeKind::Renamed, Some(path)) => Some(
-                scores
-                    .get(path)
-                    .copied()
-                    .ok_or_else(|| anyhow!("no similarity was reported for the rename to {path}"))?,
-            ),
+            (ChangeKind::Renamed, Some(path)) => {
+                Some(scores.get(path).copied().ok_or_else(|| anyhow!("no similarity was reported for the rename to {path}"))?)
+            }
             _ => None,
         };
         paths.push(ChangedPath {
@@ -365,11 +361,7 @@ impl Reader {
     /// The bytes of `path` in `revision`'s tree; `None` when it has no file
     /// there.
     pub fn revision(&self, revision: &str, path: &str) -> Result<Option<Vec<u8>>> {
-        let tree = self
-            .repo
-            .revparse_single(revision)
-            .with_context(|| format!("resolving {revision}"))?
-            .peel_to_tree()?;
+        let tree = self.repo.revparse_single(revision).with_context(|| format!("resolving {revision}"))?.peel_to_tree()?;
         let entry = match tree.get_path(Path::new(path)) {
             Ok(entry) => entry,
             Err(err) if err.code() == ErrorCode::NotFound => return Ok(None),
@@ -429,10 +421,7 @@ mod tests {
 
     /// `(kind, old path, new path)` of each changed path.
     fn summary(paths: &[ChangedPath]) -> Vec<(ChangeKind, Option<&str>, Option<&str>)> {
-        paths
-            .iter()
-            .map(|path| (path.kind, path.old_path.as_deref(), path.new_path.as_deref()))
-            .collect()
+        paths.iter().map(|path| (path.kind, path.old_path.as_deref(), path.new_path.as_deref())).collect()
     }
 
     fn blob_of(version: &Option<Version>) -> String {
@@ -455,10 +444,7 @@ mod tests {
         paths.sort_by(|a, b| a.path().cmp(b.path()));
         assert_eq!(
             summary(&paths),
-            vec![
-                (ChangeKind::Renamed, Some("old.rs"), Some("new.rs")),
-                (ChangeKind::Renamed, Some("moved.rs"), Some("sub/moved.rs")),
-            ]
+            vec![(ChangeKind::Renamed, Some("old.rs"), Some("new.rs")), (ChangeKind::Renamed, Some("moved.rs"), Some("sub/moved.rs")),]
         );
         let edited = paths[0].similarity.unwrap();
         assert!((80..100).contains(&edited), "an edited rename scores below 100, got {edited}");
@@ -496,10 +482,7 @@ mod tests {
         assert!(later);
         paths.retain(|path| !path.path().starts_with("added_"));
         paths.sort_by(|a, b| a.path().cmp(b.path()));
-        assert_eq!(
-            summary(&paths),
-            vec![(ChangeKind::Added, None, Some("new.rs")), (ChangeKind::Deleted, Some("old.rs"), None)]
-        );
+        assert_eq!(summary(&paths), vec![(ChangeKind::Added, None, Some("new.rs")), (ChangeKind::Deleted, Some("old.rs"), None)]);
         // The whole comparison pairs them.
         let paths = compare(&root, &revision(&first), &revision(&third)).unwrap();
         assert!(paths.iter().any(|path| path.kind == ChangeKind::Renamed && path.old_path.as_deref() == Some("old.rs")));
@@ -592,10 +575,7 @@ mod tests {
         assert_eq!(resolve(&root, "HEAD").unwrap(), first);
         assert!(crate::log::commit_detail(&root, &first).unwrap().parents.is_empty());
         let paths = compare(&root, &Side::Nothing, &revision(&first)).unwrap();
-        assert_eq!(
-            summary(&paths),
-            vec![(ChangeKind::Added, None, Some("a.txt")), (ChangeKind::Added, None, Some("b.txt"))]
-        );
+        assert_eq!(summary(&paths), vec![(ChangeKind::Added, None, Some("a.txt")), (ChangeKind::Added, None, Some("b.txt"))]);
         assert!(paths.iter().all(|path| path.old.is_none() && path.new.as_ref().is_some_and(|new| new.id.is_some())));
         assert!(compare(&root, &Side::Workdir, &Side::Index).is_err());
         let _ = fs::remove_dir_all(&root);
@@ -643,10 +623,7 @@ mod tests {
         let paths = compare(&root, &revision(&first), &revision(&second)).unwrap();
         assert_eq!(
             summary(&paths),
-            vec![
-                (ChangeKind::Modified, Some("image.bin"), Some("image.bin")),
-                (ChangeKind::Added, None, Some("latin.txt")),
-            ]
+            vec![(ChangeKind::Modified, Some("image.bin"), Some("image.bin")), (ChangeKind::Added, None, Some("latin.txt")),]
         );
         assert_eq!(blob_content(&root, &blob_of(&paths[0].old)).unwrap(), Content::Binary { size: 4 });
         assert_eq!(blob_content(&root, &blob_of(&paths[0].new)).unwrap(), Content::Binary { size: 6 });

@@ -8,7 +8,10 @@ use gpui_kit::*;
 
 use super::{
     Diagram,
-    layout::{self, Align, Cap, CYLINDER_RY, Frame, FrameKind, Measure, NodeBox, Pt, Rect, SUBROUTINE_INSET, Scene, Text, TextRole, Wire, WireKind, pt, slant},
+    layout::{
+        self, Align, CYLINDER_RY, Cap, Frame, FrameKind, Measure, NodeBox, Pt, Rect, SUBROUTINE_INSET, Scene, Text, TextRole, Wire,
+        WireKind, pt, slant,
+    },
     parse::{Body, Direction, Flowchart, LineStyle, Shape},
 };
 use crate::theme::{Tokens, with_alpha};
@@ -89,7 +92,13 @@ impl Element for DiagramCanvas {
         None
     }
 
-    fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, _: &mut App) -> (LayoutId, ()) {
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        _: &mut App,
+    ) -> (LayoutId, ()) {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         let (diagram, fonts) = (self.diagram.clone(), self.fonts.clone());
@@ -106,7 +115,16 @@ impl Element for DiagramCanvas {
         (layout, ())
     }
 
-    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), _: &mut Window, _: &mut App) {}
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
 
     fn paint(
         &mut self,
@@ -208,9 +226,7 @@ impl Measure for TextMeasure<'_> {
             self.ui
         };
         let size = role.size();
-        text.chars()
-            .map(|ch| self.system.advance(font, px(size), ch).map_or(size * 0.6, |advance| f32::from(advance.width)))
-            .sum()
+        text.chars().map(|ch| self.system.advance(font, px(size), ch).map_or(size * 0.6, |advance| f32::from(advance.width))).sum()
     }
 }
 
@@ -350,9 +366,7 @@ fn paint_frame(frame: &Frame, palette: &Palette, place: Place, window: &mut Wind
         ),
         FrameKind::Area => quad(bounds, place.len(BLOCK_RADIUS), palette.tint, px(0.), none, BorderStyle::Solid),
         FrameKind::Note => quad(bounds, place.len(BLOCK_RADIUS), palette.note_fill, px(1.), palette.rule, BorderStyle::Solid),
-        FrameKind::Activation => {
-            quad(bounds, place.len(ACTIVATION_RADIUS), palette.note_fill, px(1.), palette.rule, BorderStyle::Solid)
-        }
+        FrameKind::Activation => quad(bounds, place.len(ACTIVATION_RADIUS), palette.note_fill, px(1.), palette.rule, BorderStyle::Solid),
     };
     window.paint_quad(quad);
 }
@@ -405,11 +419,7 @@ fn paint_wire(wire: &Wire, color: Hsla, place: Place, window: &mut Window) {
 }
 
 fn paint_node(node: &NodeBox, palette: &Palette, place: Place, window: &mut Window) {
-    let (fill, stroke) = if node.highlighted {
-        (palette.hot_fill, palette.hot_stroke)
-    } else {
-        (palette.node_fill, palette.node_stroke)
-    };
+    let (fill, stroke) = if node.highlighted { (palette.hot_fill, palette.hot_stroke) } else { (palette.node_fill, palette.node_stroke) };
     let r = node.rect;
     let rounded = |radius: f32, window: &mut Window| {
         window.paint_quad(quad(place.rect(r), place.len(radius), fill, px(1.), stroke, BorderStyle::Solid));

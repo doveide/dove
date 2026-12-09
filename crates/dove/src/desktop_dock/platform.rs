@@ -41,9 +41,7 @@ pub fn native(window: &Window) -> Option<Native> {
 
 /// Whether this OS (and session) can place, shape and stack the dock.
 pub fn supported() -> bool {
-    [Op::Place, Op::Region, Op::NoActivate, Op::ClickThrough, Op::Screens, Op::FullscreenApp]
-        .into_iter()
-        .all(window::supported)
+    [Op::Place, Op::Region, Op::NoActivate, Op::ClickThrough, Op::Screens, Op::FullscreenApp].into_iter().all(window::supported)
 }
 
 /// Whether this OS (and session) can show the driving windows (the bar,

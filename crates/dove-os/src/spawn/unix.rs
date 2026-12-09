@@ -48,13 +48,7 @@ pub(super) fn start_apart(args: &[OsString], new_instance: bool) -> crate::Resul
     {
         return open_bundle(bundle, new_instance, args);
     }
-    Command::new(&exe)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()?;
+    Command::new(&exe).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn()?;
     Ok(())
 }
 

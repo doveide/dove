@@ -64,9 +64,8 @@ fn shell_choices() -> Option<(&'static [Choice], &'static [Shell])> {
             })
         }
     };
-    let choices = CHOICES.get_or_init(|| {
-        found.words.iter().map(|[key, name, program]| Choice::new(Def::Str(key), name).detail(program)).collect()
-    });
+    let choices =
+        CHOICES.get_or_init(|| found.words.iter().map(|[key, name, program]| Choice::new(Def::Str(key), name).detail(program)).collect());
     Some((choices, &found.shells))
 }
 
@@ -150,7 +149,8 @@ fn with_stored_shell(choices: &'static [Choice], shells: &[Shell], shell: &Termi
 /// Windows names ignore case and `.exe`.
 fn same_program(a: &str, b: &str) -> bool {
     let name = |program: &str| {
-        let name = std::path::Path::new(program).file_name().map_or_else(|| program.to_string(), |name| name.to_string_lossy().into_owned());
+        let name =
+            std::path::Path::new(program).file_name().map_or_else(|| program.to_string(), |name| name.to_string_lossy().into_owned());
         let name = name.to_ascii_lowercase();
         name.strip_suffix(".exe").map(str::to_string).unwrap_or(name)
     };
@@ -161,7 +161,8 @@ fn same_program(a: &str, b: &str) -> bool {
 /// The font choices: the code font, then every code font installed here.
 fn font_choices(cx: &App) -> &'static [Choice] {
     static CHOICES: OnceLock<Vec<Choice>> = OnceLock::new();
-    CHOICES.get_or_init(|| std::iter::once(Choice::new(Def::Str(""), "Same as code")).chain(code_font_choices(cx).iter().copied()).collect())
+    CHOICES
+        .get_or_init(|| std::iter::once(Choice::new(Def::Str(""), "Same as code")).chain(code_font_choices(cx).iter().copied()).collect())
 }
 
 /// Settings › Terminal › Font.
@@ -224,24 +225,22 @@ pub fn environment(row: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement
             .py(px(12.))
             .gap(px(8.))
             .on_mouse_down_out(move |_, _, cx| closer(cx))
-            .child(div().text_size(px(13.)).line_height(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Extra environment"))
             .child(
                 div()
-                    .text_size(px(12.))
-                    .line_height(px(17.))
-                    .text_color(t.text_muted)
-                    .child("One NAME=value each. New terminals and agents' commands get them; a terminal already open keeps what it started with."),
+                    .text_size(px(13.))
+                    .line_height(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text)
+                    .child("Extra environment"),
             )
+            .child(div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_muted).child(
+                "One NAME=value each. New terminals and agents' commands get them; a terminal already open keeps what it started with.",
+            ))
             // The list (and its Add) at the card's right edge, under the
             // Edit that opened it.
             .child(div().w_full().flex().justify_end().child(list))
     });
-    div()
-        .relative()
-        .flex_none()
-        .child(button)
-        .when_some(card, |this, card| this.child(kit::drop_down(card)))
-        .into_any_element()
+    div().relative().flex_none().child(button).when_some(card, |this, card| this.child(kit::drop_down(card))).into_any_element()
 }
 
 #[cfg(test)]

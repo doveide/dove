@@ -48,7 +48,7 @@ pub(super) fn close(partial: &str) -> Option<Json> {
                 _ if escaped => escaped = false,
                 b'\\' => escaped = true,
                 b'"' => in_string = false,
-                _ => {},
+                _ => {}
             }
             continue;
         }
@@ -57,9 +57,9 @@ pub(super) fn close(partial: &str) -> Option<Json> {
             b'{' | b'[' => open.push(byte),
             b'}' | b']' => {
                 open.pop();
-            },
+            }
             b',' => cut = Some((at, open.clone())),
-            _ => {},
+            _ => {}
         }
     }
     let closers = |open: &[u8]| -> String { open.iter().rev().map(|byte| if *byte == b'{' { '}' } else { ']' }).collect() };
@@ -89,11 +89,17 @@ mod tests {
     #[test]
     fn arguments_cut_anywhere_close_into_what_streamed() {
         // In a string: it ends there.
-        assert_eq!(close(r#"{"path":"a.rs","edits":[{"old":"let a","new":"let b = 1;\n    if"#), Some(json!({"path":"a.rs","edits":[{"old":"let a","new":"let b = 1;\n    if"}]})));
+        assert_eq!(
+            close(r#"{"path":"a.rs","edits":[{"old":"let a","new":"let b = 1;\n    if"#),
+            Some(json!({"path":"a.rs","edits":[{"old":"let a","new":"let b = 1;\n    if"}]}))
+        );
         // In a key, after a `:`, in a number or a literal: back to the last `,`.
         assert_eq!(close(r#"{"path":"a.rs","edi"#), Some(json!({"path":"a.rs"})));
         assert_eq!(close(r#"{"path":"a.rs","edits":"#), Some(json!({"path":"a.rs"})));
-        assert_eq!(close(r#"{"path":"a.rs","edits":[{"old":"x","new":"y"},{"ol"#), Some(json!({"path":"a.rs","edits":[{"old":"x","new":"y"}]})));
+        assert_eq!(
+            close(r#"{"path":"a.rs","edits":[{"old":"x","new":"y"},{"ol"#),
+            Some(json!({"path":"a.rs","edits":[{"old":"x","new":"y"}]}))
+        );
         assert_eq!(close(r#"{"path":"a.rs","from":1"#), Some(json!({"path":"a.rs","from":1})));
         assert_eq!(close(r#"{"path":"a.rs","on":tr"#), Some(json!({"path":"a.rs"})));
         // An escape cut short: a lone `\`, a `\u` short of its digits; a

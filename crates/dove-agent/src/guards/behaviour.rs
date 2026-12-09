@@ -172,9 +172,9 @@ fn loop_signature(output: &str) -> String {
                 unit += 1;
             }
             let rest = &output[unit..];
-            let timed = ["ms", "µs", "us", "ns", "s", "sec", "secs", "seconds", "min", "m"].iter().any(|suffix| {
-                rest.starts_with(suffix) && !rest[suffix.len()..].starts_with(|c: char| c.is_ascii_alphanumeric())
-            });
+            let timed = ["ms", "µs", "us", "ns", "s", "sec", "secs", "seconds", "min", "m"]
+                .iter()
+                .any(|suffix| rest.starts_with(suffix) && !rest[suffix.len()..].starts_with(|c: char| c.is_ascii_alphanumeric()));
             if timed {
                 out.push_str("#t");
                 at = unit;
@@ -265,34 +265,41 @@ impl Behaviour {
         match sighting.detector {
             Detector::SameCall => {
                 self.calls.remove(&sighting.key.parse().unwrap_or_default());
-            },
+            }
             Detector::SameFailure => {
                 self.failures.remove(&sighting.key.parse().unwrap_or_default());
-            },
+            }
             Detector::EditOscillation => {
                 self.returns.remove(Path::new(&sighting.key));
-            },
+            }
             Detector::Reread => {
                 self.reads.remove(&sighting.key);
-            },
+            }
             Detector::NoProgress => self.idle_steps = 0,
             Detector::SpendVelocity => self.spend.clear(),
             Detector::DroppedPlan => {
                 self.plan_age = self.plan_age.map(|_| 0);
                 self.edited.clear();
-            },
+            }
             Detector::OutOfScope => {
                 self.allowed.insert(sighting.key.clone());
-            },
+            }
             Detector::TeamOverlap => self.team.allow(&sighting.key),
-            Detector::TestWeakening | Detector::ToolCallAsText | Detector::UnknownTool => {},
+            Detector::TestWeakening | Detector::ToolCallAsText | Detector::UnknownTool => {}
         }
     }
 
     /// Before calls run: unknown tools, edits out of scope (the session's
     /// scratch folder is in it). (Loops are judged after, by what the call
     /// returned.)
-    pub fn before(&mut self, calls: &[Planned], tools: &[String], cwd: &Path, roots: &[PathBuf], scratch: Option<&Scratch>) -> Vec<Sighting> {
+    pub fn before(
+        &mut self,
+        calls: &[Planned],
+        tools: &[String],
+        cwd: &Path,
+        roots: &[PathBuf],
+        scratch: Option<&Scratch>,
+    ) -> Vec<Sighting> {
         let mut seen = Vec::new();
         for call in calls {
             if !tools.iter().any(|tool| tool == call.name) {
@@ -336,7 +343,8 @@ impl Behaviour {
         for call in ran {
             // Mail to a teammate's agent coordinates what the team guard
             // told about them.
-            if !call.is_error && matches!(call.name, "message" | "ask_agent")
+            if !call.is_error
+                && matches!(call.name, "message" | "ask_agent")
                 && let Some(to) = call.args.get("to").and_then(Json::as_str)
             {
                 self.team.sent(to);
@@ -429,7 +437,7 @@ impl Behaviour {
             match check_outcome(call) {
                 Some(true) => self.failed = None,
                 Some(false) => self.failed = Some(call.output.to_owned()),
-                None => {},
+                None => {}
             }
         }
         self.idle_steps = if progress { 0 } else { self.idle_steps + 1 };
@@ -496,7 +504,7 @@ impl Behaviour {
         let (level, what) = match budget.filter(|budget| *budget > 0.0) {
             Some(budget) if budget * BUDGET_SHARE > MIN_PAUSE_LEVEL => {
                 (budget * BUDGET_SHARE, format!("{:.0}% of the ${budget:.2} budget", BUDGET_SHARE * 100.0))
-            },
+            }
             Some(_) => (MIN_PAUSE_LEVEL, format!("${MIN_PAUSE_LEVEL:.2}")),
             None => (NO_BUDGET_PER_MINUTE * minutes, format!("${NO_BUDGET_PER_MINUTE:.2}/min")),
         };
@@ -567,10 +575,10 @@ fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
-            Component::CurDir => {},
+            Component::CurDir => {}
             Component::ParentDir => {
                 out.pop();
-            },
+            }
             other => out.push(other),
         }
     }
@@ -578,18 +586,8 @@ fn lexical(path: &Path) -> PathBuf {
 }
 
 const TEST_MARKERS: [&str; 8] = ["#[test]", "#[tokio::test]", "fn test_", "def test_", "func Test", "it(", "test(", "@Test"];
-const SKIP_MARKERS: [&str; 10] = [
-    "#[ignore",
-    ".skip(",
-    "it.skip",
-    "test.skip",
-    "describe.skip",
-    "xit(",
-    "@pytest.mark.skip",
-    "@unittest.skip",
-    "t.Skip(",
-    "@Disabled",
-];
+const SKIP_MARKERS: [&str; 10] =
+    ["#[ignore", ".skip(", "it.skip", "test.skip", "describe.skip", "xit(", "@pytest.mark.skip", "@unittest.skip", "t.Skip(", "@Disabled"];
 const ASSERTIONS: [&str; 5] = ["assert", "expect(", "should", "require.", "t.Error"];
 
 /// What a failed run says about an assertion: its expected and actual
@@ -746,7 +744,11 @@ fn values_of(line: &str) -> (String, Vec<(String, usize)>) {
         let after_word = at > 0 && (chars[at - 1].is_alphanumeric() || chars[at - 1] == '_' || chars[at - 1] == '.');
         if !after_word && (c.is_alphanumeric() || c == '_') {
             let start = at;
-            while at < chars.len() && (chars[at].is_alphanumeric() || chars[at] == '_' || (chars[at] == '.' && at + 1 < chars.len() && chars[at + 1].is_ascii_digit())) {
+            while at < chars.len()
+                && (chars[at].is_alphanumeric()
+                    || chars[at] == '_'
+                    || (chars[at] == '.' && at + 1 < chars.len() && chars[at + 1].is_ascii_digit()))
+            {
                 at += 1;
             }
             let word: String = chars[start..at].iter().collect();
@@ -762,7 +764,7 @@ fn values_of(line: &str) -> (String, Vec<(String, usize)>) {
         match c {
             '(' | '[' | '{' => depth += 1,
             ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            _ => {},
+            _ => {}
         }
         shape.push(c);
         at += 1;

@@ -37,7 +37,11 @@ pub(crate) enum Ask {
     /// A question about 0-based `lines` (the hover card's Explain, Fix now
     /// and Ask Worker; Ctrl+I's "Ask instead"), to one agent by its
     /// runtime name when `to` is set.
-    Question { prompt: String, lines: Range<usize>, to: Option<SharedString> },
+    Question {
+        prompt: String,
+        lines: Range<usize>,
+        to: Option<SharedString>,
+    },
 }
 
 /// The identifier around byte `offset` of `text`, if the offset is on one.
@@ -87,11 +91,7 @@ impl FilePanel {
         let row = rope.offset_to_point(editor.cursor()).row;
         let start = rope.line_start_offset(row);
         let end = rope.line_end_offset(row);
-        CodeRef {
-            path: self.path.clone(),
-            lines: Some((row as u32 + 1, row as u32 + 1)),
-            text: Some(rope.slice(start..end).to_string()),
-        }
+        CodeRef { path: self.path.clone(), lines: Some((row as u32 + 1, row as u32 + 1)), text: Some(rope.slice(start..end).to_string()) }
     }
 
     /// 0-based `lines` as the agents name them.
@@ -163,9 +163,16 @@ impl FilePanel {
                 let (first, last) = (lines.start as u32 + 1, lines.end.max(lines.start + 1) as u32);
                 let rope = self.editor.read(cx).text();
                 let start = rope.line_start_offset(lines.start.min(rope.lines_len().saturating_sub(1)));
-                let end = if lines.is_empty() { start } else { rope.line_end_offset((lines.end - 1).min(rope.lines_len().saturating_sub(1))) };
+                let end =
+                    if lines.is_empty() { start } else { rope.line_end_offset((lines.end - 1).min(rope.lines_len().saturating_sub(1))) };
                 let code = CodeRef { path: self.path.clone(), lines: Some((first, last)), text: Some(rope.slice(start..end).to_string()) };
-                (format!("Why did you change {}?", if first == last { format!("line {first}") } else { format!("lines {first}–{last}") }), code)
+                (
+                    format!(
+                        "Why did you change {}?",
+                        if first == last { format!("line {first}") } else { format!("lines {first}–{last}") }
+                    ),
+                    code,
+                )
             }
             Ask::File => (String::new(), CodeRef { path: self.path.clone(), lines: None, text: None }),
             Ask::Question { prompt, lines, .. } => (prompt.clone(), self.code_on_lines(lines, cx)),

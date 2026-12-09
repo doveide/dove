@@ -79,11 +79,10 @@ impl DebugPanel {
                     this.store.update(cx, |store, cx| store.add_watch(expression, cx));
                     cx.notify();
                 }
-                InputEvent::Blur
-                    if this.adding_watch && input.read(cx).value().is_empty() => {
-                        this.adding_watch = false;
-                        cx.notify();
-                    }
+                InputEvent::Blur if this.adding_watch && input.read(cx).value().is_empty() => {
+                    this.adding_watch = false;
+                    cx.notify();
+                }
                 _ => {}
             }),
             cx.observe(&deps.project, |this, project, cx| {
@@ -120,7 +119,14 @@ impl DebugPanel {
         cx.notify();
     }
 
-    fn edit_condition(&mut self, spec: &BreakpointSpec, field: BreakpointField, anchor: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    fn edit_condition(
+        &mut self,
+        spec: &BreakpointSpec,
+        field: BreakpointField,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let editor = cx.new(|cx| ConditionEditor::new(spec.path.clone(), spec.line, field, anchor, window, cx));
         let subscription = cx.subscribe(&editor, |this, _, ConditionEvent::Closed, cx| {
             this.condition = None;
@@ -162,29 +168,15 @@ impl DebugPanel {
             .px(px(8.))
             .gap(px(6.))
             .cursor_pointer()
-            .child(
-                Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight })
-                    .size(px(12.))
-                    .text_color(t.text_muted),
-            )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.text_secondary)
-                    .child(label),
-            )
+            .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.)).text_color(t.text_muted))
+            .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_secondary).child(label))
             .child(div().flex_1())
             .children(trailing)
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_section(section, cx)))
     }
 
     fn count(count: usize, t: &Tokens) -> AnyElement {
-        div()
-            .text_size(px(11.5))
-            .text_color(t.text_muted)
-            .child(count.to_string())
-            .into_any_element()
+        div().text_size(px(11.5)).text_color(t.text_muted).child(count.to_string()).into_any_element()
     }
 
     /// The install offer, its progress, what is starting, or how to start.
@@ -216,41 +208,27 @@ impl DebugPanel {
                 .font_weight(FontWeight::MEDIUM)
                 .cursor_pointer()
                 .when(primary, |this| this.bg(t.primary).text_color(t.on_primary))
-                .when(!primary, |this| {
-                    this.bg(t.raised_bg).border_1().border_color(t.border).text_color(t.text_secondary)
-                })
+                .when(!primary, |this| this.bg(t.raised_bg).border_1().border_color(t.border).text_color(t.text_secondary))
                 .hover(|style| style.opacity(0.9))
                 .child(label)
         };
         let element = match store.phase() {
             Phase::NeedsAdapter { adapter, config, how } => card()
-                .child(
-                    h_flex()
-                        .gap(px(8.))
-                        .child(Icon::new(IconName::Download).size(px(14.)).text_color(t.accent))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(format!("{} needs {}", config.name, adapter.label())),
-                        ),
-                )
-                .child(
-                    div()
-                        .font_family(t.mono_font.clone())
-                        .text_size(px(11.5))
-                        .text_color(t.text_muted)
-                        .child(how.clone()),
-                )
+                .child(h_flex().gap(px(8.)).child(Icon::new(IconName::Download).size(px(14.)).text_color(t.accent)).child(
+                    div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).child(format!("{} needs {}", config.name, adapter.label())),
+                ))
+                .child(div().font_family(t.mono_font.clone()).text_size(px(11.5)).text_color(t.text_muted).child(how.clone()))
                 .child(
                     h_flex()
                         .gap(px(6.))
-                        .child(button("debug-install", "Install", true).on_click(cx.listener(|this, _, _, cx| {
-                            this.store.update(cx, |store, cx| store.install_adapter(cx))
-                        })))
-                        .child(button("debug-not-now", "Not now", false).on_click(cx.listener(|this, _, _, cx| {
-                            this.store.update(cx, |store, cx| store.dismiss(cx))
-                        }))),
+                        .child(
+                            button("debug-install", "Install", true)
+                                .on_click(cx.listener(|this, _, _, cx| this.store.update(cx, |store, cx| store.install_adapter(cx)))),
+                        )
+                        .child(
+                            button("debug-not-now", "Not now", false)
+                                .on_click(cx.listener(|this, _, _, cx| this.store.update(cx, |store, cx| store.dismiss(cx)))),
+                        ),
                 )
                 .into_any_element(),
             Phase::Installing { adapter, progress, .. } => {
@@ -267,27 +245,17 @@ impl DebugPanel {
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(format!("Installing {}", adapter.label())),
                             )
-                            .child(button("debug-install-cancel", "Cancel", false).on_click(cx.listener(
-                                |this, _, _, cx| this.store.update(cx, |store, cx| store.cancel_install(cx)),
-                            ))),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(4.))
-                            .rounded(px(2.))
-                            .bg(t.border)
                             .child(
-                                div()
-                                    .h_full()
-                                    .rounded(px(2.))
-                                    .bg(t.accent)
-                                    .map(|bar| match fraction {
-                                        Some(fraction) => bar.w(relative(fraction.clamp(0.02, 1.))),
-                                        None => bar.w(relative(1.)).opacity(0.35),
-                                    }),
+                                button("debug-install-cancel", "Cancel", false)
+                                    .on_click(cx.listener(|this, _, _, cx| this.store.update(cx, |store, cx| store.cancel_install(cx)))),
                             ),
                     )
+                    .child(div().w_full().h(px(4.)).rounded(px(2.)).bg(t.border).child(div().h_full().rounded(px(2.)).bg(t.accent).map(
+                        |bar| match fraction {
+                            Some(fraction) => bar.w(relative(fraction.clamp(0.02, 1.))),
+                            None => bar.w(relative(1.)).opacity(0.35),
+                        },
+                    )))
                     .child(
                         div()
                             .truncate()
@@ -328,18 +296,18 @@ impl DebugPanel {
                     .px(px(8.))
                     .py(px(6.))
                     .gap(px(8.))
-                    .when_some(ended, |this, message| {
-                        this.child(div().text_size(px(12.)).text_color(t.text_muted).child(message))
-                    })
+                    .when_some(ended, |this, message| this.child(div().text_size(px(12.)).text_color(t.text_muted).child(message)))
                     .child(
                         h_flex()
                             .gap(px(6.))
-                            .child(button("debug-start", "Start debugging  F5", true).on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(StartDebugging), cx)
-                            }))
-                            .child(button("debug-attach", "Attach to process…", false).on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(AttachToProcess), cx)
-                            })),
+                            .child(
+                                button("debug-start", "Start debugging  F5", true)
+                                    .on_click(|_, window, cx| window.dispatch_action(Box::new(StartDebugging), cx)),
+                            )
+                            .child(
+                                button("debug-attach", "Attach to process…", false)
+                                    .on_click(|_, window, cx| window.dispatch_action(Box::new(AttachToProcess), cx)),
+                            ),
                     )
                     .into_any_element()
             }
@@ -353,10 +321,7 @@ impl DebugPanel {
         let Some(live) = store.live() else { return };
         let label: SharedString = SharedString::new_static(live.adapter().thread_label());
         let count = live.threads.len();
-        rows.push(
-            self.section_header(Section::Threads, label, Some(Self::count(count, t)), t, cx)
-                .into_any_element(),
-        );
+        rows.push(self.section_header(Section::Threads, label, Some(Self::count(count, t)), t, cx).into_any_element());
         if self.collapsed.contains(&Section::Threads) {
             return;
         }
@@ -378,13 +343,7 @@ impl DebugPanel {
                     .cursor_pointer()
                     .when(on, |this| this.bg(t.accent_tint))
                     .when(!on, |this| this.hover(|style| style.bg(t.hover_bg)))
-                    .child(
-                        div()
-                            .flex_none()
-                            .size(px(7.))
-                            .rounded_full()
-                            .bg(if thread.paused { t.warning } else { t.status_done }),
-                    )
+                    .child(div().flex_none().size(px(7.)).rounded_full().bg(if thread.paused { t.warning } else { t.status_done }))
                     .child(
                         div()
                             .flex_none()
@@ -404,16 +363,12 @@ impl DebugPanel {
                             .child(thread.name.clone()),
                     )
                     .child(div().flex_1())
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(11.5))
-                            .text_color(t.text_muted)
-                            .child(if thread.paused { "paused" } else { "running" }),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.store.update(cx, |store, cx| store.select_thread(id, cx))
+                    .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(if thread.paused {
+                        "paused"
+                    } else {
+                        "running"
                     }))
+                    .on_click(cx.listener(move |this, _, _, cx| this.store.update(cx, |store, cx| store.select_thread(id, cx))))
                     .into_any_element(),
             );
         }
@@ -442,10 +397,7 @@ impl DebugPanel {
     fn render_stack(&self, rows: &mut Vec<AnyElement>, t: &Tokens, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
         let Some(live) = store.live() else { return };
-        rows.push(
-            self.section_header(Section::Stack, "Call stack".into(), None, t, cx)
-                .into_any_element(),
-        );
+        rows.push(self.section_header(Section::Stack, "Call stack".into(), None, t, cx).into_any_element());
         if self.collapsed.contains(&Section::Stack) {
             return;
         }
@@ -508,16 +460,8 @@ impl DebugPanel {
                             .child(short_function(&frame.name)),
                     )
                     .child(div().flex_1())
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(11.5))
-                            .text_color(t.text_muted)
-                            .child(location),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.store.update(cx, |store, cx| store.select_frame(ix, cx))
-                    }))
+                    .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(location))
+                    .on_click(cx.listener(move |this, _, _, cx| this.store.update(cx, |store, cx| store.select_frame(ix, cx))))
                     .into_any_element(),
             );
         }
@@ -580,13 +524,7 @@ impl DebugPanel {
             )
             .when_some(row.type_.clone(), |this, type_| {
                 this.child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(t.mono_font.clone())
-                        .text_size(px(11.))
-                        .text_color(t.text_muted)
-                        .child(type_),
+                    div().min_w_0().truncate().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child(type_),
                 )
             })
             .child(div().flex_1())
@@ -597,11 +535,7 @@ impl DebugPanel {
                     .font_family(t.mono_font.clone())
                     .text_size(px(12.))
                     .text_color(value_color)
-                    .child(if row.loading {
-                        SharedString::new_static("…")
-                    } else {
-                        super::model::one_line(&row.value, 200).into()
-                    }),
+                    .child(if row.loading { SharedString::new_static("…") } else { super::model::one_line(&row.value, 200).into() }),
             )
             .when_some(watch.filter(|_| row.depth == 0), |this, watch| {
                 this.child(
@@ -636,10 +570,7 @@ impl DebugPanel {
         let Some(live) = store.live() else { return };
         let paused = live.is_paused();
         let vars = store.variable_rows();
-        rows.push(
-            self.section_header(Section::Variables, "Variables".into(), None, t, cx)
-                .into_any_element(),
-        );
+        rows.push(self.section_header(Section::Variables, "Variables".into(), None, t, cx).into_any_element());
         if self.collapsed.contains(&Section::Variables) {
             return;
         }
@@ -675,10 +606,7 @@ impl DebugPanel {
                 cx.notify();
             }))
             .into_any_element();
-        rows.push(
-            self.section_header(Section::Watch, "Watch".into(), Some(plus), t, cx)
-                .into_any_element(),
-        );
+        rows.push(self.section_header(Section::Watch, "Watch".into(), Some(plus), t, cx).into_any_element());
         if self.collapsed.contains(&Section::Watch) {
             return;
         }
@@ -724,22 +652,13 @@ impl DebugPanel {
             .h(px(16.))
             .rounded(px(8.))
             .bg(crate::panes::mix(t.border_strong, t.accent, shown))
-            .child(
-                div()
-                    .absolute()
-                    .top(px(2.))
-                    .left(px(2. + 12. * shown))
-                    .size(px(12.))
-                    .rounded_full()
-                    .bg(gpui_kit::white()),
-            )
+            .child(div().absolute().top(px(2.)).left(px(2. + 12. * shown)).size(px(12.)).rounded_full().bg(gpui_kit::white()))
     }
 
     fn render_breakpoints(&self, rows: &mut Vec<AnyElement>, t: &Tokens, window: &mut Window, cx: &mut Context<Self>) {
         let specs: Vec<BreakpointSpec> = self.store.read(cx).breakpoints().to_vec();
         rows.push(
-            self.section_header(Section::Breakpoints, "Breakpoints".into(), Some(Self::count(specs.len(), t)), t, cx)
-                .into_any_element(),
+            self.section_header(Section::Breakpoints, "Breakpoints".into(), Some(Self::count(specs.len(), t)), t, cx).into_any_element(),
         );
         if self.collapsed.contains(&Section::Breakpoints) {
             return;
@@ -799,18 +718,11 @@ impl DebugPanel {
                         )
                     })
                     .child(div().flex_1())
-                    .child(
-                        div()
-                            .id(("debug-bp-switch", ix))
-                            .cursor_pointer()
-                            .child(switch)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                let path = switch_path.clone();
-                                this.store
-                                    .update(cx, |store, cx| store.set_enabled(&path, open_line, !enabled, cx));
-                            })),
-                    )
+                    .child(div().id(("debug-bp-switch", ix)).cursor_pointer().child(switch).on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        let path = switch_path.clone();
+                        this.store.update(cx, |store, cx| store.set_enabled(&path, open_line, !enabled, cx));
+                    })))
                     .when_some(message.filter(|_| unverified), |this, message| {
                         this.tooltip(move |window, cx| Tooltip::new(message.clone()).build(window, cx))
                     })
@@ -829,10 +741,7 @@ impl DebugPanel {
         if filters.is_empty() {
             return;
         }
-        rows.push(
-            self.section_header(Section::Exceptions, "Exceptions".into(), None, t, cx)
-                .into_any_element(),
-        );
+        rows.push(self.section_header(Section::Exceptions, "Exceptions".into(), None, t, cx).into_any_element());
         if self.collapsed.contains(&Section::Exceptions) {
             return;
         }
@@ -853,14 +762,7 @@ impl DebugPanel {
                     .cursor_pointer()
                     .hover(|style| style.bg(t.hover_bg))
                     .child(Icon::new(IconName::Zap).size(px(12.)).text_color(t.warning))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(12.))
-                            .text_color(t.text_secondary)
-                            .child(filter.label.clone()),
-                    )
+                    .child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.text_secondary).child(filter.label.clone()))
                     .child(div().flex_1())
                     .child(switch)
                     .when_some(description, |this, description| {
@@ -937,14 +839,10 @@ pub(crate) fn breakpoint_menu(menu: PopupMenu, spec: &BreakpointSpec, panel: Wea
     }
     let toggle_path = path.clone();
     menu.separator()
-        .item(
-            PopupMenuItem::new(if enabled { "Disable breakpoint" } else { "Enable breakpoint" }).on_click(
-                move |_, _, cx| {
-                    let path = toggle_path.clone();
-                    store(cx).update(cx, |store, cx| store.set_enabled(&path, line, !enabled, cx));
-                },
-            ),
-        )
+        .item(PopupMenuItem::new(if enabled { "Disable breakpoint" } else { "Enable breakpoint" }).on_click(move |_, _, cx| {
+            let path = toggle_path.clone();
+            store(cx).update(cx, |store, cx| store.set_enabled(&path, line, !enabled, cx));
+        }))
         .item(PopupMenuItem::new("Remove breakpoint").on_click(move |_, _, cx| {
             let path = path.clone();
             store(cx).update(cx, |store, cx| store.remove_breakpoint(&path, line, cx));
@@ -1011,19 +909,9 @@ impl Panel for DebugPanel {
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let meta = self.meta(cx);
-        h_flex()
-            .gap(px(8.))
-            .child(tile(IconName::Bug, t.accent))
-            .child("Debug")
-            .when_some(meta, |this, meta| {
-                this.child(
-                    div()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::NORMAL)
-                        .text_color(t.text_muted)
-                        .child(meta),
-                )
-            })
+        h_flex().gap(px(8.)).child(tile(IconName::Bug, t.accent)).child("Debug").when_some(meta, |this, meta| {
+            this.child(div().text_size(px(12.)).font_weight(FontWeight::NORMAL).text_color(t.text_muted).child(meta))
+        })
     }
 
     fn dropdown_menu(&mut self, menu: PopupMenu, _: &mut Window, cx: &mut Context<Self>) -> PopupMenu {
@@ -1037,14 +925,10 @@ impl Panel for DebugPanel {
             menu.menu_with_icon("Start debugging", IconName::Play, Box::new(StartDebugging))
         };
         menu.menu_with_icon("Attach to process…", IconName::Unplug, Box::new(AttachToProcess))
-            .item(
-                PopupMenuItem::new("Edit launch.json")
-                    .icon(IconName::FileCog)
-                    .on_click(move |_, window, cx| {
-                        let path = launch_json(&root, cx);
-                        let _ = workspace.update(cx, |workspace, cx| workspace.open_file(path, window, cx));
-                    }),
-            )
+            .item(PopupMenuItem::new("Edit launch.json").icon(IconName::FileCog).on_click(move |_, window, cx| {
+                let path = launch_json(&root, cx);
+                let _ = workspace.update(cx, |workspace, cx| workspace.open_file(path, window, cx));
+            }))
             .separator()
             .menu_with_disabled("Remove all breakpoints", Box::new(RemoveAllBreakpoints), !has_breakpoints)
     }
@@ -1083,7 +967,8 @@ pub(crate) fn launch_json(root: &Path, cx: &App) -> PathBuf {
 /// the project's `launch.json` (`.dove`'s, else `.vscode`'s; `.dove`'s is
 /// written when there is neither): the file and the line its name is on.
 pub(crate) fn add_configuration(root: &Path, cx: &App) -> Result<(PathBuf, u32), String> {
-    let taken: Vec<String> = dove_dap::launch::load_file(root, None).map(|configs| configs.into_iter().map(|config| config.name).collect()).unwrap_or_default();
+    let taken: Vec<String> =
+        dove_dap::launch::load_file(root, None).map(|configs| configs.into_iter().map(|config| config.name).collect()).unwrap_or_default();
     let entry = configuration_for_run(root, &taken, cx);
     let Some(path) = [".dove", ".vscode"].iter().map(|dir| root.join(dir).join("launch.json")).find(|path| path.is_file()) else {
         let path = root.join(".dove").join("launch.json");
@@ -1091,7 +976,8 @@ pub(crate) fn add_configuration(root: &Path, cx: &App) -> Result<(PathBuf, u32),
         return Ok((path, LAUNCH_JSON_HEAD.matches('\n').count() as u32 + 2));
     };
     let text = std::fs::read_to_string(&path).map_err(|err| format!("Couldn't read {}: {err}", path.display()))?;
-    let (text, line) = dove_dap::launch::add_entry(&text, &entry).ok_or_else(|| format!("{} has no \"configurations\" list to add to", path.display()))?;
+    let (text, line) =
+        dove_dap::launch::add_entry(&text, &entry).ok_or_else(|| format!("{} has no \"configurations\" list to add to", path.display()))?;
     std::fs::write(&path, text).map_err(|err| format!("Couldn't write {}: {err}", path.display()))?;
     Ok((path, line as u32 + 2))
 }
@@ -1107,9 +993,14 @@ fn write_launch_json(path: &Path, entry: &str) -> std::io::Result<()> {
 /// picks the adapter and where its program is), else a program named
 /// after the folder to fill in; its name is not one of `taken`.
 fn configuration_for_run(root: &Path, taken: &[String], cx: &App) -> String {
-    let config = crate::panes::build::run_target(cx).and_then(|(project, options, selection)| dove_dap::launch::target_config(&project, &options, &selection).ok());
-    let base = config.as_ref().map_or_else(|| root.file_name().map_or_else(|| "app".to_owned(), |name| name.to_string_lossy().into_owned()), |config| config.name.clone());
-    let name = (1..).map(|n| if n == 1 { base.clone() } else { format!("{base} {n}") }).find(|name| !taken.contains(name)).unwrap_or_default();
+    let config = crate::panes::build::run_target(cx)
+        .and_then(|(project, options, selection)| dove_dap::launch::target_config(&project, &options, &selection).ok());
+    let base = config.as_ref().map_or_else(
+        || root.file_name().map_or_else(|| "app".to_owned(), |name| name.to_string_lossy().into_owned()),
+        |config| config.name.clone(),
+    );
+    let name =
+        (1..).map(|n| if n == 1 { base.clone() } else { format!("{base} {n}") }).find(|name| !taken.contains(name)).unwrap_or_default();
     match config {
         Some(mut config) => {
             config.name = name;
@@ -1178,10 +1069,7 @@ impl Render for DebugPanel {
             )
             .when_some(self.picker.as_ref(), |this, (picker, _)| {
                 this.child(
-                    deferred(anchored().snap_to_window_with_margin(px(8.)).child(
-                        div().mt(px(8.)).child(picker.clone()),
-                    ))
-                    .with_priority(1),
+                    deferred(anchored().snap_to_window_with_margin(px(8.)).child(div().mt(px(8.)).child(picker.clone()))).with_priority(1),
                 )
             })
             .when_some(self.condition.as_ref(), |this, (editor, _)| this.child(condition::overlay(editor, cx)))

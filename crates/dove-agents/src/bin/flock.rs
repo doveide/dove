@@ -24,8 +24,8 @@ use anyhow::Context as _;
 use dove_agent::{ApprovalMode, Overrides, Routing, Thinking, approval::REJECT_ONCE, tools::task::format_duration};
 use dove_agents::{
     model::{
-        Approval, ApprovalKind, Command, Event, FlowChoice, FlowEvent, Item, NodeState, NoticeLevel, RunOutcome, Session,
-        StartOptions, Status, Subagent, ToolCall, ToolKind, ToolStatus, Usage, ask_reply,
+        Approval, ApprovalKind, Command, Event, FlowChoice, FlowEvent, Item, NodeState, NoticeLevel, RunOutcome, Session, StartOptions,
+        Status, Subagent, ToolCall, ToolKind, ToolStatus, Usage, ask_reply,
     },
     native,
 };
@@ -155,12 +155,11 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
             "--routing" => {
                 let mode = value(&flag)?;
                 cli.routing = Some(Routing::parse(&mode).ok_or(format!("--routing is inherit or mixed, not `{mode}`"))?);
-            },
+            }
             "--approve" => {
                 let mode = value(&flag)?;
-                cli.approve =
-                    Some(ApprovalMode::parse(&mode).ok_or(format!("--approve is yolo, write or ask, not `{mode}`"))?);
-            },
+                cli.approve = Some(ApprovalMode::parse(&mode).ok_or(format!("--approve is yolo, write or ask, not `{mode}`"))?);
+            }
             "--allow-push" => cli.allow_push = true,
             "--json" => cli.json = true,
             "--stats" => cli.stats = true,
@@ -169,24 +168,26 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
                 let n = value(&flag)?;
                 let n: u32 = n.parse().ok().filter(|n| *n > 0).ok_or(format!("--max-turns needs a positive number, not `{n}`"))?;
                 cli.max_turns = Some(n);
-            },
+            }
             "--compact-at" | "--keep-recent" => {
                 let n = value(&flag)?;
-                let tokens: u64 = n.parse().ok().filter(|n| *n > 0).ok_or(format!("{flag} needs a positive number of tokens, not `{n}`"))?;
+                let tokens: u64 =
+                    n.parse().ok().filter(|n| *n > 0).ok_or(format!("{flag} needs a positive number of tokens, not `{n}`"))?;
                 *(if flag == "--compact-at" { &mut cli.compact_at } else { &mut cli.keep_recent }) = Some(tokens);
-            },
+            }
             "--then" => {
                 let seconds = value(&flag)?;
                 let pause: u64 = seconds.parse().map_err(|_| format!("--then needs seconds and a prompt, not `{seconds}`"))?;
                 let text = args.next().filter(|text| !text.trim().is_empty()).ok_or("--then needs seconds and a prompt")?;
                 cli.then.push((Duration::from_secs(pause), text));
-            },
+            }
             "--effort" => {
                 let level = value(&flag)?;
-                cli.effort = Some(Thinking::parse(&level).ok_or_else(|| {
-                    format!("--effort is auto, off or an effort (low, medium, high, xhigh, max), not `{level}`")
-                })?);
-            },
+                cli.effort = Some(
+                    Thinking::parse(&level)
+                        .ok_or_else(|| format!("--effort is auto, off or an effort (low, medium, high, xhigh, max), not `{level}`"))?,
+                );
+            }
             "--flock-thinking" => {
                 let level = value(&flag)?.to_lowercase();
                 let effort = match level.as_str() {
@@ -197,14 +198,14 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
                     ),
                 };
                 cli.flock_thinking = Some(effort);
-            },
+            }
             other if other.starts_with('-') && other.len() > 1 => return Err(format!("unknown option `{other}`")),
             _ => set_prompt(&mut prompt, arg)?,
         }
     }
     match prompt.filter(|prompt| !prompt.trim().is_empty()) {
         Some(prompt) => cli.prompt = prompt,
-        None if cli.stats => {},
+        None if cli.stats => {}
         None => return Err("a prompt is required".into()),
     }
     Ok(Parsed::Run(cli))
@@ -234,12 +235,12 @@ fn parse_role_map(text: &str) -> Result<Vec<(String, String)>, String> {
                     return Err(format!("--role-map {role}= needs a model"));
                 }
                 roles.push((role.to_owned(), selector.trim().to_owned()));
-            },
+            }
             None => match roles.last_mut() {
                 Some((_, selector)) => {
                     selector.push(',');
                     selector.push_str(piece);
-                },
+                }
                 None => return Err(format!("--role-map expects role=model, got `{piece}`")),
             },
         }
@@ -290,11 +291,11 @@ fn parse_guards_args(args: Vec<String>) -> Result<GuardsCli, String> {
             "--sessions" => {
                 let n = value(&flag)?;
                 cli.sessions = Some(n.parse().ok().filter(|n| *n > 0).ok_or_else(|| format!("--sessions takes a number, not `{n}`"))?);
-            },
+            }
             "--days" => {
                 let n = value(&flag)?;
                 cli.days = Some(n.parse().ok().filter(|n| *n > 0).ok_or_else(|| format!("--days takes a number, not `{n}`"))?);
-            },
+            }
             "--project" => cli.project = true,
             "--stream" => {
                 let stream = value(&flag)?;
@@ -304,7 +305,7 @@ fn parse_guards_args(args: Vec<String>) -> Result<GuardsCli, String> {
                     "tool" => dove_agents::model::GuardStream::Tool,
                     other => return Err(format!("--stream is text, thinking or tool, not `{other}`")),
                 });
-            },
+            }
             other if other.starts_with('-') && other.len() > 1 => return Err(format!("unknown option `{other}`")),
             _ if cli.command != "list" && cli.guard.is_none() => cli.guard = Some(arg),
             _ => return Err(format!("unexpected `{arg}`")),
@@ -324,14 +325,14 @@ fn guards_cli(args: Vec<String>) -> ExitCode {
         Err(error) => {
             eprintln!("flock: {error}\n\n{USAGE}");
             return ExitCode::from(2);
-        },
+        }
     };
     let agent_dir = match native::agent_dir() {
         Some(dir) => dir,
         None => {
             eprintln!("flock: no configuration directory");
             return ExitCode::from(2);
-        },
+        }
     };
     match run_guards(&cli, &agent_dir) {
         Ok(true) => ExitCode::SUCCESS,
@@ -339,7 +340,7 @@ fn guards_cli(args: Vec<String>) -> ExitCode {
         Err(error) => {
             eprintln!("flock: {error:#}");
             ExitCode::from(2)
-        },
+        }
     }
 }
 
@@ -494,11 +495,11 @@ fn main() -> ExitCode {
         Ok(Parsed::Help) => {
             print!("{USAGE}");
             return ExitCode::SUCCESS;
-        },
+        }
         Err(error) => {
             eprintln!("flock: {error}\n\n{USAGE}");
             return ExitCode::from(2);
-        },
+        }
     };
     if cli.stats {
         return match stats(&cli) {
@@ -506,7 +507,7 @@ fn main() -> ExitCode {
             Err(error) => {
                 eprintln!("flock: {error:#}");
                 ExitCode::FAILURE
-            },
+            }
         };
     }
     match run(cli) {
@@ -515,7 +516,7 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("flock: {error:#}");
             ExitCode::FAILURE
-        },
+        }
     }
 }
 
@@ -707,30 +708,30 @@ fn drive(
             Event::Status(Status::Idle | Status::Interrupted) if !prompted => {
                 prompted = true;
                 send()?;
-            },
+            }
             Event::Status(status) if prompted => {
                 worked |= *status == Status::Working;
                 lead = Some(status.clone());
-            },
+            }
             Event::Subagents(list) => agents = list.clone(),
             // One at a time, in the order they come: workers' requests
             // queue behind each other. A provider that asked to slow down
             // is waited out by itself: nothing to answer.
             Event::ApprovalRequested(approval) if waits_by_itself(approval) => {
                 eprintln!("\n… {} Waiting, then going on by itself.", approval.title);
-            },
+            }
             Event::ApprovalRequested(approval) => {
                 let option = answers.answer(approval);
                 session.send(Command::Respond { approval: approval.id.clone(), option })?;
-            },
+            }
             Event::Flow(FlowEvent::RunStarted { .. }) => runs += 1,
             // One with no `RunStarted` is a resumed chat's last run, as it ended.
             Event::Flow(FlowEvent::RunFinished { outcome, .. }) if runs > 0 => {
                 runs -= 1;
                 ended = Some(outcome.clone());
-            },
+            }
             Event::Exited { .. } => return Ok(None),
-            _ => {},
+            _ => {}
         }
         if runs == 0
             && let Some(outcome) = settled(lead.as_ref(), worked, &agents)
@@ -798,18 +799,22 @@ impl<R: BufRead> Answers<R> {
             match option.kind {
                 ApprovalKind::Typed => {
                     let _ = writeln!(err, "  {}) {}: type your answer instead of a number", n + 1, option.label);
-                },
+                }
                 _ => {
                     let _ = writeln!(err, "  {}) {}", n + 1, option.label);
-                },
+                }
             }
         }
         let several = approval.options.iter().any(|option| option.kind == ApprovalKind::Pick);
         let typed = approval.options.iter().any(|option| option.kind == ApprovalKind::Typed);
         let hint = match (several, typed) {
-            _ if !approval.options.iter().any(|option| matches!(option.kind, ApprovalKind::Choice | ApprovalKind::Pick | ApprovalKind::Typed)) => {
+            _ if !approval
+                .options
+                .iter()
+                .any(|option| matches!(option.kind, ApprovalKind::Choice | ApprovalKind::Pick | ApprovalKind::Typed)) =>
+            {
                 "y = approve, a = always, n = deny"
-            },
+            }
             (true, true) => "several as 1,3, or your own words; n = dismiss",
             (true, false) => "several as 1,3; n = dismiss",
             (false, true) => "or your own words; n = dismiss",
@@ -836,7 +841,7 @@ impl<R: BufRead> Answers<R> {
                     if let Some(option) = pick(approval, line.trim()) {
                         return option;
                     }
-                },
+                }
             }
         }
     }
@@ -865,7 +870,7 @@ fn pick(approval: &Approval, answer: &str) -> Option<Arc<str>> {
                 .map(|part| by_number(part).filter(|option| option.kind == ApprovalKind::Pick).map(|option| &*option.id))
                 .collect();
             picked.map(|picked| ask_reply(&picked, None))
-        },
+        }
         None if !answer.is_empty() && by_kind(&[ApprovalKind::Typed]).is_some() => Some(ask_reply(&[], Some(answer))),
         None => None,
     }
@@ -905,7 +910,7 @@ impl Transcript {
             Event::Usage(usage) => self.usage = usage.clone(),
             Event::Subagents(list) if self.json => self.subagents = list.clone(),
             Event::Models { current: Some(current), .. } if self.json => self.model = Some(current.clone()),
-            _ => {},
+            _ => {}
         }
         if self.json {
             if let Some(line) = json_line(event) {
@@ -917,12 +922,12 @@ impl Transcript {
             Event::ItemAdded(Item::Assistant { id, text }) => {
                 self.assistant.insert(id.clone(), 0);
                 self.stream(id, text);
-            },
+            }
             Event::TextDelta { id, delta } if self.assistant.contains_key(id) => {
                 let printed = self.assistant[id];
                 self.print_inline(delta);
                 self.assistant.insert(id.clone(), printed + delta.len());
-            },
+            }
             Event::ItemUpdated(Item::Assistant { id, text }) => self.stream(id, text),
             Event::ItemAdded(Item::Tool(call)) | Event::ItemUpdated(Item::Tool(call)) => self.tool(call),
             Event::ItemAdded(Item::Notice { level, text, .. }) | Event::ItemUpdated(Item::Notice { level, text, .. }) => {
@@ -932,11 +937,11 @@ impl Transcript {
                     NoticeLevel::Error => "✗",
                 };
                 self.line(&format!("{mark} {text}"));
-            },
+            }
             Event::ItemAdded(Item::Plan { entries, .. }) | Event::ItemUpdated(Item::Plan { entries, .. }) => {
                 let done = entries.iter().filter(|entry| entry.status == dove_agents::model::PlanStatus::Done).count();
                 self.line(&format!("☰ plan {done}/{}", entries.len()));
-            },
+            }
             Event::Subagents(list) => self.subagents(list),
             Event::Title(title) => self.line(&format!("# {title}")),
             Event::Models { current: Some(current), .. } => {
@@ -944,7 +949,7 @@ impl Transcript {
                     self.model = Some(current.clone());
                     self.line(&format!("model: {current}"));
                 }
-            },
+            }
             Event::Status(Status::Failed(error)) => self.line(&format!("✗ failed: {error}")),
             Event::Exited { error: Some(error), .. } => self.line(&format!("✗ exited: {error}")),
             Event::Flow(flow) => self.flow(flow),
@@ -956,12 +961,12 @@ impl Transcript {
                     (None, dove_agents::model::GuardResponse::Pause) => "paused".to_owned(),
                 };
                 self.line(&format!("⛨ guard {}: {} · {response}", firing.name, firing.summary));
-            },
+            }
             Event::GuardProblems(problems) => {
                 for problem in problems {
                     self.line(&format!("! guard skipped: {}", problem.error));
                 }
-            },
+            }
             // Additive event kinds (agent messages, the task board) by their
             // serialized shape, so the CLI renders them without knowing them.
             other => self.extension(other),
@@ -977,7 +982,7 @@ impl Transcript {
                 if &**flow != dove_flow::BUILTIN_ID {
                     self.line(&format!("Flock flow: {name}"));
                 }
-            },
+            }
             FlowEvent::Node { node, state, detail, .. } => {
                 let detail = detail.as_deref().map(|detail| format!(" ({detail})")).unwrap_or_default();
                 let node = self.nodes.get(&**node).cloned().unwrap_or_else(|| node.to_string());
@@ -986,16 +991,22 @@ impl Transcript {
                     NodeState::Failed(reason) => self.line(&format!("  ◆ {node} failed: {}", clip(reason, 200))),
                     NodeState::NeedsYou => self.line(&format!("  ◆ {node} needs you")),
                     NodeState::Waiting if !detail.is_empty() => self.line(&format!("  ◆ {node} waiting{detail}")),
-                    _ => {},
+                    _ => {}
                 }
-            },
+            }
             FlowEvent::Reported { destination, ok, preview, detail, .. } => {
-                let mark = if *preview { "would post" } else if *ok { "posted" } else { "couldn't post" };
+                let mark = if *preview {
+                    "would post"
+                } else if *ok {
+                    "posted"
+                } else {
+                    "couldn't post"
+                };
                 self.line(&format!("⚑ {mark} to {destination}: {}", clip(detail.trim(), 200)));
-            },
+            }
             FlowEvent::Budget { total_usd, limit_usd, state, .. } => {
                 self.line(&format!("$ budget {state:?}: ${total_usd:.2} of ${limit_usd:.2}"));
-            },
+            }
             FlowEvent::RunFinished { outcome, cost_usd, duration_ms, .. } => {
                 let outcome = match outcome {
                     RunOutcome::Success => "succeeded".to_owned(),
@@ -1004,8 +1015,8 @@ impl Transcript {
                 };
                 let took = format_duration(Duration::from_millis(*duration_ms));
                 self.line(&format!("◆ flow run {outcome} (${cost_usd:.4}, {took})"));
-            },
-            _ => {},
+            }
+            _ => {}
         }
     }
 
@@ -1017,7 +1028,7 @@ impl Transcript {
             "AgentMessage" => {
                 let text = field("body");
                 self.line(&format!("✉ {} → {}: {}", field("from"), field("to"), text.trim()));
-            },
+            }
             "TaskBoard" => {
                 let tasks = body.as_array().cloned().unwrap_or_default();
                 self.line(&format!("☰ board: {} task(s)", tasks.len()));
@@ -1028,8 +1039,8 @@ impl Transcript {
                     let owner = get("owner").or_else(|| get("claimed_by")).map(|o| format!(" ({o})")).unwrap_or_default();
                     self.line(&format!("  [{state}] {title}{owner}"));
                 }
-            },
-            _ => {},
+            }
+            _ => {}
         }
     }
 
@@ -1067,12 +1078,12 @@ impl Transcript {
             return;
         }
         match call.status {
-            ToolStatus::Pending => {},
+            ToolStatus::Pending => {}
             ToolStatus::Running => {
                 if matches!(call.kind, ToolKind::Task | ToolKind::Execute) {
                     self.line(&format!("→ {}", call.title));
                 }
-            },
+            }
             ToolStatus::Done | ToolStatus::Failed => {
                 let took = call.duration.map(|d| format!(" ({})", format_duration(d))).unwrap_or_default();
                 if call.status == ToolStatus::Done {
@@ -1081,7 +1092,7 @@ impl Transcript {
                     let why = call.output.lines().find(|line| !line.trim().is_empty()).unwrap_or("").trim();
                     self.line(&format!("✗ {}{took}: {}", call.title, clip(why, 200)));
                 }
-            },
+            }
         }
     }
 
@@ -1101,8 +1112,8 @@ impl Transcript {
                     Status::Done => self.line(&format!("  {} done{}", agent.name, cost(&agent.usage))),
                     Status::Failed(error) => {
                         self.line(&format!("  {} failed: {}", agent.name, clip(error.lines().next().unwrap_or(""), 200)))
-                    },
-                    _ => {},
+                    }
+                    _ => {}
                 }
             }
             if known.activity != agent.activity
@@ -1174,7 +1185,7 @@ fn node_names(flow: &dove_flow::Flow) -> HashMap<String, String> {
                     if !title.trim().is_empty() =>
                 {
                     title.clone()
-                },
+                }
                 NodeKind::Swarm { swarm } => {
                     if let Some(inner) = flow.swarms.get(swarm).filter(|_| depth < 8) {
                         walk(flow, &inner.graph, &format!("{path}/"), out, depth + 1);
@@ -1182,7 +1193,7 @@ fn node_names(flow: &dove_flow::Flow) -> HashMap<String, String> {
                     } else {
                         path.clone()
                     }
-                },
+                }
                 other => serde_json::to_value(other)
                     .ok()
                     .and_then(|value| value.get("kind").and_then(Value::as_str).map(str::to_owned))
@@ -1278,7 +1289,12 @@ mod tests {
         let found = dove_agent::guards::backtest::run(
             &dove_agent::SessionStore::open(&agent_dir).unwrap(),
             &agent_dir,
-            &dove_agent::guards::parse_guard("no-leak", "---\ncondition: 'Box::leak'\nscope: 'tool:edit(*.rs)'\n---\nNever leak.\n", dove_agents::model::GuardSource { origin: dove_agents::model::GuardOrigin::Project, pack: None, path: None }).unwrap(),
+            &dove_agent::guards::parse_guard(
+                "no-leak",
+                "---\ncondition: 'Box::leak'\nscope: 'tool:edit(*.rs)'\n---\nNever leak.\n",
+                dove_agents::model::GuardSource { origin: dove_agents::model::GuardOrigin::Project, pack: None, path: None },
+            )
+            .unwrap(),
             &dove_agent::guards::replay::Scope::default(),
             &std::sync::atomic::AtomicBool::new(false),
         )
@@ -1333,10 +1349,7 @@ mod tests {
                 prompt: "fix the bug".into(),
                 cwd: Some("C:/repo".into()),
                 model: Some("anthropic/claude-opus-5-5:high".into()),
-                roles: vec![
-                    ("runner".into(), "anthropic/claude-haiku-5-5".into()),
-                    ("reviewer".into(), "@lead,openai/gpt-6.1-sol".into()),
-                ],
+                roles: vec![("runner".into(), "anthropic/claude-haiku-5-5".into()), ("reviewer".into(), "@lead,openai/gpt-6.1-sol".into()),],
                 routing: Some(Routing::Mixed),
                 approve: Some(ApprovalMode::AlwaysAsk),
                 allow_push: false,
@@ -1345,10 +1358,7 @@ mod tests {
                 max_turns: Some(12),
                 compact_at: Some(60_000),
                 keep_recent: Some(8_000),
-                then: vec![
-                    (Duration::from_secs(400), "and the tests?".into()),
-                    (Duration::ZERO, "thanks".into()),
-                ],
+                then: vec![(Duration::from_secs(400), "and the tests?".into()), (Duration::ZERO, "thanks".into()),],
                 flock_thinking: Some(Some(Effort::Low)),
                 effort: Some(Thinking::Auto),
                 stats: false,
@@ -1384,10 +1394,7 @@ mod tests {
         assert_eq!(args(&["x", "--frobnicate"]).unwrap_err(), "unknown option `--frobnicate`");
         assert_eq!(args(&["x", "--then", "soon", "y"]).unwrap_err(), "--then needs seconds and a prompt, not `soon`");
         assert_eq!(args(&["x", "--then", "5"]).unwrap_err(), "--then needs seconds and a prompt");
-        assert_eq!(
-            args(&["x", "--role-map", "smol=a/b"]).unwrap_err(),
-            "`smol` isn't a role; use lead, worker, runner, reviewer"
-        );
+        assert_eq!(args(&["x", "--role-map", "smol=a/b"]).unwrap_err(), "`smol` isn't a role; use lead, worker, runner, reviewer");
         assert_eq!(args(&["x", "--role-map", "a/b"]).unwrap_err(), "--role-map expects role=model, got `a/b`");
     }
 
@@ -1415,7 +1422,10 @@ mod tests {
         out.subagents(std::slice::from_ref(&working));
         assert_eq!(out.subagents, [working]);
         assert_eq!(clip("abcdef", 3), "abc…");
-        assert_eq!(usage_text(&Usage { input_tokens: 5, output_tokens: 2, cost_usd: Some(0.5), ..Usage::default() }), "5 in, 2 out, 0 cached, $0.5000");
+        assert_eq!(
+            usage_text(&Usage { input_tokens: 5, output_tokens: 2, cost_usd: Some(0.5), ..Usage::default() }),
+            "5 in, 2 out, 0 cached, $0.5000"
+        );
     }
 
     fn dialog(options: &[(&str, ApprovalKind)]) -> Approval {
@@ -1434,12 +1444,18 @@ mod tests {
 
     #[test]
     fn answers_take_numbers_labels_and_words() {
-        let approval = dialog(&[
-            ("allow", ApprovalKind::AllowOnce),
-            ("allow-always", ApprovalKind::AllowAlways),
-            ("deny", ApprovalKind::RejectOnce),
-        ]);
-        for (answer, id) in [("y", "allow"), ("YES", "allow"), ("a", "allow-always"), ("Always", "allow-always"), ("n", "deny"), ("No", "deny"), ("2", "allow-always"), ("deny label", "deny")] {
+        let approval =
+            dialog(&[("allow", ApprovalKind::AllowOnce), ("allow-always", ApprovalKind::AllowAlways), ("deny", ApprovalKind::RejectOnce)]);
+        for (answer, id) in [
+            ("y", "allow"),
+            ("YES", "allow"),
+            ("a", "allow-always"),
+            ("Always", "allow-always"),
+            ("n", "deny"),
+            ("No", "deny"),
+            ("2", "allow-always"),
+            ("deny label", "deny"),
+        ] {
             assert_eq!(pick(&approval, answer).as_deref(), Some(id), "{answer}");
         }
         assert_eq!(pick(&approval, "maybe"), None);
@@ -1476,8 +1492,8 @@ mod tests {
     #[test]
     fn a_closed_stdin_never_hangs_the_run() {
         use dove_llm::{
-            Api, AssistantMessage, AuthKind, Catalog, Compat, Content, Context, CredentialSource, ErrorClass, Message,
-            Model, Pricing, Provider, Providers, ResolvedAuth, StopReason, StreamEvent, StreamOptions,
+            Api, AssistantMessage, AuthKind, Catalog, Compat, Content, Context, CredentialSource, ErrorClass, Message, Model, Pricing,
+            Provider, Providers, ResolvedAuth, StopReason, StreamEvent, StreamOptions,
         };
 
         struct Fake;
@@ -1621,8 +1637,8 @@ mod tests {
     #[test]
     fn a_flow_file_runs_headless_to_its_report() {
         use dove_llm::{
-            Api, AssistantMessage, AuthKind, Catalog, Compat, Content, Context, CredentialSource, ErrorClass, Model,
-            Pricing, Provider, Providers, ResolvedAuth, StopReason, StreamEvent, StreamOptions,
+            Api, AssistantMessage, AuthKind, Catalog, Compat, Content, Context, CredentialSource, ErrorClass, Model, Pricing, Provider,
+            Providers, ResolvedAuth, StopReason, StreamEvent, StreamOptions,
         };
 
         struct Fake;
@@ -1677,7 +1693,7 @@ mod tests {
             match &mut node.kind {
                 dove_flow::NodeKind::Agent(agent) | dove_flow::NodeKind::TeamLead(agent) => agent.tools.mcp = Default::default(),
                 dove_flow::NodeKind::ReportToYou(report) => report.destinations.clear(),
-                _ => {},
+                _ => {}
             }
         }
         let file = dir.path().join("reverse-engineering.dove-flow");
@@ -1714,7 +1730,13 @@ mod tests {
             agent_dir: dir.path().to_path_buf(),
             overrides: Overrides::default(),
         };
-        let cli = Cli { prompt: "Reverse the parser.".into(), flow: Some(file.to_string_lossy().into_owned()), cwd: Some(dir.path().into()), json: true, ..Cli::default() };
+        let cli = Cli {
+            prompt: "Reverse the parser.".into(),
+            flow: Some(file.to_string_lossy().into_owned()),
+            cwd: Some(dir.path().into()),
+            json: true,
+            ..Cli::default()
+        };
         let (cwd, _, options) = session_args(&cli).unwrap();
         assert!(matches!(&options.flow, Some(FlowChoice::File(path)) if *path == file));
         let session = dove_agent::start(deps, options).unwrap();

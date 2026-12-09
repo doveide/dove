@@ -9,7 +9,12 @@
 use std::{collections::HashMap, time::Duration};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, h_flex, input::{Input, InputState}, tooltip::{ManagedTooltipExt as _, Tooltip}, v_flex};
+use gpui_kit::component::{
+    Icon, h_flex,
+    input::{Input, InputState},
+    tooltip::{ManagedTooltipExt as _, Tooltip},
+    v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -57,15 +62,7 @@ impl RunPage {
             },
         };
         let condition = self.condition.as_ref().map(|(editor, _)| debugger::condition::overlay(editor, cx).into_any_element());
-        Some(
-            div()
-                .relative()
-                .size_full()
-                .bg(t.chrome_bg)
-                .child(body)
-                .children(condition)
-                .into_any_element(),
-        )
+        Some(div().relative().size_full().bg(t.chrome_bg).child(body).children(condition).into_any_element())
     }
 
     // Paused.
@@ -110,14 +107,14 @@ impl RunPage {
         // Variables.
         content = content.child(self.section_header(Section::Variables, "VARIABLES".into(), None, t, cx));
         if !self.closed_sections.contains(&Section::Variables) {
-            let rows: Vec<AnyElement> = variables.iter().enumerate().map(|(ix, row)| self.var_row(("var", ix), row, t, window, cx)).collect();
+            let rows: Vec<AnyElement> =
+                variables.iter().enumerate().map(|(ix, row)| self.var_row(("var", ix), row, t, window, cx)).collect();
             let empty = rows.is_empty().then(|| {
-                div()
-                    .px(px(20.))
-                    .py(px(4.))
-                    .text_size(px(12.))
-                    .text_color(t.text_muted)
-                    .child(if no_locals { "No variables of its own in this frame" } else { "Reading…" })
+                div().px(px(20.)).py(px(4.)).text_size(px(12.)).text_color(t.text_muted).child(if no_locals {
+                    "No variables of its own in this frame"
+                } else {
+                    "Reading…"
+                })
             });
             content = content.child(v_flex().w_full().px(px(6.)).gap(px(1.)).children(rows).children(empty));
         }
@@ -141,7 +138,8 @@ impl RunPage {
             }));
         content = content.child(self.section_header(Section::Watch, "WATCH".into(), Some(add.into_any_element()), t, cx));
         if !self.closed_sections.contains(&Section::Watch) {
-            let rows: Vec<AnyElement> = watches.iter().enumerate().map(|(ix, row)| self.var_row(("watch", ix), row, t, window, cx)).collect();
+            let rows: Vec<AnyElement> =
+                watches.iter().enumerate().map(|(ix, row)| self.var_row(("watch", ix), row, t, window, cx)).collect();
             let adding = self.adding_watch.then(|| self.render_add_watch(&variables, t, cx));
             content = content.child(v_flex().w_full().px(px(6.)).gap(px(1.)).children(rows).children(adding));
         }
@@ -170,7 +168,14 @@ impl RunPage {
             .into_any_element()
     }
 
-    fn section_header(&self, section: Section, label: SharedString, trailing: Option<AnyElement>, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    fn section_header(
+        &self,
+        section: Section,
+        label: SharedString,
+        trailing: Option<AnyElement>,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let open = !self.closed_sections.contains(&section);
         h_flex()
             .id(("inspector-section", section as usize))
@@ -183,13 +188,7 @@ impl RunPage {
             .gap(px(6.))
             .cursor_pointer()
             .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(14.)).text_color(t.text_muted))
-            .child(
-                div()
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.text_muted)
-                    .child(label),
-            )
+            .child(div().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_muted).child(label))
             .child(div().flex_1())
             .children(trailing)
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -218,7 +217,11 @@ impl RunPage {
                 .rounded(px(5.))
                 .cursor_pointer()
                 .hover(|style| style.bg(t.veil(0x0a)))
-                .child(Icon::new(if row.expanded { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.)).text_color(t.text_muted))
+                .child(
+                    Icon::new(if row.expanded { IconName::ChevronDown } else { IconName::ChevronRight })
+                        .size(px(12.))
+                        .text_color(t.text_muted),
+                )
                 .child(div().text_size(px(12.)).text_color(t.text_secondary).child(row.name.clone()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let header = header.clone();
@@ -231,7 +234,9 @@ impl RunPage {
         let expandable = row.reference > 0;
         let editing = self.setting.as_ref().filter(|(setting, _)| setting.key == row.key).map(|(_, input)| input.clone());
         let chevron = div().flex_none().w(px(CHEVRON)).flex().justify_center().when(expandable, |this| {
-            this.child(Icon::new(if row.expanded { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.)).text_color(t.text_muted))
+            this.child(
+                Icon::new(if row.expanded { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.)).text_color(t.text_muted),
+            )
         });
         let value: AnyElement = match editing {
             Some(input) => div()
@@ -271,12 +276,27 @@ impl RunPage {
             .when(selected, |this| this.bg(with_alpha(t.blue, 0x24)))
             .when(!selected, |this| this.hover(|style| style.bg(t.veil(0x0a))))
             .child(chevron)
-            .child(div().flex_none().max_w(px(160.)).truncate().font_family(t.mono_font.clone()).text_size(px(12.)).text_color(t.syntax.keyword).child(row.name.clone()))
+            .child(
+                div()
+                    .flex_none()
+                    .max_w(px(160.))
+                    .truncate()
+                    .font_family(t.mono_font.clone())
+                    .text_size(px(12.))
+                    .text_color(t.syntax.keyword)
+                    .child(row.name.clone()),
+            )
             .child(div().flex_none().font_family(t.mono_font.clone()).text_size(px(12.)).text_color(t.text_faint).child("="))
             .child(value)
             .child(div().flex_1())
-            .children(row.type_.clone().map(|type_| div().flex_none().max_w(px(110.)).truncate().text_size(px(11.)).text_color(t.text_faint).child(type_)))
-            .when_some(row.tooltip.clone(), |this, tooltip| this.managed_tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx)))
+            .children(
+                row.type_
+                    .clone()
+                    .map(|type_| div().flex_none().max_w(px(110.)).truncate().text_size(px(11.)).text_color(t.text_faint).child(type_)),
+            )
+            .when_some(row.tooltip.clone(), |this, tooltip| {
+                this.managed_tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.selected_var = Some(toggle.key.clone());
                 if toggle.reference > 0 {
@@ -362,22 +382,23 @@ impl RunPage {
     fn start_setting(&mut self, row: VarRow, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| InputState::new(window, cx).default_value(row.value.to_string()));
         input.update(cx, |input, cx| input.focus(window, cx));
-        let subscription = cx.subscribe_in(&input, window, |this, input, event: &gpui_kit::component::input::InputEvent, _, cx| match event {
-            gpui_kit::component::input::InputEvent::PressEnter { .. } => {
-                let value = input.read(cx).value().to_string();
-                if let Some((row, _)) = this.setting.take() {
-                    this.debug.update(cx, |store, cx| store.set_value(&row, value, cx));
+        let subscription =
+            cx.subscribe_in(&input, window, |this, input, event: &gpui_kit::component::input::InputEvent, _, cx| match event {
+                gpui_kit::component::input::InputEvent::PressEnter { .. } => {
+                    let value = input.read(cx).value().to_string();
+                    if let Some((row, _)) = this.setting.take() {
+                        this.debug.update(cx, |store, cx| store.set_value(&row, value, cx));
+                    }
+                    this.setting_subscription = None;
+                    cx.notify();
                 }
-                this.setting_subscription = None;
-                cx.notify();
-            }
-            gpui_kit::component::input::InputEvent::Blur => {
-                this.setting = None;
-                this.setting_subscription = None;
-                cx.notify();
-            }
-            _ => {}
-        });
+                gpui_kit::component::input::InputEvent::Blur => {
+                    this.setting = None;
+                    this.setting_subscription = None;
+                    cx.notify();
+                }
+                _ => {}
+            });
         self.setting = Some((row, input));
         self.setting_subscription = Some(subscription);
         cx.notify();
@@ -427,7 +448,9 @@ impl RunPage {
                     .bg(t.input_bg)
                     .border_1()
                     .border_color(t.blue)
-                    .child(Input::new(&self.watch_input).appearance(false).px_0().py_0().text_size(px(12.)).font_family(t.mono_font.clone())),
+                    .child(
+                        Input::new(&self.watch_input).appearance(false).px_0().py_0().text_size(px(12.)).font_family(t.mono_font.clone()),
+                    ),
             )
             .child(
                 v_flex()
@@ -444,9 +467,15 @@ impl RunPage {
         let root = self.root(cx);
         // The runtime's frames under the program's `main` (std's
         // `lang_start` and the OS's) fold away with those without source.
-        let below_main = live.frames.iter().position(|frame| frame.name == "main" || frame.name.ends_with("::main")).map_or(live.frames.len(), |ix| ix + 1);
-        let has_source: Vec<bool> = (0..live.frames.len()).map(|ix| ix < below_main && live.code.get(ix).is_some_and(|code| code.is_file())).collect();
-        let items = if self.all_frames { (0..live.frames.len()).map(StackItem::Frame).collect() } else { fold_frames(&has_source, live.frame) };
+        let below_main = live
+            .frames
+            .iter()
+            .position(|frame| frame.name == "main" || frame.name.ends_with("::main"))
+            .map_or(live.frames.len(), |ix| ix + 1);
+        let has_source: Vec<bool> =
+            (0..live.frames.len()).map(|ix| ix < below_main && live.code.get(ix).is_some_and(|code| code.is_file())).collect();
+        let items =
+            if self.all_frames { (0..live.frames.len()).map(StackItem::Frame).collect() } else { fold_frames(&has_source, live.frame) };
         let fold = |start: usize, count: usize| {
             h_flex()
                 .id(("stack-fold", start))
@@ -491,7 +520,14 @@ impl RunPage {
             let name: SharedString = if ix == 0 || yours { short_frame(&frame.name).into() } else { frame.name.clone().into() };
             h_flex()
                 .id(("stack-frame", ix))
-                .control(accesskit::Role::ListItem, match &place { Some(place) => format!("{name}, {place}"), None => name.to_string() }, t)
+                .control(
+                    accesskit::Role::ListItem,
+                    match &place {
+                        Some(place) => format!("{name}, {place}"),
+                        None => name.to_string(),
+                    },
+                    t,
+                )
                 .aria_selected(ix == live.frame)
                 .w_full()
                 .h(px(26.))
@@ -503,7 +539,12 @@ impl RunPage {
                 .when(stopped, |this| this.bg(with_alpha(t.yellow, 0x1f)))
                 .when(picked, |this| this.bg(t.veil(0x1a)))
                 .when(!stopped && !picked, |this| this.hover(|style| style.bg(t.veil(0x0a))))
-                .child(div().flex_none().w(px(13.)).when(stopped, |this| this.child(Icon::new(IconName::ArrowRight).size(px(13.)).text_color(t.yellow))))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(13.))
+                        .when(stopped, |this| this.child(Icon::new(IconName::ArrowRight).size(px(13.)).text_color(t.yellow))),
+                )
                 .child(
                     div()
                         .min_w_0()
@@ -514,7 +555,9 @@ impl RunPage {
                         .child(name),
                 )
                 .child(div().flex_1())
-                .children(place.map(|place| div().flex_none().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child(place)))
+                .children(place.map(|place| {
+                    div().flex_none().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child(place)
+                }))
                 .on_click(cx.listener(move |this, _, _, cx| this.debug.update(cx, |store, cx| store.select_frame(ix, cx))))
                 .into_any_element()
         };
@@ -580,7 +623,9 @@ impl RunPage {
                     .on_click(cx.listener(move |this, _, window, cx| this.open_file(path.clone(), line, 1, window, cx)))
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |this, event: &MouseDownEvent, window, cx| this.open_breakpoint_menu(menu_spec.clone(), event.position, window, cx)),
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            this.open_breakpoint_menu(menu_spec.clone(), event.position, window, cx)
+                        }),
                     )
                     .into_any_element()
             })
@@ -608,7 +653,9 @@ impl RunPage {
                         .when(verified, |this| this.bg(t.red))
                         .when(!verified, |this| this.border_1().border_color(t.red)),
                 )
-                .child(div().flex_none().font_family(t.mono_font.clone()).text_size(px(12.)).text_color(t.text).child(watchpoint.name.clone()))
+                .child(
+                    div().flex_none().font_family(t.mono_font.clone()).text_size(px(12.)).text_color(t.text).child(watchpoint.name.clone()),
+                )
                 .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child("when it changes"))
                 .child(div().flex_1())
                 .child(
@@ -639,7 +686,13 @@ impl RunPage {
 
     /// Edit condition…, Log a message instead, Disable, Remove, and the
     /// same for every breakpoint.
-    fn open_breakpoint_menu(&mut self, spec: debugger::model::BreakpointSpec, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_breakpoint_menu(
+        &mut self,
+        spec: debugger::model::BreakpointSpec,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let this = cx.weak_entity();
         let count = self.debug.read(cx).breakpoints().len();
         let (condition, log) = (this.clone(), this.clone());
@@ -680,7 +733,14 @@ impl RunPage {
         self.open_menu(items, position, 230., window, cx);
     }
 
-    fn edit_condition(&mut self, spec: &debugger::model::BreakpointSpec, field: BreakpointField, anchor: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    fn edit_condition(
+        &mut self,
+        spec: &debugger::model::BreakpointSpec,
+        field: BreakpointField,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let editor = cx.new(|cx| ConditionEditor::new(spec.path.clone(), spec.line, field, anchor, window, cx));
         let subscription = cx.subscribe(&editor, |this, _, ConditionEvent::Closed, cx| {
             this.condition = None;
@@ -727,7 +787,8 @@ impl RunPage {
             cx.notify();
             return;
         }
-        let question = cx.new(|cx| InputState::new(window, cx).placeholder(if run { "What should it look at?" } else { "What do you want to know?" }));
+        let question =
+            cx.new(|cx| InputState::new(window, cx).placeholder(if run { "What should it look at?" } else { "What do you want to know?" }));
         question.update(cx, |input, cx| input.focus(window, cx));
         let subscription = cx.subscribe_in(&question, window, |this, _, event: &gpui_kit::component::input::InputEvent, window, cx| {
             if let gpui_kit::component::input::InputEvent::PressEnter { .. } = event {
@@ -735,12 +796,7 @@ impl RunPage {
             }
         });
         let target = live_tasks(cx).first().map(|(session, _)| session.downgrade());
-        self.give = Some(Give {
-            run,
-            target,
-            question,
-            _subscription: subscription,
-        });
+        self.give = Some(Give { run, target, question, _subscription: subscription });
         cx.notify();
     }
 
@@ -748,7 +804,8 @@ impl RunPage {
         let Some(give) = self.give.take() else { return };
         let question = give.question.read(cx).value().to_string();
         let prompt = if give.run {
-            give::give_run(&self.run_snapshot(cx)) + &if question.trim().is_empty() { String::new() } else { format!("\n\nMy question: {}", question.trim()) }
+            give::give_run(&self.run_snapshot(cx))
+                + &if question.trim().is_empty() { String::new() } else { format!("\n\nMy question: {}", question.trim()) }
         } else {
             match self.paused_snapshot(cx) {
                 Some(paused) => give::give_paused(&paused, &question),
@@ -885,7 +942,11 @@ impl RunPage {
                                 this.give = None;
                                 cx.notify();
                             })))
-                            .child(Btn::new("give-send", "Send").primary().on_click(cx.listener(|this, _, window, cx| this.send_give(window, cx)))),
+                            .child(
+                                Btn::new("give-send", "Send")
+                                    .primary()
+                                    .on_click(cx.listener(|this, _, window, cx| this.send_give(window, cx))),
+                            ),
                     ),
             )
             .into_any_element()
@@ -929,9 +990,11 @@ impl RunPage {
                 h_flex()
                     .pt(px(4.))
                     .gap(px(8.))
-                    .child(Btn::new("debug-pause", "Pause").icon(IconName::Pause).on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(debugger::PauseDebugging), cx)
-                    }))
+                    .child(
+                        Btn::new("debug-pause", "Pause")
+                            .icon(IconName::Pause)
+                            .on_click(|_, window, cx| window.dispatch_action(Box::new(debugger::PauseDebugging), cx)),
+                    )
                     .child(div().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_faint).child("F6")),
             )
             .child(div().text_size(px(11.5)).text_color(t.text_muted).child("or add a breakpoint in the code"));
@@ -954,7 +1017,14 @@ impl RunPage {
                         .h(px(24.))
                         .px(px(14.))
                         .gap(px(6.))
-                        .child(div().truncate().font_family(t.mono_font.clone()).text_size(px(12.)).text_color(t.syntax.keyword).child(row.name.clone()))
+                        .child(
+                            div()
+                                .truncate()
+                                .font_family(t.mono_font.clone())
+                                .text_size(px(12.))
+                                .text_color(t.syntax.keyword)
+                                .child(row.name.clone()),
+                        )
                         .child(div().flex_1())
                         .child(div().flex_none().text_size(px(11.5)).text_color(t.text_faint).child("needs a pause"))
                 }))
@@ -1092,20 +1162,17 @@ impl RunPage {
             .gap(px(8.))
             .border_t_1()
             .border_color(t.veil(0x12))
-            .child(action("process-attach", IconName::Bug, 15., "Attach the debugger", "keeps it running").on_click(cx.listener(move |_, _, window, cx| {
-                let process = dove_dap::process::ProcessInfo {
-                    pid,
-                    name: name.clone(),
-                    exe: None,
-                    command: String::new(),
-                    memory: 0,
-                };
-                let handle = window.window_handle();
-                debugger::store(cx).update(cx, |store, cx| store.attach(&process, Some(handle), cx));
-            })))
-            .child(action("process-profile", IconName::Timer, 15., "Record a 10 s profile", "CPU and memory").on_click(cx.listener(move |this, _, window, cx| {
-                this.record_profile(pid, window, cx)
-            })));
+            .child(action("process-attach", IconName::Bug, 15., "Attach the debugger", "keeps it running").on_click(cx.listener(
+                move |_, _, window, cx| {
+                    let process = dove_dap::process::ProcessInfo { pid, name: name.clone(), exe: None, command: String::new(), memory: 0 };
+                    let handle = window.window_handle();
+                    debugger::store(cx).update(cx, |store, cx| store.attach(&process, Some(handle), cx));
+                },
+            )))
+            .child(
+                action("process-profile", IconName::Timer, 15., "Record a 10 s profile", "CPU and memory")
+                    .on_click(cx.listener(move |this, _, window, cx| this.record_profile(pid, window, cx))),
+            );
         v_flex()
             .size_full()
             .child(header)
@@ -1200,7 +1267,13 @@ fn live_tasks(cx: &App) -> Vec<(Entity<AgentSession>, Role)> {
         .into_iter()
         .filter(|task| task.session.read(cx).is_live())
         .map(|task| {
-            let role = task.agents.iter().map(|agent| agent.role).find(|role| *role == Role::Worker).or_else(|| task.agents.first().map(|agent| agent.role)).unwrap_or(Role::Worker);
+            let role = task
+                .agents
+                .iter()
+                .map(|agent| agent.role)
+                .find(|role| *role == Role::Worker)
+                .or_else(|| task.agents.first().map(|agent| agent.role))
+                .unwrap_or(Role::Worker);
             (task.session, role)
         })
         .collect()
@@ -1354,7 +1427,13 @@ mod tests {
         let source = [true, true, false, false, false, true, false];
         assert_eq!(
             fold_frames(&source, 0),
-            vec![StackItem::Frame(0), StackItem::Frame(1), StackItem::Fold { start: 2, count: 3 }, StackItem::Frame(5), StackItem::Fold { start: 6, count: 1 }]
+            vec![
+                StackItem::Frame(0),
+                StackItem::Frame(1),
+                StackItem::Fold { start: 2, count: 3 },
+                StackItem::Frame(5),
+                StackItem::Fold { start: 6, count: 1 }
+            ]
         );
         // The picked frame shows even without source.
         assert_eq!(

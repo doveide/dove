@@ -17,7 +17,12 @@ pub(super) enum Binary {
 /// What `head` (a file's first bytes) says the file is; `None` for text.
 pub(super) fn classify(head: &[u8]) -> Option<Binary> {
     let starts = |magic: &[u8]| head.starts_with(magic);
-    if starts(b"\x89PNG\r\n\x1a\n") || starts(&[0xFF, 0xD8, 0xFF]) || starts(b"GIF87a") || starts(b"GIF89a") || (head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP") {
+    if starts(b"\x89PNG\r\n\x1a\n")
+        || starts(&[0xFF, 0xD8, 0xFF])
+        || starts(b"GIF87a")
+        || starts(b"GIF89a")
+        || (head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP")
+    {
         return Some(Binary::Image);
     }
     if starts(b"%PDF-") {

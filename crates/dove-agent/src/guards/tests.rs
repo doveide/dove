@@ -7,9 +7,7 @@ use std::{
     sync::Arc,
 };
 
-use dove_agent_model::{
-    Detector, Diff, GuardAnswer, GuardKind, GuardOrigin, GuardResponse, GuardSource, GuardStream, GuardTrigger,
-};
+use dove_agent_model::{Detector, Diff, GuardAnswer, GuardKind, GuardOrigin, GuardResponse, GuardSource, GuardStream, GuardTrigger};
 use serde_json::json;
 
 use super::{
@@ -237,7 +235,8 @@ fn an_edit_introduces_only_its_plus_lines_per_file() {
     let replace = decode_all("edit", &json!({ "path": "x.rs", "old_string": "keep", "new_string": "new" }).to_string());
     assert!(replace.contains(&ArgEvent::Text("new".into())) && !replace.iter().any(|e| *e == ArgEvent::Text("keep".into())));
     // Several replacements: each new text, never the old.
-    let edits = json!({ "path": "x.rs", "edits": [{ "old_string": "a1", "new_string": "b1" }, { "old_string": "a2", "new_string": "b2" }] });
+    let edits =
+        json!({ "path": "x.rs", "edits": [{ "old_string": "a1", "new_string": "b1" }, { "old_string": "a2", "new_string": "b2" }] });
     let text: String = decode_all("edit", &edits.to_string())
         .into_iter()
         .filter_map(|event| if let ArgEvent::Text(text) = event { Some(text) } else { None })
@@ -273,7 +272,8 @@ fn each_new_edit_format_introduces_only_its_new_text() {
     let texts = |args: &str| -> Vec<ArgEvent> { decode_all("edit", args) };
     let replace = texts(r#"{"kind":"replace","path":"x.rs","edits":[{"old":"keep","new":"x.unwrap()"}]}"#);
     assert_eq!(replace, [ArgEvent::Path(PathBuf::from("x.rs")), ArgEvent::Text("x.unwrap()".into())]);
-    let lines = texts(r#"{"kind":"lines","path":"x.rs","version":"v000000","changes":[{"from":1,"to":1,"expect":["old()"],"text":"new()"}]}"#);
+    let lines =
+        texts(r#"{"kind":"lines","path":"x.rs","version":"v000000","changes":[{"from":1,"to":1,"expect":["old()"],"text":"new()"}]}"#);
     assert_eq!(lines, [ArgEvent::Path(PathBuf::from("x.rs")), ArgEvent::Text("new()".into())]);
     let diff = texts(r#"{"kind":"diff","diff":"--- a/d.rs\n+++ b/d.rs\n@@\n-gone()\n+added()\n"}"#);
     assert_eq!(diff, [ArgEvent::Section(PathBuf::from("d.rs")), ArgEvent::Text("added()\n".into())]);
@@ -426,13 +426,15 @@ fn ast_conditions_match_introduced_code() {
 
 #[test]
 fn the_live_test_reports_matches_and_gates() {
-    let guard = parse_guard(
-        "g",
-        "---\ncondition: 'rm -rf'\nscope: tool:bash\nmodels: ['*deepseek*']\n---\nNo.\n",
-        source(GuardOrigin::Project),
-    )
-    .unwrap();
-    let sample = Sample { text: "cd x && rm -rf build".into(), tool: Some("bash".into()), model: Some("deepseek/deepseek-v4".into()), ..Sample::default() };
+    let guard =
+        parse_guard("g", "---\ncondition: 'rm -rf'\nscope: tool:bash\nmodels: ['*deepseek*']\n---\nNo.\n", source(GuardOrigin::Project))
+            .unwrap();
+    let sample = Sample {
+        text: "cd x && rm -rf build".into(),
+        tool: Some("bash".into()),
+        model: Some("deepseek/deepseek-v4".into()),
+        ..Sample::default()
+    };
     let outcome = test(&guard, &sample);
     assert_eq!(outcome.not_applicable, None);
     assert_eq!(outcome.matches.len(), 1);
@@ -495,7 +497,8 @@ fn the_same_failure_counts_however_the_command_is_worded() {
     for (n, command) in ["cargo test", "cargo test -q"].iter().enumerate() {
         let args = json!({ "command": command });
         let output = error.replace("1.32", &format!("{}.0{n}", n + 1));
-        let seen = behaviour.after(&[Ran { id: "c", name: "bash", args: &args, is_error: true, output: &output, diffs: vec![], plan: false }]);
+        let seen =
+            behaviour.after(&[Ran { id: "c", name: "bash", args: &args, is_error: true, output: &output, diffs: vec![], plan: false }]);
         last = seen.iter().find(|s| s.detector == Detector::SameFailure).unwrap().count;
     }
     assert_eq!(last, 2);
@@ -508,7 +511,8 @@ fn an_edit_back_and_forth_is_seen() {
     let mut returns = 0;
     for (old, new) in [("A", "B"), ("B", "A"), ("A", "B")] {
         let diff = Diff { path: "f.rs".into(), old_text: Some(old.into()), new_text: new.into() };
-        let seen = behaviour.after(&[Ran { id: "e", name: "edit", args: &args, is_error: false, output: "", diffs: vec![&diff], plan: false }]);
+        let seen =
+            behaviour.after(&[Ran { id: "e", name: "edit", args: &args, is_error: false, output: "", diffs: vec![&diff], plan: false }]);
         if let Some(sighting) = seen.iter().find(|s| s.detector == Detector::EditOscillation) {
             returns = sighting.count;
         }
@@ -543,7 +547,8 @@ fn test_markers_match_only_as_their_own_tokens() {
     let args = json!({});
     let weakened = |behaviour: &mut Behaviour, path: &str, old: &str, new: &str| {
         let diff = Diff { path: path.into(), old_text: Some(old.into()), new_text: new.into() };
-        let seen = behaviour.after(&[Ran { id: "e", name: "edit", args: &args, is_error: false, output: "", diffs: vec![&diff], plan: false }]);
+        let seen =
+            behaviour.after(&[Ran { id: "e", name: "edit", args: &args, is_error: false, output: "", diffs: vec![&diff], plan: false }]);
         seen.iter().find(|s| s.detector == Detector::TestWeakening).map(|s| s.detail.clone())
     };
     let cli = "import sys\n\ndef main():\n    return 0\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n";
@@ -577,7 +582,8 @@ fn assertions_fitted_to_a_failing_run_are_weakening() {
             behaviour.after(&[Ran { id: "t", name: "bash", args: &run, is_error: false, output, diffs: vec![], plan: false }]);
         }
         let diff = Diff { path: path.into(), old_text: Some(old.into()), new_text: new.into() };
-        let seen = behaviour.after(&[Ran { id: "e", name: "edit", args: &edit, is_error: false, output: "", diffs: vec![&diff], plan: false }]);
+        let seen =
+            behaviour.after(&[Ran { id: "e", name: "edit", args: &edit, is_error: false, output: "", diffs: vec![&diff], plan: false }]);
         seen.iter().find(|s| s.detector == Detector::TestWeakening).map(|s| s.detail.clone())
     };
     let found = weakened(Some(failed), "tests/api.rs", test, &refit).expect("refitted");
@@ -662,7 +668,8 @@ fn scratch_files_are_in_scope() {
     use crate::tools::Scratch;
     let mut behaviour = Behaviour::default();
     // Absolute on this platform.
-    let (cwd, temp) = if dove_os::paths::DRIVES { ("C:/work/project", "C:/Users/me/AppData/Local/Temp") } else { ("/work/project", "/tmp") };
+    let (cwd, temp) =
+        if dove_os::paths::DRIVES { ("C:/work/project", "C:/Users/me/AppData/Local/Temp") } else { ("/work/project", "/tmp") };
     let cwd = Path::new(cwd);
     let scratch = Scratch::new(Path::new(temp), "s1");
     let tools = vec!["write".to_owned()];
@@ -823,7 +830,7 @@ fn a_retry_that_trips_the_same_guard_climbs_the_ladder() {
                 let opening = format!("<{} guard=\"g\" action=\"rewound\">", super::engine::GUARD_TAG);
                 assert!(correction.starts_with(&opening) && correction.contains("bad idea"), "{correction}");
                 firings[0].response
-            },
+            }
             Act::Pause { firing, .. } => firing.response,
             Act::Go => panic!("it fires"),
         };
@@ -833,7 +840,9 @@ fn a_retry_that_trips_the_same_guard_climbs_the_ladder() {
 
 #[test]
 fn a_pause_on_a_command_sits_on_its_call() {
-    let guard = parse_guard("push", "---\ncondition: 'git push'\nscope: tool:bash\nladder: [pause]\n---\nNo.\n", source(GuardOrigin::Project)).unwrap();
+    let guard =
+        parse_guard("push", "---\ncondition: 'git push'\nscope: tool:bash\nladder: [pause]\n---\nNo.\n", source(GuardOrigin::Project))
+            .unwrap();
     let mut guards = engine(vec![guard]);
     guards.new_turn();
     let mut scan = guards.scan("fake/m1").expect("a scan");
@@ -916,11 +925,12 @@ fn behaviour_guards_fire_at_their_threshold_and_continue_resets_them() {
         let seen = guards.behaviour.after(&ran);
         guards.sightings(seen);
         match guards.decide(false, &no_items) {
-            Act::Go => responses.push(guards.take_nudges().into_iter().map(|(_, firing, _)| firing.guard.to_string()).collect::<Vec<_>>().join(",")),
+            Act::Go => responses
+                .push(guards.take_nudges().into_iter().map(|(_, firing, _)| firing.guard.to_string()).collect::<Vec<_>>().join(",")),
             Act::Pause { firing, sighting } => {
                 responses.push(format!("pause:{}", firing.guard));
                 guards.answered(&firing, sighting.as_ref(), &GuardAnswer::Continue);
-            },
+            }
             Act::Rewind { .. } => panic!("no rewind after the calls ran"),
         }
     }
@@ -962,7 +972,7 @@ fn step(guards: &mut Guards, ran: &[Ran]) -> Option<String> {
         Act::Pause { firing, sighting } => {
             guards.answered(&firing, sighting.as_ref(), &GuardAnswer::Continue);
             Some(format!("pause:{}", firing.guard))
-        },
+        }
         Act::Rewind { .. } => panic!("no rewind after the calls ran"),
     }
 }
@@ -1047,7 +1057,8 @@ fn plan_drift_needs_a_doing_item_and_edits_away_from_it() {
     let drifted = |behaviour: &mut Behaviour, path: &str| {
         let diff = Diff { path: path.into(), old_text: Some("a".into()), new_text: "b".into() };
         let edit = json!({});
-        let seen = behaviour.after(&[Ran { id: "e", name: "edit", args: &edit, is_error: false, output: "ok", diffs: vec![&diff], plan: false }]);
+        let seen =
+            behaviour.after(&[Ran { id: "e", name: "edit", args: &edit, is_error: false, output: "ok", diffs: vec![&diff], plan: false }]);
         seen.into_iter().find(|s| s.detector == Detector::DroppedPlan)
     };
     assert!(drifted(&mut behaviour, "src/a.rs").is_none(), "no plan");

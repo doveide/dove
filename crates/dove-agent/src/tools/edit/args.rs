@@ -60,12 +60,23 @@ impl BlockOp {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
     Replace(Vec<Pair>),
-    Lines { version: String, changes: Vec<LineChange> },
+    Lines {
+        version: String,
+        changes: Vec<LineChange>,
+    },
     /// A unified diff, for `path` when its headers name none.
     Diff(String),
-    Block { version: String, symbol: String, line: Option<u32>, op: BlockOp, text: String },
+    Block {
+        version: String,
+        symbol: String,
+        line: Option<u32>,
+        op: BlockOp,
+        text: String,
+    },
     Delete,
-    Move { to: String },
+    Move {
+        to: String,
+    },
 }
 
 /// One entry of a call.
@@ -132,9 +143,12 @@ fn checked_text(text: String, at: &str, field: &str) -> Result<String, Failure> 
 
 fn pair(value: &Json, at: &str) -> Result<Pair, Failure> {
     let old = text_field(value, "old").ok_or_else(|| fail(format!("{at}`old` is required: the exact text to replace.")))?;
-    let new = text_field(value, "new").ok_or_else(|| fail(format!("{at}`new` is required: the text to put in its place (\"\" removes it).")))?;
+    let new =
+        text_field(value, "new").ok_or_else(|| fail(format!("{at}`new` is required: the text to put in its place (\"\" removes it).")))?;
     if old.is_empty() {
-        return Err(fail(format!("{at}`old` is empty. To add text, include a line next to it in `old` and `new`; to create a file, use write.")));
+        return Err(fail(format!(
+            "{at}`old` is empty. To add text, include a line next to it in `old` and `new`; to create a file, use write."
+        )));
     }
     let new = checked_text(new, at, "new")?;
     Ok(Pair { old, new, all: util::bool_arg(value, "all").unwrap_or(false) })
@@ -207,20 +221,25 @@ fn entry(value: &Json, label: String) -> Result<Entry, Failure> {
             Kind::Lines { version, changes: items(value, "changes", "from", line_change).map_err(|failure| failure.under(&at))? }
         }
         "diff" => {
-            let diff = text_field(value, "diff").filter(|diff| !diff.trim().is_empty()).ok_or_else(|| fail(format!("{at}`diff` is required: a unified diff.")))?;
+            let diff = text_field(value, "diff")
+                .filter(|diff| !diff.trim().is_empty())
+                .ok_or_else(|| fail(format!("{at}`diff` is required: a unified diff.")))?;
             Kind::Diff(diff)
         }
         "block" => {
             let version = version_field(value, &at)?;
-            let symbol = util::str_arg(value, "symbol").map(str::trim).filter(|symbol| !symbol.is_empty()).ok_or_else(|| {
-                fail(format!("{at}`symbol` is required: the name of the function, class, struct or method."))
-            })?;
+            let symbol = util::str_arg(value, "symbol")
+                .map(str::trim)
+                .filter(|symbol| !symbol.is_empty())
+                .ok_or_else(|| fail(format!("{at}`symbol` is required: the name of the function, class, struct or method.")))?;
             let op = match op {
                 Some("replace") | None => BlockOp::Replace,
                 Some("delete") => BlockOp::Delete,
                 Some("insert_before") => BlockOp::InsertBefore,
                 Some("insert_after") => BlockOp::InsertAfter,
-                Some(other) => return Err(fail(format!("{at}`op` \"{other}\" is not one of replace, delete, insert_before, insert_after."))),
+                Some(other) => {
+                    return Err(fail(format!("{at}`op` \"{other}\" is not one of replace, delete, insert_before, insert_after.")));
+                }
             };
             let text = text_field(value, "text").unwrap_or_default();
             if op != BlockOp::Delete && text.trim().is_empty() {
@@ -236,7 +255,10 @@ fn entry(value: &Json, label: String) -> Result<Entry, Failure> {
         "file" => match op {
             Some("delete") => Kind::Delete,
             Some("move") => {
-                let to = util::str_arg(value, "to").map(str::trim).filter(|to| !to.is_empty()).ok_or_else(|| fail(format!("{at}`to` is required to move a file.")))?;
+                let to = util::str_arg(value, "to")
+                    .map(str::trim)
+                    .filter(|to| !to.is_empty())
+                    .ok_or_else(|| fail(format!("{at}`to` is required to move a file.")))?;
                 Kind::Move { to: to.to_owned() }
             }
             _ => return Err(fail(format!("{at}`op` is delete or move for kind file."))),

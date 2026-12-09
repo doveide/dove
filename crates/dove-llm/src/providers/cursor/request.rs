@@ -81,10 +81,7 @@ pub(crate) fn build(
     let system_ids: Vec<Vec<u8>> = if system.is_empty() {
         vec![store_blob(blobs, json!({"role": "system", "content": "You are a helpful assistant."}).to_string().into_bytes())]
     } else {
-        system
-            .iter()
-            .map(|content| store_blob(blobs, json!({"role": "system", "content": content}).to_string().into_bytes()))
-            .collect()
+        system.iter().map(|content| store_blob(blobs, json!({"role": "system", "content": content}).to_string().into_bytes())).collect()
     };
 
     // The trailing user message rides in the action; anything else
@@ -177,8 +174,7 @@ fn conversation_state(cached: Option<&[u8]>, system_ids: &[Vec<u8>], root: &[Vec
     }
     if let Some(cached) = cached.and_then(|bytes| Msg::decode(bytes).ok()) {
         let head = cached.all_bytes(1);
-        let same_prompt =
-            head.len() >= system_ids.len() && system_ids.iter().zip(&head).all(|(id, cached)| id.as_slice() == *cached);
+        let same_prompt = head.len() >= system_ids.len() && system_ids.iter().zip(&head).all(|(id, cached)| id.as_slice() == *cached);
         if same_prompt {
             for (field, value) in &cached.fields {
                 if *field != 1 && *field != 8 {
@@ -372,9 +368,7 @@ fn root_prompt_messages(
                     .content
                     .iter()
                     .filter_map(|block| match block {
-                        Content::Text { text, .. } if !text.trim().is_empty() => {
-                            Some(json!({"type": "text", "text": text.trim()}))
-                        }
+                        Content::Text { text, .. } if !text.trim().is_empty() => Some(json!({"type": "text", "text": text.trim()})),
                         Content::Image { data, mime_type } => Some(json!({
                             "type": "image",
                             "image": format!("data:{mime_type};base64,{data}"),
@@ -534,9 +528,7 @@ fn conversation_turns(
                                 });
                                 step.finish()
                             }
-                            Content::Thinking { thinking, .. }
-                                if !thinking.is_empty() && replays_thinking(model, assistant) =>
-                            {
+                            Content::Thinking { thinking, .. } if !thinking.is_empty() && replays_thinking(model, assistant) => {
                                 let mut step = Enc::new();
                                 step.message(3, |message| {
                                     message.string(1, thinking);
@@ -686,9 +678,7 @@ pub(crate) fn project_schema(schema: &Json) -> Json {
         let Some(Json::Array(variants)) = out.remove(combiner) else { continue };
         let objects: Vec<&serde_json::Map<String, Json>> = variants.iter().filter_map(Json::as_object).collect();
         let object_like = objects.len() == variants.len()
-            && objects.iter().all(|variant| {
-                variant.get("type").is_none_or(|kind| kind == "object") && variant.contains_key("properties")
-            });
+            && objects.iter().all(|variant| variant.get("type").is_none_or(|kind| kind == "object") && variant.contains_key("properties"));
         if !object_like {
             continue;
         }
@@ -739,7 +729,10 @@ fn merge_object_variants(node: &mut serde_json::Map<String, Json>, variants: &[&
         properties.insert(name, widened.unwrap_or_else(|| json!({})));
     }
     let required = |map: &serde_json::Map<String, Json>| -> Vec<String> {
-        map.get("required").and_then(Json::as_array).map(|names| names.iter().filter_map(|name| name.as_str().map(str::to_owned)).collect()).unwrap_or_default()
+        map.get("required")
+            .and_then(Json::as_array)
+            .map(|names| names.iter().filter_map(|name| name.as_str().map(str::to_owned)).collect())
+            .unwrap_or_default()
     };
     let mut required_names = required(node);
     let from_variants: Vec<String> = if all {
@@ -843,12 +836,7 @@ mod tests {
             user("read it"),
             assistant(vec![
                 Content::Text { text: "Reading.".into(), text_signature: None },
-                Content::ToolCall {
-                    id: "call|1".into(),
-                    name: "read".into(),
-                    arguments: json!({"path": "a.rs"}),
-                    thought_signature: None,
-                },
+                Content::ToolCall { id: "call|1".into(), name: "read".into(), arguments: json!({"path": "a.rs"}), thought_signature: None },
             ]),
             result("call|1", "fn main() {}"),
         ];

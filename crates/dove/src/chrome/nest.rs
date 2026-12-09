@@ -187,20 +187,11 @@ struct Row {
 
 impl Row {
     fn bars(indent: f32, bars: Vec<(f32, Ink)>) -> Self {
-        Self {
-            indent,
-            lead: Lead::None,
-            bars,
-            height: BAR_HEIGHT,
-            cursor: false,
-        }
+        Self { indent, lead: Lead::None, bars, height: BAR_HEIGHT, cursor: false }
     }
 
     fn lead(indent: f32, lead: Lead, bars: Vec<(f32, Ink)>) -> Self {
-        Self {
-            lead,
-            ..Self::bars(indent, bars)
-        }
+        Self { lead, ..Self::bars(indent, bars) }
     }
 
     fn blank() -> Self {
@@ -241,10 +232,7 @@ impl Schematics {
             Row::bars(0., vec![(55., Added), (112., Text)]),
             Row::bars(0., vec![(55., Added), (75., Text)]),
             Row::bars(0., vec![(68., Accent), (35., Added)]),
-            Row {
-                cursor: true,
-                ..Row::bars(0., vec![(8., Accent)])
-            },
+            Row { cursor: true, ..Row::bars(0., vec![(8., Accent)]) },
         ];
         let git = vec![
             Row::lead(0., Lead::Square(Added), vec![(88., Text), (24., Added)]),
@@ -276,17 +264,9 @@ impl Schematics {
             Row::bars(0., vec![(86., Text)]),
             Row::lead(0., Lead::Square(Modified), vec![(72., Text), (24., Added)]),
             Row::blank(),
-            Row {
-                cursor: true,
-                ..Row::bars(0., vec![(8., Accent)])
-            },
+            Row { cursor: true, ..Row::bars(0., vec![(8., Accent)]) },
         ];
-        Self {
-            terminal: terminal.into(),
-            git: git.into(),
-            explorer: explorer.into(),
-            agent: agent.into(),
-        }
+        Self { terminal: terminal.into(), git: git.into(), explorer: explorer.into(), agent: agent.into() }
     }
 }
 
@@ -339,10 +319,7 @@ impl Grid {
     fn origin(&self, ix: usize) -> (f32, f32) {
         let col = ix % self.cols;
         let row = ix / self.cols;
-        (
-            col as f32 * (self.card_w + CARD_GAP),
-            row as f32 * (self.card_h + CARD_GAP),
-        )
+        (col as f32 * (self.card_w + CARD_GAP), row as f32 * (self.card_h + CARD_GAP))
     }
 }
 
@@ -424,9 +401,7 @@ impl NestView {
                         if !to_read.iter().any(|(queued, _)| queued == path) {
                             to_read.push((path.clone(), markdown));
                         }
-                        self.file_thumbs
-                            .get(path)
-                            .map_or(Thumb::Pending, |rows| Thumb::Rows(rows.clone()))
+                        self.file_thumbs.get(path).map_or(Thumb::Pending, |rows| Thumb::Rows(rows.clone()))
                     }
                     // The build log reads like a terminal; problems like a
                     // list of changed files.
@@ -445,8 +420,7 @@ impl NestView {
             1 => SharedString::new_static("1 pane"),
             n => format!("{n} panes").into(),
         };
-        self.file_thumbs
-            .retain(|path, _| to_read.iter().any(|(wanted, _)| wanted == path));
+        self.file_thumbs.retain(|path, _| to_read.iter().any(|(wanted, _)| wanted == path));
         self.selected = selected_id
             .and_then(|id| self.cards.iter().position(|prepared| prepared.card.id == id))
             .or_else(|| self.active_index())
@@ -577,11 +551,7 @@ impl NestView {
                         .into_iter()
                         .filter_map(|(path, markdown)| {
                             let text = read_head(&path)?;
-                            let rows = if markdown {
-                                markdown_rows(&text)
-                            } else {
-                                code_rows(&text)
-                            };
+                            let rows = if markdown { markdown_rows(&text) } else { code_rows(&text) };
                             Some((path, rows))
                         })
                         .collect::<Vec<_>>()
@@ -624,9 +594,7 @@ impl NestView {
             "left" if self.selected > 0 => self.select(self.selected - 1, cx),
             "right" if self.selected + 1 < count => self.select(self.selected + 1, cx),
             "up" if self.selected >= cols => self.select(self.selected - cols, cx),
-            "down" if self.selected / cols + 1 < count.div_ceil(cols) => {
-                self.select((self.selected + cols).min(count - 1), cx)
-            }
+            "down" if self.selected / cols + 1 < count.div_ceil(cols) => self.select((self.selected + cols).min(count - 1), cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -650,14 +618,7 @@ impl NestView {
         self.scroll.set_offset(point(px(0.), px(-target)));
     }
 
-    fn render_card(
-        &self,
-        ix: usize,
-        prepared: &Prepared,
-        grid: &Grid,
-        t: &Rc<Tokens>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_card(&self, ix: usize, prepared: &Prepared, grid: &Grid, t: &Rc<Tokens>, cx: &mut Context<Self>) -> AnyElement {
         let card = &prepared.card;
         let id = card.id;
         let (x, y) = grid.origin(ix);
@@ -672,35 +633,16 @@ impl NestView {
             .h(px(FOOTER_HEIGHT))
             .px(px(12.))
             .gap(px(10.))
-            .child(
-                h_flex()
-                    .flex_none()
-                    .size(px(26.))
-                    .rounded(px(6.))
-                    .bg(tile_bg)
-                    .justify_center()
-                    .child(icon.size(px(18.))),
-            )
+            .child(h_flex().flex_none().size(px(26.)).rounded(px(6.)).bg(tile_bg).justify_center().child(icon.size(px(18.))))
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
                     .gap(px(1.))
                     .child(
-                        div()
-                            .truncate()
-                            .text_size(t.ui_size)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.text)
-                            .child(card.title.clone()),
+                        div().truncate().text_size(t.ui_size).font_weight(FontWeight::MEDIUM).text_color(t.text).child(card.title.clone()),
                     )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(t.status_size)
-                            .text_color(t.text_muted)
-                            .child(card.subtitle.clone()),
-                    ),
+                    .child(div().truncate().text_size(t.status_size).text_color(t.text_muted).child(card.subtitle.clone())),
             )
             .children(card.status.as_ref().map(|(label, color)| status_pill(label, *color, t)));
 
@@ -740,11 +682,10 @@ impl NestView {
 
         // The design's hairline is `border_strong`; hover eases it brighter.
         let (border, border_hover) = (t.border_strong, t.text_muted.opacity(0.6));
-        let body = body.with_spring(
-            ("nest-card-hover", id),
-            SpringAnimation::new(motion::spring_move()).to(hovered),
-            move |body, phase| body.border_color(phase.interpolate_clamped(border, border_hover)),
-        );
+        let body =
+            body.with_spring(("nest-card-hover", id), SpringAnimation::new(motion::spring_move()).to(hovered), move |body, phase| {
+                body.border_color(phase.interpolate_clamped(border, border_hover))
+            });
 
         if open {
             let delay = motion::stagger(ix, cx);
@@ -752,13 +693,8 @@ impl NestView {
             let pop_secs = self.pop_time.as_secs_f32();
             body.with_animation(("nest-card-in", id), Animation::new(total), move |body, t| {
                 let progress = motion::delayed(t, delay, total);
-                let settled = if progress >= 1. {
-                    1.
-                } else {
-                    motion::spring_pop()
-                        .step(SpringState::default(), 1., progress * pop_secs)
-                        .position
-                };
+                let settled =
+                    if progress >= 1. { 1. } else { motion::spring_pop().step(SpringState::default(), 1., progress * pop_secs).position };
                 let zoom = 1. + ENTER_ZOOM * (1. - settled);
                 let alpha = ease_out_cubic((progress / FADE_SHARE).min(1.));
                 body.map_element(|body| place(body, x, y, w, h, zoom).opacity(alpha))
@@ -770,9 +706,7 @@ impl NestView {
             let total = delay + motion::duration(EXIT, cx);
             body.with_animation(("nest-card-out", id), Animation::new(total), move |body, t| {
                 let progress = ease_in_quad(motion::delayed(t, delay, total));
-                body.map_element(|body| {
-                    place(body, x, y, w, h, 1. + EXIT_ZOOM * progress).opacity(1. - progress)
-                })
+                body.map_element(|body| place(body, x, y, w, h, 1. + EXIT_ZOOM * progress).opacity(1. - progress))
             })
             .into_any_element()
         }
@@ -788,16 +722,10 @@ impl NestView {
             .rounded(t.radius_popover)
             .border(t.nest_card_border)
             .border_color(t.accent)
-            .with_spring(
-                "nest-ring-x",
-                SpringAnimation::new(motion::spring_move()).to(px(x)),
-                |ring, x| ring.left(x),
-            )
-            .with_spring(
-                "nest-ring-y",
-                SpringAnimation::new(motion::spring_move()).to(px(y)),
-                |ring, y| ring.map_element(|ring| ring.top(y)),
-            );
+            .with_spring("nest-ring-x", SpringAnimation::new(motion::spring_move()).to(px(x)), |ring, x| ring.left(x))
+            .with_spring("nest-ring-y", SpringAnimation::new(motion::spring_move()).to(px(y)), |ring, y| {
+                ring.map_element(|ring| ring.top(y))
+            });
         if self.phase == Phase::Open {
             // Appear once the selected card has mostly landed.
             let delay = motion::stagger(self.selected, cx) + motion::duration(self.pop_time, cx).mul_f32(0.35);
@@ -833,31 +761,18 @@ impl Render for NestView {
         let top = TOP_MARGIN + ((grid.view_h - grid.height) / 2.).max(0.);
         let view_h = grid.height.min(grid.view_h);
 
-        let cards: Vec<AnyElement> = self
-            .cards
-            .iter()
-            .enumerate()
-            .map(|(ix, prepared)| self.render_card(ix, prepared, &grid, &t, cx))
-            .collect();
+        let cards: Vec<AnyElement> =
+            self.cards.iter().enumerate().map(|(ix, prepared)| self.render_card(ix, prepared, &grid, &t, cx)).collect();
         let ring = (!self.cards.is_empty()).then(|| self.render_ring(&grid, &t, cx));
 
-        let fade = if open {
-            Animation::new(motion::duration(FADE, cx))
-        } else {
-            Animation::new(self.exit_total(cx))
-        };
+        let fade = if open { Animation::new(motion::duration(FADE, cx)) } else { Animation::new(self.exit_total(cx)) };
         // The window background covers the workspace under the scrim's tint;
         // it fades with the backdrop's opacity.
-        let backdrop = div()
-            .absolute()
-            .inset_0()
-            .bg(t.window_bg)
-            .child(div().size_full().bg(t.scrim))
-            .with_animation(
-                if open { "nest-backdrop-in" } else { "nest-backdrop-out" },
-                fade.clone(),
-                move |backdrop, t| backdrop.opacity(if open { ease_out_cubic(t) } else { 1. - t }),
-            );
+        let backdrop = div().absolute().inset_0().bg(t.window_bg).child(div().size_full().bg(t.scrim)).with_animation(
+            if open { "nest-backdrop-in" } else { "nest-backdrop-out" },
+            fade.clone(),
+            move |backdrop, t| backdrop.opacity(if open { ease_out_cubic(t) } else { 1. - t }),
+        );
 
         let switcher = self.workspace.as_ref().map(|(initials, name)| {
             h_flex()
@@ -896,12 +811,7 @@ impl Render for NestView {
                                 .text_color(t.text)
                                 .child(name.clone()),
                         )
-                        .child(
-                            div()
-                                .text_size(px(WORKSPACE_COUNT_SIZE))
-                                .text_color(t.text_muted)
-                                .child(self.blocks_label.clone()),
-                        ),
+                        .child(div().text_size(px(WORKSPACE_COUNT_SIZE)).text_color(t.text_muted).child(self.blocks_label.clone())),
                 )
         });
         let header = v_flex()
@@ -914,17 +824,10 @@ impl Render for NestView {
             .gap(px(HEADER_GAP))
             .items_center()
             .children(switcher)
-            .child(
-                div()
-                    .text_size(px(HEADER_HINT_SIZE))
-                    .text_color(t.text_muted)
-                    .child("Ctrl Tab cycles panes"),
-            )
-            .with_animation(
-                if open { "nest-hint-in" } else { "nest-hint-out" },
-                fade.clone(),
-                move |hint, t| hint.opacity(if open { ease_out_cubic(t) } else { 1. - t }),
-            );
+            .child(div().text_size(px(HEADER_HINT_SIZE)).text_color(t.text_muted).child("Ctrl Tab cycles panes"))
+            .with_animation(if open { "nest-hint-in" } else { "nest-hint-out" }, fade.clone(), move |hint, t| {
+                hint.opacity(if open { ease_out_cubic(t) } else { 1. - t })
+            });
 
         let grid_view = div()
             .id("nest-scroll")
@@ -935,42 +838,16 @@ impl Render for NestView {
             .h(px(view_h))
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .child(
-                div()
-                    .relative()
-                    .w(px(grid.width))
-                    .h(px(grid.height))
-                    .children(cards)
-                    .children(ring),
-            );
+            .child(div().relative().w(px(grid.width)).h(px(grid.height)).children(cards).children(ring));
 
-        let hint_bar = render_hint_bar(&t).with_animation(
-            if open { "nest-bar-in" } else { "nest-bar-out" },
-            fade,
-            move |bar, t| {
-                let progress = if open { ease_out_cubic(t) } else { 1. - t };
-                bar.opacity(progress).top(px(10. * (1. - progress)))
-            },
+        let hint_bar = render_hint_bar(&t).with_animation(if open { "nest-bar-in" } else { "nest-bar-out" }, fade, move |bar, t| {
+            let progress = if open { ease_out_cubic(t) } else { 1. - t };
+            bar.opacity(progress).top(px(10. * (1. - progress)))
+        });
+
+        let pass = div().id(("nest-pass", self.generation)).absolute().inset_0().child(backdrop).child(header).child(grid_view).child(
+            div().absolute().left_0().right_0().bottom(px(HINT_BAR_BOTTOM)).h(t.hint_bar_height).flex().justify_center().child(hint_bar),
         );
-
-        let pass = div()
-            .id(("nest-pass", self.generation))
-            .absolute()
-            .inset_0()
-            .child(backdrop)
-            .child(header)
-            .child(grid_view)
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom(px(HINT_BAR_BOTTOM))
-                    .h(t.hint_bar_height)
-                    .flex()
-                    .justify_center()
-                    .child(hint_bar),
-            );
 
         let root = div()
             .id("dove-nest")
@@ -985,10 +862,7 @@ impl Render for NestView {
                 .track_focus(&self.focus_handle)
                 .occlude()
                 .on_key_down(cx.listener(Self::on_key))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _: &MouseDownEvent, window, cx| this.dismiss(window, cx)),
-                )
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, window, cx| this.dismiss(window, cx)))
                 .into_any_element()
         } else {
             root.into_any_element()
@@ -999,11 +873,7 @@ impl Render for NestView {
 /// Position a card zoomed about its centre by `zoom`.
 fn place<E: Styled>(element: E, x: f32, y: f32, w: f32, h: f32, zoom: f32) -> E {
     let grow = zoom - 1.;
-    element
-        .left(px(x - w * grow / 2.))
-        .top(px(y - h * grow / 2.))
-        .w(px(w * zoom))
-        .h(px(h * zoom))
+    element.left(px(x - w * grow / 2.)).top(px(y - h * grow / 2.)).w(px(w * zoom)).h(px(h * zoom))
 }
 
 fn ease_out_cubic(t: f32) -> f32 {
@@ -1039,21 +909,11 @@ fn status_pill(label: &SharedString, color: Hsla, t: &Tokens) -> Div {
         .rounded_full()
         .bg(color.opacity(0.133))
         .child(div().size(px(6.)).rounded_full().bg(color))
-        .child(
-            div()
-                .text_size(t.chip_size)
-                .text_color(color)
-                .child(label.clone()),
-        )
+        .child(div().text_size(t.chip_size).text_color(color).child(label.clone()))
 }
 
 fn render_thumb(thumb: &Thumb, t: &Tokens) -> Div {
-    let area = v_flex()
-        .flex_1()
-        .min_h_0()
-        .overflow_hidden()
-        .p(px(THUMB_PADDING))
-        .bg(t.shadow.opacity(0.3));
+    let area = v_flex().flex_1().min_h_0().overflow_hidden().p(px(THUMB_PADDING)).bg(t.shadow.opacity(0.3));
     match thumb {
         Thumb::Pending => area,
         Thumb::Brand => area
@@ -1076,21 +936,10 @@ fn render_row(row: &Row, t: &Tokens) -> Div {
         Lead::Check(done) => Some(if done {
             div().flex_none().size(px(9.)).rounded(px(2.)).bg(t.accent)
         } else {
-            div()
-                .flex_none()
-                .size(px(9.))
-                .rounded(px(2.))
-                .border_1()
-                .border_color(t.text_muted)
+            div().flex_none().size(px(9.)).rounded(px(2.)).border_1().border_color(t.text_muted)
         }),
         Lead::Dot(ink) => Some(div().flex_none().size(px(6.)).rounded_full().bg(ink.color(t))),
-        Lead::Square(ink) => Some(
-            div()
-                .flex_none()
-                .size(px(9.))
-                .rounded(px(2.))
-                .bg(ink.color(t).opacity(0.55)),
-        ),
+        Lead::Square(ink) => Some(div().flex_none().size(px(9.)).rounded(px(2.)).bg(ink.color(t).opacity(0.55))),
     };
     h_flex()
         .flex_none()
@@ -1102,12 +951,7 @@ fn render_row(row: &Row, t: &Tokens) -> Div {
 }
 
 fn bar(width: f32, height: f32, color: Hsla) -> Div {
-    div()
-        .flex_none()
-        .w(px(width))
-        .h(px(height))
-        .rounded(px(height / 2.))
-        .bg(color)
+    div().flex_none().w(px(width)).h(px(height)).rounded(px(height / 2.)).bg(color)
 }
 
 /// The glass bar of key hints under the grid: 500 wide, its hints centred.
@@ -1177,13 +1021,75 @@ fn read_head(path: &Path) -> Option<String> {
 }
 
 const KEYWORDS: &[&str] = &[
-    "as", "async", "auto", "await", "break", "case", "class", "const", "continue", "crate", "def",
-    "default", "defer", "do", "dyn", "elif", "else", "enum", "export", "extern", "false", "fn", "for",
-    "from", "func", "function", "go", "if", "impl", "import", "in", "interface", "let", "loop", "match",
-    "mod", "move", "mut", "namespace", "new", "nil", "null", "package", "pub", "public", "private",
-    "ref", "return", "self", "Self", "static", "struct", "super", "switch", "template", "trait",
-    "true", "type", "typedef", "typename", "union", "unsafe", "use", "using", "var", "void", "where",
-    "while", "yield",
+    "as",
+    "async",
+    "auto",
+    "await",
+    "break",
+    "case",
+    "class",
+    "const",
+    "continue",
+    "crate",
+    "def",
+    "default",
+    "defer",
+    "do",
+    "dyn",
+    "elif",
+    "else",
+    "enum",
+    "export",
+    "extern",
+    "false",
+    "fn",
+    "for",
+    "from",
+    "func",
+    "function",
+    "go",
+    "if",
+    "impl",
+    "import",
+    "in",
+    "interface",
+    "let",
+    "loop",
+    "match",
+    "mod",
+    "move",
+    "mut",
+    "namespace",
+    "new",
+    "nil",
+    "null",
+    "package",
+    "pub",
+    "public",
+    "private",
+    "ref",
+    "return",
+    "self",
+    "Self",
+    "static",
+    "struct",
+    "super",
+    "switch",
+    "template",
+    "trait",
+    "true",
+    "type",
+    "typedef",
+    "typename",
+    "union",
+    "unsafe",
+    "use",
+    "using",
+    "var",
+    "void",
+    "where",
+    "while",
+    "yield",
 ];
 
 /// Schematic of source code: each run of same-kind words becomes one bar.
@@ -1194,11 +1100,7 @@ fn code_rows(text: &str) -> Vec<Row> {
         if rows.len() >= MAX_ROWS {
             break;
         }
-        let columns: usize = line
-            .chars()
-            .take_while(|c| c.is_whitespace())
-            .map(|c| if c == '\t' { 4 } else { 1 })
-            .sum();
+        let columns: usize = line.chars().take_while(|c| c.is_whitespace()).map(|c| if c == '\t' { 4 } else { 1 }).sum();
         let indent = (columns as f32 * CHAR_WIDTH).min(LINE_WIDTH / 2.);
         let body = line.trim();
         if body.is_empty() {
@@ -1235,9 +1137,7 @@ fn code_rows(text: &str) -> Vec<Row> {
 }
 
 fn is_preprocessor(line: &str) -> bool {
-    ["#include", "#define", "#if", "#endif", "#else", "#pragma", "#undef", "#elif"]
-        .iter()
-        .any(|directive| line.starts_with(directive))
+    ["#include", "#define", "#if", "#endif", "#else", "#pragma", "#undef", "#elif"].iter().any(|directive| line.starts_with(directive))
 }
 
 fn code_bars(body: &str, room: f32) -> Vec<(f32, Ink)> {
@@ -1318,9 +1218,7 @@ fn classify(word: &str) -> (Ink, bool) {
     if first.is_ascii_digit() {
         return (Ink::Number, false);
     }
-    let ident_len = core
-        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .unwrap_or(core.len());
+    let ident_len = core.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(core.len());
     let ident = &core[..ident_len];
     if KEYWORDS.contains(&ident) {
         return (Ink::Keyword, false);
@@ -1363,15 +1261,10 @@ fn markdown_rows(text: &str) -> Vec<Row> {
             let chars = body[level..].trim().chars().count();
             let height = if level == 1 { 11. } else { 8. };
             let width = (chars as f32 * if level == 1 { 6. } else { 4.5 }).clamp(24., LINE_WIDTH);
-            rows.push(Row {
-                height,
-                ..Row::bars(0., vec![(width, Ink::Title)])
-            });
+            rows.push(Row { height, ..Row::bars(0., vec![(width, Ink::Title)]) });
             continue;
         }
-        let task = ["- [x] ", "- [X] ", "* [x] ", "* [X] ", "- [ ] ", "* [ ] "]
-            .iter()
-            .find(|prefix| body.starts_with(**prefix));
+        let task = ["- [x] ", "- [X] ", "* [x] ", "* [X] ", "- [ ] ", "* [ ] "].iter().find(|prefix| body.starts_with(**prefix));
         if let Some(prefix) = task {
             let done = !prefix.contains("[ ]");
             let width = width_of(body[prefix.len()..].chars().count()).min(LINE_WIDTH - 15.);
@@ -1379,9 +1272,7 @@ fn markdown_rows(text: &str) -> Vec<Row> {
             continue;
         }
         let bullet = ["- ", "* ", "+ "].iter().any(|prefix| body.starts_with(prefix))
-            || body.split_once(". ").is_some_and(|(number, _)| {
-                !number.is_empty() && number.chars().all(|c| c.is_ascii_digit())
-            });
+            || body.split_once(". ").is_some_and(|(number, _)| !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()));
         if bullet {
             let content = body.split_once(' ').map_or(body, |(_, rest)| rest);
             let width = width_of(content.chars().count()).min(LINE_WIDTH - 12.);

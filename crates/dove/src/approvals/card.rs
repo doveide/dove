@@ -126,12 +126,18 @@ fn changes(request: &PermissionRequest, t: &Tokens) -> Option<Div> {
             box_ = box_.child(div().text_size(px(11.)).line_height(px(13.)).text_color(t.text_muted).child(format!("{folder}/")));
         }
         return Some(box_.children(request.files.iter().map(|file| {
-            let shown = folder.as_deref().and_then(|folder| file.strip_prefix(folder)).map(|rest| rest.trim_start_matches('/')).unwrap_or(file);
-            h_flex()
-                .w_full()
-                .gap(px(6.))
-                .child(Icon::new(IconName::FileText).size(px(13.)).text_color(t.text_muted))
-                .child(div().min_w_0().truncate().font_family(t.mono_font.clone()).text_size(px(11.5)).line_height(px(15.)).text_color(t.text_secondary).child(shown.to_owned()))
+            let shown =
+                folder.as_deref().and_then(|folder| file.strip_prefix(folder)).map(|rest| rest.trim_start_matches('/')).unwrap_or(file);
+            h_flex().w_full().gap(px(6.)).child(Icon::new(IconName::FileText).size(px(13.)).text_color(t.text_muted)).child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(t.mono_font.clone())
+                    .text_size(px(11.5))
+                    .line_height(px(15.))
+                    .text_color(t.text_secondary)
+                    .child(shown.to_owned()),
+            )
         })));
     }
     let push = request.push.as_ref()?;
@@ -142,11 +148,16 @@ fn changes(request: &PermissionRequest, t: &Tokens) -> Option<Div> {
             .px(px(8.))
             .when(!push.target.is_empty(), |this| {
                 this.child(
-                    h_flex()
-                        .w_full()
-                        .gap(px(6.))
-                        .child(Icon::new(IconName::GitBranch).size(px(14.)).text_color(t.text_secondary))
-                        .child(div().min_w_0().truncate().font_family(t.mono_font.clone()).text_size(px(11.5)).line_height(px(15.)).text_color(t.text).child(push.target.clone())),
+                    h_flex().w_full().gap(px(6.)).child(Icon::new(IconName::GitBranch).size(px(14.)).text_color(t.text_secondary)).child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(t.mono_font.clone())
+                            .text_size(px(11.5))
+                            .line_height(px(15.))
+                            .text_color(t.text)
+                            .child(push.target.clone()),
+                    ),
                 )
             })
             .children(push.stats.clone().map(|stats| div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(stats)))
@@ -228,9 +239,10 @@ fn words(label: &SharedString, keys: Option<&SharedString>, hints: Hints) -> Any
     let letter = keys.filter(|_| hints == Hints::Letters).and_then(|keys| access_letter(label, keys));
     match letter {
         Some(letter) => {
-            let underline = HighlightStyle { underline: Some(UnderlineStyle { thickness: px(1.), color: None, wavy: false }), ..Default::default() };
+            let underline =
+                HighlightStyle { underline: Some(UnderlineStyle { thickness: px(1.), color: None, wavy: false }), ..Default::default() };
             StyledText::new(label.clone()).with_highlights([(letter, underline)]).into_any_element()
-        },
+        }
         None => label.clone().into_any_element(),
     }
 }
@@ -239,7 +251,9 @@ fn words(label: &SharedString, keys: Option<&SharedString>, hints: Hints) -> Any
 /// as 174566 draws it, when the hints are chips.
 fn keyed(button: Stateful<Div>, keys: Option<SharedString>, hints: Hints, on_primary: Option<Hsla>, t: &Tokens) -> Stateful<Div> {
     match keys {
-        Some(keys) if hints == Hints::Chips => button.gap(px(6.)).pl(px(10.)).pr(px(8.)).aria_keyshortcuts(keys.clone()).child(key_chip(keys, on_primary, t)),
+        Some(keys) if hints == Hints::Chips => {
+            button.gap(px(6.)).pl(px(10.)).pr(px(8.)).aria_keyshortcuts(keys.clone()).child(key_chip(keys, on_primary, t))
+        }
         Some(keys) => button.aria_keyshortcuts(keys),
         None => button,
     }
@@ -328,7 +342,8 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, at: At, cx: &mu
         }
         keyed.contains(&this)
     };
-    let waited = waited(session, approval, cx).map(ago).map(|ago| if standalone || ago == "just now" { ago } else { format!("waiting {ago}") });
+    let waited =
+        waited(session, approval, cx).map(ago).map(|ago| if standalone || ago == "just now" { ago } else { format!("waiting {ago}") });
     let (role, name) = asker(session, approval, cx);
     let task = crate::tasks::title(session.read(cx));
     let ui = cx.default_global::<Ui>();
@@ -347,7 +362,16 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, at: At, cx: &mu
         .w_full()
         .gap(px(6.))
         .child(Icon::new(kind_icon).size(px(icon_size)).text_color(hue))
-        .child(div().min_w_0().truncate().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title(&request)))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(12.))
+                .line_height(px(15.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.text)
+                .child(title(&request)),
+        )
         .child(div().flex_1().min_w(px(6.)))
         .children(waited.map(|waited| div().flex_none().text_size(px(11.)).line_height(px(13.)).text_color(t.text_muted).child(waited)));
     // A delete lists its files and a push what it sends; one that came
@@ -412,7 +436,8 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, at: At, cx: &mu
             }
         }
     };
-    let (allow, deny, always) = (by_key(crate::tasks::Answer::Allow), by_key(crate::tasks::Answer::Deny), by_key(crate::tasks::Answer::AlwaysAllow));
+    let (allow, deny, always) =
+        (by_key(crate::tasks::Answer::Allow), by_key(crate::tasks::Answer::Deny), by_key(crate::tasks::Answer::AlwaysAllow));
     Some(
         v_flex()
             .id(SharedString::from(format!("request-{id}")))
@@ -439,7 +464,14 @@ struct Shown {
 
 /// Deny, the middle answer (Always allow and its menu, Install without
 /// scripts, See the changes) and the one that goes ahead.
-fn answers(session: &Entity<AgentSession>, approval: &Approval, request: &PermissionRequest, shown: Shown, t: &Tokens, cx: &mut App) -> AnyElement {
+fn answers(
+    session: &Entity<AgentSession>,
+    approval: &Approval,
+    request: &PermissionRequest,
+    shown: Shown,
+    t: &Tokens,
+    cx: &mut App,
+) -> AnyElement {
     use crate::actions::{AllowRequest, AlwaysAllowRequest, DenyRequest};
     let shortcut = |action: &dyn Action| (shown.hints != Hints::Off).then(|| crate::palette::keys_for(action, cx)).flatten();
     let (deny_keys, always_keys, allow_keys) = (shortcut(&DenyRequest), shortcut(&AlwaysAllowRequest), shortcut(&AllowRequest));
@@ -448,15 +480,17 @@ fn answers(session: &Entity<AgentSession>, approval: &Approval, request: &Permis
         let (session, approval) = (session.clone(), approval.clone());
         let label = SharedString::from("Deny");
         let words = words(&label, deny_keys.as_ref(), shown.hints);
-        keyed(outline_of(format!("deny-{id}").into(), label, words, false, t), deny_keys, shown.hints, None, t).on_click(move |event, window, cx| {
-            cx.stop_propagation();
-            // A double-click's second press lands on the request drawn
-            // after the first one's answer: it answers nothing.
-            if event.click_count() > 1 {
-                return;
-            }
-            super::ask_why(&session, &approval, shown.board, window, cx);
-        })
+        keyed(outline_of(format!("deny-{id}").into(), label, words, false, t), deny_keys, shown.hints, None, t).on_click(
+            move |event, window, cx| {
+                cx.stop_propagation();
+                // A double-click's second press lands on the request drawn
+                // after the first one's answer: it answers nothing.
+                if event.click_count() > 1 {
+                    return;
+                }
+                super::ask_why(&session, &approval, shown.board, window, cx);
+            },
+        )
     };
     let middle: Option<AnyElement> = match request.kind {
         RequestKind::Install => request.safer.clone().map(|safer| {
@@ -478,7 +512,7 @@ fn answers(session: &Entity<AgentSession>, approval: &Approval, request: &Permis
                     })
                     .into_any_element(),
             )
-        },
+        }
         _ => Some(always_button(session, approval, shown, always_keys, t).into_any_element()),
     };
     let go = match request.kind {
@@ -499,13 +533,15 @@ fn answers(session: &Entity<AgentSession>, approval: &Approval, request: &Permis
         let ink = if blue { gpui_kit::white() } else { t.on_primary };
         let label = SharedString::from(go);
         let words = words(&label, allow_keys.as_ref(), shown.hints);
-        keyed(primary_of(format!("allow-{id}").into(), label, words, blue, t), allow_keys, shown.hints, Some(ink), t).on_click(move |event, _, cx| {
-            cx.stop_propagation();
-            if event.click_count() > 1 {
-                return;
-            }
-            super::allow(&session, &approval, cx);
-        })
+        keyed(primary_of(format!("allow-{id}").into(), label, words, blue, t), allow_keys, shown.hints, Some(ink), t).on_click(
+            move |event, _, cx| {
+                cx.stop_propagation();
+                if event.click_count() > 1 {
+                    return;
+                }
+                super::allow(&session, &approval, cx);
+            },
+        )
     };
     if shown.hints == Hints::Off {
         // Deny on the left, the rest on the right; on a card too narrow
@@ -559,7 +595,13 @@ fn answers(session: &Entity<AgentSession>, approval: &Approval, request: &Permis
 }
 
 /// The field that says why, then Cancel and Say no.
-fn why_answers(session: &Entity<AgentSession>, approval: &Approval, input: &Entity<gpui_kit::component::input::TextareaState>, name: &str, t: &Tokens) -> AnyElement {
+fn why_answers(
+    session: &Entity<AgentSession>,
+    approval: &Approval,
+    input: &Entity<gpui_kit::component::input::TextareaState>,
+    name: &str,
+    t: &Tokens,
+) -> AnyElement {
     let id = format!("{}-{}", session.entity_id(), approval.id);
     let cancel = {
         let (session, approval) = (session.clone(), approval.clone());
@@ -586,7 +628,13 @@ fn why_answers(session: &Entity<AgentSession>, approval: &Approval, input: &Enti
                 .pt(px(8.))
                 .border_t_1()
                 .border_color(t.veil(0x12))
-                .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_secondary).child(format!("Tell {name} why (optional)")))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(14.))
+                        .text_color(t.text_secondary)
+                        .child(format!("Tell {name} why (optional)")),
+                )
                 .child(
                     div()
                         .w_full()
@@ -599,7 +647,12 @@ fn why_answers(session: &Entity<AgentSession>, approval: &Approval, input: &Enti
                         // The input's own 4px padding and 10px caret margin sit
                         // outside the text: reach past both, as the board's
                         // reason field does, so the text starts 9px in.
-                        .child(div().ml(px(-4.)).mr(px(-14.)).child(Textarea::new(input).appearance(false).xsmall().text_size(px(12.)).line_height(px(17.)))),
+                        .child(
+                            div()
+                                .ml(px(-4.))
+                                .mr(px(-14.))
+                                .child(Textarea::new(input).appearance(false).xsmall().text_size(px(12.)).line_height(px(17.))),
+                        ),
                 ),
         )
         .child(h_flex().w_full().gap(px(6.)).child(div().flex_1()).child(cancel).child(say_no))
@@ -607,44 +660,56 @@ fn why_answers(session: &Entity<AgentSession>, approval: &Approval, input: &Enti
 }
 
 /// Always allow: opens and closes its menu (drawn beside the card).
-fn always_button(session: &Entity<AgentSession>, approval: &Approval, shown: Shown, keys: Option<SharedString>, t: &Tokens) -> Stateful<Div> {
+fn always_button(
+    session: &Entity<AgentSession>,
+    approval: &Approval,
+    shown: Shown,
+    keys: Option<SharedString>,
+    t: &Tokens,
+) -> Stateful<Div> {
     let id = format!("{}-{}", session.entity_id(), approval.id);
     let this = (key(session, approval), shown.board);
     let label = SharedString::from("Always allow");
     let words = words(&label, keys.as_ref(), shown.hints);
-    keyed(outline_of(format!("always-{id}").into(), label, words, shown.menu_open, t), keys, shown.hints, None, t).on_click(move |_, _, cx| {
-        cx.stop_propagation();
-        let ui = cx.default_global::<Ui>();
-        // The press that lands here already closed it (a press outside the
-        // menu): that click closes, not reopens.
-        let just_closed = ui.closed.take().is_some_and(|(closed, at)| closed == this && at.elapsed() < std::time::Duration::from_millis(500));
-        ui.menu = if just_closed || ui.menu.as_ref() == Some(&this) { None } else { Some(this.clone()) };
-        cx.refresh_windows();
-    })
+    keyed(outline_of(format!("always-{id}").into(), label, words, shown.menu_open, t), keys, shown.hints, None, t).on_click(
+        move |_, _, cx| {
+            cx.stop_propagation();
+            let ui = cx.default_global::<Ui>();
+            // The press that lands here already closed it (a press outside the
+            // menu): that click closes, not reopens.
+            let just_closed =
+                ui.closed.take().is_some_and(|(closed, at)| closed == this && at.elapsed() < std::time::Duration::from_millis(500));
+            ui.menu = if just_closed || ui.menu.as_ref() == Some(&this) { None } else { Some(this.clone()) };
+            cx.refresh_windows();
+        },
+    )
 }
 
 fn always_menu(session: &Entity<AgentSession>, approval: &Approval, request: &PermissionRequest, t: &Tokens, cx: &mut App) -> AnyElement {
     let (scope, choices) = choices(session, approval, request, cx);
     let width = if request.kind == RequestKind::Internet { 300. } else { 320. };
     let item_hover = t.veil(0x17);
-    let item = |id: SharedString, icon: IconName, icon_size: f32, label: String, detail: Option<String>| {
-        let label = SharedString::from(label);
-        div()
-            .id(id)
-            .control(accesskit::Role::MenuItem, label.clone(), t)
-            .flex()
-            .items_center()
-            .gap(px(9.))
-            .w_full()
-            .h(px(26.))
-            .px(px(9.))
-            .rounded(px(6.))
-            .cursor_pointer()
-            .hover(move |this| this.bg(item_hover))
-            .child(Icon::new(icon).size(px(icon_size)).text_color(t.text_secondary))
-            .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).whitespace_nowrap().child(label))
-            .children(detail.map(|detail| div().min_w_0().truncate().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(detail)))
-    };
+    let item =
+        |id: SharedString, icon: IconName, icon_size: f32, label: String, detail: Option<String>| {
+            let label = SharedString::from(label);
+            div()
+                .id(id)
+                .control(accesskit::Role::MenuItem, label.clone(), t)
+                .flex()
+                .items_center()
+                .gap(px(9.))
+                .w_full()
+                .h(px(26.))
+                .px(px(9.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(move |this| this.bg(item_hover))
+                .child(Icon::new(icon).size(px(icon_size)).text_color(t.text_secondary))
+                .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).whitespace_nowrap().child(label))
+                .children(detail.map(|detail| {
+                    div().min_w_0().truncate().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(detail)
+                }))
+        };
     let separator = || div().w_full().py(px(4.)).px(px(6.)).child(div().w_full().h(px(1.)).bg(t.veil(0x14)));
     let mut rows: Vec<AnyElement> = Vec::new();
     let mut task_shown = false;
@@ -697,7 +762,14 @@ fn always_menu(session: &Entity<AgentSession>, approval: &Approval, request: &Pe
                 .pt(px(6.))
                 .pb(px(5.))
                 .px(px(9.))
-                .child(div().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Always allow, without asking"))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text)
+                        .child("Always allow, without asking"),
+                )
                 .children(scope.map(|scope| div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(scope))),
         )
         .children(rows)

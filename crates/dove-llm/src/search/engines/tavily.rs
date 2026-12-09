@@ -79,7 +79,10 @@ mod tests {
         assert_eq!(answer.sources[0].title, "Releases");
         assert_eq!(answer.sources[0].age.as_deref(), Some("2026-11-05"));
         assert_eq!(answer.sources[0].quotes, ["Version 1.99.1 (2026-11-05)"]);
-        assert_eq!((answer.sources[1].title.as_str(), answer.sources[1].url.as_str()), ("https://blog.rust-lang.org/", "https://blog.rust-lang.org/"));
+        assert_eq!(
+            (answer.sources[1].title.as_str(), answer.sources[1].url.as_str()),
+            ("https://blog.rust-lang.org/", "https://blog.rust-lang.org/")
+        );
     }
 
     #[test]

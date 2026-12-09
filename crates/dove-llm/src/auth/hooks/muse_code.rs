@@ -27,8 +27,7 @@ const API_VERSION: &str = "1.0.0";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Shown for a Muse Code login Meta no longer accepts.
-pub const REVOKED: &str =
-    "Meta no longer accepts your Muse Code sign-in (it was revoked or the subscription ended). Sign in again.";
+pub const REVOKED: &str = "Meta no longer accepts your Muse Code sign-in (it was revoked or the subscription ended). Sign in again.";
 
 /// What a Muse Code login stores as `access`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,8 +45,7 @@ impl std::fmt::Debug for MuseCredential {
 
 /// `parseMuseCodeCredential`.
 pub fn parse(access: &str) -> anyhow::Result<MuseCredential> {
-    let parsed: MuseCredential =
-        serde_json::from_str(access).ok().context("Muse Code credential is invalid; sign in again")?;
+    let parsed: MuseCredential = serde_json::from_str(access).ok().context("Muse Code credential is invalid; sign in again")?;
     if parsed.oauth_access_token.trim().is_empty() || parsed.api_key.trim().is_empty() {
         bail!("Muse Code credential is invalid; sign in again");
     }

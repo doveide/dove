@@ -37,12 +37,12 @@ pub(crate) fn check(flow: &Flow, catalog: &Catalog, creds: &dyn CredentialSource
                             }
                         }
                     }
-                },
+                }
                 NodeKind::McpTool { server, tool, .. } => uses.push((server, Some(tool))),
                 NodeKind::ReportToYou(report) => {
                     uses.extend(report.destinations.iter().filter(|d| d.enabled).map(|d| (d.server.as_str(), Some(d.tool.as_str()))))
-                },
-                _ => {},
+                }
+                _ => {}
             }
             let mut reported: BTreeSet<&str> = BTreeSet::new();
             for (server, tool) in uses {
@@ -58,24 +58,18 @@ pub(crate) fn check(flow: &Flow, catalog: &Catalog, creds: &dyn CredentialSource
                     continue;
                 };
                 match status {
-                    McpStatus::NeedsSignIn if reported.insert(server) => problems.push(problem(
-                        "C04",
-                        Severity::Warning,
-                        &at,
-                        format!("{} needs sign-in (Settings › MCP).", title(server)),
-                    )),
+                    McpStatus::NeedsSignIn if reported.insert(server) => {
+                        problems.push(problem("C04", Severity::Warning, &at, format!("{} needs sign-in (Settings › MCP).", title(server))))
+                    }
                     McpStatus::NeedsApproval if reported.insert(server) => problems.push(problem(
                         "C04",
                         Severity::Warning,
                         &at,
                         format!("{} waits for your approval to run (Settings › MCP).", title(server)),
                     )),
-                    McpStatus::Failed(error) if reported.insert(server) => problems.push(problem(
-                        "C04",
-                        Severity::Warning,
-                        &at,
-                        format!("{} isn't connected: {error}", title(server)),
-                    )),
+                    McpStatus::Failed(error) if reported.insert(server) => {
+                        problems.push(problem("C04", Severity::Warning, &at, format!("{} isn't connected: {error}", title(server))))
+                    }
                     McpStatus::Connected => {
                         if let Some(tool) = tool
                             && !tools.iter().any(|known| known.server == server && known.mcp_name == tool)
@@ -87,8 +81,8 @@ pub(crate) fn check(flow: &Flow, catalog: &Catalog, creds: &dyn CredentialSource
                                 format!("{} no longer has a tool ‘{tool}’.", title(server)),
                             ));
                         }
-                    },
-                    _ => {},
+                    }
+                    _ => {}
                 }
             }
         }
@@ -118,13 +112,13 @@ impl ModelAvailability for Models<'_> {
                         None => ModelStatus::Unknown,
                         Some(model) if !self.creds.has_credential(&model.provider) => {
                             ModelStatus::SignedOut { model: model.id.to_string(), provider: title(&model.provider) }
-                        },
+                        }
                         Some(model) => {
                             let max_effort = model.thinking.as_ref().and_then(|spec| spec.efforts.iter().copied().max()).and_then(effort);
                             ModelStatus::Ready { model: model.id.to_string(), max_effort }
-                        },
+                        }
                     }
-                },
+                }
             };
             if matches!(status, ModelStatus::Ready { .. } | ModelStatus::Parent) {
                 return status;
@@ -159,8 +153,8 @@ fn title(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use dove_llm::{Api, AuthKind, Compat, ErrorClass, Model, Pricing, ResolvedAuth, ThinkingMode, ThinkingSpec};
     use super::*;
+    use dove_llm::{Api, AuthKind, Compat, ErrorClass, Model, Pricing, ResolvedAuth, ThinkingMode, ThinkingSpec};
 
     struct Creds;
 
@@ -207,7 +201,10 @@ mod tests {
         ]);
         let problems = check(&flow, &catalog, &Creds, None);
         let messages: Vec<(&str, &str)> = problems.iter().map(|problem| (problem.code, problem.message.as_str())).collect();
-        assert!(messages.contains(&("C02", "gpt-6-astra needs an Openai sign-in. Sign in under Settings › Providers, or pick another model.")), "{messages:#?}");
+        assert!(
+            messages.contains(&("C02", "gpt-6-astra needs an Openai sign-in. Sign in under Settings › Providers, or pick another model.")),
+            "{messages:#?}"
+        );
         assert!(messages.contains(&("C01", "‘deepseek-v4.1-flash’ isn't in the model list.")), "{messages:#?}");
         assert!(messages.contains(&("C06", "claude-opus-5-5 thinks at most ‘high’; xhigh runs as high.")), "{messages:#?}");
         assert!(messages.contains(&("C03", "Ida (MCP) isn't set up for this project. Add it under Settings › MCP.")), "{messages:#?}");

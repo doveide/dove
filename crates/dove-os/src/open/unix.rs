@@ -99,7 +99,7 @@ fn new_dir(parent: &Path) -> io::Result<PathBuf> {
     loop {
         let dir = parent.join(format!("dove-terminal-{}-{}", std::process::id(), unique()));
         match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {},
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             created => return created.map(|()| dir),
         }
     }

@@ -18,19 +18,20 @@ pub struct Page {
 
 /// Never shown.
 const DROPPED: [&str; 17] = [
-    "script", "style", "noscript", "template", "svg", "canvas", "iframe", "object", "embed", "nav", "footer", "button",
-    "select", "input", "textarea", "dialog", "head",
+    "script", "style", "noscript", "template", "svg", "canvas", "iframe", "object", "embed", "nav", "footer", "button", "select", "input",
+    "textarea", "dialog", "head",
 ];
 /// ARIA roles of page chrome.
 const CHROME_ROLES: [&str; 7] = ["navigation", "banner", "contentinfo", "search", "menu", "menubar", "toolbar"];
 /// Class or id names of page chrome and of text meant for screen readers.
-const CHROME_NAMES: [&str; 11] = [
-    "navbar", "nav", "menu", "breadcrumb", "breadcrumbs", "toc", "skip-link", "sr-only", "visually-hidden", "screen-reader-text", "share",
-];
+const CHROME_NAMES: [&str; 11] =
+    ["navbar", "nav", "menu", "breadcrumb", "breadcrumbs", "toc", "skip-link", "sr-only", "visually-hidden", "screen-reader-text", "share"];
 
 pub fn to_markdown(html: &str, url: &Url) -> Page {
     let dom = parse_document(RcDom::default(), Default::default()).one(html);
-    let title = find(&dom.document, &|node| tag(node) == Some("title")).map(|node| collapse(&text_content(&node))).filter(|title| !title.is_empty());
+    let title = find(&dom.document, &|node| tag(node) == Some("title"))
+        .map(|node| collapse(&text_content(&node)))
+        .filter(|title| !title.is_empty());
     let base = find(&dom.document, &|node| tag(node) == Some("base"))
         .and_then(|node| attr(&node, "href"))
         .and_then(|href| url.join(&href).ok())
@@ -113,9 +114,43 @@ fn text_content(node: &Handle) -> String {
 
 /// Elements that start a line of their own in [`lines`].
 const BLOCKS: [&str; 37] = [
-    "address", "article", "aside", "blockquote", "body", "br", "dd", "details", "dialog", "div", "dl", "dt", "fieldset",
-    "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "html", "li", "main", "nav",
-    "ol", "p", "pre", "section", "summary", "table", "tr", "ul",
+    "address",
+    "article",
+    "aside",
+    "blockquote",
+    "body",
+    "br",
+    "dd",
+    "details",
+    "dialog",
+    "div",
+    "dl",
+    "dt",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "hr",
+    "html",
+    "li",
+    "main",
+    "nav",
+    "ol",
+    "p",
+    "pre",
+    "section",
+    "summary",
+    "table",
+    "tr",
+    "ul",
 ];
 
 /// The text below `node` as a reader sees it, line by line: every block (a
@@ -301,9 +336,9 @@ impl<'a> Writer<'a> {
                 "aria-hidden" => value == "true",
                 "role" => CHROME_ROLES.contains(&value.as_str()) || (self.loose && value == "complementary"),
                 "style" => value.replace(' ', "").contains("display:none"),
-                "class" | "id" => value.split_whitespace().any(|name| {
-                    CHROME_NAMES.contains(&name) || name.contains("sidebar") || name.contains("cookie")
-                }),
+                "class" | "id" => {
+                    value.split_whitespace().any(|name| CHROME_NAMES.contains(&name) || name.contains("sidebar") || name.contains("cookie"))
+                }
                 _ => false,
             }
         })
@@ -359,7 +394,11 @@ impl<'a> Writer<'a> {
                 }
             }
             "ul" | "ol" | "menu" => {
-                if self.lists.is_empty() { self.blank() } else { self.ensure_line() }
+                if self.lists.is_empty() {
+                    self.blank()
+                } else {
+                    self.ensure_line()
+                }
                 let start = attr(node, "start").and_then(|start| start.trim().parse().ok()).unwrap_or(1);
                 self.lists.push((name == "ol").then_some(start));
                 self.children(node);
@@ -398,9 +437,8 @@ impl<'a> Writer<'a> {
                 self.prefix.pop();
                 self.ensure_line();
             }
-            "div" | "section" | "article" | "main" | "header" | "aside" | "figure" | "figcaption" | "details" | "summary"
-            | "address" | "dl" | "dt" | "form" | "fieldset" | "legend" | "center" | "tr" | "td" | "th" | "caption"
-            | "tbody" | "thead" | "tfoot" => {
+            "div" | "section" | "article" | "main" | "header" | "aside" | "figure" | "figcaption" | "details" | "summary" | "address"
+            | "dl" | "dt" | "form" | "fieldset" | "legend" | "center" | "tr" | "td" | "th" | "caption" | "tbody" | "thead" | "tfoot" => {
                 self.ensure_line();
                 self.children(node);
                 self.ensure_line();

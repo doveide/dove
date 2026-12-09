@@ -40,7 +40,11 @@ pub fn trash(path: &Path, otherwise: Otherwise) -> Result<()> {
     match imp::trash(&path, otherwise) {
         Err(err) if otherwise == Otherwise::Delete && path.symlink_metadata().is_ok() => {
             log::debug!("{} can't take {}, deleting it: {err}", NAME, path.display());
-            if path.is_dir() { std::fs::remove_dir_all(&path)? } else { std::fs::remove_file(&path)? }
+            if path.is_dir() {
+                std::fs::remove_dir_all(&path)?
+            } else {
+                std::fs::remove_file(&path)?
+            }
             Ok(())
         }
         result => result,

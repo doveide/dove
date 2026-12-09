@@ -49,7 +49,15 @@ pub struct Item {
     pub keywords: &'static str,
 }
 
-const fn item(id: &'static str, label: &'static str, hint: &'static str, section: &'static str, icon: IconName, color: NodeColor, keywords: &'static str) -> Item {
+const fn item(
+    id: &'static str,
+    label: &'static str,
+    hint: &'static str,
+    section: &'static str,
+    icon: IconName,
+    color: NodeColor,
+    keywords: &'static str,
+) -> Item {
     Item { id, label, hint, section, icon, color, keywords }
 }
 
@@ -108,7 +116,8 @@ pub fn compatible_port(kind: &NodeKind, swarms: &BTreeMap<SwarmId, Swarm>, from:
 /// Nodes, needing a definition beside it), and for a data pin no Command,
 /// Run tests or Build (they're added from Nodes and wired after).
 fn offered(item: &Item, from: &Port, swarms: &BTreeMap<SwarmId, Swarm>) -> bool {
-    !(from.ty == PortType::Data && item.section == "DO") && new_kind(item.id).is_some_and(|kind| compatible_port(&kind, swarms, from).is_some())
+    !(from.ty == PortType::Data && item.section == "DO")
+        && new_kind(item.id).is_some_and(|kind| compatible_port(&kind, swarms, from).is_some())
 }
 
 /// What a new node of `id` does with a pin of type `ty` ("gets it as input").
@@ -260,7 +269,9 @@ impl Render for Palette {
                     .child(item_tile(item, 20., &t))
                     .child(div().text_size(px(12.5)).text_color(t.text).child(label))
                     .when(!item.hint.is_empty(), |row| row.child(div().text_size(px(11.)).text_color(t.text_faint).child(item.hint)))
-                    .when_some(kind, |row, kind| row.on_drag(PaletteDrag { kind, item: id, label: label.into() }, |drag, _, _, cx| cx.new(|_| drag.clone())))
+                    .when_some(kind, |row, kind| {
+                        row.on_drag(PaletteDrag { kind, item: id, label: label.into() }, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                    })
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(PaletteEvent::Add(id))))
                     .relative()
                     .child({
@@ -271,7 +282,11 @@ impl Render for Palette {
             // Teams saved for reuse, under Team.
             if id == "team" {
                 let query = self.search.read(cx).value().trim().to_lowercase();
-                for (n, team) in super::teams::list().into_iter().enumerate().filter(|(_, team)| query.is_empty() || team.name.to_lowercase().contains(&query)) {
+                for (n, team) in super::teams::list()
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, team)| query.is_empty() || team.name.to_lowercase().contains(&query))
+                {
                     let name = team.name.clone();
                     let kind = NodeKind::Swarm { swarm: SwarmId::new(format!("saved:{name}")) };
                     let hover = t.hover_bg;
@@ -288,7 +303,9 @@ impl Render for Palette {
                             .hover(move |style| style.bg(hover))
                             .child(div().text_size(px(12.5)).text_color(t.text).child(name.clone()))
                             .child(div().text_size(px(11.)).text_color(t.text_faint).child("saved team"))
-                            .on_drag(PaletteDrag { kind, item: "team", label: name.clone().into() }, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                            .on_drag(PaletteDrag { kind, item: "team", label: name.clone().into() }, |drag, _, _, cx| {
+                                cx.new(|_| drag.clone())
+                            })
                             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(PaletteEvent::AddTeam(name.clone())))),
                     );
                 }
@@ -434,7 +451,8 @@ impl NodeSearch {
             Some((port, label)) => (Some(port), label),
             None => (None, String::new()),
         };
-        let mut this = NodeSearch { search, from, from_label, connect, existing, rows: Vec::new(), selected: 0, at, _subscription: subscription };
+        let mut this =
+            NodeSearch { search, from, from_label, connect, existing, rows: Vec::new(), selected: 0, at, _subscription: subscription };
         this.rows = this.build_rows("", &BTreeMap::new());
         this
     }
@@ -471,7 +489,14 @@ impl NodeSearch {
                     (item.hint, heading)
                 }
             };
-            rows.push(Row { pick: Pick::New(item.id), label: label.into(), hint: hint.into(), tile: Some((item.icon, item.color)), kbd: None, section: row_section });
+            rows.push(Row {
+                pick: Pick::New(item.id),
+                label: label.into(),
+                hint: hint.into(),
+                tile: Some((item.icon, item.color)),
+                kbd: None,
+                section: row_section,
+            });
         }
         if self.from.is_some() {
             let query = query.trim().to_lowercase();
@@ -515,8 +540,22 @@ impl NodeSearch {
                 row.section = None;
             }
         } else {
-            rows.push(Row { pick: Pick::Comment, label: "Add a comment".into(), hint: "".into(), tile: Some((IconName::FileText, NodeColor::Grey)), kbd: Some("c"), section: Some("".into()) });
-            rows.push(Row { pick: Pick::Paste, label: "Paste".into(), hint: "".into(), tile: Some((IconName::Copy, NodeColor::Grey)), kbd: Some(crate::actions::secondary!("v")), section: None });
+            rows.push(Row {
+                pick: Pick::Comment,
+                label: "Add a comment".into(),
+                hint: "".into(),
+                tile: Some((IconName::FileText, NodeColor::Grey)),
+                kbd: Some("c"),
+                section: Some("".into()),
+            });
+            rows.push(Row {
+                pick: Pick::Paste,
+                label: "Paste".into(),
+                hint: "".into(),
+                tile: Some((IconName::Copy, NodeColor::Grey)),
+                kbd: Some(crate::actions::secondary!("v")),
+                section: None,
+            });
         }
         rows
     }
@@ -589,7 +628,13 @@ impl Render for NodeSearch {
                     .child(div().text_size(px(12.5)).text_color(t.text).child(row.label.clone()))
                     .child(div().flex_1())
                     .child(div().text_size(px(11.5)).text_color(t.text_muted).child(row.hint.clone()))
-                    .children(row.kbd.map(|keys| div().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child(crate::actions::keys_name(keys))))
+                    .children(row.kbd.map(|keys| {
+                        div()
+                            .font_family(t.mono_font.clone())
+                            .text_size(px(11.))
+                            .text_color(t.text_muted)
+                            .child(crate::actions::keys_name(keys))
+                    }))
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(SearchEvent::Picked(pick.clone()))))
                     .into_any_element(),
             );
@@ -640,7 +685,14 @@ impl Render for NodeSearch {
                             .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_faint))
                             .child(div().flex_1().child(Input::new(&self.search).appearance(false).px_0().py_0().text_size(px(12.5)))),
                     )
-                    .child(div().id("flow-node-search-list").pt(px(1.)).overflow_y_scroll().max_h(px(max_rows as f32 * (POP_ROW_H + 1.) + 40.)).child(list))
+                    .child(
+                        div()
+                            .id("flow-node-search-list")
+                            .pt(px(1.))
+                            .overflow_y_scroll()
+                            .max_h(px(max_rows as f32 * (POP_ROW_H + 1.) + 40.))
+                            .child(list),
+                    )
                     .children((!self.rows.is_empty() && self.from.is_none()).then_some(pinned)),
             ),
         )
@@ -670,7 +722,8 @@ mod tests {
         // A trigger's request hands work: agents take it, a Check doesn't.
         assert!(compatible_port(&new_kind("agent").unwrap(), &BTreeMap::new(), &text).is_some());
         assert!(compatible_port(&check, &BTreeMap::new(), &text).is_none());
-        let result = ports::ports(&new_kind("agent").unwrap(), &BTreeMap::new()).into_iter().find(|port| port.id.as_str() == "result").unwrap();
+        let result =
+            ports::ports(&new_kind("agent").unwrap(), &BTreeMap::new()).into_iter().find(|port| port.id.as_str() == "result").unwrap();
         assert!(compatible_port(&check, &BTreeMap::new(), &result).is_some_and(|port| port.id.as_str() == "value"));
         assert_eq!(takes_words("check", Some(PinType::Text)), "ask yes or no about it");
     }
@@ -679,7 +732,9 @@ mod tests {
     fn a_text_pin_dragged_onto_nothing_offers_the_designs_list() {
         let agent = new_kind("agent").unwrap();
         let pin = |id: &str| ports::ports(&agent, &BTreeMap::new()).into_iter().find(|port| port.id.as_str() == id).unwrap();
-        let offers = |from: &Port| -> Vec<&'static str> { ITEMS.iter().filter(|item| offered(item, from, &BTreeMap::new())).map(|item| item.id).collect() };
+        let offers = |from: &Port| -> Vec<&'static str> {
+            ITEMS.iter().filter(|item| offered(item, from, &BTreeMap::new())).map(|item| item.id).collect()
+        };
         let text = offers(&pin("result"));
         for id in ["agent", "check", "askMe", "report"] {
             assert!(text.contains(&id), "{id} in {text:?}");

@@ -90,11 +90,7 @@ fn load(root: &Path, dirty: &[String], files: &[String]) -> Board {
     let todos: Vec<TodoEntry> = todo_text.as_deref().map(todo::parse).unwrap_or_default();
     let workflow = Workflow::load(root);
     let ci = model::pr_workflows(root);
-    let me = Me {
-        login: gh.login().map(str::to_string),
-        name: local.user_name.clone(),
-        email: local.user_email.clone(),
-    };
+    let me = Me { login: gh.login().map(str::to_string), name: local.user_name.clone(), email: local.user_email.clone() };
     let cards = model::build_cards(&Sources {
         local: Some(&local),
         prs: &prs,
@@ -155,9 +151,14 @@ pub fn check_name(system: &System, job: Job) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
     /// Create `name` from `base` and check it out.
-    StartBranch { name: String, base: String },
+    StartBranch {
+        name: String,
+        base: String,
+    },
     /// Create `name` at HEAD, taking the uncommitted changes along.
-    BranchHere { name: String },
+    BranchHere {
+        name: String,
+    },
     /// Push `branch` to `remote` and open a pull request into `base`.
     OpenPr {
         branch: String,
@@ -168,9 +169,14 @@ pub enum Step {
         draft: bool,
     },
     /// Mark draft PR `number` ready for review.
-    Ready { number: u64 },
+    Ready {
+        number: u64,
+    },
     /// Ask `reviewers` (comma-separated logins) to review PR `number`.
-    RequestReview { number: u64, reviewers: String },
+    RequestReview {
+        number: u64,
+        reviewers: String,
+    },
     /// Merge PR `number`, then close what it finishes.
     MergePr {
         number: u64,
@@ -185,8 +191,13 @@ pub enum Step {
         message: String,
         todo_line: Option<usize>,
     },
-    DeleteBranch { branch: String, force: bool },
-    SwitchBranch { branch: String },
+    DeleteBranch {
+        branch: String,
+        force: bool,
+    },
+    SwitchBranch {
+        branch: String,
+    },
     /// Close or reopen the issue / check or uncheck the `TODO.md` item.
     SetDone {
         issue: Option<u64>,
@@ -237,9 +248,7 @@ pub fn plan(card: &Card, to: Column, board: &Board) -> Result<Plan, String> {
             })
         }
         (Column::Backlog, Column::Review) => Err("Start a branch first: move it to In progress".into()),
-        (Column::Backlog, Column::Merged) | (Column::Merged, Column::Backlog)
-            if card.branch_name.is_none() && card.pr.is_none() =>
-        {
+        (Column::Backlog, Column::Merged) | (Column::Merged, Column::Backlog) if card.branch_name.is_none() && card.pr.is_none() => {
             let done = to == Column::Merged;
             let issue = card.issue_number();
             let detail = match (issue, done) {
@@ -249,11 +258,7 @@ pub fn plan(card: &Card, to: Column, board: &Board) -> Result<Plan, String> {
                 (None, false) => format!("Unchecks {} in TODO.md", card.id),
             };
             Ok(Plan {
-                step: Step::SetDone {
-                    issue,
-                    todo_line: todo_line(card),
-                    done,
-                },
+                step: Step::SetDone { issue, todo_line: todo_line(card), done },
                 title: if done { "Mark as done".into() } else { title },
                 detail,
                 confirm: issue.is_some(),
@@ -275,10 +280,7 @@ pub fn plan(card: &Card, to: Column, board: &Board) -> Result<Plan, String> {
                 } else {
                     format!("Deletes the empty branch {}", branch.name)
                 },
-                step: Step::DeleteBranch {
-                    branch: branch.name.clone(),
-                    force: branch.ahead > 0,
-                },
+                step: Step::DeleteBranch { branch: branch.name.clone(), force: branch.ahead > 0 },
                 title,
                 confirm: true,
             }),
@@ -323,14 +325,7 @@ pub fn plan(card: &Card, to: Column, board: &Board) -> Result<Plan, String> {
                 _ => card.title.clone(),
             };
             Ok(Plan {
-                step: Step::OpenPr {
-                    branch: branch.name.clone(),
-                    base,
-                    remote,
-                    title,
-                    body,
-                    draft,
-                },
+                step: Step::OpenPr { branch: branch.name.clone(), base, remote, title, body, draft },
                 title: "Move to Review".into(),
                 detail,
                 confirm: true,
@@ -389,18 +384,10 @@ pub fn plan(card: &Card, to: Column, board: &Board) -> Result<Plan, String> {
             }
             let failing = model::failing(&pr.checks);
             if failing > 0 {
-                detail.push_str(&format!(
-                    " ({failing} {} failing)",
-                    if failing == 1 { "check" } else { "checks" }
-                ));
+                detail.push_str(&format!(" ({failing} {} failing)", if failing == 1 { "check" } else { "checks" }));
             }
             Ok(Plan {
-                step: Step::MergePr {
-                    number: pr.number,
-                    method,
-                    issue,
-                    todo_line: if close { todo_line(card) } else { None },
-                },
+                step: Step::MergePr { number: pr.number, method, issue, todo_line: if close { todo_line(card) } else { None } },
                 // The card's button says Merge, and so does its question.
                 title: format!("Merge #{}", pr.number),
                 detail,
@@ -566,10 +553,7 @@ impl FlowStore {
         let project = self.project.read(cx);
         let signature = signature(project);
         let root = project.git_root().map(Path::to_path_buf);
-        let dirty: Vec<String> = project
-            .git()
-            .map(|git| git.files.iter().map(|file| file.path.clone()).collect())
-            .unwrap_or_default();
+        let dirty: Vec<String> = project.git().map(|git| git.files.iter().map(|file| file.path.clone()).collect()).unwrap_or_default();
         let files = project.files().clone();
         self.signature = signature;
         let Some(root) = root else {
@@ -586,9 +570,7 @@ impl FlowStore {
         }
         self.loading = true;
         cx.notify();
-        let work = cx
-            .background_executor()
-            .spawn(async move { load(&root, &dirty, &files) });
+        let work = cx.background_executor().spawn(async move { load(&root, &dirty, &files) });
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let board = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -617,11 +599,7 @@ impl FlowStore {
     }
 
     fn current_branch(&self, cx: &App) -> Option<String> {
-        self.project
-            .read(cx)
-            .git()
-            .filter(|git| !git.branch.detached)
-            .map(|git| git.branch.name.clone())
+        self.project.read(cx).git().filter(|git| !git.branch.detached).map(|git| git.branch.name.clone())
     }
 
     fn check_name_for(&self, job: Job) -> Option<String> {
@@ -640,12 +618,7 @@ impl FlowStore {
     /// A build, check or test started: show it pending on the branch.
     fn build_changed(&mut self, cx: &mut Context<Self>) {
         let builds = build::builds(cx);
-        let Some((id, job)) = builds
-            .read(cx)
-            .run()
-            .filter(|_| builds.read(cx).is_running())
-            .map(|run| (run.id, run.job))
-        else {
+        let Some((id, job)) = builds.read(cx).run().filter(|_| builds.read(cx).is_running()).map(|run| (run.id, run.job)) else {
             return;
         };
         if self.tracked_run.as_ref().is_some_and(|(tracked, ..)| *tracked == id) {
@@ -655,32 +628,19 @@ impl FlowStore {
             return;
         };
         self.tracked_run = Some((id, branch.clone(), name.clone()));
-        self.upsert_check(
-            branch,
-            Check {
-                name,
-                state: CheckState::Pending,
-                detail: Some("running".into()),
-                url: None,
-            },
-        );
+        self.upsert_check(branch, Check { name, state: CheckState::Pending, detail: Some("running".into()), url: None });
         cx.notify();
     }
 
     /// A run ended: record how it went on the branch it ran on.
     fn build_finished(&mut self, event: build::BuildsEvent, cx: &mut Context<Self>) {
-        let build::BuildsEvent::Finished {
-            run,
-            success,
-            diagnostics,
-        } = event;
+        let build::BuildsEvent::Finished { run, success, diagnostics } = event;
         let tracked = self.tracked_run.take().filter(|(id, ..)| *id == run);
         let (branch, name) = match tracked {
             Some((_, branch, name)) => (branch, name),
             None => {
                 let job = build::builds(cx).read(cx).run().filter(|r| r.id == run).map(|r| r.job);
-                let (Some(branch), Some(name)) = (self.current_branch(cx), job.and_then(|job| self.check_name_for(job)))
-                else {
+                let (Some(branch), Some(name)) = (self.current_branch(cx), job.and_then(|job| self.check_name_for(job))) else {
                     return;
                 };
                 (branch, name)
@@ -709,15 +669,7 @@ impl FlowStore {
                 })
                 .or(Some("failed".into()))
         };
-        self.upsert_check(
-            branch,
-            Check {
-                name,
-                state: if success { CheckState::Pass } else { CheckState::Fail },
-                detail,
-                url: None,
-            },
-        );
+        self.upsert_check(branch, Check { name, state: if success { CheckState::Pass } else { CheckState::Fail }, detail, url: None });
         cx.notify();
     }
 
@@ -765,11 +717,8 @@ impl FlowStore {
             .iter()
             .filter(|session| {
                 let cwd = session.read(cx).cwd();
-                let in_tree = board
-                    .local
-                    .branches
-                    .iter()
-                    .find(|candidate| candidate.worktree.as_deref().is_some_and(|tree| cwd.starts_with(tree)));
+                let in_tree =
+                    board.local.branches.iter().find(|candidate| candidate.worktree.as_deref().is_some_and(|tree| cwd.starts_with(tree)));
                 match in_tree {
                     Some(tree) => tree.name == branch,
                     None => cwd.starts_with(&board.root) && current == Some(branch),
@@ -820,12 +769,7 @@ impl FlowStore {
         let Some(root) = self.root.clone() else {
             return;
         };
-        self.busy.insert(
-            key.clone(),
-            Busy {
-                label: plan.title.clone().into(),
-            },
-        );
+        self.busy.insert(key.clone(), Busy { label: plan.title.clone().into() });
         cx.notify();
         let step = plan.step.clone();
         let work = cx.background_executor().spawn(async move { execute(&root, &step) });
@@ -858,21 +802,12 @@ impl FlowStore {
         };
         let done = !subtask.done;
         let step = match (subtask.line, &card.origin, &card.pr) {
-            (Some(line), ..) => Step::SetDone {
-                issue: None,
-                todo_line: Some(line),
-                done,
-            },
+            (Some(line), ..) => Step::SetDone { issue: None, todo_line: Some(line), done },
             _ => return self.toggle_remote_task(card, index, done, window, cx),
         };
         self.run(
             card.key.clone(),
-            Plan {
-                step,
-                title: if done { "Check off".into() } else { "Uncheck".into() },
-                detail: subtask.text.clone(),
-                confirm: false,
-            },
+            Plan { step, title: if done { "Check off".into() } else { "Uncheck".into() }, detail: subtask.text.clone(), confirm: false },
             window,
             cx,
         );
@@ -938,12 +873,7 @@ impl FlowStore {
     /// Run a step that isn't a column move (a new branch, mark ready,
     /// request review, switch).
     pub fn run_step(&mut self, key: &str, title: &str, step: Step, confirm: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let plan = Plan {
-            step,
-            title: title.to_string(),
-            detail: confirm.clone().unwrap_or_default(),
-            confirm: confirm.is_some(),
-        };
+        let plan = Plan { step, title: title.to_string(), detail: confirm.clone().unwrap_or_default(), confirm: confirm.is_some() };
         if plan.confirm {
             let key = key.to_string();
             let answer = Confirm::new(format!("{}?", plan.title))
@@ -974,14 +904,7 @@ fn execute(root: &Path, step: &Step) -> anyhow::Result<String> {
             git::branch_here(root, name)?;
             Ok(format!("Your changes are on the new branch {name}"))
         }
-        Step::OpenPr {
-            branch,
-            base,
-            remote,
-            title,
-            body,
-            draft,
-        } => {
+        Step::OpenPr { branch, base, remote, title, body, draft } => {
             git::push(root, remote, branch)?;
             let url = gh::create_pr(root, branch, base, title, body, *draft, &[])?;
             Ok(format!("Opened {url}"))
@@ -994,12 +917,7 @@ fn execute(root: &Path, step: &Step) -> anyhow::Result<String> {
             gh::request_review(root, *number, reviewers)?;
             Ok(format!("Asked {reviewers} to review #{number}"))
         }
-        Step::MergePr {
-            number,
-            method,
-            issue,
-            todo_line,
-        } => {
+        Step::MergePr { number, method, issue, todo_line } => {
             gh::merge_pr(root, *number, method)?;
             if let Some(issue) = issue {
                 // Usually closed by the merge already ("Closes #n").
@@ -1010,12 +928,7 @@ fn execute(root: &Path, step: &Step) -> anyhow::Result<String> {
             }
             Ok(format!("Merged #{number}"))
         }
-        Step::MergeLocal {
-            branch,
-            base,
-            message,
-            todo_line,
-        } => {
+        Step::MergeLocal { branch, base, message, todo_line } => {
             git::squash_merge(root, base, branch, message)?;
             if let Some(line) = todo_line {
                 set_todo(root, *line, true)?;
@@ -1061,11 +974,11 @@ fn set_todo(root: &Path, line: usize, done: bool) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     // gpui_kit's glob exports a `test` macro; this keeps the built-in one.
-    use core::prelude::v1::test;
     use crate::panes::flow::{
         gh::{Pr, Repo, ReviewDecision},
         git::LocalBranch,
     };
+    use core::prelude::v1::test;
 
     fn board(github: bool, cards: Vec<Card>) -> Board {
         Board {
@@ -1079,11 +992,7 @@ mod tests {
             gh: if github {
                 GhStatus::Ready {
                     login: "wren".into(),
-                    repo: Some(Repo {
-                        name_with_owner: "o/r".into(),
-                        url: String::new(),
-                        default_branch: Some("main".into()),
-                    }),
+                    repo: Some(Repo { name_with_owner: "o/r".into(), url: String::new(), default_branch: Some("main".into()) }),
                 }
             } else {
                 GhStatus::SignedOut
@@ -1152,13 +1061,7 @@ mod tests {
 
         let backlog = card(Origin::Issue(142), Column::Backlog);
         let start = plan(&backlog, Column::InProgress, &gh).unwrap();
-        assert_eq!(
-            start.step,
-            Step::StartBranch {
-                name: "feat/142-batch-queue-submits".into(),
-                base: "main".into()
-            }
-        );
+        assert_eq!(start.step, Step::StartBranch { name: "feat/142-batch-queue-submits".into(), base: "main".into() });
         assert!(!start.confirm);
         assert!(plan(&backlog, Column::Review, &gh).is_err());
         let close = plan(&backlog, Column::Merged, &gh).unwrap();
@@ -1174,10 +1077,7 @@ mod tests {
         let review = plan(&working, Column::Review, &gh).unwrap();
         assert_eq!(review.detail, "Pushes feat/142-batch and opens a draft PR into main that runs ci.yml");
         assert!(matches!(&review.step, Step::OpenPr { body, draft: true, .. } if body == "Closes #142"));
-        assert_eq!(
-            plan(&working, Column::Review, &local).unwrap_err(),
-            "Connect GitHub to open pull requests"
-        );
+        assert_eq!(plan(&working, Column::Review, &local).unwrap_err(), "Connect GitHub to open pull requests");
         assert!(plan(&with_branch(card(Origin::Branch, Column::InProgress), 0), Column::Review, &gh).is_err());
         // Locally, In progress merges straight away; with GitHub it goes through a PR.
         assert!(plan(&working, Column::Merged, &gh).is_err());
@@ -1200,20 +1100,12 @@ mod tests {
             merged_at: None,
             url: String::new(),
             review: ReviewDecision::Approved,
-            checks: vec![Check {
-                name: "build".into(),
-                state: CheckState::Fail,
-                detail: None,
-                url: None,
-            }],
+            checks: vec![Check { name: "build".into(), state: CheckState::Fail, detail: None, url: None }],
             closes: vec![142],
             body: String::new(),
             milestone: None,
         });
-        assert_eq!(
-            plan(&in_review, Column::Merged, &gh).unwrap_err(),
-            "PR #88 is a draft: mark it ready first"
-        );
+        assert_eq!(plan(&in_review, Column::Merged, &gh).unwrap_err(), "PR #88 is a draft: mark it ready first");
         in_review.pr.as_mut().unwrap().draft = false;
         let merge = plan(&in_review, Column::Merged, &gh).unwrap();
         assert_eq!(merge.detail, "Squash-merges #88 into main and closes issue #142 (1 check failing)");
@@ -1230,9 +1122,6 @@ mod tests {
         assert_eq!(check_name(&System::CMake { build_dir: None }, Job::Build), "cmake build");
         assert_eq!(check_name(&System::CMake { build_dir: None }, Job::Test), "ctest");
         assert_eq!(check_name(&System::Go, Job::Check), "go vet");
-        assert_eq!(
-            check_name(&System::Node { manager: "pnpm", scripts: vec![] }, Job::Check),
-            "pnpm run lint"
-        );
+        assert_eq!(check_name(&System::Node { manager: "pnpm", scripts: vec![] }, Job::Check), "pnpm run lint");
     }
 }

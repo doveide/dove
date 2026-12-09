@@ -13,8 +13,7 @@ use std::time::{Duration, Instant};
 use rand::RngCore;
 
 use super::protocol::{
-    ClientMsg, ErrorCode, Frame, PROTOCOL_VERSION, ServerMsg, SessionInfo, SpawnSpec, parse_control, read_frame,
-    write_control,
+    ClientMsg, ErrorCode, Frame, PROTOCOL_VERSION, ServerMsg, SessionInfo, SpawnSpec, parse_control, read_frame, write_control,
 };
 use super::pty::{Session, Slot};
 use super::{IO_TIMEOUT, StateFile, build_of, lock, now_ms, remove_state, write_state};
@@ -89,14 +88,11 @@ impl ServerHandle {
         )?;
         let spawned = (|| {
             let for_accept = server.clone();
-            let accept = thread::Builder::new()
-                .name("dove-daemon-accept".into())
-                .spawn(move || for_accept.accept_loop(listener))?;
+            let accept = thread::Builder::new().name("dove-daemon-accept".into()).spawn(move || for_accept.accept_loop(listener))?;
             let (monitor_stop, stop_rx) = mpsc::channel();
             let for_monitor = server.clone();
-            let monitor = thread::Builder::new()
-                .name("dove-daemon-idle".into())
-                .spawn(move || for_monitor.idle_monitor(stop_rx, idle_timeout));
+            let monitor =
+                thread::Builder::new().name("dove-daemon-idle".into()).spawn(move || for_monitor.idle_monitor(stop_rx, idle_timeout));
             match monitor {
                 Ok(monitor) => Ok((accept, monitor, monitor_stop)),
                 Err(err) => {
@@ -157,9 +153,7 @@ impl Server {
             match incoming {
                 Ok(stream) => {
                     let server = self.clone();
-                    if let Err(err) =
-                        thread::Builder::new().name("dove-daemon-conn".into()).spawn(move || server.serve(stream))
-                    {
+                    if let Err(err) = thread::Builder::new().name("dove-daemon-conn".into()).spawn(move || server.serve(stream)) {
                         log::warn!("daemon: can't start a connection thread: {err}");
                     }
                 }
@@ -209,9 +203,7 @@ impl Server {
         }
         let _ = stream.set_nodelay(true);
         // A stalled client gets dropped rather than wedging a PTY reader.
-        if stream.set_write_timeout(Some(IO_TIMEOUT)).is_err()
-            || stream.set_read_timeout(Some(IO_TIMEOUT)).is_err()
-        {
+        if stream.set_write_timeout(Some(IO_TIMEOUT)).is_err() || stream.set_read_timeout(Some(IO_TIMEOUT)).is_err() {
             return;
         }
         let reply = match read_frame(&mut &stream) {
@@ -222,9 +214,7 @@ impl Server {
                     } else if version != PROTOCOL_VERSION {
                         Err(ServerMsg::error(
                             ErrorCode::Unsupported,
-                            format!(
-                                "the dove daemon speaks protocol v{PROTOCOL_VERSION}, this dove speaks v{version}"
-                            ),
+                            format!("the dove daemon speaks protocol v{PROTOCOL_VERSION}, this dove speaks v{version}"),
                         ))
                     } else if build != self.build {
                         // Another build may have another idea of the wire

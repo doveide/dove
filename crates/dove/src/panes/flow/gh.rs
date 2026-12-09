@@ -217,10 +217,7 @@ struct RawIssue {
 }
 
 fn time(value: Option<String>) -> Option<DateTime<Utc>> {
-    value
-        .as_deref()
-        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-        .map(|time| time.with_timezone(&Utc))
+    value.as_deref().and_then(|value| DateTime::parse_from_rfc3339(value).ok()).map(|time| time.with_timezone(&Utc))
 }
 
 fn check_run_state(status: Option<&str>, conclusion: Option<&str>) -> CheckState {
@@ -249,24 +246,15 @@ fn checks(raw: Vec<RawCheck>) -> Vec<Check> {
     let mut out: Vec<Check> = Vec::with_capacity(raw.len());
     for check in raw {
         let check = match check {
-            RawCheck::CheckRun {
-                name,
-                status,
-                conclusion,
-                workflow,
-                url,
-            } => Check {
+            RawCheck::CheckRun { name, status, conclusion, workflow, url } => Check {
                 state: check_run_state(status.as_deref(), conclusion.as_deref()),
                 name,
                 detail: workflow.filter(|workflow| !workflow.is_empty()),
                 url,
             },
-            RawCheck::StatusContext { context, state, url } => Check {
-                name: context,
-                state: context_state(state.as_deref()),
-                detail: None,
-                url,
-            },
+            RawCheck::StatusContext { context, state, url } => {
+                Check { name: context, state: context_state(state.as_deref()), detail: None, url }
+            }
             RawCheck::Other => continue,
         };
         if !out.iter().any(|seen| seen.name == check.name && seen.detail == check.detail) {
@@ -304,12 +292,7 @@ pub fn parse_prs(json: &str) -> Result<Vec<Pr>> {
                 _ => ReviewDecision::None,
             },
             checks: checks(pr.status_check_rollup.unwrap_or_default()),
-            closes: pr
-                .closing_issues_references
-                .unwrap_or_default()
-                .into_iter()
-                .map(|issue| issue.number)
-                .collect(),
+            closes: pr.closing_issues_references.unwrap_or_default().into_iter().map(|issue| issue.number).collect(),
             body: pr.body.unwrap_or_default(),
             milestone: pr.milestone.map(|milestone| milestone.title),
         })
@@ -381,10 +364,7 @@ pub fn parse_repo(json: &str) -> Option<Repo> {
     Some(Repo {
         name_with_owner: raw.name_with_owner,
         url: raw.url,
-        default_branch: raw
-            .default_branch_ref
-            .map(|branch| branch.name)
-            .filter(|name| !name.is_empty()),
+        default_branch: raw.default_branch_ref.map(|branch| branch.name).filter(|name| !name.is_empty()),
     })
 }
 
@@ -530,40 +510,25 @@ pub fn status(root: &Path) -> GhStatus {
     if program().is_none() {
         return GhStatus::Missing;
     }
-    let Some(login) = gh_out(&["auth", "status", "--json", "hosts"], None)
-        .ok()
-        .and_then(|json| parse_auth(&json))
-    else {
+    let Some(login) = gh_out(&["auth", "status", "--json", "hosts"], None).ok().and_then(|json| parse_auth(&json)) else {
         return GhStatus::SignedOut;
     };
-    let repo = gh_out(&["repo", "view", "--json", "nameWithOwner,url,defaultBranchRef"], Some(root))
-        .ok()
-        .and_then(|json| parse_repo(&json));
+    let repo =
+        gh_out(&["repo", "view", "--json", "nameWithOwner,url,defaultBranchRef"], Some(root)).ok().and_then(|json| parse_repo(&json));
     GhStatus::Ready { login, repo }
 }
 
 /// Pull requests and issues of the repository in `root`, newest first.
 pub fn load(root: &Path) -> Result<(Vec<Pr>, Vec<Issue>)> {
-    let prs = gh_out(
-        &["pr", "list", "--state", "all", "--limit", "60", "--json", PR_FIELDS],
-        Some(root),
-    )?;
-    let issues = gh_out(
-        &["issue", "list", "--state", "all", "--limit", "100", "--json", ISSUE_FIELDS],
-        Some(root),
-    )?;
+    let prs = gh_out(&["pr", "list", "--state", "all", "--limit", "60", "--json", PR_FIELDS], Some(root))?;
+    let issues = gh_out(&["issue", "list", "--state", "all", "--limit", "100", "--json", ISSUE_FIELDS], Some(root))?;
     Ok((parse_prs(&prs)?, parse_issues(&issues)?))
 }
 
 /// The sprint: the open milestone due first.
 pub fn milestone(root: &Path, repo: &Repo) -> Option<String> {
-    let path = format!(
-        "repos/{}/milestones?state=open&sort=due_on&direction=asc&per_page=1",
-        repo.name_with_owner
-    );
-    gh_out(&["api", &path], Some(root))
-        .ok()
-        .and_then(|json| parse_milestone(&json))
+    let path = format!("repos/{}/milestones?state=open&sort=due_on&direction=asc&per_page=1", repo.name_with_owner);
+    gh_out(&["api", &path], Some(root)).ok().and_then(|json| parse_milestone(&json))
 }
 
 /// Open a pull request for `head` into `base`, asking `reviewers` (logins)
@@ -577,11 +542,7 @@ pub fn create_pr(root: &Path, head: &str, base: &str, title: &str, body: &str, d
         args.extend(["--reviewer", reviewer.as_str()]);
     }
     let out = gh_run(&args, Some(root))?;
-    out.lines()
-        .rev()
-        .find(|line| line.starts_with("https://"))
-        .map(str::to_string)
-        .ok_or_else(|| anyhow!("gh pr create printed no URL"))
+    out.lines().rev().find(|line| line.starts_with("https://")).map(str::to_string).ok_or_else(|| anyhow!("gh pr create printed no URL"))
 }
 
 /// Mark draft PR `number` ready for review, or (`undo`) back to draft.
@@ -605,9 +566,7 @@ pub fn request_review(root: &Path, number: u64, reviewers: &str) -> Result<()> {
 /// GitHub won't list them (only collaborators may see the list).
 pub fn collaborators(root: &Path, repo: &str, me: &str) -> Vec<String> {
     let path = format!("repos/{repo}/collaborators?per_page=50");
-    gh_out(&["api", &path, "--jq", ".[].login"], Some(root))
-        .map(|out| parse_logins(&out, me))
-        .unwrap_or_default()
+    gh_out(&["api", &path, "--jq", ".[].login"], Some(root)).map(|out| parse_logins(&out, me)).unwrap_or_default()
 }
 
 /// One login per line, without `me` and repeats.
@@ -642,11 +601,7 @@ pub fn reopen_issue(root: &Path, number: u64) -> Result<()> {
 /// Open a new issue; its URL.
 pub fn create_issue(root: &Path, title: &str) -> Result<String> {
     let out = gh_run(&["issue", "create", "--title", title, "--body", ""], Some(root))?;
-    out.lines()
-        .rev()
-        .find(|line| line.starts_with("https://"))
-        .map(str::to_string)
-        .ok_or_else(|| anyhow!("gh issue create printed no URL"))
+    out.lines().rev().find(|line| line.starts_with("https://")).map(str::to_string).ok_or_else(|| anyhow!("gh issue create printed no URL"))
 }
 
 #[cfg(test)]
@@ -687,11 +642,7 @@ mod tests {
         // The duplicate label-external run is folded into one check.
         assert_eq!(
             open.checks.iter().map(|check| (check.name.as_str(), check.state)).collect::<Vec<_>>(),
-            [
-                ("label-external", CheckState::Skipped),
-                ("build (windows-latest)", CheckState::Pending),
-                ("license/cla", CheckState::Fail),
-            ]
+            [("label-external", CheckState::Skipped), ("build (windows-latest)", CheckState::Pending), ("license/cla", CheckState::Fail),]
         );
         assert_eq!(open.checks[0].detail.as_deref(), Some("PR Triaging"));
         assert!(open.closes.is_empty());
@@ -730,7 +681,8 @@ mod tests {
         assert_eq!(parse_auth(failed), None);
         assert_eq!(parse_auth(r#"{"hosts":{}}"#), None);
 
-        let repo = parse_repo(r#"{"defaultBranchRef":{"name":"trunk"},"nameWithOwner":"cli/cli","url":"https://github.com/cli/cli"}"#).unwrap();
+        let repo =
+            parse_repo(r#"{"defaultBranchRef":{"name":"trunk"},"nameWithOwner":"cli/cli","url":"https://github.com/cli/cli"}"#).unwrap();
         assert_eq!(repo.name_with_owner, "cli/cli");
         assert_eq!(repo.default_branch.as_deref(), Some("trunk"));
         let empty = parse_repo(r#"{"defaultBranchRef":{"name":""},"nameWithOwner":"me/new","url":""}"#).unwrap();
@@ -743,7 +695,10 @@ mod tests {
     #[test]
     fn summary_skips_markup_and_truncates() {
         let body = "<!-- template -->\n## Summary\n\nSubmit once per frame.\nFlush at kMaxBatch.\n\n- [ ] bench\n\nLater paragraph that is long enough to be cut off here.";
-        assert_eq!(summary(body, 200), "Submit once per frame. Flush at kMaxBatch. Later paragraph that is long enough to be cut off here.");
+        assert_eq!(
+            summary(body, 200),
+            "Submit once per frame. Flush at kMaxBatch. Later paragraph that is long enough to be cut off here."
+        );
         assert_eq!(summary(body, 30), "Submit once per frame. Flush…");
     }
 
@@ -751,18 +706,9 @@ mod tests {
     fn toggles_one_task_in_a_body() {
         let body = "Intro\r\n- [ ] design\r\n  * [x] spike\r\n- [ ]no space\r\n- [ ] ship\r\n";
         assert_eq!(task_list(body).len(), 3);
-        assert_eq!(
-            toggle_task_line(body, 0, true).unwrap(),
-            "Intro\r\n- [x] design\r\n  * [x] spike\r\n- [ ]no space\r\n- [ ] ship\r\n"
-        );
-        assert_eq!(
-            toggle_task_line(body, 1, false).unwrap(),
-            "Intro\r\n- [ ] design\r\n  * [ ] spike\r\n- [ ]no space\r\n- [ ] ship\r\n"
-        );
-        assert_eq!(
-            toggle_task_line(body, 2, true).unwrap(),
-            "Intro\r\n- [ ] design\r\n  * [x] spike\r\n- [ ]no space\r\n- [x] ship\r\n"
-        );
+        assert_eq!(toggle_task_line(body, 0, true).unwrap(), "Intro\r\n- [x] design\r\n  * [x] spike\r\n- [ ]no space\r\n- [ ] ship\r\n");
+        assert_eq!(toggle_task_line(body, 1, false).unwrap(), "Intro\r\n- [ ] design\r\n  * [ ] spike\r\n- [ ]no space\r\n- [ ] ship\r\n");
+        assert_eq!(toggle_task_line(body, 2, true).unwrap(), "Intro\r\n- [ ] design\r\n  * [x] spike\r\n- [ ]no space\r\n- [x] ship\r\n");
         assert_eq!(toggle_task_line(body, 3, true), None);
     }
 }

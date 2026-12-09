@@ -69,7 +69,9 @@ pub fn parse_repo(json: &str) -> Option<RepoInfo> {
 
 /// The default branch from `git ls-remote --symref <url> HEAD`.
 pub fn parse_symref(text: &str) -> Option<String> {
-    text.lines().find_map(|line| line.strip_prefix("ref: refs/heads/")).map(|rest| rest.split_whitespace().next().unwrap_or(rest).to_string())
+    text.lines()
+        .find_map(|line| line.strip_prefix("ref: refs/heads/"))
+        .map(|rest| rest.split_whitespace().next().unwrap_or(rest).to_string())
 }
 
 /// "12.4K", "980", "1.2M".
@@ -105,7 +107,16 @@ fn quiet_output(program: &Path, args: &[&str]) -> Option<String> {
 fn look_up(url: &str) -> Option<RepoInfo> {
     if let Some(slug) = model::github_slug(url)
         && let Some(gh) = crate::panes::flow::gh::program()
-        && let Some(json) = quiet_output(&gh, &["repo", "view", &slug, "--json", "nameWithOwner,description,stargazerCount,defaultBranchRef,diskUsage,primaryLanguage,visibility"])
+        && let Some(json) = quiet_output(
+            &gh,
+            &[
+                "repo",
+                "view",
+                &slug,
+                "--json",
+                "nameWithOwner,description,stargazerCount,defaultBranchRef,diskUsage,primaryLanguage,visibility",
+            ],
+        )
         && let Some(info) = parse_repo(&json)
     {
         return Some(info);
@@ -207,7 +218,12 @@ impl CloneDialog {
     }
 
     fn pick_parent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Save the clone in".into()) });
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Save the clone in".into()),
+        });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = paths.await
                 && let Some(parent) = paths.into_iter().next()
@@ -253,7 +269,9 @@ impl CloneDialog {
             .child(
                 ui::field_frame(focused, failure.is_some(), &t)
                     .child(div().flex_1().min_w_0().child(Input::new(&self.link).appearance(false).px_0().py_0().text_size(px(12.5))))
-                    .when(valid && failure.is_none(), |this| this.child(Icon::new(IconName::CircleCheck).size(px(12.)).text_color(t.green))),
+                    .when(valid && failure.is_none(), |this| {
+                        this.child(Icon::new(IconName::CircleCheck).size(px(12.)).text_color(t.green))
+                    }),
             )
             .when(failure.is_none(), |this| {
                 this.child(
@@ -285,11 +303,27 @@ impl CloneDialog {
                                         .flex_1()
                                         .min_w_0()
                                         .child(Icon::new(IconName::FolderOpen).size(px(14.)).text_color(t.text_muted))
-                                        .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).child(self.parent.join(&name).display().to_string())),
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(12.5))
+                                                .text_color(t.text)
+                                                .child(self.parent.join(&name).display().to_string()),
+                                        ),
                                 )
-                                .child(ui::outline_btn("clone-change", "Change…", None, &t).on_click(cx.listener(|this, _, window, cx| this.pick_parent(window, cx)))),
+                                .child(
+                                    ui::outline_btn("clone-change", "Change…", None, &t)
+                                        .on_click(cx.listener(|this, _, window, cx| this.pick_parent(window, cx))),
+                                ),
                         )
-                        .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(format!("A new folder named {name} is made here."))),
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .line_height(px(16.))
+                                .text_color(t.text_muted)
+                                .child(format!("A new folder named {name} is made here.")),
+                        ),
                 )
                 .child(
                     div()
@@ -331,28 +365,29 @@ impl CloneDialog {
                         .rounded(px(8.))
                         .bg(with_alpha(t.blue, 0x12))
                         .child(Icon::new(IconName::Key).size(px(15.)).text_color(t.blue))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(11.5))
-                                .line_height(px(16.))
-                                .text_color(t.text_secondary)
-                                .child("Private repos work if git on this computer can already reach them. Dove doesn't ask for your GitHub password."),
-                        ),
+                        .child(div().flex_1().min_w_0().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_secondary).child(
+                            "Private repos work if git on this computer can already reach them. Dove doesn't ask for your GitHub password.",
+                        )),
                 ),
         };
         let foot = ui::foot(&t)
             .child(ui::foot_note(if failure.is_some() { "" } else { "Opens when done" }, &t).text_size(px(12.)).line_height(px(15.)))
             .child(ui::outline_btn("clone-cancel", "Cancel", None, &t).on_click(close))
-            .child(match failure {
-                Some(_) => ui::blue_btn("clone-again", "Try again", Some(IconName::RefreshCw), &t),
-                None => ui::blue_btn("clone-go", "Clone", Some(IconName::ArrowDown), &t),
-            }
-            .when(!valid, |this| this.opacity(0.5))
-            .on_click(cx.listener(|this, _, window, cx| this.clone_now(window, cx))));
+            .child(
+                match failure {
+                    Some(_) => ui::blue_btn("clone-again", "Try again", Some(IconName::RefreshCw), &t),
+                    None => ui::blue_btn("clone-go", "Clone", Some(IconName::ArrowDown), &t),
+                }
+                .when(!valid, |this| this.opacity(0.5))
+                .on_click(cx.listener(|this, _, window, cx| this.clone_now(window, cx))),
+            );
         ui::card("clone-dialog", if failure.is_some() { 520. } else { 560. }, &t)
-            .child(ui::head(Some(ui::mark(ui::GITHUB_MARK, 14., t.text).into_any_element()), "Clone from GitHub", closer(cx.entity().downgrade()), &t))
+            .child(ui::head(
+                Some(ui::mark(ui::GITHUB_MARK, 14., t.text).into_any_element()),
+                "Clone from GitHub",
+                closer(cx.entity().downgrade()),
+                &t,
+            ))
             .child(body)
             .child(foot)
             .into_any_element()
@@ -374,7 +409,14 @@ impl CloneDialog {
             }
             Found::Nothing => return None,
         };
-        let meta = |icon: AnyElement, text: String| div().flex().items_center().gap(px(4.)).child(icon).child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(text));
+        let meta = |icon: AnyElement, text: String| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(icon)
+                .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(text))
+        };
         let language_dot = |language: &str| match language {
             "Rust" => t.syntax.number,
             "TypeScript" | "Go" | "C++" | "C" => t.blue,
@@ -403,9 +445,23 @@ impl CloneDialog {
                         .flex()
                         .flex_col()
                         .gap(px(3.))
-                        .child(div().text_size(px(13.5)).line_height(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(info.name.clone()))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .line_height(px(16.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text)
+                                .child(info.name.clone()),
+                        )
                         .when(!info.description.is_empty(), |this| {
-                            this.child(div().truncate().text_size(px(12.)).line_height(px(15.)).text_color(t.text_muted).child(info.description.clone()))
+                            this.child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .line_height(px(15.))
+                                    .text_color(t.text_muted)
+                                    .child(info.description.clone()),
+                            )
                         })
                         .child(
                             div()
@@ -413,19 +469,39 @@ impl CloneDialog {
                                 .items_center()
                                 .gap(px(12.))
                                 .pt(px(2.))
-                                .when_some(info.stars, |this, stars| this.child(meta(ui::mark(ui::STAR, 14., t.yellow).into_any_element(), stars_label(stars))))
+                                .when_some(info.stars, |this, stars| {
+                                    this.child(meta(ui::mark(ui::STAR, 14., t.yellow).into_any_element(), stars_label(stars)))
+                                })
                                 .when_some(info.branch.clone(), |this, branch| {
-                                    this.child(meta(Icon::new(IconName::GitBranch).size(px(14.)).text_color(t.text_muted).into_any_element(), branch))
+                                    this.child(meta(
+                                        Icon::new(IconName::GitBranch).size(px(14.)).text_color(t.text_muted).into_any_element(),
+                                        branch,
+                                    ))
                                 })
                                 .when_some(info.size_kb, |this, kb| {
-                                    this.child(meta(Icon::new(IconName::FolderOpen).size(px(14.)).text_color(t.text_muted).into_any_element(), format!("about {}", model::human_size(kb * 1024))))
+                                    this.child(meta(
+                                        Icon::new(IconName::FolderOpen).size(px(14.)).text_color(t.text_muted).into_any_element(),
+                                        format!("about {}", model::human_size(kb * 1024)),
+                                    ))
                                 })
                                 .when_some(info.language.clone(), |this, language| {
-                                    this.child(meta(div().size(px(8.)).rounded_full().bg(language_dot(&language)).into_any_element(), language))
+                                    this.child(meta(
+                                        div().size(px(8.)).rounded_full().bg(language_dot(&language)).into_any_element(),
+                                        language,
+                                    ))
                                 })
                                 .when_some(info.public, |this, public| {
                                     let (word, hue) = if public { ("Public", t.green) } else { ("Private", t.yellow) };
-                                    this.child(div().px(px(6.)).rounded(px(4.)).bg(with_alpha(hue, 0x1f)).text_size(px(11.)).line_height(px(13.)).text_color(hue).child(word))
+                                    this.child(
+                                        div()
+                                            .px(px(6.))
+                                            .rounded(px(4.))
+                                            .bg(with_alpha(hue, 0x1f))
+                                            .text_size(px(11.))
+                                            .line_height(px(13.))
+                                            .text_color(hue)
+                                            .child(word),
+                                    )
                                 }),
                         ),
                 )
@@ -436,10 +512,19 @@ impl CloneDialog {
     fn render_failure(&self, error: &CloneError, url: &str, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let failure = model::classify_failure(&error.said);
         let (title, plain) = match &failure {
-            model::CloneFailure::NoAccess => ("Git couldn't get into this repo".to_string(), "It's private and this computer isn't signed in to it, or the link is wrong.".to_string()),
-            model::CloneFailure::Unreachable(host) if !host.is_empty() => (format!("Git couldn't reach {host}"), "This computer may be offline, or the host name is wrong.".to_string()),
-            model::CloneFailure::Unreachable(_) => ("Git couldn't reach the server".to_string(), "This computer may be offline, or the host name is wrong.".to_string()),
-            model::CloneFailure::Exists => ("That folder is already there".to_string(), "Pick another place with Change…, or remove the folder.".to_string()),
+            model::CloneFailure::NoAccess => (
+                "Git couldn't get into this repo".to_string(),
+                "It's private and this computer isn't signed in to it, or the link is wrong.".to_string(),
+            ),
+            model::CloneFailure::Unreachable(host) if !host.is_empty() => {
+                (format!("Git couldn't reach {host}"), "This computer may be offline, or the host name is wrong.".to_string())
+            }
+            model::CloneFailure::Unreachable(_) => {
+                ("Git couldn't reach the server".to_string(), "This computer may be offline, or the host name is wrong.".to_string())
+            }
+            model::CloneFailure::Exists => {
+                ("That folder is already there".to_string(), "Pick another place with Change…, or remove the folder.".to_string())
+            }
             model::CloneFailure::Other => ("Git couldn't clone this repo".to_string(), "This is what git said:".to_string()),
         };
         let ways = (failure == model::CloneFailure::NoAccess).then(|| {
@@ -456,8 +541,17 @@ impl CloneDialog {
                             .items_center()
                             .gap(px(8.))
                             .child(Icon::new(IconName::Key).size(px(15.)).text_color(t.text_secondary))
-                            .child(div().flex_1().text_size(px(12.5)).text_color(t.text).child("Use the SSH link if your SSH key is on GitHub"))
-                            .child(ui::outline_btn("clone-ssh", "Use SSH link", None, t).on_click(cx.listener(|this, _, window, cx| this.use_ssh(window, cx)))),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(12.5))
+                                    .text_color(t.text)
+                                    .child("Use the SSH link if your SSH key is on GitHub"),
+                            )
+                            .child(
+                                ui::outline_btn("clone-ssh", "Use SSH link", None, t)
+                                    .on_click(cx.listener(|this, _, window, cx| this.use_ssh(window, cx))),
+                            ),
                     )
                 })
                 .when(crate::panes::flow::gh::program().is_some(), |this| {
@@ -480,7 +574,10 @@ impl CloneDialog {
                                     .child("gh auth login"),
                             )
                             .child(div().flex_1())
-                            .child(ui::outline_btn("clone-terminal", "Open terminal", None, t).on_click(cx.listener(|_, _, _, cx| cx.emit(CloneDialogEvent::SignIn)))),
+                            .child(
+                                ui::outline_btn("clone-terminal", "Open terminal", None, t)
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(CloneDialogEvent::SignIn))),
+                            ),
                     )
                 })
         });
@@ -506,7 +603,14 @@ impl CloneDialog {
                             .items_center()
                             .gap(px(7.))
                             .child(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.red))
-                            .child(div().text_size(px(12.5)).line_height(px(17.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title)),
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .line_height(px(17.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text)
+                                    .child(title),
+                            ),
                     )
                     .child(div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(plain))
                     .child(
@@ -530,7 +634,8 @@ impl CloneDialog {
         let t = tokens(cx);
         let lines = crate::projects::clone_lines(id, cx);
         let title = lines.as_ref().map_or_else(|| "Cloning".to_string(), |lines| format!("Cloning {}", lines.0));
-        let (phase, percent, amounts, left) = lines.map_or(("Asking for files", 0, None, None), |(_, phase, percent, amounts, left)| (phase, percent, amounts, left));
+        let (phase, percent, amounts, left) =
+            lines.map_or(("Asking for files", 0, None, None), |(_, phase, percent, amounts, left)| (phase, percent, amounts, left));
         ui::card("clone-progress", 480., &t)
             .child(ui::head(Some(ui::mark(ui::GITHUB_MARK, 14., t.text).into_any_element()), title, closer(cx.entity().downgrade()), &t))
             .child(
@@ -545,7 +650,13 @@ impl CloneDialog {
                                     .flex()
                                     .items_center()
                                     .child(div().flex_1().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child(phase))
-                                    .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text_secondary).child(format!("{percent}%"))),
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .line_height(px(15.))
+                                            .text_color(t.text_secondary)
+                                            .child(format!("{percent}%")),
+                                    ),
                             )
                             .child(ui::progress_bar(percent as f32 / 100., &t))
                             .child(
@@ -569,16 +680,30 @@ impl CloneDialog {
                             .rounded(px(8.))
                             .bg(t.veil(0x0a))
                             .child(Icon::new(IconName::Lightbulb).size(px(14.)).text_color(t.yellow))
-                            .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_secondary).child("You can keep going. Dove opens it when it's done.")),
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .line_height(px(15.))
+                                    .text_color(t.text_secondary)
+                                    .child("You can keep going. Dove opens it when it's done."),
+                            ),
                     ),
             )
             .child(
                 ui::foot(&t)
                     .child(div().flex_1())
-                    .child(ui::outline_btn("clone-stop", "Cancel", None, &t).on_click(cx.listener(move |_, _, _, cx| cx.emit(CloneDialogEvent::Cancel(id)))))
                     .child(
-                        ui::blue_btn("clone-keep", if self.first_launch { "Keep setting up" } else { "Keep working" }, Some(IconName::ArrowRight), &t)
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(CloneDialogEvent::Close))),
+                        ui::outline_btn("clone-stop", "Cancel", None, &t)
+                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(CloneDialogEvent::Cancel(id)))),
+                    )
+                    .child(
+                        ui::blue_btn(
+                            "clone-keep",
+                            if self.first_launch { "Keep setting up" } else { "Keep working" },
+                            Some(IconName::ArrowRight),
+                            &t,
+                        )
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(CloneDialogEvent::Close))),
                     ),
             )
             .into_any_element()
@@ -619,7 +744,10 @@ mod tests {
             "defaultBranchRef":{"name":"main"},"diskUsage":188416,"primaryLanguage":{"name":"Rust"},"visibility":"PUBLIC"}"#;
         let info = parse_repo(json).unwrap();
         assert_eq!(info.name, "dove-ide/dove");
-        assert_eq!((info.stars, info.branch.as_deref(), info.language.as_deref(), info.public), (Some(12400), Some("main"), Some("Rust"), Some(true)));
+        assert_eq!(
+            (info.stars, info.branch.as_deref(), info.language.as_deref(), info.public),
+            (Some(12400), Some("main"), Some("Rust"), Some(true))
+        );
         assert_eq!(model::human_size(info.size_kb.unwrap() * 1024), "184 MB");
         // An empty repository has no branch or language yet.
         let bare = parse_repo(r#"{"nameWithOwner":"a/b","defaultBranchRef":null,"primaryLanguage":null,"visibility":"PRIVATE"}"#).unwrap();

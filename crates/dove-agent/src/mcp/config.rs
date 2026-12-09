@@ -131,7 +131,7 @@ fn read_file(path: &Path) -> Option<(Map<String, Json>, Vec<(String, Json)>)> {
         Err(error) => {
             log::warn!("MCP config {}: {error}", path.display());
             return None;
-        },
+        }
     };
     let text = text.trim_start_matches('\u{feff}');
     let root = match serde_json::from_str::<Json>(text) {
@@ -139,11 +139,11 @@ fn read_file(path: &Path) -> Option<(Map<String, Json>, Vec<(String, Json)>)> {
         Ok(_) => {
             log::warn!("MCP config {}: the file is not a JSON object", path.display());
             return None;
-        },
+        }
         Err(error) => {
             log::warn!("MCP config {}: invalid JSON ({error})", path.display());
             return None;
-        },
+        }
     };
     let servers = match root.get("mcpServers") {
         None => Vec::new(),
@@ -151,7 +151,7 @@ fn read_file(path: &Path) -> Option<(Map<String, Json>, Vec<(String, Json)>)> {
         Some(_) => {
             log::warn!("MCP config {}: `mcpServers` is not an object", path.display());
             Vec::new()
-        },
+        }
     };
     Some((root, servers))
 }
@@ -204,13 +204,7 @@ fn scalar(value: &Json) -> Option<String> {
     }
 }
 
-fn parse_entry(
-    path: &Path,
-    name: &str,
-    entry: &Json,
-    cwd: &Path,
-    env: &dyn Fn(&str) -> Option<String>,
-) -> Option<McpServerConfig> {
+fn parse_entry(path: &Path, name: &str, entry: &Json, cwd: &Path, env: &dyn Fn(&str) -> Option<String>) -> Option<McpServerConfig> {
     let skip = |why: &str| {
         log::warn!("MCP config {}: server `{name}` skipped: {why}", path.display());
         None
@@ -239,8 +233,8 @@ fn parse_entry(
             let mut parts = parts.iter().filter_map(scalar).filter(|part| !part.is_empty()).map(|part| expand(&part));
             command = parts.next();
             args.extend(parts);
-        },
-        _ => {},
+        }
+        _ => {}
     }
     args.extend(entry.get("args").and_then(Json::as_array).into_iter().flatten().filter_map(scalar).map(|arg| expand(&arg)));
     let url = string("url").filter(|url| !url.trim().is_empty());
@@ -252,7 +246,7 @@ fn parse_entry(
             } else {
                 "stdio"
             }
-        },
+        }
         Some(Json::String(kind)) => kind.as_str(),
         Some(_) => return skip("`type` is not a string"),
     };
@@ -261,12 +255,12 @@ fn parse_entry(
             let Some(command) = command else { return skip("a local server needs a `command`") };
             let cwd = string("cwd").filter(|dir| !dir.is_empty()).map(|dir| cwd.join(dir));
             McpTransport::Stdio { command, args, env: pairs("env"), cwd }
-        },
+        }
         "http" | "sse" => {
             let Some(url) = url else { return skip("a remote server needs a `url`") };
             let headers = pairs("headers");
             if kind == "sse" { McpTransport::Sse { url, headers } } else { McpTransport::Http { url, headers } }
-        },
+        }
         other => return skip(&format!("unknown `type` \"{other}\"")),
     };
 
@@ -276,7 +270,7 @@ fn parse_entry(
         Some(_) => {
             log::warn!("MCP config {}: server `{name}`: `{key}` is not true or false; ignored", path.display());
             true
-        },
+        }
     };
     let timeout = match entry.get("timeout") {
         None => DEFAULT_TIMEOUT,
@@ -285,7 +279,7 @@ fn parse_entry(
             None => {
                 log::warn!("MCP config {}: server `{name}`: `timeout` is not a number of ms; ignored", path.display());
                 DEFAULT_TIMEOUT
-            },
+            }
         },
     };
     Some(McpServerConfig {
@@ -374,10 +368,7 @@ const TRUST_FILE: &str = "mcp-trust.json";
 
 impl Trust {
     fn load(agent_dir: &Path) -> Self {
-        std::fs::read_to_string(agent_dir.join(TRUST_FILE))
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+        std::fs::read_to_string(agent_dir.join(TRUST_FILE)).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
     }
 
     fn save(&self, agent_dir: &Path) -> anyhow::Result<()> {
@@ -419,7 +410,7 @@ pub fn new_server_config(name: &str, start: &NewServer) -> Option<McpServerConfi
             let mut words = split_command_line(line).into_iter();
             let command = words.next()?;
             McpTransport::Stdio { command, args: words.collect(), env: Vec::new(), cwd: None }
-        },
+        }
         NewServer::Url(url) if !url.trim().is_empty() => McpTransport::Http { url: url.trim().to_owned(), headers: Vec::new() },
         NewServer::Url(_) => return None,
     };
@@ -448,13 +439,13 @@ pub fn split_command_line(line: &str) -> Vec<String> {
             None if c == '"' || c == '\'' => {
                 quote = Some(c);
                 started = true;
-            },
+            }
             None if c.is_whitespace() => {
                 if started || !word.is_empty() {
                     words.push(std::mem::take(&mut word));
                 }
                 started = false;
-            },
+            }
             None => word.push(c),
         }
     }
@@ -473,7 +464,7 @@ pub fn save_server(agent_dir: &Path, name: &str, start: &NewServer) -> anyhow::R
             let mut words = split_command_line(line).into_iter();
             let command = words.next().context("the command is empty")?;
             serde_json::json!({ "command": command, "args": words.collect::<Vec<_>>() })
-        },
+        }
         NewServer::Url(url) => serde_json::json!({ "type": "http", "url": url.trim() }),
     };
     let name = name.trim();
@@ -555,7 +546,12 @@ mod tests {
         assert_eq!(configs.len(), 2);
         assert_eq!(
             configs[0].transport,
-            McpTransport::Stdio { command: "npx".into(), args: vec!["-y".into(), "@mcp/server postgres".into(), "postgres://x".into()], env: vec![], cwd: None }
+            McpTransport::Stdio {
+                command: "npx".into(),
+                args: vec!["-y".into(), "@mcp/server postgres".into(), "postgres://x".into()],
+                env: vec![],
+                cwd: None
+            }
         );
         assert_eq!(configs[1].url(), Some("https://mcp.linear.app/sse"));
         set_server_enabled(&agent_dir, "linear", false).unwrap();
@@ -651,12 +647,18 @@ mod tests {
         assert!(!configs[0].enabled && configs[0].url().is_none(), "a user entry turned off hides the project's server of that name");
 
         let remote = &configs[1];
-        assert_eq!(remote.transport, McpTransport::Http { url: "https://r.example/mcp".into(), headers: vec![("X-Key".into(), "none".into())] });
+        assert_eq!(
+            remote.transport,
+            McpTransport::Http { url: "https://r.example/mcp".into(), headers: vec![("X-Key".into(), "none".into())] }
+        );
         assert!(!remote.instructions);
         assert_eq!(remote.timeout, Duration::ZERO);
         assert!(!remote.needs_approval);
 
-        assert_eq!(configs[2].transport, McpTransport::Stdio { command: "npx".into(), args: vec!["-y".into(), "pkg".into()], env: vec![], cwd: None });
+        assert_eq!(
+            configs[2].transport,
+            McpTransport::Stdio { command: "npx".into(), args: vec!["-y".into(), "pkg".into()], env: vec![], cwd: None }
+        );
         assert_eq!(configs[2].timeout, Duration::from_millis(1500));
         assert!(!configs[2].needs_approval, "user servers need no approval");
         assert_eq!(configs[3].transport, McpTransport::Sse { url: "https://old.example/sse".into(), headers: vec![] });
@@ -686,7 +688,10 @@ mod tests {
                 "off": {"command": "a", "enabled": false}, "both": {"command": "b", "enabled": false}, "on": {"command": "c"}
             }}"#,
         );
-        dirs.write(dirs.project.join(".mcp.json"), r#"{"disabledServers": ["proj"], "mcpServers": {"proj": {"command": "run", "args": ["a b"]}}}"#);
+        dirs.write(
+            dirs.project.join(".mcp.json"),
+            r#"{"disabledServers": ["proj"], "mcpServers": {"proj": {"command": "run", "args": ["a b"]}}}"#,
+        );
         let configs = dirs.load(&[]);
         let enabled: Vec<(&str, bool)> = configs.iter().map(|c| (c.name.as_str(), c.enabled)).collect();
         assert_eq!(enabled, [("off", true), ("both", false), ("on", false), ("proj", true)], "project lists are ignored");
@@ -743,7 +748,8 @@ mod tests {
 
         std::fs::write(&path, "{}").unwrap();
         save_server(&agent_dir, "linear", &NewServer::Url("https://mcp.linear.app/mcp".into())).unwrap();
-        let names: Vec<String> = std::fs::read_dir(&agent_dir).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        let names: Vec<String> =
+            std::fs::read_dir(&agent_dir).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(names, ["mcp.json"], "written through a temporary file that is renamed over it");
     }
 

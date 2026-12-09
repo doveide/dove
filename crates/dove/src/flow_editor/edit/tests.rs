@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use dove_flow::model::{AgentNode, Condition, Flow, Graph, Node, NodeId, NodeKind, PortId, PortRef, ReportNode, SwarmId, Wire, WireId, WireKind};
+use dove_flow::model::{
+    AgentNode, Condition, Flow, Graph, Node, NodeId, NodeKind, PortId, PortRef, ReportNode, SwarmId, Wire, WireId, WireKind,
+};
 use dove_flow::ports::{self, PortDir};
 
 use super::*;
@@ -67,7 +69,16 @@ fn random_wires(rng: &mut Rng, flow: &Flow, graph: &mut Graph, count: usize, ids
         let from = PortRef { node: from.id.clone(), port: outs[rng.below(outs.len())].id.clone() };
         let to = PortRef { node: to.id.clone(), port: ins[rng.below(ins.len())].id.clone() };
         if let Ok(kind) = ports::connect(graph, &flow.swarms, &from, &to) {
-            graph.wires.push(Wire { after_limit: Default::default(), ask: None, via: Vec::new(), id: ids.wire(), kind, from, to, retry: None });
+            graph.wires.push(Wire {
+                after_limit: Default::default(),
+                ask: None,
+                via: Vec::new(),
+                id: ids.wire(),
+                kind,
+                from,
+                to,
+                retry: None,
+            });
         }
     }
 }
@@ -79,11 +90,25 @@ fn random_flow(rng: &mut Rng) -> Flow {
     let count = 3 + rng.below(8);
     let mut graph = Graph::default();
     for n in 0..count {
-        graph.nodes.push(Node { name: String::new(), color: None, off: false, id: ids.node(), at: [rng.below(900) as f32, rng.below(700) as f32], kind: random_kind(rng, n) });
+        graph.nodes.push(Node {
+            name: String::new(),
+            color: None,
+            off: false,
+            id: ids.node(),
+            at: [rng.below(900) as f32, rng.below(700) as f32],
+            kind: random_kind(rng, n),
+        });
     }
     // Sometimes a swarm placed at the top level.
     if rng.chance(50) {
-        graph.nodes.push(Node { name: String::new(), color: None, off: false, id: ids.node(), at: [400., 400.], kind: NodeKind::Swarm { swarm: SwarmId::new("research") } });
+        graph.nodes.push(Node {
+            name: String::new(),
+            color: None,
+            off: false,
+            id: ids.node(),
+            at: [400., 400.],
+            kind: NodeKind::Swarm { swarm: SwarmId::new("research") },
+        });
     }
     let extra = rng.below(count);
     random_wires(rng, &flow, &mut graph, count + extra, &mut ids);
@@ -115,7 +140,12 @@ fn random_edit(rng: &mut Rng, flow: &Flow, ids: &mut Ids) -> Option<Edit> {
         }
         2 => Edit::Move {
             scope,
-            moves: graph.nodes.iter().filter(|_| rng.chance(50)).map(|node| (node.id.clone(), node.at, [node.at[0] + 8., node.at[1] - 16.])).collect(),
+            moves: graph
+                .nodes
+                .iter()
+                .filter(|_| rng.chance(50))
+                .map(|node| (node.id.clone(), node.at, [node.at[0] + 8., node.at[1] - 16.]))
+                .collect(),
         },
         3 => {
             let node = graph.nodes.get(rng.below(graph.nodes.len()))?;
@@ -146,11 +176,8 @@ fn random_edit(rng: &mut Rng, flow: &Flow, ids: &mut Ids) -> Option<Edit> {
             let mut after_first = flow.clone();
             first.apply(&mut after_first);
             let id = SwarmId::new("extra");
-            let put = Edit::PutSwarm {
-                before: after_first.swarms.get(&id).cloned(),
-                after: after_first.swarms.values().next().cloned(),
-                id,
-            };
+            let put =
+                Edit::PutSwarm { before: after_first.swarms.get(&id).cloned(), after: after_first.swarms.values().next().cloned(), id };
             Edit::Batch(vec![first, put])
         }
     })
@@ -282,7 +309,9 @@ fn a_new_lead_takes_the_teams_work_and_asks_its_agents() {
     // Triggers stay outside.
     assert!(make_swarm(&flow, &[], &pick(&["n1", "n2"]), true, &mut ids, size).unwrap_err().0.contains("triggers stay outside"));
     // IDA Agent's can-talk wire with C++ Agent would leave the team.
-    assert!(make_swarm(&flow, &[], &pick(&["n5", "n6"]), true, &mut ids, size).unwrap_err().0.contains("Only the team's lead talks outside it"));
+    assert!(
+        make_swarm(&flow, &[], &pick(&["n5", "n6"]), true, &mut ids, size).unwrap_err().0.contains("Only the team's lead talks outside it")
+    );
 
     let (edit, node) = make_swarm(&flow, &[], &team, true, &mut ids, size).unwrap();
     let mut made = flow.clone();
@@ -305,7 +334,15 @@ fn a_new_lead_takes_the_teams_work_and_asks_its_agents() {
         .filter(|wire| wire.from.node == lead.id || wire.to.node == lead.id || wire.to.node == output)
         .map(|wire| {
             let end = |end: &PortRef| {
-                let name = if end.node == lead.id { "LEAD" } else if end.node == input { "IN" } else if end.node == output { "OUT" } else { end.node.as_str() };
+                let name = if end.node == lead.id {
+                    "LEAD"
+                } else if end.node == input {
+                    "IN"
+                } else if end.node == output {
+                    "OUT"
+                } else {
+                    end.node.as_str()
+                };
                 format!("{name}.{}", end.port)
             };
             format!("{:?}{} {} -> {}", wire.kind, if wire.ask.is_some() { " ask" } else { "" }, end(&wire.from), end(&wire.to))
@@ -328,11 +365,19 @@ fn a_new_lead_takes_the_teams_work_and_asks_its_agents() {
     let into_team: Vec<&Wire> = made.graph.wires.iter().filter(|wire| wire.to.node == node).collect();
     assert_eq!(into_team.len(), 1, "{into_team:#?}");
     assert_eq!((into_team[0].from.node.as_str(), into_team[0].to.port.as_str()), ("n2", "task"));
-    assert!(made.graph.wires.iter().any(|wire| wire.from == PortRef { node: node.clone(), port: PortId::new("result") }
-        && wire.to.node.as_str() == "n7"));
+    assert!(
+        made.graph
+            .wires
+            .iter()
+            .any(|wire| wire.from == PortRef { node: node.clone(), port: PortId::new("result") } && wire.to.node.as_str() == "n7")
+    );
     // And it runs as the fixture did: no error the fixture didn't have.
     let errors = |flow: &Flow| -> Vec<String> {
-        dove_flow::validate(flow).into_iter().filter(|problem| problem.severity == dove_flow::Severity::Error).map(|problem| problem.message).collect()
+        dove_flow::validate(flow)
+            .into_iter()
+            .filter(|problem| problem.severity == dove_flow::Severity::Error)
+            .map(|problem| problem.message)
+            .collect()
     };
     let before = errors(&flow);
     let new: Vec<String> = errors(&made).into_iter().filter(|message| !before.contains(message)).collect();
@@ -403,7 +448,9 @@ fn a_team_keeps_a_retry_inside_or_isnt_made() {
     let mut flow = dove_flow::gallery::gallery("reverse-a-function").unwrap();
     let end = |node: &str, port: &str| PortRef { node: NodeId::new(node), port: PortId::new(port) };
     let condition = Condition::Judge { question: "Complete enough to rewrite?".into(), model: String::new() };
-    flow.graph.nodes.push(Node { name: "Enough?".into(), ..Node::new(NodeId::new("enough"), [600., 120.], NodeKind::Branch { condition }) });
+    flow.graph
+        .nodes
+        .push(Node { name: "Enough?".into(), ..Node::new(NodeId::new("enough"), [600., 120.], NodeKind::Branch { condition }) });
     flow.graph.wires.retain(|wire| !(wire.from.node.as_str() == "reverser" && wire.from.port.as_str() == "then"));
     flow.graph.wires.extend([
         Wire::new(WireId::new("e1"), WireKind::RunsNext, end("reverser", "then"), end("enough", "check")),
@@ -453,11 +500,17 @@ fn copies_and_taking_apart_keep_every_setting() {
     let member = team.graph.nodes.iter_mut().find(|node| node.id.as_str() == "s3").unwrap();
     member.name = "Scout".into();
     member.off = true;
-    team.graph.wires.iter_mut().find(|wire| wire.id.as_str() == "v2").unwrap().ask = Some(Ask { purpose: "Check".into(), max: 2, both_ways: true });
+    team.graph.wires.iter_mut().find(|wire| wire.id.as_str() == "v2").unwrap().ask =
+        Some(Ask { purpose: "Check".into(), max: 2, both_ways: true });
     let (edit, _) = ungroup(&research, &[], &NodeId::new("n3"), &mut Ids::for_flow(&research), size).unwrap();
     edit.apply(&mut research);
     let member = research.graph.node(&NodeId::new("s3")).unwrap();
     assert_eq!((member.name.as_str(), member.off), ("Scout", true));
-    let asks = research.graph.wires.iter().find(|wire| wire.from.node.as_str() == "s2" && wire.to.node.as_str() == "s3").and_then(|wire| wire.ask.clone());
+    let asks = research
+        .graph
+        .wires
+        .iter()
+        .find(|wire| wire.from.node.as_str() == "s2" && wire.to.node.as_str() == "s3")
+        .and_then(|wire| wire.ask.clone());
     assert_eq!(asks, Some(Ask { purpose: "Check".into(), max: 2, both_ways: true }));
 }

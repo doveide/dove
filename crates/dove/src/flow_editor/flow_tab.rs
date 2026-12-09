@@ -106,18 +106,20 @@ impl Render for FlowTab {
         };
         let reached = {
             let doc = self.doc.clone();
-            ui::select("flow-on-budget", if on_budget == OnBudget::Stop { "Stop the run" } else { "Pause and ask me" }, None, &t).on_click(move |event, window, cx| {
-                let items = [(OnBudget::Pause, "Pause and ask me"), (OnBudget::Stop, "Stop the run")]
-                    .into_iter()
-                    .map(|(choice, label)| {
-                        let doc = doc.clone();
-                        crate::kit::MenuItem::new(label).checked(choice == on_budget).on_select(move |_, cx| {
-                            doc.update(cx, |doc, cx| doc.update_meta(None, |meta| meta.limits.on_budget = choice, cx));
+            ui::select("flow-on-budget", if on_budget == OnBudget::Stop { "Stop the run" } else { "Pause and ask me" }, None, &t).on_click(
+                move |event, window, cx| {
+                    let items = [(OnBudget::Pause, "Pause and ask me"), (OnBudget::Stop, "Stop the run")]
+                        .into_iter()
+                        .map(|(choice, label)| {
+                            let doc = doc.clone();
+                            crate::kit::MenuItem::new(label).checked(choice == on_budget).on_select(move |_, cx| {
+                                doc.update(cx, |doc, cx| doc.update_meta(None, |meta| meta.limits.on_budget = choice, cx));
+                            })
                         })
-                    })
-                    .collect();
-                super::open_menu(items, event.position(), 200., window, cx);
-            })
+                        .collect();
+                    super::open_menu(items, event.position(), 200., window, cx);
+                },
+            )
         };
         let starts = ui::select("flow-tab-starts", STARTS[start].2, None, &t).on_click(move |event, window, cx| {
             let items = STARTS
@@ -140,10 +142,12 @@ impl Render for FlowTab {
             .p(px(14.))
             .gap(px(14.))
             .child(
-                v_flex()
-                    .gap(px(6.))
-                    .child(label("Name"))
-                    .child(ui::field_box(&t).h(px(32.)).rounded(px(7.)).child(Input::new(&self.name).appearance(false).px_0().py_0().text_size(px(12.5)))),
+                v_flex().gap(px(6.)).child(label("Name")).child(
+                    ui::field_box(&t)
+                        .h(px(32.))
+                        .rounded(px(7.))
+                        .child(Input::new(&self.name).appearance(false).px_0().py_0().text_size(px(12.5))),
+                ),
             )
             .child(
                 v_flex()

@@ -6,16 +6,18 @@
 use std::path::{Path, PathBuf};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, Sizable as _, input::{Input, InputState}};
+use gpui_kit::component::{
+    Icon, Sizable as _,
+    input::{Input, InputState},
+};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use gpui_kit::component::{h_flex, v_flex};
 
 use super::{
-    CONTEXT, CancelTree, CollapseOrParent, CopyEntries, CopyPath, CutEntries, DeleteEntry, DraggedEntries, EditTarget,
-    ExpandOrChild, ExtendNext, ExtendPrevious, FileTree, INDENT, NewFile, NewFolder, OpenSelected, OpenToSide,
-    PasteEntries, ROW_GAP, ROW_PAD, RenameEntry, RowKind, SearchInFolder, SelectNext, SelectPrevious, TreeEvent,
-    card::DragGhost, git_letter,
+    CONTEXT, CancelTree, CollapseOrParent, CopyEntries, CopyPath, CutEntries, DeleteEntry, DraggedEntries, EditTarget, ExpandOrChild,
+    ExtendNext, ExtendPrevious, FileTree, INDENT, NewFile, NewFolder, OpenSelected, OpenToSide, PasteEntries, ROW_GAP, ROW_PAD,
+    RenameEntry, RowKind, SearchInFolder, SelectNext, SelectPrevious, TreeEvent, card::DragGhost, git_letter,
 };
 use crate::{
     kit::{Role, role_icon, spinner},
@@ -32,11 +34,7 @@ impl FileTree {
     /// folder of a file.
     fn drop_folder(&self, ix: usize) -> Option<PathBuf> {
         let row = self.rows.get(ix)?;
-        if row.is_dir && row.kind == RowKind::Entry {
-            Some(row.path.clone())
-        } else {
-            row.path.parent().map(Path::to_path_buf)
-        }
+        if row.is_dir && row.kind == RowKind::Entry { Some(row.path.clone()) } else { row.path.parent().map(Path::to_path_buf) }
     }
 
     fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -75,10 +73,7 @@ impl FileTree {
         let keyed = selected && self.focus_handle.is_focused(window);
         let hovered = self.hovered == Some(ix);
         // Rows being dragged, and items cut until they are pasted.
-        let cut = self
-            .clipped
-            .as_ref()
-            .is_some_and(|clipped| clipped.cut && clipped.paths.iter().any(|path| row.path.starts_with(path)));
+        let cut = self.clipped.as_ref().is_some_and(|clipped| clipped.cut && clipped.paths.iter().any(|path| row.path.starts_with(path)));
         let dimmed = cut || self.dragging.iter().any(|path| row.path.starts_with(path));
         let target = row.is_dir && self.drop_target.as_ref() == Some(&row.path);
         let project = self.deps.project.read(cx);
@@ -98,12 +93,7 @@ impl FileTree {
             let (icon, size) = if row.expanded { (IconName::ChevronDown, 14.) } else { (IconName::ChevronRight, 12.) };
             Icon::new(icon).size(px(size)).text_color(t.text_muted).flex_none().into_any_element()
         } else {
-            h_flex()
-                .flex_none()
-                .gap(px(6.))
-                .child(div().w(px(12.)))
-                .child(file_type(&row.path, &t))
-                .into_any_element()
+            h_flex().flex_none().gap(px(6.)).child(div().w(px(12.))).child(file_type(&row.path, &t)).into_any_element()
         };
         let body = h_flex()
             .id(("tree-row-body", ix))
@@ -141,13 +131,7 @@ impl FileTree {
                     .child(row.name.clone()),
             )
             .when_some(changed, |this, changed| {
-                this.child(
-                    div()
-                        .flex_none()
-                        .text_size(px(11.5))
-                        .text_color(t.text_muted)
-                        .child(format!("{changed} changed")),
-                )
+                this.child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(format!("{changed} changed")))
             })
             .child(div().flex_1())
             .when_some(mark, |this, mark| this.child(self.render_mark(ix, mark.role, mark.mark, &t, cx)))
@@ -302,19 +286,11 @@ impl FileTree {
             .border_1()
             .border_color(if error { t.red } else { t.blue })
             .child(icon)
-            .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&input).small().appearance(false).px_0().text_size(px(13.)),
-                ),
-            )
+            .child(div().flex_1().min_w_0().child(Input::new(&input).small().appearance(false).px_0().text_size(px(13.))))
             .child(
                 // Pinned to the row's edge: an absolute child without an
                 // inset starts after the row's indent padding.
-                canvas(move |area, _, _| bounds.set(Some(area)), |_, _, _, _| {})
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full(),
+                canvas(move |area, _, _| bounds.set(Some(area)), |_, _, _, _| {}).absolute().top_0().left_0().size_full(),
             )
             .into_any_element()
     }
@@ -359,11 +335,7 @@ impl FileTree {
         let details = self.details.contains(path);
         let (toggle, retry, details_path, fix) = (path.to_path_buf(), path.to_path_buf(), path.to_path_buf(), path.to_path_buf());
         let sentence = error.sentence();
-        let prompt = format!(
-            "dove can't read the folder {} in my project: \"{}\". How do I fix that?",
-            path.display(),
-            error.text
-        );
+        let prompt = format!("dove can't read the folder {} in my project: \"{}\". How do I fix that?", path.display(), error.text);
         div()
             .id(("tree-row", ix))
             .w_full()
@@ -390,13 +362,7 @@ impl FileTree {
                             .child(div().flex_1())
                             .child(div().flex_none().text_size(px(11.5)).text_color(t.red).child("can't read")),
                     )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .line_height(px(16.))
-                            .text_color(t.text_secondary)
-                            .child(sentence),
-                    )
+                    .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_secondary).child(sentence))
                     .when(details, |this| {
                         this.child(
                             div()
@@ -411,9 +377,10 @@ impl FileTree {
                         h_flex()
                             .gap(px(10.))
                             .pl(px(19.))
-                            .child(link(("tree-retry", ix), "Retry", t.blue).on_click(cx.listener(
-                                move |this, _, _, cx| this.retry(&retry, cx),
-                            )))
+                            .child(
+                                link(("tree-retry", ix), "Retry", t.blue)
+                                    .on_click(cx.listener(move |this, _, _, cx| this.retry(&retry, cx))),
+                            )
                             .child(link(("tree-details", ix), if details { "Hide details" } else { "Details" }, t.text_secondary).on_click(
                                 cx.listener(move |this, _, _, cx| {
                                     if !this.details.remove(&details_path) {
@@ -460,14 +427,7 @@ impl FileTree {
                     .text_color(if open { t.text_secondary } else { t.text_muted })
                     .children(project.name().to_uppercase().chars().map(|letter| div().child(SharedString::from(letter.to_string())))),
             )
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(11.5))
-                    .text_color(t.text_faint)
-                    .child(home_relative(&written(project.root()))),
-            )
+            .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_faint).child(home_relative(&written(project.root()))))
     }
 
     /// While the index is read: how many files so far, and how far along.
@@ -487,12 +447,7 @@ impl FileTree {
                     .child(div().text_size(px(12.)).text_color(t.text_secondary).child(format!("Reading {} files", thousands(read))))
                     .child(div().flex_1())
                     .when_some(done, |this, done| {
-                        this.child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(t.text_muted)
-                                .child(format!("{}%", (done * 100.).round() as u32)),
-                        )
+                        this.child(div().text_size(px(11.5)).text_color(t.text_muted).child(format!("{}%", (done * 100.).round() as u32)))
                     }),
             )
             .child(progress_bar(done.unwrap_or(0.), 3., true, t))
@@ -501,7 +456,13 @@ impl FileTree {
                 if skipped.is_empty() {
                     return this;
                 }
-                this.child(div().text_size(px(11.)).line_height(px(15.)).text_color(t.text_muted).child(format!("Skipping {} (from .gitignore)", super::and_list(&skipped))))
+                this.child(
+                    div()
+                        .text_size(px(11.))
+                        .line_height(px(15.))
+                        .text_color(t.text_muted)
+                        .child(format!("Skipping {} (from .gitignore)", super::and_list(&skipped))),
+                )
             })
     }
 
@@ -515,15 +476,27 @@ impl FileTree {
             .get(&root)
             .and_then(|listing| listing.as_ref().ok())
             .map(|entries| {
-                let mut folders: Vec<(usize, PathBuf, SharedString, bool)> =
-                    entries.iter().filter(|entry| entry.is_dir).enumerate().map(|(ix, entry)| (ix, entry.path.clone(), entry.name.clone(), skipped.contains(&entry.name))).collect();
+                let mut folders: Vec<(usize, PathBuf, SharedString, bool)> = entries
+                    .iter()
+                    .filter(|entry| entry.is_dir)
+                    .enumerate()
+                    .map(|(ix, entry)| (ix, entry.path.clone(), entry.name.clone(), skipped.contains(&entry.name)))
+                    .collect();
                 // The folders reading skips go last, greyed.
                 folders.sort_by_key(|(_, _, _, skipped)| *skipped);
                 folders
             })
             .unwrap_or_default();
         // (chevron, indent, bar width): what the design's unread rows look like.
-        let skeleton = [(true, 26., 90.), (true, 26., 120.), (false, 26., 70.), (false, 26., 110.), (false, 12., 80.), (false, 12., 100.), (false, 12., 60.)];
+        let skeleton = [
+            (true, 26., 90.),
+            (true, 26., 120.),
+            (false, 26., 70.),
+            (false, 26., 110.),
+            (false, 12., 80.),
+            (false, 12., 100.),
+            (false, 12., 60.),
+        ];
         v_flex()
             .children(folders.into_iter().map(|(ix, path, name, skipped)| {
                 h_flex()
@@ -536,7 +509,15 @@ impl FileTree {
                     .hover(|this| this.bg(t.veil(0x0a)))
                     .child(Icon::new(IconName::ChevronRight).size(px(12.)).text_color(t.text_muted))
                     .child(Icon::new(IconName::FolderOpen).size(px(14.)).text_color(if skipped { t.text_faint } else { t.text_muted }))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(if skipped { t.text_faint } else { t.text }).child(name))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .text_color(if skipped { t.text_faint } else { t.text })
+                            .child(name),
+                    )
                     .when(skipped, |this| this.child(div().flex_none().text_size(px(11.)).text_color(t.text_faint).child("skipped")))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(&path, cx)))
             }))
@@ -561,13 +542,20 @@ impl FileTree {
         let read_only = self.read_only(cx);
         let mut actions = h_flex().gap(px(8.)).pt(px(4.));
         if !read_only {
-            for (id, icon, label, folder) in
-                [("tree-empty-new-file", IconName::Plus, "New file", false), ("tree-empty-new-folder", IconName::FolderPlus, "New folder", true)]
-            {
-                actions = actions.child(state_button(id, Some(icon), label, t, cx.listener(move |this, _, window, cx| {
-                    let root = this.root(cx);
-                    this.start_new(root, folder, window, cx);
-                })));
+            for (id, icon, label, folder) in [
+                ("tree-empty-new-file", IconName::Plus, "New file", false),
+                ("tree-empty-new-folder", IconName::FolderPlus, "New folder", true),
+            ] {
+                actions = actions.child(state_button(
+                    id,
+                    Some(icon),
+                    label,
+                    t,
+                    cx.listener(move |this, _, window, cx| {
+                        let root = this.root(cx);
+                        this.start_new(root, folder, window, cx);
+                    }),
+                ));
             }
         }
         centred_state(
@@ -807,15 +795,12 @@ impl Render for FileTree {
                     .children(reading_view)
                     .when(!empty && !reading, |this| {
                         this.child(
-                            list(
-                                self.list.clone(),
-                                cx.processor(|this, ix: usize, window, cx| this.render_row(ix, window, cx)),
-                            )
-                            .size_full()
-                            // Room for the first and last rows' focus ring
-                            // (drawn outside the row), which the list clips.
-                            .pt(px(4.))
-                            .pb(px(4.)),
+                            list(self.list.clone(), cx.processor(|this, ix: usize, window, cx| this.render_row(ix, window, cx)))
+                                .size_full()
+                                // Room for the first and last rows' focus ring
+                                // (drawn outside the row), which the list clips.
+                                .pt(px(4.))
+                                .pb(px(4.)),
                         )
                     }),
             )

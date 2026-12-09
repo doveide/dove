@@ -41,9 +41,7 @@ pub fn outcome(call: &ToolCall) -> Option<Outcome> {
     if let Some(pattern) = rules::refused_pattern(output) {
         return Some(Outcome::Stopped(pattern.to_owned()));
     }
-    output
-        .split_once(" is set to Never in Settings › Agents")
-        .map(|(doing, _)| Outcome::Stopped(doing.to_lowercase()))
+    output.split_once(" is set to Never in Settings › Agents").map(|(doing, _)| Outcome::Stopped(doing.to_lowercase()))
 }
 
 /// A call's command line, from its title (`$ cargo bench …`).
@@ -77,7 +75,14 @@ pub fn next_program(items: &[Item], item: usize) -> Option<String> {
 /// The outcome of `call`, drawn. `task` is the task's session (the
 /// chat's), `agent` the agent whose call it was (`None`: the lead), `next`
 /// what it ran next, `at` when the call came.
-pub fn render_outcome(task: &Entity<AgentSession>, call: &ToolCall, next: Option<String>, agent: Option<&str>, at: Option<std::time::SystemTime>, cx: &mut App) -> AnyElement {
+pub fn render_outcome(
+    task: &Entity<AgentSession>,
+    call: &ToolCall,
+    next: Option<String>,
+    agent: Option<&str>,
+    at: Option<std::time::SystemTime>,
+    cx: &mut App,
+) -> AnyElement {
     let Some(outcome) = outcome(call) else { return div().into_any_element() };
     let t = tokens(cx);
     let command = command_of(call);
@@ -95,8 +100,17 @@ pub fn render_outcome(task: &Entity<AgentSession>, call: &ToolCall, next: Option
                     .flex_1()
                     .min_w_0()
                     .gap(px(2.))
-                    .child(div().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(format!("You said no to {}", program(&command))))
-                    .children(reason.map(|reason| div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(format!("\u{201c}{reason}\u{201d}")))),
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(15.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text)
+                            .child(format!("You said no to {}", program(&command))),
+                    )
+                    .children(reason.map(|reason| {
+                        div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(format!("\u{201c}{reason}\u{201d}"))
+                    })),
             )
             .into_any_element(),
         Outcome::Stopped(pattern) => {
@@ -150,7 +164,14 @@ pub fn render_outcome(task: &Entity<AgentSession>, call: &ToolCall, next: Option
                                 .w_full()
                                 .gap(px(6.))
                                 .child(Icon::new(IconName::Ban).size(px(15.)).text_color(t.red))
-                                .child(div().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Stopped by your rule"))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .line_height(px(15.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.text)
+                                        .child("Stopped by your rule"),
+                                )
                                 .child(div().flex_1())
                                 .child(div().text_size(px(11.)).text_color(t.text_muted).child(when)),
                         )
@@ -197,7 +218,7 @@ pub fn render_outcome(task: &Entity<AgentSession>, call: &ToolCall, next: Option
                         ),
                 )
                 .into_any_element()
-        },
+        }
     }
 }
 
@@ -205,7 +226,8 @@ pub fn render_outcome(task: &Entity<AgentSession>, call: &ToolCall, next: Option
 /// in the user's own file, used up by the next call of it), and tell the
 /// agent (`None`: the lead) it may run it now.
 fn allow_once(task: &Entity<AgentSession>, agent: Option<&str>, command: &str, window: &mut Window, cx: &mut App) {
-    let mut rule = Rule::new(Target::Command, Effect::Allow, vec![command.to_owned()], Some(crate::tasks::title(task.read(cx)).to_string()));
+    let mut rule =
+        Rule::new(Target::Command, Effect::Allow, vec![command.to_owned()], Some(crate::tasks::title(task.read(cx)).to_string()));
     rule.once = true;
     let Some(agent_dir) = dove_agents::native::agent_dir() else {
         crate::workspace::notify(window, cx, crate::project::NoticeLevel::Error, "Couldn't allow it: dove's folder isn't found.");
@@ -219,7 +241,7 @@ fn allow_once(task: &Entity<AgentSession>, agent: Option<&str>, command: &str, w
     task.update(cx, |task, cx| match agent {
         Some(name) => {
             task.command(dove_agents::Command::Message { to: name.into(), text, attachments: Vec::new() }, cx);
-        },
+        }
         None => task.steer(text, Vec::new(), cx),
     });
 }
@@ -251,7 +273,10 @@ mod tests {
         assert_eq!(outcome(&failed(&dove_agent::approval::denied(Some("Too slow.")))), Some(Outcome::SaidNo(Some("Too slow.".into()))));
         assert_eq!(outcome(&failed(dove_agent::approval::DENIED)), Some(Outcome::SaidNo(None)));
         assert_eq!(outcome(&failed(&rules::refusal("rm -rf *"))), Some(Outcome::Stopped("rm -rf *".into())));
-        assert_eq!(outcome(&failed(&dove_agent::permissions::refusal(dove_agent::permissions::Category::Delete))), Some(Outcome::Stopped("deleting files".into())));
+        assert_eq!(
+            outcome(&failed(&dove_agent::permissions::refusal(dove_agent::permissions::Category::Delete))),
+            Some(Outcome::Stopped("deleting files".into()))
+        );
         assert_eq!(outcome(&failed("error: no such file")), None);
         let mut ran = failed(dove_agent::approval::DENIED);
         ran.status = ToolStatus::Done;

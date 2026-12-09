@@ -69,13 +69,5 @@ pub fn dove_mark(width: f32, ground: Ground) -> Div {
 /// icon (the start page, the first-run welcome, the tray card).
 pub fn dove_tile(size: f32, radius: f32, mark_width: f32, t: &Tokens) -> Div {
     let (bg, ground): (Hsla, _) = if t.dark { (rgb(0xffffff).into(), Ground::Light) } else { (rgb(0x1c1c1e).into(), Ground::Dark) };
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(size))
-        .rounded(px(radius))
-        .bg(bg)
-        .child(dove_mark(mark_width, ground))
+    div().flex().flex_none().items_center().justify_center().size(px(size)).rounded(px(radius)).bg(bg).child(dove_mark(mark_width, ground))
 }

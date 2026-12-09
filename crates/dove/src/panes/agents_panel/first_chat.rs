@@ -64,13 +64,22 @@ fn lines(project: &Project, cx: &App) -> Vec<String> {
     if !connected.is_empty() {
         lines.push(format!("{} connected", joined(&connected)));
         let limit: f64 = store::get("spend.daily_limit", None);
-        lines.push(if limit > 0. { format!("Who does what is set · {} a day limit", dollars(limit)) } else { "Who does what is set".to_string() });
+        lines.push(if limit > 0. {
+            format!("Who does what is set · {} a day limit", dollars(limit))
+        } else {
+            "Who does what is set".to_string()
+        });
     }
     lines
 }
 
 /// The greeting over the panel's box; `on_try` starts one of the tries.
-pub(super) fn render(project: &Project, on_try: impl Fn(&'static str, &mut Window, &mut App) + Clone + 'static, t: &Tokens, cx: &App) -> AnyElement {
+pub(super) fn render(
+    project: &Project,
+    on_try: impl Fn(&'static str, &mut Window, &mut App) + Clone + 'static,
+    t: &Tokens,
+    cx: &App,
+) -> AnyElement {
     let done = lines(project, cx).into_iter().fold(v_flex().gap(px(5.)), |column, line| {
         column.child(
             h_flex()
@@ -108,14 +117,29 @@ pub(super) fn render(project: &Project, on_try: impl Fn(&'static str, &mut Windo
         .pt(px(14.))
         .px(px(14.))
         .pb(px(12.))
-        .child(div().text_size(px(13.5)).line_height(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(format!("{} is ready.", project.name())))
+        .child(
+            div()
+                .text_size(px(13.5))
+                .line_height(px(16.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.text)
+                .child(format!("{} is ready.", project.name())),
+        )
         .child(done)
-        .child(div().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).text_color(t.text_secondary).child("Some first things to try"))
+        .child(
+            div()
+                .text_size(px(12.))
+                .line_height(px(15.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text_secondary)
+                .child("Some first things to try"),
+        )
         .child(tries)
         .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(format!(
-            "{} finds any file or command. Tasks you start here run in the Agents tab.",
-            crate::palette::keys_for(&crate::actions::CommandPalette, cx).unwrap_or_else(|| crate::actions::keys_name(crate::actions::secondary!("k")))
-        )))
+                "{} finds any file or command. Tasks you start here run in the Agents tab.",
+                crate::palette::keys_for(&crate::actions::CommandPalette, cx)
+                    .unwrap_or_else(|| crate::actions::keys_name(crate::actions::secondary!("k")))
+            )))
         .into_any_element()
 }
 

@@ -82,20 +82,32 @@ pub(crate) fn trouble(class: ErrorClass, error: &str) -> Option<Trouble> {
         ErrorClass::Auth => Some(Trouble::Key),
         ErrorClass::Overflow => Some(Trouble::TooBig),
         ErrorClass::Retryable => {
-            const OFFLINE: &[&str] = &["dns", "failed to lookup", "no such host", "network is unreachable", "network unreachable", "name or service not known", "nodename nor servname"];
+            const OFFLINE: &[&str] = &[
+                "dns",
+                "failed to lookup",
+                "no such host",
+                "network is unreachable",
+                "network unreachable",
+                "name or service not known",
+                "nodename nor servname",
+            ];
             Some(if OFFLINE.iter().any(|word| text.contains(word)) { Trouble::Offline } else { Trouble::Down })
-        },
+        }
         ErrorClass::Fatal => {
-            let gone = ["not found", "does not exist", "no longer", "deprecated", "retired", "decommissioned", "no endpoints"].iter().any(|word| text.contains(word));
+            let gone = ["not found", "does not exist", "no longer", "deprecated", "retired", "decommissioned", "no endpoints"]
+                .iter()
+                .any(|word| text.contains(word));
             (text.contains("model") && gone).then_some(Trouble::Retired)
-        },
+        }
     }
 }
 
 /// A provider asking dove to slow down (rather than one that is down).
 pub(crate) fn rate_limited(error: &str) -> bool {
     let text = error.to_lowercase();
-    ["429", "rate limit", "rate_limit", "too many requests", "overloaded", "slow down", "retry after"].iter().any(|word| text.contains(word))
+    ["429", "rate limit", "rate_limit", "too many requests", "overloaded", "slow down", "retry after"]
+        .iter()
+        .any(|word| text.contains(word))
 }
 
 /// "Anthropic", "OpenRouter", "DeepSeek".
@@ -110,7 +122,7 @@ pub(crate) fn provider_name(provider: &str) -> String {
         other => {
             let mut chars = other.chars();
             chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
-        },
+        }
     }
 }
 
@@ -137,7 +149,7 @@ pub(crate) fn short_error(error: &str) -> String {
         Some(rest) => {
             let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
             (Some(digits.clone()), rest[digits.len()..].trim_start_matches([':', ' ']))
-        },
+        }
         None => (None, error),
     };
     let message = serde_json::from_str::<serde_json::Value>(rest)
@@ -193,7 +205,9 @@ fn name_key(model: &Model) -> String {
 /// their ids without the vendor ("anthropic/claude-opus-5.5" =
 /// "claude-opus-5-5"), match with only letters and digits.
 fn same_model(a: &Model, b: &Model) -> bool {
-    let id_key = |model: &Model| model.id.rsplit('/').next().unwrap_or(&model.id).to_lowercase().chars().filter(char::is_ascii_alphanumeric).collect::<String>();
+    let id_key = |model: &Model| {
+        model.id.rsplit('/').next().unwrap_or(&model.id).to_lowercase().chars().filter(char::is_ascii_alphanumeric).collect::<String>()
+    };
     a.provider != b.provider && (name_key(a) == name_key(b) || id_key(a) == id_key(b))
 }
 
@@ -238,7 +252,10 @@ impl Agent {
 
     /// Who the pause is about: the flow step, else the agent's name.
     pub(super) fn step_name(&self) -> Option<String> {
-        self.node.as_ref().and_then(|node| self.flow_run.as_ref().map(|run| run.title(node))).or_else(|| self.agent_name.as_deref().map(str::to_owned))
+        self.node
+            .as_ref()
+            .and_then(|node| self.flow_run.as_ref().map(|run| run.title(node)))
+            .or_else(|| self.agent_name.as_deref().map(str::to_owned))
     }
 
     /// Show `approval` (relayed through the desk for a worker); whether it was relayed.
@@ -248,11 +265,11 @@ impl Agent {
                 (self.emit)(Event::ApprovalRequested(approval.clone()));
                 desk.request(approval, self.tx.clone());
                 true
-            },
+            }
             _ => {
                 (self.emit)(Event::ApprovalRequested(approval));
                 false
-            },
+            }
         }
     }
 
@@ -297,7 +314,8 @@ impl Agent {
     /// Models the same as `model` under another provider: connected ones
     /// first, then ones that need a key.
     fn elsewhere(&self, model: &Model) -> (Vec<Model>, Vec<Model>) {
-        let connected: Vec<Model> = self.shared.catalog.available(&*self.shared.creds).into_iter().filter(|other| same_model(model, other)).collect();
+        let connected: Vec<Model> =
+            self.shared.catalog.available(&*self.shared.creds).into_iter().filter(|other| same_model(model, other)).collect();
         let mut unconnected: Vec<Model> = self
             .shared
             .catalog
@@ -368,7 +386,10 @@ impl Agent {
         }
         self.lower(&id, relayed);
         if let Some(selector) = switched {
-            let name = connected.iter().find(|other| format!("{}/{}", other.provider, other.id) == selector).map(|other| format!("{} via {}", other.name, provider_name(&other.provider)));
+            let name = connected
+                .iter()
+                .find(|other| format!("{}/{}", other.provider, other.id) == selector)
+                .map(|other| format!("{} via {}", other.name, provider_name(&other.provider)));
             self.set_model(&selector);
             let who = self.step_name().unwrap_or_else(|| "the task".to_owned());
             self.notice(NoticeLevel::Info, format!("You switched {who} to {}", name.unwrap_or(selector)));
@@ -391,13 +412,21 @@ impl Agent {
         let (connected, unconnected) = self.elsewhere(model);
         let option = |id: String, label: String, kind| ApprovalOption { id: id.into(), label, kind };
         let mut options = Vec::new();
-        let mut card = vec![("kind", trouble.kind().to_owned()), ("who", step.clone().unwrap_or_default()), ("provider", provider.clone()), ("since", now_ms().to_string()), ("model", format!("{}/{}", model.provider, model.id)), ("name", model.name.to_string())];
+        let mut card = vec![
+            ("kind", trouble.kind().to_owned()),
+            ("who", step.clone().unwrap_or_default()),
+            ("provider", provider.clone()),
+            ("since", now_ms().to_string()),
+            ("model", format!("{}/{}", model.provider, model.id)),
+            ("name", model.name.to_string()),
+        ];
         // What "Have Analyst send less" tells Analyst.
         let mut less_note = String::new();
         let (title, reason) = match trouble {
             Trouble::Key => (format!("{provider} says the key is no longer valid."), format!("{provider} key not valid")),
             Trouble::Down => {
-                let whose = step.as_ref().map_or_else(|| format!("{} goes", model.name), |step| format!("{step}'s model, {}, goes", model.name));
+                let whose =
+                    step.as_ref().map_or_else(|| format!("{} goes", model.name), |step| format!("{step}'s model, {}, goes", model.name));
                 // What every try ran into: "can't reach" only when no
                 // connection opened, else "the answer from Venice broke off".
                 let failed = failure_kind(error);
@@ -406,7 +435,7 @@ impl Agent {
                 card.push(("cause", failed.to_string()));
                 let how = if failed == FailureKind::Connect { "which isn't answering" } else { "which keeps failing" };
                 (format!("{whose} through {provider}, {how}."), failed.phrase(&provider))
-            },
+            }
             Trouble::Offline if look => ("You're offline. It goes on by itself when you're back.".to_owned(), "offline".to_owned()),
             Trouble::Offline => ("You're offline.".to_owned(), "offline".to_owned()),
             Trouble::TooBig => {
@@ -428,7 +457,11 @@ impl Agent {
                     let cost = tokens as f64 / 1e6 * bigger.pricing.input;
                     card.push(("bigger_window", bigger.context_window.to_string()));
                     card.push(("bigger_cost", format!("{cost:.2}")));
-                    options.push(option(format!("bigger:{}/{}", bigger.provider, bigger.id), format!("Use {} for this step", bigger.name), ApprovalKind::AllowOnce));
+                    options.push(option(
+                        format!("bigger:{}/{}", bigger.provider, bigger.id),
+                        format!("Use {} for this step", bigger.name),
+                        ApprovalKind::AllowOnce,
+                    ));
                 }
                 // The step whose result it mostly is can send less.
                 if let (Some(run), Some(node)) = (&self.flow_run, &self.node)
@@ -445,50 +478,79 @@ impl Agent {
                     options.push(option(format!("less:{from}"), format!("Have {title} send less"), ApprovalKind::Choice));
                 }
                 let whose = step.as_ref().map_or_else(|| "The input".to_owned(), |step| format!("{step}'s input"));
-                (format!("{whose} is {} tokens. {} can take {}.", tokens_short(tokens), model.name, tokens_short(window)), format!("too much for {}", model.name))
-            },
+                (
+                    format!("{whose} is {} tokens. {} can take {}.", tokens_short(tokens), model.name, tokens_short(window)),
+                    format!("too much for {}", model.name),
+                )
+            }
             Trouble::Retired => {
                 let all = self.shared.catalog.all();
                 let next = successor(model, &all);
                 let replaced = next.map_or_else(String::new, |next| {
-                    let price = if next.pricing.input == model.pricing.input && next.pricing.output == model.pricing.output { " at the same price" } else { "" };
+                    let price = if next.pricing.input == model.pricing.input && next.pricing.output == model.pricing.output {
+                        " at the same price"
+                    } else {
+                        ""
+                    };
                     format!(" {} replaced it{price}.", next.name)
                 });
                 if let Some(next) = next {
                     card.push(("next", format!("{}/{}", next.provider, next.id)));
                     card.push(("next_name", next.name.to_string()));
-                    options.push(option(format!("this-run:{}/{}", next.provider, next.id), "This run only".into(), ApprovalKind::AllowOnce));
+                    options.push(option(
+                        format!("this-run:{}/{}", next.provider, next.id),
+                        "This run only".into(),
+                        ApprovalKind::AllowOnce,
+                    ));
                 }
                 (format!("{provider} no longer offers {}.{replaced}", model.name), "model retired".to_owned())
-            },
+            }
         };
         if matches!(trouble, Trouble::Key | Trouble::Down)
             && let Some(other) = connected.first()
         {
-            options.push(option(format!("via:{}/{}", other.provider, other.id), format!("Use {} through {}", other.name, provider_name(&other.provider)), ApprovalKind::AllowOnce));
+            options.push(option(
+                format!("via:{}/{}", other.provider, other.id),
+                format!("Use {} through {}", other.name, provider_name(&other.provider)),
+                ApprovalKind::AllowOnce,
+            ));
         }
         match trouble {
             Trouble::Key => options.push(option("key".into(), format!("Update the {provider} key"), ApprovalKind::Choice)),
             Trouble::Down => {
                 if let Some(other) = unconnected.first() {
-                    options.push(option(format!("connect:{}", other.provider), format!("Use {} directly", provider_name(&other.provider)), ApprovalKind::Choice));
+                    options.push(option(
+                        format!("connect:{}", other.provider),
+                        format!("Use {} directly", provider_name(&other.provider)),
+                        ApprovalKind::Choice,
+                    ));
                 }
                 options.push(option("wait".into(), "Keep waiting".into(), ApprovalKind::Choice));
-            },
+            }
             Trouble::Offline => options.push(option("wait".into(), "Keep waiting".into(), ApprovalKind::Choice)),
-            Trouble::TooBig | Trouble::Retired => {},
+            Trouble::TooBig | Trouble::Retired => {}
         }
         options.push(option("model".into(), format!("Use another model for {for_whom}"), ApprovalKind::Typed));
         options.push(option("stop".into(), "Stop and keep what's done".into(), ApprovalKind::RejectOnce));
         let id = self.pause_id("");
         let said = short_error(error);
-        let approval = Approval { id: id.clone(), title, detail: Some(format!("{reason}\n{said}\n{}", facts(&card))), tool: None, options, request: None };
+        let approval = Approval {
+            id: id.clone(),
+            title,
+            detail: Some(format!("{reason}\n{said}\n{}", facts(&card))),
+            tool: None,
+            options,
+            request: None,
+        };
         if let (Some(run), Some(node)) = (&self.flow_run, &self.node) {
             run.paused(node, &reason, &said);
         }
         self.notice(NoticeLevel::Warning, format!("Paused: {reason}. Its work so far is kept."));
         if !look && matches!(trouble, Trouble::Down | Trouble::Offline) {
-            self.notice(NoticeLevel::Warning, format!("Tried again {MAX_AUTO_RESUMES} times and it failed the same way. Waiting for you: Try again sends it once more."));
+            self.notice(
+                NoticeLevel::Warning,
+                format!("Tried again {MAX_AUTO_RESUMES} times and it failed the same way. Waiting for you: Try again sends it once more."),
+            );
         }
         let relayed = self.raise(approval);
         self.set_status(Status::NeedsYou);
@@ -506,7 +568,10 @@ impl Agent {
                 if let Some(selector) = switch {
                     self.set_model(selector);
                     let name = if picked.starts_with("via:") {
-                        connected.iter().find(|other| format!("{}/{}", other.provider, other.id) == selector).map(|other| format!("{} via {}", other.name, provider_name(&other.provider)))
+                        connected
+                            .iter()
+                            .find(|other| format!("{}/{}", other.provider, other.id) == selector)
+                            .map(|other| format!("{} via {}", other.name, provider_name(&other.provider)))
                     } else {
                         self.model.as_ref().map(|model| model.name.to_string())
                     };
@@ -517,17 +582,25 @@ impl Agent {
                         self.set_model(selector);
                         let name = self.model.as_ref().map_or_else(|| selector.to_owned(), |model| model.name.to_string());
                         break (Paused::Again, Some(format!("You switched {for_whom} to {name}")));
-                    },
+                    }
                     ("stop", _) => break (Paused::Stop, None),
                     (less, typed) if less.starts_with("less:") => {
                         if let (Some(run), Some(node)) = (&self.flow_run, &self.node) {
                             let to: NodePath = less.trim_start_matches("less:").into();
                             let title = run.title(&to);
-                            run.send_back(node, to, &format!("You asked {title} to send {for_whom} less"), typed.unwrap_or(less_note.as_str()));
-                            break (Paused::SentBack(format!("Sent back to {title}: {for_whom}'s input was too much for {}", model.name)), None);
+                            run.send_back(
+                                node,
+                                to,
+                                &format!("You asked {title} to send {for_whom} less"),
+                                typed.unwrap_or(less_note.as_str()),
+                            );
+                            break (
+                                Paused::SentBack(format!("Sent back to {title}: {for_whom}'s input was too much for {}", model.name)),
+                                None,
+                            );
                         }
-                    },
-                    _ => {},
+                    }
+                    _ => {}
                 }
             }
             // Try again on the chat's card: the request goes again now.
@@ -597,7 +670,10 @@ mod tests {
 
     #[test]
     fn a_short_error_is_status_and_message() {
-        assert_eq!(short_error(r#"HTTP 401: {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#), "401 · invalid x-api-key");
+        assert_eq!(
+            short_error(r#"HTTP 401: {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#),
+            "401 · invalid x-api-key"
+        );
         assert_eq!(short_error("connection reset\nmore"), "connection reset");
         assert_eq!(provider_name("openrouter"), "OpenRouter");
         assert_eq!(provider_name("anthropic"), "Anthropic");
@@ -629,7 +705,11 @@ mod tests {
             compat: Default::default(),
             headers: Vec::new(),
         };
-        let models = vec![model("deepseek/deepseek-v4", "DeepSeek V4"), model("deepseek/deepseek-v4.1", "DeepSeek V4.1"), model("openai/gpt-6", "GPT 6")];
+        let models = vec![
+            model("deepseek/deepseek-v4", "DeepSeek V4"),
+            model("deepseek/deepseek-v4.1", "DeepSeek V4.1"),
+            model("openai/gpt-6", "GPT 6"),
+        ];
         assert_eq!(successor(&models[0], &models).map(|next| &*next.name), Some("DeepSeek V4.1"));
         assert_eq!(successor(&models[2], &models), None);
     }

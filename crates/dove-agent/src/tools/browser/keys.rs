@@ -113,10 +113,7 @@ fn parse_chord(token: &str) -> Result<Chord, String> {
     };
     let mut modifiers = Vec::new();
     for name in held.split('+').filter(|name| !name.is_empty()) {
-        modifiers.push(
-            modifier(name)
-                .ok_or_else(|| format!("Unknown modifier {name:?} in {token:?}; use Control, Shift, Alt or Meta."))?,
-        );
+        modifiers.push(modifier(name).ok_or_else(|| format!("Unknown modifier {name:?} in {token:?}; use Control, Shift, Alt or Meta."))?);
     }
     let mut key = match named(last).or_else(|| modifier(last)) {
         Some(key) => key,

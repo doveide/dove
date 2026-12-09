@@ -28,7 +28,11 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(2);
 const SERVICE: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
 
-#[zbus::proxy(interface = "org.freedesktop.Notifications", default_service = "org.freedesktop.Notifications", default_path = "/org/freedesktop/Notifications")]
+#[zbus::proxy(
+    interface = "org.freedesktop.Notifications",
+    default_service = "org.freedesktop.Notifications",
+    default_path = "/org/freedesktop/Notifications"
+)]
 trait Notifications {
     fn notify(
         &self,
@@ -128,7 +132,13 @@ impl Centre {
 }
 
 /// The centre's thread: each job in turn, until the centre is dropped.
-fn serve(proxy: &NotificationsProxyBlocking<'static>, app_name: &str, icon: Option<PathBuf>, shown: &Mutex<Shown>, jobs: mpsc::Receiver<Job>) {
+fn serve(
+    proxy: &NotificationsProxyBlocking<'static>,
+    app_name: &str,
+    icon: Option<PathBuf>,
+    shown: &Mutex<Shown>,
+    jobs: mpsc::Receiver<Job>,
+) {
     let lock = || shown.lock().unwrap_or_else(PoisonError::into_inner);
     let icon = icon.map(|icon| icon.to_string_lossy().into_owned()).unwrap_or_default();
     for job in jobs {
@@ -166,12 +176,8 @@ fn dbus(error: zbus::Error) -> Error {
 /// The daemon's signals, on a thread of their own: a click hands back what
 /// the notification carries, a close forgets it.
 fn listen(connection: Connection, shown: Arc<Mutex<Shown>>, on_activate: Box<dyn Fn(Activation) + Send + Sync>) -> Result<()> {
-    let rule = zbus::MatchRule::builder()
-        .msg_type(MessageType::Signal)
-        .interface(SERVICE)
-        .and_then(|rule| rule.path(PATH))
-        .map_err(dbus)?
-        .build();
+    let rule =
+        zbus::MatchRule::builder().msg_type(MessageType::Signal).interface(SERVICE).and_then(|rule| rule.path(PATH)).map_err(dbus)?.build();
     let messages = MessageIterator::for_match_rule(rule, &connection, Some(64)).map_err(dbus)?;
     std::thread::Builder::new().name("notifications".into()).spawn(move || {
         for message in messages.flatten() {

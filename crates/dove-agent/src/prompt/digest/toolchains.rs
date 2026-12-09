@@ -28,18 +28,45 @@ struct Probe {
 }
 
 const PROBES: &[Probe] = &[
-    Probe { label: "cargo", programs: &["cargo"], args: &["--version"], parse: |out| word_after(out, "cargo ").map(|v| format!("cargo {v}")) },
-    Probe { label: "node", programs: &["node"], args: &["--version"], parse: |out| first_word(out).map(|v| format!("node {}", v.trim_start_matches('v'))) },
+    Probe {
+        label: "cargo",
+        programs: &["cargo"],
+        args: &["--version"],
+        parse: |out| word_after(out, "cargo ").map(|v| format!("cargo {v}")),
+    },
+    Probe {
+        label: "node",
+        programs: &["node"],
+        args: &["--version"],
+        parse: |out| first_word(out).map(|v| format!("node {}", v.trim_start_matches('v'))),
+    },
     Probe { label: "npm", programs: &["npm"], args: &["--version"], parse: |out| first_word(out).map(|v| format!("npm {v}")) },
-    Probe { label: "cmake", programs: &["cmake"], args: &["--version"], parse: |out| word_after(out, "cmake version ").map(|v| format!("cmake {v}")) },
+    Probe {
+        label: "cmake",
+        programs: &["cmake"],
+        args: &["--version"],
+        parse: |out| word_after(out, "cmake version ").map(|v| format!("cmake {v}")),
+    },
     Probe { label: "ninja", programs: &["ninja"], args: &["--version"], parse: |out| first_word(out).map(|v| format!("ninja {v}")) },
     Probe {
         label: "g++",
         programs: &["g++"],
         args: &["--version"],
-        parse: |out| out.lines().next()?.split_whitespace().last().filter(|v| v.starts_with(|c: char| c.is_ascii_digit())).map(|v| format!("g++ {v}")),
+        parse: |out| {
+            out.lines()
+                .next()?
+                .split_whitespace()
+                .last()
+                .filter(|v| v.starts_with(|c: char| c.is_ascii_digit()))
+                .map(|v| format!("g++ {v}"))
+        },
     },
-    Probe { label: "clang++", programs: &["clang++"], args: &["--version"], parse: |out| word_after(out, "version ").map(|v| format!("clang++ {v}")) },
+    Probe {
+        label: "clang++",
+        programs: &["clang++"],
+        args: &["--version"],
+        parse: |out| word_after(out, "version ").map(|v| format!("clang++ {v}")),
+    },
     Probe { label: "go", programs: &["go"], args: &["version"], parse: |out| word_after(out, "go version go").map(|v| format!("go {v}")) },
     Probe { label: "dotnet", programs: &["dotnet"], args: &["--version"], parse: |out| first_word(out).map(|v| format!("dotnet {v}")) },
     Probe {
@@ -74,9 +101,7 @@ pub(super) fn installed(wait: Duration) -> Option<String> {
     start();
     let (done, ready) = &*INSTALLED;
     let guard = done.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (guard, _) = ready
-        .wait_timeout_while(guard, wait, |line| line.is_none())
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (guard, _) = ready.wait_timeout_while(guard, wait, |line| line.is_none()).unwrap_or_else(std::sync::PoisonError::into_inner);
     guard.clone()
 }
 
@@ -92,7 +117,11 @@ fn probe_all() -> Vec<Found> {
     let started = Instant::now();
     let mut jobs: Vec<Job> = PROBES
         .iter()
-        .map(|probe| -> Job { Box::new(move || Some(probe.programs.iter().find_map(|name| run(name, probe.args)).and_then(|out| (probe.parse)(&out)).ok_or(probe.label))) })
+        .map(|probe| -> Job {
+            Box::new(move || {
+                Some(probe.programs.iter().find_map(|name| run(name, probe.args)).and_then(|out| (probe.parse)(&out)).ok_or(probe.label))
+            })
+        })
         .collect();
     jobs.insert(1, Box::new(|| Some(python())));
     jobs.push(Box::new(|| visual_studio().map(Ok)));
@@ -114,13 +143,17 @@ fn side_by_side(jobs: Vec<Job>) -> Vec<Option<Found>> {
 /// found: go, java.` A C++ compiler counts as missing only when none is.
 pub(super) fn line(found: &[Result<String, &'static str>]) -> String {
     let compilers = ["g++", "clang++"];
-    let any_compiler = found.iter().any(|item| item.as_ref().is_ok_and(|text| compilers.iter().any(|c| text.starts_with(c)) || text.starts_with("Visual Studio")));
+    let any_compiler = found
+        .iter()
+        .any(|item| item.as_ref().is_ok_and(|text| compilers.iter().any(|c| text.starts_with(c)) || text.starts_with("Visual Studio")));
     let present: Vec<&str> = found.iter().filter_map(|item| item.as_deref().ok()).collect();
-    let mut missing: Vec<&str> = found.iter().filter_map(|item| item.as_ref().err().copied()).filter(|label| !compilers.contains(label)).collect();
+    let mut missing: Vec<&str> =
+        found.iter().filter_map(|item| item.as_ref().err().copied()).filter(|label| !compilers.contains(label)).collect();
     if !any_compiler {
         missing.push("a C++ compiler");
     }
-    let mut line = format!("Toolchains on PATH: {}", if present.is_empty() { "none of the common ones".to_owned() } else { present.join(", ") });
+    let mut line =
+        format!("Toolchains on PATH: {}", if present.is_empty() { "none of the common ones".to_owned() } else { present.join(", ") });
     if !missing.is_empty() {
         line.push_str(&format!("; not found: {}", missing.join(", ")));
     }
@@ -187,7 +220,7 @@ fn output(program: &Path, args: &[&str]) -> Option<String> {
                 let _ = child.kill();
                 let _ = child.wait();
                 return None;
-            },
+            }
         }
     };
     let text = format!("{}{}", out.join().unwrap_or_default(), err.join().unwrap_or_default());

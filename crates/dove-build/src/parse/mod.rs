@@ -79,11 +79,7 @@ impl Parser {
             pending: None,
             cmake: None,
             eslint_file: None,
-            go_test: if tool == Tool::GoTest {
-                go::TestState::new(cwd)
-            } else {
-                go::TestState::default()
-            },
+            go_test: if tool == Tool::GoTest { go::TestState::new(cwd) } else { go::TestState::default() },
             artifacts: 0,
             cargo_total: None,
         }
@@ -266,16 +262,10 @@ fn progress(line: &str) -> Option<BuildEvent> {
     let inner = &inner[..close];
     if let Some(percent) = inner.strip_suffix('%') {
         let done = percent.trim().parse().ok()?;
-        return Some(BuildEvent::Progress {
-            done,
-            total: Some(100),
-        });
+        return Some(BuildEvent::Progress { done, total: Some(100) });
     }
     let (done, total) = inner.split_once('/')?;
-    Some(BuildEvent::Progress {
-        done: done.trim().parse().ok()?,
-        total: Some(total.trim().parse().ok()?),
-    })
+    Some(BuildEvent::Progress { done: done.trim().parse().ok()?, total: Some(total.trim().parse().ok()?) })
 }
 
 /// `file:line:col`, `file:line` or (for a program's own messages, such as
@@ -351,17 +341,11 @@ mod tests {
     fn ninja_and_make_progress() {
         assert!(matches!(
             progress("[142/388] Building CXX object src/core/CMakeFiles/core.dir/arena.cpp.o"),
-            Some(BuildEvent::Progress {
-                done: 142,
-                total: Some(388)
-            })
+            Some(BuildEvent::Progress { done: 142, total: Some(388) })
         ));
         assert!(matches!(
             progress("[ 42%] Building CXX object src/CMakeFiles/core.dir/arena.cpp.o"),
-            Some(BuildEvent::Progress {
-                done: 42,
-                total: Some(100)
-            })
+            Some(BuildEvent::Progress { done: 42, total: Some(100) })
         ));
         assert!(progress("[[nodiscard]] int f();").is_none());
     }

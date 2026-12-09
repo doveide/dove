@@ -84,13 +84,8 @@ pub fn workers(subagents: &[Subagent], messages: &[FlockMessage], collapse_done:
         by_name.entry(agent.name.as_str()).or_insert(ix);
     }
     // `None` is the lead.
-    let parent_of = |ix: usize| {
-        subagents[ix]
-            .parent
-            .as_deref()
-            .and_then(|parent| by_name.get(parent).copied())
-            .filter(|parent| *parent != ix)
-    };
+    let parent_of =
+        |ix: usize| subagents[ix].parent.as_deref().and_then(|parent| by_name.get(parent).copied()).filter(|parent| *parent != ix);
     let mut roots: Vec<usize> = Vec::new();
     let mut children: Vec<Vec<usize>> = vec![Vec::new(); count];
     for ix in 0..count {
@@ -132,23 +127,14 @@ pub fn workers(subagents: &[Subagent], messages: &[FlockMessage], collapse_done:
         settled[ix] = states[ix].0 == Phase::Done && children[ix].iter().all(|child| settled[*child]);
     }
 
-    let mut list = Workers {
-        running: subagents.iter().filter(|agent| is_running(&agent.status)).count(),
-        ..Workers::default()
-    };
+    let mut list = Workers { running: subagents.iter().filter(|agent| is_running(&agent.status)).count(), ..Workers::default() };
     for (ix, depth) in order {
         if collapse_done && settled[ix] {
             list.finished += 1;
             continue;
         }
         let (phase, chip) = states[ix];
-        list.rows.push(WorkerRow {
-            ix,
-            depth,
-            phase,
-            chip,
-            line: line(&subagents[ix], chip, messages),
-        });
+        list.rows.push(WorkerRow { ix, depth, phase, chip, line: line(&subagents[ix], chip, messages) });
     }
     list
 }
@@ -174,9 +160,7 @@ fn state(agent: &Subagent) -> (Phase, WorkerChip) {
             Some(Call::Shell(_)) => (Phase::Running, WorkerChip::Running),
             Some(Call::Tool(name, _)) => match name {
                 "wait_agents" | "inbox" | "ask_agent" => (Phase::Waiting, WorkerChip::Waiting),
-                "edit" | "write" | "ast_edit" | "notebook" | "delete" | "move" | "rename" => {
-                    (Phase::Running, WorkerChip::Editing)
-                }
+                "edit" | "write" | "ast_edit" | "notebook" | "delete" | "move" | "rename" => (Phase::Running, WorkerChip::Editing),
                 "read" | "search" | "files" | "grep" | "glob" | "find" | "ast_grep" | "lsp" | "fetch" | "web_search" | "web" => {
                     (Phase::Running, WorkerChip::Reading)
                 }
@@ -333,15 +317,7 @@ mod tests {
         let list = workers(&agents, &[], false);
         assert_eq!(
             names(&list, &agents),
-            vec![
-                ("Worker", 1),
-                ("Csv", 2),
-                ("Json", 2),
-                ("Reviewer", 1),
-                ("Cli", 1),
-                ("CliTests", 2),
-                ("Docs", 1),
-            ]
+            vec![("Worker", 1), ("Csv", 2), ("Json", 2), ("Reviewer", 1), ("Cli", 1), ("CliTests", 2), ("Docs", 1),]
         );
         assert_eq!(list.running, 5);
         assert_eq!(list.finished, 0);
@@ -361,13 +337,7 @@ mod tests {
         ];
         let messages = [result("Docs", "\njudged 9/10 · ready to merge\nmore detail")];
         let list = workers(&agents, &messages, false);
-        let row = |name: &str| {
-            list.rows
-                .iter()
-                .find(|row| agents[row.ix].name == name)
-                .map(|row| (row.chip, row.line.as_str()))
-                .unwrap()
-        };
+        let row = |name: &str| list.rows.iter().find(|row| agents[row.ix].name == name).map(|row| (row.chip, row.line.as_str())).unwrap();
         assert_eq!(row("Worker").0, WorkerChip::Editing);
         assert_eq!(row("Csv").0, WorkerChip::Tests);
         assert_eq!(row("Build").0, WorkerChip::Running);
@@ -381,10 +351,7 @@ mod tests {
 
     #[test]
     fn an_agent_doves_closing_cut_off_reads_interrupted_and_stays_listed() {
-        let agents = vec![
-            agent("Cut", Status::Interrupted, Some("$ cargo test"), None),
-            agent("Docs", Status::Done, None, None),
-        ];
+        let agents = vec![agent("Cut", Status::Interrupted, Some("$ cargo test"), None), agent("Docs", Status::Done, None, None)];
         // Folding the finished ones keeps it: it is not finished.
         let list = workers(&agents, &[], true);
         assert_eq!(names(&list, &agents), vec![("Cut", 1)]);

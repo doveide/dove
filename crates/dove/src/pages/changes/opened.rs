@@ -11,12 +11,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{
-    ChangesPage, Mode, ai,
-    diff::SectionKind,
-    files::counts_label,
-    model,
-};
+use super::{ChangesPage, Mode, ai, diff::SectionKind, files::counts_label, model};
 use crate::{
     changes::{ChangeSet, FileId, GitCompare},
     panes::file_icon,
@@ -48,7 +43,13 @@ impl Opened {
     pub fn commit(root: PathBuf, commit: &CommitInfo, cx: &mut Context<ChangesPage>) -> Self {
         let set = cx.new(|cx| ChangeSet::git(root.clone(), GitCompare::Commit(commit.id.clone()), cx));
         Self {
-            what: What::Commit { id: commit.id.clone(), summary: commit.summary.clone(), author: commit.author.clone(), email: commit.email.clone(), time: commit.time },
+            what: What::Commit {
+                id: commit.id.clone(),
+                summary: commit.summary.clone(),
+                author: commit.author.clone(),
+                email: commit.email.clone(),
+                time: commit.time,
+            },
             set,
             picked: None,
             explained: None,
@@ -74,7 +75,8 @@ impl ChangesPage {
         let picked = opened.picked;
         let (title, short, meta_who, when) = match &opened.what {
             What::Commit { id, summary, author, email, time } => {
-                let you = self.snapshot.as_ref().and_then(|snapshot| snapshot.me.as_deref()).is_some_and(|me| me.eq_ignore_ascii_case(email));
+                let you =
+                    self.snapshot.as_ref().and_then(|snapshot| snapshot.me.as_deref()).is_some_and(|me| me.eq_ignore_ascii_case(email));
                 let when = super::gitkit::long_ago(Self::now_unix() - time);
                 (summary.clone(), id[..id.len().min(7)].to_string(), if you { "you".to_string() } else { author.clone() }, Some(when))
             }
@@ -103,11 +105,16 @@ impl ChangesPage {
             .bg(t.chrome_bg)
             .border_b_1()
             .border_color(t.veil(0x0f))
-            .child(back_button("changes-back", "Your changes", &t, cx.listener(|this, _, _, cx| {
-                this.mode = Mode::Changes;
-                this.diff.reset();
-                cx.notify();
-            })))
+            .child(back_button(
+                "changes-back",
+                "Your changes",
+                &t,
+                cx.listener(|this, _, _, cx| {
+                    this.mode = Mode::Changes;
+                    this.diff.reset();
+                    cx.notify();
+                }),
+            ))
             .child(div().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title))
             .child(div().flex_1())
             .child(div().flex_none().font_family(t.mono_font.clone()).text_size(px(11.5)).text_color(t.text_muted).child(short));
@@ -129,7 +136,9 @@ impl ChangesPage {
                     .gap(px(8.))
                     .text_size(px(12.))
                     .when(!meta_who.is_empty(), |this| this.child(div().text_size(px(12.5)).text_color(t.text).child(meta_who)))
-                    .when_some(when, |this, when| this.child(div().text_color(t.text_muted).child(when)).child(div().text_color(t.text_faint).child("·")))
+                    .when_some(when, |this, when| {
+                        this.child(div().text_color(t.text_muted).child(when)).child(div().text_color(t.text_faint).child("·"))
+                    })
                     .child(div().text_color(t.text_muted).child(model::files(files.len())))
                     .child(counts_label(counts.added, counts.removed, 12., &t)),
             )
@@ -145,7 +154,15 @@ impl ChangesPage {
                         .rounded(px(8.))
                         .bg(with_alpha(t.purple, 0x12))
                         .child(div().pt(px(2.)).child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple)))
-                        .child(div().flex_1().min_w_0().text_size(px(12.5)).line_height(px(18.)).text_color(if failed { t.red } else { t.text_secondary }).child(text)),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.5))
+                                .line_height(px(18.))
+                                .text_color(if failed { t.red } else { t.text_secondary })
+                                .child(text),
+                        ),
                 )
             });
         let mut list = div().flex().flex_col().flex_none().gap(px(1.)).p(px(6.)).border_b_1().border_color(t.veil(0x0f));
@@ -183,16 +200,7 @@ impl ChangesPage {
             Some(display) => self.render_body(&path_of(&display), false, window, cx),
             None => div().into_any_element(),
         };
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .bg(t.panel_bg)
-            .child(header)
-            .child(summary)
-            .child(list)
-            .child(body)
-            .into_any_element()
+        div().flex().flex_col().size_full().bg(t.panel_bg).child(header).child(summary).child(list).child(body).into_any_element()
     }
 
     /// Explain this commit: a sentence from AI over its diff.
@@ -204,7 +212,8 @@ impl ChangesPage {
         let asked = id.clone();
         let job = cx.background_executor().spawn(async move {
             let diff = dove_git::sync::commit_patch(&root, &asked).map_err(|error| format!("{error:#}"))?;
-            dove_agents::native::complete(ai::ROLE, ai::EXPLAIN_SYSTEM, &ai::explain_prompt(&summary, &diff)).map_err(|error| format!("{error:#}"))
+            dove_agents::native::complete(ai::ROLE, ai::EXPLAIN_SYSTEM, &ai::explain_prompt(&summary, &diff))
+                .map_err(|error| format!("{error:#}"))
         });
         cx.spawn_in(window, async move |this, cx| {
             let answer = job.await;
@@ -227,7 +236,12 @@ impl ChangesPage {
 }
 
 /// "‹ All changes", "‹ Your changes".
-pub(super) fn back_button(id: &'static str, label: &'static str, t: &Tokens, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Stateful<Div> {
+pub(super) fn back_button(
+    id: &'static str,
+    label: &'static str,
+    t: &Tokens,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
     div()
         .id(id)
         .flex()

@@ -293,12 +293,8 @@ pub fn file_saved(path: &Path, cx: &mut App) {
         if !store.watch {
             return;
         }
-        let keys: Vec<String> = store
-            .projects
-            .iter()
-            .filter(|entry| path.starts_with(&entry.project.root))
-            .map(|entry| entry.key.clone())
-            .collect();
+        let keys: Vec<String> =
+            store.projects.iter().filter(|entry| path.starts_with(&entry.project.root)).map(|entry| entry.key.clone()).collect();
         // The innermost project's tests: a Go module inside a cargo
         // workspace folder reruns Go's.
         if let Some(key) = keys.into_iter().max_by_key(|key| key.len()) {
@@ -352,10 +348,7 @@ impl TestStore {
     /// The build log of the discoveries in progress ("$ cargo test
     /// --no-run", "   Compiling dove-git v0.1.0", …), for the Output tab.
     pub fn discovery_log(&self) -> impl Iterator<Item = &SharedString> {
-        self.projects
-            .iter()
-            .filter(|entry| entry.discovery == Discovering::Running)
-            .flat_map(|entry| entry.discovery_log.iter())
+        self.projects.iter().filter(|entry| entry.discovery == Discovering::Running).flat_map(|entry| entry.discovery_log.iter())
     }
 
     pub fn is_running(&self) -> bool {
@@ -465,7 +458,8 @@ impl TestStore {
         {
             return;
         }
-        let configured = dove_build::detect(&root).is_some_and(|project| matches!(project.system, dove_build::System::CMake { build_dir: Some(_) }));
+        let configured =
+            dove_build::detect(&root).is_some_and(|project| matches!(project.system, dove_build::System::CMake { build_dir: Some(_) }));
         if configured {
             self.relisted_after_build = true;
             self.refresh(cx);
@@ -483,9 +477,7 @@ impl TestStore {
         self.discover_tasks.clear();
         cx.notify();
         let custom = custom_config(&root);
-        let detect = cx
-            .background_executor()
-            .spawn(async move { dove_tests::detect(&root, custom.as_ref()) });
+        let detect = cx.background_executor().spawn(async move { dove_tests::detect(&root, custom.as_ref()) });
         self.detect_task = Some(cx.spawn(async move |this, cx| {
             let projects = detect.await;
             let _ = this.update(cx, |this, cx| this.detected(generation, projects, cx));
@@ -497,8 +489,7 @@ impl TestStore {
             return;
         }
         self.detecting = false;
-        let mut old: HashMap<String, ProjectEntry> =
-            self.projects.drain(..).map(|entry| (entry.key.clone(), entry)).collect();
+        let mut old: HashMap<String, ProjectEntry> = self.projects.drain(..).map(|entry| (entry.key.clone(), entry)).collect();
         for project in projects {
             let mut entry = old.remove(&project.key()).unwrap_or_else(|| ProjectEntry::new(project.clone()));
             entry.project = project;
@@ -553,13 +544,7 @@ impl TestStore {
         self.start_pending(cx);
     }
 
-    fn discovered(
-        &mut self,
-        generation: u64,
-        key: &str,
-        discovery: Result<dove_tests::Discovery, String>,
-        cx: &mut Context<Self>,
-    ) {
+    fn discovered(&mut self, generation: u64, key: &str, discovery: Result<dove_tests::Discovery, String>, cx: &mut Context<Self>) {
         if generation != self.generation {
             return;
         }
@@ -577,9 +562,7 @@ impl TestStore {
                     entry.units = Some(entry.compiled);
                 }
                 if !discovery.diagnostics.is_empty() {
-                    problems::store(cx).update(cx, |problems, cx| {
-                        problems.extend(TESTS_ORIGIN, discovery.diagnostics, &root, cx)
-                    });
+                    problems::store(cx).update(cx, |problems, cx| problems.extend(TESTS_ORIGIN, discovery.diagnostics, &root, cx));
                 }
             }
             Err(message) => {
@@ -613,12 +596,7 @@ impl TestStore {
             }
         }
         // Their `Done` events finish them; a run still planning is dropped.
-        let planning: Vec<String> = self
-            .runs
-            .iter()
-            .filter(|run| run.handle.is_none())
-            .map(|run| run.key.clone())
-            .collect();
+        let planning: Vec<String> = self.runs.iter().filter(|run| run.handle.is_none()).map(|run| run.key.clone()).collect();
         for key in planning {
             self.finish_run(&key, None, cx);
         }
@@ -670,9 +648,7 @@ impl TestStore {
                 .iter()
                 .enumerate()
                 .filter_map(|(ix, entry)| {
-                    let failed: Vec<usize> = (0..entry.cases.len())
-                        .filter(|&case| entry.states[case] == State::Failed)
-                        .collect();
+                    let failed: Vec<usize> = (0..entry.cases.len()).filter(|&case| entry.states[case] == State::Failed).collect();
                     (!failed.is_empty()).then(|| {
                         // Custom commands can only run everything.
                         let cover = if entry.project.kind == Kind::Custom { Cover::All } else { Cover::Cases(failed) };
@@ -748,13 +724,7 @@ impl TestStore {
                 }
             }
         });
-        self.runs.push(ActiveRun {
-            key,
-            handle: None,
-            previous,
-            reported: HashSet::new(),
-            _task: task,
-        });
+        self.runs.push(ActiveRun { key, handle: None, previous, reported: HashSet::new(), _task: task });
     }
 
     fn start_ticker(&mut self, cx: &mut Context<Self>) {
@@ -787,12 +757,7 @@ impl TestStore {
         self.runs.iter().position(|run| run.key == key)?;
         match plan {
             Ok(plan) => {
-                let command = plan
-                    .steps
-                    .iter()
-                    .map(|step| step.display())
-                    .collect::<Vec<_>>()
-                    .join(" && ");
+                let command = plan.steps.iter().map(|step| step.display()).collect::<Vec<_>>().join(" && ");
                 if let Some(entry) = self.projects.iter_mut().find(|entry| entry.key == key) {
                     entry.command = Some(command.into());
                 }
@@ -962,11 +927,7 @@ fn failure_diagnostic(case: &TestCase, result: &TestResult) -> Option<Diagnostic
         }
         _ => {
             let first = format::first_line(&failure.message);
-            if first.is_empty() {
-                format!("{} failed", case.name)
-            } else {
-                format!("{}: {first}", case.name)
-            }
+            if first.is_empty() { format!("{} failed", case.name) } else { format!("{}: {first}", case.name) }
         }
     };
     Some(Diagnostic {
@@ -1008,13 +969,7 @@ mod tests {
     }
 
     fn case(id: &str) -> TestCase {
-        TestCase {
-            id: id.into(),
-            package: "pkg".into(),
-            module: String::new(),
-            name: id.into(),
-            location: None,
-        }
+        TestCase { id: id.into(), package: "pkg".into(), module: String::new(), name: id.into(), location: None }
     }
 
     #[test]

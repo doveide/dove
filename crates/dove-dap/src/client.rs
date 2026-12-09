@@ -116,20 +116,9 @@ impl Pending {
             return Some(response);
         };
         if command != response.command {
-            log::debug!(
-                "dap: response to {command} (seq {}) says it answers {}",
-                response.request_seq,
-                response.command
-            );
+            log::debug!("dap: response to {command} (seq {}) says it answers {}", response.request_seq, response.command);
         }
-        let result = if response.success {
-            Ok(response)
-        } else {
-            Err(ClientError::Failed {
-                message: response.error_text(),
-                command,
-            })
-        };
+        let result = if response.success { Ok(response) } else { Err(ClientError::Failed { message: response.error_text(), command }) };
         let _ = waiter.try_send(result);
         None
     }
@@ -224,9 +213,7 @@ impl Client {
         }
         // Its own group on Unix, so `kill` reaches what it started.
         dove_os::spawn::own_group(dove_os::spawn::quiet(&mut process));
-        let mut child = process
-            .spawn()
-            .map_err(|err| ClientError::Io(format!("could not start {}: {err}", command.program.display())))?;
+        let mut child = process.spawn().map_err(|err| ClientError::Io(format!("could not start {}: {err}", command.program.display())))?;
         let (events_tx, events_rx) = channel::unbounded();
         let stderr = child.stderr.take().expect("piped");
         forward_log(stderr, events_tx.clone());
@@ -246,18 +233,8 @@ impl Client {
                         return Err(err);
                     }
                 };
-                let reader = stream
-                    .try_clone()
-                    .map_err(|err| ClientError::Io(format!("socket: {err}")))?;
-                Ok(Self::wire(
-                    command.id,
-                    Box::new(stream),
-                    reader,
-                    events_tx,
-                    events_rx,
-                    Some(child),
-                    Some(address),
-                ))
+                let reader = stream.try_clone().map_err(|err| ClientError::Io(format!("socket: {err}")))?;
+                Ok(Self::wire(command.id, Box::new(stream), reader, events_tx, events_rx, Some(child), Some(address)))
             }
         }
     }
@@ -268,9 +245,7 @@ impl Client {
         let stream = TcpStream::connect_timeout(&address, Duration::from_secs(5))
             .map_err(|err| ClientError::Io(format!("could not connect to {address}: {err}")))?;
         let _ = stream.set_nodelay(true);
-        let reader = stream
-            .try_clone()
-            .map_err(|err| ClientError::Io(format!("socket: {err}")))?;
+        let reader = stream.try_clone().map_err(|err| ClientError::Io(format!("socket: {err}")))?;
         let (events_tx, events_rx) = channel::unbounded();
         Ok(Self::wire(adapter, Box::new(stream), reader, events_tx, events_rx, None, Some(address)))
     }
@@ -327,11 +302,7 @@ impl Client {
     pub async fn initialized(&self, timeout: Duration) -> Result<(), ClientError> {
         let rx = self.initialized.clone();
         smol::future::or(
-            async {
-                rx.recv()
-                    .await
-                    .map_err(|_| ClientError::Closed("the adapter ended before it was initialized".into()))
-            },
+            async { rx.recv().await.map_err(|_| ClientError::Closed("the adapter ended before it was initialized".into())) },
             async {
                 smol::Timer::after(timeout).await;
                 Err(ClientError::Timeout("initialized".into()))
@@ -346,19 +317,12 @@ impl Client {
     pub fn send(&self, command: &str, arguments: Value) -> Result<PendingResponse, ClientError> {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let rx = self.pending.register(seq, command)?;
-        let message = Message::Request(Request {
-            seq,
-            command: command.to_owned(),
-            arguments,
-        });
+        let message = Message::Request(Request { seq, command: command.to_owned(), arguments });
         if let Err(err) = self.write(&message) {
             self.pending.forget(seq);
             return Err(err);
         }
-        Ok(PendingResponse {
-            command: command.to_owned(),
-            rx,
-        })
+        Ok(PendingResponse { command: command.to_owned(), rx })
     }
 
     /// Send a request and wait (at most [`REQUEST_TIMEOUT`]) for its body.
@@ -369,22 +333,14 @@ impl Client {
     /// Answer the adapter's reverse request.
     pub fn respond(&self, request: &Request, success: bool, body: Value, message: Option<String>) -> Result<(), ClientError> {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        self.write(&Message::Response(Response {
-            seq,
-            request_seq: request.seq,
-            success,
-            command: request.command.clone(),
-            message,
-            body,
-        }))
+        self.write(&Message::Response(Response { seq, request_seq: request.seq, success, command: request.command.clone(), message, body }))
     }
 
     fn write(&self, message: &Message) -> Result<(), ClientError> {
         let body = serde_json::to_vec(message).map_err(|err| ClientError::Io(err.to_string()))?;
         log::trace!("dap -> {}", String::from_utf8_lossy(&body));
         let mut writer = self.writer.lock().unwrap();
-        transport::write_message(&mut *writer, &body)
-            .map_err(|err| ClientError::Io(format!("could not write to the debug adapter: {err}")))
+        transport::write_message(&mut *writer, &body).map_err(|err| ClientError::Io(format!("could not write to the debug adapter: {err}")))
     }
 
     /// Whether the adapter process (when dove started one) still runs.
@@ -420,12 +376,7 @@ fn kill(child: &mut Child) {
 }
 
 /// Read messages until the stream ends, routing each.
-fn read_loop(
-    mut reader: impl BufRead,
-    pending: Arc<Pending>,
-    events: Sender<ClientEvent>,
-    initialized: Sender<()>,
-) {
+fn read_loop(mut reader: impl BufRead, pending: Arc<Pending>, events: Sender<ClientEvent>, initialized: Sender<()>) {
     let reason = loop {
         let body = match transport::read_message(&mut reader) {
             Ok(Some(body)) => body,
@@ -537,13 +488,7 @@ mod tests {
         assert!(pending.resolve(response(3, "evaluate", false)).is_none());
         assert!(pending.resolve(response(1, "threads", true)).is_none());
         assert_eq!(first.try_recv().unwrap().unwrap().body, json!({"n": 1}));
-        assert_eq!(
-            third.try_recv().unwrap().unwrap_err(),
-            ClientError::Failed {
-                command: "evaluate".into(),
-                message: "nope".into()
-            }
-        );
+        assert_eq!(third.try_recv().unwrap().unwrap_err(), ClientError::Failed { command: "evaluate".into(), message: "nope".into() });
         // Unanswered so far.
         assert!(second.try_recv().is_err());
         // A response to nothing (or answered twice) comes back.
@@ -587,14 +532,7 @@ mod tests {
                         }),
                     );
                     seq += 1;
-                    send(
-                        &mut writer,
-                        Message::Event(Event {
-                            seq,
-                            event: "initialized".into(),
-                            body: Value::Null,
-                        }),
-                    );
+                    send(&mut writer, Message::Event(Event { seq, event: "initialized".into(), body: Value::Null }));
                     seq += 1;
                     send(
                         &mut writer,
@@ -637,34 +575,21 @@ mod tests {
             assert_eq!(capabilities["supportsConfigurationDoneRequest"], json!(true));
             client.initialized(Duration::from_secs(5)).await.unwrap();
             let events = client.events();
-            let ClientEvent::Event(event) = events.recv().await.unwrap() else {
-                panic!("expected the initialized event")
-            };
+            let ClientEvent::Event(event) = events.recv().await.unwrap() else { panic!("expected the initialized event") };
             assert_eq!(event.event, "initialized");
-            let ClientEvent::Request(reverse) = events.recv().await.unwrap() else {
-                panic!("expected the reverse request")
-            };
+            let ClientEvent::Request(reverse) = events.recv().await.unwrap() else { panic!("expected the reverse request") };
             assert_eq!(reverse.command, "startDebugging");
 
             let a = client.send("threads", json!({"a": 1})).unwrap();
             let b = client.send("fail", json!({"b": 2})).unwrap();
             assert_eq!(
                 b.wait(Duration::from_secs(5)).await.unwrap_err(),
-                ClientError::Failed {
-                    command: "fail".into(),
-                    message: "it failed".into()
-                }
+                ClientError::Failed { command: "fail".into(), message: "it failed".into() }
             );
-            assert_eq!(
-                a.wait(Duration::from_secs(5)).await.unwrap(),
-                json!({"echo": {"a": 1}})
-            );
+            assert_eq!(a.wait(Duration::from_secs(5)).await.unwrap(), json!({"echo": {"a": 1}}));
             // One held request never answered: the timeout fires.
             let lone = client.send("next", json!({})).unwrap();
-            assert_eq!(
-                lone.wait(Duration::from_millis(100)).await.unwrap_err(),
-                ClientError::Timeout("next".into())
-            );
+            assert_eq!(lone.wait(Duration::from_millis(100)).await.unwrap_err(), ClientError::Timeout("next".into()));
         });
     }
 }

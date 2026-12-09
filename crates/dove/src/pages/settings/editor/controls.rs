@@ -58,7 +58,5 @@ pub fn tab_size_project_row(row: &RowCx, _: &mut Window, cx: &mut App) -> AnyEle
 
 /// Settings › Editor › Languages: every language's server and Node.js.
 pub fn languages(_: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
-    window
-        .use_keyed_state("editor-language-servers", cx, super::languages::LanguageServersPage::new)
-        .into_any_element()
+    window.use_keyed_state("editor-language-servers", cx, super::languages::LanguageServersPage::new).into_any_element()
 }

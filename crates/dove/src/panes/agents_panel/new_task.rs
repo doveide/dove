@@ -138,7 +138,8 @@ impl NewTask {
             });
         });
         let project = super::flow_pick::flow_name(None, &self.project_dir(cx), cx);
-        let mut items = super::flow_pick::flow_items(self.flow.as_ref().and_then(super::flow_pick::id_of).as_deref(), Some(project), pick, cx);
+        let mut items =
+            super::flow_pick::flow_items(self.flow.as_ref().and_then(super::flow_pick::id_of).as_deref(), Some(project), pick, cx);
         items.push(MenuItem::separator());
         items.push(MenuItem::new("Edit flows").on_select(crate::pages::flows::open));
         let anchor = self.composer.read(cx).flow_anchor();
@@ -185,12 +186,10 @@ impl NewTask {
     fn sync(&mut self, cx: &mut Context<Self>) {
         let model = self.model.clone().or_else(|| tasks::default_model(cx));
         let model = model.map(|model| {
-            let name = tasks::model_choices(cx)
-                .into_iter()
-                .find(|choice| choice.id == model)
-                .map_or_else(|| SharedString::from(model.rsplit('/').next().unwrap_or(&model).to_string()), |choice| {
-                    SharedString::from(super::model_menu::short_name(&choice.name).to_string())
-                });
+            let name = tasks::model_choices(cx).into_iter().find(|choice| choice.id == model).map_or_else(
+                || SharedString::from(model.rsplit('/').next().unwrap_or(&model).to_string()),
+                |choice| SharedString::from(super::model_menu::short_name(&choice.name).to_string()),
+            );
             let logo = crate::chrome::provider_logo::logo(&model, model.split_once('/').map(|(provider, _)| provider));
             (name, logo)
         });
@@ -236,9 +235,15 @@ impl NewTask {
                 });
                 items.push(MenuItem::separator());
                 let project = super::flow_pick::flow_name(None, &self.project_dir(cx), cx);
-                items.push(super::flow_pick::flow_row(self.flow.as_ref().and_then(super::flow_pick::id_of).as_deref(), Some(project), pick, cx));
+                items.push(super::flow_pick::flow_row(
+                    self.flow.as_ref().and_then(super::flow_pick::id_of).as_deref(),
+                    Some(project),
+                    pick,
+                    cx,
+                ));
                 let anchor = self.composer.read(cx).add_anchor();
-                let menu = cx.new(|cx| Menu::new(items, point(anchor.left() - px(87.), anchor.top() - px(8.)), Anchor::BottomLeft, window, cx));
+                let menu =
+                    cx.new(|cx| Menu::new(items, point(anchor.left() - px(87.), anchor.top() - px(8.)), Anchor::BottomLeft, window, cx));
                 let subscription = cx.subscribe_in(&menu, window, |this, _, event: &MenuEvent, _, cx| {
                     if let MenuEvent::Dismissed = event {
                         this.menu = None;
@@ -258,14 +263,18 @@ impl NewTask {
                         cx.notify();
                     });
                 };
-                chat_picker(format!("new-task-model-{}", cx.entity_id()), current, self.effort.clone(), anchor, set_effort).open(window, cx, move |model, _, window, cx| {
-                    let _ = this.update(cx, |this, cx| {
-                        this.model = Some(model);
-                        this.sync(cx);
-                        this.composer.update(cx, |composer, cx| composer.focus(window, cx));
-                        cx.notify();
-                    });
-                });
+                chat_picker(format!("new-task-model-{}", cx.entity_id()), current, self.effort.clone(), anchor, set_effort).open(
+                    window,
+                    cx,
+                    move |model, _, window, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.model = Some(model);
+                            this.sync(cx);
+                            this.composer.update(cx, |composer, cx| composer.focus(window, cx));
+                            cx.notify();
+                        });
+                    },
+                );
             }
             ComposerEvent::ChangeDefaultPermission => window.dispatch_action(Box::new(crate::actions::OpenProvidersSettings), cx),
             ComposerEvent::Resume(query) => cx.emit(NewTaskEvent::Resume(query.clone())),

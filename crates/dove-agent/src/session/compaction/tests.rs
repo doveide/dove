@@ -5,9 +5,7 @@ use serde_json::json;
 
 use super::files::{self, FileAccess};
 use super::*;
-use crate::session::testing::{
-    assistant, assistant_with, chain, message, model, text_block, text_of, tool_call, tool_result, user,
-};
+use crate::session::testing::{assistant, assistant_with, chain, message, model, text_block, text_of, tool_call, tool_result, user};
 
 fn settings() -> CompactionSettings {
     CompactionSettings::default()
@@ -417,10 +415,7 @@ fn in_place_replies_count_only_as_notes() {
 
 #[test]
 fn left_behind_edits_become_a_branch_note() {
-    let messages = [
-        user("go"),
-        calls(vec![edit_call("e", "src/x.rs"), tool_call("r", "read", json!({ "path": "src/y.rs" }))]),
-    ];
+    let messages = [user("go"), calls(vec![edit_call("e", "src/x.rs"), tool_call("r", "read", json!({ "path": "src/y.rs" }))])];
     let note = abandoned_edits(messages.iter()).unwrap();
     assert!(note.contains("x.rs (modified)") && !note.contains("y.rs"), "{note}");
     assert!(abandoned_edits([user("only talk")].iter()).is_none());

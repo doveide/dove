@@ -111,8 +111,10 @@ pub(crate) fn prepare_ai_gateway(api: &str, base_url: &str, token: &str, env: En
     let Some(credential) = parse(&raw) else { return Ok(None) };
     let mut base = base_url.to_owned();
     if base.starts_with("https://gateway.ai.cloudflare.com/v1/") && (base.contains("<account>") || base.contains("<gateway>")) {
-        let account = credential.account_id.clone().or_else(|| env("CLOUDFLARE_ACCOUNT_ID")).context("Cloudflare account ID is required")?;
-        let gateway = credential.gateway_id.clone().or_else(|| env("CLOUDFLARE_GATEWAY_ID")).context("Cloudflare AI Gateway ID is required")?;
+        let account =
+            credential.account_id.clone().or_else(|| env("CLOUDFLARE_ACCOUNT_ID")).context("Cloudflare account ID is required")?;
+        let gateway =
+            credential.gateway_id.clone().or_else(|| env("CLOUDFLARE_GATEWAY_ID")).context("Cloudflare AI Gateway ID is required")?;
         base = base.replacen("<account>", &account, 1).replacen("<gateway>", &gateway, 1);
     }
     if api == "anthropic-messages" {
@@ -162,7 +164,10 @@ mod tests {
         assert_eq!(ui.opened.lock().unwrap()[0], GATEWAY_AUTH_URL);
         assert!(ui.prompts.lock().unwrap()[0].secret);
         let parsed = parse(&key).unwrap();
-        assert_eq!((parsed.token.as_str(), parsed.account_id.as_deref(), parsed.gateway_id.as_deref()), ("cfut_tok", Some("acct1"), Some("gw1")));
+        assert_eq!(
+            (parsed.token.as_str(), parsed.account_id.as_deref(), parsed.gateway_id.as_deref()),
+            ("cfut_tok", Some("acct1"), Some("gw1"))
+        );
         let none = |_: &str| None::<String>;
 
         let anthropic = prepare_ai_gateway("anthropic-messages", &format!("{GATEWAY}/anthropic"), &key, &none).unwrap().unwrap();

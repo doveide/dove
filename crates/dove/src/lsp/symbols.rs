@@ -99,16 +99,14 @@ pub(super) fn of_document(
     };
     match response {
         None => Vec::new(),
-        Some(lsp::DocumentSymbolResponse::Flat(symbols)) => symbols
-            .into_iter()
-            .map(|flat| symbol(flat.name, flat.kind, flat.container_name, flat.location.range.start))
-            .collect(),
+        Some(lsp::DocumentSymbolResponse::Flat(symbols)) => {
+            symbols.into_iter().map(|flat| symbol(flat.name, flat.kind, flat.container_name, flat.location.range.start)).collect()
+        }
         Some(lsp::DocumentSymbolResponse::Nested(tree)) => {
             let mut symbols = Vec::new();
             // Depth first, without recursion: a server's tree is as deep as
             // the code it describes.
-            let mut pending: Vec<(lsp::DocumentSymbol, Option<String>)> =
-                tree.into_iter().rev().map(|root| (root, None)).collect();
+            let mut pending: Vec<(lsp::DocumentSymbol, Option<String>)> = tree.into_iter().rev().map(|root| (root, None)).collect();
             while let Some((node, container)) = pending.pop() {
                 let inside = match &container {
                     Some(container) => format!("{container}{INSIDE}{}", node.name),
@@ -139,20 +137,14 @@ pub(super) fn of_workspace(response: Option<lsp::WorkspaceSymbolResponse>, encod
         None => Vec::new(),
         Some(lsp::WorkspaceSymbolResponse::Flat(symbols)) => symbols
             .into_iter()
-            .filter_map(|flat| {
-                symbol(flat.name, flat.kind, flat.container_name, &flat.location.uri, flat.location.range.start)
-            })
+            .filter_map(|flat| symbol(flat.name, flat.kind, flat.container_name, &flat.location.uri, flat.location.range.start))
             .collect(),
         Some(lsp::WorkspaceSymbolResponse::Nested(symbols)) => symbols
             .into_iter()
             .filter_map(|found| match &found.location {
-                lsp::OneOf::Left(location) => {
-                    symbol(found.name, found.kind, found.container_name, &location.uri, location.range.start)
-                }
+                lsp::OneOf::Left(location) => symbol(found.name, found.kind, found.container_name, &location.uri, location.range.start),
                 // Only the file is known: its top.
-                lsp::OneOf::Right(place) => {
-                    symbol(found.name, found.kind, found.container_name, &place.uri, lsp::Position::default())
-                }
+                lsp::OneOf::Right(place) => symbol(found.name, found.kind, found.container_name, &place.uri, lsp::Position::default()),
             })
             .collect(),
     }
@@ -174,7 +166,9 @@ mod tests {
 
     #[test]
     fn a_tree_flattens_parents_first_with_their_containers() {
-        let rope = Rope::from("mod queue {\n    struct Queue;\n    impl Queue {\n        fn push() {}\n        fn pop() {}\n    }\n}\nfn main() {}\n");
+        let rope = Rope::from(
+            "mod queue {\n    struct Queue;\n    impl Queue {\n        fn push() {}\n        fn pop() {}\n    }\n}\nfn main() {}\n",
+        );
         let response = serde_json::from_value(json!([
             {
                 "name": "queue", "kind": 2, "range": span(0, 0, 11), "selectionRange": span(0, 4, 9),
@@ -221,10 +215,7 @@ mod tests {
         ]))
         .unwrap();
         let symbols = of_document(Some(response), Path::new("/p/src/lib.rs"), &rope, PositionEncoding::Utf8);
-        assert_eq!(
-            names(&symbols),
-            [("Queue", None, (1, 8)), ("push", Some("Queue"), (2, 4)), ("top", None, (2, 1))]
-        );
+        assert_eq!(names(&symbols), [("Queue", None, (1, 8)), ("push", Some("Queue"), (2, 4)), ("top", None, (2, 1))]);
     }
 
     #[test]

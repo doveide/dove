@@ -56,35 +56,21 @@ pub fn install(marks_crash: bool) {
 
 fn log_panic(info: &PanicHookInfo<'_>, marks_crash: bool) {
     // This process's log: named after its first panic.
-    static FILE: LazyLock<String> =
-        LazyLock::new(|| format!("{}.txt", chrono::Local::now().format("%Y-%m-%d_%H-%M-%S%.3f")));
+    static FILE: LazyLock<String> = LazyLock::new(|| format!("{}.txt", chrono::Local::now().format("%Y-%m-%d_%H-%M-%S%.3f")));
     let file = &*FILE;
     let now = chrono::Local::now();
     let thread = std::thread::current();
     let thread = thread.name().unwrap_or("<unnamed>");
     let fatal = marks_crash && thread == "main";
     let message = info.payload_as_str().unwrap_or("<a panic payload that is not a string>");
-    let text = report(
-        &now.format("%Y-%m-%d %H:%M:%S%.3f %:z").to_string(),
-        message,
-        info.location(),
-        thread,
-        fatal,
-        &Backtrace::force_capture(),
-    );
+    let text =
+        report(&now.format("%Y-%m-%d %H:%M:%S%.3f %:z").to_string(), message, info.location(), thread, fatal, &Backtrace::force_capture());
     // Nothing to do when the log can't be written: the previous hook still runs.
     let _ = append(&dir(), file, &text, fatal);
 }
 
 /// One panic's entry in the log.
-fn report(
-    time: &str,
-    message: &str,
-    location: Option<&Location<'_>>,
-    thread: &str,
-    fatal: bool,
-    backtrace: &Backtrace,
-) -> String {
+fn report(time: &str, message: &str, location: Option<&Location<'_>>, thread: &str, fatal: bool, backtrace: &Backtrace) -> String {
     let location = location.map_or_else(|| "unknown".to_string(), |at| format!("{}:{}:{}", at.file(), at.line(), at.column()));
     let outcome = if fatal { "dove closes" } else { "dove keeps running" };
     format!(
@@ -127,10 +113,8 @@ fn prune(dir: &Path, keep: usize) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let mut logs: Vec<PathBuf> = entries
-        .filter_map(|entry| Some(entry.ok()?.path()))
-        .filter(|path| path.extension().is_some_and(|ext| ext == "txt"))
-        .collect();
+    let mut logs: Vec<PathBuf> =
+        entries.filter_map(|entry| Some(entry.ok()?.path())).filter(|path| path.extension().is_some_and(|ext| ext == "txt")).collect();
     if logs.len() <= keep {
         return;
     }
@@ -161,26 +145,19 @@ pub fn notice(log: PathBuf, window: &mut Window, cx: &mut App) {
             h_flex()
                 .mt(px(8.))
                 .gap(px(8.))
-                .child(
-                    Button::new("crash-open-log")
-                        .primary()
-                        .small()
-                        .label("Open crash log")
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            cx.open_with_system(&log);
-                            this.dismiss(window, cx);
-                        })),
-                )
+                .child(Button::new("crash-open-log").primary().small().label("Open crash log").on_click(cx.listener(
+                    move |this, _: &ClickEvent, window, cx| {
+                        cx.open_with_system(&log);
+                        this.dismiss(window, cx);
+                    },
+                )))
                 .when_some(issue_link.clone(), |row, url| {
-                    row.child(
-                        Button::new("crash-report")
-                            .small()
-                            .label("Report on GitHub")
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                cx.open_url(&url);
-                                this.dismiss(window, cx);
-                            })),
-                    )
+                    row.child(Button::new("crash-report").small().label("Report on GitHub").on_click(cx.listener(
+                        move |this, _: &ClickEvent, window, cx| {
+                            cx.open_url(&url);
+                            this.dismiss(window, cx);
+                        },
+                    )))
                 })
                 .child(
                     Button::new("crash-dismiss")
@@ -201,14 +178,12 @@ pub fn notice(log: PathBuf, window: &mut Window, cx: &mut App) {
 fn issue(log: &str) -> (String, String) {
     let header = format!("dove {VERSION} panicked at");
     let starts: Vec<usize> = log.match_indices(&header).map(|(at, _)| at).collect();
-    let entries: Vec<&str> = starts.iter().enumerate().map(|(ix, &at)| &log[at..starts.get(ix + 1).copied().unwrap_or(log.len())]).collect();
+    let entries: Vec<&str> =
+        starts.iter().enumerate().map(|(ix, &at)| &log[at..starts.get(ix + 1).copied().unwrap_or(log.len())]).collect();
     let fatal = entries.iter().find(|entry| entry.lines().next().is_some_and(|line| line.ends_with("(dove closes)")));
     let entry = fatal.or(entries.last()).copied().unwrap_or(log).trim_end();
     let message = entry.lines().find_map(|line| line.strip_prefix("message: ")).unwrap_or("dove closed unexpectedly");
-    let body = format!(
-        "**What you were doing**\n\n\n**The crash**\n```\n{entry}\n```\n\n---\n{}",
-        crate::pages::settings::about::system()
-    );
+    let body = format!("**What you were doing**\n\n\n**The crash**\n```\n{entry}\n```\n\n---\n{}", crate::pages::settings::about::system());
     (format!("Crash: {message}"), body)
 }
 
@@ -281,12 +256,7 @@ mod tests {
             assert!(dir().starts_with(&root), "{} is not under {}", dir().display(), root.to_string_lossy());
             install(true);
             // The test harness names its threads after the test; act as the main thread.
-            std::thread::Builder::new()
-                .name("main".into())
-                .spawn(|| panic!("a forced test panic"))
-                .unwrap()
-                .join()
-                .unwrap_err();
+            std::thread::Builder::new().name("main".into()).spawn(|| panic!("a forced test panic")).unwrap().join().unwrap_err();
             return;
         }
         // A home of its own (`DOVE_HOME` works on every OS), and the config

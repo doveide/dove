@@ -74,18 +74,20 @@ fn read(at: &FlowRef, models: &Models) -> Read {
                 Some(root) => {
                     let rel = git::relative(&root, path);
                     (git::log(&root, &rel, COMMITS), git::me(&root), rel, true)
-                },
-                None => (Vec::new(), Me::default(), path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(), false),
+                }
+                None => {
+                    (Vec::new(), Me::default(), path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(), false)
+                }
             };
             Read { versions: versions::compose(now.as_ref(), &commits, &saves, &me, &name), file: Some(file), git }
-        },
+        }
         FlowRef::User(id) => {
             let Some(dir) = dove_agents::native::agent_dir() else { return Read { versions: Vec::new(), file: None, git: false } };
             let store = FlowStore::open(&dir);
             let now = store.load(id).ok();
             let saves = saves::list(&store.saves_dir(id));
             Read { versions: versions::compose(now.as_ref(), &[], &saves, &Me::default(), &name), file: None, git: false }
-        },
+        }
         FlowRef::Builtin => Read { versions: Vec::new(), file: None, git: false },
     }
 }
@@ -137,7 +139,8 @@ impl VersionsView {
                 this.git = read.git;
                 this.loaded = true;
                 this.a = this.a.min(this.versions.len().saturating_sub(1));
-                this.b = this.b.filter(|b| *b < this.versions.len() && *b != this.a).or_else(|| versions::compared_with(&this.versions, this.a));
+                this.b =
+                    this.b.filter(|b| *b < this.versions.len() && *b != this.a).or_else(|| versions::compared_with(&this.versions, this.a));
                 cx.notify();
             });
         }));
@@ -173,14 +176,20 @@ impl VersionsView {
         let label = label(b, now);
         // "Sam's version": who made it, by first name.
         let by = if b.by == "You" { "your".to_owned() } else { format!("{}'s", b.by.split_whitespace().next().unwrap_or(&b.by)) };
-        let body = format!("The flow goes back to {by} version. {}'s version stays in the list, so you can come back to it.", self::label(a, now));
+        let body =
+            format!("The flow goes back to {by} version. {}'s version stays in the list, so you can come back to it.", self::label(a, now));
         let (mut flow, at) = (b.flow.clone(), self.at.clone());
         let current = self.versions.first().map(|version| version.flow.clone());
         // The flow keeps its own id (its runs are kept by it), whatever the version says.
         if let Some(current) = &current {
             flow.id = current.id.clone();
         }
-        let answer = crate::chrome::confirm::Confirm::new(format!("Restore {label}?")).detail(body).cancel("Cancel").choice("Restore").default_choice(1).ask(window, cx);
+        let answer = crate::chrome::confirm::Confirm::new(format!("Restore {label}?"))
+            .detail(body)
+            .cancel("Cancel")
+            .choice("Restore")
+            .default_choice(1)
+            .ask(window, cx);
         cx.spawn_in(window, async move |view, cx| {
             if answer.await != Some(1) {
                 return;
@@ -192,7 +201,7 @@ impl VersionsView {
                     view.b = None;
                     view.refresh(cx);
                     notify(window, cx, NoticeLevel::Info, format!("Restored {label}."));
-                },
+                }
                 Err(error) => notify(window, cx, NoticeLevel::Error, format!("It couldn't be restored: {error}")),
             });
         })
@@ -218,7 +227,7 @@ impl VersionsView {
             Ok(()) => {
                 crate::flow_triggers::FlowLibrary::refresh_global(cx);
                 notify(window, cx, NoticeLevel::Info, format!("Copied as “{}”.", flow.name));
-            },
+            }
             Err(error) => notify(window, cx, NoticeLevel::Error, format!("It couldn't be copied: {error}")),
         }
     }
@@ -229,7 +238,8 @@ impl VersionsView {
         let now = Local::now();
         let (old, new) = (dove_flow::to_json(&b.flow), dove_flow::to_json(&a.flow));
         let slug = project::slug(&a.flow.name);
-        let (old_name, new_name) = (format!("{slug} B {}.json", project::slug(&label(b, now))), format!("{slug} A {}.json", project::slug(&label(a, now))));
+        let (old_name, new_name) =
+            (format!("{slug} B {}.json", project::slug(&label(b, now))), format!("{slug} A {}.json", project::slug(&label(a, now))));
         let work = cx.background_executor().spawn(async move {
             let text = git::diff_texts(&old, &new, &old_name, &new_name)?;
             let path = std::env::temp_dir().join(format!("{slug}.diff"));
@@ -254,9 +264,11 @@ impl VersionsView {
             let (is_a, is_b) = (ix == self.a, Some(ix) == self.b);
             let mark = div().flex().flex_none().items_center().justify_center().size(px(20.)).rounded(px(10.)).map(|this| {
                 if is_a {
-                    this.bg(t.blue).child(div().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(gpui_kit::white()).child("A"))
+                    this.bg(t.blue)
+                        .child(div().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(gpui_kit::white()).child("A"))
                 } else if is_b {
-                    this.bg(t.veil(0x33)).child(div().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(gpui_kit::white()).child("B"))
+                    this.bg(t.veil(0x33))
+                        .child(div().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(gpui_kit::white()).child("B"))
                 } else {
                     this.bg(t.veil(0x0d)).child(div().size(px(6.)).rounded(px(3.)).bg(t.text_faint))
                 }
@@ -288,7 +300,9 @@ impl VersionsView {
                                 .flex()
                                 .items_center()
                                 .gap(px(6.))
-                                .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(label(version, now)))
+                                .child(
+                                    div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(label(version, now)),
+                                )
                                 .child(div().flex_1())
                                 .when_some(hash, |this, hash| {
                                     this.child(Icon::new(IconName::GitBranch).size(px(14.)).text_color(t.text_muted))
@@ -303,7 +317,11 @@ impl VersionsView {
                     this.pick(ix, modifiers.shift || modifiers.control, cx);
                 }))
         });
-        let note = if self.git { "Versions come from git commits plus saves on this computer." } else { "Versions are the saves on this computer." };
+        let note = if self.git {
+            "Versions come from git commits plus saves on this computer."
+        } else {
+            "Versions are the saves on this computer."
+        };
         div()
             .flex()
             .flex_col()
@@ -337,7 +355,9 @@ impl VersionsView {
                     .py(px(8.))
                     .px(px(6.))
                     .overflow_y_scroll()
-                    .when(!self.loaded, |this| this.child(div().px(px(10.)).text_size(px(12.)).text_color(t.text_muted).child("Reading versions…")))
+                    .when(!self.loaded, |this| {
+                        this.child(div().px(px(10.)).text_size(px(12.)).text_color(t.text_muted).child("Reading versions…"))
+                    })
                     .children(items),
             )
             .child(
@@ -358,7 +378,14 @@ impl VersionsView {
                                 .items_center()
                                 .gap(px(6.))
                                 .child(Icon::new(IconName::FileText).size(px(13.)).text_color(t.text_secondary))
-                                .child(div().truncate().font_family("JetBrains Mono").text_size(px(10.5)).text_color(t.text_secondary).child(file)),
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_family("JetBrains Mono")
+                                        .text_size(px(10.5))
+                                        .text_color(t.text_secondary)
+                                        .child(file),
+                                ),
                         )
                     })
                     .child(div().text_size(px(11.)).line_height(px(15.)).text_color(t.text_muted).child(note)),
@@ -395,7 +422,7 @@ impl VersionsView {
                 let changes = diff::diff(&b.flow, &a.flow, &|selector| self.models.name(selector));
                 let shown = diff::shown(&b.flow, &a.flow);
                 crate::flow_editor::preview::preview(&shown, GRAPH_W, GRAPH_H, &changes, cx)
-            },
+            }
             None => match self.versions.first() {
                 Some(only) => crate::flow_editor::preview::preview(&only.flow, GRAPH_W, GRAPH_H, &diff::FlowDiff::default(), cx),
                 None => div().into_any_element(),
@@ -423,8 +450,19 @@ impl VersionsView {
         let mut panel = div().flex().flex_col().flex_none().w(px(320.)).h_full().bg(t.chrome_bg).border_l_1().border_color(t.veil(0x0f));
         let Some((a, b)) = self.compared() else {
             return panel
-                .child(section().flex_col().gap(px(8.)).py(px(12.)).px(px(14.)).child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("What changed")))
-                .child(div().p(px(14.)).text_size(px(12.)).text_color(t.text_muted).child(if self.versions.len() < 2 { "There is one version so far: each save and commit adds one." } else { "Pick a version to compare with." }))
+                .child(
+                    section()
+                        .flex_col()
+                        .gap(px(8.))
+                        .py(px(12.))
+                        .px(px(14.))
+                        .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("What changed")),
+                )
+                .child(div().p(px(14.)).text_size(px(12.)).text_color(t.text_muted).child(if self.versions.len() < 2 {
+                    "There is one version so far: each save and commit adds one."
+                } else {
+                    "Pick a version to compare with."
+                }))
                 .into_any_element();
         };
         let chip = |letter: &'static str, text: String, ours: bool, t: &Tokens| {
@@ -437,7 +475,13 @@ impl VersionsView {
                 .pr(px(6.))
                 .rounded(px(5.))
                 .bg(if ours { with_alpha(t.blue, 0x2e) } else { t.veil(0x1a) })
-                .child(div().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(if ours { t.blue } else { t.text_secondary }).child(letter))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if ours { t.blue } else { t.text_secondary })
+                        .child(letter),
+                )
                 .child(div().text_size(px(11.5)).text_color(t.text).child(text))
         };
         let changes = diff::diff(&b.flow, &a.flow, &|selector| self.models.name(selector)).changes;
@@ -471,7 +515,9 @@ impl VersionsView {
                     .py(px(4.))
                     .px(px(14.))
                     .overflow_y_scroll()
-                    .when(changes.is_empty(), |this| this.child(div().py(px(8.)).text_size(px(12.)).text_color(t.text_muted).child("They are the same flow.")))
+                    .when(changes.is_empty(), |this| {
+                        this.child(div().py(px(8.)).text_size(px(12.)).text_color(t.text_muted).child("They are the same flow."))
+                    })
                     .children(changes.into_iter().map(|change| {
                         let (sign, color) = match change.mark {
                             Mark::Added => ("+", t.green),
@@ -507,7 +553,11 @@ impl VersionsView {
                                     .min_w_0()
                                     .gap(px(2.))
                                     .child(div().text_size(px(12.5)).line_height(px(17.)).text_color(t.text).child(change.title))
-                                    .when(!change.detail.is_empty(), |this| this.child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(change.detail))),
+                                    .when(!change.detail.is_empty(), |this| {
+                                        this.child(
+                                            div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(change.detail),
+                                        )
+                                    }),
                             )
                     })),
             )
@@ -536,15 +586,26 @@ impl VersionsView {
                     .pb(px(14.))
                     .border_t_1()
                     .border_color(t.veil(0x12))
-                    .child(div().flex().child(button("version-restore", format!("Restore {b_label}"), Look::Light, &t).on_click(cx.listener(|this, _, window, cx| this.restore(window, cx)))))
+                    .child(
+                        div().flex().child(
+                            button("version-restore", format!("Restore {b_label}"), Look::Light, &t)
+                                .on_click(cx.listener(|this, _, window, cx| this.restore(window, cx))),
+                        ),
+                    )
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .child(button("version-copy", "Copy B as a new flow", Look::Outline, &t).on_click(cx.listener(|this, _, window, cx| this.copy_b(window, cx))))
+                            .child(
+                                button("version-copy", "Copy B as a new flow", Look::Outline, &t)
+                                    .on_click(cx.listener(|this, _, window, cx| this.copy_b(window, cx))),
+                            )
                             .child(div().flex_1())
-                            .child(button("version-text", "See as text", Look::Outline, &t).on_click(cx.listener(|this, _, window, cx| this.see_as_text(window, cx)))),
+                            .child(
+                                button("version-text", "See as text", Look::Outline, &t)
+                                    .on_click(cx.listener(|this, _, window, cx| this.see_as_text(window, cx))),
+                            ),
                     ),
             );
         panel.into_any_element()
@@ -560,12 +621,12 @@ fn write_back(at: &FlowRef, flow: &Flow, current: Option<&Flow>, label: &str) ->
                 saves::record(&saves::project_dir(path), current, None, saves::now_ms())?;
             }
             project::save_noted(path, flow, Some(&format!("Restored {label}")))
-        },
+        }
         FlowRef::User(id) => {
             let dir = dove_agents::native::agent_dir().ok_or_else(|| std::io::Error::other("no configuration folder"))?;
             let mut flow = Flow { id: id.clone(), ..flow.clone() };
             FlowStore::open(&dir).save(&mut flow)
-        },
+        }
         FlowRef::Builtin => Ok(()),
     }
 }

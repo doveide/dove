@@ -134,7 +134,7 @@ impl Bridge {
                 lock(&shared.agents).insert(from.to_owned(), agents.clone());
                 shared.team.set_agents(from, agents);
                 shared.sync(from);
-            },
+            }
             TeamPayload::Mail(mail) => shared.mail(from, mail),
             TeamPayload::Ping { nonce } => shared.link.send(Some(from), TeamPayload::Pong { nonce }),
             TeamPayload::Pong { nonce } => {
@@ -142,8 +142,8 @@ impl Bridge {
                     ping.rtt.get_or_insert_with(|| ping.sent.elapsed());
                 }
                 shared.ponged.notify_all();
-            },
-            TeamPayload::Work(_) => {},
+            }
+            TeamPayload::Work(_) => {}
         }
     }
 
@@ -296,7 +296,7 @@ impl Shared {
                     let proxy = old.swap_remove(at);
                     proxy.member.set_remote(remote);
                     kept.push(proxy);
-                },
+                }
                 None => kept.push(self.join(person, &agent.name, remote)),
             }
         }
@@ -323,9 +323,8 @@ impl Shared {
                 MessageKind::Message | MessageKind::Handoff | MessageKind::Result => MailKind::Message,
             };
             // A reply names what it answers by the id on their dove.
-            let reply_to = out
-                .reply_to
-                .and_then(|local| lock(&replies).get(&local).filter(|(person, _)| *person == id).map(|(_, theirs)| *theirs));
+            let reply_to =
+                out.reply_to.and_then(|local| lock(&replies).get(&local).filter(|(person, _)| *person == id).map(|(_, theirs)| *theirs));
             let mail = Mail { id: out.id, from: out.from.to_owned(), to: agent.clone(), kind, body: out.body.to_owned(), reply_to };
             link.send(Some(&id), TeamPayload::Mail(mail));
         })
@@ -376,7 +375,7 @@ impl Shared {
             (MailKind::Question, _) => proxy.deliver(&mail.to, MessageKind::Question, &mail.body, None, remember),
             (MailKind::Answer | MailKind::Message, reply_to) => {
                 proxy.deliver(&mail.to, MessageKind::Message, &mail.body, reply_to, remember)
-            },
+            }
         };
         if let Err(error) = delivered {
             log::warn!("live share: mail from {from}'s @{} for @{} not delivered: {error}", mail.from, mail.to);
@@ -603,7 +602,9 @@ mod tests {
         assert!(listed.contains("Teammates (Live Share"), "{listed}");
         assert!(listed.contains("- @bob/Flock — Bob's lead, working\n"), "{listed}");
         assert!(
-            listed.contains("- @bob/Worker1 — Bob's worker, working — task: \"add CSV import\"; now: edit: src/api.rs; changed: src/api.rs\n"),
+            listed.contains(
+                "- @bob/Worker1 — Bob's worker, working — task: \"add CSV import\"; now: edit: src/api.rs; changed: src/api.rs\n"
+            ),
             "{listed}"
         );
         assert!(!listed.contains("Other Flock sessions"), "{listed}");
@@ -613,7 +614,10 @@ mod tests {
         // A worker that leaves leaves teammates' rosters.
         p.worker.leave();
         eventually("the worker gone", || !roster(&p.alice).contains("@bob/Worker1"));
-        assert_eq!(p.a.check(Duration::from_secs(10)).iter().map(|(person, rtt)| (person.handle.as_str(), rtt.is_some())).collect::<Vec<_>>(), [("bob", true)]);
+        assert_eq!(
+            p.a.check(Duration::from_secs(10)).iter().map(|(person, rtt)| (person.handle.as_str(), rtt.is_some())).collect::<Vec<_>>(),
+            [("bob", true)]
+        );
     }
 
     #[test]

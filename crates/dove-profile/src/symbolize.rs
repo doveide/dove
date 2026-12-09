@@ -105,8 +105,7 @@ pub fn symbolize(symbolizer: &Path, binary: &Path, addresses: &[u64]) -> std::io
                     .filter(|frame| !frame.function_name.is_empty() && frame.function_name != "??")
                     .map(|frame| Resolved {
                         function: frame.function_name,
-                        file: (!frame.file_name.is_empty() && frame.file_name != "??")
-                            .then(|| PathBuf::from(frame.file_name)),
+                        file: (!frame.file_name.is_empty() && frame.file_name != "??").then(|| PathBuf::from(frame.file_name)),
                         line: frame.line,
                         start_line: frame.start_line,
                     })
@@ -149,17 +148,13 @@ pub fn resolve(profile: Profile, symbolizer: &Path) -> (Profile, usize) {
     }
     let mut chains: HashMap<u32, Vec<Resolved>> = HashMap::new();
     for (module, frames) in by_module {
-        let Some(path) = profile.modules[module as usize].path.as_ref().filter(|path| path.is_file() && !is_system(path))
-        else {
+        let Some(path) = profile.modules[module as usize].path.as_ref().filter(|path| path.is_file() && !is_system(path)) else {
             continue;
         };
         let Some(base) = image_base(path) else {
             continue;
         };
-        let addresses: Vec<u64> = frames
-            .iter()
-            .map(|frame| base + profile.frames[*frame as usize].address.unwrap_or(0))
-            .collect();
+        let addresses: Vec<u64> = frames.iter().map(|frame| base + profile.frames[*frame as usize].address.unwrap_or(0)).collect();
         match symbolize(symbolizer, path, &addresses) {
             Ok(replies) => {
                 for (frame, reply) in frames.into_iter().zip(replies) {
@@ -186,11 +181,8 @@ pub fn resolve(profile: Profile, symbolizer: &Path) -> (Profile, usize) {
         threads: profile.threads.clone(),
         ..Profile::default()
     };
-    let modules: Vec<u32> = profile
-        .modules
-        .iter()
-        .map(|module| builder.module(&module.name, module.path.clone(), module.debug_path.clone()))
-        .collect();
+    let modules: Vec<u32> =
+        profile.modules.iter().map(|module| builder.module(&module.name, module.path.clone(), module.debug_path.clone())).collect();
     // Each old frame as its new frames, outermost first.
     let new_frames: Vec<Vec<u32>> = profile
         .frames

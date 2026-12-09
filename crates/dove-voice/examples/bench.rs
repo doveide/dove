@@ -14,8 +14,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use whisper_rs::{
-    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperVadContext, WhisperVadContextParams,
-    WhisperVadParams,
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperVadContext, WhisperVadContextParams, WhisperVadParams,
 };
 
 const SAMPLE_RATE: usize = 16_000;

@@ -27,13 +27,8 @@ fn number(text: &str) -> Option<f64> {
     let text = text.trim().trim_matches('"');
     let digits: String = text.chars().filter(|&c| c != '_' && c != ',').collect();
     // Rust's literal suffixes: `9976u32`, `2.5f64`, `3usize`.
-    const SUFFIXES: [&str; 14] = [
-        "usize", "isize", "u128", "i128", "u64", "i64", "u32", "i32", "u16", "i16", "f64", "f32", "u8", "i8",
-    ];
-    let digits = SUFFIXES
-        .iter()
-        .find_map(|suffix| digits.strip_suffix(suffix))
-        .unwrap_or(&digits);
+    const SUFFIXES: [&str; 14] = ["usize", "isize", "u128", "i128", "u64", "i64", "u32", "i32", "u16", "i16", "f64", "f32", "u8", "i8"];
+    let digits = SUFFIXES.iter().find_map(|suffix| digits.strip_suffix(suffix)).unwrap_or(&digits);
     if let Some(hex) = digits.strip_prefix("0x") {
         return i64::from_str_radix(hex, 16).ok().map(|n| n as f64);
     }
@@ -88,9 +83,7 @@ fn group(value: u64, separator: Option<char>) -> String {
 /// drawn in the warning colour.
 pub fn is_alarming(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
-    ["warn", "error", "fail", "panic", "dropped", "exception", "fatal", "timeout"]
-        .iter()
-        .any(|word| lower.contains(word))
+    ["warn", "error", "fail", "panic", "dropped", "exception", "fatal", "timeout"].iter().any(|word| lower.contains(word))
 }
 
 #[cfg(test)]

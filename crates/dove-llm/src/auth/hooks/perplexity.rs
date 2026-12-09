@@ -64,8 +64,7 @@ impl Cookies {
             let expired = attributes.any(|attribute| {
                 let (key, value) = attribute.split_once('=').unwrap_or((attribute, ""));
                 let key = key.trim().to_ascii_lowercase();
-                (key == "max-age" && value.trim().parse::<i64>().is_ok_and(|age| age <= 0))
-                    || (key == "expires" && value.contains("1970"))
+                (key == "max-age" && value.trim().parse::<i64>().is_ok_and(|age| age <= 0)) || (key == "expires" && value.contains("1970"))
             });
             let name = name.trim().to_owned();
             if expired {
@@ -101,11 +100,7 @@ impl Session<'_> {
 }
 
 fn reason(answer: &Json, fallback: &str) -> String {
-    ["text", "error_code", "status"]
-        .iter()
-        .find_map(|field| answer.get(*field).and_then(Json::as_str))
-        .unwrap_or(fallback)
-        .to_owned()
+    ["text", "error_code", "status"].iter().find_map(|field| answer.get(*field).and_then(Json::as_str)).unwrap_or(fallback).to_owned()
 }
 
 /// Email a one-time code and trade it (and an authenticator code, when
@@ -129,11 +124,7 @@ pub(crate) fn email_login(ui: &dyn LoginUi, base: &str) -> anyhow::Result<OAuthC
         .context("Perplexity CSRF response missing csrfToken")?;
 
     ui.progress("Sending login code to your email...");
-    let sent = session.request(
-        "POST",
-        "/api/auth/signin-email",
-        Some(serde_json::json!({ "email": email, "csrfToken": csrf_token })),
-    )?;
+    let sent = session.request("POST", "/api/auth/signin-email", Some(serde_json::json!({ "email": email, "csrfToken": csrf_token })))?;
     if !sent.ok() {
         bail!("Perplexity send login code failed ({}): {}", sent.status, sent.text());
     }
@@ -163,11 +154,8 @@ pub(crate) fn email_login(ui: &dyn LoginUi, base: &str) -> anyhow::Result<OAuthC
             bail!("Authenticator code is required");
         }
         ui.progress("Verifying authenticator code...");
-        let verified = session.request(
-            "POST",
-            "/api/auth/totp/challenge-verify",
-            Some(serde_json::json!({ "token": challenge, "code": totp })),
-        )?;
+        let verified =
+            session.request("POST", "/api/auth/totp/challenge-verify", Some(serde_json::json!({ "token": challenge, "code": totp })))?;
         answer = verified.json().unwrap_or_default();
         if !verified.ok() {
             bail!("Perplexity authenticator verification failed: {}", reason(&answer, "TOTP verification failed"));

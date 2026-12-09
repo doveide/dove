@@ -235,10 +235,7 @@ fn expand_braces(glob: &str) -> Vec<String> {
     parts.push(&inner[start..]);
     if parts.len() == 1 {
         // `{single}` is literal braces in the spec.
-        return expand_braces(&glob[close + 1..])
-            .into_iter()
-            .map(|rest| format!("{}{{{}}}{rest}", &glob[..open], inner))
-            .collect();
+        return expand_braces(&glob[close + 1..]).into_iter().map(|rest| format!("{}{{{}}}{rest}", &glob[..open], inner)).collect();
     }
     let mut out = Vec::new();
     for part in parts {
@@ -357,7 +354,8 @@ mod tests {
     fn saving_tidies_as_the_editorconfig_says() {
         let dir = std::env::temp_dir().join(format!("dove-editorconfig-tidy-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let config = "root = true\n[*]\ntrim_trailing_whitespace = true\ninsert_final_newline = true\n[*.md]\ntrim_trailing_whitespace = false\n";
+        let config =
+            "root = true\n[*]\ntrim_trailing_whitespace = true\ninsert_final_newline = true\n[*.md]\ntrim_trailing_whitespace = false\n";
         std::fs::write(dir.join(".editorconfig"), config).unwrap();
         assert_eq!(tidy_for(&dir.join("notes.md")), (Some(false), Some(true)));
         assert_eq!(tidy_for(&dir.join("main.rs")), (Some(true), Some(true)));
@@ -369,7 +367,13 @@ mod tests {
     #[test]
     fn sizes_past_what_settings_allow_are_held_to_sixteen() {
         let (mut style, mut size, mut width) = (None, None, None);
-        apply("[*]\nindent_style = space\nindent_size = 18446744073709551615\ntab_width = 4000000000\n", "a.rs", &mut style, &mut size, &mut width);
+        apply(
+            "[*]\nindent_style = space\nindent_size = 18446744073709551615\ntab_width = 4000000000\n",
+            "a.rs",
+            &mut style,
+            &mut size,
+            &mut width,
+        );
         assert_eq!(resolve(style, size, width).size, Some(16));
         assert_eq!(width, Some(16));
     }

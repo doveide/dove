@@ -49,9 +49,7 @@ fn isolated_setup(project: &Arc<Mutex<Option<PathBuf>>>) -> Setup {
     let mut setup = Setup::new(isolated_then_cut(project.clone()));
     setup.config = Some(json!({ "approvals": { "mode": "yolo" } }));
     setup.models = vec![model(), Model { id: "m2".into(), name: "Fake Two".into(), ..model() }];
-    setup.tools = Some(Box::new(|| {
-        vec![Arc::new(crate::tools::write::WriteTool) as Arc<dyn Tool>, Arc::new(TaskTool::new(&[], false))]
-    }));
+    setup.tools = Some(Box::new(|| vec![Arc::new(crate::tools::write::WriteTool) as Arc<dyn Tool>, Arc::new(TaskTool::new(&[], false))]));
     setup
 }
 
@@ -89,9 +87,10 @@ fn a_resumed_worker_goes_on_in_its_own_copy_as_it_was_started() {
         std::fs::write(h.cwd.join("existing.txt"), "kept\n").unwrap();
         h.until_status(Status::Idle);
         h.send(Command::Prompt { text: "write the notes".into(), attachments: Vec::new() });
-        h.until("the worker waits", |e| {
-            matches!(e, Event::Subagents(list) if list.iter().any(|s| s.activity.as_deref().is_some_and(|a| a.starts_with("inbox"))))
-        });
+        h.until(
+            "the worker waits",
+            |e| matches!(e, Event::Subagents(list) if list.iter().any(|s| s.activity.as_deref().is_some_and(|a| a.starts_with("inbox")))),
+        );
         // Its call is saved right after it shows; then the wait starts.
         std::thread::sleep(Duration::from_millis(300));
         assert!(worker_requests(&h).iter().all(|(_, model)| model == "m2"), "on the model its lead picked");
@@ -125,7 +124,11 @@ fn a_resumed_worker_goes_on_in_its_own_copy_as_it_was_started() {
         Event::Flow(FlowEvent::Spend { total_usd, .. }) => Some(*total_usd),
         _ => None,
     });
-    assert!(run_cost > 0. && spent.clone().next().is_some_and(|first| first >= run_cost - 1e-9), "{run_cost} before: {:?}", spent.collect::<Vec<_>>());
+    assert!(
+        run_cost > 0. && spent.clone().next().is_some_and(|first| first >= run_cost - 1e-9),
+        "{run_cost} before: {:?}",
+        spent.collect::<Vec<_>>()
+    );
 
     let worker = worker_requests(&h);
     assert_eq!(worker.len(), 2, "its second write, then its result: {:#?}", h.notices(NoticeLevel::Warning));
@@ -147,7 +150,10 @@ fn a_resumed_worker_goes_on_in_its_own_copy_as_it_was_started() {
     assert!(!held.is_empty() && held.iter().all(|held| *held), "{held:?}");
     let waiting = crate::subagent::isolation::held_merges(&dir.join("agent"), &session);
     assert_eq!(waiting.len(), 1, "{waiting:?}");
-    assert_eq!((waiting[0].worker.as_str(), waiting[0].files.as_slice()), ("Worker1", ["more.txt".to_owned(), "notes.txt".to_owned()].as_slice()));
+    assert_eq!(
+        (waiting[0].worker.as_str(), waiting[0].files.as_slice()),
+        ("Worker1", ["more.txt".to_owned(), "notes.txt".to_owned()].as_slice())
+    );
 }
 
 /// Resume with no model to run on: the chat says why, and the session is
@@ -185,9 +191,10 @@ fn a_resume_that_cannot_start_leaves_the_session_interrupted() {
     let mut h = Harness::start(setup);
     h.until_status(Status::Interrupted);
     h.send(Command::Resume);
-    h.until("why it can't", |e| {
-        matches!(e, Event::ItemAdded(Item::Notice { level: NoticeLevel::Error, text, .. }) if text.contains("No model is available"))
-    });
+    h.until(
+        "why it can't",
+        |e| matches!(e, Event::ItemAdded(Item::Notice { level: NoticeLevel::Error, text, .. }) if text.contains("No model is available")),
+    );
     h.until_status(Status::Interrupted);
     assert!(h.requests().is_empty(), "nothing ran");
 }
@@ -205,7 +212,7 @@ fn a_reopened_session_runs_on_the_mode_it_ran_on() {
             Some(Message::User(_)) => {
                 let id = format!("b{}", results(ctx).len());
                 reply(sink, vec![call(&id, "bash", json!({ "command": "ls" }))], StopReason::ToolUse);
-            },
+            }
             _ => reply(sink, vec![text("Done.")], StopReason::Stop),
         }
     };

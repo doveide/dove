@@ -308,7 +308,10 @@ impl<'a> Aligner<'a> {
         self.diff.postprocess_with(&self.piece_old, &self.piece_new, IndentHeuristic::new(|token: Token| indents[token.0 as usize]));
         self.found.clear();
         self.found.extend(self.diff.hunks().map(|hunk| {
-            (old.start + hunk.before.start as usize..old.start + hunk.before.end as usize, new.start + hunk.after.start as usize..new.start + hunk.after.end as usize)
+            (
+                old.start + hunk.before.start as usize..old.start + hunk.before.end as usize,
+                new.start + hunk.after.start as usize..new.start + hunk.after.end as usize,
+            )
         }));
         for token in self.numbered.drain(..) {
             self.renumbered[token as usize] = u32::MAX;
@@ -377,7 +380,8 @@ impl<'a> Aligner<'a> {
                 }
                 (old_run, new_run) = (old_next, new_next);
             }
-            let (old_kept, new_kept, count) = keep.map_or((old_at, new_at, 0), |(old, new, count)| (old.max(old_at), new.max(new_at), count));
+            let (old_kept, new_kept, count) =
+                keep.map_or((old_at, new_at, 0), |(old, new, count)| (old.max(old_at), new.max(new_at), count));
             for (old, new) in found.into_iter().take(count) {
                 self.push(old, new);
             }
@@ -409,7 +413,9 @@ mod tests {
         assert!(!alignment.approximate);
         // Valid: what lies between the changes is the same on both sides.
         let (mut old_at, mut new_at) = (0, 0);
-        for (old_range, new_range) in alignment.changes.iter().cloned().chain([(old_lines.len()..old_lines.len(), new_lines.len()..new_lines.len())]) {
+        for (old_range, new_range) in
+            alignment.changes.iter().cloned().chain([(old_lines.len()..old_lines.len(), new_lines.len()..new_lines.len())])
+        {
             assert_eq!(old_range.start - old_at, new_range.start - new_at);
             for offset in 0..old_range.start - old_at {
                 assert_eq!(old_lines.line(&old, old_at + offset), new_lines.line(&new, new_at + offset));

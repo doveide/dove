@@ -435,7 +435,8 @@ fn blank_line_changes_count_unless_ignored() {
     check(&ignoring, old, new, &options);
     assert_eq!((ignoring.summary().added, ignoring.summary().removed), (1, 0));
     assert_eq!(changes(&ignoring, old, new), [(vec![], vec!["e();"])]);
-    let ignored: Vec<(RowKind, Option<usize>, Option<usize>)> = ignoring.rows().filter(|row| row.ignored).map(|row| (row.kind, row.old, row.new)).collect();
+    let ignored: Vec<(RowKind, Option<usize>, Option<usize>)> =
+        ignoring.rows().filter(|row| row.ignored).map(|row| (row.kind, row.old, row.new)).collect();
     assert_eq!(ignored, [(RowKind::Added, None, Some(1)), (RowKind::Removed, Some(3), None)]);
     // The ignored rows fold with the unchanged text around them.
     assert_eq!(ignoring.folds(1), [Fold { rows: 0..5, side_rows: 0..5, old: 0..4, new: 0..4 }]);
@@ -624,7 +625,9 @@ fn folds_and_hunks_follow_the_context_size() {
 
     // Each hunk as its rows, old lines and new lines; each fold as its rows.
     let ends = |range: Range<usize>| (range.start, range.end);
-    let hunks = |context| -> Vec<[(usize, usize); 3]> { diff.hunks(context).into_iter().map(|hunk| [ends(hunk.rows), ends(hunk.old), ends(hunk.new)]).collect() };
+    let hunks = |context| -> Vec<[(usize, usize); 3]> {
+        diff.hunks(context).into_iter().map(|hunk| [ends(hunk.rows), ends(hunk.old), ends(hunk.new)]).collect()
+    };
     let folds = |context| -> Vec<(usize, usize)> { diff.folds(context).into_iter().map(|fold| ends(fold.rows)).collect() };
     assert_eq!(hunks(0), [[(5, 7), (5, 6), (5, 6)], [(21, 23), (20, 21), (20, 21)]]);
     assert_eq!(folds(0), [(0, 5), (7, 21), (23, 32)]);
@@ -736,7 +739,10 @@ fn composing_takes_the_picked_changes_and_leaves_the_rest() {
         let picks = picked.iter().fold(Picks::none(), |picks, &block| picks.block(block, Side::New));
         let text = diff.compose(old, new, &picks);
         let again = self::diff(old, &text);
-        assert_eq!(again.blocks().iter().map(|block| block.id).collect::<Vec<_>>(), picked.iter().map(|&block| diff.blocks()[block].id).collect::<Vec<_>>());
+        assert_eq!(
+            again.blocks().iter().map(|block| block.id).collect::<Vec<_>>(),
+            picked.iter().map(|&block| diff.blocks()[block].id).collect::<Vec<_>>()
+        );
         // The same choice written from the other base.
         let inverse = (0..3).filter(|block| !picked.contains(block)).fold(Picks::all(), |picks, block| picks.block(block, Side::Old));
         assert_eq!(diff.compose(old, new, &inverse), text);

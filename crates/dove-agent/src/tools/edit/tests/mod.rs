@@ -73,7 +73,8 @@ fn the_description_leads_with_the_mode_and_auto_follows_the_model() {
 fn text_with_read_row_numbers_is_refused() {
     let h = Harness::new();
     h.write_file("a.txt", "one\ntwo\n");
-    let out = edit(&h, json!({ "kind": "replace", "path": "a.txt", "edits": [{ "old": "one\ntwo\n", "new": "   1 | uno\n   2 | dos\n" }] }));
+    let out =
+        edit(&h, json!({ "kind": "replace", "path": "a.txt", "edits": [{ "old": "one\ntwo\n", "new": "   1 | uno\n   2 | dos\n" }] }));
     assert_eq!(kind(&out), "numbered_text");
     assert_eq!(h.read_file("a.txt"), "one\ntwo\n");
 }
@@ -108,7 +109,10 @@ fn arguments_that_describe_no_change_say_what_to_send() {
     assert!(text(&h, &out).contains("`kind` is required"), "{}", text(&h, &out));
     let out = edit(&h, json!({ "kind": "lines", "path": "a.txt", "changes": [{ "from": 1, "to": 1, "expect": ["x"], "text": "y" }] }));
     assert_eq!(kind(&out), "no_version");
-    let out = edit(&h, json!({ "kind": "lines", "path": "a.txt", "version": version(&h, "a.txt"), "changes": [{ "from": 1, "to": 1, "text": "y" }] }));
+    let out = edit(
+        &h,
+        json!({ "kind": "lines", "path": "a.txt", "version": version(&h, "a.txt"), "changes": [{ "from": 1, "to": 1, "text": "y" }] }),
+    );
     assert_eq!(kind(&out), "no_expect");
     let out = edit(&h, json!({ "kind": "replace", "path": "nope.txt", "edits": [{ "old": "x", "new": "y" }] }));
     assert_eq!(kind(&out), "file_not_found");
@@ -128,6 +132,9 @@ fn a_replacement_that_changes_nothing_succeeds_with_a_note() {
     assert!(text(&h, &out).ends_with("\nNote: one replacement had the same `old` and `new`, so it changed nothing."), "{}", text(&h, &out));
     assert_eq!(h.read_file("a.txt"), "x\nz\n");
     // A change that leaves the file as it is: the same.
-    let out = edit(&h, json!({ "kind": "lines", "path": "a.txt", "version": version(&h, "a.txt"), "changes": [{ "from": 1, "to": 1, "expect": ["x"], "text": "x" }] }));
+    let out = edit(
+        &h,
+        json!({ "kind": "lines", "path": "a.txt", "version": version(&h, "a.txt"), "changes": [{ "from": 1, "to": 1, "expect": ["x"], "text": "x" }] }),
+    );
     assert!(!out.is_error && text(&h, &out).starts_with("Nothing changed: "), "{}", text(&h, &out));
 }

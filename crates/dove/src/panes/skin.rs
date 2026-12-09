@@ -29,8 +29,8 @@ use std::{rc::Rc, sync::Arc};
 
 use gpui_kit::base::{ResizeHandleContext, ResizeHandleState};
 use gpui_kit::component::dock::{
-    BasePanelView, ClosePanel, DockArea, DockAreaRenderer, DockContext, DockPlacement, DockSkin, DropIndicator,
-    NodeId, PanelId, PanelState, TabGroupContext, TabGroupRenderer,
+    BasePanelView, ClosePanel, DockArea, DockAreaRenderer, DockContext, DockPlacement, DockSkin, DropIndicator, NodeId, PanelId,
+    PanelState, TabGroupContext, TabGroupRenderer,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -75,12 +75,7 @@ pub fn dock_area(
     let area = cx.new(|cx| {
         let inner = DockSkin::new(cx);
         skin = Some(inner.clone());
-        let renderer = Rc::new(DoveDock {
-            inner,
-            area: cx.weak_entity(),
-            workspace,
-            edges: Rc::default(),
-        });
+        let renderer = Rc::new(DoveDock { inner, area: cx.weak_entity(), workspace, edges: Rc::default() });
         let mut area = DockArea::new(id, version, window, cx).with_renderer(renderer);
         // A hidden bottom panel takes no room: Settings › Layout and the
         // panel's own buttons bring it back, not a strip.
@@ -143,11 +138,7 @@ impl DockAreaRenderer for DoveDock {
         let rail = self.workspace.upgrade().and_then(|workspace| workspace.read(cx).sidebar_rail(cx));
         div()
             .id("dove-dock-area")
-            .child(
-                canvas(move |bounds, _, _| edges.set_area(bounds), |_, _, _, _| {})
-                    .absolute()
-                    .size_full(),
-            )
+            .child(canvas(move |bounds, _, _| edges.set_area(bounds), |_, _, _, _| {}).absolute().size_full())
             .when_some(rail, |this, rail| {
                 let t = tokens(cx);
                 this.child(
@@ -202,21 +193,12 @@ impl DockAreaRenderer for DoveDock {
         edges::render(dock, content, &self.edges, &self.area, window, cx)
     }
 
-    fn build_placeholder(
-        &self,
-        state: &PanelState,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Option<Arc<dyn BasePanelView>> {
+    fn build_placeholder(&self, state: &PanelState, window: &mut Window, cx: &mut App) -> Option<Arc<dyn BasePanelView>> {
         self.inner.build_placeholder(state, window, cx)
     }
 
     fn tab_group_renderer(&self) -> Rc<dyn TabGroupRenderer> {
-        Rc::new(DoveTabs {
-            inner: self.inner.tab_group_renderer(),
-            area: self.area.clone(),
-            workspace: self.workspace.clone(),
-        })
+        Rc::new(DoveTabs { inner: self.inner.tab_group_renderer(), area: self.area.clone(), workspace: self.workspace.clone() })
     }
 }
 
@@ -237,9 +219,7 @@ impl TabGroupRenderer for DoveTabs {
     fn frame(&self, group: &TabGroupContext, window: &mut Window, cx: &mut App) -> Stateful<Div> {
         let t = tokens(cx);
         let region = region(&self.area, group, cx);
-        let shown = (!group.is_collapsed())
-            .then(|| group.active_panel().map(|panel| panel.panel_id(cx)))
-            .flatten();
+        let shown = (!group.is_collapsed()).then(|| group.active_panel().map(|panel| panel.panel_id(cx))).flatten();
         let workspace = self.workspace.clone();
         let frame = self.inner.frame(group, window, cx).relative();
         let frame = match region {
@@ -267,9 +247,7 @@ impl TabGroupRenderer for DoveTabs {
             _ => frame,
         };
         // Closing a file an agent changed without keeping it asks first.
-        let asks = (region == Region::Editor)
-            .then(|| shown.and_then(|panel| editor_tabs::close_asks(group, panel, window, cx)))
-            .flatten();
+        let asks = (region == Region::Editor).then(|| shown.and_then(|panel| editor_tabs::close_asks(group, panel, window, cx))).flatten();
         frame.when_some(shown, |this, panel| {
             this.capture_action(move |_: &ClosePanel, window, cx| {
                 cx.stop_propagation();
@@ -299,13 +277,7 @@ impl TabGroupRenderer for DoveTabs {
     /// The skin's panel content, with the drop zones laid over it while a
     /// tab is dragged (see [`drop`]), and the bottom panel's "no terminals"
     /// cover when its Terminal tab is picked with none open.
-    fn render_active_panel(
-        &self,
-        panel: AnyView,
-        group: &TabGroupContext,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> AnyElement {
+    fn render_active_panel(&self, panel: AnyView, group: &TabGroupContext, window: &mut Window, cx: &mut App) -> AnyElement {
         let region = region(&self.area, group, cx);
         if region == Region::Panel && panel_tabs::covered(group, window, cx) {
             return panel_tabs::render_cover(group, &self.workspace, window, cx);

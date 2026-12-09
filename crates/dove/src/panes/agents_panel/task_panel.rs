@@ -7,7 +7,9 @@
 
 use std::sync::Arc;
 
-use gpui_kit::component::dock::{BasePanel, BasePanelView, Panel, PanelControl, PanelEvent, PanelInfo, PanelState, panel_handle, register_panel};
+use gpui_kit::component::dock::{
+    BasePanel, BasePanelView, Panel, PanelControl, PanelEvent, PanelInfo, PanelState, panel_handle, register_panel,
+};
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
@@ -75,7 +77,8 @@ impl TaskPanel {
                 cx.notify();
             }
         })];
-        let mut panel = Self { deps, focus_handle: cx.focus_handle(), view: None, pending, view_subscription: None, _subscriptions: subscriptions };
+        let mut panel =
+            Self { deps, focus_handle: cx.focus_handle(), view: None, pending, view_subscription: None, _subscriptions: subscriptions };
         panel.reopen(window, cx);
         panel
     }
@@ -158,12 +161,7 @@ impl Panel for TaskPanel {
 impl Render for TaskPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
-        div()
-            .id("task-chat")
-            .track_focus(&self.focus_handle)
-            .size_full()
-            .bg(t.chrome_bg)
-            .children(self.view.clone())
+        div().id("task-chat").track_focus(&self.focus_handle).size_full().bg(t.chrome_bg).children(self.view.clone())
     }
 }
 

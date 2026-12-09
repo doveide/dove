@@ -45,9 +45,8 @@ static AFTER_CHOICE: LazyLock<Regex> =
 
 /// A line that ends the way a prompt does: `?` or `:` (and a default in
 /// brackets after it), or a `>` that is no arrow.
-static MAY_ASK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?x) (?: [?:] \s* (?: [\[(] [^\[\]()]{0,40} [\])] )? | (?:^|[^-=]) > ) \s* $").expect("prompt pattern")
-});
+static MAY_ASK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?x) (?: [?:] \s* (?: [\[(] [^\[\]()]{0,40} [\])] )? | (?:^|[^-=]) > ) \s* $").expect("prompt pattern"));
 
 /// A line that ends in a question mark (and a default in brackets after
 /// it).
@@ -93,8 +92,7 @@ pub(crate) fn question(tail: &str) -> Option<Question<'_>> {
 /// Whether `line` asks in so many words: a key to press, a secret to type,
 /// or a choice that nothing worded follows ([`AFTER_CHOICE`]).
 fn asks_in_words(line: &str) -> bool {
-    ASKS.captures_iter(line)
-        .any(|found| found.name("choice").is_none_or(|choice| AFTER_CHOICE.is_match(&line[choice.end()..])))
+    ASKS.captures_iter(line).any(|found| found.name("choice").is_none_or(|choice| AFTER_CHOICE.is_match(&line[choice.end()..])))
 }
 
 /// How far back from the end of its output a program's unanswered
@@ -159,11 +157,7 @@ pub(crate) struct Facts<'a> {
 pub(crate) fn decide(facts: &Facts<'_>, limits: &Limits) -> Option<WaitReason> {
     let still = |limit: Duration, unmeasured: bool| facts.quiet >= limit && facts.idle.map_or(unmeasured, |idle| idle >= limit);
     if let Some(question) = question(facts.tail) {
-        let prompt = if facts.reading {
-            still(limits.prompt, true)
-        } else {
-            question.asks() && still(limits.guess, false)
-        };
+        let prompt = if facts.reading { still(limits.prompt, true) } else { question.asks() && still(limits.guess, false) };
         if prompt {
             return Some(WaitReason::Prompt { question: question.text.to_owned(), reading: facts.reading });
         }
@@ -266,10 +260,7 @@ mod tests {
         assert_eq!(unanswered("Removing 3 files\nContinue? [y/N] "), Some("Continue? [y/N]"));
         assert_eq!(unanswered("Press any key to continue . . . \r\n"), Some("Press any key to continue . . ."));
         // The program went on on the same line, and below it.
-        assert_eq!(
-            unanswered("Do you want to continue? [Y/n] Abort.\n"),
-            Some("Do you want to continue? [Y/n]")
-        );
+        assert_eq!(unanswered("Do you want to continue? [Y/n] Abort.\n"), Some("Do you want to continue? [Y/n]"));
         let python = "Continue? [y/N] Traceback (most recent call last):\n  File \"ask.py\", line 1, in <module>\n    \
                       input(\"Continue? [y/N] \")\nEOFError: EOF when reading a line\n";
         assert_eq!(unanswered(python), Some("Continue? [y/N]"), "the nearest line that asks, a line of source here");
@@ -280,7 +271,8 @@ mod tests {
         assert_eq!(unanswered("Password: "), Some("Password:"));
         // A prompt shape alone is the end of any output: a page with no
         // line end, a total, a file that ends in a question, a REPL.
-        for tail in ["Summary:\n", "test result: ok. 3 passed\n", "<html>\n</html>", "total:", "Is it done?", "sqlite> ", "Project name: "] {
+        for tail in ["Summary:\n", "test result: ok. 3 passed\n", "<html>\n</html>", "total:", "Is it done?", "sqlite> ", "Project name: "]
+        {
             assert_eq!(unanswered(tail), None, "{tail:?}");
         }
         // Too far back to be what it stopped on.
@@ -294,8 +286,14 @@ mod tests {
         const NO: u8 = 0;
         const PROMPT: u8 = 1;
         const STALLED: u8 = 2;
-        let limits =
-            Limits { look: Duration::from_millis(250), prompt: Duration::from_secs(1), guess: Duration::from_secs(5), stalled: Duration::from_secs(60), served: Duration::from_secs(20), quiet_cap: Duration::from_secs(600) };
+        let limits = Limits {
+            look: Duration::from_millis(250),
+            prompt: Duration::from_secs(1),
+            guess: Duration::from_secs(5),
+            stalled: Duration::from_secs(60),
+            served: Duration::from_secs(20),
+            quiet_cap: Duration::from_secs(600),
+        };
         let open = "Continue? [y/N] ";
         let shaped = "Project name: ";
         let ended = "Which one?\n";
@@ -372,7 +370,10 @@ mod tests {
         let prompt = WaitReason::Prompt { question: "Continue? [y/N]".into(), reading: true };
         assert_eq!(prompt.says("`deploy`"), "`deploy` is waiting for an answer. It asks: Continue? [y/N]");
         let next = prompt.next(Reach::Service("deploy"));
-        assert!(next.starts_with("Answer it with {\"op\": \"send\", \"name\": \"deploy\", \"input\": \"…\"}, or `stop` it and run it again"), "{next}");
+        assert!(
+            next.starts_with("Answer it with {\"op\": \"send\", \"name\": \"deploy\", \"input\": \"…\"}, or `stop` it and run it again"),
+            "{next}"
+        );
         assert!(next.ends_with("If only the user can answer, `ask` them, quoting the question."), "{next}");
         let closed = prompt.next(Reach::Stopped);
         assert!(closed.starts_with("Nobody can answer here: this command's stdin is closed, so it was stopped."), "{closed}");
@@ -389,7 +390,11 @@ mod tests {
             "`web` looks stalled: no output for 1m15s, and no work on this machine since (no CPU time, no new process). \
              It may be waiting on something elsewhere (a server, a database, another machine) or on a lock, or be stuck."
         );
-        assert!(stalled.next(Reach::Service("web")).starts_with("It is still running. If what it waits on is slow, or it is meant to sit silent, `wait` again"));
+        assert!(
+            stalled
+                .next(Reach::Service("web"))
+                .starts_with("It is still running. If what it waits on is slow, or it is meant to sit silent, `wait` again")
+        );
         assert!(stalled.next(Reach::Kept("web")).starts_with("It keeps running as service `web`: `service wait` to keep waiting for it"));
         let reading = WaitReason::Stalled { quiet: Duration::from_secs(75), reading: true };
         assert!(reading.says("It").ends_with("or be stuck. It is reading its input, with no question on screen."));

@@ -33,10 +33,7 @@ use crate::{
     kit::Role,
     lsp::LspDocument,
     motion,
-    panes::{
-        agent::code_context::Part,
-        problems,
-    },
+    panes::{agent::code_context::Part, problems},
     theme::{Tokens, tokens},
 };
 
@@ -149,10 +146,7 @@ impl QuickFix {
         let (rope, range, anchor) = {
             let editor = request.editor.read(cx);
             let rope = editor.text().clone();
-            let range = target
-                .as_ref()
-                .map(|target| target.range.clone())
-                .unwrap_or_else(|| editor.selected_range());
+            let range = target.as_ref().map(|target| target.range.clone()).unwrap_or_else(|| editor.selected_range());
             let row = rope.offset_to_point(range.start).row;
             let line_start = rope.line_start_offset(row);
             // Off screen (scrolled away): the editor's top left.
@@ -163,9 +157,7 @@ impl QuickFix {
             // 2px under the line.
             (rope, range, point(bounds.left() - px(33.), bounds.bottom() + px(2.)))
         };
-        let ignore = target
-            .as_ref()
-            .and_then(|target| ignore_for(request.language, target.source, target.code.as_deref()));
+        let ignore = target.as_ref().and_then(|target| ignore_for(request.language, target.source, target.code.as_deref()));
         let fetch = request.doc.as_ref().map(|doc| {
             let actions = doc.code_actions(&rope, range, cx);
             cx.spawn(async move |this, cx| {
@@ -289,13 +281,10 @@ impl QuickFix {
                 let row = target.line as usize - 1;
                 let code = target.code.as_deref().map(|code| format!(" {code}")).unwrap_or_default();
                 let place = &self.request.place;
-                let at = if target.col > 0 { format!("{place}:{}:{}", target.line, target.col) } else { format!("{place}:{}", target.line) };
-                let instruction = format!(
-                    "Fix this {}{code} from {} at `{at}`: {}",
-                    target.severity.label(),
-                    target.source,
-                    target.message
-                );
+                let at =
+                    if target.col > 0 { format!("{place}:{}:{}", target.line, target.col) } else { format!("{place}:{}", target.line) };
+                let instruction =
+                    format!("Fix this {}{code} from {} at `{at}`: {}", target.severity.label(), target.source, target.message);
                 (row..row + 1, instruction)
             }
             None => {
@@ -353,25 +342,31 @@ impl QuickFix {
 
     fn render_row(&self, ix: usize, row: Row, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let highlighted = self.highlight == ix;
-        let (icon, icon_size, icon_color, label, label_color, hint): (Option<IconName>, f32, Hsla, SharedString, Hsla, Option<SharedString>) =
-            match row {
-                Row::Action(action) => {
-                    let title = self.actions.get(action).map(|action| action.title.clone()).unwrap_or_default();
-                    (Some(IconName::WandSparkles), 14., t.text_secondary, title.into(), t.text, None)
-                }
-                Row::FixWithAi => (Some(IconName::Sparkles), 13., t.purple, "Fix with AI".into(), t.purple, None),
-                Row::Wait => {
-                    let agent = self.agent.as_ref();
-                    let role = agent.map_or(Role::Worker, |agent| agent.role);
-                    let hint = agent.and_then(|agent| agent.activity.as_ref()).map(|activity| format!("it's {} now", lower_first(activity)));
-                    let label = format!("Wait for {}", role.label());
-                    (Some(role.icon()), if role == Role::Worker { 13. } else { 15. }, role.color(t), label.into(), t.text, hint.map(Into::into))
-                }
-                Row::Ignore => {
-                    let hint = self.ignore.as_ref().map(|ignore| SharedString::new_static(ignore.hint));
-                    (None, 14., t.text_secondary, "Ignore on this line".into(), t.text, hint)
-                }
-            };
+        let (icon, icon_size, icon_color, label, label_color, hint): (
+            Option<IconName>,
+            f32,
+            Hsla,
+            SharedString,
+            Hsla,
+            Option<SharedString>,
+        ) = match row {
+            Row::Action(action) => {
+                let title = self.actions.get(action).map(|action| action.title.clone()).unwrap_or_default();
+                (Some(IconName::WandSparkles), 14., t.text_secondary, title.into(), t.text, None)
+            }
+            Row::FixWithAi => (Some(IconName::Sparkles), 13., t.purple, "Fix with AI".into(), t.purple, None),
+            Row::Wait => {
+                let agent = self.agent.as_ref();
+                let role = agent.map_or(Role::Worker, |agent| agent.role);
+                let hint = agent.and_then(|agent| agent.activity.as_ref()).map(|activity| format!("it's {} now", lower_first(activity)));
+                let label = format!("Wait for {}", role.label());
+                (Some(role.icon()), if role == Role::Worker { 13. } else { 15. }, role.color(t), label.into(), t.text, hint.map(Into::into))
+            }
+            Row::Ignore => {
+                let hint = self.ignore.as_ref().map(|ignore| SharedString::new_static(ignore.hint));
+                (None, 14., t.text_secondary, "Ignore on this line".into(), t.text, hint)
+            }
+        };
         h_flex()
             .id(("quick-fix-row", ix))
             .w_full()
@@ -387,19 +382,10 @@ impl QuickFix {
                 None => div().flex_none().w(px(14.)).into_any_element(),
             })
             .child(div().flex_none().text_size(px(12.5)).text_color(label_color).whitespace_nowrap().child(label))
-            .when_some(hint, |this, hint| {
-                this.child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(hint))
-            })
+            .when_some(hint, |this, hint| this.child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(hint)))
             .child(div().flex_1())
             .when(highlighted, |this| {
-                this.child(
-                    div()
-                        .flex_none()
-                        .font_family(t.mono_font.clone())
-                        .text_size(px(11.))
-                        .text_color(t.text_muted)
-                        .child("Enter"),
-                )
+                this.child(div().flex_none().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child("Enter"))
             })
             .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
                 if *hovering && this.highlight != ix {
@@ -438,15 +424,7 @@ impl Render for QuickFix {
             .px(px(9.))
             .gap(px(7.))
             .child(Icon::new(icon).flex_none().size(px(12.)).text_color(color))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.text)
-                    .child(title),
-            );
+            .child(div().min_w_0().truncate().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title));
         let rows = self.rows();
         let mut children: Vec<AnyElement> = Vec::with_capacity(rows.len() + 1);
         for (ix, row) in rows.iter().enumerate() {
@@ -595,29 +573,17 @@ fn target_at(path: &Path, editor: &Entity<EditorState>, cx: &mut App) -> Option<
         Severity::Note => 2,
         Severity::Help => 3,
     };
-    let problem = file
-        .problems
-        .iter()
-        .filter(|problem| problem.diagnostic.line == line)
-        .min_by_key(|problem| {
-            let diagnostic = &problem.diagnostic;
-            let end = diagnostic.end.filter(|(end_line, _)| *end_line == line).map_or(u32::MAX, |(_, col)| col);
-            let distance = if diagnostic.col == 0 || (diagnostic.col <= col && col <= end) {
-                0
-            } else {
-                diagnostic.col.abs_diff(col)
-            };
-            (distance, rank(diagnostic.severity))
-        })?;
+    let problem = file.problems.iter().filter(|problem| problem.diagnostic.line == line).min_by_key(|problem| {
+        let diagnostic = &problem.diagnostic;
+        let end = diagnostic.end.filter(|(end_line, _)| *end_line == line).map_or(u32::MAX, |(_, col)| col);
+        let distance = if diagnostic.col == 0 || (diagnostic.col <= col && col <= end) { 0 } else { diagnostic.col.abs_diff(col) };
+        (distance, rank(diagnostic.severity))
+    })?;
     let diagnostic = &problem.diagnostic;
     let row = (line - 1) as usize;
     let line_start = rope.line_start_offset(row);
     let line_end = rope.line_end_offset(row);
-    let start = if diagnostic.col == 0 {
-        line_start
-    } else {
-        rope.position_to_offset(&Position::new(row as u32, diagnostic.col - 1))
-    };
+    let start = if diagnostic.col == 0 { line_start } else { rope.position_to_offset(&Position::new(row as u32, diagnostic.col - 1)) };
     let end = diagnostic
         .end
         .filter(|(end_line, _)| *end_line == line && diagnostic.col > 0)
@@ -656,7 +622,10 @@ mod tests {
         let python = ignore_for("python", "Ruff", Some("F401")).unwrap();
         assert_eq!((python.text.as_str(), python.above), ("# noqa: F401", false));
         assert_eq!(ignore_for("python", "Pyright", None).unwrap().text, "# type: ignore");
-        assert_eq!(ignore_for("cpp", "clang-tidy", Some("bugprone-use-after-move")).unwrap().text, "// NOLINTNEXTLINE(bugprone-use-after-move)");
+        assert_eq!(
+            ignore_for("cpp", "clang-tidy", Some("bugprone-use-after-move")).unwrap().text,
+            "// NOLINTNEXTLINE(bugprone-use-after-move)"
+        );
         assert_eq!(ignore_for("cpp", "clangd", Some("unused-includes")), None);
         assert_eq!(ignore_for("go", "gopls", Some("x")), None);
     }

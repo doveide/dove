@@ -17,9 +17,9 @@ use windows::{
             HiDpi::GetDpiForWindow,
             Shell::{ExtractIconExW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW},
             WindowsAndMessaging::{
-                ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyIcon, GetCursorPos, HICON, MSGFLT_ALLOW, RegisterClassW,
-                RegisterWindowMessageW, SetForegroundWindow, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
-                WS_OVERLAPPED,
+                ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyIcon, GetCursorPos, HICON, MSGFLT_ALLOW,
+                RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP,
+                WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
             },
         },
     },
@@ -104,7 +104,8 @@ impl Drop for Tray {
     fn drop(&mut self) {
         EVENTS.with(|events| events.borrow_mut().take());
         let (Some(hwnd), true) = (WINDOW.get(), ADDED.get()) else { return };
-        let data = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: ICON_ID, ..Default::default() };
+        let data =
+            NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: ICON_ID, ..Default::default() };
         // SAFETY: removes the icon `update` added.
         unsafe {
             let _ = Shell_NotifyIconW(NIM_DELETE, &data);

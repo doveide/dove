@@ -30,7 +30,10 @@ const RETRY_POLLS: u32 = 80;
 #[derive(Debug, PartialEq)]
 enum Trouble<'a> {
     SignIn(&'a str),
-    Failed { server: &'a str, error: &'a str },
+    Failed {
+        server: &'a str,
+        error: &'a str,
+    },
     /// A project's local server you haven't allowed to run yet.
     Approve(&'a str),
 }
@@ -42,7 +45,8 @@ fn trouble(text: &str) -> Option<Trouble<'_>> {
     }
     // Failing from the start, or dropped mid-session.
     let rest = text.strip_prefix("MCP server `");
-    if let Some((server, error)) = rest.and_then(|rest| rest.split_once("` failed: ").or_else(|| rest.split_once("` stopped answering: "))) {
+    if let Some((server, error)) = rest.and_then(|rest| rest.split_once("` failed: ").or_else(|| rest.split_once("` stopped answering: ")))
+    {
         return Some(Trouble::Failed { server, error });
     }
     let (server, _) = text.strip_prefix("This project's MCP server `")?.split_once("` runs a command on your machine")?;
@@ -83,7 +87,13 @@ fn answered(cx: &App, key: (EntityId, usize), pick: fn(&Answered) -> &HashSet<(E
 
 /// The card of notice `item` (row `row` of the chat shown), when it is about
 /// an MCP server; `None` draws it as a plain notice.
-pub(in crate::panes::agents_panel) fn notice(view: &TaskView, row: usize, item: usize, t: &Tokens, cx: &mut Context<TaskView>) -> Option<AnyElement> {
+pub(in crate::panes::agents_panel) fn notice(
+    view: &TaskView,
+    row: usize,
+    item: usize,
+    t: &Tokens,
+    cx: &mut Context<TaskView>,
+) -> Option<AnyElement> {
     let session = view.shown().clone();
     let text = match session.read(cx).items().get(item) {
         Some(Item::Notice { text, .. }) => text.clone(),
@@ -109,45 +119,47 @@ pub(in crate::panes::agents_panel) fn notice(view: &TaskView, row: usize, item: 
             let title = server_title(server);
             let retried = answered(cx, key, |answered| &answered.retried);
             let server = server.to_string();
-            let retry = Btn::new(id("retry"), if retried { "Retrying…" } else { "Retry" }).disabled(retried).on_click(cx.listener(move |_, _, _, cx| {
-                cx.default_global::<Answered>().retried.insert(key);
-                let server = server.clone();
-                cx.spawn(async move |this, cx| {
-                    let retried = server.clone();
-                    cx.background_executor()
-                        .spawn(async move {
-                            if let Err(error) = dove_agents::native::mcp_retry(&retried) {
-                                log::warn!("retrying the MCP server {retried}: {error:#}");
+            let retry = Btn::new(id("retry"), if retried { "Retrying…" } else { "Retry" }).disabled(retried).on_click(cx.listener(
+                move |_, _, _, cx| {
+                    cx.default_global::<Answered>().retried.insert(key);
+                    let server = server.clone();
+                    cx.spawn(async move |this, cx| {
+                        let retried = server.clone();
+                        cx.background_executor()
+                            .spawn(async move {
+                                if let Err(error) = dove_agents::native::mcp_retry(&retried) {
+                                    log::warn!("retrying the MCP server {retried}: {error:#}");
+                                }
+                            })
+                            .await;
+                        // It answers once connected; failing again (or gone)
+                        // gives the Retry back.
+                        let mut answers = false;
+                        for _ in 0..RETRY_POLLS {
+                            cx.background_executor().timer(RETRY_POLL).await;
+                            match dove_agents::native::mcp_status(&server) {
+                                Ok(Some(McpStatus::Connected)) => answers = true,
+                                Ok(Some(McpStatus::Connecting | McpStatus::Disconnected(_))) => continue,
+                                _ => {}
                             }
-                        })
-                        .await;
-                    // It answers once connected; failing again (or gone)
-                    // gives the Retry back.
-                    let mut answers = false;
-                    for _ in 0..RETRY_POLLS {
-                        cx.background_executor().timer(RETRY_POLL).await;
-                        match dove_agents::native::mcp_status(&server) {
-                            Ok(Some(McpStatus::Connected)) => answers = true,
-                            Ok(Some(McpStatus::Connecting | McpStatus::Disconnected(_))) => continue,
-                            _ => {},
+                            break;
                         }
-                        break;
-                    }
-                    let _ = this.update(cx, |this, cx| {
-                        let answered = cx.default_global::<Answered>();
-                        answered.retried.remove(&key);
-                        if answers {
-                            answered.set_aside.insert(key);
-                        }
-                        if row < this.rows.len() {
-                            this.list.remeasure_items(row..row + 1);
-                        }
-                        cx.notify();
-                    });
-                })
-                .detach();
-                cx.notify();
-            }));
+                        let _ = this.update(cx, |this, cx| {
+                            let answered = cx.default_global::<Answered>();
+                            answered.retried.remove(&key);
+                            if answers {
+                                answered.set_aside.insert(key);
+                            }
+                            if row < this.rows.len() {
+                                this.list.remeasure_items(row..row + 1);
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                    cx.notify();
+                },
+            ));
             let set_aside = Btn::new(id("without"), "Go on without it").on_click(cx.listener(move |this, _, _, cx| {
                 cx.default_global::<Answered>().set_aside.insert(key);
                 if row < this.rows.len() {
@@ -172,30 +184,33 @@ pub(in crate::panes::agents_panel) fn notice(view: &TaskView, row: usize, item: 
             let title = format!("This project's server {server} waits for your OK");
             let server = server.to_string();
             let allow = shown.clone().map(|line| {
-                Btn::new(id("allow"), if allowed { "Allowed" } else { "Allow it" }).disabled(allowed).on_click(cx.listener(move |_, _, _, cx| {
-                    cx.default_global::<Answered>().allowed.insert(key);
-                    let (cwd, server, line) = (cwd.clone(), server.clone(), line.clone());
-                    cx.spawn(async move |this, cx| {
-                        let allowing = server.clone();
-                        let done = cx.background_executor().spawn(async move { dove_agents::native::mcp_allow(&cwd, &allowing, &line) }).await;
-                        let Err(error) = done else { return };
-                        log::warn!("allowing the MCP server {server}: {error:#}");
-                        // Its command is no longer the one shown: read it
-                        // again, and allow nothing until you look.
-                        let _ = this.update(cx, |this, cx| {
-                            let answered = cx.default_global::<Answered>();
-                            answered.allowed.remove(&key);
-                            answered.lines.remove(&key);
-                            answered.changed.insert(key);
-                            if row < this.rows.len() {
-                                this.list.remeasure_items(row..row + 1);
-                            }
-                            cx.notify();
-                        });
-                    })
-                    .detach();
-                    cx.notify();
-                }))
+                Btn::new(id("allow"), if allowed { "Allowed" } else { "Allow it" }).disabled(allowed).on_click(cx.listener(
+                    move |_, _, _, cx| {
+                        cx.default_global::<Answered>().allowed.insert(key);
+                        let (cwd, server, line) = (cwd.clone(), server.clone(), line.clone());
+                        cx.spawn(async move |this, cx| {
+                            let allowing = server.clone();
+                            let done =
+                                cx.background_executor().spawn(async move { dove_agents::native::mcp_allow(&cwd, &allowing, &line) }).await;
+                            let Err(error) = done else { return };
+                            log::warn!("allowing the MCP server {server}: {error:#}");
+                            // Its command is no longer the one shown: read it
+                            // again, and allow nothing until you look.
+                            let _ = this.update(cx, |this, cx| {
+                                let answered = cx.default_global::<Answered>();
+                                answered.allowed.remove(&key);
+                                answered.lines.remove(&key);
+                                answered.changed.insert(key);
+                                if row < this.rows.len() {
+                                    this.list.remeasure_items(row..row + 1);
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                        cx.notify();
+                    },
+                ))
             });
             let command = shown.map(|line| {
                 div()
@@ -219,7 +234,13 @@ pub(in crate::panes::agents_panel) fn notice(view: &TaskView, row: usize, item: 
 
 /// The command line `server` (configured for `cwd`) waits to run, for
 /// notice `key` (row `row`): `None` while it is being read.
-fn waiting_line(key: (EntityId, usize), row: usize, cwd: &std::path::Path, server: &str, cx: &mut Context<TaskView>) -> Option<Option<String>> {
+fn waiting_line(
+    key: (EntityId, usize),
+    row: usize,
+    cwd: &std::path::Path,
+    server: &str,
+    cx: &mut Context<TaskView>,
+) -> Option<Option<String>> {
     if let Some(line) = cx.try_global::<Answered>().and_then(|answered| answered.lines.get(&key)) {
         return Some(line.clone());
     }
@@ -260,13 +281,25 @@ fn card(tone: Hsla, icon: IconName, title: String, text: String, actions: Div, t
         .border_1()
         .border_color(with_alpha(tone, 0x4d))
         .child(
-            h_flex()
-                .w_full()
-                .gap(px(7.))
-                .child(Icon::new(icon).size(px(15.)).text_color(tone))
-                .child(div().min_w_0().text_size(px(12.)).line_height(px(16.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(SharedString::from(title))),
+            h_flex().w_full().gap(px(7.)).child(Icon::new(icon).size(px(15.)).text_color(tone)).child(
+                div()
+                    .min_w_0()
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text)
+                    .child(SharedString::from(title)),
+            ),
         )
-        .child(div().w_full().line_clamp(3).text_size(px(11.5)).line_height(px(16.)).text_color(t.text_secondary).child(SharedString::from(text)))
+        .child(
+            div()
+                .w_full()
+                .line_clamp(3)
+                .text_size(px(11.5))
+                .line_height(px(16.))
+                .text_color(t.text_secondary)
+                .child(SharedString::from(text)),
+        )
         .child(actions.pt(px(2.)))
         .into_any_element()
 }

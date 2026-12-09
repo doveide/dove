@@ -277,7 +277,11 @@ impl LanguageServersPage {
             None => match &row.offer {
                 Some((server, Ok(plan))) => (
                     server.id.clone(),
-                    if plan.installs_node() { "not installed · needs Node.js, installed with it".to_owned() } else { "not installed".to_owned() },
+                    if plan.installs_node() {
+                        "not installed · needs Node.js, installed with it".to_owned()
+                    } else {
+                        "not installed".to_owned()
+                    },
                 ),
                 Some((server, Err(blocked))) => (server.id.clone(), format!("not installed · {blocked}")),
                 None => (String::new(), "not installed".to_owned()),
@@ -300,9 +304,7 @@ impl LanguageServersPage {
             .and_then(|folder| self.installs.read(cx).job(folder));
         let (job, progress) = match job {
             Some(Job::Running { progress, .. }) => (Some(JobKind::Running), Some(progress.message.clone())),
-            Some(Job::Failed { reason, .. }) => {
-                (Some(JobKind::Failed), Some(reason.lines().next().unwrap_or_default().to_owned()))
-            }
+            Some(Job::Failed { reason, .. }) => (Some(JobKind::Failed), Some(reason.lines().next().unwrap_or_default().to_owned())),
             None => (None, None),
         };
         let enabled = row.settings.enabled;
@@ -311,9 +313,8 @@ impl LanguageServersPage {
 
         let actions = self.render_actions(row, job, t, cx);
         let language = id.to_owned();
-        let switch = switch(("language-server-switch", row_index(row)), enabled, t).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            this.set_enabled(&language, !enabled, cx)
-        }));
+        let switch = switch(("language-server-switch", row_index(row)), enabled, t)
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_enabled(&language, !enabled, cx)));
         let language = id.to_owned();
         let more = h_flex()
             .id(("language-server-custom", row_index(row)))
@@ -451,7 +452,10 @@ impl LanguageServersPage {
         if let Some(package) = package {
             let installing = self.package.as_ref().map(|(running, _)| *running);
             if installing == Some(package) {
-                actions.push(accent_button(("language-package-installing", index), format!("Installing {}…", package.name), false, t).into_any_element());
+                actions.push(
+                    accent_button(("language-package-installing", index), format!("Installing {}…", package.name), false, t)
+                        .into_any_element(),
+                );
             } else if let Some(manager) = self.installer.filter(|manager| manager.id(&package).is_some())
                 && self.package_failed != Some(package)
             {
@@ -459,7 +463,8 @@ impl LanguageServersPage {
                     accent_button(("language-package-install", index), format!("Install {}", package.name), installing.is_none(), t)
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.install_package(package, cx)))
                         .managed_tooltip(move |window, cx| {
-                            Tooltip::new(format!("Installs {} with {} in a terminal window", package.name, manager.name())).build(window, cx)
+                            Tooltip::new(format!("Installs {} with {} in a terminal window", package.name, manager.name()))
+                                .build(window, cx)
                         })
                         .into_any_element(),
                 );
@@ -478,22 +483,19 @@ impl LanguageServersPage {
     /// The program and arguments fields under a row.
     fn render_custom(&self, t: &Tokens, cx: &mut Context<Self>) -> impl IntoElement {
         let field = |label: &'static str, input: &Entity<InputState>| {
-            h_flex()
-                .gap(px(10.))
-                .child(div().flex_none().w(px(76.)).text_size(t.row_size).text_color(t.text_muted).child(label))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .px(px(10.))
-                        .py(px(5.))
-                        .rounded(px(7.))
-                        .bg(t.raised_bg)
-                        .border_1()
-                        .border_color(t.border_strong)
-                        .font_family(t.mono_font.clone())
-                        .child(Input::new(input).appearance(false).px_0().py_0().text_size(px(12.))),
-                )
+            h_flex().gap(px(10.)).child(div().flex_none().w(px(76.)).text_size(t.row_size).text_color(t.text_muted).child(label)).child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(10.))
+                    .py(px(5.))
+                    .rounded(px(7.))
+                    .bg(t.raised_bg)
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .font_family(t.mono_font.clone())
+                    .child(Input::new(input).appearance(false).px_0().py_0().text_size(px(12.))),
+            )
         };
         v_flex()
             .w_full()
@@ -537,12 +539,9 @@ impl LanguageServersPage {
                 };
                 (name, place, "installed", Tone::Fine)
             }
-            (None, None) => (
-                "Node.js".to_owned(),
-                "not installed · installed with the first server that needs it".to_owned(),
-                "missing",
-                Tone::Quiet,
-            ),
+            (None, None) => {
+                ("Node.js".to_owned(), "not installed · installed with the first server that needs it".to_owned(), "missing", Tone::Quiet)
+            }
         };
         let mut actions: Vec<AnyElement> = Vec::new();
         match (&node.found, job) {
@@ -616,11 +615,7 @@ impl Tone {
 
 /// A stable number for the row's element ids.
 fn row_index(row: &LanguageRow) -> usize {
-    dove_lsp::registry::registry()
-        .languages
-        .iter()
-        .position(|language| language.id == row.language.id)
-        .unwrap_or_default()
+    dove_lsp::registry::registry().languages.iter().position(|language| language.id == row.language.id).unwrap_or_default()
 }
 
 /// A small on/off switch; the caller adds the click.
@@ -635,15 +630,7 @@ fn switch(id: impl Into<ElementId>, on: bool, t: &Tokens) -> Stateful<Div> {
         .rounded(px(SWITCH_HEIGHT / 2.))
         .cursor_pointer()
         .bg(if on { t.blue } else { t.veil(0x29) })
-        .child(
-            div()
-                .absolute()
-                .top(px(2.))
-                .left(px(2. + if on { travel } else { 0. }))
-                .size(px(KNOB))
-                .rounded_full()
-                .bg(gpui_kit::white()),
-        )
+        .child(div().absolute().top(px(2.)).left(px(2. + if on { travel } else { 0. })).size(px(KNOB)).rounded_full().bg(gpui_kit::white()))
 }
 
 /// What a row's install, update or removal is doing.

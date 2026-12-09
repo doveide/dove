@@ -141,7 +141,11 @@ impl WriteTool {
         let cited = match util::str_arg(args, "version").map(str::trim).filter(|version| !version.is_empty()) {
             Some(raw) => match parse_version(raw) {
                 Some(version) => Some(version),
-                None => return util::err(format!("`version` \"{raw}\" is not a version; versions look like v3K7Q9A (a read's last line shows it).")),
+                None => {
+                    return util::err(format!(
+                        "`version` \"{raw}\" is not a version; versions look like v3K7Q9A (a read's last line shows it)."
+                    ));
+                }
             },
             None => None,
         };
@@ -156,7 +160,8 @@ impl WriteTool {
                 // The version this session last made or was shown, or one
                 // its own commands made: its own file, replaced without
                 // ceremony.
-                let own = cx.snapshots.text_of(&key, &current).is_some() || changed_by_own_command(cx.snapshots, &abs, cx.snapshots.knows(&key));
+                let own =
+                    cx.snapshots.text_of(&key, &current).is_some() || changed_by_own_command(cx.snapshots, &abs, cx.snapshots.knows(&key));
                 match &cited {
                     Some(version) if *version == current => {}
                     _ if own || overwrite => {}
@@ -207,7 +212,9 @@ impl WriteTool {
                 if count == 1 { "line" } else { "lines" },
                 thousands(util::split_lines(old).len())
             ),
-            (Some(_), None) => format!("Replaced {display}: {} {} · {version}", thousands(count), if count == 1 { "line" } else { "lines" }),
+            (Some(_), None) => {
+                format!("Replaced {display}: {} {} · {version}", thousands(count), if count == 1 { "line" } else { "lines" })
+            }
         };
         let changed = super::edit::changed_lines(old_text.as_deref().unwrap_or(""), &lf_content);
         let mut output = util::ok(String::new());
@@ -308,18 +315,21 @@ mod tests {
             base: Some(FileText::new(b"a\nb\nc\n")),
             current: Some(FileText::new(b"A\nb\nc\n")),
         };
-        team.set_work("peer", crate::team::wire::WorkState {
-            repo: Default::default(),
-            branch: None,
-            head: "h".into(),
-            default_ref: None,
-            base: None,
-            ahead: 0,
-            behind: 0,
-            files: vec![change],
-            truncated: false,
-            at_ms: 0,
-        });
+        team.set_work(
+            "peer",
+            crate::team::wire::WorkState {
+                repo: Default::default(),
+                branch: None,
+                head: "h".into(),
+                default_ref: None,
+                base: None,
+                ahead: 0,
+                behind: 0,
+                files: vec![change],
+                truncated: false,
+                at_ms: 0,
+            },
+        );
         let found = team.overlaps("bom.txt", previews[0].current.as_deref(), previews[0].planned.as_deref());
         registry().close(&h.root);
         assert!(found.is_empty(), "{found:?}");

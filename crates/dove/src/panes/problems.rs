@@ -18,9 +18,7 @@ use gpui_kit::component::{
     Icon, Sizable as _,
     dock::{BasePanel, Panel, PanelEvent, PanelState},
     h_flex,
-    input::{
-        EditorState, Input, InputEvent, InputState, RopeExt as _, TextDecoration, TextDecorationCollection,
-    },
+    input::{EditorState, Input, InputEvent, InputState, RopeExt as _, TextDecoration, TextDecorationCollection},
     tooltip::{ManagedTooltipExt as _, Tooltip},
     v_flex,
 };
@@ -84,10 +82,7 @@ impl Problem {
                     sources.push(source);
                 }
             }
-            *self = Problem {
-                sources,
-                ..other.clone()
-            };
+            *self = Problem { sources, ..other.clone() };
         } else {
             for &source in &other.sources {
                 if !self.sources.contains(&source) {
@@ -147,10 +142,7 @@ impl FileProblems {
         let mut block = 0;
         for report in &self.reports {
             let at = (report.diagnostic.line, report.diagnostic.col);
-            if merged
-                .last()
-                .is_none_or(|last| (last.diagnostic.line, last.diagnostic.col) != at)
-            {
+            if merged.last().is_none_or(|last| (last.diagnostic.line, last.diagnostic.col) != at) {
                 block = merged.len();
             }
             match merged[block..].iter_mut().find(|row| row.same == report.same) {
@@ -257,14 +249,7 @@ impl Problems {
     /// Replace what `origin` reported for `path` with `diagnostics` (a
     /// language server publishes one file's full set at a time). The file
     /// keeps its place in the list while it still has problems.
-    pub fn replace_file(
-        &mut self,
-        origin: &'static str,
-        path: &Path,
-        diagnostics: Vec<Diagnostic>,
-        root: &Path,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn replace_file(&mut self, origin: &'static str, path: &Path, diagnostics: Vec<Diagnostic>, root: &Path, cx: &mut Context<Self>) {
         if self.replace(origin, path, diagnostics, root) {
             cx.notify();
         }
@@ -273,13 +258,7 @@ impl Problems {
     /// Add what `origin` reported; `root` is the project folder, for the
     /// folder shown beside each file name. The same problem reported twice
     /// (a header's warning in every file that includes it) is kept once.
-    pub fn extend(
-        &mut self,
-        origin: &'static str,
-        diagnostics: impl IntoIterator<Item = Diagnostic>,
-        root: &Path,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn extend(&mut self, origin: &'static str, diagnostics: impl IntoIterator<Item = Diagnostic>, root: &Path, cx: &mut Context<Self>) {
         if self.add(origin, diagnostics, root) {
             cx.notify();
         }
@@ -405,20 +384,11 @@ impl Problems {
                 .map(move |problem| ((ix, problem.diagnostic.line, problem.diagnostic.col), file, problem))
         });
         let pick = |(_, file, problem): (_, &FileProblems, &Problem)| {
-            file.path
-                .clone()
-                .map(|path| (path, problem.diagnostic.line, problem.diagnostic.col))
+            file.path.clone().map(|path| (path, problem.diagnostic.line, problem.diagnostic.col))
         };
         match (at, forward) {
-            (Some(at), true) => located
-                .clone()
-                .find(|(key, ..)| *key > at)
-                .or_else(|| located.clone().next())
-                .and_then(pick),
-            (Some(at), false) => located
-                .clone().rfind(|(key, ..)| *key < at)
-                .or_else(|| located.clone().last())
-                .and_then(pick),
+            (Some(at), true) => located.clone().find(|(key, ..)| *key > at).or_else(|| located.clone().next()).and_then(pick),
+            (Some(at), false) => located.clone().rfind(|(key, ..)| *key < at).or_else(|| located.clone().last()).and_then(pick),
             (None, true) => located.clone().next().and_then(pick),
             (None, false) => located.clone().last().and_then(pick),
         }
@@ -539,12 +509,7 @@ impl EditorProblems {
                 let line_end = rope.line_end_offset(row);
                 let start = if diagnostic.col == 0 {
                     // The line's text, without its indent.
-                    let indent: usize = rope
-                        .slice_line(row)
-                        .chars()
-                        .take_while(|c| c.is_whitespace())
-                        .map(char::len_utf8)
-                        .sum();
+                    let indent: usize = rope.slice_line(row).chars().take_while(|c| c.is_whitespace()).map(char::len_utf8).sum();
                     (line_start + indent).min(line_end)
                 } else {
                     rope.position_to_offset(&Position::new(row as u32, diagnostic.col - 1))
@@ -553,10 +518,7 @@ impl EditorProblems {
                     .end
                     .filter(|_| diagnostic.col > 0)
                     .map(|(line, col)| {
-                        rope.position_to_offset(&Position::new(
-                            (line.max(1) as usize - 1).min(lines - 1) as u32,
-                            col.saturating_sub(1),
-                        ))
+                        rope.position_to_offset(&Position::new((line.max(1) as usize - 1).min(lines - 1) as u32, col.saturating_sub(1)))
                     })
                     .filter(|&end| end > start)
                     .or_else(|| {
@@ -589,11 +551,7 @@ impl EditorProblems {
                     squiggles.push(TextDecoration::new(
                         start..end,
                         HighlightStyle {
-                            underline: Some(UnderlineStyle {
-                                color: Some(color),
-                                thickness: px(1.2),
-                                wavy: true,
-                            }),
+                            underline: Some(UnderlineStyle { color: Some(color), thickness: px(1.2), wavy: true }),
                             ..Default::default()
                         },
                     ));
@@ -633,8 +591,14 @@ impl Filter {
 
 enum Row {
     /// A file's header, with how many of its problems are shown.
-    File { file: usize, count: SharedString },
-    Problem { file: usize, problem: usize },
+    File {
+        file: usize,
+        count: SharedString,
+    },
+    Problem {
+        file: usize,
+        problem: usize,
+    },
 }
 
 pub struct ProblemsPanel {
@@ -718,10 +682,7 @@ impl ProblemsPanel {
         self.rows.clear();
         for (file_ix, file) in store.files().iter().enumerate() {
             let header = self.rows.len();
-            self.rows.push(Row::File {
-                file: file_ix,
-                count: SharedString::default(),
-            });
+            self.rows.push(Row::File { file: file_ix, count: SharedString::default() });
             let name_matches = !query.is_empty() && file.haystack.contains(&query);
             let collapsed = self.collapsed.contains(&file.key);
             let mut shown = 0usize;
@@ -731,19 +692,13 @@ impl ProblemsPanel {
                 }
                 shown += 1;
                 if !collapsed {
-                    self.rows.push(Row::Problem {
-                        file: file_ix,
-                        problem: problem_ix,
-                    });
+                    self.rows.push(Row::Problem { file: file_ix, problem: problem_ix });
                 }
             }
             if shown == 0 {
                 self.rows.truncate(header);
             } else {
-                self.rows[header] = Row::File {
-                    file: file_ix,
-                    count: shown.to_string().into(),
-                };
+                self.rows[header] = Row::File { file: file_ix, count: shown.to_string().into() };
             }
         }
         let top = self.list.logical_scroll_top();
@@ -777,8 +732,8 @@ impl ProblemsPanel {
         let Some(ix) = first else {
             return;
         };
-        let selected = problem_at(&self.rows[ix])
-            .map(|(file, problem)| (file.key.clone(), problem.diagnostic.line, problem.diagnostic.col));
+        let selected =
+            problem_at(&self.rows[ix]).map(|(file, problem)| (file.key.clone(), problem.diagnostic.line, problem.diagnostic.col));
         self.selected = selected;
         self.list.scroll_to_reveal_item(ix);
         cx.notify();
@@ -837,13 +792,7 @@ impl ProblemsPanel {
         let (folded_target, selected) = {
             let store = self.store.read(cx);
             match self.rows.get(ix) {
-                Some(Row::File { file, .. }) => (
-                    store
-                        .files()
-                        .get(*file)
-                        .is_some_and(|file| self.collapsed.contains(&file.key)),
-                    false,
-                ),
+                Some(Row::File { file, .. }) => (store.files().get(*file).is_some_and(|file| self.collapsed.contains(&file.key)), false),
                 Some(Row::Problem { file, problem }) => (
                     false,
                     store
@@ -855,28 +804,14 @@ impl ProblemsPanel {
                 None => return Empty.into_any_element(),
             }
         };
-        let hover = ease(
-            ease_id("problems-row-hover", ix as u64),
-            if self.hovered == Some(ix) { 1. } else { 0. },
-            HOVER_EASE,
-            window,
-            cx,
-        );
+        let hover = ease(ease_id("problems-row-hover", ix as u64), if self.hovered == Some(ix) { 1. } else { 0. }, HOVER_EASE, window, cx);
         let eased = match self.rows[ix] {
-            Row::File { file, .. } => ease(
-                ease_id("problems-file-folded", file as u64),
-                if folded_target { 1. } else { 0. },
-                SELECT_EASE,
-                window,
-                cx,
-            ),
-            Row::Problem { .. } => ease(
-                ease_id("problems-row-selected", ix as u64),
-                if selected { 1. } else { 0. },
-                SELECT_EASE,
-                window,
-                cx,
-            ),
+            Row::File { file, .. } => {
+                ease(ease_id("problems-file-folded", file as u64), if folded_target { 1. } else { 0. }, SELECT_EASE, window, cx)
+            }
+            Row::Problem { .. } => {
+                ease(ease_id("problems-row-selected", ix as u64), if selected { 1. } else { 0. }, SELECT_EASE, window, cx)
+            }
         };
         let store = self.store.read(cx);
         let body = match self.rows.get(ix) {
@@ -898,20 +833,10 @@ impl ProblemsPanel {
                     .rounded(px(7.))
                     .cursor_pointer()
                     .when(hover > 0.01, |this| this.bg(t.veil(0x0a).opacity(hover)))
-                    .child(
-                        Icon::new(IconName::ChevronDown)
-                            .size(px(12.))
-                            .text_color(t.text_muted)
-                            .rotate(radians(-FRAC_PI_2 * folded)),
-                    )
+                    .child(Icon::new(IconName::ChevronDown).size(px(12.)).text_color(t.text_muted).rotate(radians(-FRAC_PI_2 * folded)))
                     .child(icon.size(px(14.)).flex_none())
                     .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.text)
-                            .child(file.name.clone()),
+                        div().flex_none().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(file.name.clone()),
                     )
                     .child(
                         div()
@@ -937,10 +862,7 @@ impl ProblemsPanel {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_file(file_ix, cx)))
             }
-            Some(Row::Problem {
-                file: file_ix,
-                problem: problem_ix,
-            }) => {
+            Some(Row::Problem { file: file_ix, problem: problem_ix }) => {
                 let (file_ix, problem_ix) = (*file_ix, *problem_ix);
                 let Some(file) = store.files().get(file_ix) else {
                     return Empty.into_any_element();
@@ -974,13 +896,7 @@ impl ProblemsPanel {
                             .flex_1()
                             .min_w_0()
                             .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .line_height(px(16.))
-                                    .text_color(t.text)
-                                    .child(problem.message.clone()),
-                            )
+                            .child(div().text_size(px(12.5)).line_height(px(16.)).text_color(t.text).child(problem.message.clone()))
                             .child(
                                 div()
                                     .font_family(t.mono_font.clone())
@@ -1031,13 +947,7 @@ impl ProblemsPanel {
                 0 => None,
                 ix => self.store.read(cx).sources().get(ix - 1).copied(),
             };
-            let on = ease(
-                ease_id("problems-source", ix as u64),
-                if current == source { 1. } else { 0. },
-                SELECT_EASE,
-                window,
-                cx,
-            );
+            let on = ease(ease_id("problems-source", ix as u64), if current == source { 1. } else { 0. }, SELECT_EASE, window, cx);
             let label = SharedString::new_static(source.unwrap_or("All"));
             row = row.child(
                 div()
@@ -1076,13 +986,7 @@ impl ProblemsPanel {
     ) -> impl IntoElement {
         let t = tokens(cx);
         let errors = severity == Severity::Error;
-        let shown = ease(
-            ease_id("problems-count", errors as u64),
-            if hidden { 0. } else { 1. },
-            SELECT_EASE,
-            window,
-            cx,
-        );
+        let shown = ease(ease_id("problems-count", errors as u64), if hidden { 0. } else { 1. }, SELECT_EASE, window, cx);
         let tip: &'static str = match (errors, hidden) {
             (true, false) => "Hide errors",
             (true, true) => "Show errors",
@@ -1173,24 +1077,17 @@ impl ProblemsPanel {
             .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title))
             .child(div().text_size(px(12.)).text_color(t.text_muted).child(detail))
             .when(store.is_empty() && !running, |this| {
-                this.child(
-                    h_flex()
-                        .gap(px(6.))
-                        .pt(px(4.))
-                        .children([Job::Build, Job::Check, Job::Test].into_iter().map(|job| {
-                            let root = root.clone();
-                            Btn::new(job.label(), job.label()).on_click(move |_, _, cx| build::start(job, root.clone(), cx))
-                        })),
-                )
+                this.child(h_flex().gap(px(6.)).pt(px(4.)).children([Job::Build, Job::Check, Job::Test].into_iter().map(|job| {
+                    let root = root.clone();
+                    Btn::new(job.label(), job.label()).on_click(move |_, _, cx| build::start(job, root.clone(), cx))
+                })))
             })
     }
 }
 
 /// Whether `problem` of `file` is the one last opened.
 fn is_selected(selected: &Option<(String, u32, u32)>, file: &FileProblems, problem: &Problem) -> bool {
-    selected.as_ref().is_some_and(|(key, line, col)| {
-        *key == file.key && *line == problem.diagnostic.line && *col == problem.diagnostic.col
-    })
+    selected.as_ref().is_some_and(|(key, line, col)| *key == file.key && *line == problem.diagnostic.line && *col == problem.diagnostic.col)
 }
 
 /// The tooltip of a problem row: its code and tool, then its notes.
@@ -1273,14 +1170,10 @@ impl Render for ProblemsPanel {
                             .border_color(t.veil(0x14))
                             .child(Icon::new(IconName::Search).small().text_color(t.text_muted))
                             .child(
-                                div().flex_1().min_w_0().child(
-                                    Input::new(&self.search)
-                                        .small()
-                                        .appearance(false)
-                                        .cleanable(true)
-                                        .px_0()
-                                        .text_size(t.row_size),
-                                ),
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.search).small().appearance(false).cleanable(true).px_0().text_size(t.row_size)),
                             ),
                     ),
                 )
@@ -1292,13 +1185,10 @@ impl Render for ProblemsPanel {
                     this.child(div().flex_1().min_h_0().child(self.render_empty(cx)))
                 } else {
                     this.child(
-                        list(
-                            self.list.clone(),
-                            cx.processor(|this, ix: usize, window, cx| this.render_row(ix, window, cx)),
-                        )
-                        .flex_1()
-                        .min_h_0()
-                        .w_full(),
+                        list(self.list.clone(), cx.processor(|this, ix: usize, window, cx| this.render_row(ix, window, cx)))
+                            .flex_1()
+                            .min_h_0()
+                            .w_full(),
                     )
                 }
             })
@@ -1360,10 +1250,7 @@ mod tests {
         assert_eq!(&*first.meta, "10:9  ·  clangd  ·  build");
         assert_eq!(store.sources(), ["build", "clangd"]);
         // The build chip still shows the merged row.
-        let build_only = Filter {
-            source: Some("build"),
-            ..Filter::default()
-        };
+        let build_only = Filter { source: Some("build"), ..Filter::default() };
         assert_eq!(file.problems.iter().filter(|problem| build_only.shows(problem)).count(), 2);
         // F8 steps through rows, not reports.
         assert_eq!(store.next(Some((path, 10, 9)), true), Some((path.to_path_buf(), 18, 5)));

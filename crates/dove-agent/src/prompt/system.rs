@@ -372,12 +372,8 @@ fn tools_section(s: &mut String, p: &PromptInputs) {
                 s.push('\n');
             }
         }
-        let flock: Vec<String> = p
-            .on_demand
-            .iter()
-            .filter(|spec| FLOCK_TOOLS.contains(&spec.name.as_str()))
-            .map(|spec| format!("`{}`", spec.name))
-            .collect();
+        let flock: Vec<String> =
+            p.on_demand.iter().filter(|spec| FLOCK_TOOLS.contains(&spec.name.as_str())).map(|spec| format!("`{}`", spec.name)).collect();
         if !flock.is_empty() {
             let _ = writeln!(s, "- Talking to the other agents of a Flock run, and its task board: {}.", flock.join(", "));
         }
@@ -469,8 +465,7 @@ fn project_block(p: &PromptInputs) -> String {
             let _ = writeln!(s, "- {}: {} ({})", skill.name, skill.description.trim(), shown(&skill.path, p.root()));
         }
     }
-    let notes: Vec<&(String, String)> =
-        p.mcp_instructions.iter().filter(|(_, text)| !text.trim().is_empty()).collect();
+    let notes: Vec<&(String, String)> = p.mcp_instructions.iter().filter(|(_, text)| !text.trim().is_empty()).collect();
     if !notes.is_empty() {
         let _ = write!(
             s,
@@ -665,10 +660,8 @@ mod tests {
         let mut p = inputs("/w", true);
         assert!(!build_system_prompt(&p)[1].contains(MODELS));
         p.pick_models = true;
-        p.roles = ["lead", "worker", "runner", "reviewer"]
-            .iter()
-            .map(|role| ((*role).to_owned(), format!("anthropic/{role}-model")))
-            .collect();
+        p.roles =
+            ["lead", "worker", "runner", "reviewer"].iter().map(|role| ((*role).to_owned(), format!("anthropic/{role}-model"))).collect();
         let prompt = build_system_prompt(&p).remove(1);
         let models = &prompt[prompt.find(MODELS).unwrap()..];
         let at = |role: &str| models.find(&format!("{role} = anthropic/{role}-model")).unwrap();
@@ -697,7 +690,8 @@ mod tests {
         let dialogs = "A dialog it puts up";
         assert!(!approach.contains(dialogs), "{approach}");
         let said = "press a button with `computer` or stop the program. When only";
-        let listed = PromptInputs { tools: inputs("/w", false).tools.into_iter().chain([tool("computer")]).collect(), ..inputs("/w", false) };
+        let listed =
+            PromptInputs { tools: inputs("/w", false).tools.into_iter().chain([tool("computer")]).collect(), ..inputs("/w", false) };
         let on_demand = PromptInputs { on_demand: vec![tool("computer")], ..inputs("/w", false) };
         for driving in [listed, on_demand] {
             let prompt = build_system_prompt(&driving).remove(0);
@@ -762,8 +756,14 @@ mod tests {
         let tools = section(&prompt, TOOLS).unwrap();
         let on_demand = &tools[tools.find("On demand: ").expect("an on-demand part")..];
         assert!(on_demand.contains("Run one with `tool`: `name` and its own arguments in `args`."), "{on_demand}");
-        assert!(on_demand.contains("\n- `service` for whatever keeps running") && on_demand.contains("\n- `browser` to load"), "{on_demand}");
-        assert!(on_demand.contains("\n- Talking to the other agents of a Flock run, and its task board: `message`, `wait_agents`.\n"), "{on_demand}");
+        assert!(
+            on_demand.contains("\n- `service` for whatever keeps running") && on_demand.contains("\n- `browser` to load"),
+            "{on_demand}"
+        );
+        assert!(
+            on_demand.contains("\n- Talking to the other agents of a Flock run, and its task board: `message`, `wait_agents`.\n"),
+            "{on_demand}"
+        );
         assert!(on_demand.contains("\n- `screenshot`: Capture the IDE window.\n"), "{on_demand}");
         // Listed tools come before it, and nothing is listed twice.
         assert!(tools.find("- `read`").unwrap() < tools.find("On demand: ").unwrap());

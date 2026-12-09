@@ -76,7 +76,9 @@ mod tests {
         assert!(validate_endpoint("https://auth.x.ai/oauth2/token", "t").is_ok());
         assert!(validate_endpoint("https://x.ai/token", "t").is_ok());
         assert!(validate_endpoint("https://AUTH.X.AI:443/token", "t").is_ok());
-        for bad in ["http://auth.x.ai/token", "https://evil.com/x.ai", "https://x.ai.evil.com/", "https://evilx.ai/", "https://user@evil.com/"] {
+        for bad in
+            ["http://auth.x.ai/token", "https://evil.com/x.ai", "https://x.ai.evil.com/", "https://evilx.ai/", "https://user@evil.com/"]
+        {
             let err = validate_endpoint(bad, "token_endpoint").unwrap_err();
             assert_eq!(err.to_string(), format!("Invalid xAI token_endpoint: {bad}"));
         }

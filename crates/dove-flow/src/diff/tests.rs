@@ -98,7 +98,8 @@ fn a_checks_model_change_says_both_models() {
         ..old.graph.nodes[0].clone()
     });
     let judge = |flow: &mut Flow, question: &str, model: &str| {
-        flow.graph.nodes.last_mut().unwrap().kind = NodeKind::Branch { condition: Condition::Judge { question: question.into(), model: model.into() } };
+        flow.graph.nodes.last_mut().unwrap().kind =
+            NodeKind::Branch { condition: Condition::Judge { question: question.into(), model: model.into() } };
     };
     let mut new = old.clone();
     judge(&mut new, "Enough?", "anthropic/claude-haiku-5");

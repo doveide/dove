@@ -371,9 +371,15 @@ impl LiveView {
         let remembered = Settings::load().browser_view.unwrap_or_default();
         let offset = STACK * stacked as f32;
         let place = Place { right: remembered.right + offset, top: remembered.top + offset, ..remembered };
-        let owned = crate::agents::AgentStore::read_global(cx).sessions().iter().find(|session| session.entity_id() == owner.session).cloned();
+        let owned =
+            crate::agents::AgentStore::read_global(cx).sessions().iter().find(|session| session.entity_id() == owner.session).cloned();
         let _owner = owned
-            .map(|session| vec![cx.observe(&session, |view, _, cx| view.follow_turn(cx)), cx.observe_release(&session, |view, _, cx| view.follow_turn(cx))])
+            .map(|session| {
+                vec![
+                    cx.observe(&session, |view, _, cx| view.follow_turn(cx)),
+                    cx.observe_release(&session, |view, _, cx| view.follow_turn(cx)),
+                ]
+            })
             .unwrap_or_default();
         cx.on_release(|view: &mut Self, cx| {
             view.control.set_shown(false);
@@ -592,16 +598,9 @@ impl LiveView {
                 cx.notify();
             }))
             .child(div().size(px(6.)).rounded_full().bg(pill_color))
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(pill_color)
-                    .child(pill_label),
-            );
+            .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(pill_color).child(pill_label));
         let url = display_url(&self.model.url);
-        let secure = self.model.url.starts_with("https://")
-            || ["localhost", "127.", "[::1]"].iter().any(|local| url.starts_with(local));
+        let secure = self.model.url.starts_with("https://") || ["localhost", "127.", "[::1]"].iter().any(|local| url.starts_with(local));
         let reload_hover = t.text;
         let address = h_flex()
             .flex_1()
@@ -636,7 +635,7 @@ impl LiveView {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|view, _: &ClickEvent, _, _| view.control.reload()))
                         .child(Icon::new(IconName::RotateCw).size(px(13.))),
-                    )
+                )
             });
         let taking = hold.want_taken;
         let take_hover = t.hover_bg;
@@ -767,8 +766,7 @@ impl LiveView {
         let tag_width = aim.target.tag.chars().count() as f32 * 6.6 + 16.;
         let tag_left = left.min(area.0 - tag_width).max(0.);
         const CLEAR: f32 = 4.;
-        let tag_rect =
-            |tag_top: f32| [tag_left - CLEAR, tag_top - CLEAR, tag_width + 2. * CLEAR, model::TAG_HEIGHT + 2. * CLEAR];
+        let tag_rect = |tag_top: f32| [tag_left - CLEAR, tag_top - CLEAR, tag_width + 2. * CLEAR, model::TAG_HEIGHT + 2. * CLEAR];
         let tag_top = match &aim.target.nearby {
             Some(nearby) => model::tag_top(top, height, area.1, |tag_top| {
                 model::covered(nearby, |x, y| (x0 + x as f32 * scale, y0 + y as f32 * scale), tag_rect(tag_top))
@@ -782,19 +780,11 @@ impl LiveView {
                     let [x, y, w, h] = tag_rect(tag_top);
                     model::ink(pixels, frame_w as usize, [(x - x0) * kx, (y - y0) * ky, w * kx, h * ky])
                 })
-            },
+            }
         };
         page = page
             .child(
-                div()
-                    .absolute()
-                    .left(px(left))
-                    .top(px(top))
-                    .w(px(width))
-                    .h(px(height))
-                    .rounded(px(8.))
-                    .border_2()
-                    .border_color(t.accent),
+                div().absolute().left(px(left)).top(px(top)).w(px(width)).h(px(height)).rounded(px(8.)).border_2().border_color(t.accent),
             )
             .child(
                 div()
@@ -817,40 +807,25 @@ impl LiveView {
             let (x, y) = (x0 + px_ as f32 * scale, y0 + py_ as f32 * scale);
             let ripple = motion::duration(RIPPLE, cx);
             let ring = |size: f32, opacity: f32| {
-                div()
-                    .absolute()
-                    .left(px(x - size / 2.))
-                    .top(px(y - size / 2.))
-                    .size(px(size))
-                    .rounded_full()
-                    .bg(t.accent.opacity(opacity))
+                div().absolute().left(px(x - size / 2.)).top(px(y - size / 2.)).size(px(size)).rounded_full().bg(t.accent.opacity(opacity))
             };
             page = if ripple.is_zero() {
                 page.child(ring(22., 0.35))
             } else {
-                page.child(
-                    ring(22., 0.35).with_animation(
-                        ElementId::NamedInteger("browser-live-ripple".into(), aim.seq),
-                        Animation::new(ripple).with_easing(ease_out_quint()),
-                        move |ring, delta| {
-                            let size = 8. + 26. * delta;
-                            ring.left(px(x - size / 2.)).top(px(y - size / 2.)).size(px(size)).opacity(1. - 0.4 * delta)
-                        },
-                    ),
-                )
+                page.child(ring(22., 0.35).with_animation(
+                    ElementId::NamedInteger("browser-live-ripple".into(), aim.seq),
+                    Animation::new(ripple).with_easing(ease_out_quint()),
+                    move |ring, delta| {
+                        let size = 8. + 26. * delta;
+                        ring.left(px(x - size / 2.)).top(px(y - size / 2.)).size(px(size)).opacity(1. - 0.4 * delta)
+                    },
+                ))
             };
             let pointer = |path: &'static str, color: Hsla| {
-                svg()
-                    .absolute()
-                    .left(px(x - POINTER_TIP))
-                    .top(px(y - POINTER_TIP))
-                    .size(px(POINTER))
-                    .path(path)
-                    .text_color(color)
+                svg().absolute().left(px(x - POINTER_TIP)).top(px(y - POINTER_TIP)).size(px(POINTER)).path(path).text_color(color)
             };
-            page = page
-                .child(pointer("icons/cursor/pointer-edge.svg", t.text))
-                .child(pointer("icons/cursor/pointer-fill.svg", t.on_primary));
+            page =
+                page.child(pointer("icons/cursor/pointer-edge.svg", t.text)).child(pointer("icons/cursor/pointer-fill.svg", t.on_primary));
         }
         page.into_any_element()
     }
@@ -930,9 +905,11 @@ impl LiveView {
                                     let control = self.control.clone();
                                     move |window, cx| {
                                         let control = control.clone();
-                                        Tooltip::element(move |_, _| {
-                                            if control.hold().paused { "Resume" } else { "Pause before the next step" }
-                                        })
+                                        Tooltip::element(
+                                            move |_, _| {
+                                                if control.hold().paused { "Resume" } else { "Pause before the next step" }
+                                            },
+                                        )
                                         .build(window, cx)
                                     }
                                 })
@@ -940,30 +917,34 @@ impl LiveView {
                                     view.control.set_paused(!view.control.hold().paused);
                                     cx.notify();
                                 }))
-                                .child(Icon::new(if paused { IconName::Play } else { IconName::Pause }).size(px(15.)).text_color(t.text_secondary)),
+                                .child(
+                                    Icon::new(if paused { IconName::Play } else { IconName::Pause })
+                                        .size(px(15.))
+                                        .text_color(t.text_secondary),
+                                ),
                         )
-                    .child(
-                        div()
-                            .id("browser-live-stop")
-                            .flex_none()
-                            .h(px(28.))
-                            .px(px(12.))
-                            .flex()
-                            .items_center()
-                            .rounded(px(8.))
-                            .bg(t.danger.opacity(0.12))
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(stop_hover))
-                            .tooltip(|window, cx| Tooltip::new("Fail the step and close the browser").build(window, cx))
-                            .text_size(px(13.5))
-                            .text_color(t.danger)
-                            .child("Stop")
-                            .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
-                                view.stopping = true;
-                                view.control.stop();
-                                cx.notify();
-                            })),
-                    )
+                        .child(
+                            div()
+                                .id("browser-live-stop")
+                                .flex_none()
+                                .h(px(28.))
+                                .px(px(12.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(8.))
+                                .bg(t.danger.opacity(0.12))
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(stop_hover))
+                                .tooltip(|window, cx| Tooltip::new("Fail the step and close the browser").build(window, cx))
+                                .text_size(px(13.5))
+                                .text_color(t.danger)
+                                .child("Stop")
+                                .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+                                    view.stopping = true;
+                                    view.control.stop();
+                                    cx.notify();
+                                })),
+                        )
                     }),
             )
             .child(
@@ -990,24 +971,19 @@ impl LiveView {
     }
 
     fn render_chip(&self, ended: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
-        let caption = if ended {
-            ended_line(&self.model.url)
-        } else {
-            self.model.caption().map(|caption| caption.text).unwrap_or_default()
-        };
+        let caption =
+            if ended { ended_line(&self.model.url) } else { self.model.caption().map(|caption| caption.text).unwrap_or_default() };
         h_flex()
             .id("browser-live-chip")
             .absolute()
             // An ended task's chip docks at the bottom right, clear of
             // the board's header and tabs; a live one stays where its
             // window was.
-            .map(|chip| {
-                if ended {
-                    chip.right(px(MARGIN)).bottom(px(MARGIN))
-                } else {
-                    chip.right(px(self.place.right)).top(px(self.place.top))
-                }
-            })
+            .map(
+                |chip| {
+                    if ended { chip.right(px(MARGIN)).bottom(px(MARGIN)) } else { chip.right(px(self.place.right)).top(px(self.place.top)) }
+                },
+            )
             .h(px(32.))
             .max_w(px(self.place.width))
             .pl(px(10.))
@@ -1208,9 +1184,7 @@ mod tests {
     fn frames_decode_to_bgra() {
         let mut jpeg = Vec::new();
         let pixels = image::RgbImage::from_pixel(4, 2, image::Rgb([200, 30, 10]));
-        image::DynamicImage::ImageRgb8(pixels)
-            .write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
-            .unwrap();
+        image::DynamicImage::ImageRgb8(pixels).write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg).unwrap();
         let image = decode_jpeg(&jpeg).unwrap();
         let bytes = image.as_bytes(0).unwrap();
         assert!(bytes[2] > 150 && bytes[0] < 60, "red lands in the third byte: {:?}", &bytes[..4]);

@@ -90,33 +90,15 @@ fn plan(name: &str, target: DebugTarget) -> Launch {
         }
         DebugTarget::GoTest { package_dir, args } => {
             let description = describe(&format!("go test {}", package_dir.display()), &args);
-            (
-                AdapterId::Delve,
-                Some(package_dir.clone()),
-                args,
-                Some(package_dir),
-                Vec::new(),
-                Some("test".to_owned()),
-                description,
-            )
+            (AdapterId::Delve, Some(package_dir.clone()), args, Some(package_dir), Vec::new(), Some("test".to_owned()), description)
         }
-        DebugTarget::PythonModule {
-            python,
-            module,
-            args,
-            cwd,
-        } => {
+        DebugTarget::PythonModule { python, module, args, cwd } => {
             let description = describe(&format!("python -m {module}"), &args);
             extra.insert("module".into(), Value::String(module));
             extra.insert("python".into(), json!(python.to_string_lossy()));
             (AdapterId::Debugpy, None, args, Some(cwd), Vec::new(), None, description)
         }
-        DebugTarget::Node {
-            program,
-            runtime_args,
-            args,
-            cwd,
-        } => {
+        DebugTarget::Node { program, runtime_args, args, cwd } => {
             let description = describe(&format!("node {}", program.display()), &args);
             if !runtime_args.is_empty() {
                 extra.insert("runtimeArgs".into(), json!(runtime_args));
@@ -194,9 +176,7 @@ fn start_host(command: &dove_tests::Command) -> Result<u32, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     dove_os::spawn::quiet(&mut process);
-    let mut child = process
-        .spawn()
-        .map_err(|err| format!("could not start {}: {err}", command.display()))?;
+    let mut child = process.spawn().map_err(|err| format!("could not start {}: {err}", command.display()))?;
     let stdout = child.stdout.take().ok_or("dotnet test has no output")?;
     let mut lines = BufReader::new(stdout).lines();
     let mut tail = Vec::new();
@@ -250,10 +230,7 @@ mod tests {
 
         let go = ready(plan(
             "TestGetOrder",
-            DebugTarget::GoTest {
-                package_dir: PathBuf::from("/p/orders"),
-                args: vec!["-test.run".into(), "^TestGetOrder$".into()],
-            },
+            DebugTarget::GoTest { package_dir: PathBuf::from("/p/orders"), args: vec!["-test.run".into(), "^TestGetOrder$".into()] },
         ));
         assert_eq!((go.adapter, go.mode.as_deref()), (AdapterId::Delve, Some("test")));
 
@@ -282,12 +259,7 @@ mod tests {
         assert_eq!(node.adapter, AdapterId::JsDebug);
         assert_eq!(node.extra.get("runtimeArgs"), Some(&json!(["--test-name-pattern=^adds$"])));
 
-        let host = plan(
-            "Tests.Orders.Get",
-            DebugTarget::DotnetHost {
-                command: dove_tests::Command::new("dotnet", "/p").arg("test"),
-            },
-        );
+        let host = plan("Tests.Orders.Get", DebugTarget::DotnetHost { command: dove_tests::Command::new("dotnet", "/p").arg("test") });
         assert!(matches!(host, Launch::Host(_)));
         let attach = attach_config("Tests.Orders.Get", 4242);
         assert_eq!((attach.adapter, attach.request, attach.pid), (AdapterId::Netcoredbg, RequestKind::Attach, Some(4242)));

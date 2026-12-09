@@ -57,13 +57,43 @@ pub struct Row {
 }
 
 pub const ROWS: [Row; 7] = [
-    Row { label: "Ask AI", description: "Answers questions and makes small edits", icon: IconName::Sparkles, slot: Slot::Role("ask"), tokens: 7_000 },
-    Row { label: "Lead", description: "Plans a task and hands out the steps", icon: IconName::Bot, slot: Slot::Role("lead"), tokens: 24_000 },
+    Row {
+        label: "Ask AI",
+        description: "Answers questions and makes small edits",
+        icon: IconName::Sparkles,
+        slot: Slot::Role("ask"),
+        tokens: 7_000,
+    },
+    Row {
+        label: "Lead",
+        description: "Plans a task and hands out the steps",
+        icon: IconName::Bot,
+        slot: Slot::Role("lead"),
+        tokens: 24_000,
+    },
     Row { label: "Worker", description: "Writes the code", icon: IconName::Pencil, slot: Slot::Role("worker"), tokens: 33_000 },
-    Row { label: "Reviewer", description: "Reads changes and runs checks", icon: IconName::Eye, slot: Slot::Role("reviewer"), tokens: 20_000 },
+    Row {
+        label: "Reviewer",
+        description: "Reads changes and runs checks",
+        icon: IconName::Eye,
+        slot: Slot::Role("reviewer"),
+        tokens: 20_000,
+    },
     Row { label: "Tester", description: "Writes and runs tests", icon: IconName::FlaskConical, slot: Slot::Role("runner"), tokens: 13_000 },
-    Row { label: "Small jobs", description: "Commit messages, names, summaries", icon: IconName::FileText, slot: Slot::Setting(ids::TITLES_MODEL), tokens: 3_000 },
-    Row { label: "Suggestions as you type", description: "Gray text you accept with Tab", icon: IconName::Keyboard, slot: Slot::Setting(ids::SUGGESTIONS_MODEL), tokens: 2_000 },
+    Row {
+        label: "Small jobs",
+        description: "Commit messages, names, summaries",
+        icon: IconName::FileText,
+        slot: Slot::Setting(ids::TITLES_MODEL),
+        tokens: 3_000,
+    },
+    Row {
+        label: "Suggestions as you type",
+        description: "Gray text you accept with Tab",
+        icon: IconName::Keyboard,
+        slot: Slot::Setting(ids::SUGGESTIONS_MODEL),
+        tokens: 2_000,
+    },
 ];
 
 /// A model that can be picked: `provider/id` and its price per million
@@ -88,7 +118,16 @@ pub fn picks(lean: Lean, candidates: &[Candidate]) -> [Option<String>; 7] {
     let small = local.clone().or_else(|| cheapest.clone());
     let any = |pick: Option<String>| pick.or_else(|| local.clone());
     match lean {
-        Lean::Best => [strongest.clone(), strongest.clone(), strongest.clone(), strongest.clone(), strongest.clone(), any(middle.clone()), any(middle)].map(any),
+        Lean::Best => [
+            strongest.clone(),
+            strongest.clone(),
+            strongest.clone(),
+            strongest.clone(),
+            strongest.clone(),
+            any(middle.clone()),
+            any(middle),
+        ]
+        .map(any),
         Lean::Balanced => [middle.clone(), strongest, middle.clone(), cheapest, middle, small.clone(), small].map(any),
         Lean::Cheapest => [small.clone(), small.clone(), small.clone(), small.clone(), small.clone(), small.clone(), small].map(any),
     }
@@ -190,7 +229,10 @@ impl FirstRun {
         models::picker_models(cx)
             .into_iter()
             .filter(|(_, shown)| *shown)
-            .map(|(choice, _)| Candidate { id: choice.id.to_string(), price: choice.price.filter(|_| !crate::ai::is_local_provider(&choice.provider)) })
+            .map(|(choice, _)| Candidate {
+                id: choice.id.to_string(),
+                price: choice.price.filter(|_| !crate::ai::is_local_provider(&choice.provider)),
+            })
             .collect()
     }
 
@@ -215,24 +257,27 @@ impl FirstRun {
     pub(super) fn render_roles(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let leans = [(Lean::Best, "Best results"), (Lean::Balanced, "Balanced"), (Lean::Cheapest, "Lowest cost")];
-        let segmented = leans.iter().fold(div().flex().flex_none().items_center().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)), |row, (lean, label)| {
-            let on = self.lean == *lean;
-            let lean = *lean;
-            row.child(
-                div()
-                    .id(SharedString::from(format!("lean-{label}")))
-                    .py(px(3.))
-                    .px(px(10.))
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .when(on, |this| this.bg(t.veil(0x24)).font_weight(FontWeight::MEDIUM))
-                    .text_size(px(12.))
-                    .line_height(px(15.))
-                    .text_color(if on { t.text } else { t.text_secondary })
-                    .on_click(cx.listener(move |this, _, _, cx| this.lean(lean, cx)))
-                    .child(*label),
-            )
-        });
+        let segmented = leans.iter().fold(
+            div().flex().flex_none().items_center().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)),
+            |row, (lean, label)| {
+                let on = self.lean == *lean;
+                let lean = *lean;
+                row.child(
+                    div()
+                        .id(SharedString::from(format!("lean-{label}")))
+                        .py(px(3.))
+                        .px(px(10.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .when(on, |this| this.bg(t.veil(0x24)).font_weight(FontWeight::MEDIUM))
+                        .text_size(px(12.))
+                        .line_height(px(15.))
+                        .text_color(if on { t.text } else { t.text_secondary })
+                        .on_click(cx.listener(move |this, _, _, cx| this.lean(lean, cx)))
+                        .child(*label),
+                )
+            },
+        );
         let mut costs: Vec<Option<f64>> = Vec::new();
         let mut local_used = None;
         let mut rows: Vec<AnyElement> = Vec::new();
@@ -355,7 +400,13 @@ impl FirstRun {
                                         .child(Icon::new(IconName::Wallet).size(px(15.)).text_color(t.text_secondary))
                                         .child(div().text_size(px(13.)).line_height(px(16.)).text_color(t.text).child("Daily spend limit")),
                                 )
-                                .child(div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_muted).child("Your own cap across all tasks. Agents pause and ask you when it's reached.")),
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .line_height(px(17.))
+                                        .text_color(t.text_muted)
+                                        .child("Your own cap across all tasks. Agents pause and ask you when it's reached."),
+                                ),
                         )
                         .child(
                             div()
@@ -427,7 +478,18 @@ mod tests {
         ];
         let picked = picks(Lean::Balanced, &candidates);
         let ids: Vec<&str> = picked.iter().map(|pick| pick.as_deref().unwrap()).collect();
-        assert_eq!(ids, ["anthropic/sonnet-5", "anthropic/opus-5-5", "anthropic/sonnet-5", "anthropic/haiku-5", "anthropic/sonnet-5", "ollama/qwen3-coder:30b", "ollama/qwen3-coder:30b"]);
+        assert_eq!(
+            ids,
+            [
+                "anthropic/sonnet-5",
+                "anthropic/opus-5-5",
+                "anthropic/sonnet-5",
+                "anthropic/haiku-5",
+                "anthropic/sonnet-5",
+                "ollama/qwen3-coder:30b",
+                "ollama/qwen3-coder:30b"
+            ]
+        );
         let best = picks(Lean::Best, &candidates);
         assert_eq!(best[3].as_deref(), Some("anthropic/opus-5-5"), "best results review with the strongest");
         let cheapest = picks(Lean::Cheapest, &candidates);

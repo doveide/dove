@@ -41,12 +41,12 @@ use std::{
 use dove_agent_model::ServiceState;
 use dove_os::process::{Census, ProcessTree, Stdin};
 
+use self::desktop::{Desk, Desktop, MEMORY, Memory, Screen};
 pub(crate) use self::{
     command_line::{CommandLine, unanswered},
     desktop::watches_windows,
     served::{FirstPage, first_page},
 };
-use self::desktop::{Desk, Desktop, MEMORY, Memory, Screen};
 use super::{
     computer::{Button, Picture},
     service::duration,
@@ -443,15 +443,8 @@ impl Lookout {
         };
         self.last = census.map(|census| (census, now));
         let (pids, stopped) = self.last.as_ref().map_or((&[][..], false), |(census, _)| (&census.pids[..], census.stopped));
-        let seen = Seen {
-            pids,
-            stopped,
-            stdin,
-            quiet,
-            idle: self.idle_since.map(|since| now.duration_since(since)),
-            tail,
-            limits: &self.limits,
-        };
+        let seen =
+            Seen { pids, stopped, stdin, quiet, idle: self.idle_since.map(|since| now.duration_since(since)), tail, limits: &self.limits };
         self.detectors.iter_mut().find_map(|detector| detector.detect(&seen))
     }
 }

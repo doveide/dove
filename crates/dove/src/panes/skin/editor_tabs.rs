@@ -9,8 +9,8 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
-    rc::Rc,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
     time::Instant,
 };
@@ -29,8 +29,8 @@ use super::{
 };
 use crate::{
     actions::{
-        FocusBlock1, FocusBlock2, FocusBlock3, FocusBlock4, FocusBlock5, FocusBlock6, FocusBlock7, FocusBlock8,
-        FocusBlock9, SplitDown, SplitRight,
+        FocusBlock1, FocusBlock2, FocusBlock3, FocusBlock4, FocusBlock5, FocusBlock6, FocusBlock7, FocusBlock8, FocusBlock9, SplitDown,
+        SplitRight,
     },
     agents::AgentSession,
     kit::{self, Btn, Control as _, MenuItem, Role},
@@ -189,11 +189,7 @@ fn fitting(widths: &[Pixels], shown: Option<usize>, room: Pixels) -> Vec<bool> {
 }
 
 fn state(group: &TabGroupContext, window: &mut Window, cx: &mut App) -> Entity<BarState> {
-    window.use_keyed_state(
-        ElementId::NamedInteger("dove-editor-bar".into(), group.node().as_u64()),
-        cx,
-        |_, _| BarState::default(),
-    )
+    window.use_keyed_state(ElementId::NamedInteger("dove-editor-bar".into(), group.node().as_u64()), cx, |_, _| BarState::default())
 }
 
 /// Where Ctrl W on tab `panel` must ask first, as its ✕ does: the bar to
@@ -285,15 +281,7 @@ pub(super) fn render(
             let frame = frame.clone();
             canvas(move |bounds, _, _| frame.set(bounds), |_, _, _, _| {}).absolute().size_full()
         })
-        .child(
-            div()
-                .id(("dove-editor-tabs", node.as_u64() as usize))
-                .flex()
-                .h_full()
-                .min_w_0()
-                .overflow_x_scroll()
-                .children(strip),
-        )
+        .child(div().id(("dove-editor-tabs", node.as_u64() as usize)).flex().h_full().min_w_0().overflow_x_scroll().children(strip))
         .when(!hidden.is_empty(), |bar| bar.child(overflow_button(group, &hidden, &state, workspace, &menu, cx)))
         .child(drop_end(group, count, &state, cx))
         .child({
@@ -412,67 +400,52 @@ fn render_tab(
     };
     let title: AnyElement = match (&tab.file, PanelHandle::of(&tab.panel)) {
         (None, Some(handle)) => div().min_w_0().overflow_hidden().child(handle.title(window, cx)).into_any_element(),
-        _ => div()
-            .min_w_0()
-            .overflow_hidden()
-            .text_ellipsis()
-            .whitespace_nowrap()
-            .child(name.clone())
-            .into_any_element(),
+        _ => div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(name.clone()).into_any_element(),
     };
 
     // Settings › Appearance › Show which agent touched a file.
     let mark = agent.filter(|_| t.agent_labels).map(|agent| {
         let size = if agent.role == Role::Reviewer { 15. } else { 13. };
         let state = state.clone();
-        div()
-            .id(("dove-tab-agent", ix))
-            .flex_none()
-            .child(kit::role_icon(agent.role, size, &t))
-            .on_hover(move |inside, _, cx| {
-                state.update(cx, |state, cx| {
-                    if *inside {
-                        state.card = Some(id);
-                    }
-                    cx.notify();
-                })
+        div().id(("dove-tab-agent", ix)).flex_none().child(kit::role_icon(agent.role, size, &t)).on_hover(move |inside, _, cx| {
+            state.update(cx, |state, cx| {
+                if *inside {
+                    state.card = Some(id);
+                }
+                cx.notify();
             })
+        })
     });
 
-    let close = div()
-        .id(("dove-tab-close", ix))
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(16.))
-        .rounded(px(4.))
-        .map(|close| match end {
-            Some(TabEnd::Pin) => close.child(Icon::new(IconName::Pin).size(px(12.)).text_color(t.text_muted)),
-            Some(TabEnd::Close) => {
-                let workspace = workspace.clone();
-                let state = state.clone();
-                let asks = agent.is_some_and(|agent| lines(agent) > 0);
-                close
-                    .role(accesskit::Role::Button)
-                    .aria_label(format!("Close {name}"))
-                    .text_color(t.text_muted)
-                    .hover(|style| style.bg(t.veil(0x14)).text_color(t.text))
-                    .child(Icon::new(IconName::X).size(px(14.)))
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        if asks {
-                            state.update(cx, |state, cx| {
-                                state.confirm = Some(id);
-                                state.card = None;
-                                cx.notify();
-                            });
-                        } else {
-                            super::close_panel(&workspace, id, window, cx);
-                        }
-                    })
+    let close =
+        div().id(("dove-tab-close", ix)).flex().flex_none().items_center().justify_center().size(px(16.)).rounded(px(4.)).map(|close| {
+            match end {
+                Some(TabEnd::Pin) => close.child(Icon::new(IconName::Pin).size(px(12.)).text_color(t.text_muted)),
+                Some(TabEnd::Close) => {
+                    let workspace = workspace.clone();
+                    let state = state.clone();
+                    let asks = agent.is_some_and(|agent| lines(agent) > 0);
+                    close
+                        .role(accesskit::Role::Button)
+                        .aria_label(format!("Close {name}"))
+                        .text_color(t.text_muted)
+                        .hover(|style| style.bg(t.veil(0x14)).text_color(t.text))
+                        .child(Icon::new(IconName::X).size(px(14.)))
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            if asks {
+                                state.update(cx, |state, cx| {
+                                    state.confirm = Some(id);
+                                    state.card = None;
+                                    cx.notify();
+                                });
+                            } else {
+                                super::close_panel(&workspace, id, window, cx);
+                            }
+                        })
+                }
+                Some(TabEnd::Unsaved) | None => close.child(div().size(px(7.)).rounded_full().bg(t.text_secondary)),
             }
-            Some(TabEnd::Unsaved) | None => close.child(div().size(px(7.)).rounded_full().bg(t.text_secondary)),
         });
     // A tab neither shown, hovered, pinned nor unsaved keeps no room for its
     // ✕: it hugs its icon, name and mark (frame "Dove IDE · Code view").
@@ -614,32 +587,27 @@ fn insert_line() -> Div {
 fn drop_end(group: &TabGroupContext, count: usize, state: &Entity<BarState>, cx: &App) -> impl IntoElement {
     let node = group.node();
     let _ = cx;
-    div()
-        .id(("dove-editor-tab-end", node.as_u64() as usize))
-        .flex_1()
-        .min_w(px(16.))
-        .h_full()
-        .when(group.is_droppable(), |this| {
-            let moving = state.clone();
-            let group = group.clone();
-            let panels = group.panels().len();
-            this.on_drag_move::<DragPanel>(move |event, _, cx| {
-                if event.bounds.contains(&event.event.position) {
-                    moving.update(cx, |state, cx| {
-                        if state.insert != Some(count) {
-                            state.insert = Some(count);
-                            cx.notify();
-                        }
-                    });
-                }
-            })
-            .on_drop(move |drag: &DragPanel, window, cx| {
-                // Past its own last tab, a tab moves to the end; one from
-                // elsewhere is appended.
-                let ix = (drag.source() == node).then(|| panels.saturating_sub(1));
-                group.drop_panel(drag.clone(), ix, false, window, cx);
-            })
+    div().id(("dove-editor-tab-end", node.as_u64() as usize)).flex_1().min_w(px(16.)).h_full().when(group.is_droppable(), |this| {
+        let moving = state.clone();
+        let group = group.clone();
+        let panels = group.panels().len();
+        this.on_drag_move::<DragPanel>(move |event, _, cx| {
+            if event.bounds.contains(&event.event.position) {
+                moving.update(cx, |state, cx| {
+                    if state.insert != Some(count) {
+                        state.insert = Some(count);
+                        cx.notify();
+                    }
+                });
+            }
         })
+        .on_drop(move |drag: &DragPanel, window, cx| {
+            // Past its own last tab, a tab moves to the end; one from
+            // elsewhere is appended.
+            let ix = (drag.source() == node).then(|| panels.saturating_sub(1));
+            group.drop_panel(drag.clone(), ix, false, window, cx);
+        })
+    })
 }
 
 /// What a tab's menu acts on.
@@ -671,20 +639,13 @@ impl MenuTab {
             // A file opens again beside its group; another pane splits off.
             splittable: tabs.len() > 1 || tab.file.is_some(),
             group: tabs,
-            agent: tab
-                .agent()
-                .map(|agent| (agent.session.clone(), agent.agent.clone(), agent.role, counts_label(agent))),
+            agent: tab.agent().map(|agent| (agent.session.clone(), agent.agent.clone(), agent.role, counts_label(agent))),
         }
     }
 
     fn closable(&self, cx: &App) -> impl Iterator<Item = (usize, PanelId, bool)> {
         let pins: Vec<bool> = self.group.iter().map(|(id, _)| is_pinned(*id, cx)).collect();
-        self.group
-            .clone()
-            .into_iter()
-            .enumerate()
-            .filter(move |(ix, _)| !pins[*ix])
-            .map(|(ix, (id, saved))| (ix, id, saved))
+        self.group.clone().into_iter().enumerate().filter(move |(ix, _)| !pins[*ix]).map(|(ix, (id, saved))| (ix, id, saved))
     }
 }
 
@@ -737,9 +698,7 @@ fn tab_menu(tab: &MenuTab, workspace: &WeakEntity<Workspace>, cx: &App) -> Vec<M
         MenuItem::new("Close to the right").disabled(right.is_empty()).on_select(close_many(right)),
         MenuItem::new("Close saved").disabled(saved.is_empty()).on_select(close_many(saved)),
         MenuItem::separator(),
-        with_keys(MenuItem::new("Split right"), keys_for(&SplitRight, cx))
-            .disabled(!tab.splittable)
-            .on_select(split(Placement::Right)),
+        with_keys(MenuItem::new("Split right"), keys_for(&SplitRight, cx)).disabled(!tab.splittable).on_select(split(Placement::Right)),
         MenuItem::new("Split down").disabled(!tab.splittable).on_select(split(Placement::Bottom)),
         MenuItem::separator(),
         MenuItem::new(if tab.pinned { "Unpin tab" } else { "Pin tab" }).on_select(move |_, cx| toggle_pin(id, cx)),
@@ -761,9 +720,10 @@ fn tab_menu(tab: &MenuTab, workspace: &WeakEntity<Workspace>, cx: &App) -> Vec<M
     let copy = path.clone();
     let reveal = path.clone();
     let workspace_reveal = workspace.clone();
-    items.push(MenuItem::new("Copy path").on_select(move |_, cx| {
-        cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string_lossy().into_owned()))
-    }));
+    items.push(
+        MenuItem::new("Copy path")
+            .on_select(move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string_lossy().into_owned()))),
+    );
     items.push(MenuItem::new("Reveal in Files").on_select(move |window, cx| {
         let _ = workspace_reveal.update(cx, |workspace, cx| workspace.pin_files(&reveal, window, cx));
     }));
@@ -850,9 +810,7 @@ fn split_button(
                 with_keys(MenuItem::new("Split down"), keys_for(&SplitDown, cx))
                     .disabled(!splittable)
                     .on_select(run(|w, id, _, window, cx| w.split_tab(id, Placement::Bottom, window, cx))),
-                MenuItem::new("Join splits")
-                    .disabled(!joinable)
-                    .on_select(run(|w, _, node, window, cx| w.join_splits(node, window, cx))),
+                MenuItem::new("Join splits").disabled(!joinable).on_select(run(|w, _, node, window, cx| w.join_splits(node, window, cx))),
                 MenuItem::separator(),
                 MenuItem::new("Open the task's chat in a split").ai().disabled(chat.is_none()).on_select(move |window, cx| {
                     let Some(session) = chat.clone() else { return };
@@ -923,10 +881,12 @@ fn overflow_button(
             }
             items.push(MenuItem::separator());
             let (close, workspace) = (untouched.clone(), workspace.clone());
-            items.push(MenuItem::new("Close the ones you haven't touched").icon(IconName::X).disabled(close.is_empty()).on_select(move |window, cx| {
-                let ids = close.clone();
-                let _ = workspace.update(cx, |workspace, cx| workspace.close_panels(ids, window, cx));
-            }));
+            items.push(MenuItem::new("Close the ones you haven't touched").icon(IconName::X).disabled(close.is_empty()).on_select(
+                move |window, cx| {
+                    let ids = close.clone();
+                    let _ = workspace.update(cx, |workspace, cx| workspace.close_panels(ids, window, cx));
+                },
+            ));
             let button = at.get();
             let corner = point(button.left() - px(16.), button.bottom() + px(6.));
             menus::open(&slot, MENU_HIDDEN, items, corner, Anchor::TopLeft, HIDDEN_MENU_WIDTH, window, cx);
@@ -995,17 +955,14 @@ fn more_button(
                 };
                 let group = group.clone();
                 let ix = *ix;
-                items.push(
-                    with_keys(row, tab_keys(position, cx)).on_select(move |window, cx| group.select_tab(ix, window, cx)),
-                );
+                items.push(with_keys(row, tab_keys(position, cx)).on_select(move |window, cx| group.select_tab(ix, window, cx)));
             }
             let closed = workspace.upgrade().map(|workspace| workspace.read(cx).recently_closed(cx)).unwrap_or_default();
             if !closed.is_empty() {
                 items.push(MenuItem::separator());
                 items.push(MenuItem::section("Recently closed"));
                 for (path, at) in closed.into_iter().take(5) {
-                    let name: SharedString =
-                        path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default().into();
+                    let name: SharedString = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default().into();
                     let workspace = workspace.clone();
                     items.push(MenuItem::new(name).icon(IconName::RotateCcwClock).detail(ago(at)).on_select(move |window, cx| {
                         let path = path.clone();
@@ -1051,12 +1008,7 @@ fn tab_keys(position: usize, cx: &App) -> Option<SharedString> {
 fn parent_label(path: &Path, root: Option<&Path>) -> Option<SharedString> {
     let path = root.and_then(|root| path.strip_prefix(root).ok()).unwrap_or(path);
     let parent = path.parent()?;
-    let parts: Vec<String> = parent
-        .components()
-        .rev()
-        .take(2)
-        .map(|part| part.as_os_str().to_string_lossy().into_owned())
-        .collect();
+    let parts: Vec<String> = parent.components().rev().take(2).map(|part| part.as_os_str().to_string_lossy().into_owned()).collect();
     (!parts.is_empty()).then(|| parts.into_iter().rev().collect::<Vec<_>>().join("/").into())
 }
 
@@ -1118,10 +1070,12 @@ fn agent_card(tab: &TabInfo, state: &Entity<BarState>, workspace: &WeakEntity<Wo
                 .occlude()
                 .on_mouse_down_out({
                     let state = state.clone();
-                    move |_, _, cx| state.update(cx, |state, cx| {
-                        state.card = None;
-                        cx.notify();
-                    })
+                    move |_, _, cx| {
+                        state.update(cx, |state, cx| {
+                            state.card = None;
+                            cx.notify();
+                        })
+                    }
                 })
                 .w(px(300.))
                 .child(
@@ -1144,15 +1098,13 @@ fn agent_card(tab: &TabInfo, state: &Entity<BarState>, workspace: &WeakEntity<Wo
                                 .px(px(12.))
                                 .py(px(10.))
                                 .child(
-                                    h_row(px(7.))
-                                        .child(kit::role_icon(role, 13., &t))
-                                        .child(
-                                            div()
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(t.text)
-                                                .child(format!("{} changed this file", role.label())),
-                                        ),
+                                    h_row(px(7.)).child(kit::role_icon(role, 13., &t)).child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.text)
+                                            .child(format!("{} changed this file", role.label())),
+                                    ),
                                 )
                                 .child(
                                     h_row(px(6.))
@@ -1176,7 +1128,9 @@ fn agent_card(tab: &TabInfo, state: &Entity<BarState>, workspace: &WeakEntity<Wo
                                 .bg(t.shade(0x26))
                                 .text_size(px(12.))
                                 .child(card_action("dove-card-keep", Some(IconName::Check), "Keep all", t.text).on_click(keep))
-                                .child(card_action("dove-card-review", Some(IconName::Columns2), "Review", t.text_secondary).on_click(review))
+                                .child(
+                                    card_action("dove-card-review", Some(IconName::Columns2), "Review", t.text_secondary).on_click(review),
+                                )
                                 .child(div().flex_1())
                                 .child(card_action("dove-card-chat", None, "Open chat", t.blue).on_click(chat)),
                         ),
@@ -1286,14 +1240,9 @@ fn close_confirm(tab: &TabInfo, state: &Entity<BarState>, workspace: &WeakEntity
                                     ),
                                 )
                                 .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .line_height(px(17.))
-                                        .text_color(t.text_secondary)
-                                        .whitespace_normal()
-                                        .child(format!(
-                                            "{pending} you haven't kept. Closing the tab doesn't throw them away unless you say so."
-                                        )),
+                                    div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).whitespace_normal().child(
+                                        format!("{pending} you haven't kept. Closing the tab doesn't throw them away unless you say so."),
+                                    ),
                                 ),
                         )
                         .child(

@@ -108,10 +108,12 @@ impl SettingsView {
                         .control(accesskit::Role::ComboBox, format!("Settings page: {}", page.map_or("", |page| page.title)), &t)
                         .aria_expanded(is_open)
                         // Open (a press outside the list closes it).
-                        .on_click(move |_, _, cx| toggle.update(cx, |open, cx| {
-                            *open = true;
-                            cx.notify();
-                        }))
+                        .on_click(move |_, _, cx| {
+                            toggle.update(cx, |open, cx| {
+                                *open = true;
+                                cx.notify();
+                            })
+                        })
                         .when_some(page, |this, page| {
                             this.child(Icon::new(page.icon).size(px(15.)).text_color(t.text_secondary))
                                 .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child(page.title))
@@ -159,10 +161,12 @@ impl SettingsView {
                 .shadow(vec![t.drop_shadow(14., 36., 0xb0)])
                 .occlude()
                 .role(accesskit::Role::ListBox)
-                .on_mouse_down_out(move |_, _, cx| close.update(cx, |open, cx| {
-                    *open = false;
-                    cx.notify();
-                }))
+                .on_mouse_down_out(move |_, _, cx| {
+                    close.update(cx, |open, cx| {
+                        *open = false;
+                        cx.notify();
+                    })
+                })
                 .child(
                     div()
                         .flex()

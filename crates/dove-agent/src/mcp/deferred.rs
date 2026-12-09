@@ -126,7 +126,7 @@ pub(crate) fn estimate_tokens(text: &str) -> usize {
         }
         match kind {
             Run::None if c == '\n' => total += 1,
-            Run::None if c.is_whitespace() => {},
+            Run::None if c.is_whitespace() => {}
             Run::None => total += 1,
             _ => len += 1,
         }
@@ -167,8 +167,7 @@ impl McpSnapshot {
         sent.push(Arc::new(McpSearch { hub: hub.clone(), allow: allow.clone() }));
         sent.push(Arc::new(McpDescribe { hub: hub.clone(), allow: allow.clone() }));
         sent.push(Arc::new(McpCall { hub: hub.clone(), allow: allow.clone() }));
-        let instructions =
-            instructions.into_iter().map(|(server, text)| (server, clip(text.trim(), INSTRUCTIONS_CHARS))).collect();
+        let instructions = instructions.into_iter().map(|(server, text)| (server, clip(text.trim(), INSTRUCTIONS_CHARS))).collect();
         Self { deferred, tools: sent, block, instructions, known, all: tools, budget, hub: hub.clone() }
     }
 
@@ -233,8 +232,7 @@ pub(crate) fn routing_table(specs: &[(String, ToolSpec)]) -> String {
     let total = specs.len().max(1);
     let mut out = format!("{ROUTING_HEADING}\n{ROUTING_GUIDANCE}\n");
     for (server, list) in servers {
-        let quota =
-            if specs.len() <= TABLE_LINES { list.len() } else { (TABLE_LINES * list.len() / total).max(SERVER_MIN_LINES) };
+        let quota = if specs.len() <= TABLE_LINES { list.len() } else { (TABLE_LINES * list.len() / total).max(SERVER_MIN_LINES) };
         let _ = writeln!(out, "\n### {server}");
         for spec in list.iter().take(quota) {
             let _ = writeln!(out, "{}", route_line(spec));
@@ -259,7 +257,7 @@ fn find(hub: &McpHub, allow: Option<&McpAllow>, name: &str) -> Result<Arc<McpToo
                 (Some(tool), None) => tool.clone(),
                 _ => return Err(format!("There is no MCP tool named `{name}`. Look it up with `mcp_search`.")),
             }
-        },
+        }
     };
     if allow.is_some_and(|allow| !allow.allows(&found.server, &found.mcp_name)) {
         return Err(format!("`{}` is not one of the MCP tools this agent was given.", found.name));
@@ -433,11 +431,11 @@ impl Tool for McpDescribe {
                     let spec = tool.spec();
                     let schema = serde_json::to_string_pretty(&spec.parameters).unwrap_or_default();
                     sections.push(format!("{}\n\n{}\n\nInput schema:\n```json\n{schema}\n```", spec.name, spec.description.trim()));
-                },
+                }
                 Err(message) => {
                     failed += 1;
                     sections.push(message);
-                },
+                }
             }
         }
         if names.len() > DESCRIBE_MAX {
@@ -593,8 +591,8 @@ fn check(value: &Json, schema: &Json, path: &str, depth: usize, names: Names) ->
                 Some(property) => check(item_value, property, &child(key), depth + 1, names)?,
                 None if schema.get("additionalProperties") == Some(&Json::Bool(false)) => {
                     return Err(format!("unknown {item} `{}`", child(key)));
-                },
-                None => {},
+                }
+                None => {}
             }
         }
     }
@@ -625,7 +623,10 @@ mod tests {
     fn the_routing_table_is_compact_and_capped() {
         let mut specs: Vec<(String, ToolSpec)> = (0..200)
             .map(|n| {
-                ("apollo".to_owned(), spec(&format!("mcp__apollo_tool{n:03}"), &format!("Search contacts number {n}. Long detail follows."), json!({})))
+                (
+                    "apollo".to_owned(),
+                    spec(&format!("mcp__apollo_tool{n:03}"), &format!("Search contacts number {n}. Long detail follows."), json!({})),
+                )
             })
             .collect();
         specs.extend((0..100).map(|n| ("ida".to_owned(), spec(&format!("mcp__ida_fn{n:03}"), &"x".repeat(300), json!({})))));
@@ -663,7 +664,10 @@ mod tests {
         assert_eq!(validate(&json!({"q": 1}), &schema).unwrap_err(), "argument `q` should be \"string\"");
         assert_eq!(validate(&json!({"q": "x", "z": 1}), &schema).unwrap_err(), "unknown argument `z`");
         assert_eq!(validate(&json!([1]), &schema).unwrap_err(), "`arguments` must be an object");
-        assert_eq!(validate(&json!({"q": "x", "mode": "warp"}), &schema).unwrap_err(), "argument `mode` should be one of \"fast\", \"slow\"");
+        assert_eq!(
+            validate(&json!({"q": "x", "mode": "warp"}), &schema).unwrap_err(),
+            "argument `mode` should be one of \"fast\", \"slow\""
+        );
         assert_eq!(validate(&json!({"q": "x", "filter": {}}), &schema).unwrap_err(), "missing required argument `filter.since`");
         assert_eq!(validate(&json!({"q": "x", "ids": [1, "2"]}), &schema).unwrap_err(), "argument `ids[1]` should be \"integer\"");
     }

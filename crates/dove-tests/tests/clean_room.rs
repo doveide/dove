@@ -14,12 +14,7 @@ const EXEMPT: &[&str] = &["crates/dove-llm/THIRD_PARTY.md", "crates/dove-tests/t
 
 /// The tracked files (`git ls-files`).
 fn tracked_files(root: &Path) -> Vec<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["ls-files", "-z"])
-        .output()
-        .expect("the gate lists tracked files with git");
+    let output = Command::new("git").arg("-C").arg(root).args(["ls-files", "-z"]).output().expect("the gate lists tracked files with git");
     assert!(output.status.success(), "git ls-files failed: {}", String::from_utf8_lossy(&output.stderr));
     String::from_utf8(output.stdout)
         .expect("tracked paths are UTF-8")

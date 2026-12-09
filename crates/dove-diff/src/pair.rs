@@ -195,7 +195,10 @@ mod tests {
 
     fn pairs(old: &str, new: &str) -> Vec<(usize, usize)> {
         let (old_lines, new_lines) = (LineIndex::new(old), LineIndex::new(new));
-        pair_lines(old, &old_lines, 0..old_lines.len(), new, &new_lines, 0..new_lines.len()).iter().map(|pair| (pair.old, pair.new)).collect()
+        pair_lines(old, &old_lines, 0..old_lines.len(), new, &new_lines, 0..new_lines.len())
+            .iter()
+            .map(|pair| (pair.old, pair.new))
+            .collect()
     }
 
     #[test]

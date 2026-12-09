@@ -62,11 +62,7 @@ pub enum Event {
     ApplyEdit(ApplyEditRequest),
     /// The server exited unexpectedly (or failed to start) and starts again
     /// after `restart_in`. Its diagnostics are stale until it does.
-    Crashed {
-        reason: String,
-        attempt: u32,
-        restart_in: Duration,
-    },
+    Crashed { reason: String, attempt: u32, restart_in: Duration },
     /// The server crashed too often in a row and is not restarted.
     Failed(String),
     /// The server was shut down on request.

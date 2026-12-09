@@ -181,9 +181,7 @@ impl Catalog {
     /// One refresh pass, on the calling thread.
     fn refresh_now(&self) {
         let Some(store) = &self.store else { return };
-        let cache = ModelCache::open(&store.agent_dir.join("models.db"))
-            .map_err(|err| log::warn!("models.db unavailable: {err:#}"))
-            .ok();
+        let cache = ModelCache::open(&store.agent_dir.join("models.db")).map_err(|err| log::warn!("models.db unavailable: {err:#}")).ok();
         let now = now_ms();
         let env = |name: &str| store.dotenv.var(name);
         let config = store.config.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
@@ -193,10 +191,7 @@ impl Catalog {
             servers.extend(discovery::catalog_servers(&config, &env, &*creds));
         }
         let probes = std::thread::scope(|scope| {
-            let probes: Vec<_> = servers
-                .iter()
-                .map(|server| (server, scope.spawn(|| discovery::discover(server, &env))))
-                .collect();
+            let probes: Vec<_> = servers.iter().map(|server| (server, scope.spawn(|| discovery::discover(server, &env)))).collect();
             probes
                 .into_iter()
                 .map(|(server, handle)| (server, handle.join().unwrap_or_else(|_| Err(anyhow::anyhow!("panicked")))))
@@ -248,11 +243,7 @@ pub(crate) fn default_compat(provider: &str, api: Api, base_url: &str) -> Compat
         Api::OpenAiChat => {
             let openrouter = base_url.contains("openrouter.ai");
             Compat {
-                max_tokens_field: if official || openrouter {
-                    MaxTokensField::MaxCompletionTokens
-                } else {
-                    MaxTokensField::MaxTokens
-                },
+                max_tokens_field: if official || openrouter { MaxTokensField::MaxCompletionTokens } else { MaxTokensField::MaxTokens },
                 developer_role: official,
                 reasoning_effort: true,
                 usage_in_streaming: true,
@@ -336,10 +327,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dove-llm-catalog-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        ModelCache::open(&dir.join("models.db"))
-            .unwrap()
-            .store_discovered("ollama", &[model("ollama", "llama3")], now_ms())
-            .unwrap();
+        ModelCache::open(&dir.join("models.db")).unwrap().store_discovered("ollama", &[model("ollama", "llama3")], now_ms()).unwrap();
         std::fs::write(
             dir.join("models.yml"),
             "providers:\n  anthropic:\n    modelOverrides:\n      claude-opus-5-5: { name: Opus Renamed }\n",

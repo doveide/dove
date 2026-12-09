@@ -83,7 +83,7 @@ pub fn move_flow(at: &FlowRef, root: &Path, window: &mut Window, cx: &mut App) -
                 remap(id, &to).map_err(|error| error.to_string())?;
                 store.delete(id).map_err(|error| error.to_string())?;
                 Ok((FlowRef::Project(path), format!("{} is in .dove/flows now: commit it to share it.", flow.name)))
-            },
+            }
             FlowRef::Project(path) => {
                 let mut flow: Flow = project::read(path).map_err(|error| error.to_string())?;
                 let from = project::reference(path);
@@ -96,7 +96,7 @@ pub fn move_flow(at: &FlowRef, root: &Path, window: &mut Window, cx: &mut App) -
                 remap(&from, &flow.id).map_err(|error| error.to_string())?;
                 project::delete(path).map_err(|error| error.to_string())?;
                 Ok((FlowRef::User(flow.id.clone()), format!("{} is saved on this computer only now.", flow.name)))
-            },
+            }
             FlowRef::Builtin => Err(format!("{} can't move", BUILTIN_ID)),
         }
     })();
@@ -105,11 +105,11 @@ pub fn move_flow(at: &FlowRef, root: &Path, window: &mut Window, cx: &mut App) -
             crate::flow_triggers::FlowLibrary::refresh_global(cx);
             notify(window, cx, NoticeLevel::Info, said);
             Some(now)
-        },
+        }
         Err(error) => {
             notify(window, cx, NoticeLevel::Error, format!("The flow couldn't move: {error}"));
             None
-        },
+        }
     }
 }
 
@@ -173,7 +173,18 @@ pub fn share_button(at: FlowRef, on_moved: OnMoved, cx: &App) -> AnyElement {
                     }
                 }),
         )
-        .when_some(open, |this, (at, position)| this.child(deferred(anchored().position(position).anchor(Anchor::TopRight).snap_to_window_with_margin(px(8.)).child(popover(at, on_moved, cx))).with_priority(2)))
+        .when_some(open, |this, (at, position)| {
+            this.child(
+                deferred(
+                    anchored()
+                        .position(position)
+                        .anchor(Anchor::TopRight)
+                        .snap_to_window_with_margin(px(8.))
+                        .child(popover(at, on_moved, cx)),
+                )
+                .with_priority(2),
+            )
+        })
         .into_any_element()
 }
 
@@ -192,7 +203,13 @@ fn popover(at: FlowRef, on_moved: OnMoved, cx: &App) -> AnyElement {
             .py(px(8.))
             .px(px(10.))
             .rounded(px(8.))
-            .map(|this| if on { this.border(px(1.5)).border_color(t.blue).bg(with_alpha(t.blue, 0x0f)) } else { this.border_1().border_color(t.veil(0x14)).cursor_pointer().hover(|this| this.bg(t.veil(0x08))) })
+            .map(|this| {
+                if on {
+                    this.border(px(1.5)).border_color(t.blue).bg(with_alpha(t.blue, 0x0f))
+                } else {
+                    this.border_1().border_color(t.veil(0x14)).cursor_pointer().hover(|this| this.bg(t.veil(0x08)))
+                }
+            })
             .child(
                 div()
                     .flex()
@@ -245,7 +262,9 @@ fn popover(at: FlowRef, on_moved: OnMoved, cx: &App) -> AnyElement {
     let export = flow.clone();
     let text = flow.as_ref().map(dove_flow::to_json);
     let link = match &at {
-        FlowRef::Project(path) => cx.try_global::<Link>().and_then(|link| link.0.as_ref()).filter(|(at, _)| at == path).and_then(|(_, link)| link.clone()),
+        FlowRef::Project(path) => {
+            cx.try_global::<Link>().and_then(|link| link.0.as_ref()).filter(|(at, _)| at == path).and_then(|(_, link)| link.clone())
+        }
         _ => None,
     };
     div()
@@ -262,13 +281,29 @@ fn popover(at: FlowRef, on_moved: OnMoved, cx: &App) -> AnyElement {
         .border_color(t.veil(0x1f))
         .shadow(vec![t.drop_shadow(14., 36., 0xb0)])
         .on_mouse_down_out(|_, _, cx| close(cx))
-        .child(div().px(px(2.)).pb(px(2.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(format!("Where {name} lives")))
-        .child(place("share-me", "Just me", "Saved on this computer only".to_owned(), !in_project).when(in_project, |this| this.on_click(mover.clone())))
+        .child(
+            div()
+                .px(px(2.))
+                .pb(px(2.))
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.text)
+                .child(format!("Where {name} lives")),
+        )
+        .child(
+            place("share-me", "Just me", "Saved on this computer only".to_owned(), !in_project)
+                .when(in_project, |this| this.on_click(mover.clone())),
+        )
         .when_some(root.clone(), |this, root| {
             let project = root.file_name().map_or_else(|| "the project".to_owned(), |name| name.to_string_lossy().into_owned());
             this.child(
-                place("share-project", "This project", format!("In .dove/flows. Anyone who clones {project} gets it through git."), in_project)
-                    .when(!in_project, |this| this.on_click(mover.clone())),
+                place(
+                    "share-project",
+                    "This project",
+                    format!("In .dove/flows. Anyone who clones {project} gets it through git."),
+                    in_project,
+                )
+                .when(!in_project, |this| this.on_click(mover.clone())),
             )
         })
         .child(div().my(px(2.)).h(px(1.)).bg(t.veil(0x0f)))
@@ -278,19 +313,23 @@ fn popover(at: FlowRef, on_moved: OnMoved, cx: &App) -> AnyElement {
                 FlowsPage::export(std::sync::Arc::new(flow), cx);
             }
         }))
-        .child(action("share-copy", IconName::Copy, "Copy as text", "paste into any chat or issue", text.is_some()).on_click(move |_, window, cx| {
-            close(cx);
-            if let Some(text) = text.clone() {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                notify(window, cx, NoticeLevel::Info, "Copied the flow as text.");
-            }
-        }))
-        .child(action("share-github", IconName::Github, "Copy its link on GitHub", "after you push", link.is_some()).on_click(move |_, window, cx| {
-            close(cx);
-            if let Some(link) = link.clone() {
-                cx.write_to_clipboard(ClipboardItem::new_string(link));
-                notify(window, cx, NoticeLevel::Info, "Copied its GitHub link. It opens once you push.");
-            }
-        }))
+        .child(action("share-copy", IconName::Copy, "Copy as text", "paste into any chat or issue", text.is_some()).on_click(
+            move |_, window, cx| {
+                close(cx);
+                if let Some(text) = text.clone() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    notify(window, cx, NoticeLevel::Info, "Copied the flow as text.");
+                }
+            },
+        ))
+        .child(action("share-github", IconName::Github, "Copy its link on GitHub", "after you push", link.is_some()).on_click(
+            move |_, window, cx| {
+                close(cx);
+                if let Some(link) = link.clone() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(link));
+                    notify(window, cx, NoticeLevel::Info, "Copied its GitHub link. It opens once you push.");
+                }
+            },
+        ))
         .into_any_element()
 }

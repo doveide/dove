@@ -124,7 +124,7 @@ fn card_arguments(args: &Json) -> Vec<McpArgument> {
                 Json::String(text) => text.clone(),
                 Json::Array(items) if !items.is_empty() && items.iter().all(Json::is_string) => {
                     items.iter().filter_map(Json::as_str).collect::<Vec<_>>().join(", ")
-                },
+                }
                 other => other.to_string(),
             };
             McpArgument { name: name.clone(), value: util::truncate_chars(&value, CARD_VALUE_CHARS).0.into_owned() }
@@ -142,7 +142,7 @@ pub(crate) fn object_schema(schema: Option<&Json>) -> Json {
             schema.remove("$schema");
             schema.entry("type").or_insert_with(|| json!("object"));
             Json::Object(schema)
-        },
+        }
         _ => json!({ "type": "object", "properties": {} }),
     }
 }
@@ -153,8 +153,7 @@ pub(crate) fn object_schema(schema: Option<&Json>) -> Json {
 pub(crate) fn prepare_args(args: Json, schema: &Json) -> Map<String, Json> {
     let Json::Object(mut args) = args else { return Map::new() };
     let properties = schema.get("properties").and_then(Json::as_object);
-    let required: Vec<&str> =
-        schema.get("required").and_then(Json::as_array).into_iter().flatten().filter_map(Json::as_str).collect();
+    let required: Vec<&str> = schema.get("required").and_then(Json::as_array).into_iter().flatten().filter_map(Json::as_str).collect();
     args.retain(|key, value| {
         !value.is_null()
             || required.contains(&key.as_str())
@@ -173,7 +172,9 @@ fn accepts_null(schema: &Json) -> bool {
     };
     schema.get("nullable") == Some(&Json::Bool(true))
         || null_type(schema)
-        || ["anyOf", "oneOf"].iter().any(|key| schema.get(*key).and_then(Json::as_array).is_some_and(|choices| choices.iter().any(null_type)))
+        || ["anyOf", "oneOf"]
+            .iter()
+            .any(|key| schema.get(*key).and_then(Json::as_array).is_some_and(|choices| choices.iter().any(null_type)))
 }
 
 /// One content part of a result as a dove content part.
@@ -185,7 +186,7 @@ fn part(block: &Json) -> Option<Content> {
         "audio" => {
             let bytes = get("data").map_or(0, |data| data.len() * 3 / 4);
             text(format!("[Audio ({}, about {bytes} bytes) not shown]", get("mimeType").unwrap_or("unknown type")))
-        },
+        }
         "resource_link" => {
             let uri = get("uri").unwrap_or("?");
             let mut line = format!("[Linked resource: {uri}");
@@ -197,7 +198,7 @@ fn part(block: &Json) -> Option<Content> {
             }
             line.push(']');
             text(line)
-        },
+        }
         "resource" => {
             let resource = block.get("resource")?;
             let uri = resource.get("uri").and_then(Json::as_str).unwrap_or("?");
@@ -208,7 +209,7 @@ fn part(block: &Json) -> Option<Content> {
                 Some(body) => text(format!("Resource {uri} ({mime}):\n{body}")),
                 None => text(format!("[Resource {uri} ({mime}): binary, not shown]")),
             }
-        },
+        }
         _ => return None,
     })
 }
@@ -239,11 +240,11 @@ pub(crate) fn convert(server: &str, tool: &str, output_schema: Option<&Json>, re
             }
             content.extend(parts.into_iter().filter(|part| matches!(part, Content::Image { .. })));
             content
-        },
+        }
         // Without text, structured content is all there is to show.
         (_, Some(structured)) if parts.is_empty() => {
             vec![text(format!("```json\n{}\n```", serde_json::to_string_pretty(structured).unwrap_or_default()))]
-        },
+        }
         _ => parts,
     };
     if is_error {
@@ -341,7 +342,11 @@ mod tests {
 
     #[test]
     fn parts_keep_their_order_and_kind() {
-        let output = convert("files", "fetch", None, &json!({ "content": [
+        let output = convert(
+            "files",
+            "fetch",
+            None,
+            &json!({ "content": [
             { "type": "text", "text": "First." },
             { "type": "image", "data": "AAAA" },
             { "type": "text", "text": "Second." },
@@ -349,7 +354,8 @@ mod tests {
             { "type": "resource_link", "uri": "file:///notes.md", "name": "notes", "mimeType": "text/markdown" },
             { "type": "resource", "resource": { "uri": "file:///a.txt", "mimeType": "text/plain", "text": "alpha" } },
             { "type": "resource", "resource": { "uri": "file:///b.bin", "blob": "AA==" } }
-        ], "structuredContent": { "ignored": true } }));
+        ], "structuredContent": { "ignored": true } }),
+        );
         assert!(!output.is_error);
         assert_eq!(
             shown(&output),
@@ -384,14 +390,18 @@ mod tests {
         );
         let wrong = json!({ "content": [], "structuredContent": { "total": "many" } });
         let shown_wrong = shown(&convert("tracker", "count", Some(&schema), &wrong));
-        assert!(shown_wrong[0].ends_with("(This result doesn't match the tool's output schema: field `total` should be \"integer\".)"), "{shown_wrong:?}");
+        assert!(
+            shown_wrong[0].ends_with("(This result doesn't match the tool's output schema: field `total` should be \"integer\".)"),
+            "{shown_wrong:?}"
+        );
         let long = json!({ "content": [{ "type": "text", "text": "x".repeat(2_000) }], "structuredContent": { "total": 1 } });
         assert_eq!(shown(&convert("tracker", "count", Some(&schema), &long))[1].chars().count(), "Summary: ".len() + SUMMARY_CHARS + 1);
     }
 
     #[test]
     fn an_error_result_names_the_server_and_tool() {
-        let failed = convert("tracker", "close_issue", None, &json!({ "content": [{ "type": "text", "text": "no such issue" }], "isError": true }));
+        let failed =
+            convert("tracker", "close_issue", None, &json!({ "content": [{ "type": "text", "text": "no such issue" }], "isError": true }));
         assert!(failed.is_error);
         assert_eq!(shown(&failed), ["MCP tool `close_issue` on `tracker` failed:", "no such issue"]);
     }

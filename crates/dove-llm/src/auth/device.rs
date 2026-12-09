@@ -14,8 +14,7 @@
 //! flows (GitHub Copilot, ChatGPT headless).
 
 use std::{
-    fmt,
-    thread,
+    fmt, thread,
     time::{Duration, Instant},
 };
 
@@ -54,7 +53,9 @@ pub enum Poll<T> {
     Pending,
     /// Poll less often: without `interval` the wait grows by
     /// [`Pacing::slow_down_step`] (RFC 8628); with it the wait becomes that.
-    SlowDown { interval: Option<Duration> },
+    SlowDown {
+        interval: Option<Duration>,
+    },
     Failed(String),
 }
 

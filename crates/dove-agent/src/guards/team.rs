@@ -37,7 +37,13 @@ impl Coordination {
         }
         self.done.remove(&key);
         self.told.insert(key.clone(), (overlap.person.handle.clone(), overlap.their_hash));
-        Some(Sighting { detector: Detector::TeamOverlap, key, count: 1, detail: correction(overlap, deleting), call: Some(call.to_owned()) })
+        Some(Sighting {
+            detector: Detector::TeamOverlap,
+            key,
+            count: 1,
+            detail: correction(overlap, deleting),
+            call: Some(call.to_owned()),
+        })
     }
 
     /// A `message` or `ask_agent` to `to` went out: the overlaps with every
@@ -109,7 +115,13 @@ pub(crate) fn correction(overlap: &Overlap, deleting: bool) -> String {
         return text;
     }
     for region in overlap.regions.iter().take(SHOWN_REGIONS) {
-        let _ = write!(text, "\nYou both change {}:\ntheirs:\n{}yours would be:\n{}", lines(region), quoted(&region.theirs_text), quoted(&region.ours_text));
+        let _ = write!(
+            text,
+            "\nYou both change {}:\ntheirs:\n{}yours would be:\n{}",
+            lines(region),
+            quoted(&region.theirs_text),
+            quoted(&region.ours_text)
+        );
     }
     if overlap.regions.len() > SHOWN_REGIONS {
         let _ = writeln!(text, "…and {} more places.", overlap.regions.len() - SHOWN_REGIONS);

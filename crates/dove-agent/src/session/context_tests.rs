@@ -27,7 +27,13 @@ fn calls_without_results_are_dropped_and_their_turn_unsigned() {
     let branch = chain(vec![
         message(user("go")),
         message(assistant_with(
-            vec![signed("plan"), redacted(), text_block("doing"), tool_call("paired", "read", json!({})), tool_call("lost", "bash", json!({}))],
+            vec![
+                signed("plan"),
+                redacted(),
+                text_block("doing"),
+                tool_call("paired", "read", json!({})),
+                tool_call("lost", "bash", json!({})),
+            ],
             StopReason::ToolUse,
             Usage::default(),
         )),
@@ -67,9 +73,7 @@ fn failed_turns_are_not_replayed() {
 
 #[test]
 fn turns_kept_across_a_compaction_lose_their_signatures() {
-    let turn = |text: &str| {
-        assistant_with(vec![signed(text), redacted(), text_block(text)], StopReason::Stop, Usage::default())
-    };
+    let turn = |text: &str| assistant_with(vec![signed(text), redacted(), text_block(text)], StopReason::Stop, Usage::default());
     let branch = chain(vec![
         message(user("old")),
         message(assistant("old answer")),
@@ -150,7 +154,15 @@ fn interrupted_turns() {
     assert!(!interrupted(vec![started(), message(user("hi")), ended(), EntryBody::ModelChange { model: "a/b".into() }]));
     // What came after it is a turn of its own; dove's other records and a
     // note the model reads don't end one.
-    assert!(interrupted(vec![started(), message(user("hi")), calls(), message(tool_result("c", "out")), ended(), started(), message(user("more"))]));
+    assert!(interrupted(vec![
+        started(),
+        message(user("hi")),
+        calls(),
+        message(tool_result("c", "out")),
+        ended(),
+        started(),
+        message(user("more"))
+    ]));
     let image = EntryBody::Custom { custom_type: "dove_image".into(), data: json!({}) };
     let note = EntryBody::CustomMessage { custom_type: "dove_resumed".into(), content: "go on".into() };
     assert!(interrupted(vec![started(), message(user("hi")), calls(), message(tool_result("c", "out")), image, note]));

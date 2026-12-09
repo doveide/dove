@@ -57,7 +57,9 @@ pub enum FirstRunEvent {
     Bring,
     /// The first launch ended: open its project (`open`), or leave the
     /// window as it is.
-    Finish { open: bool },
+    Finish {
+        open: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -282,57 +284,65 @@ impl FirstRun {
             Step::Connect => 1,
             Step::Roles => 2,
         };
-        ["Project", "Connect a model", "Who does what"].iter().enumerate().fold(div().flex().items_center().gap(px(10.)), |row, (ix, label)| {
-            let badge = div().flex().flex_none().items_center().justify_center().size(px(20.)).rounded(px(10.));
-            let badge = match ix.cmp(&at) {
-                std::cmp::Ordering::Less => badge.bg(with_alpha(t.green, 0x2e)).child(Icon::new(IconName::Check).size(px(14.)).text_color(t.green)),
-                std::cmp::Ordering::Equal => badge.bg(t.blue).child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(gpui_kit::white()).child((ix + 1).to_string())),
-                std::cmp::Ordering::Greater => badge.bg(t.veil(0x14)).child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_muted).child((ix + 1).to_string())),
-            };
-            row.when(ix > 0, |row| row.child(div().w(px(28.)).h(px(1.)).bg(t.veil(0x29))))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(7.))
-                        .child(badge)
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .line_height(px(15.))
-                                .when(ix == at, |this| this.font_weight(FontWeight::MEDIUM))
-                                .text_color(if ix <= at { t.text } else { t.text_muted })
-                                .child(*label),
-                        ),
+        ["Project", "Connect a model", "Who does what"].iter().enumerate().fold(
+            div().flex().items_center().gap(px(10.)),
+            |row, (ix, label)| {
+                let badge = div().flex().flex_none().items_center().justify_center().size(px(20.)).rounded(px(10.));
+                let badge = match ix.cmp(&at) {
+                    std::cmp::Ordering::Less => {
+                        badge.bg(with_alpha(t.green, 0x2e)).child(Icon::new(IconName::Check).size(px(14.)).text_color(t.green))
+                    }
+                    std::cmp::Ordering::Equal => badge.bg(t.blue).child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(gpui_kit::white())
+                            .child((ix + 1).to_string()),
+                    ),
+                    std::cmp::Ordering::Greater => badge.bg(t.veil(0x14)).child(
+                        div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_muted).child((ix + 1).to_string()),
+                    ),
+                };
+                row.when(ix > 0, |row| row.child(div().w(px(28.)).h(px(1.)).bg(t.veil(0x29)))).child(
+                    div().flex().items_center().gap(px(7.)).child(badge).child(
+                        div()
+                            .text_size(px(12.5))
+                            .line_height(px(15.))
+                            .when(ix == at, |this| this.font_weight(FontWeight::MEDIUM))
+                            .text_color(if ix <= at { t.text } else { t.text_muted })
+                            .child(*label),
+                    ),
                 )
-        })
+            },
+        )
     }
 
     fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
-        let card = |id: &'static str, tile_bg: Hsla, icon: AnyElement, title: &'static str, text: &'static str, event: fn() -> FirstRunEvent| {
-            div()
-                .id(id)
-                .flex()
-                .flex_col()
-                .gap(px(7.))
-                .w(px(204.))
-                .h(px(136.))
-                .pt(px(16.))
-                .px(px(16.))
-                .pb(px(14.))
-                .rounded(px(12.))
-                .bg(t.raised_bg)
-                .border_1()
-                .border_color(t.veil(0x14))
-                .cursor_pointer()
-                .hover(|this| this.bg(t.raised_bg.blend(t.veil(0x08))).border_color(t.veil(0x33)))
-                .on_click(cx.listener(move |_, _, _, cx| cx.emit(event())))
-                .child(ui::tile(34., 8., tile_bg, icon))
-                .child(div().h(px(2.)))
-                .child(div().text_size(px(14.)).line_height(px(17.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title))
-                .child(div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_muted).child(text))
-        };
+        let card =
+            |id: &'static str, tile_bg: Hsla, icon: AnyElement, title: &'static str, text: &'static str, event: fn() -> FirstRunEvent| {
+                div()
+                    .id(id)
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.))
+                    .w(px(204.))
+                    .h(px(136.))
+                    .pt(px(16.))
+                    .px(px(16.))
+                    .pb(px(14.))
+                    .rounded(px(12.))
+                    .bg(t.raised_bg)
+                    .border_1()
+                    .border_color(t.veil(0x14))
+                    .cursor_pointer()
+                    .hover(|this| this.bg(t.raised_bg.blend(t.veil(0x08))).border_color(t.veil(0x33)))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(event())))
+                    .child(ui::tile(34., 8., tile_bg, icon))
+                    .child(div().h(px(2.)))
+                    .child(div().text_size(px(14.)).line_height(px(17.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title))
+                    .child(div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_muted).child(text))
+            };
         div()
             .flex()
             .flex_col()
@@ -461,7 +471,14 @@ impl FirstRun {
 
     /// Steps 2 and 3: the steps, a title and what it is for, `content`, and
     /// the foot with Back and the way on.
-    fn render_page(&mut self, title: &'static str, subtitle: &'static str, subtitle_width: f32, content: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+    fn render_page(
+        &mut self,
+        title: &'static str,
+        subtitle: &'static str,
+        subtitle_width: f32,
+        content: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = tokens(cx);
         let (status, next): (Option<String>, AnyElement) = match self.step {
             Step::Connect => {
@@ -505,8 +522,16 @@ impl FirstRun {
                         (None, None) => format!("{name} is ready"),
                     }
                 });
-                let label = self.pending.as_ref().map_or_else(|| "Done".to_string(), |pending| format!("Open {}", crate::projects::start::name_of(&pending.root)));
-                (status, ui::blue_btn("roles-open", label, Some(IconName::ArrowRight), &t).on_click(cx.listener(|_, _, _, cx| cx.emit(FirstRunEvent::Finish { open: true }))).into_any_element())
+                let label = self
+                    .pending
+                    .as_ref()
+                    .map_or_else(|| "Done".to_string(), |pending| format!("Open {}", crate::projects::start::name_of(&pending.root)));
+                (
+                    status,
+                    ui::blue_btn("roles-open", label, Some(IconName::ArrowRight), &t)
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(FirstRunEvent::Finish { open: true })))
+                        .into_any_element(),
+                )
             }
         };
         let back = match self.step {
@@ -532,7 +557,15 @@ impl FirstRun {
                     .child(div().h(px(26.)))
                     .child(div().text_size(px(24.)).line_height(px(29.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title))
                     .child(div().h(px(8.)))
-                    .child(div().w(px(subtitle_width)).text_center().text_size(px(13.5)).line_height(px(20.)).text_color(t.text_muted).child(subtitle))
+                    .child(
+                        div()
+                            .w(px(subtitle_width))
+                            .text_center()
+                            .text_size(px(13.5))
+                            .line_height(px(20.))
+                            .text_color(t.text_muted)
+                            .child(subtitle),
+                    )
                     .child(div().h(px(22.)))
                     .child(content),
             )
@@ -546,7 +579,10 @@ impl FirstRun {
                     .px(px(24.))
                     .border_t_1()
                     .border_color(t.veil(0x12))
-                    .child(ui::outline_btn("first-run-back", "Back", Some(IconName::ChevronLeft), &t).on_click(cx.listener(move |this, _, _, cx| this.go(back, cx))))
+                    .child(
+                        ui::outline_btn("first-run-back", "Back", Some(IconName::ChevronLeft), &t)
+                            .on_click(cx.listener(move |this, _, _, cx| this.go(back, cx))),
+                    )
                     .child(div().flex_1())
                     .children(status.map(|status| div().text_size(px(12.5)).text_color(t.text_secondary).child(status)))
                     .child(next),
@@ -648,17 +684,16 @@ impl Render for FirstRun {
             }
             Step::Roles => {
                 let content = self.render_roles(window, cx);
-                self.render_page("Who does what", "Picked from what you connected. Change any of them now, later in Settings, or per flow.", 640., content, cx)
+                self.render_page(
+                    "Who does what",
+                    "Picked from what you connected. Change any of them now, later in Settings, or per flow.",
+                    640.,
+                    content,
+                    cx,
+                )
             }
         };
-        div()
-            .id("first-run")
-            .track_focus(&self.focus)
-            .relative()
-            .size_full()
-            .bg(t.panel_bg)
-            .child(content)
-            .children(self.render_dialog(cx))
+        div().id("first-run").track_focus(&self.focus).relative().size_full().bg(t.panel_bg).child(content).children(self.render_dialog(cx))
     }
 }
 

@@ -106,10 +106,8 @@ pub fn has_vision_input(messages: &[Message]) -> bool {
 /// headers come with the credential.
 pub fn request_headers(ctx: &Context) -> Vec<(String, String)> {
     let initiator = initiator(&ctx.messages);
-    let mut headers = vec![
-        ("X-Initiator".to_owned(), initiator.to_owned()),
-        ("X-Interaction-Type".to_owned(), format!("conversation-{initiator}")),
-    ];
+    let mut headers =
+        vec![("X-Initiator".to_owned(), initiator.to_owned()), ("X-Interaction-Type".to_owned(), format!("conversation-{initiator}"))];
     if has_vision_input(&ctx.messages) {
         headers.push(("Copilot-Vision-Request".to_owned(), "true".to_owned()));
     }

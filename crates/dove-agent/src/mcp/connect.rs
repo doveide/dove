@@ -17,9 +17,7 @@ use rmcp::{
     ClientHandler, RoleClient, ServiceExt as _,
     model::{ClientConfig, ProgressNotificationParam},
     service::{NotificationContext, Peer, RequestContext, RunningService},
-    transport::{
-        StreamableHttpClientTransport, TokioChildProcess, streamable_http_client::StreamableHttpClientTransportConfig,
-    },
+    transport::{StreamableHttpClientTransport, TokioChildProcess, streamable_http_client::StreamableHttpClientTransportConfig},
 };
 use tokio::{
     io::AsyncBufReadExt as _,
@@ -133,14 +131,14 @@ impl ProgressRoutes {
         match routes.get_mut(&token) {
             Some(Route::Call(sink)) => {
                 let _ = sink.send(line);
-            },
+            }
             Some(Route::Early(lines)) => lines.push(line),
             None => {
                 if routes.values().filter(|route| matches!(route, Route::Early(_))).count() >= EARLY_TOKENS {
                     routes.retain(|_, route| matches!(route, Route::Call(_)));
                 }
                 routes.insert(token, Route::Early(vec![line]));
-            },
+            }
         }
     }
 }
@@ -228,15 +226,17 @@ pub(super) async fn connect(
         McpTransport::Stdio { command, args, env, cwd } => {
             let cwd = cwd.clone().unwrap_or_else(|| cx.project_dir());
             within(config.timeout, connect_stdio(&config.name, command, args, env, &cwd, cx, commands)).await
-        },
+        }
         McpTransport::Http { url, headers } | McpTransport::Sse { url, headers } => {
             let sse = legacy_sse || matches!(config.transport, McpTransport::Sse { .. });
             connect_remote(config, url, headers, sse, cx, commands).await
-        },
+        }
     };
     match &result {
         Ok(_) => log::info!("MCP server {} connected in {} ms", config.name, started.elapsed().as_millis()),
-        Err(failure) => log::info!("MCP server {} didn't connect after {} ms: {}", config.name, started.elapsed().as_millis(), failure.message()),
+        Err(failure) => {
+            log::info!("MCP server {} didn't connect after {} ms: {}", config.name, started.elapsed().as_millis(), failure.message())
+        }
     }
     result
 }
@@ -287,11 +287,11 @@ async fn connect_stdio(
                 Some(line) => Failure::Other(format!("{message}; the server said: {}", line.trim())),
                 None => Failure::Other(message),
             })
-        },
+        }
         Ok(mut connection) => {
             connection.stderr = Some(tail);
             Ok(connection)
-        },
+        }
         result => result,
     }
 }
@@ -408,7 +408,8 @@ async fn connect_remote(
                 let transport = LegacySse::open(url, headers, token.as_deref()).await?;
                 start(transport, cx, commands).await
             } else {
-                let mut transport = StreamableHttpClientTransportConfig::with_uri(url).custom_headers(headers).reinit_on_expired_session(true);
+                let mut transport =
+                    StreamableHttpClientTransportConfig::with_uri(url).custom_headers(headers).reinit_on_expired_session(true);
                 if let Some(token) = token {
                     transport = transport.auth_header(token);
                 }
@@ -417,7 +418,7 @@ async fn connect_remote(
         })
     };
     match attempt(token.clone()).await {
-        Err(Failure::SignIn) => {},
+        Err(Failure::SignIn) => {}
         result => return result,
     }
     // The server refused the token (or wants one): tell the login store
@@ -450,7 +451,7 @@ fn header_map(server: &str, headers: &[(String, String)]) -> HashMap<http::Heade
         match (http::HeaderName::try_from(name.as_str()), http::HeaderValue::try_from(value.as_str())) {
             (Ok(name), Ok(value)) => {
                 map.insert(name, value);
-            },
+            }
             _ => log::warn!("MCP server {server}: header {name} is not a valid HTTP header; left out"),
         }
     }
@@ -458,11 +459,7 @@ fn header_map(server: &str, headers: &[(String, String)]) -> HashMap<http::Heade
 }
 
 /// Serve the client over `transport` and list the server's tools.
-async fn start<T, E, A>(
-    transport: T,
-    cx: &Context,
-    commands: WeakUnboundedSender<Command>,
-) -> Result<Connection, Failure>
+async fn start<T, E, A>(transport: T, cx: &Context, commands: WeakUnboundedSender<Command>) -> Result<Connection, Failure>
 where
     T: rmcp::transport::IntoTransport<RoleClient, E, A>,
     E: std::error::Error + Send + Sync + 'static,
@@ -481,7 +478,7 @@ where
         Err(error) => {
             let _ = service.cancel().await;
             return Err(classify(&error_chain(&error), true));
-        },
+        }
     };
     let instructions = service.peer_info().and_then(|info| info.instructions.clone()).and_then(|text| cap_instructions(&text));
     let stop = Some(service.cancellation_token());

@@ -72,10 +72,7 @@ pub fn parse(input: &str) -> (String, Vec<Span>) {
             }
             match spans.last_mut() {
                 Some(last) if last.range.end == start && last.style == style => last.range.end = text.len(),
-                _ => spans.push(Span {
-                    range: start..text.len(),
-                    style,
-                }),
+                _ => spans.push(Span { range: start..text.len(), style }),
             }
         }
         Piece::Sgr(params) => apply_sgr(&mut style, params),
@@ -183,11 +180,7 @@ fn extended(codes: &mut impl Iterator<Item = u16>) -> Option<Color> {
     match codes.next()? {
         5 => {
             let index = codes.next()?.min(255) as u8;
-            Some(if index < 16 {
-                Color::Ansi(index)
-            } else {
-                Color::Indexed(index)
-            })
+            Some(if index < 16 { Color::Ansi(index) } else { Color::Indexed(index) })
         }
         2 => {
             let r = codes.next()?.min(255) as u8;
@@ -230,17 +223,7 @@ mod tests {
         // `cargo build --color=always`
         let (text, spans) = parse("\u{1b}[1m\u{1b}[32m   Compiling\u{1b}[0m dove v0.1.0");
         assert_eq!(text, "   Compiling dove v0.1.0");
-        assert_eq!(
-            spans,
-            vec![Span {
-                range: 0..12,
-                style: Style {
-                    fg: Some(Color::Ansi(2)),
-                    bold: true,
-                    ..Style::default()
-                },
-            }]
-        );
+        assert_eq!(spans, vec![Span { range: 0..12, style: Style { fg: Some(Color::Ansi(2)), bold: true, ..Style::default() } }]);
     }
 
     #[test]
@@ -265,10 +248,7 @@ mod tests {
 
     #[test]
     fn drops_other_sequences() {
-        assert_eq!(
-            strip("\u{1b}]8;;file:///a.rs\u{7}a.rs\u{1b}]8;;\u{7}\u{1b}[K done"),
-            "a.rs done"
-        );
+        assert_eq!(strip("\u{1b}]8;;file:///a.rs\u{7}a.rs\u{1b}]8;;\u{7}\u{1b}[K done"), "a.rs done");
     }
 
     #[test]

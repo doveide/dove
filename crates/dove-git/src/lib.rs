@@ -5,14 +5,14 @@
 //! Every operation opens the repository afresh from its root, so callers can
 //! run them on any thread and never hold a `git2::Repository` across awaits.
 
-mod cli;
 pub mod blame;
 pub mod branchwork;
+mod cli;
 pub mod compare;
 pub mod config;
 pub mod graph;
-pub mod log;
 pub mod history;
+pub mod log;
 pub mod patch;
 pub mod stack;
 pub mod sync;
@@ -26,9 +26,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow};
-use git2::{
-    BranchType, DiffOptions, ErrorCode, IndexAddOption, Patch, Repository, Status, StatusOptions,
-};
+use git2::{BranchType, DiffOptions, ErrorCode, IndexAddOption, Patch, Repository, Status, StatusOptions};
 
 /// How one side of a file changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -113,10 +111,7 @@ impl RepoState {
 
     /// The status of `path` (relative to the root), preferring the working-tree side.
     pub fn status_of(&self, path: &str) -> Option<ChangeKind> {
-        self.files
-            .iter()
-            .find(|file| file.path == path)
-            .and_then(|file| file.unstaged.or(file.staged))
+        self.files.iter().find(|file| file.path == path).and_then(|file| file.unstaged.or(file.staged))
     }
 }
 
@@ -158,10 +153,7 @@ fn open(root: &Path) -> Result<Repository> {
 /// `path` relative to `root`, with `/` separators, as git names it.
 pub fn relative_path(root: &Path, path: &Path) -> Option<String> {
     let relative = path.strip_prefix(root).ok()?;
-    let parts: Vec<String> = relative
-        .components()
-        .map(|component| component.as_os_str().to_string_lossy().into_owned())
-        .collect();
+    let parts: Vec<String> = relative.components().map(|component| component.as_os_str().to_string_lossy().into_owned()).collect();
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
@@ -172,13 +164,7 @@ pub fn read_state(root: &Path) -> Result<RepoState> {
     let files = file_statuses(&repo)?;
     let branches = branch_tips(&repo)?;
     let remotes = repo.remotes()?.iter().filter_map(|name| name.ok().flatten().map(str::to_owned)).collect();
-    Ok(RepoState {
-        root: root.to_path_buf(),
-        branch,
-        files,
-        branches,
-        remotes,
-    })
+    Ok(RepoState { root: root.to_path_buf(), branch, files, branches, remotes })
 }
 
 /// The local branches with the commits they point at, by name.
@@ -205,31 +191,18 @@ fn branch_info(repo: &Repository) -> Result<BranchInfo> {
                 .and_then(|head| head.symbolic_target().ok().flatten().map(str::to_owned))
                 .map(|target| target.trim_start_matches("refs/heads/").to_owned())
                 .unwrap_or_else(|| "main".into());
-            return Ok(BranchInfo {
-                name,
-                ..BranchInfo::default()
-            });
+            return Ok(BranchInfo { name, ..BranchInfo::default() });
         }
         Err(err) => return Err(err.into()),
     };
 
     if !head.is_branch() {
-        let id = head
-            .target()
-            .map(|oid| oid.to_string()[..7].to_owned())
-            .unwrap_or_default();
-        return Ok(BranchInfo {
-            name: id,
-            detached: true,
-            ..BranchInfo::default()
-        });
+        let id = head.target().map(|oid| oid.to_string()[..7].to_owned()).unwrap_or_default();
+        return Ok(BranchInfo { name: id, detached: true, ..BranchInfo::default() });
     }
 
     let name = head.shorthand().unwrap_or("HEAD").to_owned();
-    let mut info = BranchInfo {
-        name: name.clone(),
-        ..BranchInfo::default()
-    };
+    let mut info = BranchInfo { name: name.clone(), ..BranchInfo::default() };
     if let Ok(branch) = repo.find_branch(&name, BranchType::Local)
         && let Ok(upstream) = branch.upstream()
     {
@@ -336,10 +309,7 @@ fn file_statuses(repo: &Repository) -> Result<Vec<FileStatus>> {
         } else if file.unstaged == Some(ChangeKind::Untracked)
             && let Some(workdir) = &workdir
         {
-            file.unstaged_stat = LineStat {
-                added: untracked_lines(&workdir.join(&file.path)),
-                deleted: 0,
-            };
+            file.unstaged_stat = LineStat { added: untracked_lines(&workdir.join(&file.path)), deleted: 0 };
         }
     }
     Ok(files)
@@ -389,11 +359,7 @@ fn line_stats(repo: &Repository, staged: bool) -> Result<HashMap<String, LineSta
         let Some(delta) = diff.get_delta(ix) else {
             continue;
         };
-        let Some(path) = delta
-            .new_file()
-            .path()
-            .or_else(|| delta.old_file().path())
-            .map(|path| path.to_string_lossy().replace('\\', "/"))
+        let Some(path) = delta.new_file().path().or_else(|| delta.old_file().path()).map(|path| path.to_string_lossy().replace('\\', "/"))
         else {
             continue;
         };
@@ -444,14 +410,10 @@ pub fn stage_all_except(root: &Path, excluded: &str) -> Result<()> {
 /// back under its old one.
 pub fn restore(root: &Path, revision: &str, paths: &[String]) -> Result<()> {
     let repo = open(root)?;
-    let tree = repo
-        .revparse_single(revision)
-        .with_context(|| format!("resolving {revision}"))?
-        .peel_to_tree()?;
+    let tree = repo.revparse_single(revision).with_context(|| format!("resolving {revision}"))?.peel_to_tree()?;
     let mut paths = paths.to_vec();
     paths.extend(renamed_from(&repo, &tree, &paths)?);
-    let (known, unknown): (Vec<&String>, Vec<&String>) =
-        paths.iter().partition(|path| tree.get_path(Path::new(path.as_str())).is_ok());
+    let (known, unknown): (Vec<&String>, Vec<&String>) = paths.iter().partition(|path| tree.get_path(Path::new(path.as_str())).is_ok());
     if !unknown.is_empty() {
         let mut index = repo.index()?;
         for path in unknown {
@@ -577,13 +539,8 @@ pub fn diff_against_index(root: &Path, relative: &str, content: &str) -> Result<
     let blob = repo.find_blob(entry.id)?;
     let mut options = DiffOptions::new();
     options.context_lines(0);
-    let patch = Patch::from_blob_and_buffer(
-        &blob,
-        Some(Path::new(relative)),
-        content.as_bytes(),
-        Some(Path::new(relative)),
-        Some(&mut options),
-    )?;
+    let patch =
+        Patch::from_blob_and_buffer(&blob, Some(Path::new(relative)), content.as_bytes(), Some(Path::new(relative)), Some(&mut options))?;
     Ok(Some(hunks_of(&patch)?))
 }
 
@@ -639,16 +596,8 @@ mod tests {
         commit(&root, "first", false).unwrap();
         assert!(read_state(&root).unwrap().files.is_empty());
 
-        let hunks = diff_against_index(&root, "a.txt", "one\n2\nthree\nfour\n")
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            hunks,
-            vec![
-                Hunk { kind: HunkKind::Modified, start: 1, lines: 1 },
-                Hunk { kind: HunkKind::Added, start: 3, lines: 1 },
-            ]
-        );
+        let hunks = diff_against_index(&root, "a.txt", "one\n2\nthree\nfour\n").unwrap().unwrap();
+        assert_eq!(hunks, vec![Hunk { kind: HunkKind::Modified, start: 1, lines: 1 }, Hunk { kind: HunkKind::Added, start: 3, lines: 1 },]);
         let hunks = diff_against_index(&root, "a.txt", "one\nthree\n").unwrap().unwrap();
         assert_eq!(hunks, vec![Hunk { kind: HunkKind::Deleted, start: 1, lines: 0 }]);
 
@@ -693,12 +642,7 @@ mod tests {
         // The same content, but stat data the index no longer has: an hour
         // older than when it was staged.
         let an_hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-        fs::File::options()
-            .write(true)
-            .open(root.join("a.txt"))
-            .unwrap()
-            .set_modified(an_hour_ago)
-            .unwrap();
+        fs::File::options().write(true).open(root.join("a.txt")).unwrap().set_modified(an_hour_ago).unwrap();
         let indexed_mtime = || {
             let repo = Repository::open(&root).unwrap();
             let entry = repo.index().unwrap().get_path(Path::new("a.txt"), 0).unwrap();
@@ -745,10 +689,7 @@ mod tests {
         unstage(&root, &["src/new_name.rs".into()]).unwrap();
         let state = read_state(&root).unwrap();
         let kinds: Vec<_> = state.files.iter().map(|file| (file.path.as_str(), file.staged, file.unstaged)).collect();
-        assert_eq!(kinds, [
-            ("src/new_name.rs", None, Some(ChangeKind::Untracked)),
-            ("src/old_name.rs", None, Some(ChangeKind::Deleted)),
-        ]);
+        assert_eq!(kinds, [("src/new_name.rs", None, Some(ChangeKind::Untracked)), ("src/old_name.rs", None, Some(ChangeKind::Deleted)),]);
         let _ = fs::remove_dir_all(&root);
     }
 

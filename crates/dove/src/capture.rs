@@ -322,19 +322,14 @@ fn resolve_target(
                 format!("No pane titled \"{title}\". Open panes: {}.", titles.join(", "))
             });
         };
-        let crop = physical(
-            f32::from(bounds.origin.x),
-            f32::from(bounds.origin.y),
-            f32::from(bounds.size.width),
-            f32::from(bounds.size.height),
-        );
+        let crop =
+            physical(f32::from(bounds.origin.x), f32::from(bounds.origin.y), f32::from(bounds.size.width), f32::from(bounds.size.height));
         return Ok((Some(crop), name.clone()));
     }
     if target.eq_ignore_ascii_case("region") {
         let region = region.ok_or("target \"region\" needs `region` {x, y, width, height}.")?;
-        let number = |key: &str| {
-            region.get(key).and_then(Value::as_f64).map(|value| value as f32).ok_or(format!("`region.{key}` is required."))
-        };
+        let number =
+            |key: &str| region.get(key).and_then(Value::as_f64).map(|value| value as f32).ok_or(format!("`region.{key}` is required."));
         let (x, y, width, height) = (number("x")?, number("y")?, number("width")?, number("height")?);
         if width <= 0.0 || height <= 0.0 {
             return Err("`region` needs a positive width and height.".into());
@@ -370,11 +365,7 @@ fn capture_window(window: WindowId) -> Result<(u32, u32, Vec<u8>), String> {
 }
 
 fn error_output(text: String) -> ToolOutput {
-    ToolOutput {
-        content: vec![dove_llm::Content::Text { text, text_signature: None }],
-        is_error: true,
-        details: Default::default(),
-    }
+    ToolOutput { content: vec![dove_llm::Content::Text { text, text_signature: None }], is_error: true, details: Default::default() }
 }
 
 #[cfg(test)]
@@ -386,7 +377,13 @@ mod tests {
     use core::prelude::v1::test;
 
     fn shot(id: u64, root: Option<&str>) -> Shot {
-        Shot { gpui: gpui_kit::WindowId::from(id), window: WindowId(id as isize), scale: 2.0, root: root.map(PathBuf::from), panes: Vec::new() }
+        Shot {
+            gpui: gpui_kit::WindowId::from(id),
+            window: WindowId(id as isize),
+            scale: 2.0,
+            root: root.map(PathBuf::from),
+            panes: Vec::new(),
+        }
     }
 
     /// #300: an agent's screenshot is of the window showing its project,
@@ -432,10 +429,7 @@ mod tests {
         let error = resolve_target("pane:terminal", None, &panes, 1.0).unwrap_err();
         assert!(error.contains("Agent, main.rs"), "{error}");
         let region = json!({ "x": 1, "y": 2, "width": 3, "height": 4 });
-        assert_eq!(
-            resolve_target("region", Some(&region), &panes, 2.0).unwrap().0,
-            Some(Crop { x: 2, y: 4, width: 6, height: 8 })
-        );
+        assert_eq!(resolve_target("region", Some(&region), &panes, 2.0).unwrap().0, Some(Crop { x: 2, y: 4, width: 6, height: 8 }));
         assert!(resolve_target("region", None, &panes, 1.0).is_err());
         assert!(resolve_target("desktop", None, &panes, 1.0).is_err());
     }

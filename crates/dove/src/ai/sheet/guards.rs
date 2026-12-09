@@ -32,8 +32,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{
-    ROW_TITLE_SIZE, TOGGLE_HEIGHT, TOGGLE_KNOB, TOGGLE_WIDTH, card, knob_color, outline_button, page_status, section,
-    section_label, small_shadow,
+    ROW_TITLE_SIZE, TOGGLE_HEIGHT, TOGGLE_KNOB, TOGGLE_WIDTH, card, knob_color, outline_button, page_status, section, section_label,
+    small_shadow,
     surface::{accent_button, enter},
 };
 use crate::{
@@ -107,14 +107,7 @@ impl GuardsPage {
             // The latest firings come from the open chats.
             cx.observe(&store, |_, _, cx| cx.notify()),
         ];
-        Self {
-            library,
-            generation: 0,
-            open_packs: HashSet::new(),
-            editor: None,
-            targets: Rc::default(),
-            _subscriptions: subscriptions,
-        }
+        Self { library, generation: 0, open_packs: HashSet::new(), editor: None, targets: Rc::default(), _subscriptions: subscriptions }
     }
 
     /// The page was opened: read the guards of `root` again, replay the
@@ -440,7 +433,14 @@ impl GuardsPage {
                         .flex_1()
                         .min_w_0()
                         .gap(px(2.))
-                        .child(div().truncate().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(suggestion.name.clone()))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text)
+                                .child(suggestion.name.clone()),
+                        )
                         .child(
                             div()
                                 .truncate()
@@ -456,12 +456,15 @@ impl GuardsPage {
                 .child(button("guards-suggest-personal", "Save personal").on_click(move |_, _, cx| {
                     personal_lib.update(cx, |library, cx| library.save_suggestion(&personal, true, None, cx)).detach()
                 }))
-                .child(button("guards-suggest-edit", "Edit").on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.open_editor(None, Some(edit.clone()), window, cx)
-                })))
-                .child(button("guards-suggest-dismiss", "Dismiss").on_click(move |_, _, cx| {
-                    dismiss_lib.update(cx, |library, cx| library.dismiss_suggestion(dismiss.clone(), cx))
-                }))
+                .child(
+                    button("guards-suggest-edit", "Edit").on_click(
+                        cx.listener(move |this, _: &ClickEvent, window, cx| this.open_editor(None, Some(edit.clone()), window, cx)),
+                    ),
+                )
+                .child(
+                    button("guards-suggest-dismiss", "Dismiss")
+                        .on_click(move |_, _, cx| dismiss_lib.update(cx, |library, cx| library.dismiss_suggestion(dismiss.clone(), cx))),
+                )
         });
         Some(section(section_label("Suggested from your corrections", t), card(t).children(rows)))
     }
@@ -546,12 +549,24 @@ impl GuardsPage {
             .gap(px(8.))
             .child(Icon::new(IconName::FlaskConical).size(px(14.)).text_color(t.text_secondary))
             .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child("Backtest"))
-            .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.text_muted).child("Would it have fired in your chats? No model is called."))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(t.text_muted)
+                    .child("Would it have fired in your chats? No model is called."),
+            )
             .child(action);
         let mut body = card(t).p(px(14.)).gap(px(10.)).child(header);
         let Some(view) = &editor.backtest else { return body.into_any_element() };
         let result = match &view.result {
-            None => return body.child(div().text_size(px(12.5)).text_color(t.text_muted).child("Reading your last 30 chats…")).into_any_element(),
+            None => {
+                return body
+                    .child(div().text_size(px(12.5)).text_color(t.text_muted).child("Reading your last 30 chats…"))
+                    .into_any_element();
+            }
             Some(Err(error)) => return body.child(div().text_size(px(12.5)).text_color(t.danger).child(error.clone())).into_any_element(),
             Some(Ok(result)) => result,
         };
@@ -563,9 +578,11 @@ impl GuardsPage {
                 .py(px(8.))
                 .rounded(px(8.))
                 .bg(if result.hits.is_empty() { t.well_bg } else { t.warning.opacity(0.10) })
-                .child(Icon::new(if result.hits.is_empty() { IconName::CircleCheck } else { IconName::ShieldAlert }).size(px(14.)).text_color(
-                    if result.hits.is_empty() { t.text_muted } else { t.warning },
-                ))
+                .child(
+                    Icon::new(if result.hits.is_empty() { IconName::CircleCheck } else { IconName::ShieldAlert })
+                        .size(px(14.))
+                        .text_color(if result.hits.is_empty() { t.text_muted } else { t.warning }),
+                )
                 .child(div().text_size(px(12.5)).text_color(t.text).child(SharedString::from(format!("It {headline}")))),
         );
         for (ix, hit) in result.hits.iter().enumerate().take(20) {
@@ -623,13 +640,21 @@ impl GuardsPage {
                         .flex_1()
                         .min_w_0()
                         .gap(px(1.))
-                        .child(div().truncate().text_size(px(12.5)).text_color(t.text).child(SharedString::from(format!(
-                            "{chat}{agent} · step {} · {response}{saved}",
-                            hit.step + 1
-                        ))))
-                        .child(div().truncate().font_family(t.mono_font.clone()).text_size(px(11.5)).text_color(t.text_muted).child(SharedString::from(
-                            hit.excerpt.lines().next().unwrap_or_default().to_owned(),
-                        ))),
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .text_color(t.text)
+                                .child(SharedString::from(format!("{chat}{agent} · step {} · {response}{saved}", hit.step + 1))),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .font_family(t.mono_font.clone())
+                                .text_size(px(11.5))
+                                .text_color(t.text_muted)
+                                .child(SharedString::from(hit.excerpt.lines().next().unwrap_or_default().to_owned())),
+                        ),
                 )
                 .when(ix == 0, |row| row.child(self.probe("hit-0")))
                 .child(mark("guards-backtest-helpful", "Helpful", IconName::ThumbsUp, true))
@@ -654,7 +679,16 @@ impl GuardsPage {
                         .rounded(px(4.))
                         .when(line.hit, |row| row.bg(t.warning.opacity(0.12)))
                         .child(div().flex_none().w(px(44.)).text_size(px(11.)).text_color(color).child(label))
-                        .child(div().flex_1().min_w_0().truncate().font_family(t.mono_font.clone()).text_size(px(11.5)).text_color(t.text).child(SharedString::from(line.text.clone())))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(t.mono_font.clone())
+                                .text_size(px(11.5))
+                                .text_color(t.text)
+                                .child(SharedString::from(line.text.clone())),
+                        )
                 });
                 body = body.child(v_flex().w_full().gap(px(2.)).pl(px(20.)).py(px(4.)).children(lines));
             }
@@ -718,17 +752,27 @@ impl GuardsPage {
                         .child(
                             h_flex()
                                 .gap(px(8.))
-                                .child(div().text_size(px(ROW_TITLE_SIZE)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(pack.name.clone()))
+                                .child(
+                                    div()
+                                        .text_size(px(ROW_TITLE_SIZE))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text)
+                                        .child(pack.name.clone()),
+                                )
                                 .child(div().text_size(px(11.)).text_color(t.text_muted).child("built-in")),
                         )
                         .child(div().text_size(t.row_size).line_height(px(18.)).text_color(t.text_muted).child(meta)),
                 )
-                .child(
-                    switch(("guards-pack-switch", ix), pack.enabled && all, t, (ix == 0).then(|| self.probe("pack-0")), move |event, window, cx| {
+                .child(switch(
+                    ("guards-pack-switch", ix),
+                    pack.enabled && all,
+                    t,
+                    (ix == 0).then(|| self.probe("pack-0")),
+                    move |event, window, cx| {
                         cx.stop_propagation();
                         toggle_pack(event, window, cx)
-                    }),
-                )
+                    },
+                ))
                 .when(ix == 0, |row| row.child(self.probe("pack-0-row")));
             body = body.child(header);
             if open {
@@ -737,7 +781,8 @@ impl GuardsPage {
                 let n = guards.len();
                 for (gix, guard) in guards.into_iter().enumerate() {
                     let last = last_pack && gix + 1 == n;
-                    body = body.child(self.render_guard(guard, ("guards-pack-guard", ix * 64 + gix), false, last, pack.enabled && all, t, cx));
+                    body =
+                        body.child(self.render_guard(guard, ("guards-pack-guard", ix * 64 + gix), false, last, pack.enabled && all, t, cx));
                 }
             }
         }
@@ -750,10 +795,7 @@ impl GuardsPage {
         let catalog = library.catalog();
         let all = catalog.enabled;
         let root = library.root().map(Path::to_path_buf);
-        let sources = [
-            (GuardOrigin::Project, "Project", ".dove/guards"),
-            (GuardOrigin::Personal, "Personal", "dove\\agent\\guards"),
-        ];
+        let sources = [(GuardOrigin::Project, "Project", ".dove/guards"), (GuardOrigin::Personal, "Personal", "dove\\agent\\guards")];
         let mut body = card(t);
         let mut any = false;
         let mut index = 0;
@@ -820,19 +862,10 @@ impl GuardsPage {
         let body = if any {
             body.child(new_row)
         } else {
-            body.child(
-                div()
-                    .w_full()
-                    .px(px(16.))
-                    .py(px(14.))
-                    .text_size(t.row_size)
-                    .line_height(px(18.))
-                    .text_color(t.text_muted)
-                    .child(
-                        "No guard files yet. Put them in .dove/guards (this project) or your personal guards \
+            body.child(div().w_full().px(px(16.)).py(px(14.)).text_size(t.row_size).line_height(px(18.)).text_color(t.text_muted).child(
+                "No guard files yet. Put them in .dove/guards (this project) or your personal guards \
                          folder.",
-                    ),
-            )
+            ))
             .child(new_row)
         };
         section(section_label("Your guards", t), body)
@@ -909,14 +942,14 @@ impl GuardsPage {
                         .child(Icon::new(IconName::Pencil).size(px(12.)).text_color(t.text_secondary))
                         .child("Edit")
                         .when(probe, |button| button.child(self.probe("edit-0")))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_editor(Some(edit_id.clone()), None, window, cx))),
+                        .on_click(
+                            cx.listener(move |this, _: &ClickEvent, window, cx| this.open_editor(Some(edit_id.clone()), None, window, cx)),
+                        ),
                 )
             })
-            .child(
-                switch(id, on, t, probe.then(|| self.probe("switch-0")), move |_, _, cx| {
-                    library_entity.update(cx, |library, cx| library.set_enabled(guard_id.clone(), !on, cx))
-                }),
-            )
+            .child(switch(id, on, t, probe.then(|| self.probe("switch-0")), move |_, _, cx| {
+                library_entity.update(cx, |library, cx| library.set_enabled(guard_id.clone(), !on, cx))
+            }))
             .into_any_element()
     }
 
@@ -1011,9 +1044,11 @@ impl GuardsPage {
         let lines = problems
             .iter()
             .map(|problem| {
-                let place = problem.path.as_deref().map(|path| shown_path(path, root.as_deref())).unwrap_or_else(|| {
-                    problem.guard.as_deref().unwrap_or("a guard").to_owned().into()
-                });
+                let place = problem
+                    .path
+                    .as_deref()
+                    .map(|path| shown_path(path, root.as_deref()))
+                    .unwrap_or_else(|| problem.guard.as_deref().unwrap_or("a guard").to_owned().into());
                 format!("{place}: {}", problem.error)
             })
             .chain(error.map(|error| error.to_string()))
@@ -1058,18 +1093,14 @@ impl GuardsPage {
             .child(Icon::new(IconName::ArrowLeft).size(px(16.)).text_color(t.text_secondary))
             .child(self.probe("back"))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx)));
-        let header = h_flex()
-            .w_full()
-            .gap(px(10.))
-            .child(back)
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(2.))
-                    .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title))
-                    .child(div().truncate().text_size(px(12.)).font_family(t.mono_font.clone()).text_color(t.text_muted).child(place)),
-            );
+        let header = h_flex().w_full().gap(px(10.)).child(back).child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(2.))
+                .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title))
+                .child(div().truncate().text_size(px(12.)).font_family(t.mono_font.clone()).text_color(t.text_muted).child(place)),
+        );
 
         let focused = |handle: FocusHandle| handle.is_focused(window);
         let field = |state: &Entity<InputState>, mono: bool| {
@@ -1099,18 +1130,14 @@ impl GuardsPage {
                 .when(mono, |field| field.font_family(t.mono_font.clone()))
                 .child(div().mx(px(-4.)).child(Textarea::new(state).appearance(false).xsmall().text_size(px(12.5))))
         };
-        let label = |text: &'static str| {
-            div().flex_none().w(px(LABEL_W)).text_size(px(12.)).text_color(t.text_secondary).child(text)
-        };
+        let label = |text: &'static str| div().flex_none().w(px(LABEL_W)).text_size(px(12.)).text_color(t.text_secondary).child(text);
 
         // Where a new guard goes.
         let where_row = editor.path.is_none().then(|| {
             let options = [(GuardOrigin::Project, "This project"), (GuardOrigin::Personal, "Personal")];
             let hover_text = t.text_secondary;
-            h_flex()
-                .gap(px(10.))
-                .child(label("Save in"))
-                .child(h_flex().p(px(2.)).gap(px(2.)).rounded(px(8.)).bg(t.raised_bg).border_1().border_color(t.border).children(
+            h_flex().gap(px(10.)).child(label("Save in")).child(
+                h_flex().p(px(2.)).gap(px(2.)).rounded(px(8.)).bg(t.raised_bg).border_1().border_color(t.border).children(
                     options.into_iter().enumerate().map(|(ix, (origin, text))| {
                         let active = editor.origin == origin;
                         div()
@@ -1125,16 +1152,14 @@ impl GuardsPage {
                                 if active {
                                     segment.bg(t.hover_bg).font_weight(FontWeight::MEDIUM).text_color(t.text)
                                 } else {
-                                    segment
-                                        .text_color(t.text_muted)
-                                        .cursor_pointer()
-                                        .hover(move |style| style.text_color(hover_text))
+                                    segment.text_color(t.text_muted).cursor_pointer().hover(move |style| style.text_color(hover_text))
                                 }
                             })
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_origin(origin, cx)))
                             .child(text)
                     }),
-                ))
+                ),
+            )
         });
 
         let parsed: Div = match &editor.result {
@@ -1161,10 +1186,8 @@ impl GuardsPage {
 
         let streams = [(GuardStream::Text, "Reply"), (GuardStream::Thinking, "Thinking"), (GuardStream::Tool, "Tool call")];
         let hover_text = t.text_secondary;
-        let stream_row = h_flex()
-            .gap(px(10.))
-            .child(label("Written in"))
-            .child(h_flex().p(px(2.)).gap(px(2.)).rounded(px(8.)).bg(t.raised_bg).border_1().border_color(t.border).children(
+        let stream_row = h_flex().gap(px(10.)).child(label("Written in")).child(
+            h_flex().p(px(2.)).gap(px(2.)).rounded(px(8.)).bg(t.raised_bg).border_1().border_color(t.border).children(
                 streams.into_iter().enumerate().map(|(ix, (stream, text))| {
                     let active = editor.stream == stream;
                     div()
@@ -1185,7 +1208,8 @@ impl GuardsPage {
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_stream(stream, cx)))
                         .child(text)
                 }),
-            ));
+            ),
+        );
         let test = card(t)
             .p(px(14.))
             .gap(px(10.))
@@ -1328,22 +1352,18 @@ impl GuardsPage {
             .filter(|hit| hit.span.end <= sample.len() && sample.is_char_boundary(hit.span.start) && sample.is_char_boundary(hit.span.end))
             .map(|hit| (hit.span.clone(), HighlightStyle { background_color: Some(t.warning.opacity(0.35)), ..Default::default() }))
             .collect();
-        v_flex()
-            .w_full()
-            .gap(px(8.))
-            .child(line(IconName::ShieldAlert, t.warning, verdict.into()))
-            .child(
-                div()
-                    .w_full()
-                    .px(px(10.))
-                    .py(px(6.))
-                    .rounded(px(8.))
-                    .bg(t.well_bg)
-                    .font_family(t.mono_font.clone())
-                    .text_size(px(12.))
-                    .text_color(t.text_secondary)
-                    .child(StyledText::new(SharedString::from(sample)).with_highlights(marks)),
-            )
+        v_flex().w_full().gap(px(8.)).child(line(IconName::ShieldAlert, t.warning, verdict.into())).child(
+            div()
+                .w_full()
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(px(8.))
+                .bg(t.well_bg)
+                .font_family(t.mono_font.clone())
+                .text_size(px(12.))
+                .text_color(t.text_secondary)
+                .child(StyledText::new(SharedString::from(sample)).with_highlights(marks)),
+        )
     }
 }
 
@@ -1450,9 +1470,10 @@ fn row(title: SharedString, description: Option<SharedString>, control: Option<A
                 .min_w_0()
                 .gap(px(3.))
                 .child(div().text_size(px(ROW_TITLE_SIZE)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(title))
-                .children(description.map(|description| {
-                    div().text_size(t.row_size).line_height(px(18.)).text_color(t.text_muted).child(description)
-                })),
+                .children(
+                    description
+                        .map(|description| div().text_size(t.row_size).line_height(px(18.)).text_color(t.text_muted).child(description)),
+                ),
         )
         .children(control.map(|control| div().flex_none().child(control)))
 }

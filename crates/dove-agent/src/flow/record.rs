@@ -57,7 +57,7 @@ impl Recorder {
             Err(error) => {
                 log::warn!("can't keep flow run {}: {error}", run.id);
                 return None;
-            },
+            }
         };
         let recorder = Arc::new(Self { writer, started: Instant::now() });
         let mut live = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -81,7 +81,7 @@ impl Recorder {
             FlowEvent::Node { node, state, detail, .. } => {
                 let (mark, why) = mark(state);
                 Ev::Node { node: node.to_string(), mark, detail: detail.clone().or(why) }
-            },
+            }
             FlowEvent::Copy { node, agent, .. } => Ev::Copy { node: node.to_string(), agent: agent.to_string() },
             FlowEvent::Spend { node, node_usd, .. } => Ev::Spend { node: node.as_ref().map(ToString::to_string), usd: *node_usd },
             FlowEvent::RunFinished { outcome, cost_usd, .. } => Ev::End {

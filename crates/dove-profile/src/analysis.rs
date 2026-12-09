@@ -49,12 +49,7 @@ impl StackWeights {
             total += sample.weight;
             samples += 1;
         }
-        Self {
-            weight,
-            count,
-            total,
-            samples,
-        }
+        Self { weight, count, total, samples }
     }
 
     /// The stacks that have samples, in index order.
@@ -92,15 +87,7 @@ pub struct CallTree {
 
 impl CallTree {
     fn with_root() -> (Vec<Node>, HashMap<(u32, u32), u32>) {
-        let root = Node {
-            func: None,
-            parent: None,
-            depth: 0,
-            total: 0.,
-            self_weight: 0.,
-            samples: 0,
-            children: Vec::new(),
-        };
+        let root = Node { func: None, parent: None, depth: 0, total: 0., self_weight: 0., samples: 0, children: Vec::new() };
         (vec![root], HashMap::new())
     }
 
@@ -228,10 +215,7 @@ impl CallTree {
     pub fn find_path(&self, path: &[u32]) -> Option<u32> {
         let mut node = ROOT;
         for func in path {
-            node = *self.nodes[node as usize]
-                .children
-                .iter()
-                .find(|child| self.nodes[**child as usize].func == Some(*func))?;
+            node = *self.nodes[node as usize].children.iter().find(|child| self.nodes[**child as usize].func == Some(*func))?;
         }
         Some(node)
     }
@@ -280,12 +264,7 @@ pub struct Bar {
 pub fn flame_bars(tree: &CallTree, focus: u32, min_width: f64) -> Vec<Bar> {
     let mut bars = Vec::new();
     for node in tree.path(focus) {
-        bars.push(Bar {
-            node,
-            depth: tree.nodes[node as usize].depth,
-            x: 0.,
-            width: 1.,
-        });
+        bars.push(Bar { node, depth: tree.nodes[node as usize].depth, x: 0., width: 1. });
     }
     let focus_total = tree.nodes[focus as usize].total;
     if focus_total <= 0. {
@@ -301,12 +280,7 @@ pub fn flame_bars(tree: &CallTree, focus: u32, min_width: f64) -> Vec<Bar> {
                 // Heaviest first: the rest are narrower still.
                 break;
             }
-            bars.push(Bar {
-                node: child,
-                depth: node.depth,
-                x: cursor,
-                width,
-            });
+            bars.push(Bar { node: child, depth: node.depth, x: cursor, width });
             pending.push((child, cursor));
             cursor += width;
         }
@@ -327,14 +301,8 @@ pub struct FuncStat {
 
 /// Every function with samples, heaviest self time first.
 pub fn func_stats(profile: &Profile, weights: &StackWeights) -> Vec<FuncStat> {
-    let mut stats: Vec<FuncStat> = (0..profile.funcs.len() as u32)
-        .map(|func| FuncStat {
-            func,
-            self_weight: 0.,
-            total: 0.,
-            samples: 0,
-        })
-        .collect();
+    let mut stats: Vec<FuncStat> =
+        (0..profile.funcs.len() as u32).map(|func| FuncStat { func, self_weight: 0., total: 0., samples: 0 }).collect();
     let mut seen = vec![usize::MAX; profile.funcs.len()];
     for (at, weight) in weights.weighted() {
         let count = weights.count[at];
@@ -387,11 +355,7 @@ pub fn func_lines(profile: &Profile, weights: &StackWeights, func: u32) -> (Vec<
                 }
                 if frame.line > 0 && !seen.contains(&frame.line) {
                     seen.push(frame.line);
-                    let stat = lines.entry(frame.line).or_insert(LineStat {
-                        line: frame.line,
-                        total: 0.,
-                        self_weight: 0.,
-                    });
+                    let stat = lines.entry(frame.line).or_insert(LineStat { line: frame.line, total: 0., self_weight: 0. });
                     stat.total += weight;
                     if leaf {
                         stat.self_weight += weight;
@@ -448,11 +412,7 @@ pub fn shares_by_name(profile: &Profile, weights: &StackWeights) -> HashMap<Stri
 /// The functions whose name contains `query` (case-insensitive).
 pub fn search(profile: &Profile, query: &str) -> Vec<bool> {
     let query = query.trim().to_lowercase();
-    profile
-        .funcs
-        .iter()
-        .map(|func| !query.is_empty() && func.name.to_lowercase().contains(&query))
-        .collect()
+    profile.funcs.iter().map(|func| !query.is_empty() && func.name.to_lowercase().contains(&query)).collect()
 }
 
 /// The weight of samples with a matching function anywhere in their stack.
@@ -507,11 +467,7 @@ pub fn format_time_compact(ns: f64) -> String {
 /// A share as a percentage: "9.8%", "0.04%" (small shares keep a digit).
 pub fn format_percent(fraction: f64) -> String {
     let percent = fraction * 100.;
-    if percent > 0. && percent < 0.1 {
-        format!("{percent:.2}%")
-    } else {
-        format!("{percent:.1}%")
-    }
+    if percent > 0. && percent < 0.1 { format!("{percent:.2}%") } else { format!("{percent:.1}%") }
 }
 
 #[cfg(test)]
@@ -580,10 +536,7 @@ mod tests {
         let profile = sample_profile();
         let weights = StackWeights::new(&profile, &Filter::default());
         let tree = CallTree::bottom_up(&profile, &weights);
-        assert_eq!(
-            names(&profile, &tree, ROOT),
-            [("c".into(), 4.), ("main".into(), 2.), ("a".into(), 2.)]
-        );
+        assert_eq!(names(&profile, &tree, ROOT), [("c".into(), 4.), ("main".into(), 2.), ("a".into(), 2.)]);
         let c = tree.nodes[ROOT as usize].children[0];
         assert_eq!(names(&profile, &tree, c), [("a".into(), 3.), ("b".into(), 1.)]);
     }
@@ -598,8 +551,7 @@ mod tests {
             *bars
                 .iter()
                 .find(|bar| {
-                    bar.depth == depth
-                        && tree.nodes[bar.node as usize].func.map(|f| profile.funcs[f as usize].name.as_str()) == Some(name)
+                    bar.depth == depth && tree.nodes[bar.node as usize].func.map(|f| profile.funcs[f as usize].name.as_str()) == Some(name)
                 })
                 .unwrap()
         };
@@ -608,10 +560,7 @@ mod tests {
         assert_eq!((bar("b", 2).x, bar("b", 2).width), (5. / 8., 1. / 8.));
         assert_eq!((bar("main", 2).x, bar("main", 2).width), (6. / 8., 1. / 8.));
         // c under b starts where b does.
-        let under_b = bars
-            .iter()
-            .find(|bar| bar.depth == 3 && (bar.x - 5. / 8.).abs() < 1e-12)
-            .unwrap();
+        let under_b = bars.iter().find(|bar| bar.depth == 3 && (bar.x - 5. / 8.).abs() < 1e-12).unwrap();
         assert_eq!(under_b.width, 1. / 8.);
         // Narrow bars drop out.
         assert!(flame_bars(&tree, ROOT, 0.2).iter().all(|bar| bar.width >= 0.2));
@@ -647,19 +596,13 @@ mod tests {
         let (lines, total) = func_lines(&profile, &weights, main);
         assert_eq!(total, 8e6);
         // Line 2: a→c, main itself, a; line 3: b→c and the recursion's leaf.
-        assert_eq!(lines.iter().map(|l| (l.line, l.total / 1e6, l.self_weight / 1e6)).collect::<Vec<_>>(), [
-            (2, 7., 1.),
-            (3, 2., 1.)
-        ]);
+        assert_eq!(lines.iter().map(|l| (l.line, l.total / 1e6, l.self_weight / 1e6)).collect::<Vec<_>>(), [(2, 7., 1.), (3, 2., 1.)]);
     }
 
     #[test]
     fn ranges_and_timeline_follow_sample_times() {
         let profile = sample_profile();
-        let weights = StackWeights::new(&profile, &Filter {
-            range: Some((0., 2.5e6)),
-            thread: None,
-        });
+        let weights = StackWeights::new(&profile, &Filter { range: Some((0., 2.5e6)), thread: None });
         assert_eq!(weights.total, 3e6);
         let line = timeline(&profile, 8, None);
         assert_eq!(line.len(), 8);

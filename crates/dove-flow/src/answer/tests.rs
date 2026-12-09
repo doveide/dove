@@ -10,7 +10,8 @@ fn before() -> Flow {
 }
 
 fn known() -> Known {
-    let model = |selector: &str, name: &str, provider: &str| KnownModel { selector: selector.into(), name: name.into(), provider: provider.into() };
+    let model =
+        |selector: &str, name: &str, provider: &str| KnownModel { selector: selector.into(), name: name.into(), provider: provider.into() };
     Known {
         models: vec![
             model("anthropic/claude-opus-5-5", "Opus 5.5", "Anthropic"),
@@ -118,7 +119,11 @@ fn a_broken_answer_goes_back_with_its_faults_and_the_corrected_one_stands() {
     assert_eq!(asked.len(), 2, "asked again once");
     let again = &asked[1];
     assert_eq!((again.len(), again[0].as_str(), again[1].as_str()), (3, "Build it.", ANSWER));
-    assert!(again[2].contains("Node n4 (‘Controller’) runs on \"deepseek/deepseek-chat\", which isn't one of the user's models"), "{}", again[2]);
+    assert!(
+        again[2].contains("Node n4 (‘Controller’) runs on \"deepseek/deepseek-chat\", which isn't one of the user's models"),
+        "{}",
+        again[2]
+    );
     assert_eq!(answer.faults, []);
     assert_eq!(answer.flow.map(|flow| agent(&flow, "n6").model.clone()).as_deref(), Some("openrouter/deepseek/deepseek-v4-pro"));
 }
@@ -136,7 +141,9 @@ fn an_answer_that_never_reads_says_why_without_ids() {
     assert!(answer.flow.is_none());
     assert_eq!(failure(&answer.faults), "Its flow didn't read: the answer stopped before the flow's end. Nothing changed.");
 
-    let no_role = ANSWER.replace(r#""kind": "agent", "role": "Coder", "#, r#""kind": "agent", "#).replace("deepseek/deepseek-chat", "DeepSeek V4 Pro");
+    let no_role = ANSWER
+        .replace(r#""kind": "agent", "role": "Coder", "#, r#""kind": "agent", "#)
+        .replace("deepseek/deepseek-chat", "DeepSeek V4 Pro");
     let answer = read(&no_role, false, &before(), &known());
     assert!(answer.flow.is_none());
     assert_eq!(failure(&answer.faults), "Its flow didn't read: ‘Coder’ has no role. Nothing changed.");
@@ -145,10 +152,19 @@ fn an_answer_that_never_reads_says_why_without_ids() {
 
 #[test]
 fn a_wire_that_does_not_fit_is_a_fault_the_flow_did_not_have() {
-    let answer = ANSWER.replace("deepseek/deepseek-chat", "DeepSeek V4 Pro").replace(r#""to": {"node": "n5", "port": "start"}"#, r#""to": {"node": "n9", "port": "start"}"#);
+    let answer = ANSWER
+        .replace("deepseek/deepseek-chat", "DeepSeek V4 Pro")
+        .replace(r#""to": {"node": "n5", "port": "start"}"#, r#""to": {"node": "n9", "port": "start"}"#);
     let answer = read(&answer, false, &before(), &known());
     assert!(answer.flow.is_some(), "it reads, and goes back to be fixed");
-    assert!(answer.faults.iter().any(|fault| fault.says == "A wire leads to a node that isn't there. Remove it." && fault.detail.contains("wire w5")), "{:?}", answer.faults);
+    assert!(
+        answer
+            .faults
+            .iter()
+            .any(|fault| fault.says == "A wire leads to a node that isn't there. Remove it." && fault.detail.contains("wire w5")),
+        "{:?}",
+        answer.faults
+    );
 }
 
 #[test]

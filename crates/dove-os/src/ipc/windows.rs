@@ -76,10 +76,10 @@ pub fn connect(path: &Path, wait: Duration) -> io::Result<Stream> {
                     return Err(io::Error::new(io::ErrorKind::TimedOut, format!("{} stayed busy", path.display())));
                 }
                 std::thread::sleep(Duration::from_millis(25));
-            },
+            }
             Ok(pipe) if !super::same_user(server_user(&pipe), current_user()) => {
                 return Err(super::served_by_another_user(path));
-            },
+            }
             opened => return opened,
         }
     }
@@ -117,7 +117,7 @@ impl Listener {
             Err(error) => {
                 log::warn!("pipe {}: {error}", String::from_utf16_lossy(&self.name[..self.name.len() - 1]));
                 None
-            },
+            }
         };
         Ok(instance)
     }
@@ -129,16 +129,7 @@ fn create(name: &[u16], first: bool) -> io::Result<File> {
     let open_mode = PIPE_ACCESS_DUPLEX | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
     // SAFETY: `name` is a NUL-terminated UTF-16 string that outlives the call.
     let handle = unsafe {
-        CreateNamedPipeW(
-            name.as_ptr(),
-            open_mode,
-            PIPE_MODE,
-            PIPE_UNLIMITED_INSTANCES,
-            BUFFER_SIZE,
-            BUFFER_SIZE,
-            0,
-            ptr::null(),
-        )
+        CreateNamedPipeW(name.as_ptr(), open_mode, PIPE_MODE, PIPE_UNLIMITED_INSTANCES, BUFFER_SIZE, BUFFER_SIZE, 0, ptr::null())
     };
     if handle.is_null() || handle as isize == -1 {
         return Err(io::Error::last_os_error());

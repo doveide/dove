@@ -35,9 +35,8 @@ use super::{
 };
 use crate::{
     actions::{
-        self, AgentsPanelLeft, AgentsPanelRight, BottomPanelBelow, BottomPanelRight, OpenDocs, OpenMcpSettings,
-        ResetLayout, ShowAgentsView, ShowProblems, ToggleAgentsPanel, ToggleBottomPanel,
-        ToggleSidebar, ToggleStatusBar,
+        self, AgentsPanelLeft, AgentsPanelRight, BottomPanelBelow, BottomPanelRight, OpenDocs, OpenMcpSettings, ResetLayout,
+        ShowAgentsView, ShowProblems, ToggleAgentsPanel, ToggleBottomPanel, ToggleSidebar, ToggleStatusBar,
     },
     agents::AgentSession,
     app_menu,
@@ -132,7 +131,9 @@ enum Target {
     NameBranch,
     Remote(Remote),
     Indent(Indent),
-    ConvertIndent { to_spaces: bool },
+    ConvertIndent {
+        to_spaces: bool,
+    },
     DetectIndent,
     Language(Option<&'static str>),
     Pick(picker::Pick),
@@ -541,25 +542,18 @@ impl ShellPopups {
                 targets.push(Target::Language(None));
                 targets
             }
-            Some(Popup::ProjectPicker) => {
-                picker::listing(&self.query(cx), window, cx).picks().into_iter().map(Target::Pick).collect()
-            }
+            Some(Popup::ProjectPicker) => picker::listing(&self.query(cx), window, cx).picks().into_iter().map(Target::Pick).collect(),
             // With a request waiting it shows the requests' popover, whose
             // buttons answer them: no row here for the keys to pick.
             Some(Popup::Agents) if tasks::counts(cx).1 > 0 => Vec::new(),
             Some(Popup::Agents) => self.agent_targets(cx),
             Some(Popup::Problems) => {
-                let mut targets: Vec<Target> = self
-                    .problem_rows(cx)
-                    .into_iter()
-                    .map(|row| Target::Problem(row.path, row.line, row.col))
-                    .collect();
+                let mut targets: Vec<Target> =
+                    self.problem_rows(cx).into_iter().map(|row| Target::Problem(row.path, row.line, row.col)).collect();
                 targets.extend([Target::FixAll, Target::OpenProblems]);
                 targets
             }
-            Some(Popup::StatusBranch) => {
-                [Remote::Pull, Remote::Sync, Remote::Push].into_iter().map(Target::Remote).collect()
-            }
+            Some(Popup::StatusBranch) => [Remote::Pull, Remote::Sync, Remote::Push].into_iter().map(Target::Remote).collect(),
             // The bell's and the spend chip's popovers are drawn by their own
             // modules and handle their own clicks.
             Some(Popup::GoToLine | Popup::Notifications | Popup::Spend | Popup::Suggestions | Popup::Servers) | None => Vec::new(),
@@ -569,11 +563,7 @@ impl ShellPopups {
     fn sub_lines(&self, sub: Sub, cx: &App) -> Vec<Line> {
         match sub {
             Sub::Layout => {
-                let layout = self
-                    .workspace
-                    .upgrade()
-                    .map(|workspace| workspace.read(cx).code_layout())
-                    .unwrap_or_default();
+                let layout = self.workspace.upgrade().map(|workspace| workspace.read(cx).code_layout()).unwrap_or_default();
                 let keys = |action: &dyn Action| binding(action, cx);
                 vec![
                     Line::Section("Show".into()),
@@ -610,12 +600,10 @@ impl ShellPopups {
                     Line::Separator,
                     Line::Section("Agents panel sits".into()),
                     Line::Row(
-                        Row::new(Glyph::None, "On the right", Target::action(AgentsPanelRight))
-                            .checked(!layout.agents_left, Check::Accent),
+                        Row::new(Glyph::None, "On the right", Target::action(AgentsPanelRight)).checked(!layout.agents_left, Check::Accent),
                     ),
                     Line::Row(
-                        Row::new(Glyph::None, "On the left", Target::action(AgentsPanelLeft))
-                            .checked(layout.agents_left, Check::Accent),
+                        Row::new(Glyph::None, "On the left", Target::action(AgentsPanelLeft)).checked(layout.agents_left, Check::Accent),
                     ),
                     Line::Separator,
                     Line::Row(Row::new(Glyph::None, "Reset layout", Target::action(ResetLayout)).keys(keys(&ResetLayout))),
@@ -704,12 +692,9 @@ impl ShellPopups {
         let mut lines = vec![
             Line::Section("Indent with".into()),
             Line::Row(
-                Row::new(Glyph::None, "Spaces", Target::Indent(Indent { tabs: false, ..current }))
-                    .checked(!current.tabs, Check::Mark),
+                Row::new(Glyph::None, "Spaces", Target::Indent(Indent { tabs: false, ..current })).checked(!current.tabs, Check::Mark),
             ),
-            Line::Row(
-                Row::new(Glyph::None, "Tabs", Target::Indent(Indent { tabs: true, ..current })).checked(current.tabs, Check::Mark),
-            ),
+            Line::Row(Row::new(Glyph::None, "Tabs", Target::Indent(Indent { tabs: true, ..current })).checked(current.tabs, Check::Mark)),
             Line::Separator,
             Line::Section("Size".into()),
         ];
@@ -762,11 +747,7 @@ impl ShellPopups {
         let mut lines = Vec::new();
         for task in &tasks {
             if let Some(request) = &task.request {
-                let role = task
-                    .agents
-                    .iter()
-                    .find(|agent| agent.activity.as_ref() == "needs you")
-                    .map_or(Role::Ai, |agent| agent.role);
+                let role = task.agents.iter().find(|agent| agent.activity.as_ref() == "needs you").map_or(Role::Ai, |agent| agent.role);
                 let title = request.paused().unwrap_or_else(|| crate::palette::request_label(role, request)).into();
                 let allows = request.waits == tasks::Waits::Permission && tasks::fits_a_line(request);
                 needs.push(NeedRow { session: task.session.clone(), id: request.id.clone(), role, title, allows });
@@ -803,11 +784,7 @@ impl ShellPopups {
             let now = chrono::Local::now();
             Duration::from_secs(u64::from(now.num_seconds_from_midnight()))
         };
-        tasks::tasks(cx)
-            .iter()
-            .filter(|task| task.started.elapsed() <= since_midnight)
-            .filter_map(|task| task.cost)
-            .sum()
+        tasks::tasks(cx).iter().filter(|task| task.started.elapsed() <= since_midnight).filter_map(|task| task.cost).sum()
     }
 
     fn problem_rows(&self, cx: &App) -> Vec<ProblemRow> {
@@ -951,9 +928,7 @@ impl ShellPopups {
                 self.busy = Some(op.progress());
                 cx.notify();
                 let done = format!("{} {}", op.done(), current.name);
-                self.git(done, window, cx, move |root| {
-                    branches::remote(&root, &current.name, current.upstream.is_some(), op, mode)
-                });
+                self.git(done, window, cx, move |root| branches::remote(&root, &current.name, current.upstream.is_some(), op, mode));
             }
             other => {
                 self.close(window, cx);
@@ -1073,13 +1048,22 @@ impl ShellPopups {
         match key {
             "up" if plain => self.select_by(-1, window, cx),
             "down" if plain => self.select_by(1, window, cx),
-            "enter" => self.confirm({ let m = &event.keystroke.modifiers; m.control || m.platform }, window, cx),
+            "enter" => self.confirm(
+                {
+                    let m = &event.keystroke.modifiers;
+                    m.control || m.platform
+                },
+                window,
+                cx,
+            ),
             "escape" => self.back(window, cx),
-            "right" if plain && self.open == Some(Popup::Settings) && self.sub.is_none() => match self.targets(window, cx).get(self.selected).cloned() {
-                Some(Target::Sub(sub)) => self.set_sub(Some(sub), 0, window, cx),
-                Some(Target::PickModel) => self.pick_model(window, cx),
-                _ => {}
-            },
+            "right" if plain && self.open == Some(Popup::Settings) && self.sub.is_none() => {
+                match self.targets(window, cx).get(self.selected).cloned() {
+                    Some(Target::Sub(sub)) => self.set_sub(Some(sub), 0, window, cx),
+                    Some(Target::PickModel) => self.pick_model(window, cx),
+                    _ => {}
+                }
+            }
             "left" if plain && self.sub.is_some() => self.set_sub(None, NONE, window, cx),
             _ => return,
         }
@@ -1330,12 +1314,7 @@ impl ShellPopups {
                 .px(px(9.))
                 .child(kit::section_label(label.clone(), t.text_muted))
                 .into_any_element(),
-            Line::Separator => div()
-                .flex_none()
-                .py(px(4.))
-                .px(px(6.))
-                .child(div().h(px(1.)).bg(t.veil(0x14)))
-                .into_any_element(),
+            Line::Separator => div().flex_none().py(px(4.)).px(px(6.)).child(div().h(px(1.)).bg(t.veil(0x14))).into_any_element(),
             Line::Row(row) => {
                 let this = self.this.clone();
                 let hover = self.this.clone();
@@ -1407,14 +1386,16 @@ impl ShellPopups {
                     })
                     .child(div().flex_1())
                     .when_some(row.trailing.clone(), |this, (text, good)| {
-                        this.child(
-                            div().flex_none().text_size(px(11.5)).text_color(if good { t.green } else { t.text_muted }).child(text),
-                        )
+                        this.child(div().flex_none().text_size(px(11.5)).text_color(if good { t.green } else { t.text_muted }).child(text))
                     })
                     .when(row.check == Check::Mark, |this| this.child(kit::keys("✓", None, t)))
-                    .when(row.check == Check::Icon, |this| this.child(Icon::new(IconName::Check).size(px(14.)).text_color(t.text_secondary)))
+                    .when(row.check == Check::Icon, |this| {
+                        this.child(Icon::new(IconName::Check).size(px(14.)).text_color(t.text_secondary))
+                    })
                     .when(row.check == Check::Accent, |this| this.child(Icon::new(IconName::Check).size(px(14.)).text_color(t.blue)))
-                    .when(row.check == Check::None && row.keys.is_some() && row.glyph_is_none(), |this| this.child(div().flex_none().w(px(14.))))
+                    .when(row.check == Check::None && row.keys.is_some() && row.glyph_is_none(), |this| {
+                        this.child(div().flex_none().w(px(14.)))
+                    })
                     .when_some(row.keys.clone(), |this, keys| this.child(kit::keys(keys, None, t)))
                     .when(row.chevron, |this| this.child(Icon::new(IconName::ChevronRight).size(px(12.)).text_color(t.text_muted)))
                     .into_any_element()
@@ -1589,55 +1570,47 @@ impl ShellPopups {
             let target = Target::Problem(row.path.clone(), row.line, row.col);
             let file_name = file_name(&row.path);
             let on_it = working.iter().find(|(_, activity)| activity.contains(&file_name));
-            list = list.child(
-                div()
-                    .id(("problems-popup-row", ix))
-                    .role(accesskit::Role::ListItem)
-                    .aria_label(format!("{}, {}", row.message, row.place))
-                    .aria_selected(selected == ix)
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.))
-                    .mx(px(-4.))
-                    .px(px(4.))
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .when(selected == ix, |this| this.bg(t.veil(0x17)))
-                    .hover(|this| this.bg(t.veil(0x0d)))
-                    .on_click(move |_, window, cx| {
-                        let _ = open.update(cx, |this, cx| this.run(target.clone(), window, cx));
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.))
-                            .child(if row.error {
-                                Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.red)
-                            } else {
-                                Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.yellow)
-                            })
-                            .child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.text).child(row.message))
-                            .child(div().flex_1())
-                            .child(kit::keys(row.place, None, &t)),
-                    )
-                    .when_some(on_it, |this, (role, activity)| {
-                        this.child(
+            list =
+                list.child(
+                    div()
+                        .id(("problems-popup-row", ix))
+                        .role(accesskit::Role::ListItem)
+                        .aria_label(format!("{}, {}", row.message, row.place))
+                        .aria_selected(selected == ix)
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.))
+                        .mx(px(-4.))
+                        .px(px(4.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .when(selected == ix, |this| this.bg(t.veil(0x17)))
+                        .hover(|this| this.bg(t.veil(0x0d)))
+                        .on_click(move |_, window, cx| {
+                            let _ = open.update(cx, |this, cx| this.run(target.clone(), window, cx));
+                        })
+                        .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.))
-                                .pl(px(21.))
-                                .child(kit::role_icon(*role, 13., &t))
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(t.text_muted)
-                                        .child(format!("{} is {activity}", role.label())),
-                                ),
+                                .gap(px(7.))
+                                .child(if row.error {
+                                    Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.red)
+                                } else {
+                                    Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.yellow)
+                                })
+                                .child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.text).child(row.message))
+                                .child(div().flex_1())
+                                .child(kit::keys(row.place, None, &t)),
                         )
-                    }),
-            );
+                        .when_some(on_it, |this, (role, activity)| {
+                            this.child(
+                                div().flex().items_center().gap(px(6.)).pl(px(21.)).child(kit::role_icon(*role, 13., &t)).child(
+                                    div().text_size(px(11.5)).text_color(t.text_muted).child(format!("{} is {activity}", role.label())),
+                                ),
+                            )
+                        }),
+                );
         }
         let (fix, open) = (self.this.clone(), self.this.clone());
         let footer = footer(&t)
@@ -1671,11 +1644,7 @@ impl ShellPopups {
             .child(link("problems-popup-open", "Open Problems", selected == count + 1, t.blue, move |window, cx| {
                 let _ = open.update(cx, |this, cx| this.run(Target::OpenProblems, window, cx));
             }));
-        popup_card(400., &t)
-            .child(header(title, meta, &t))
-            .when(total > 0, |this| this.child(list))
-            .child(footer)
-            .into_any_element()
+        popup_card(400., &t).child(header(title, meta, &t)).when(total > 0, |this| this.child(list)).child(footer).into_any_element()
     }
 
     fn render_status_branch(&self, cx: &App) -> AnyElement {
@@ -1743,12 +1712,7 @@ impl ShellPopups {
                                     .child(current.name.clone()),
                             ),
                     )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(t.text_muted)
-                            .child(self.busy.map_or(summary, str::to_string)),
-                    ),
+                    .child(div().text_size(px(12.)).text_color(t.text_muted).child(self.busy.map_or(summary, str::to_string))),
             )
             .child(
                 div()
@@ -1768,10 +1732,7 @@ impl ShellPopups {
 
     fn render_go_to_line(&self, cx: &App) -> AnyElement {
         let t = tokens(cx);
-        let lines = self
-            .active_file(cx)
-            .map(|file| file.read(cx).editor().read(cx).text().lines_len())
-            .unwrap_or(0);
+        let lines = self.active_file(cx).map(|file| file.read(cx).editor().read(cx).text().lines_len()).unwrap_or(0);
         div()
             .flex()
             .flex_col()
@@ -1797,13 +1758,7 @@ impl ShellPopups {
                     .child(div().flex_none().text_size(px(12.)).text_color(t.text_muted).child("Go to line"))
                     .child(self.field(12.5, cx)),
             )
-            .child(
-                div()
-                    .px(px(1.))
-                    .text_size(px(11.5))
-                    .text_color(t.text_muted)
-                    .child(format!("Lines 1–{lines} · type 61:8 for a column")),
-            )
+            .child(div().px(px(1.)).text_size(px(11.5)).text_color(t.text_muted).child(format!("Lines 1–{lines} · type 61:8 for a column")))
             .into_any_element()
     }
 
@@ -2057,17 +2012,25 @@ impl Render for ShellPopups {
         let (width, body): (f32, AnyElement) = match popup {
             Popup::ProjectPicker => (f32::from(picker::WIDTH), self.render_picker(window, cx)),
             Popup::Branches if self.naming => (320., self.render_naming(cx)),
-            Popup::Branches => (320., self.menu("branch-menu", &self.branch_lines(cx), 320., Some(self.selected), false, &t).into_any_element()),
+            Popup::Branches => {
+                (320., self.menu("branch-menu", &self.branch_lines(cx), 320., Some(self.selected), false, &t).into_any_element())
+            }
             Popup::Settings => (gear::WIDTH, self.render_gear(cx)),
-            Popup::Indent => (240., self.menu("indent-menu", &self.indent_lines(cx), 240., Some(self.selected), false, &t).into_any_element()),
+            Popup::Indent => {
+                (240., self.menu("indent-menu", &self.indent_lines(cx), 240., Some(self.selected), false, &t).into_any_element())
+            }
             Popup::StatusBranch => (320., self.render_status_branch(cx)),
             Popup::Problems => (400., self.render_problems(cx)),
             // Requests waiting gather here, to answer from anywhere (sheet
             // 149755 "Several requests waiting"): a row for each the status
             // bar counts.
             Popup::Agents => {
-                if tasks::counts(cx).1 == 0 { (340., self.render_agents(cx)) } else { (380., crate::approvals::render_needs(cx)) }
-            },
+                if tasks::counts(cx).1 == 0 {
+                    (340., self.render_agents(cx))
+                } else {
+                    (380., crate::approvals::render_needs(cx))
+                }
+            }
             Popup::GoToLine => (300., self.render_go_to_line(cx)),
             Popup::Language => (280., self.render_language(cx)),
             Popup::Notifications => (crate::notify::centre::WIDTH, crate::notify::centre::render(self.this.clone(), window, cx)),

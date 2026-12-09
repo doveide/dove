@@ -9,8 +9,8 @@ pub mod popups;
 pub mod status_bar;
 pub mod suggestions;
 pub mod task_start;
-pub mod top_bar;
 pub mod text_size;
+pub mod top_bar;
 pub mod updates;
 
 pub use popups::{Popup, ShellPopups};

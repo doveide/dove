@@ -42,8 +42,7 @@ use core_graphics::{
     geometry::{CGPoint, CGRect, CGSize},
     window::{
         copy_window_info, kCGNullWindowID, kCGWindowImageBoundsIgnoreFraming, kCGWindowImageNominalResolution,
-        kCGWindowListExcludeDesktopElements, kCGWindowListOptionAll, kCGWindowListOptionIncludingWindow,
-        kCGWindowListOptionOnScreenOnly,
+        kCGWindowListExcludeDesktopElements, kCGWindowListOptionAll, kCGWindowListOptionIncludingWindow, kCGWindowListOptionOnScreenOnly,
     },
 };
 use objc2::{
@@ -55,8 +54,7 @@ use objc2_app_kit::{NSApplicationActivationOptions, NSImage, NSPasteboard, NSPas
 use objc2_foundation::{NSRect, NSString};
 
 use super::{
-    Controls, Image, Key, Monitor, MouseButton, Node, Patience, Rect, TopWindow, VK_CONTROL, VK_MENU, VK_META, VK_SHIFT, Window,
-    WindowId,
+    Controls, Image, Key, Monitor, MouseButton, Node, Patience, Rect, TopWindow, VK_CONTROL, VK_MENU, VK_META, VK_SHIFT, Window, WindowId,
 };
 use crate::{Error, Result};
 
@@ -178,12 +176,7 @@ struct Info {
 }
 
 fn rect_of(r: CGRect) -> Rect {
-    Rect {
-        x: r.origin.x.round() as i32,
-        y: r.origin.y.round() as i32,
-        w: r.size.width.round() as i32,
-        h: r.size.height.round() as i32,
-    }
+    Rect { x: r.origin.x.round() as i32, y: r.origin.y.round() as i32, w: r.size.width.round() as i32, h: r.size.height.round() as i32 }
 }
 
 fn cg_rect(r: Rect) -> CGRect {
@@ -268,7 +261,8 @@ pub(super) fn windows() -> Result<Vec<Window>> {
                 pid: info.pid as u32,
                 bounds: info.bounds,
                 visible: info.onscreen && info.alpha > 0.0,
-                minimized: !info.onscreen && app_window(&mut apps, info.pid, info.id).is_some_and(|ax| ax.bool("AXMinimized") == Some(true)),
+                minimized: !info.onscreen
+                    && app_window(&mut apps, info.pid, info.id).is_some_and(|ax| ax.bool("AXMinimized") == Some(true)),
                 foreground,
             }
         })
@@ -286,7 +280,7 @@ fn app_window(apps: &mut Vec<(i32, Vec<(u32, Ax)>)>, pid: i32, id: u32) -> Optio
         None => {
             apps.push((pid, ax_windows(pid)));
             apps.len() - 1
-        },
+        }
     };
     apps[ix].1.iter().find(|(of, _)| *of == id).map(|(_, ax)| ax.clone())
 }
@@ -940,8 +934,7 @@ fn button_event(button: MouseButton, down: bool, nth: u32) -> Result<()> {
         (MouseButton::Middle, true) => CGEventType::OtherMouseDown,
         (MouseButton::Middle, false) => CGEventType::OtherMouseUp,
     };
-    let event = CGEvent::new_mouse_event(source()?, kind, pointer()?, cg_button(button))
-        .map_err(|()| os("Can't create input events."))?;
+    let event = CGEvent::new_mouse_event(source()?, kind, pointer()?, cg_button(button)).map_err(|()| os("Can't create input events."))?;
     event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, i64::from(nth.max(1)));
     event.post(CGEventTapLocation::HID);
     Ok(())
@@ -1001,13 +994,12 @@ pub(super) fn type_text(text: &str) -> Result<()> {
 /// The Mac key code (`kVK_…`) of a virtual-key code.
 fn mac_key(vk: u16) -> Option<u16> {
     const LETTERS: [u16; 26] = [
-        0x00, 0x0B, 0x08, 0x02, 0x0E, 0x03, 0x05, 0x04, 0x22, 0x26, 0x28, 0x25, 0x2E, 0x2D, 0x1F, 0x23, 0x0C, 0x0F, 0x01, 0x11,
-        0x20, 0x09, 0x0D, 0x07, 0x10, 0x06,
+        0x00, 0x0B, 0x08, 0x02, 0x0E, 0x03, 0x05, 0x04, 0x22, 0x26, 0x28, 0x25, 0x2E, 0x2D, 0x1F, 0x23, 0x0C, 0x0F, 0x01, 0x11, 0x20, 0x09,
+        0x0D, 0x07, 0x10, 0x06,
     ];
     const DIGITS: [u16; 10] = [0x1D, 0x12, 0x13, 0x14, 0x15, 0x17, 0x16, 0x1A, 0x1C, 0x19];
-    const F_KEYS: [u16; 20] = [
-        0x7A, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6D, 0x67, 0x6F, 0x69, 0x6B, 0x71, 0x6A, 0x40, 0x4F, 0x50, 0x5A,
-    ];
+    const F_KEYS: [u16; 20] =
+        [0x7A, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6D, 0x67, 0x6F, 0x69, 0x6B, 0x71, 0x6A, 0x40, 0x4F, 0x50, 0x5A];
     Some(match vk {
         0x41..=0x5A => LETTERS[usize::from(vk - 0x41)],
         0x30..=0x39 => DIGITS[usize::from(vk - 0x30)],
@@ -1120,7 +1112,7 @@ fn chord_key(layout: &[LayoutKey], key: Key) -> Result<(u16, bool, Option<String
         Key::Vk(vk @ (0x30..=0x39 | 0x41..=0x5A)) => {
             let typed = find(char::from(vk as u8).to_ascii_lowercase()).filter(|key| !key.shift).map(|key| key.code);
             Ok((typed.or_else(|| mac_key(vk)).unwrap_or_default(), false, None))
-        },
+        }
         Key::Vk(vk) => Ok((mac_key(vk).ok_or_else(|| os(format!("Key 0x{vk:02X} has no key on a Mac keyboard.")))?, false, None)),
         Key::Char(c) => match find(c) {
             Some(key) => Ok((key.code, key.shift, Some(c.to_string()))),
@@ -1247,7 +1239,7 @@ pub(super) fn top_windows(pids: &[u32]) -> Vec<TopWindow> {
                     None => {
                         apps.push((info.pid, Ax::application(info.pid).children("AXWindows")));
                         apps.len() - 1
-                    },
+                    }
                 };
                 if let Some(ax) = apps[ix].1.iter().find(|ax| ax.window_id() == Some(info.id)) {
                     let (role, subrole) = ax.raw_role();
@@ -1256,7 +1248,8 @@ pub(super) fn top_windows(pids: &[u32]) -> Vec<TopWindow> {
                         top.title = ax.string("AXTitle").unwrap_or_default();
                     }
                     top.class = subrole.clone().unwrap_or(role.clone());
-                    top.caption = role == "AXSheet" || matches!(subrole.as_deref(), Some("AXStandardWindow" | "AXDialog" | "AXSystemDialog" | "AXFloatingWindow"));
+                    top.caption = role == "AXSheet"
+                        || matches!(subrole.as_deref(), Some("AXStandardWindow" | "AXDialog" | "AXSystemDialog" | "AXFloatingWindow"));
                     top.sizes = button("AXMinimizeButton") || button("AXZoomButton");
                     top.tool = subrole.as_deref() == Some("AXFloatingWindow");
                     top.owned = role == "AXSheet" || ax.element("AXParent").is_some_and(|parent| parent.raw_role().0 == "AXWindow");

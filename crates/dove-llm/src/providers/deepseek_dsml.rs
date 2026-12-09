@@ -15,10 +15,7 @@
 //! repairs them against the tool's schema (dove-agent
 //! `agent_loop/arguments.rs`) or reports where they break.
 
-use std::{
-    collections::HashMap,
-    sync::LazyLock,
-};
+use std::{collections::HashMap, sync::LazyLock};
 
 use regex::Regex;
 use serde_json::{Map, Value as Json};
@@ -103,8 +100,7 @@ static TEMPLATE_TOKEN_SPELLING: LazyLock<Regex> =
 static TEMPLATE_TOKEN_SPELLING_AT_START: LazyLock<Regex> =
     LazyLock::new(|| Regex::new("^<(｜?)([A-Za-z]+(?:[▁_][A-Za-z]+)*)(｜?)>").expect("spelling pattern"));
 /// A trailing fragment that may still grow into a template token.
-static TEMPLATE_TOKEN_PARTIAL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new("^<｜?([A-Za-z▁_]*)(｜?)$").expect("partial pattern"));
+static TEMPLATE_TOKEN_PARTIAL: LazyLock<Regex> = LazyLock::new(|| Regex::new("^<｜?([A-Za-z▁_]*)(｜?)$").expect("partial pattern"));
 static CANONICAL_TOKEN_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new("^<｜([A-Za-z]+(?:▁[A-Za-z]+)*)｜>$").expect("canonical pattern"));
 
@@ -152,21 +148,17 @@ const ARGS_TERMINATOR_TOKENS: [&str; 3] = [TOOL_CALL_END, TOOL_CALLS_END, TOOL_C
 /// DeepSeek template tokens that structure a tool call.
 const TOOL_CALL_TOKENS: [&str; 5] = [TOOL_CALLS_BEGIN, TOOL_CALLS_END, TOOL_CALL_BEGIN, TOOL_CALL_END, TOOL_SEPARATOR];
 
-const DSML_SECTION_TOKENS: [&str; 4] =
-    [DSML_TOOL_CALLS_CLOSE_FULLWIDTH, DSML_TOOL_CALLS_CLOSE_ASCII, "<｜DSML｜invoke", "<|DSML|invoke"];
-const DSML_INVOKE_TOKENS: [&str; 4] =
-    [DSML_INVOKE_CLOSE_FULLWIDTH, DSML_INVOKE_CLOSE_ASCII, "<｜DSML｜parameter", "<|DSML|parameter"];
+const DSML_SECTION_TOKENS: [&str; 4] = [DSML_TOOL_CALLS_CLOSE_FULLWIDTH, DSML_TOOL_CALLS_CLOSE_ASCII, "<｜DSML｜invoke", "<|DSML|invoke"];
+const DSML_INVOKE_TOKENS: [&str; 4] = [DSML_INVOKE_CLOSE_FULLWIDTH, DSML_INVOKE_CLOSE_ASCII, "<｜DSML｜parameter", "<|DSML|parameter"];
 const DSML_PARAMETER_CLOSE_TOKENS: [&str; 2] = [DSML_PARAMETER_CLOSE_FULLWIDTH, DSML_PARAMETER_CLOSE_ASCII];
 
 /// A DSML invoke/parameter opener in visible text: a call whose `tool_calls`
 /// wrapper is missing.
-static BARE_DSML_OPEN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"<[｜|]DSML[｜|](?:invoke|parameter)\b").expect("bare open pattern"));
+static BARE_DSML_OPEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[｜|]DSML[｜|](?:invoke|parameter)\b").expect("bare open pattern"));
 const VISIBLE_TAIL_LIMIT: usize = 48;
 
 static DSML_NAME_ATTR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\sname="([^"]*)""#).expect("name pattern"));
-static DSML_STRING_ATTR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"\sstring="(true|false)""#).expect("string pattern"));
+static DSML_STRING_ATTR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\sstring="(true|false)""#).expect("string pattern"));
 
 fn template_token_key(name: &str) -> String {
     name.replace('▁', "_")
@@ -674,7 +666,8 @@ impl Scanner {
                 return true;
             }
             if !last {
-                if (self.buffer.starts_with("<｜DSML｜invoke") || self.buffer.starts_with("<|DSML|invoke")) && !self.buffer.contains('>') {
+                if (self.buffer.starts_with("<｜DSML｜invoke") || self.buffer.starts_with("<|DSML|invoke")) && !self.buffer.contains('>')
+                {
                     break;
                 }
                 if partial_suffix_overlap_any(&self.buffer, &DSML_SECTION_TOKENS) == self.buffer.len() {
@@ -713,7 +706,8 @@ impl Scanner {
                 return true;
             }
             if !last {
-                if (self.buffer.starts_with("<｜DSML｜parameter") || self.buffer.starts_with("<|DSML|parameter")) && !self.buffer.contains('>')
+                if (self.buffer.starts_with("<｜DSML｜parameter") || self.buffer.starts_with("<|DSML|parameter"))
+                    && !self.buffer.contains('>')
                 {
                     return false;
                 }
@@ -1169,10 +1163,8 @@ fn quoted_code_spans(text: &str) -> Vec<(usize, usize)> {
 /// closer arrived, the dangling value runs to the next blank line.
 fn strip_unquoted(text: &str) -> String {
     // (start, end, closing)
-    let mut tags: Vec<(usize, usize, bool)> = DSML_TAG_PATTERN
-        .find_iter(text)
-        .map(|found| (found.start(), found.end(), CLOSING_TAG.is_match(found.as_str())))
-        .collect();
+    let mut tags: Vec<(usize, usize, bool)> =
+        DSML_TAG_PATTERN.find_iter(text).map(|found| (found.start(), found.end(), CLOSING_TAG.is_match(found.as_str()))).collect();
     let mut from = 0;
     while let Some(found) = find_template_token(text, &TOOL_CALL_TOKENS, from) {
         let end = found.index + found.raw.len();
@@ -1301,7 +1293,10 @@ mod tests {
         }
         let mut healing = DsmlHealing::default();
         let events = healing.feed(&format!("Before\n{REPORTED_DSML_LEAK}\nAfter"), false);
-        assert!(matches!(&events[..], [Healed::Text(a), Healed::ToolCall { .. }, Healed::Text(b)] if a == "Before\n" && b == "\nAfter"), "{events:?}");
+        assert!(
+            matches!(&events[..], [Healed::Text(a), Healed::ToolCall { .. }, Healed::Text(b)] if a == "Before\n" && b == "\nAfter"),
+            "{events:?}"
+        );
         // A chunk with structured calls keeps those as the only calls.
         let mut healing = DsmlHealing::default();
         assert!(healing.feed(REPORTED_DSML_LEAK, true).is_empty());
@@ -1361,8 +1356,12 @@ mod tests {
     fn respelled_template_calls_heal_char_by_char() {
         let leaks = [
             format!("\n\n<｜tool_calls_begin｜><｜tool_call_begin｜>bash<｜tool_sep｜>{RESPELLED_TEMPLATE_ARGS}\n\n<｜tool_calls_end｜>"),
-            format!("\n\n<｜tool_calls_begin｜><tool_call_begin｜>bash<｜tool_sep｜>{RESPELLED_TEMPLATE_ARGS}<｜tool_calls_end｜><｜tool_calls_end｜>"),
-            format!("\n\n<｜tool▁calls_begin｜><｜tool_call_begin｜>bash<｜tool_sep｜>{RESPELLED_TEMPLATE_ARGS}<｜tool_calls_end｜><｜tool_calls_end｜>"),
+            format!(
+                "\n\n<｜tool_calls_begin｜><tool_call_begin｜>bash<｜tool_sep｜>{RESPELLED_TEMPLATE_ARGS}<｜tool_calls_end｜><｜tool_calls_end｜>"
+            ),
+            format!(
+                "\n\n<｜tool▁calls_begin｜><｜tool_call_begin｜>bash<｜tool_sep｜>{RESPELLED_TEMPLATE_ARGS}<｜tool_calls_end｜><｜tool_calls_end｜>"
+            ),
         ];
         let expected: Json = serde_json::from_str(RESPELLED_TEMPLATE_ARGS).unwrap();
         for leak in &leaks {
@@ -1384,7 +1383,11 @@ mod tests {
     #[test]
     fn tokens_inside_json_strings_and_quoted_code_are_text() {
         let cases = [
-            ("bash", json!({ "command": "grep -c \"<｜tool▁calls▁end｜>\\|<｜tool_call_begin｜>\\|<tool_call_end｜>\" agent.log" }), "<｜tool_calls_end｜>"),
+            (
+                "bash",
+                json!({ "command": "grep -c \"<｜tool▁calls▁end｜>\\|<｜tool_call_begin｜>\\|<tool_call_end｜>\" agent.log" }),
+                "<｜tool_calls_end｜>",
+            ),
             ("write", json!({ "content": "x <｜tool▁calls▁end｜> <｜tool▁call▁begin｜> <tool_call_end｜> y" }), "<｜tool▁call▁end｜>"),
         ];
         for (name, args, close) in cases {
@@ -1405,7 +1408,8 @@ mod tests {
             assert_eq!(visible, quoted, "step {step}");
             assert_eq!(calls.len(), 1);
         }
-        let call = format!("<｜tool_calls_begin｜><｜tool_call_begin｜>bash<｜tool_sep｜>{RESPELLED_TEMPLATE_ARGS}\n\n<｜tool_calls_end｜>");
+        let call =
+            format!("<｜tool_calls_begin｜><｜tool_call_begin｜>bash<｜tool_sep｜>{RESPELLED_TEMPLATE_ARGS}\n\n<｜tool_calls_end｜>");
         let after = " Then `<｜tool_calls_begin｜>` stays.";
         for prose in ["Run the `grep first. ", "Run the `grep first.\n", "A ``x` run. ", "Run `"] {
             let input = format!("{prose}{call}{after}");
@@ -1429,7 +1433,10 @@ mod tests {
 
         let mut message = AssistantMessage {
             content: vec![
-                Content::Thinking { thinking: "I should inspect the requested file.</｜｜DSML｜｜parameter>".into(), thinking_signature: Some("reasoning".into()) },
+                Content::Thinking {
+                    thinking: "I should inspect the requested file.</｜｜DSML｜｜parameter>".into(),
+                    thinking_signature: Some("reasoning".into()),
+                },
                 Content::Text { text: "<｜DSML｜tool_calls>\n<｜DSML｜parameter name=\"x\">".into(), text_signature: None },
                 Content::ToolCall { id: "c".into(), name: "read".into(), arguments: json!({}), thought_signature: None },
             ],

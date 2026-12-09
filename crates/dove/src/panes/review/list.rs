@@ -102,7 +102,9 @@ impl ReviewThreads {
         // Keep the row in view.
         let files = self.review.files(self.filter);
         let (entries, _) = entries(&files);
-        if let Some(entry) = entries.iter().find(|entry| entry.thread.map(|thread| files[entry.file].threads[thread].thread) == self.current) {
+        if let Some(entry) =
+            entries.iter().find(|entry| entry.thread.map(|thread| files[entry.file].threads[thread].thread) == self.current)
+        {
             let scrolled = -f32::from(self.list_scroll.offset().y);
             let viewport = f32::from(self.list_scroll.bounds().size.height);
             let to = if entry.top < scrolled {
@@ -203,14 +205,37 @@ impl ReviewThreads {
                         .hover(|style| style.bg(t.text.opacity(0.04)))
                         .child(Icon::new(IconName::ChevronDown).size(px(12.)).text_color(t.text_muted).flex_none())
                         .child(file_icon(path, t.text_muted, &t).size(px(14.)).flex_none())
-                        .child(div().flex_none().font_weight(FontWeight::MEDIUM).text_size(px(12.5)).text_color(if file.removed { t.text_muted } else { t.text }).when(file.removed, |this| this.line_through()).child(name))
-                        .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(if file.removed { "removed".to_string() } else { directory }))
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(12.5))
+                                .text_color(if file.removed { t.text_muted } else { t.text })
+                                .when(file.removed, |this| this.line_through())
+                                .child(name),
+                        )
+                        .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(if file.removed {
+                            "removed".to_string()
+                        } else {
+                            directory
+                        }))
                         .child(div().flex_1())
-                        .child(div().flex_none().px(px(6.)).rounded(px(5.)).bg(t.text.opacity(0.06)).text_size(px(11.)).text_color(t.text_muted).child(file.threads.len().to_string()))
-                        .when_some(first, |this, first| this.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.list_focus.focus(window, cx);
-                            this.jump(first, cx);
-                        })))
+                        .child(
+                            div()
+                                .flex_none()
+                                .px(px(6.))
+                                .rounded(px(5.))
+                                .bg(t.text.opacity(0.06))
+                                .text_size(px(11.))
+                                .text_color(t.text_muted)
+                                .child(file.threads.len().to_string()),
+                        )
+                        .when_some(first, |this, first| {
+                            this.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.list_focus.focus(window, cx);
+                                this.jump(first, cx);
+                            }))
+                        })
                         .into_any_element(),
                 );
                 continue;
@@ -242,14 +267,29 @@ impl ReviewThreads {
                             .flex_1()
                             .min_w_0()
                             .gap(px(1.))
-                            .child(div().truncate().text_size(px(12.5)).text_color(if summary.state.is_closed() { t.text_secondary } else { t.text }).child(text))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .text_color(if summary.state.is_closed() { t.text_secondary } else { t.text })
+                                    .child(text),
+                            )
                             .child(
                                 h_flex()
                                     .gap(px(6.))
                                     .text_size(px(11.5))
-                                    .child(div().flex_none().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child(line_label(&summary.range)))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .font_family(t.mono_font.clone())
+                                            .text_size(px(11.))
+                                            .text_color(t.text_muted)
+                                            .child(line_label(&summary.range)),
+                                    )
                                     .child(div().flex_none().text_color(state_color).child(state))
-                                    .child(div().min_w_0().truncate().text_color(t.text_muted).child(format!("\u{b7} {}", outcome(summary)))),
+                                    .child(
+                                        div().min_w_0().truncate().text_color(t.text_muted).child(format!("\u{b7} {}", outcome(summary))),
+                                    ),
                             ),
                     )
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {

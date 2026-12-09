@@ -41,11 +41,7 @@ impl std::error::Error for SseError {}
 
 impl LegacySse {
     /// Open the event stream at `url` and wait for its endpoint.
-    pub async fn open(
-        url: &str,
-        headers: HashMap<http::HeaderName, http::HeaderValue>,
-        token: Option<&str>,
-    ) -> Result<Self, Failure> {
+    pub async fn open(url: &str, headers: HashMap<http::HeaderName, http::HeaderValue>, token: Option<&str>) -> Result<Self, Failure> {
         let mut header_map = reqwest::header::HeaderMap::new();
         for (name, value) in headers {
             header_map.insert(name, value);
@@ -55,9 +51,8 @@ impl LegacySse {
         {
             header_map.insert(http::header::AUTHORIZATION, value);
         }
-        let client = reqwest::Client::builder()
-            .build()
-            .map_err(|error| Failure::Other(format!("no HTTP client: {error} (while connecting)")))?;
+        let client =
+            reqwest::Client::builder().build().map_err(|error| Failure::Other(format!("no HTTP client: {error} (while connecting)")))?;
         let mut response = client
             .get(url)
             .headers(header_map.clone())
@@ -107,7 +102,7 @@ impl LegacySse {
                             if sender.send(message).await.is_err() {
                                 return;
                             }
-                        },
+                        }
                         Err(error) => log::debug!("MCP event stream: unreadable message ({error})"),
                     }
                 }
@@ -117,7 +112,7 @@ impl LegacySse {
                             log::debug!("MCP event stream: {error}");
                             return;
                         }
-                    },
+                    }
                     _ => return,
                 }
             }
@@ -211,7 +206,7 @@ impl EventReader {
         match field {
             "event" => self.event = value.to_owned(),
             "data" => self.data.push(value.to_owned()),
-            _ => {},
+            _ => {}
         }
     }
 

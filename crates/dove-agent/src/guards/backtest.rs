@@ -186,7 +186,7 @@ fn diffs_of(name: &str, args: &Json, files: &mut HashMap<String, String>) -> Vec
                     diffs.push(Diff { path: PathBuf::from(path), old_text: old, new_text: content.to_owned() });
                 }
             }
-        },
+        }
         "edit" => {
             let replaced: HashMap<String, String> = crate::tools::edit::replaced_text(args).into_iter().collect();
             for (path, new) in crate::tools::edit::introduced_text(args) {
@@ -194,14 +194,14 @@ fn diffs_of(name: &str, args: &Json, files: &mut HashMap<String, String>) -> Vec
                 let old = replaced.get(&path).cloned().or(before).or_else(|| Some(String::new()));
                 diffs.push(Diff { path: PathBuf::from(path), old_text: old, new_text: new });
             }
-        },
+        }
         "delete" | "move" => {
             if let Some(path) = paths.first() {
                 let old = files.remove(path).or_else(|| Some(String::new()));
                 diffs.push(Diff { path: PathBuf::from(path), old_text: old, new_text: String::new() });
             }
-        },
-        _ => {},
+        }
+        _ => {}
     }
     diffs
 }
@@ -216,7 +216,7 @@ fn raw_of(turn: usize, step: usize, firing: &GuardFiring, seen: &[Seen]) -> Raw 
         GuardTrigger::Behaviour { detector, detail, .. } => {
             let key = seen.iter().find(|(seen, _, shown)| seen == detector && shown == detail).map(|(_, key, _)| key.clone());
             (detail.clone(), key.map(|key| (*detector, key)))
-        },
+        }
         GuardTrigger::Judge { verdict, .. } => (verdict.clone(), None),
     };
     Raw { turn, step, response: Some(firing.response), summary: firing.summary.clone(), excerpt, sighting }
@@ -249,7 +249,7 @@ fn replay_one(compiled: &Arc<Compiled>, transcript: &Transcript) -> Vec<Backtest
                         Block::Call(call) => {
                             scan.tool_start(bi, &call.name);
                             scan.tool_delta(bi, &call.args.to_string())
-                        },
+                        }
                     };
                     if let Some(hit) = hit {
                         guards.on_hit(&scan, hit);
@@ -277,22 +277,25 @@ fn replay_one(compiled: &Arc<Compiled>, transcript: &Transcript) -> Vec<Backtest
                     step: si,
                     response: None,
                     summary: format!("its judge would check `{}`", ask.tool),
-                    excerpt: describe(&ask.tool, &calls.iter().find(|(id, ..)| *id == ask.call).map(|(_, _, args)| args.clone()).unwrap_or_default()),
+                    excerpt: describe(
+                        &ask.tool,
+                        &calls.iter().find(|(id, ..)| *id == ask.call).map(|(_, _, args)| args.clone()).unwrap_or_default(),
+                    ),
                     sighting: None,
                 });
             }
             match guards.decide(true, &nothing) {
-                Act::Go => {},
+                Act::Go => {}
                 Act::Rewind { firings, .. } => {
                     if let Some(firing) = firings.first() {
                         raws.push(raw_of(ti, si, firing, &step_seen));
                     }
-                },
+                }
                 Act::Pause { firing, sighting } => {
                     raws.push(raw_of(ti, si, &firing, &step_seen));
                     // History went on: as if the user let it.
                     guards.answered(&firing, sighting.as_ref(), &GuardAnswer::Continue);
-                },
+                }
             }
             // What it spent, and what its calls did.
             let now = base + Duration::from_millis((step.at - start).max(0) as u64);
@@ -364,7 +367,7 @@ fn hits_of(transcript: &Transcript, raws: Vec<Raw>, seen: &[Vec<Vec<Seen>>], kin
                 match test(at, next) {
                     None => break,
                     Some(false) => continue,
-                    Some(true) => {},
+                    Some(true) => {}
                 }
                 if counted.insert((raw.turn, at)) {
                     tokens += next.tokens;
@@ -377,17 +380,17 @@ fn hits_of(transcript: &Transcript, raws: Vec<Raw>, seen: &[Vec<Vec<Seen>>], kin
             // The rest of the loop it stopped, up to the next change.
             (Some(GuardResponse::Pause), _) => later(&|_, next| (!progressed(next)).then_some(true)),
             // The retries that repeated what it saw.
-            (Some(GuardResponse::Nudge), Some((detector, key))) => later(&|at, _| {
-                Some(seen[raw.turn].get(at).is_some_and(|step| step.iter().any(|(d, k, _)| d == detector && k == key)))
-            }),
+            (Some(GuardResponse::Nudge), Some((detector, key))) => {
+                later(&|at, _| Some(seen[raw.turn].get(at).is_some_and(|step| step.iter().any(|(d, k, _)| d == detector && k == key))))
+            }
             // The call never runs: it, and the step undoing it.
             (Some(GuardResponse::Rewind), _) if kind != GuardKind::Behaviour || raw.sighting.is_none() => {
                 let tokens: u64 = step.calls().map(|call| call.args.to_string().len() as u64 / 4).sum::<u64>() * 2;
                 (tokens, tokens as f64 * step.output_price())
-            },
-            (Some(GuardResponse::Rewind), Some((detector, key))) => later(&|at, _| {
-                Some(seen[raw.turn].get(at).is_some_and(|step| step.iter().any(|(d, k, _)| d == detector && k == key)))
-            }),
+            }
+            (Some(GuardResponse::Rewind), Some((detector, key))) => {
+                later(&|at, _| Some(seen[raw.turn].get(at).is_some_and(|step| step.iter().any(|(d, k, _)| d == detector && k == key))))
+            }
             _ => (0, 0.0),
         };
         let n = per_step.entry((raw.turn, raw.step)).or_default();
@@ -447,7 +450,7 @@ fn context_of(transcript: &Transcript, turn: usize, at: usize) -> Vec<ContextLin
                         let first_line = result.output.lines().find(|line| !line.trim().is_empty()).unwrap_or_default();
                         lines.push(ContextLine { kind, text: short(first_line), hit });
                     }
-                },
+                }
             }
         }
     }

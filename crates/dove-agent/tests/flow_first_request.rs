@@ -20,8 +20,8 @@ use std::{
 use dove_agent::{Overrides, RuntimeDeps, SessionStore, preview_request};
 use dove_agent_model::{FlowChoice, StartOptions};
 use dove_llm::{
-    Api, AuthKind, Catalog, Compat, Context, CredentialSource, ErrorClass, Model, Pricing, Provider, Providers, ResolvedAuth,
-    StreamEvent, StreamOptions,
+    Api, AuthKind, Catalog, Compat, Context, CredentialSource, ErrorClass, Model, Pricing, Provider, Providers, ResolvedAuth, StreamEvent,
+    StreamOptions,
 };
 use serde_json::{Value, json};
 
@@ -159,7 +159,8 @@ fn preview_in(routing: &str, flow: Option<FlowChoice>, case: &str, files: &[(&st
 fn two_projects_share_the_whole_static_head_byte_for_byte() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let skill = "---\nname: deploy\ndescription: Ship the app.\n---\nRun the release script.\n";
-    let (with, with_dir, _) = preview_in("inherit", None, "project-one", &[("AGENTS.md", "Use tabs."), (".dove/skills/deploy/SKILL.md", skill)]);
+    let (with, with_dir, _) =
+        preview_in("inherit", None, "project-one", &[("AGENTS.md", "Use tabs."), (".dove/skills/deploy/SKILL.md", skill)]);
     let (empty, empty_dir, _) = preview_in("inherit", None, "other-project", &[]);
     for dir in [&with_dir, &empty_dir] {
         let _ = std::fs::remove_dir_all(dir);
@@ -173,7 +174,9 @@ fn two_projects_share_the_whole_static_head_byte_for_byte() {
     assert!(a[shared].starts_with(dove_llm::PROJECT_SYSTEM_MARKER) && a[shared].contains("Use tabs.") && a[shared].contains("deploy"));
     assert_ne!(a[shared..], b[shared..], "the projects differ after the head");
     // The head as an OpenAI-style chat request sends it: the system message, then the tools.
-    let head = |system: &[String], request: &Value| format!("{}{}", system[..shared].join("\n\n"), serde_json::to_string(&request["tools"]).unwrap());
+    let head = |system: &[String], request: &Value| {
+        format!("{}{}", system[..shared].join("\n\n"), serde_json::to_string(&request["tools"]).unwrap())
+    };
     let (head_a, head_b) = (head(&a, &with), head(&b, &empty));
     assert_eq!(head_a, head_b, "byte for byte");
     assert!(!head_a.contains("project-one") && !head_a.contains("other-project"));

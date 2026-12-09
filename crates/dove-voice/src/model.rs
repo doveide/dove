@@ -71,7 +71,7 @@ pub(crate) fn ensure(
         Ok(meta) if meta.len() == spec.size => return Ok(path),
         // A different size is a stale or foreign file: replace it.
         Ok(_) => fs::remove_file(&path).map_err(|e| failed(spec, "couldn't replace the old model file", e))?,
-        Err(_) => {},
+        Err(_) => {}
     }
     let part = dir.join(format!("{}.part", spec.file_name));
     download(spec, &part, progress, cancelled)?;
@@ -105,7 +105,7 @@ fn lock(spec: &ModelSpec, path: &Path, cancelled: &dyn Fn() -> bool) -> Result<F
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(file),
-            Err(TryLockError::WouldBlock) => {},
+            Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(e)) => return Err(failed(spec, &format!("couldn't lock {}", path.display()), e)),
         }
         if cancelled() {
@@ -116,12 +116,7 @@ fn lock(spec: &ModelSpec, path: &Path, cancelled: &dyn Fn() -> bool) -> Result<F
 }
 
 /// Bring `part` to `spec.size` bytes, continuing from what it already holds.
-fn download(
-    spec: &ModelSpec,
-    part: &Path,
-    progress: &mut dyn FnMut(u64, u64),
-    cancelled: &dyn Fn() -> bool,
-) -> Result<(), DownloadError> {
+fn download(spec: &ModelSpec, part: &Path, progress: &mut dyn FnMut(u64, u64), cancelled: &dyn Fn() -> bool) -> Result<(), DownloadError> {
     let mut have = fs::metadata(part).map_or(0, |m| m.len());
     if have > spec.size {
         fs::remove_file(part).map_err(|e| failed(spec, "couldn't reset the partial download", e))?;
@@ -152,12 +147,11 @@ fn download(
             if start != Some(have) {
                 let _ = fs::remove_file(part);
                 return Err(DownloadError::Failed(
-                    "The download server resumed at the wrong place. Try again to download the speech model afresh."
-                        .into(),
+                    "The download server resumed at the wrong place. Try again to download the speech model afresh.".into(),
                 ));
             }
             true
-        },
+        }
         // A server that ignores ranges sends the whole file again.
         200 => false,
         // The range starts at or past the end: whatever is there gets verified.
@@ -306,9 +300,12 @@ mod tests {
         let total = content.len();
         let head = match start {
             Some(start) if start >= total => {
-                let _ = write!(stream, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
                 return;
-            },
+            }
             Some(start) => format!(
                 "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 total - 1,
@@ -446,9 +443,8 @@ mod tests {
         let sha = hex(&data);
         let dir = tempfile::tempdir().unwrap();
         let paths: Vec<PathBuf> = thread::scope(|scope| {
-            let calls: Vec<_> = (0..3)
-                .map(|_| scope.spawn(|| ensure(&spec_for(&server, &data, &sha), dir.path(), &mut |_, _| {}, &never)))
-                .collect();
+            let calls: Vec<_> =
+                (0..3).map(|_| scope.spawn(|| ensure(&spec_for(&server, &data, &sha), dir.path(), &mut |_, _| {}, &never))).collect();
             calls.into_iter().map(|call| call.join().unwrap().unwrap()).collect()
         });
         for path in &paths {
@@ -481,9 +477,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // Cancel after a few reads, mid-transfer.
         let polls = AtomicUsize::new(0);
-        let error = ensure(&spec_for(&server, &data, &sha), dir.path(), &mut |_, _| {}, &|| {
-            polls.fetch_add(1, Ordering::SeqCst) >= 3
-        });
+        let error = ensure(&spec_for(&server, &data, &sha), dir.path(), &mut |_, _| {}, &|| polls.fetch_add(1, Ordering::SeqCst) >= 3);
         assert_eq!(error, Err(DownloadError::Cancelled));
         let kept = fs::metadata(dir.path().join("model.bin.part")).unwrap().len();
         assert!(kept > 0 && kept < data.len() as u64, "{kept}");

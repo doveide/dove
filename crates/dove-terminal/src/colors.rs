@@ -25,21 +25,11 @@ impl TerminalPalette {
             16..=231 => {
                 let index = index - 16;
                 let level = |v: usize| if v == 0 { 0. } else { (55 + v * 40) as f32 / 255. };
-                Hsla::from(Rgba {
-                    r: level(index / 36),
-                    g: level((index / 6) % 6),
-                    b: level(index % 6),
-                    a: 1.,
-                })
+                Hsla::from(Rgba { r: level(index / 36), g: level((index / 6) % 6), b: level(index % 6), a: 1. })
             }
             232..=255 => {
                 let value = (8 + (index - 232) * 10) as f32 / 255.;
-                Hsla::from(Rgba {
-                    r: value,
-                    g: value,
-                    b: value,
-                    a: 1.,
-                })
+                Hsla::from(Rgba { r: value, g: value, b: value, a: 1. })
             }
             _ => self.named(index),
         }
@@ -67,12 +57,8 @@ impl TerminalPalette {
     pub(crate) fn resolve(&self, color: Color, overrides: &Colors) -> Hsla {
         match color {
             Color::Spec(rgb) => from_rgb(rgb),
-            Color::Named(named) => overrides[named]
-                .map(from_rgb)
-                .unwrap_or_else(|| self.indexed(named as usize)),
-            Color::Indexed(index) => overrides[index as usize]
-                .map(from_rgb)
-                .unwrap_or_else(|| self.indexed(index as usize)),
+            Color::Named(named) => overrides[named].map(from_rgb).unwrap_or_else(|| self.indexed(named as usize)),
+            Color::Indexed(index) => overrides[index as usize].map(from_rgb).unwrap_or_else(|| self.indexed(index as usize)),
         }
     }
 
@@ -80,19 +66,10 @@ impl TerminalPalette {
     pub(crate) fn rgb_for_index(&self, index: usize) -> Rgb {
         let color = self.indexed(index).to_rgb();
         let channel = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
-        Rgb {
-            r: channel(color.r),
-            g: channel(color.g),
-            b: channel(color.b),
-        }
+        Rgb { r: channel(color.r), g: channel(color.g), b: channel(color.b) }
     }
 }
 
 fn from_rgb(rgb: Rgb) -> Hsla {
-    Hsla::from(Rgba {
-        r: rgb.r as f32 / 255.,
-        g: rgb.g as f32 / 255.,
-        b: rgb.b as f32 / 255.,
-        a: 1.,
-    })
+    Hsla::from(Rgba { r: rgb.r as f32 / 255., g: rgb.g as f32 / 255., b: rgb.b as f32 / 255., a: 1. })
 }

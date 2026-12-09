@@ -16,8 +16,8 @@ use dove_build::{BuildEvent, Severity, Tool};
 use serde::Deserialize;
 
 use crate::{
-    Command, DebugTarget, Discovery, Failure, Kind, Location, OutputParser, Outcome, Project, RunPlan, Selection,
-    TestCase, TestEvent, TestResult, TestRunner,
+    Command, DebugTarget, Discovery, Failure, Kind, Location, Outcome, OutputParser, Project, RunPlan, Selection, TestCase, TestEvent,
+    TestResult, TestRunner,
 };
 
 pub struct GoRunner;
@@ -65,10 +65,7 @@ impl TestRunner for GoRunner {
         }
         let module = Module::of(root);
         let mut files = TestFiles::default();
-        let cases = listed
-            .into_iter()
-            .map(|(package, test)| case(&module, &mut files, package, test))
-            .collect();
+        let cases = listed.into_iter().map(|(package, test)| case(&module, &mut files, package, test)).collect();
         Ok(Discovery { cases, diagnostics, ..Discovery::default() })
     }
 
@@ -82,8 +79,7 @@ impl TestRunner for GoRunner {
                 // needs a pattern of its own (`-run` applies per level).
                 let mut packages: Vec<(&str, Vec<&str>, Vec<&str>)> = Vec::new();
                 for case in cases {
-                    let (package, name) =
-                        case.id.split_once(SEP).ok_or_else(|| format!("{} is not a go test id", case.id))?;
+                    let (package, name) = case.id.split_once(SEP).ok_or_else(|| format!("{} is not a go test id", case.id))?;
                     let at = match packages.iter().position(|(p, _, _)| *p == package) {
                         Some(at) => at,
                         None => {
@@ -108,17 +104,13 @@ impl TestRunner for GoRunner {
             }
         };
         let module = Module::of(root);
-        Ok(RunPlan {
-            steps,
-            parser: Box::new(GoParser::new(module, planned)),
-        })
+        Ok(RunPlan { steps, parser: Box::new(GoParser::new(module, planned)) })
     }
 
     fn debug(&self, project: &Project, case: &TestCase) -> Result<Command, String> {
         let (package, name) = case.id.split_once(SEP).ok_or_else(|| format!("{} is not a go test id", case.id))?;
-        let dlv = dove_os::paths::find_program("dlv").ok_or(
-            "Delve (dlv) is not installed: go install github.com/go-delve/delve/cmd/dlv@latest",
-        )?;
+        let dlv = dove_os::paths::find_program("dlv")
+            .ok_or("Delve (dlv) is not installed: go install github.com/go-delve/delve/cmd/dlv@latest")?;
         let dir = Module::of(&project.root).package_dir(package);
         Ok(Command::new(dlv, &dir).args(["test", ".", "--", "-test.run", &run_pattern(name)]))
     }
@@ -131,10 +123,7 @@ impl TestRunner for GoRunner {
 /// Delve's `mode: test` launch of the package `case` is in, running just it.
 fn test_target(module: &Module, case: &TestCase) -> Result<DebugTarget, String> {
     let (package, name) = case.id.split_once(SEP).ok_or_else(|| format!("{} is not a go test id", case.id))?;
-    Ok(DebugTarget::GoTest {
-        package_dir: module.package_dir(package),
-        args: vec!["-test.run".to_owned(), run_pattern(name)],
-    })
+    Ok(DebugTarget::GoTest { package_dir: module.package_dir(package), args: vec!["-test.run".to_owned(), run_pattern(name)] })
 }
 
 /// `-run`'s pattern for exactly the test `name` (`^TestA$/^sub$`).
@@ -160,24 +149,13 @@ impl Module {
     /// The module in `dir`, or (without a readable `go.mod`) the folder
     /// with no module path.
     fn of(dir: &Path) -> Module {
-        Module::read(dir).unwrap_or_else(|| Module {
-            root: dir.to_path_buf(),
-            path: String::new(),
-        })
+        Module::read(dir).unwrap_or_else(|| Module { root: dir.to_path_buf(), path: String::new() })
     }
 
     fn read(dir: &Path) -> Option<Module> {
         let manifest = std::fs::read_to_string(dir.join("go.mod")).ok()?;
-        let path = manifest
-            .lines()
-            .find_map(|line| line.trim().strip_prefix("module "))?
-            .trim()
-            .trim_matches('"')
-            .to_owned();
-        Some(Module {
-            root: dir.to_path_buf(),
-            path,
-        })
+        let path = manifest.lines().find_map(|line| line.trim().strip_prefix("module "))?.trim().trim_matches('"').to_owned();
+        Some(Module { root: dir.to_path_buf(), path })
     }
 
     /// The folder of the package with import path `package`.
@@ -266,11 +244,8 @@ fn scan(dir: &Path) -> HashMap<String, (String, u32)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return functions;
     };
-    let mut files: Vec<PathBuf> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.to_string_lossy().ends_with("_test.go"))
-        .collect();
+    let mut files: Vec<PathBuf> =
+        entries.flatten().map(|entry| entry.path()).filter(|path| path.to_string_lossy().ends_with("_test.go")).collect();
     files.sort();
     for path in files {
         let Ok(text) = std::fs::read_to_string(&path) else {
@@ -300,13 +275,7 @@ fn case(module: &Module, files: &mut TestFiles, package: String, name: String) -
         Some((file, line)) => (file.clone(), Some(Location::new(dir.join(file), *line, 6))),
         None => (String::new(), None),
     };
-    TestCase {
-        id: format!("{package}{SEP}{name}"),
-        package,
-        module: file,
-        name,
-        location,
-    }
+    TestCase { id: format!("{package}{SEP}{name}"), package, module: file, name, location }
 }
 
 /// A test's output so far.
@@ -409,8 +378,7 @@ impl GoParser {
                     }
                     result.failure = Some(failure);
                     if let Some((parent, _)) = test.rsplit_once('/') {
-                        self.running.entry(format!("{package}{SEP}{parent}")).or_default().failed_subtest =
-                            Some(test.clone());
+                        self.running.entry(format!("{package}{SEP}{parent}")).or_default().failed_subtest = Some(test.clone());
                     }
                 }
                 result.output = running.output;
@@ -475,19 +443,12 @@ fn parse_failure(output: &[String], dir: &Path) -> Failure {
             let number = rest.split_whitespace().next()?.parse().ok()?;
             (path.starts_with(dir) || same_dir(&path, dir)).then(|| Location::new(path, number, 0))
         });
-        return Failure {
-            message: message.trim_end_matches(" [recovered, repanicked]").to_owned(),
-            location,
-            ..Failure::default()
-        };
+        return Failure { message: message.trim_end_matches(" [recovered, repanicked]").to_owned(), location, ..Failure::default() };
     }
     if let Some(at) = output.iter().position(|line| line == "got:") {
         let want = output.iter().position(|line| line == "want:").unwrap_or(output.len());
-        let (got, wanted) = if want > at {
-            (&output[at + 1..want], output.get(want + 1..).unwrap_or_default())
-        } else {
-            (&output[at + 1..], &[][..])
-        };
+        let (got, wanted) =
+            if want > at { (&output[at + 1..want], output.get(want + 1..).unwrap_or_default()) } else { (&output[at + 1..], &[][..]) };
         return Failure {
             message: "example output differs".into(),
             actual: Some(got.join("\n")),
@@ -502,10 +463,7 @@ fn parse_failure(output: &[String], dir: &Path) -> Failure {
     let Some((file, number, first)) = log_line(&output[start]) else {
         return Failure::default();
     };
-    let mut failure = Failure {
-        location: Some(Location::new(crate::resolve(dir, file), number, 0)),
-        ..Failure::default()
-    };
+    let mut failure = Failure { location: Some(Location::new(crate::resolve(dir, file), number, 0)), ..Failure::default() };
     let mut message: Vec<String> = Vec::new();
     if !first.trim().is_empty() {
         message.push(first.trim_end().to_owned());
@@ -514,9 +472,7 @@ fn parse_failure(output: &[String], dir: &Path) -> Failure {
     for line in output[start + 1..].iter().take_while(|line| line.starts_with("        ")) {
         let text = line.trim_start_matches([' ', '\t']).trim_end();
         let field = |label: &str| {
-            text.strip_prefix(label)
-                .and_then(|rest| rest.trim_start().strip_prefix(':'))
-                .map(|value| value.trim().to_owned())
+            text.strip_prefix(label).and_then(|rest| rest.trim_start().strip_prefix(':')).map(|value| value.trim().to_owned())
         };
         if let Some(value) = field("Error Trace") {
             testify = true;
@@ -564,10 +520,7 @@ mod tests {
     const ROOT: &str = "C:/Users/dev/AppData/Local/Temp/dt-native/go/shop";
 
     fn module() -> Module {
-        Module {
-            root: PathBuf::from(ROOT),
-            path: "example.com/shop".into(),
-        }
+        Module { root: PathBuf::from(ROOT), path: "example.com/shop".into() }
     }
 
     fn id(package: &str, test: &str) -> String {
@@ -619,21 +572,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dove-tests-go-{}", std::process::id()));
         let orders = dir.join("orders");
         std::fs::create_dir_all(&orders).expect("scratch folder");
-        std::fs::write(
-            orders.join("orders_test.go"),
-            "package orders\n\nimport \"testing\"\n\nfunc TestGetOrder(t *testing.T) {\n}\n",
-        )
-        .expect("orders_test.go");
+        std::fs::write(orders.join("orders_test.go"), "package orders\n\nimport \"testing\"\n\nfunc TestGetOrder(t *testing.T) {\n}\n")
+            .expect("orders_test.go");
         std::fs::write(orders.join("parallel_test.go"), "package orders\n\nfunc TestParallel(t *testing.T) {}\n")
             .expect("parallel_test.go");
-        let module = Module {
-            root: dir.clone(),
-            path: "example.com/shop".into(),
-        };
+        let module = Module { root: dir.clone(), path: "example.com/shop".into() };
         let mut files = TestFiles::default();
         let get = case(&module, &mut files, "example.com/shop/orders".into(), "TestGetOrder".into());
         assert_eq!(get.id, id("/orders", "TestGetOrder"));
-        assert_eq!((get.package.as_str(), get.module.as_str(), get.name.as_str()), ("example.com/shop/orders", "orders_test.go", "TestGetOrder"));
+        assert_eq!(
+            (get.package.as_str(), get.module.as_str(), get.name.as_str()),
+            ("example.com/shop/orders", "orders_test.go", "TestGetOrder")
+        );
         assert_eq!(get.location, Some(Location::new(orders.join("orders_test.go"), 5, 6)));
         let sub = case(&module, &mut files, "example.com/shop/orders".into(), "TestParallel/b".into());
         assert_eq!((sub.module.as_str(), sub.location.map(|l| l.line)), ("parallel_test.go", Some(3)));
@@ -661,7 +611,10 @@ mod tests {
         let location = failure.location.as_ref().expect("location");
         assert_eq!(location.path, PathBuf::from(ROOT).join("orders").join("orders_test.go"));
         assert_eq!(location.line, 19);
-        assert_eq!(missing.output, ["    orders_test.go:16: looking up an empty id", "    orders_test.go:19: Get(\"\") error = missing id, want nil"]);
+        assert_eq!(
+            missing.output,
+            ["    orders_test.go:16: looking up an empty id", "    orders_test.go:19: Get(\"\") error = missing id, want nil"]
+        );
         let parent = result(&events, &id("/orders", "TestGetOrder"));
         assert_eq!(parent.failure.as_ref().map(|f| f.message.as_str()), Some("subtest TestGetOrder/missing_id failed"));
 
@@ -744,13 +697,7 @@ mod tests {
 
     #[test]
     fn debug_target_runs_one_test_under_delve() {
-        let case = |id: String| TestCase {
-            id,
-            package: String::new(),
-            module: String::new(),
-            name: String::new(),
-            location: None,
-        };
+        let case = |id: String| TestCase { id, package: String::new(), module: String::new(), name: String::new(), location: None };
         let target = test_target(&module(), &case(id("/orders", "TestGetOrder/missing_id"))).expect("target");
         assert_eq!(
             target,
@@ -768,13 +715,7 @@ mod tests {
         let all = GoRunner.plan(&project(), Selection::All).expect("plan");
         assert_eq!(all.steps.len(), 1);
         assert_eq!(all.steps[0].args, ["test", "-json", "./..."]);
-        let case = |id: String| TestCase {
-            id,
-            package: String::new(),
-            module: String::new(),
-            name: String::new(),
-            location: None,
-        };
+        let case = |id: String| TestCase { id, package: String::new(), module: String::new(), name: String::new(), location: None };
         let cases = [
             case(id("/orders", "TestGetOrder")),
             case(id("/orders", "TestSlow")),

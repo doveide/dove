@@ -73,7 +73,10 @@ pub(crate) struct LiveShare {
 pub(crate) enum State {
     Off,
     /// Binding (host) or setting out to reach the host (guest).
-    Starting { role: Role, root: PathBuf },
+    Starting {
+        role: Role,
+        root: PathBuf,
+    },
     On(Box<Live>),
     /// The last session is over, and why.
     Ended(SharedString),
@@ -233,11 +236,7 @@ fn my_name(settings: &LiveShareSettings, root: &Path) -> String {
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
         .or_else(|| dove_git::workstate::user_name(root))
-        .or_else(|| {
-            ["USERNAME", "USER"]
-                .iter()
-                .find_map(|key| std::env::var(key).ok().filter(|name| !name.trim().is_empty()))
-        })
+        .or_else(|| ["USERNAME", "USER"].iter().find_map(|key| std::env::var(key).ok().filter(|name| !name.trim().is_empty())))
         .unwrap_or_else(|| "dove".to_owned())
 }
 
@@ -270,7 +269,8 @@ fn shared_repo(cx: &mut App) -> Option<(PathBuf, WeakEntity<Project>)> {
         Err("Live Share needs the repository on this PC, not on a remote host.".to_owned())
     } else {
         project.git_root().map(Path::to_path_buf).ok_or_else(|| {
-            let name = project.root().file_name().map_or_else(|| project.root().display().to_string(), |name| name.to_string_lossy().into_owned());
+            let name =
+                project.root().file_name().map_or_else(|| project.root().display().to_string(), |name| name.to_string_lossy().into_owned());
             format!("Live Share works on a git repository, and {name} isn't in one.")
         })
     };
@@ -636,13 +636,7 @@ impl LiveShare {
         }
     }
 
-    fn checked(
-        &mut self,
-        generation: u64,
-        reached: Vec<(Person, Option<Duration>)>,
-        conflicts: Vec<Overlap>,
-        cx: &mut Context<Self>,
-    ) {
+    fn checked(&mut self, generation: u64, reached: Vec<(Person, Option<Duration>)>, conflicts: Vec<Overlap>, cx: &mut Context<Self>) {
         let State::On(live) = &mut self.state else { return };
         if live.generation != generation {
             return;
@@ -995,17 +989,13 @@ impl Live {
         let Some(info) = self.requests.front().cloned() else { return };
         let Some(window) = project_window(cx) else { return };
         let title = format!("{} wants to join Live Share", info.name);
-        let detail = format!(
-            "Key {}. They'll see your changes in this repository, and their agents can message yours.",
-            info.id.short()
-        );
+        let detail = format!("Key {}. They'll see your changes in this repository, and their agents can message yours.", info.id.short());
         self.asking = Some(Asking { id: info.id.clone(), title: title.clone(), window });
         let generation = self.generation;
         let this = cx.weak_entity();
         cx.defer(move |cx| {
-            let answer = window.update(cx, |_, window, cx| {
-                Confirm::new(title).detail(detail).choice("Allow").cancel("Deny").ask(window, cx)
-            });
+            let answer =
+                window.update(cx, |_, window, cx| Confirm::new(title).detail(detail).choice("Allow").cancel("Deny").ask(window, cx));
             cx.spawn(async move |cx| {
                 let allow = match answer {
                     Ok(answer) => answer.await == Some(0),

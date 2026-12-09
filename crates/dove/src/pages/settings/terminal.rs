@@ -18,15 +18,13 @@ pub const PAGE: PageDef = PageDef {
 
 const START_IN: &[Choice] = &[
     Choice::new(Def::Str("project"), "The project folder"),
-    Choice::new(Def::Str("file"), "The open file's folder").desc("The folder of the file you are editing; the project folder when none is open."),
+    Choice::new(Def::Str("file"), "The open file's folder")
+        .desc("The folder of the file you are editing; the project folder when none is open."),
     Choice::new(Def::Str("home"), "Your home folder"),
 ];
 
-const CURSOR: &[Choice] = &[
-    Choice::new(Def::Str("block"), "Block"),
-    Choice::new(Def::Str("bar"), "Bar"),
-    Choice::new(Def::Str("underline"), "Underline"),
-];
+const CURSOR: &[Choice] =
+    &[Choice::new(Def::Str("block"), "Block"), Choice::new(Def::Str("bar"), "Bar"), Choice::new(Def::Str("underline"), "Underline")];
 
 const AGENTS_SHOW: &[Choice] = &[
     Choice::new(Def::Str("tabs"), "As tabs in the bottom panel").desc("Each command an agent keeps running opens a tab beside yours."),
@@ -75,11 +73,25 @@ pub const SETTINGS: &[Setting] = &[
         Control::Toggle,
     )
     .words("confirm close kill running process"),
-    Setting::new("terminal.open_links", Page::Terminal, "Behaviour", concat!("Open links with ", crate::actions::secondary_name!(), " + click"), Def::Bool(true), Control::Toggle)
-        .words("url hyperlink click browser"),
-    Setting::new("terminal.agents.show", Page::Terminal, "Agents' terminals", "Show agents' terminals", Def::Str("tabs"), Control::Select(AGENTS_SHOW))
-        .desc("You can always watch, and take over with one click.")
-        .words("agent service bottom panel run tabs"),
+    Setting::new(
+        "terminal.open_links",
+        Page::Terminal,
+        "Behaviour",
+        concat!("Open links with ", crate::actions::secondary_name!(), " + click"),
+        Def::Bool(true),
+        Control::Toggle,
+    )
+    .words("url hyperlink click browser"),
+    Setting::new(
+        "terminal.agents.show",
+        Page::Terminal,
+        "Agents' terminals",
+        "Show agents' terminals",
+        Def::Str("tabs"),
+        Control::Select(AGENTS_SHOW),
+    )
+    .desc("You can always watch, and take over with one click.")
+    .words("agent service bottom panel run tabs"),
     Setting::new(
         "terminal.agents.keep",
         Page::Terminal,

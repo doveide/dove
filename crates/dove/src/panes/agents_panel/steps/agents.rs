@@ -19,8 +19,21 @@ pub(super) const ID: &str = "agents";
 
 /// The run's coordination tools (`dove_agent::tools::message`), and a
 /// result an agent tried to hand in.
-const TOOLS: [&str; 13] =
-    ["ask_agent", "answer", "inbox", "ack", "agents", "wait_agents", "handoff", "tasks", "task_add", "task_claim", "task_done", "task_release", "yield"];
+const TOOLS: [&str; 13] = [
+    "ask_agent",
+    "answer",
+    "inbox",
+    "ack",
+    "agents",
+    "wait_agents",
+    "handoff",
+    "tasks",
+    "task_add",
+    "task_claim",
+    "task_done",
+    "task_release",
+    "yield",
+];
 
 pub(super) struct Agents;
 
@@ -42,7 +55,8 @@ impl Kind for Agents {
         let running = step.end == End::Running;
         let done = matches!(step.end, End::Took(_));
         let pick = |now: &'static str, then: &'static str| if running { now } else { then };
-        let line = |icon: IconName, verb: &str, object: Object| Step { icon, verb: SharedString::from(verb.to_string()), object, ..step.clone() };
+        let line =
+            |icon: IconName, verb: &str, object: Object| Step { icon, verb: SharedString::from(verb.to_string()), object, ..step.clone() };
         match tool {
             "ask_agent" => {
                 let (to, question) = asked(rest);
@@ -50,7 +64,11 @@ impl Kind for Agents {
                 step.shows_body = question.is_some() || !call.output.trim().is_empty();
                 step
             }
-            "answer" => line(IconName::MessageCircle, pick("Answering", "Answered"), mentioned(&call.output).map_or_else(|| Object::Note("a question".into()), agent)),
+            "answer" => line(
+                IconName::MessageCircle,
+                pick("Answering", "Answered"),
+                mentioned(&call.output).map_or_else(|| Object::Note("a question".into()), agent),
+            ),
             "inbox" if running => line(IconName::Clock, "Waiting for messages", Object::Nothing),
             "inbox" if done => {
                 let output = call.output.trim();
@@ -70,7 +88,11 @@ impl Kind for Agents {
                 };
                 line(IconName::Clock, pick("Waiting for", "Waited for"), object)
             }
-            "handoff" => line(IconName::MessageCircle, pick("Handing over to", "Handed over to"), if rest.is_empty() { Object::Nothing } else { agent(rest) }),
+            "handoff" => line(
+                IconName::MessageCircle,
+                pick("Handing over to", "Handed over to"),
+                if rest.is_empty() { Object::Nothing } else { agent(rest) },
+            ),
             "ack" => line(IconName::MessageCircle, pick("Acknowledging", "Acknowledged"), Object::Note("a message".into())),
             "agents" => line(IconName::Users, pick("Listing", "Listed"), Object::Note("the agents".into())),
             "tasks" => line(IconName::ListChecks, pick("Reading", "Read"), Object::Note("the board".into())),
@@ -109,8 +131,18 @@ impl Kind for Agents {
         });
         let under: Option<AnyElement> = match (&step.end, reply(&call.output)) {
             (End::Running | End::NeedsYou, _) => {
-                let waited = body.view.source(body.at.from, cx).and_then(|source| source.read(cx).times().get(body.at.item).and_then(|at| at.elapsed().ok())).unwrap_or_default();
-                Some(div().text_size(px(11.)).text_color(t.text_muted).child(SharedString::from(format!("Waiting for an answer · {}", clock(waited)))).into_any_element())
+                let waited = body
+                    .view
+                    .source(body.at.from, cx)
+                    .and_then(|source| source.read(cx).times().get(body.at.item).and_then(|at| at.elapsed().ok()))
+                    .unwrap_or_default();
+                Some(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(t.text_muted)
+                        .child(SharedString::from(format!("Waiting for an answer · {}", clock(waited))))
+                        .into_any_element(),
+                )
             }
             (_, Reply::Answer(answer)) => Some(
                 h_flex()
@@ -118,11 +150,23 @@ impl Kind for Agents {
                     .items_start()
                     .gap(px(6.))
                     .child(Icon::new(IconName::CornerDownRight).size(px(15.)).text_color(t.text_muted))
-                    .child(div().flex_1().min_w_0().text_size(px(12.)).line_height(px(17.)).text_color(t.text).child(SharedString::from(format!("\u{201c}{answer}\u{201d}"))))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .line_height(px(17.))
+                            .text_color(t.text)
+                            .child(SharedString::from(format!("\u{201c}{answer}\u{201d}"))),
+                    )
                     .into_any_element(),
             ),
-            (_, Reply::NoAnswer) => Some(div().text_size(px(11.)).text_color(t.text_muted).child("No answer in time; it went on").into_any_element()),
-            (_, Reply::Other(text)) => Some(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(SharedString::from(text)).into_any_element()),
+            (_, Reply::NoAnswer) => {
+                Some(div().text_size(px(11.)).text_color(t.text_muted).child("No answer in time; it went on").into_any_element())
+            }
+            (_, Reply::Other(text)) => Some(
+                div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(SharedString::from(text)).into_any_element(),
+            ),
             (_, Reply::Nothing) => None,
         };
         if quote.is_none() && under.is_none() {
@@ -265,7 +309,19 @@ mod tests {
     use super::*;
 
     fn call(title: &str, status: ToolStatus, output: &str) -> ToolCall {
-        ToolCall { id: "c".into(), kind: ToolKind::Other, title: title.into(), status, output: output.into(), locations: Vec::new(), diff: None, duration: None, card: None, input: None, exit: None }
+        ToolCall {
+            id: "c".into(),
+            kind: ToolKind::Other,
+            title: title.into(),
+            status,
+            output: output.into(),
+            locations: Vec::new(),
+            diff: None,
+            duration: None,
+            card: None,
+            input: None,
+            exit: None,
+        }
     }
 
     fn step(end: End) -> Step {
@@ -298,14 +354,30 @@ mod tests {
 
     #[test]
     fn a_question_to_an_agent_names_it_and_shows_the_answer() {
-        assert_eq!(line("ask_agent: Tester: Which test covers it?", End::Running, ""), ("Asking".into(), who("Tester", Some(Role::Tester))));
-        assert_eq!(line("ask_agent: @Reviewer: Is 0 allowed?", End::Took(None), ""), ("Asked".into(), who("Reviewer", Some(Role::Reviewer))));
-        assert_eq!(line("ask_agent: @alice/Flock: Can I take lines 40–52?", End::Took(None), ""), ("Asked".into(), who("Alice's agent", None)));
+        assert_eq!(
+            line("ask_agent: Tester: Which test covers it?", End::Running, ""),
+            ("Asking".into(), who("Tester", Some(Role::Tester)))
+        );
+        assert_eq!(
+            line("ask_agent: @Reviewer: Is 0 allowed?", End::Took(None), ""),
+            ("Asked".into(), who("Reviewer", Some(Role::Reviewer)))
+        );
+        assert_eq!(
+            line("ask_agent: @alice/Flock: Can I take lines 40–52?", End::Took(None), ""),
+            ("Asked".into(), who("Alice's agent", None))
+        );
         assert_eq!(line("ask_agent: @bob/Worker", End::Running, ""), ("Asking".into(), who("Bob's Worker", None)));
         assert_eq!(line("ask_agent: @parent: Which one?", End::Took(None), ""), ("Asked".into(), who("its lead", Some(Role::Worker))));
-        assert_eq!(asked("Reviewer: Is 0 ms allowed: or 1?"), (Some("Reviewer"), Some("Is 0 ms allowed: or 1?")), "the question keeps its own colons");
+        assert_eq!(
+            asked("Reviewer: Is 0 ms allowed: or 1?"),
+            (Some("Reviewer"), Some("Is 0 ms allowed: or 1?")),
+            "the question keeps its own colons"
+        );
         assert_eq!(asked("Reviewer"), (Some("Reviewer"), None));
-        assert_eq!(reply("@Reviewer answered question #3 (answer #4):\n0 means off. Don't clamp.\n"), Reply::Answer("0 means off. Don't clamp.".into()));
+        assert_eq!(
+            reply("@Reviewer answered question #3 (answer #4):\n0 means off. Don't clamp.\n"),
+            Reply::Answer("0 means off. Don't clamp.".into())
+        );
         assert_eq!(reply("No answer from @Tester within 120s (question #5). Its answer will reach you…"), Reply::NoAnswer);
         assert_eq!(reply("No agent named Testr."), Reply::Other("No agent named Testr.".into()));
         assert_eq!(reply(""), Reply::Nothing);
@@ -340,21 +412,35 @@ mod tests {
         let objects: Vec<Object> = steps.into_iter().map(|step| step.object).collect();
         assert_eq!(
             objects,
-            vec![who("Parser", Some(Role::Tester)), who("Alice's agent", None), who("Reviewer", Some(Role::Reviewer)), who("its lead", Some(Role::Worker))]
+            vec![
+                who("Parser", Some(Role::Tester)),
+                who("Alice's agent", None),
+                who("Reviewer", Some(Role::Reviewer)),
+                who("its lead", Some(Role::Worker))
+            ]
         );
     }
 
     #[test]
     fn its_inbox_waits_and_board_read_as_what_they_did() {
         assert_eq!(line("inbox", End::Running, ""), ("Waiting for messages".into(), Object::Nothing));
-        assert_eq!(line("inbox", End::Took(None), "No message arrived within 30s."), ("Waited for messages".into(), Object::Note("none came".into())));
+        assert_eq!(
+            line("inbox", End::Took(None), "No message arrived within 30s."),
+            ("Waited for messages".into(), Object::Note("none came".into()))
+        );
         assert_eq!(line("inbox", End::Took(None), "No unread messages."), ("Checked its messages".into(), Object::Note("none".into())));
         let two = "#4 from @Worker\nfound it\n\nQuestion #5 from @Tester (reply with `answer`, question_id 5)\nwhich test?";
         assert_eq!(line("inbox", End::Took(None), two), ("Read".into(), Object::Note("2 messages".into())));
         assert_eq!(line("wait_agents: Worker", End::Running, ""), ("Waiting for".into(), who("Worker", Some(Role::Worker))));
         assert_eq!(line("wait_agents", End::Took(None), ""), ("Waited for".into(), Object::Note("its agents".into())));
-        assert_eq!(line("answer", End::Took(None), "Answered question #3: #4 to @Worker (delivered)."), ("Answered".into(), who("Worker", Some(Role::Worker))));
-        assert_eq!(line("task_claim", End::Took(None), "You hold T-3 \"Cover 0 ms\".\nmore"), ("Took".into(), Object::Note("“Cover 0 ms”".into())));
+        assert_eq!(
+            line("answer", End::Took(None), "Answered question #3: #4 to @Worker (delivered)."),
+            ("Answered".into(), who("Worker", Some(Role::Worker)))
+        );
+        assert_eq!(
+            line("task_claim", End::Took(None), "You hold T-3 \"Cover 0 ms\".\nmore"),
+            ("Took".into(), Object::Note("“Cover 0 ms”".into()))
+        );
         assert_eq!(line("handoff: Tester", End::Took(None), ""), ("Handed over to".into(), who("Tester", Some(Role::Tester))));
         assert_eq!(line("Ask the reviewer", End::Took(None), "").0, "Used", "the model's own words stay the core's");
     }

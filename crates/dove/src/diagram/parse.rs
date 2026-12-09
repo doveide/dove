@@ -306,10 +306,7 @@ fn label_lines(raw: &str) -> Vec<String> {
         }
     }
     lines.last_mut().unwrap().push_str(rest);
-    lines
-        .into_iter()
-        .map(|line| decode_entities(line.replace("**", "").trim()))
-        .collect()
+    lines.into_iter().map(|line| decode_entities(line.replace("**", "").trim())).collect()
 }
 
 fn decode_entities(text: &str) -> String {
@@ -612,8 +609,7 @@ impl FlowParser {
         if self.nodes.is_empty() && self.subgraphs.is_empty() {
             return None;
         }
-        let cluster_of: HashMap<&str, usize> =
-            self.subgraphs.iter().enumerate().map(|(i, sg)| (sg.id.as_str(), i)).collect();
+        let cluster_of: HashMap<&str, usize> = self.subgraphs.iter().enumerate().map(|(i, sg)| (sg.id.as_str(), i)).collect();
         // Nodes named like a subgraph stand for the subgraph itself.
         let mut ends = Vec::with_capacity(self.nodes.len());
         let mut nodes = Vec::with_capacity(self.nodes.len());
@@ -650,19 +646,10 @@ impl FlowParser {
             .collect();
         for node in &mut nodes {
             node.highlighted = self.styled.contains(&node.id)
-                || self
-                    .node_classes
-                    .iter()
-                    .any(|(id, class)| *id == node.id && self.class_fill.get(class).copied().unwrap_or(false));
+                || self.node_classes.iter().any(|(id, class)| *id == node.id && self.class_fill.get(class).copied().unwrap_or(false));
         }
         Some((
-            Flowchart {
-                direction: self.direction.unwrap_or(Direction::TopDown),
-                nodes,
-                edges,
-                subgraphs: self.subgraphs,
-                order,
-            },
+            Flowchart { direction: self.direction.unwrap_or(Direction::TopDown), nodes, edges, subgraphs: self.subgraphs, order },
             self.acc_title,
         ))
     }
@@ -1097,16 +1084,7 @@ impl SeqParser {
         }
         let (to, text) = rest.split_once(':')?;
         let to = self.participant(to)?;
-        self.events.push(SeqEvent::Message {
-            from,
-            to,
-            text: label_lines(text).join("\n"),
-            style,
-            start,
-            end,
-            activate,
-            deactivate,
-        });
+        self.events.push(SeqEvent::Message { from, to, text: label_lines(text).join("\n"), style, start, end, activate, deactivate });
         Some(())
     }
 }
@@ -1231,8 +1209,7 @@ mod tests {
     fn chains_and_fan_out() {
         let chart = flow("flowchart TD\na --> b --> c\na & b --> d & e");
         let pairs: Vec<_> = chart.edges.iter().map(|e| (e.from, e.to)).collect();
-        let (a, b, c, d, e) =
-            (index(&chart, "a"), index(&chart, "b"), index(&chart, "c"), index(&chart, "d"), index(&chart, "e"));
+        let (a, b, c, d, e) = (index(&chart, "a"), index(&chart, "b"), index(&chart, "c"), index(&chart, "d"), index(&chart, "e"));
         assert_eq!(pairs, vec![(a, b), (b, c), (a, d), (a, e), (b, d), (b, e)]);
     }
 

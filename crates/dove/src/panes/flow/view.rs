@@ -36,16 +36,7 @@ pub fn dot(size: f32, color: Hsla) -> Div {
 
 /// A label's colour: well-known names keep theirs, others by name.
 pub fn label_color(name: &str, t: &Tokens) -> Hsla {
-    let palette = [
-        t.accent,
-        t.warning,
-        t.syntax.type_,
-        t.link,
-        t.syntax.function,
-        t.filetype.go,
-        t.git_conflict,
-        t.status_done,
-    ];
+    let palette = [t.accent, t.warning, t.syntax.type_, t.link, t.syntax.function, t.filetype.go, t.git_conflict, t.status_done];
     match name.to_ascii_lowercase().as_str() {
         "bug" | "render" | "regression" => t.accent,
         "perf" | "performance" => t.warning,
@@ -55,9 +46,7 @@ pub fn label_color(name: &str, t: &Tokens) -> Hsla {
         "api" => t.filetype.go,
         "enhancement" | "feature" => t.status_done,
         other => {
-            let hash = other
-                .bytes()
-                .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ byte as u64).wrapping_mul(0x100_0000_01b3));
+            let hash = other.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ byte as u64).wrapping_mul(0x100_0000_01b3));
             palette[(hash % palette.len() as u64) as usize]
         }
     }
@@ -121,21 +110,11 @@ pub fn check_icon(state: CheckState) -> IconName {
 
 /// The icon at a card's top left: the language its work is in.
 pub fn card_icon(card: &Card, board: &Board, t: &Tokens) -> AnyElement {
-    let docs = card
-        .labels
-        .iter()
-        .any(|label| matches!(label.to_ascii_lowercase().as_str(), "docs" | "documentation"));
-    let file = card
-        .icon_file
-        .as_deref()
-        .or(docs.then_some("README.md"))
-        .or(board.sample_file.as_deref());
+    let docs = card.labels.iter().any(|label| matches!(label.to_ascii_lowercase().as_str(), "docs" | "documentation"));
+    let file = card.icon_file.as_deref().or(docs.then_some("README.md")).or(board.sample_file.as_deref());
     match file {
         Some(file) => file_icon(Path::new(file), t.text_muted, t).size(px(13.)).into_any_element(),
-        None => Icon::new(IconName::CircleDot)
-            .size(px(13.))
-            .text_color(t.text_muted)
-            .into_any_element(),
+        None => Icon::new(IconName::CircleDot).size(px(13.)).text_color(t.text_muted).into_any_element(),
     }
 }
 
@@ -164,9 +143,7 @@ pub fn card_body(card: &Card, board: &Board, extras: &CardExtras, t: &Tokens, cx
                 .child(SharedString::from(card.id.clone())),
         )
         .child(div().flex_1())
-        .when_some(extras.age.clone(), |this, age| {
-            this.child(div().flex_none().text_size(px(11.)).text_color(t.text_muted).child(age))
-        })
+        .when_some(extras.age.clone(), |this, age| this.child(div().flex_none().text_size(px(11.)).text_color(t.text_muted).child(age)))
         .when_some(card.person.as_ref(), |this, person| this.child(avatar(person, 20., t)));
 
     let title = div()
@@ -177,21 +154,12 @@ pub fn card_body(card: &Card, board: &Board, extras: &CardExtras, t: &Tokens, cx
         .text_color(t.text)
         .child(SharedString::from(card.title.clone()));
 
-    let labels = (!card.labels.is_empty()).then(|| {
-        h_flex()
-            .gap(px(4.))
-            .flex_wrap()
-            .children(card.labels.iter().take(4).map(|label| label_chip(label, t)))
-    });
+    let labels = (!card.labels.is_empty())
+        .then(|| h_flex().gap(px(4.)).flex_wrap().children(card.labels.iter().take(4).map(|label| label_chip(label, t))));
 
     let git = git_row(card, extras, t, cx);
 
-    v_flex()
-        .gap(px(8.))
-        .child(top)
-        .child(title)
-        .children(labels)
-        .children(git)
+    v_flex().gap(px(8.)).child(top).child(title).children(labels).children(git)
 }
 
 fn git_row(card: &Card, extras: &CardExtras, t: &Tokens, cx: &App) -> Option<Div> {
@@ -253,13 +221,9 @@ fn git_row(card: &Card, extras: &CardExtras, t: &Tokens, cx: &App) -> Option<Div
             .child(h_flex().flex_none().gap(px(-4.)).children(agents))
             .child(div().flex_1())
             .map(|this| match &extras.busy {
-                Some(busy) => this.child(
-                    div()
-                        .flex_none()
-                        .text_size(px(11.))
-                        .text_color(t.accent)
-                        .child(SharedString::from(format!("{busy}…"))),
-                ),
+                Some(busy) => {
+                    this.child(div().flex_none().text_size(px(11.)).text_color(t.accent).child(SharedString::from(format!("{busy}…"))))
+                }
                 None => this.child(
                     h_flex()
                         .flex_none()

@@ -162,7 +162,18 @@ pub fn diverged_words(diverged: &Diverged, remote: &str) -> String {
 pub fn pr_text(answer: &str) -> (String, String) {
     let answer = answer.trim().trim_start_matches("```").trim();
     let mut lines = answer.lines();
-    let title = lines.next().unwrap_or_default().trim().trim_start_matches('#').trim().trim_start_matches("Title:").trim().trim_matches('"').trim_end_matches('.').trim().to_owned();
+    let title = lines
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .trim_start_matches("Title:")
+        .trim()
+        .trim_matches('"')
+        .trim_end_matches('.')
+        .trim()
+        .to_owned();
     let body: Vec<&str> = lines.map(str::trim_end).collect();
     let body = body.join("\n").trim().trim_start_matches("Description:").trim().trim_end_matches("```").trim().to_owned();
     (title, body)
@@ -231,7 +242,11 @@ impl ChangesPage {
                         dove_git::stage(&root, &files)?;
                         let message = if message.is_empty() {
                             let staged = dove_git::sync::staged_patch(&root)?;
-                            ai::commit_message(&dove_agents::native::complete(ai::ROLE, ai::commit_system(&style), &ai::commit_prompt(&staged))?)
+                            ai::commit_message(&dove_agents::native::complete(
+                                ai::ROLE,
+                                ai::commit_system(&style),
+                                &ai::commit_prompt(&staged),
+                            )?)
                         } else {
                             message
                         };
@@ -378,9 +393,11 @@ impl ChangesPage {
             if ids.is_empty() {
                 return Err(format!("{head} has no commits that {base} doesn't."));
             }
-            let messages: Vec<String> = ids.iter().rev().filter_map(|id| dove_git::log::commit_detail(&root, id).ok()).map(|detail| detail.message).collect();
+            let messages: Vec<String> =
+                ids.iter().rev().filter_map(|id| dove_git::log::commit_detail(&root, id).ok()).map(|detail| detail.message).collect();
             let files = branchwork::compare(&root, &base, &head).map_err(|error| format!("{error:#}"))?;
-            let answer = dove_agents::native::complete(ai::ROLE, PR_SYSTEM, &pr_prompt(&messages, &files)).map_err(|error| format!("{error:#}"))?;
+            let answer =
+                dove_agents::native::complete(ai::ROLE, PR_SYSTEM, &pr_prompt(&messages, &files)).map_err(|error| format!("{error:#}"))?;
             Ok((pr_text(&answer), ids.len()))
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -423,12 +440,15 @@ impl ChangesPage {
         }
         open.opening = true;
         let body = open.body.read(cx).value().to_string();
-        let (head, base, draft, reviewers, prereview) = (open.head.clone(), open.base.clone(), open.draft, open.reviewers.clone(), open.prereview);
+        let (head, base, draft, reviewers, prereview) =
+            (open.head.clone(), open.base.clone(), open.draft, open.reviewers.clone(), open.prereview);
         let job = cx.background_executor().spawn(async move {
             if branchwork::unpushed(&root) {
                 dove_git::sync::push(&root).map_err(|error| format!("{error:#}"))?;
             }
-            conversation::create(&root, &head, &base, &title, &body, draft, &reviewers).map_err(|error| error.to_string()).map(|number| (number, title))
+            conversation::create(&root, &head, &base, &title, &body, draft, &reviewers)
+                .map_err(|error| error.to_string())
+                .map(|number| (number, title))
         });
         cx.spawn_in(window, async move |this, cx| {
             let opened = job.await;
@@ -467,7 +487,8 @@ impl ChangesPage {
         let rows: Vec<Row> = match &open.people {
             None => vec![Row::Item(Item::new("Reading who can review\u{2026}", |_, _, _, _| {}))],
             Some(people) => {
-                let free: Vec<String> = people.iter().filter(|login| !open.reviewers.contains(login) && Some(*login) != me.as_ref()).cloned().collect();
+                let free: Vec<String> =
+                    people.iter().filter(|login| !open.reviewers.contains(login) && Some(*login) != me.as_ref()).cloned().collect();
                 if free.is_empty() {
                     vec![Row::Item(Item::new("Nobody else can review here", |_, _, _, _| {}))]
                 } else {
@@ -581,7 +602,14 @@ impl ChangesPage {
         let current = self.current_branch_name(cx);
         let now = super::gitkit::now_unix();
         let mut section = div().flex().flex_col().child(
-            div().flex().flex_none().items_center().pt(px(12.)).pb(px(4.)).px(px(14.)).child(crate::kit::section_label(format!("Put aside \u{b7} {}", self.side.work.stashes.len()), t.text_muted)),
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .pt(px(12.))
+                .pb(px(4.))
+                .px(px(14.))
+                .child(crate::kit::section_label(format!("Put aside \u{b7} {}", self.side.work.stashes.len()), t.text_muted)),
         );
         for stash in &self.side.work.stashes {
             let (index, apply, dropped) = (stash.index, stash.clone(), stash.clone());
@@ -608,9 +636,17 @@ impl ChangesPage {
                             .flex_col()
                             .gap(px(2.))
                             .child(div().line_clamp(2).text_size(px(12.5)).line_height(px(17.)).text_color(t.text).child(name))
-                            .child(div().text_size(px(11.5)).text_color(t.text_muted).child(format!("{} \u{b7} {files}", stash_age(now - stash.time)))),
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(t.text_muted)
+                                    .child(format!("{} \u{b7} {files}", stash_age(now - stash.time))),
+                            ),
                     )
-                    .child(Btn::new(("changes-stash-apply", index), "Apply").on_click(cx.listener(move |this, _, window, cx| this.apply_stash(apply.clone(), false, window, cx))))
+                    .child(
+                        Btn::new(("changes-stash-apply", index), "Apply")
+                            .on_click(cx.listener(move |this, _, window, cx| this.apply_stash(apply.clone(), false, window, cx))),
+                    )
                     .child(
                         div()
                             .id(("changes-stash-drop", index))
@@ -640,7 +676,17 @@ impl ChangesPage {
             .border_b_1()
             .border_color(t.veil(0x0f))
             .child(Icon::new(IconName::GitCompare).size(px(12.)).text_color(t.text_secondary))
-            .child(div().flex().flex_1().min_w_0().items_center().gap(px(8.)).child(mono(&compare.head).min_w_0().truncate()).child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child("compared with")).child(mono(&compare.base).flex_none()))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(mono(&compare.head).min_w_0().truncate())
+                    .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child("compared with"))
+                    .child(mono(&compare.base).flex_none()),
+            )
             .child(div().flex_none().w(px(4.)))
             .child(
                 div()
@@ -674,7 +720,17 @@ impl ChangesPage {
                     }))
                     .child(Icon::new(IconName::X).size(px(13.)).text_color(t.text_muted)),
             );
-        let card = div().flex().flex_col().mx(px(12.)).mt(px(8.)).rounded(px(10.)).bg(t.chrome_bg).border_1().border_color(t.veil(0x14)).overflow_hidden().child(head);
+        let card = div()
+            .flex()
+            .flex_col()
+            .mx(px(12.))
+            .mt(px(8.))
+            .rounded(px(10.))
+            .bg(t.chrome_bg)
+            .border_1()
+            .border_color(t.veil(0x14))
+            .overflow_hidden()
+            .child(head);
         let card = match &compare.read {
             None => card.child(div().p(px(12.)).child(crate::kit::skeleton("changes-compare-skeleton", relative(0.6).into(), 10., t, cx))),
             Some(Err(error)) => card.child(div().p(px(12.)).text_size(px(12.)).text_color(t.text_muted).child(error.clone())),
@@ -692,7 +748,12 @@ impl ChangesPage {
                         .child(div().text_size(px(12.5)).text_color(t.text).child(format!("{} ahead", commits(comparison.ahead))))
                         .child(div().text_size(px(12.5)).text_color(t.text_muted).child(format!("{} behind", comparison.behind)))
                         .child(div().flex_1())
-                        .child(div().text_size(px(12.)).text_color(t.text_muted).child(format!("{} \u{b7} +{} \u{2212}{}", model::files(comparison.files.len()), comparison.added(), comparison.removed()))),
+                        .child(div().text_size(px(12.)).text_color(t.text_muted).child(format!(
+                            "{} \u{b7} +{} \u{2212}{}",
+                            model::files(comparison.files.len()),
+                            comparison.added(),
+                            comparison.removed()
+                        ))),
                 );
                 for file in &comparison.files {
                     let (name, folder) = model::name_and_folder(&file.path);
@@ -726,18 +787,8 @@ impl ChangesPage {
             Ask::Open(open) => self.render_open_pr(open, &t, cx),
         };
         Some(
-            deferred(
-                div()
-                    .id("changes-ask-layer")
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .occlude()
-                    .child(card),
-            )
-            .into_any_element(),
+            deferred(div().id("changes-ask-layer").absolute().inset_0().flex().items_center().justify_center().occlude().child(card))
+                .into_any_element(),
         )
     }
 
@@ -750,14 +801,39 @@ impl ChangesPage {
         let local = if ask.remote { ask.branch.split_once('/').map_or(ask.branch.as_str(), |(_, name)| name) } else { ask.branch.as_str() };
         let agents = crate::tasks::counts_of(Some(self.deps.project.read(cx).root()), cx).0;
         let on = ask.from.clone().unwrap_or_else(|| "this branch".into());
-        let commit_note = if self.commit.message.read(cx).value().trim().is_empty() { format!("On {on}, with a message AI writes from them.") } else { format!("On {on}, with the message in the box.") };
+        let commit_note = if self.commit.message.read(cx).value().trim().is_empty() {
+            format!("On {on}, with a message AI writes from them.")
+        } else {
+            format!("On {on}, with the message in the box.")
+        };
         let options = div()
             .flex()
             .flex_col()
             .gap(px(6.))
-            .child(option(("switch-carry", 0usize), ask.carry == Carry::Along, "Bring them along", format!("They stay changed on {local}. Works when nothing clashes."), t, cx.listener(|this, _, _, cx| this.set_carry(Carry::Along, cx))))
-            .child(option(("switch-carry", 1usize), ask.carry == Carry::Aside, "Put them aside (stash)", "Get them back later from Branches.".into(), t, cx.listener(|this, _, _, cx| this.set_carry(Carry::Aside, cx))))
-            .child(option(("switch-carry", 2usize), ask.carry == Carry::Commit, "Commit them first", commit_note, t, cx.listener(|this, _, _, cx| this.set_carry(Carry::Commit, cx))));
+            .child(option(
+                ("switch-carry", 0usize),
+                ask.carry == Carry::Along,
+                "Bring them along",
+                format!("They stay changed on {local}. Works when nothing clashes."),
+                t,
+                cx.listener(|this, _, _, cx| this.set_carry(Carry::Along, cx)),
+            ))
+            .child(option(
+                ("switch-carry", 1usize),
+                ask.carry == Carry::Aside,
+                "Put them aside (stash)",
+                "Get them back later from Branches.".into(),
+                t,
+                cx.listener(|this, _, _, cx| this.set_carry(Carry::Aside, cx)),
+            ))
+            .child(option(
+                ("switch-carry", 2usize),
+                ask.carry == Carry::Commit,
+                "Commit them first",
+                commit_note,
+                t,
+                cx.listener(|this, _, _, cx| this.set_carry(Carry::Commit, cx)),
+            ));
         let body = div()
             .flex()
             .flex_col()
@@ -769,12 +845,13 @@ impl ChangesPage {
             .child(options)
             .when(agents > 0, |this| {
                 this.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(7.))
-                        .child(Icon::new(IconName::Bot).size(px(19.)).text_color(t.text_muted))
-                        .child(div().text_size(px(12.)).text_color(t.text_muted).child(if agents == 1 { "1 agent keeps working on its own branch either way.".to_owned() } else { format!("{agents} agents keep working on their own branches either way.") })),
+                    div().flex().items_center().gap(px(7.)).child(Icon::new(IconName::Bot).size(px(19.)).text_color(t.text_muted)).child(
+                        div().text_size(px(12.)).text_color(t.text_muted).child(if agents == 1 {
+                            "1 agent keeps working on its own branch either way.".to_owned()
+                        } else {
+                            format!("{agents} agents keep working on their own branches either way.")
+                        }),
+                    ),
                 )
             });
         let foot = foot(t)
@@ -802,8 +879,22 @@ impl ChangesPage {
             .flex()
             .flex_col()
             .gap(px(6.))
-            .child(option(("pull-mode", 0usize), ask.mode == PullMode::Rebase, &format!("Put {ours} on top (rebase)"), format!("Clean, straight history.{}", recommended(PullMode::Rebase)), t, cx.listener(|this, _, _, cx| this.set_pull_mode(PullMode::Rebase, cx))))
-            .child(option(("pull-mode", 1usize), ask.mode == PullMode::Merge, "Merge them together", format!("Keeps both lines of history, adds a merge commit.{}", recommended(PullMode::Merge)), t, cx.listener(|this, _, _, cx| this.set_pull_mode(PullMode::Merge, cx))));
+            .child(option(
+                ("pull-mode", 0usize),
+                ask.mode == PullMode::Rebase,
+                &format!("Put {ours} on top (rebase)"),
+                format!("Clean, straight history.{}", recommended(PullMode::Rebase)),
+                t,
+                cx.listener(|this, _, _, cx| this.set_pull_mode(PullMode::Rebase, cx)),
+            ))
+            .child(option(
+                ("pull-mode", 1usize),
+                ask.mode == PullMode::Merge,
+                "Merge them together",
+                format!("Keeps both lines of history, adds a merge commit.{}", recommended(PullMode::Merge)),
+                t,
+                cx.listener(|this, _, _, cx| this.set_pull_mode(PullMode::Merge, cx)),
+            ));
         let body = div()
             .flex()
             .flex_col()
@@ -811,7 +902,13 @@ impl ChangesPage {
             .pt(px(18.))
             .px(px(20.))
             .pb(px(20.))
-            .child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text_secondary).child(diverged_words(&ask.diverged, &ask.remote)))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .line_height(px(18.))
+                    .text_color(t.text_secondary)
+                    .child(diverged_words(&ask.diverged, &ask.remote)),
+            )
             .child(options);
         let always = ask.always;
         let foot = foot(t)
@@ -869,20 +966,15 @@ impl ChangesPage {
                 .on_click(cx.listener(|this, _, window, cx| this.write_pr_text(window, cx)))
                 .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple))
         };
-        let title = div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(label("Title"))
-            .child(
-                crate::kit::field(t)
-                    .h(px(32.))
-                    .px(px(10.))
-                    .gap(px(7.))
-                    .rounded(px(7.))
-                    .child(div().flex_1().child(Input::new(&open.title).appearance(false).px_0().py_0().text_size(px(12.5))))
-                    .child(sparkle("open-pr-title-ai")),
-            );
+        let title = div().flex().flex_col().gap(px(6.)).child(label("Title")).child(
+            crate::kit::field(t)
+                .h(px(32.))
+                .px(px(10.))
+                .gap(px(7.))
+                .rounded(px(7.))
+                .child(div().flex_1().child(Input::new(&open.title).appearance(false).px_0().py_0().text_size(px(12.5))))
+                .child(sparkle("open-pr-title-ai")),
+        );
         let written = if open.writing {
             "Writing\u{2026}".to_owned()
         } else {
@@ -912,15 +1004,16 @@ impl ChangesPage {
                 ),
             )
             .child(
-                crate::kit::field(t)
-                    .flex_col()
-                    .items_start()
-                    .py(px(8.))
-                    .px(px(10.))
-                    .rounded(px(7.))
-                    .child(div().w_full().text_color(t.text_secondary).line_height(px(17.)).child(Textarea::new(&open.body).appearance(false).xsmall().text_size(px(12.)))),
+                crate::kit::field(t).flex_col().items_start().py(px(8.)).px(px(10.)).rounded(px(7.)).child(
+                    div()
+                        .w_full()
+                        .text_color(t.text_secondary)
+                        .line_height(px(17.))
+                        .child(Textarea::new(&open.body).appearance(false).xsmall().text_size(px(12.))),
+                ),
             );
-        let mut reviewers = div().flex().items_center().gap(px(10.)).child(div().text_size(px(12.)).text_color(t.text_secondary).child("Reviewers"));
+        let mut reviewers =
+            div().flex().items_center().gap(px(10.)).child(div().text_size(px(12.)).text_color(t.text_secondary).child("Reviewers"));
         for (ix, login) in open.reviewers.iter().enumerate() {
             let who = login.clone();
             reviewers = reviewers.child(
@@ -989,7 +1082,8 @@ impl ChangesPage {
                     }))
                     .child(div().text_size(px(12.)).text_color(t.text_secondary).child("Draft")),
             );
-        let body = div().flex().flex_col().gap(px(12.)).pt(px(18.)).px(px(20.)).pb(px(20.)).child(title).child(description).child(reviewers);
+        let body =
+            div().flex().flex_col().gap(px(12.)).pt(px(18.)).px(px(20.)).pb(px(20.)).child(title).child(description).child(reviewers);
         let prereview = open.prereview;
         let opening = open.opening;
         let foot = foot(t)
@@ -1028,7 +1122,11 @@ impl ChangesPage {
                     .cursor_pointer()
                     .hover(|this| this.opacity(0.9))
                     .on_click(cx.listener(|this, _, window, cx| this.open_pr(window, cx)))
-                    .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(white()).child(if opening { "Opening\u{2026}" } else { "Open pull request" })),
+                    .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(white()).child(if opening {
+                        "Opening\u{2026}"
+                    } else {
+                        "Open pull request"
+                    })),
             );
         let route = format!("{} \u{2192} {}", open.head, open.base);
         dialog(540., t).child(head(IconName::GitPullRequest, 12., "Open a pull request".into(), Some(route), t, cx)).child(body).child(foot)
@@ -1063,7 +1161,11 @@ fn head(icon: IconName, size: f32, title: String, route: Option<String>, t: &Tok
         .border_color(t.veil(0x0f))
         .child(Icon::new(icon).size(px(size)).text_color(if icon == IconName::GitPullRequest { t.green } else { t.text_secondary }))
         .child(div().flex_none().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title))
-        .when_some(route, |this, route| this.child(div().min_w_0().truncate().font_family(t.mono_font.clone()).text_size(px(11.5)).text_color(t.text_muted).child(route)))
+        .when_some(route, |this, route| {
+            this.child(
+                div().min_w_0().truncate().font_family(t.mono_font.clone()).text_size(px(11.5)).text_color(t.text_muted).child(route),
+            )
+        })
         .child(div().flex_1())
         .child(
             div()
@@ -1079,11 +1181,28 @@ fn head(icon: IconName, size: f32, title: String, route: Option<String>, t: &Tok
 
 /// A question's foot, where its buttons sit.
 fn foot(t: &Tokens) -> Div {
-    div().flex().flex_none().items_center().gap(px(8.)).pt(px(12.)).pb(px(12.)).pl(px(20.)).pr(px(16.)).border_t_1().border_color(t.veil(0x12))
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(8.))
+        .pt(px(12.))
+        .pb(px(12.))
+        .pl(px(20.))
+        .pr(px(16.))
+        .border_t_1()
+        .border_color(t.veil(0x12))
 }
 
 /// One of a question's answers: a radio, its words and what it means.
-fn option(id: impl Into<ElementId>, on: bool, title: &str, detail: String, t: &Tokens, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Stateful<Div> {
+fn option(
+    id: impl Into<ElementId>,
+    on: bool,
+    title: &str,
+    detail: String,
+    t: &Tokens,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
     div()
         .id(id)
         .control(accesskit::Role::RadioButton, title.to_string(), t)
@@ -1141,14 +1260,22 @@ mod tests {
     #[test]
     fn the_pull_says_who_moved_and_whether_lines_meet() {
         let clean = Diverged { theirs: 3, ours: 2, clean: true };
-        assert_eq!(diverged_words(&clean, "GitHub"), "GitHub has 3 commits you don't. You have 2 it doesn't. They don't touch the same lines.");
+        assert_eq!(
+            diverged_words(&clean, "GitHub"),
+            "GitHub has 3 commits you don't. You have 2 it doesn't. They don't touch the same lines."
+        );
         let clash = Diverged { theirs: 1, ours: 1, clean: false };
-        assert_eq!(diverged_words(&clash, "origin"), "origin has 1 commit you don't. You have 1 it doesn't. Some of the same lines changed on both sides.");
+        assert_eq!(
+            diverged_words(&clash, "origin"),
+            "origin has 1 commit you don't. You have 1 it doesn't. Some of the same lines changed on both sides."
+        );
     }
 
     #[test]
     fn ai_answers_split_into_title_and_description() {
-        let (title, body) = pr_text("Title: Make the gutter debounce configurable.\n\nAdds gutter.debounce_ms (default 150) to settings.\nTests: 2 new, all 34 pass.\n");
+        let (title, body) = pr_text(
+            "Title: Make the gutter debounce configurable.\n\nAdds gutter.debounce_ms (default 150) to settings.\nTests: 2 new, all 34 pass.\n",
+        );
         assert_eq!(title, "Make the gutter debounce configurable");
         assert_eq!(body, "Adds gutter.debounce_ms (default 150) to settings.\nTests: 2 new, all 34 pass.");
         let (title, body) = pr_text("```\n# Fix flicker on save\nThe gutter no longer redraws twice.\n```");

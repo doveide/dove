@@ -110,13 +110,7 @@ mod tests {
     use super::*;
 
     fn monitor(x: f32, scale: f32, primary: bool) -> Monitor {
-        Monitor {
-            id: format!("m{x}"),
-            bounds: Rect::new(x, 0., 1920., 1080.),
-            work: Rect::new(x, 0., 1920., 1040.),
-            scale,
-            primary,
-        }
+        Monitor { id: format!("m{x}"), bounds: Rect::new(x, 0., 1920., 1080.), work: Rect::new(x, 0., 1920., 1040.), scale, primary }
     }
 
     #[test]

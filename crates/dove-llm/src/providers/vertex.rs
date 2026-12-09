@@ -139,12 +139,13 @@ impl Target {
                 format!("https://{}/{API_VERSION}", endpoint_host(&location))
             }
             (_, concrete) => {
-                let project = auth.project_id.clone().or_else(|| google_vertex_adc::project(env)).ok_or(
-                    "Vertex AI requires a project ID. Set GOOGLE_CLOUD_PROJECT/GCP_PROJECT/GCLOUD_PROJECT.",
-                )?;
-                let location = google_vertex_adc::location(env).ok_or(
-                    "Vertex AI requires a location. Set GOOGLE_VERTEX_LOCATION/GOOGLE_CLOUD_LOCATION/VERTEX_LOCATION.",
-                )?;
+                let project = auth
+                    .project_id
+                    .clone()
+                    .or_else(|| google_vertex_adc::project(env))
+                    .ok_or("Vertex AI requires a project ID. Set GOOGLE_CLOUD_PROJECT/GCP_PROJECT/GCLOUD_PROJECT.")?;
+                let location = google_vertex_adc::location(env)
+                    .ok_or("Vertex AI requires a location. Set GOOGLE_VERTEX_LOCATION/GOOGLE_CLOUD_LOCATION/VERTEX_LOCATION.")?;
                 let origin = concrete.unwrap_or_else(|| format!("https://{}/{API_VERSION}", endpoint_host(&location)));
                 format!("{origin}/projects/{project}/locations/{location}")
             }
@@ -196,16 +197,25 @@ mod tests {
         let ctx = Context {
             system: vec!["sys".into()],
             messages: vec![user("read a")],
-            tools: vec![ToolSpec { name: "read".into(), description: "Read".into(), parameters: json!({ "type": "object" }), strict: false }],
+            tools: vec![ToolSpec {
+                name: "read".into(),
+                description: "Read".into(),
+                parameters: json!({ "type": "object" }),
+                strict: false,
+            }],
         };
-        let (events, message) = collect(&VertexProvider, &vertex("https://{location}-aiplatform.googleapis.com"), &ctx, &StreamOptions::default(), &auth);
+        let (events, message) =
+            collect(&VertexProvider, &vertex("https://{location}-aiplatform.googleapis.com"), &ctx, &StreamOptions::default(), &auth);
         assert_eq!(message.stop_reason, StopReason::ToolUse, "{:?}", message.error_message);
         assert_eq!(text_of(&events), "Let me check.");
         let Content::ToolCall { name, arguments, .. } = &message.content[1] else { panic!() };
         assert_eq!((name.as_str(), arguments), ("read", &json!({ "path": "a" })));
         assert_eq!((message.usage.input, message.usage.output), (50, 7));
         let request = requests.recv().unwrap();
-        assert_eq!(request.path, "/v1beta1/projects/proj/locations/us-central1/publishers/google/models/gemini-3.1-pro-preview:streamGenerateContent?alt=sse");
+        assert_eq!(
+            request.path,
+            "/v1beta1/projects/proj/locations/us-central1/publishers/google/models/gemini-3.1-pro-preview:streamGenerateContent?alt=sse"
+        );
         assert_eq!(request.header("authorization"), Some("Bearer ya29.adc"));
         assert_eq!(request.body["safetySettings"][0], json!({ "category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "OFF" }));
         assert!(request.body["contents"].is_array());
@@ -216,7 +226,12 @@ mod tests {
         let first = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"one \"}]},\"finishReason\":\"CONTINUATION\",\"continuationToken\":\"ct\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":2}}\n\n";
         let second = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"two\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":12,\"candidatesTokenCount\":1}}\n\n";
         let (base, requests) = serve(vec![sse(first), sse(second)]);
-        let auth = ResolvedAuth { kind: AuthKind::ApiKey, token: "AIza-key".into(), base_url: Some(format!("{base}/v1beta1")), ..Default::default() };
+        let auth = ResolvedAuth {
+            kind: AuthKind::ApiKey,
+            token: "AIza-key".into(),
+            base_url: Some(format!("{base}/v1beta1")),
+            ..Default::default()
+        };
         let ctx = Context { system: vec![], messages: vec![user("long")], tools: vec![] };
         let (events, message) = collect(&VertexProvider, &vertex(""), &ctx, &StreamOptions::default(), &auth);
         assert_eq!(message.stop_reason, StopReason::Stop, "{:?}", message.error_message);
@@ -227,7 +242,8 @@ mod tests {
         assert_eq!(request.header("x-goog-api-key"), Some("AIza-key"));
         assert_eq!(requests.recv().unwrap().body["continuationToken"], "ct");
 
-        let (base, _r) = serve(vec![(403, "application/json", br#"{"error":{"code":403,"message":"denied","status":"PERMISSION_DENIED"}}"#.to_vec())]);
+        let (base, _r) =
+            serve(vec![(403, "application/json", br#"{"error":{"code":403,"message":"denied","status":"PERMISSION_DENIED"}}"#.to_vec())]);
         let auth = ResolvedAuth { kind: AuthKind::ApiKey, token: "k".into(), base_url: Some(base), ..Default::default() };
         let (_, message) = collect(&VertexProvider, &vertex(""), &ctx, &StreamOptions::default(), &auth);
         assert_eq!(crate::classify_error(None, message.error_message.as_deref().unwrap()), crate::ErrorClass::Auth);
@@ -235,10 +251,20 @@ mod tests {
 
     #[test]
     fn targets_from_the_environment() {
-        let env = |pairs: &'static [(&'static str, &'static str)]| move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).to_owned());
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).to_owned())
+        };
         let key = ResolvedAuth { kind: AuthKind::ApiKey, token: "k".into(), ..Default::default() };
-        let target = Target::resolve(&vertex("https://{location}-aiplatform.googleapis.com"), &key, &env(&[("GOOGLE_CLOUD_LOCATION", "europe-west4")])).unwrap();
-        assert_eq!(target.url("m"), "https://europe-west4-aiplatform.googleapis.com/v1beta1/publishers/google/models/m:streamGenerateContent?alt=sse");
+        let target = Target::resolve(
+            &vertex("https://{location}-aiplatform.googleapis.com"),
+            &key,
+            &env(&[("GOOGLE_CLOUD_LOCATION", "europe-west4")]),
+        )
+        .unwrap();
+        assert_eq!(
+            target.url("m"),
+            "https://europe-west4-aiplatform.googleapis.com/v1beta1/publishers/google/models/m:streamGenerateContent?alt=sse"
+        );
         assert!(target.global_fallback);
         let adc = ResolvedAuth::default();
         let error = Target::resolve(&vertex(""), &adc, &env(&[("GOOGLE_CLOUD_LOCATION", "us")])).err().unwrap();

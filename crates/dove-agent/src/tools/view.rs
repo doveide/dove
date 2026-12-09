@@ -49,9 +49,7 @@ pub fn bracket_pairs(lines: &[&str]) -> Vec<(u32, u32)> {
                         mode = Mode::Block;
                         at += 1;
                     }
-                    b'#' if (at == 0 || bytes[at - 1].is_ascii_whitespace())
-                        && next.is_none_or(|c| c == b' ' || c == b'\t') =>
-                    {
+                    b'#' if (at == 0 || bytes[at - 1].is_ascii_whitespace()) && next.is_none_or(|c| c == b' ' || c == b'\t') => {
                         break;
                     }
                     b'"' | b'\'' if bytes[at..].starts_with(&[byte; 3]) => {
@@ -60,8 +58,8 @@ pub fn bracket_pairs(lines: &[&str]) -> Vec<(u32, u32)> {
                     }
                     b'"' => at = skip_quoted(bytes, at, b'"'),
                     b'\'' => {
-                        let is_lifetime = next.is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
-                            && bytes.get(at + 2).is_some_and(|&c| c != b'\'');
+                        let is_lifetime =
+                            next.is_some_and(|c| c.is_ascii_alphabetic() || c == b'_') && bytes.get(at + 2).is_some_and(|&c| c != b'\'');
                         if !is_lifetime && bytes[at + 1..].contains(&b'\'') {
                             at = skip_quoted(bytes, at, b'\'');
                         }

@@ -386,10 +386,23 @@ pub struct StreamOptions {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum StreamEvent {
-    TextDelta { index: usize, delta: String },
-    ThinkingDelta { index: usize, delta: String },
-    ToolCallStart { index: usize, id: String, name: String },
-    ToolCallDelta { index: usize, partial_json: String },
+    TextDelta {
+        index: usize,
+        delta: String,
+    },
+    ThinkingDelta {
+        index: usize,
+        delta: String,
+    },
+    ToolCallStart {
+        index: usize,
+        id: String,
+        name: String,
+    },
+    ToolCallDelta {
+        index: usize,
+        partial_json: String,
+    },
     /// Terminal, exactly once. `Error`/`Aborted` carry `error_message`.
     Done(AssistantMessage),
 }

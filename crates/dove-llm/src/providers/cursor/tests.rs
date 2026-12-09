@@ -87,10 +87,8 @@ fn fake_cursor(mut script: impl FnMut(usize, &Msg<'_>) -> Vec<Out> + Send + 'sta
                 };
                 {
                     let (slot, ready) = &*stream_slot;
-                    let mut guard = ready
-                        .wait_timeout_while(slot.lock().unwrap(), Duration::from_secs(30), |stream| stream.is_none())
-                        .unwrap()
-                        .0;
+                    let mut guard =
+                        ready.wait_timeout_while(slot.lock().unwrap(), Duration::from_secs(30), |stream| stream.is_none()).unwrap().0;
                     for out in outs {
                         match out {
                             Out::Frame(bytes) => {
@@ -239,8 +237,7 @@ fn streams_text_through_runsse_and_appends_the_run_request() {
         vec![thinking_delta("Let me think."), text_delta("Hello"), text_delta(" world"), turn_ended(1200, 40, 1000), end_ok(), Out::Close]
     });
     let model = cursor_model(&server.base, "composer-2.5");
-    let (events, message) =
-        collect(&CursorProvider, &model, &ctx(vec![user("hi")]), &opts("session-text"), &api_key("cursor-token"));
+    let (events, message) = collect(&CursorProvider, &model, &ctx(vec![user("hi")]), &opts("session-text"), &api_key("cursor-token"));
     assert_eq!(message.stop_reason, StopReason::Stop, "{:?}", message.error_message);
     assert_eq!(crate::providers::test_support::text_of(&events), "Hello world");
     assert!(matches!(&message.content[0], Content::Thinking { thinking, .. } if thinking == "Let me think."));
@@ -409,9 +406,7 @@ fn request_context_blobs_prechecks_and_queries_are_answered() {
 
 #[test]
 fn an_end_stream_error_settles_the_turn_with_its_class() {
-    let server = fake_cursor(|_, _| {
-        vec![text_delta("partial"), end_error(json!({"error": {"code": "resource_exhausted"}})), Out::Close]
-    });
+    let server = fake_cursor(|_, _| vec![text_delta("partial"), end_error(json!({"error": {"code": "resource_exhausted"}})), Out::Close]);
     let model = cursor_model(&server.base, "composer-2.5");
     let (_, message) = collect(&CursorProvider, &model, &ctx(vec![user("hi")]), &opts("session-err"), &api_key("t"));
     assert_eq!(message.stop_reason, StopReason::Error);
@@ -505,13 +500,7 @@ fn a_later_request_resumes_with_results_and_the_cached_checkpoint() {
         is_error: false,
         timestamp: 5,
     });
-    let (_, second) = collect(
-        &CursorProvider,
-        &model,
-        &ctx(vec![user("read"), call, result]),
-        &opts("session-resume"),
-        &api_key("t"),
-    );
+    let (_, second) = collect(&CursorProvider, &model, &ctx(vec![user("read"), call, result]), &opts("session-resume"), &api_key("t"));
     assert_eq!(second.stop_reason, StopReason::Stop, "{:?}", second.error_message);
     let state = states.recv().unwrap();
     let action = states.recv().unwrap();

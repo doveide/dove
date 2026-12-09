@@ -104,10 +104,7 @@ pub fn managed(registry: &Registry, server: &Server, machine: &Machine) -> Optio
     let servers = machine.servers_dir.as_deref()?;
     let installs = install::installed(servers, server.install_dir_name()?);
     let pinned = server.pinned_version();
-    let (marker, dir) = installs
-        .iter()
-        .find(|(marker, _)| Some(marker.version.as_str()) == pinned)
-        .or_else(|| installs.first())?;
+    let (marker, dir) = installs.iter().find(|(marker, _)| Some(marker.version.as_str()) == pinned).or_else(|| installs.first())?;
     let node = match server.install.as_ref()? {
         Install::Npm { .. } => Some(node(registry, machine)?.program),
         _ => None,
@@ -216,21 +213,13 @@ pub fn sibling_npm(node: &Path) -> Option<PathBuf> {
 
 /// A virtual environment's Python.
 pub fn venv_python(venv: &Path) -> PathBuf {
-    if cfg!(windows) {
-        venv.join("Scripts").join("python.exe")
-    } else {
-        venv.join("bin").join("python")
-    }
+    if cfg!(windows) { venv.join("Scripts").join("python.exe") } else { venv.join("bin").join("python") }
 }
 
 /// Whether `version` ("v24.17.0", "22.22") is at least `min`, by number.
 pub fn version_at_least(version: &str, min: &str) -> bool {
     let numbers = |text: &str| -> Vec<u64> {
-        text.trim()
-            .trim_start_matches('v')
-            .split(['.', '-', '+'])
-            .map_while(|part| part.parse().ok())
-            .collect()
+        text.trim().trim_start_matches('v').split(['.', '-', '+']).map_while(|part| part.parse().ok()).collect()
     };
     let (have, want) = (numbers(version), numbers(min));
     if have.is_empty() {
@@ -305,7 +294,8 @@ mod tests {
         assert_eq!(locate(registry, toml, &machine, &Custom::default()).unwrap().origin, Origin::Managed { version: "0.10.0".into() });
 
         // The user's path comes first, and their arguments replace the registry's.
-        let custom = Custom { path: Some(PathBuf::from("/opt/taplo")), args: Some(vec!["lsp".into(), "stdio".into(), "--log-spans".into()]) };
+        let custom =
+            Custom { path: Some(PathBuf::from("/opt/taplo")), args: Some(vec!["lsp".into(), "stdio".into(), "--log-spans".into()]) };
         let found = locate(registry, toml, &machine, &custom).unwrap();
         assert_eq!((found.program.as_path(), found.origin), (Path::new("/opt/taplo"), Origin::Custom));
         assert_eq!(found.args, ["lsp", "stdio", "--log-spans"]);

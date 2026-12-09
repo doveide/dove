@@ -68,12 +68,7 @@ impl FunctionPicker {
 
     fn rank(&mut self, cx: &mut Context<Self>) {
         let query = self.search.read(cx).value().to_string();
-        self.matches = fuzzy::rank(
-            &query,
-            self.binary.functions.iter().map(|function| function.name.as_str()),
-            false,
-            LIMIT,
-        );
+        self.matches = fuzzy::rank(&query, self.binary.functions.iter().map(|function| function.name.as_str()), false, LIMIT);
         self.highlight = 0;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
@@ -174,29 +169,12 @@ impl Render for FunctionPicker {
                     .rounded(px(8.))
                     .bg(t.raised_bg)
                     .child(Icon::new(IconName::Search).small().text_color(t.text_muted))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.search).small().appearance(false).px_0().text_size(px(12.5))),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(t.text_muted)
-                            .child(format!("{} functions", self.binary.functions.len())),
-                    ),
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.search).small().appearance(false).px_0().text_size(px(12.5))))
+                    .child(div().text_size(px(11.)).text_color(t.text_muted).child(format!("{} functions", self.binary.functions.len()))),
             )
             .map(|this| {
                 if count == 0 {
-                    this.child(
-                        div()
-                            .px(px(8.))
-                            .py(px(10.))
-                            .text_size(px(12.))
-                            .text_color(t.text_muted)
-                            .child("No function matches"),
-                    )
+                    this.child(div().px(px(8.)).py(px(10.)).text_size(px(12.)).text_color(t.text_muted).child("No function matches"))
                 } else {
                     this.child(
                         uniform_list(
@@ -217,11 +195,5 @@ impl Render for FunctionPicker {
 
 /// The picker over the window, where the function row was clicked.
 pub(crate) fn overlay(picker: &Entity<FunctionPicker>, cx: &App) -> impl IntoElement + use<> {
-    deferred(
-        anchored()
-            .position(picker.read(cx).anchor())
-            .snap_to_window_with_margin(px(8.))
-            .child(picker.clone()),
-    )
-    .with_priority(1)
+    deferred(anchored().position(picker.read(cx).anchor()).snap_to_window_with_margin(px(8.)).child(picker.clone())).with_priority(1)
 }

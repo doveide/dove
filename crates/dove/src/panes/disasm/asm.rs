@@ -127,26 +127,15 @@ impl AsmPanel {
     }
 
     fn choose_binary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Disassemble".into()),
-        });
+        let paths =
+            cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Disassemble".into()) });
         let session = self.session.clone();
         cx.spawn_in(window, async move |_, cx| {
             let Ok(Ok(Some(paths))) = paths.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
             session.update(cx, |session, cx| {
                 // Its entry point's function, or its first: a start.
-                session.show(
-                    session::Request {
-                        binary: Some(path),
-                        source: None,
-                        function: Some("main".into()),
-                    },
-                    cx,
-                )
+                session.show(session::Request { binary: Some(path), source: None, function: Some("main".into()) }, cx)
             });
         })
         .detach();
@@ -165,13 +154,7 @@ impl AsmPanel {
             }
             (_, Some(insn)) => {
                 let was_shown = self.tip.as_ref().is_some_and(|tip| tip.shown);
-                self.tip = Some(Tip {
-                    row,
-                    insn,
-                    position,
-                    shown: false,
-                    over: false,
-                });
+                self.tip = Some(Tip { row, insn, position, shown: false, over: false });
                 // Within the grace of the last one, the next shows at once.
                 let delay = if was_shown { Duration::ZERO } else { motion::duration(TIP_DELAY, cx) };
                 self.tip_task = Some(cx.spawn(async move |this, cx| {
@@ -254,28 +237,20 @@ impl AsmPanel {
             .and_then(|focus| session.rows.get(focus))
             .and_then(|focus| focus.line)
             .or_else(|| Some((session.main_file?, session.editor_line?)));
-        let band = row.band.map(|band| {
-            if row.line.is_some() && row.line == focus_line {
-                band_emphasis(band, t)
-            } else {
-                band_color(band, t)
-            }
-        });
+        let band =
+            row.band.map(|band| if row.line.is_some() && row.line == focus_line { band_emphasis(band, t) } else { band_color(band, t) });
         let arrows = arrows_through(&session.arrows, ix);
         let active = session.hovered.or(session.selected);
         let arrows_canvas = (!arrows.is_empty()).then(|| {
             let accent = t.accent;
             let muted = t.line_number;
             let strong = t.text_secondary;
-            canvas(
-                |_, _, _| {},
-                move |bounds, _, window, _| paint_arrows(&arrows, active, bounds, accent, muted, strong, window),
-            )
-            .absolute()
-            .left(px(PAD_X))
-            .top_0()
-            .w(px(GUTTER))
-            .h(px(ROW_HEIGHT))
+            canvas(|_, _, _| {}, move |bounds, _, window, _| paint_arrows(&arrows, active, bounds, accent, muted, strong, window))
+                .absolute()
+                .left(px(PAD_X))
+                .top_0()
+                .w(px(GUTTER))
+                .h(px(ROW_HEIGHT))
         });
         let base = h_flex()
             .id(("disasm-row", ix))
@@ -329,35 +304,16 @@ impl AsmPanel {
                 let heat = session.hot.get(insn).copied().filter(|share| *share > 0.);
                 let max_heat = session.hot.iter().copied().fold(0f32, f32::max);
                 base.child(div().w(px(GUTTER)).flex_none())
-                    .child(
-                        div()
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .text_color(t.syntax.keyword)
-                            .child(row.mnemonic.clone()),
-                    )
+                    .child(div().flex_none().whitespace_nowrap().text_color(t.syntax.keyword).child(row.mnemonic.clone()))
                     .child(self.render_operands(ix, insn, session, t, cx))
                     .child(div().flex_1().min_w(px(8.)))
                     .when_some(heat, |this, share| {
                         let level = if max_heat > 0. { share / max_heat } else { 0. };
                         let color = mix(t.warning, t.danger, level);
-                        this.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top_0()
-                                .w(px(3.))
-                                .h(px(ROW_HEIGHT))
-                                .bg(color.opacity(0.35 + 0.65 * level)),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .mr(px(10.))
-                                .text_size(px(11.))
-                                .text_color(color)
-                                .child(format!("{:.1}%", share * 100.)),
-                        )
+                        this.child(div().absolute().left_0().top_0().w(px(3.)).h(px(ROW_HEIGHT)).bg(color.opacity(0.35 + 0.65 * level)))
+                            .child(
+                                div().flex_none().mr(px(10.)).text_size(px(11.)).text_color(color).child(format!("{:.1}%", share * 100.)),
+                            )
                     })
                     .when_some(row.line_label.clone(), |this, label| {
                         this.child(div().flex_none().text_size(px(11.)).text_color(t.line_number).child(label))
@@ -428,11 +384,7 @@ impl AsmPanel {
         if at < text.len() {
             parts.push(text[at..].to_owned().into_any_element());
         }
-        h_flex()
-            .flex_none()
-            .whitespace_nowrap()
-            .text_color(t.text)
-            .children(parts)
+        h_flex().flex_none().whitespace_nowrap().text_color(t.text).children(parts)
     }
 
     /// The instruction tooltip: what it does, its timing on the modelled
@@ -445,8 +397,7 @@ impl AsmPanel {
         let session = self.session.read(cx);
         let listing = session.listing.as_ref()?;
         let insn = listing.insns.get(tip_insn)?;
-        let description = isa::describe(listing.arch, &insn.mnemonic)
-            .unwrap_or_else(|| format!("{} instruction", listing.arch.label()));
+        let description = isa::describe(listing.arch, &insn.mnemonic).unwrap_or_else(|| format!("{} instruction", listing.arch.label()));
         let cpu = session.cpu_label();
         let insight = session.insight(tip_insn, cx);
         let action = insight.as_ref().and_then(|(_, kind)| match kind {
@@ -566,9 +517,7 @@ impl AsmPanel {
                 )
             })
             .with_animation("disasm-tip-in", Animation::new(fade), |tip, t| tip.opacity(t));
-        Some(
-            deferred(anchored().position(position).snap_to_window_with_margin(px(8.)).child(popover)).with_priority(1),
-        )
+        Some(deferred(anchored().position(position).snap_to_window_with_margin(px(8.)).child(popover)).with_priority(1))
     }
 
     fn render_asm(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -580,9 +529,7 @@ impl AsmPanel {
                 let cx: &Context<Self> = cx;
                 let session = this.session.read(cx);
                 let t = tokens(cx);
-                range
-                    .map(|ix| this.render_row(ix, session, &t, cx))
-                    .collect::<Vec<_>>()
+                range.map(|ix| this.render_row(ix, session, &t, cx)).collect::<Vec<_>>()
             }),
         )
         .size_full()
@@ -595,10 +542,9 @@ impl AsmPanel {
         let t = tokens(cx);
         let session = self.session.read(cx);
         match &session.ir {
-            Lazy::Idle | Lazy::Loading => loading(
-                if session.is_rust() { "Compiling with cargo for the IR…" } else { "Compiling for the IR…" },
-                &t,
-            ),
+            Lazy::Idle | Lazy::Loading => {
+                loading(if session.is_rust() { "Compiling with cargo for the IR…" } else { "Compiling for the IR…" }, &t)
+            }
             Lazy::Failed(message) => message_view(IconName::CircleAlert, message.clone(), &t),
             Lazy::Ready(rows) => {
                 let count = rows.len();
@@ -622,21 +568,10 @@ impl AsmPanel {
                                     .font_family(t.mono_font.clone())
                                     .text_size(px(CODE_SIZE))
                                     .when_some(row.band, |this, band| this.bg(band_color(band, &t)))
-                                    .child(
-                                        h_flex()
-                                            .flex_none()
-                                            .whitespace_nowrap()
-                                            .children(ir_tokens(&row.text, &t)),
-                                    )
+                                    .child(h_flex().flex_none().whitespace_nowrap().children(ir_tokens(&row.text, &t)))
                                     .child(div().flex_1().min_w(px(8.)))
                                     .when_some(row.line, |this, line| {
-                                        this.child(
-                                            div()
-                                                .flex_none()
-                                                .text_size(px(11.))
-                                                .text_color(t.line_number)
-                                                .child(format!(":{line}")),
-                                        )
+                                        this.child(div().flex_none().text_size(px(11.)).text_color(t.line_number).child(format!(":{line}")))
                                     })
                                     .into_any_element()
                             })
@@ -655,14 +590,9 @@ impl AsmPanel {
         let t = tokens(cx);
         let session = self.session.read(cx);
         match &session.remarks {
-            Lazy::Idle | Lazy::Loading => loading(
-                if session.is_rust() {
-                    "Compiling with cargo for the remarks…"
-                } else {
-                    "Compiling for the remarks…"
-                },
-                &t,
-            ),
+            Lazy::Idle | Lazy::Loading => {
+                loading(if session.is_rust() { "Compiling with cargo for the remarks…" } else { "Compiling for the remarks…" }, &t)
+            }
             Lazy::Failed(message) => message_view(IconName::CircleAlert, message.clone(), &t),
             Lazy::Ready(_) => {
                 let remarks = session.function_remarks();
@@ -685,10 +615,7 @@ impl AsmPanel {
                         };
                         let line = remark.line;
                         let workspace = session.workspace();
-                        let path = session
-                            .listing
-                            .as_ref()
-                            .and_then(|listing| listing.main_file().map(|(_, path)| path.to_path_buf()));
+                        let path = session.listing.as_ref().and_then(|listing| listing.main_file().map(|(_, path)| path.to_path_buf()));
                         h_flex()
                             .id(("disasm-remark", ix))
                             .w_full()
@@ -722,33 +649,19 @@ impl AsmPanel {
                                         .child(remark.pass.clone()),
                                 )
                             })
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(12.5))
-                                    .text_color(t.text_secondary)
-                                    .child(remark.message.clone()),
-                            )
+                            .child(div().flex_1().min_w_0().text_size(px(12.5)).text_color(t.text_secondary).child(remark.message.clone()))
                             .on_click(move |_, window, cx| {
                                 if let Some(path) = path.clone() {
                                     let workspace = workspace.clone();
                                     window.defer(cx, move |window, cx| {
-                                        let _ = workspace
-                                            .update(cx, |workspace, cx| workspace.open_file_at(path, line, 0, window, cx));
+                                        let _ = workspace.update(cx, |workspace, cx| workspace.open_file_at(path, line, 0, window, cx));
                                     });
                                 }
                             })
                             .into_any_element()
                     })
                     .collect();
-                v_flex()
-                    .id("disasm-remarks")
-                    .size_full()
-                    .py(px(10.))
-                    .overflow_y_scroll()
-                    .children(rows)
-                    .into_any_element()
+                v_flex().id("disasm-remarks").size_full().py(px(10.)).overflow_y_scroll().children(rows).into_any_element()
             }
         }
     }
@@ -759,11 +672,9 @@ impl AsmPanel {
         let session = self.session.read(cx);
         Some(match &session.status {
             Status::Ready => return None,
-            Status::Empty => message_view(
-                IconName::Binary,
-                "Put the cursor in a function and choose Show disassembly (or ⋯ → Choose binary)".into(),
-                &t,
-            ),
+            Status::Empty => {
+                message_view(IconName::Binary, "Put the cursor in a function and choose Show disassembly (or ⋯ → Choose binary)".into(), &t)
+            }
             Status::Loading(message) => loading(message.clone(), &t),
             Status::Error(message) => {
                 let session = self.session.clone();
@@ -774,22 +685,18 @@ impl AsmPanel {
                     .gap(px(10.))
                     .px(px(24.))
                     .child(Icon::new(IconName::CircleAlert).size(px(22.)).text_color(t.text_muted))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(t.text_secondary)
-                            .text_center()
-                            .child(message.clone()),
-                    )
+                    .child(div().text_size(px(12.5)).text_color(t.text_secondary).text_center().child(message.clone()))
                     .child(
                         h_flex()
                             .gap(px(8.))
-                            .child(chip_button("disasm-retry", IconName::RefreshCw, "Try again", &t).on_click(
-                                move |_, _, cx| session.update(cx, |session, cx| session.reload(cx)),
-                            ))
-                            .child(chip_button("disasm-choose", IconName::FolderOpen, "Choose binary…", &t).on_click(
-                                cx.listener(|this, _: &ClickEvent, window, cx| this.choose_binary(window, cx)),
-                            )),
+                            .child(
+                                chip_button("disasm-retry", IconName::RefreshCw, "Try again", &t)
+                                    .on_click(move |_, _, cx| session.update(cx, |session, cx| session.reload(cx))),
+                            )
+                            .child(
+                                chip_button("disasm-choose", IconName::FolderOpen, "Choose binary…", &t)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.choose_binary(window, cx))),
+                            ),
                     )
                     .into_any_element()
             }
@@ -813,16 +720,13 @@ fn trim_float(value: f32) -> String {
 fn label_tooltip(session: &Disasm, block: usize) -> Option<SharedString> {
     let listing = session.listing.as_ref()?;
     let (index, lp) = listing.cfg.loops.iter().enumerate().find(|(_, lp)| lp.header == block)?;
-    let mut text = format!(
-        "Loop header · depth {} · {} blocks",
-        lp.depth,
-        lp.blocks.len()
-    );
+    let mut text = format!("Loop header · depth {} · {} blocks", lp.depth, lp.blocks.len());
     if let Some(analysis) = session.analyses.get(&index).and_then(Lazy::ready)
-        && let Some(trip) = &analysis.facts.trip {
-            text.push_str(" · ");
-            text.push_str(&trip.describe());
-        }
+        && let Some(trip) = &analysis.facts.trip
+    {
+        text.push_str(" · ");
+        text.push_str(&trip.describe());
+    }
     Some(text.into())
 }
 
@@ -887,10 +791,7 @@ fn paint_arrows(
         }
         if part.starts || part.ends {
             let stub_end = if part.ends { end_x - px(4.) } else { end_x };
-            window.paint_quad(fill(
-                Bounds::new(point(x, mid - width / 2.), size(stub_end - x, width)),
-                color,
-            ));
+            window.paint_quad(fill(Bounds::new(point(x, mid - width / 2.), size(stub_end - x, width)), color));
         }
         if part.ends {
             let mut head = PathBuilder::fill();
@@ -909,9 +810,40 @@ fn paint_arrows(
 /// globals, types, numbers and comments.
 fn ir_tokens(text: &str, t: &Tokens) -> Vec<AnyElement> {
     const KEYWORDS: [&str; 34] = [
-        "define", "declare", "ret", "br", "label", "call", "load", "store", "alloca", "getelementptr", "icmp",
-        "fcmp", "phi", "select", "add", "sub", "mul", "fadd", "fsub", "fmul", "fdiv", "and", "or", "xor", "shl",
-        "lshr", "ashr", "zext", "sext", "trunc", "switch", "inbounds", "nuw", "nsw",
+        "define",
+        "declare",
+        "ret",
+        "br",
+        "label",
+        "call",
+        "load",
+        "store",
+        "alloca",
+        "getelementptr",
+        "icmp",
+        "fcmp",
+        "phi",
+        "select",
+        "add",
+        "sub",
+        "mul",
+        "fadd",
+        "fsub",
+        "fmul",
+        "fdiv",
+        "and",
+        "or",
+        "xor",
+        "shl",
+        "lshr",
+        "ashr",
+        "zext",
+        "sext",
+        "trunc",
+        "switch",
+        "inbounds",
+        "nuw",
+        "nsw",
     ];
     if let Some(comment) = text.find(';') {
         let mut parts = ir_tokens(&text[..comment], t);
@@ -974,13 +906,7 @@ fn message_view(icon: IconName, message: SharedString, t: &Tokens) -> AnyElement
         .gap(px(10.))
         .px(px(24.))
         .child(Icon::new(icon).size(px(22.)).text_color(t.text_muted))
-        .child(
-            div()
-                .text_size(px(12.5))
-                .text_color(t.text_secondary)
-                .text_center()
-                .child(message),
-        )
+        .child(div().text_size(px(12.5)).text_color(t.text_secondary).text_center().child(message))
         .into_any_element()
 }
 
@@ -1022,12 +948,7 @@ pub(crate) fn install_view(session: &Entity<Disasm>, missing: &str, cx: &App) ->
                 .child(
                     v_flex()
                         .gap(px(2.))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .text_color(t.text)
-                                .child(format!("Installing {}… {elapsed}s", install.plan.what)),
-                        )
+                        .child(div().text_size(px(12.5)).text_color(t.text).child(format!("Installing {}… {elapsed}s", install.plan.what)))
                         .child(
                             div()
                                 .font_family(t.mono_font.clone())
@@ -1036,9 +957,10 @@ pub(crate) fn install_view(session: &Entity<Disasm>, missing: &str, cx: &App) ->
                                 .child(install.plan.display.clone()),
                         ),
                 )
-                .child(chip_button("disasm-install-cancel", IconName::X, "Cancel", &t).on_click(move |_, _, cx| {
-                    session.update(cx, |session, cx| session.cancel_install(cx))
-                }))
+                .child(
+                    chip_button("disasm-install-cancel", IconName::X, "Cancel", &t)
+                        .on_click(move |_, _, cx| session.update(cx, |session, cx| session.cancel_install(cx))),
+                )
                 .into_any_element()
         }
         (install, Some(plan)) => {
@@ -1053,16 +975,8 @@ pub(crate) fn install_view(session: &Entity<Disasm>, missing: &str, cx: &App) ->
                         .text_color(t.text_secondary)
                         .child(format!("{missing} is not installed. dove can install {} with:", plan.what)),
                 )
-                .child(
-                    div()
-                        .font_family(t.mono_font.clone())
-                        .text_size(px(11.5))
-                        .text_color(t.text_muted)
-                        .child(plan.display.clone()),
-                )
-                .when_some(error, |this, error| {
-                    this.child(div().text_size(px(12.)).text_color(t.danger).child(error))
-                })
+                .child(div().font_family(t.mono_font.clone()).text_size(px(11.5)).text_color(t.text_muted).child(plan.display.clone()))
+                .when_some(error, |this, error| this.child(div().text_size(px(12.)).text_color(t.danger).child(error)))
                 .child(
                     chip_button("disasm-install", IconName::Download, format!("Install {}", plan.what), &t)
                         .on_click(move |_, _, cx| session.update(cx, |session, cx| session.install_tools(cx))),
@@ -1132,19 +1046,9 @@ impl Panel for AsmPanel {
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let meta = self.session.read(cx).meta.clone();
-        h_flex()
-            .gap(px(8.))
-            .child(tile(IconName::Binary, t.accent))
-            .child("Assembly")
-            .when(!meta.is_empty(), |this| {
-                this.child(
-                    div()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::NORMAL)
-                        .text_color(t.text_muted)
-                        .child(meta),
-                )
-            })
+        h_flex().gap(px(8.)).child(tile(IconName::Binary, t.accent)).child("Assembly").when(!meta.is_empty(), |this| {
+            this.child(div().text_size(px(12.)).font_weight(FontWeight::NORMAL).text_color(t.text_muted).child(meta))
+        })
     }
 
     /// Asm | LLVM IR | Opt remarks.
@@ -1167,13 +1071,7 @@ impl Panel for AsmPanel {
             View::Ir => 1.,
             View::Remarks => 2.,
         };
-        let shown = ease(
-            ease_id("disasm-view", cx.entity_id().as_u64()),
-            selected_ix,
-            SELECT_EASE,
-            window,
-            cx,
-        );
+        let shown = ease(ease_id("disasm-view", cx.entity_id().as_u64()), selected_ix, SELECT_EASE, window, cx);
         let segment = |id: &'static str, label: &'static str, ix: f32, value: View, reason: Option<SharedString>| {
             let on = (1. - (shown - ix).abs()).clamp(0., 1.);
             let session = self.session.clone();
@@ -1191,9 +1089,7 @@ impl Panel for AsmPanel {
                         .hover(|style| style.text_color(t.text))
                         .on_click(move |_, _, cx| session.update(cx, |session, cx| session.set_view(value, cx)))
                 })
-                .when_some(reason, |this, reason| {
-                    this.managed_tooltip(move |window, cx| Tooltip::new(reason.clone()).build(window, cx))
-                })
+                .when_some(reason, |this, reason| this.managed_tooltip(move |window, cx| Tooltip::new(reason.clone()).build(window, cx)))
                 .child(label)
         };
         Some(
@@ -1217,35 +1113,23 @@ impl Panel for AsmPanel {
         let chooser = this.clone();
         let copier = this.clone();
         let session = self.session.clone();
-        menu.item(
-            PopupMenuItem::new("Go to function…")
-                .icon(IconName::SquareFunction)
-                .disabled(!has_binary)
-                .on_click(move |_, window, cx| {
-                    let _ = picker.update(cx, |this, cx| this.open_picker(anchor, window, cx));
-                }),
-        )
-        .item(
-            PopupMenuItem::new("Choose binary…")
-                .icon(IconName::FolderOpen)
-                .on_click(move |_, window, cx| {
-                    let _ = chooser.update(cx, |this, cx| this.choose_binary(window, cx));
-                }),
-        )
+        menu.item(PopupMenuItem::new("Go to function…").icon(IconName::SquareFunction).disabled(!has_binary).on_click(
+            move |_, window, cx| {
+                let _ = picker.update(cx, |this, cx| this.open_picker(anchor, window, cx));
+            },
+        ))
+        .item(PopupMenuItem::new("Choose binary…").icon(IconName::FolderOpen).on_click(move |_, window, cx| {
+            let _ = chooser.update(cx, |this, cx| this.choose_binary(window, cx));
+        }))
         .item(
             PopupMenuItem::new("Reload")
                 .icon(IconName::RefreshCw)
                 .disabled(!has_binary)
                 .on_click(move |_, _, cx| session.update(cx, |session, cx| session.reload(cx))),
         )
-        .item(
-            PopupMenuItem::new("Copy assembly")
-                .icon(IconName::Copy)
-                .disabled(!has_binary)
-                .on_click(move |_, _, cx| {
-                    let _ = copier.update(cx, |this, cx| this.copy_assembly(cx));
-                }),
-        )
+        .item(PopupMenuItem::new("Copy assembly").icon(IconName::Copy).disabled(!has_binary).on_click(move |_, _, cx| {
+            let _ = copier.update(cx, |this, cx| this.copy_assembly(cx));
+        }))
     }
 
     fn zoom_control(&self, _: &App) -> Option<PanelControl> {

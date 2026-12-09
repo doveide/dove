@@ -31,9 +31,9 @@ pub(crate) mod behaviour;
 pub(crate) mod engine;
 pub(crate) mod judge;
 pub mod learn;
-mod load;
 #[cfg(test)]
 mod learn_tests;
+mod load;
 pub(crate) mod matcher;
 pub mod packs;
 pub mod replay;
@@ -44,18 +44,14 @@ pub(crate) mod team;
 #[cfg(test)]
 mod tests;
 
-use std::{
-    ops::Range,
-    path::PathBuf,
-    sync::Arc,
-};
+use std::{ops::Range, path::PathBuf, sync::Arc};
 
 pub use dove_agent_model::{GuardId, GuardProblem, GuardStats, GuardStream};
+pub(crate) use load::stamp as load_stamp;
 pub use load::{
     Catalog, Pack, catalog, delete_guard, flow_guards, personal_dir, project_dirs, save_guard, set_enabled, set_guards_enabled,
     set_learning, set_pack_enabled, set_team_ask_first, team_ask_first,
 };
-pub(crate) use load::stamp as load_stamp;
 pub use spec::{Guard, InterruptMode, Repeat, guard_file_text, parse_guard};
 pub use stats::{is_false_alarm, mark_backtest_hit, mark_false_alarm, stats};
 

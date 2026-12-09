@@ -35,13 +35,10 @@ pub fn parse(text: &str) -> Option<Imported> {
     let theme = if settings.get("window.autoDetectColorScheme").and_then(Value::as_bool) == Some(true) {
         Some(ThemeChoice::System)
     } else {
-        settings.get("workbench.colorTheme").and_then(Value::as_str).map(|name| {
-            if name.to_lowercase().contains("light") {
-                ThemeChoice::Light
-            } else {
-                ThemeChoice::Dark
-            }
-        })
+        settings
+            .get("workbench.colorTheme")
+            .and_then(Value::as_str)
+            .map(|name| if name.to_lowercase().contains("light") { ThemeChoice::Light } else { ThemeChoice::Dark })
     };
     let vim = settings.keys().any(|key| key.starts_with("vim."));
     Some(Imported { theme, keymap: if vim { Keymap::Vim } else { Keymap::VsCode } })
@@ -190,7 +187,9 @@ pub fn custom_keys(text: &str) -> (Vec<(String, String)>, usize) {
     let mut total = 0;
     let mut taken: Vec<(String, String)> = Vec::new();
     for entry in &entries {
-        let (Some(command), Some(keys)) = (entry.get("command").and_then(Value::as_str), entry.get("key").and_then(Value::as_str)) else { continue };
+        let (Some(command), Some(keys)) = (entry.get("command").and_then(Value::as_str), entry.get("key").and_then(Value::as_str)) else {
+            continue;
+        };
         if command.starts_with('-') {
             continue;
         }
@@ -248,7 +247,10 @@ mod tests {
         ]"#;
         let (taken, total) = custom_keys(text);
         assert_eq!(total, 5);
-        assert_eq!(taken, vec![("dove::NewTerminal".to_string(), "ctrl-k ctrl-t".to_string()), ("dove::FileFinder".to_string(), "alt-p".to_string())]);
+        assert_eq!(
+            taken,
+            vec![("dove::NewTerminal".to_string(), "ctrl-k ctrl-t".to_string()), ("dove::FileFinder".to_string(), "alt-p".to_string())]
+        );
         assert_eq!(custom_keys("{}"), (Vec::new(), 0));
     }
 }

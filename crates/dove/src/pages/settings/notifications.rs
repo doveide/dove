@@ -13,13 +13,13 @@ use serde_json::json;
 
 use super::kit;
 use crate::{
+    kit::Control as _,
     notify::{self, Kind, Pause, ids},
     settings::{
         registry::{Choice, Control, Def, Page, PageDef, Setting},
         store::{self, RowCx, Scope},
     },
     theme::tokens,
-    kit::Control as _,
 };
 
 pub const PAGE: PageDef = PageDef {
@@ -52,7 +52,8 @@ const NOTIFICATION_SETTINGS: &str = "x-apple.systempreferences:com.apple.Notific
 /// The link to the OS's notification settings.
 fn open_system_settings(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
     let t = tokens(cx);
-    kit::link("notify-open-system-settings", "Open System Settings", 12.5, &t, |_, cx| cx.open_url(NOTIFICATION_SETTINGS)).into_any_element()
+    kit::link("notify-open-system-settings", "Open System Settings", 12.5, &t, |_, cx| cx.open_url(NOTIFICATION_SETTINGS))
+        .into_any_element()
 }
 
 /// Why, and where they go instead.
@@ -119,17 +120,32 @@ pub const SETTINGS: &[Setting] = &[
     Setting::new(ids::BUTTONS, Page::Notifications, SYSTEM, "Buttons on them", Def::Bool(true), Control::Toggle)
         .desc("Allow once, Open")
         .words("toast actions allow"),
-    Setting::new("notify.system.off", Page::Notifications, SYSTEM, "Turned off in System Settings", Def::Null, Control::Custom(open_system_settings))
-        .desc("macOS has Dove's notifications turned off, so they show in Dove's corner and the bell.")
-        .words("denied permission allow system settings")
-        .when(system_turned_off),
-    Setting::new("notify.windows.unavailable", Page::Notifications, SYSTEM, "", Def::Null, Control::Note(SYSTEM_UNAVAILABLE)).when(system_unavailable),
+    Setting::new(
+        "notify.system.off",
+        Page::Notifications,
+        SYSTEM,
+        "Turned off in System Settings",
+        Def::Null,
+        Control::Custom(open_system_settings),
+    )
+    .desc("macOS has Dove's notifications turned off, so they show in Dove's corner and the bell.")
+    .words("denied permission allow system settings")
+    .when(system_turned_off),
+    Setting::new("notify.windows.unavailable", Page::Notifications, SYSTEM, "", Def::Null, Control::Note(SYSTEM_UNAVAILABLE))
+        .when(system_unavailable),
     Setting::new(ids::PAUSE, Page::Notifications, QUIET, "Pause notifications", Def::Null, Control::Custom(pause_select))
         .words("pause mute snooze do not disturb"),
     Setting::new(ids::QUIET, Page::Notifications, QUIET, "Quiet hours", Def::Bool(false), Control::Toggle)
         .desc("22:00 to 08:00")
         .words("night do not disturb sleep"),
-    Setting::new("notify.quiet.note", Page::Notifications, QUIET, "", Def::Null, Control::Note("While quiet, agents that need you simply wait.")),
+    Setting::new(
+        "notify.quiet.note",
+        Page::Notifications,
+        QUIET,
+        "",
+        Def::Null,
+        Control::Note("While quiet, agents that need you simply wait."),
+    ),
     Setting::new("notify.muted.list", Page::Notifications, QUIET, "Muted", Def::Null, Control::Custom(muted_list))
         .desc("Each one's notifications are dropped until you unmute it")
         .words("mute unmute muted task flow pull request source")
@@ -216,7 +232,15 @@ const COLUMN: f32 = 70.;
 fn table(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
     let t = tokens(cx);
     let head = |label: &'static str| {
-        div().flex().flex_none().justify_center().w(px(COLUMN)).text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(label)
+        div()
+            .flex()
+            .flex_none()
+            .justify_center()
+            .w(px(COLUMN))
+            .text_size(px(11.5))
+            .line_height(px(14.))
+            .text_color(t.text_muted)
+            .child(label)
     };
     let rows: Vec<AnyElement> = Kind::ALL
         .iter()
@@ -309,7 +333,15 @@ fn table(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
                 .gap(px(10.))
                 .pl(px(15.))
                 .pr(px(9.))
-                .child(div().flex_1().text_size(px(12.5)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_secondary).child("Tell me when"))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(12.5))
+                        .line_height(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_secondary)
+                        .child("Tell me when"),
+                )
                 .child(head("In Dove"))
                 .child(head(dove_os::notify::SYSTEM_TITLE))
                 .child(head("Sound")),

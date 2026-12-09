@@ -1,0 +1,4 @@
+edition = "2024"
+# Keep the workspace's longer lines and compact expressions.
+max_width = 140
+use_small_heuristics = "Max"

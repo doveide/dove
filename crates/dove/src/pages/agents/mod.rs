@@ -7,11 +7,11 @@
 
 mod board;
 mod card;
-mod view;
 mod history;
 mod notice;
 mod popups;
 mod states;
+mod view;
 
 pub use history::{cut_off_chats, reopen_cut_off};
 
@@ -209,11 +209,14 @@ impl AgentsPage {
                 cx.background_executor().timer(TICK).await;
                 // Hidden since the last tick: nothing to redraw or read; the
                 // next draw reads the chats.
-                if this.update(cx, |this, cx| {
-                    if std::mem::take(&mut this.drawn) {
-                        cx.notify();
-                    }
-                }).is_err() {
+                if this
+                    .update(cx, |this, cx| {
+                        if std::mem::take(&mut this.drawn) {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -397,9 +400,7 @@ impl AgentsPage {
         let live: HashSet<EntityId> = sessions.iter().map(Entity::entity_id).collect();
         self.observed.retain(|id, _| live.contains(id));
         for session in sessions {
-            self.observed
-                .entry(session.entity_id())
-                .or_insert_with(|| cx.observe(&session, |_, _, cx| cx.notify()));
+            self.observed.entry(session.entity_id()).or_insert_with(|| cx.observe(&session, |_, _, cx| cx.notify()));
         }
         self.denied.retain(|id, _| live.contains(id));
         self.allowed.retain(|id, _| live.contains(id));
@@ -654,7 +655,12 @@ impl AgentsPage {
             let errors = crate::changes::edits::apply_undo(&plan);
             if errors.is_empty() {
                 let count = plan.steps.len();
-                notify(window, cx, NoticeLevel::Success, if count == 1 { "Restored 1 file".to_string() } else { format!("Restored {count} files") });
+                notify(
+                    window,
+                    cx,
+                    NoticeLevel::Success,
+                    if count == 1 { "Restored 1 file".to_string() } else { format!("Restored {count} files") },
+                );
             } else {
                 notify(window, cx, NoticeLevel::Error, format!("Couldn't restore {}", errors.join("; ")));
             }
@@ -786,8 +792,7 @@ impl AgentsPage {
     fn clear_done(&mut self, cx: &mut Context<Self>) {
         self.popup = None;
         let cards = self.cards(cx);
-        self.cleared
-            .extend(cards.iter().filter(|card| card.task.column == Column::Done && card.day == Day::Today).map(|card| card.id));
+        self.cleared.extend(cards.iter().filter(|card| card.task.column == Column::Done && card.day == Day::Today).map(|card| card.id));
         let (_, past) = self.split_past(&self.past_tasks(cx));
         self.cleared_past.extend(past.into_iter().filter(|(_, day)| *day == Day::Today).map(|(ix, _)| self.past[ix].id.clone()));
         cx.notify();
@@ -934,7 +939,10 @@ impl AgentsPage {
             } else {
                 let lens: Vec<usize> = columns.iter().map(Vec::len).collect();
                 let at = self.selected.and_then(|id| {
-                    columns.iter().enumerate().find_map(|(column, ixs)| ixs.iter().position(|ix| cards[*ix].id == id).map(|row| (column, row)))
+                    columns
+                        .iter()
+                        .enumerate()
+                        .find_map(|(column, ixs)| ixs.iter().position(|ix| cards[*ix].id == id).map(|row| (column, row)))
                 });
                 if let Some((column, row)) = board::step(&lens, at, dir) {
                     self.selected = Some(cards[columns[column][row]].id);
@@ -964,7 +972,10 @@ impl AgentsPage {
             // Not while it waits on a Deny's reason: that box hides the
             // next request.
             "a" | "d" if !event.keystroke.modifiers.modified() => {
-                let card = self.selected.and_then(|id| self.cards(cx).into_iter().find(|card| card.id == id)).filter(|card| !self.denied.contains_key(&card.id));
+                let card = self
+                    .selected
+                    .and_then(|id| self.cards(cx).into_iter().find(|card| card.id == id))
+                    .filter(|card| !self.denied.contains_key(&card.id));
                 if let Some((card, pending)) = card.and_then(|card| card.pending.clone().map(|pending| (card, pending))) {
                     let session = card.task.session.clone();
                     if key == "a" && pending.allow.is_some() {
@@ -984,14 +995,20 @@ impl AgentsPage {
     /// you when anything does (a card, or a task dove's closing cut off:
     /// `cut_off`), else what is at work.
     fn narrow_column(&self, columns: &[Vec<usize>; 4], cut_off: bool) -> Column {
-        self.narrow_column
-            .unwrap_or(if columns[column_ix(Column::NeedsYou)].is_empty() && !cut_off { Column::Working } else { Column::NeedsYou })
+        self.narrow_column.unwrap_or(if columns[column_ix(Column::NeedsYou)].is_empty() && !cut_off {
+            Column::Working
+        } else {
+            Column::NeedsYou
+        })
     }
 
     /// Enter on the selected card (`actions::OpenSelectedTask`, rebindable
     /// in Settings › Keyboard shortcuts): open its task.
     fn open_selected(&mut self, _: &crate::actions::OpenSelectedTask, window: &mut Window, cx: &mut Context<Self>) {
-        let card = self.selected.filter(|_| self.focus_handle.is_focused(window)).and_then(|id| self.cards(cx).into_iter().find(|card| card.id == id));
+        let card = self
+            .selected
+            .filter(|_| self.focus_handle.is_focused(window))
+            .and_then(|id| self.cards(cx).into_iter().find(|card| card.id == id));
         let Some(card) = card else {
             cx.propagate();
             return;
@@ -1002,7 +1019,10 @@ impl AgentsPage {
     /// Ctrl Enter on the selected card (`actions::AllowSelectedRequest`):
     /// allow what it asks.
     fn allow_selected(&mut self, _: &crate::actions::AllowSelectedRequest, window: &mut Window, cx: &mut Context<Self>) {
-        let card = self.selected.filter(|_| self.focus_handle.is_focused(window)).and_then(|id| self.cards(cx).into_iter().find(|card| card.id == id));
+        let card = self
+            .selected
+            .filter(|_| self.focus_handle.is_focused(window))
+            .and_then(|id| self.cards(cx).into_iter().find(|card| card.id == id));
         let Some(card) = card else {
             cx.propagate();
             return;
@@ -1069,7 +1089,10 @@ fn card(task: TaskSummary, today: chrono::NaiveDate, now: SystemTime, times: &Ha
     let session = task.session.read(cx);
     let items = session.items();
     // A wait that retries by itself is no request to answer (sheet 151912).
-    let pending = session.approvals().find(|approval| !crate::flow_runs::trouble::waits_by_itself(&approval.id)).map(|approval| pending(approval, &task, session));
+    let pending = session
+        .approvals()
+        .find(|approval| !crate::flow_runs::trouble::waits_by_itself(&approval.id))
+        .map(|approval| pending(approval, &task, session));
     let tests = board::tests_result(items.iter().filter_map(|item| match item {
         Item::Tool(call) if call.kind == ToolKind::Execute => Some(call.output.as_str()),
         _ => None,
@@ -1120,7 +1143,9 @@ fn card(task: TaskSummary, today: chrono::NaiveDate, now: SystemTime, times: &Ha
     // The agent that asked, or that failed, speaks in its section below
     // (89667's failed card lists only the Tester that waits). A request
     // with its own card (149755) names no one: the asker keeps its line.
-    let carded = pending.as_ref().is_some_and(|pending| session.approvals().any(|approval| approval.id == pending.id && crate::approvals::has_card(approval)));
+    let carded = pending
+        .as_ref()
+        .is_some_and(|pending| session.approvals().any(|approval| approval.id == pending.id && crate::approvals::has_card(approval)));
     let speaker = pending
         .as_ref()
         .filter(|_| !carded)
@@ -1136,7 +1161,12 @@ fn card(task: TaskSummary, today: chrono::NaiveDate, now: SystemTime, times: &Ha
 /// finished agent whose lines are still to keep says how many ("4 lines
 /// to keep") and is who the others wait for; one at work says what it
 /// does ("editing vt/parser.rs").
-fn agent_lines(task: &TaskSummary, session: &AgentSession, requester: Option<&str>, set: Option<&crate::changes::ChangeSet>) -> Vec<(AgentLine, bool)> {
+fn agent_lines(
+    task: &TaskSummary,
+    session: &AgentSession,
+    requester: Option<&str>,
+    set: Option<&crate::changes::ChangeSet>,
+) -> Vec<(AgentLine, bool)> {
     use dove_agents::Status;
     let subagents = session.subagents();
     let to_keep = |line: &AgentLine| -> usize {
@@ -1189,9 +1219,10 @@ fn agent_lines(task: &TaskSummary, session: &AgentSession, requester: Option<&st
 /// How `approval` shows on `task`'s card.
 fn pending(approval: &Approval, task: &TaskSummary, session: &AgentSession) -> Pending {
     let parts = tasks::request_parts(&approval.title, approval.detail.as_deref());
-    let agent = parts.agent.as_deref().and_then(|name| {
-        session.subagents().iter().find(|agent| agent.name == name || &*agent.id == name).map(|agent| agent.id.clone())
-    });
+    let agent = parts
+        .agent
+        .as_deref()
+        .and_then(|name| session.subagents().iter().find(|agent| agent.name == name || &*agent.id == name).map(|agent| agent.id.clone()));
     let who: SharedString = match &parts.agent {
         Some(name) => tasks::role_of(session, name).label().into(),
         // The lead's own: a lone agent's word, else AI's.
@@ -1423,9 +1454,7 @@ impl Render for AgentsPage {
                     this.child(self.render_columns(&cards, &columns, &past_shown, earlier, window, cx))
                 }
             })
-            .when(dock.composer, |this| {
-                this.child(self.render_dock(cx))
-            })
+            .when(dock.composer, |this| this.child(self.render_dock(cx)))
             .when(no_match, |this| {
                 this.child(states::no_match(
                     &self.query,

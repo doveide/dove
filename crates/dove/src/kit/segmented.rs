@@ -6,7 +6,10 @@
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, tooltip::{ManagedTooltipExt as _, Tooltip}};
+use gpui_kit::component::{
+    Icon,
+    tooltip::{ManagedTooltipExt as _, Tooltip},
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -133,17 +136,17 @@ impl RenderOnce for Segmented {
                     .aria_selected(selected)
                     .when(selected, |this| this.bg(selected_bg))
                     .when(!selected, |this| this.hover(move |this| this.bg(hover)))
-                    .when_some(on_select, |this, on_select| {
-                        this.on_click(move |_, window, cx| on_select(ix, window, cx))
-                    })
+                    .when_some(on_select, |this, on_select| this.on_click(move |_, window, cx| on_select(ix, window, cx)))
                     .when_some(segment.tooltip, |this, tooltip| {
                         this.managed_tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
                     })
                     .when_some(segment.icon, |this, icon| {
                         this.child(
-                            Icon::new(icon)
-                                .size(px(segment.icon_size.unwrap_or(if large { 14. } else { 12. })))
-                                .text_color(if selected { t.text } else { t.text_secondary }),
+                            Icon::new(icon).size(px(segment.icon_size.unwrap_or(if large { 14. } else { 12. }))).text_color(if selected {
+                                t.text
+                            } else {
+                                t.text_secondary
+                            }),
                         )
                     })
                     .when(!segment.label.is_empty(), |this| this.child(segment.label))

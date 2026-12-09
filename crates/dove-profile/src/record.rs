@@ -28,11 +28,7 @@ use crate::tools::Tool;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     /// Run a program and record it until it exits (or is stopped).
-    Launch {
-        program: PathBuf,
-        args: Vec<String>,
-        cwd: PathBuf,
-    },
+    Launch { program: PathBuf, args: Vec<String>, cwd: PathBuf },
     /// Record a running process until stopped.
     Attach { pid: u32, name: String },
     /// A Go package's tests, with the runtime's CPU profiler.
@@ -218,36 +214,18 @@ pub fn invocation(target: &Target, backend: Backend, tool: &Path, out_dir: &Path
             args.extend(rest.iter().cloned());
             (args, Some(cwd.clone()))
         }
-        (Backend::PySpy, Target::Attach { pid, .. }) => (
-            vec![
-                "record".into(),
-                "--format".into(),
-                "speedscope".into(),
-                "-o".into(),
-                out,
-                "--pid".into(),
-                pid.to_string(),
-            ],
-            None,
-        ),
+        (Backend::PySpy, Target::Attach { pid, .. }) => {
+            (vec!["record".into(), "--format".into(), "speedscope".into(), "-o".into(), out, "--pid".into(), pid.to_string()], None)
+        }
         (Backend::DotnetTrace, Target::Launch { program, args: rest, cwd }) => {
             let mut args = vec!["collect".into(), "--format".into(), "Speedscope".into(), "-o".into(), out, "--".into()];
             args.push(program.to_string_lossy().into_owned());
             args.extend(rest.iter().cloned());
             (args, Some(cwd.clone()))
         }
-        (Backend::DotnetTrace, Target::Attach { pid, .. }) => (
-            vec![
-                "collect".into(),
-                "--format".into(),
-                "Speedscope".into(),
-                "-o".into(),
-                out,
-                "-p".into(),
-                pid.to_string(),
-            ],
-            None,
-        ),
+        (Backend::DotnetTrace, Target::Attach { pid, .. }) => {
+            (vec!["collect".into(), "--format".into(), "Speedscope".into(), "-o".into(), out, "-p".into(), pid.to_string()], None)
+        }
         (Backend::GoTest, Target::GoTest { dir, run }) => {
             let mut args = vec!["test".into(), "-count=1".into(), "-cpuprofile".into(), out];
             if let Some(run) = run {
@@ -258,14 +236,7 @@ pub fn invocation(target: &Target, backend: Backend, tool: &Path, out_dir: &Path
         }
         _ => return None,
     };
-    Some(Invocation {
-        program: tool.to_path_buf(),
-        args,
-        cwd,
-        env,
-        output,
-        awaits_elevation,
-    })
+    Some(Invocation { program: tool.to_path_buf(), args, cwd, env, output, awaits_elevation })
 }
 
 /// What a recording reports, in order.
@@ -296,7 +267,9 @@ pub enum Failure {
     /// xperf wrote no trace, so there was nothing to read (samply then
     /// says "The handle is invalid"); the old xperf samply's helper used,
     /// when that is the likely reason ("6.3.9600").
-    NoTrace { old_xperf: Option<String> },
+    NoTrace {
+        old_xperf: Option<String>,
+    },
     /// Linux refused perf events (`kernel.perf_event_paranoid` is above 1).
     PerfEventsRestricted,
     /// The OS refused attaching to the process.
@@ -304,7 +277,10 @@ pub enum Failure {
     /// The recorder could not start.
     Spawn(String),
     /// It ended without writing a profile; the last lines it printed.
-    Exited { code: Option<i32>, tail: Vec<String> },
+    Exited {
+        code: Option<i32>,
+        tail: Vec<String>,
+    },
     Cancelled,
 }
 
@@ -371,19 +347,15 @@ impl Failure {
 
     /// Whether this is about rights the user can grant.
     pub fn is_permission(&self) -> bool {
-        matches!(
-            self,
-            Failure::NeedsElevation | Failure::PerfEventsRestricted | Failure::AttachDenied(_)
-        )
+        matches!(self, Failure::NeedsElevation | Failure::PerfEventsRestricted | Failure::AttachDenied(_))
     }
 
     /// A page that helps: its link text and URL.
     pub fn help(&self) -> Option<(&'static str, &'static str)> {
         match self {
-            Failure::XperfMissing | Failure::NoTrace { old_xperf: Some(_) } => Some((
-                "Get the Windows Performance Toolkit",
-                "https://learn.microsoft.com/windows-hardware/test/wpt/",
-            )),
+            Failure::XperfMissing | Failure::NoTrace { old_xperf: Some(_) } => {
+                Some(("Get the Windows Performance Toolkit", "https://learn.microsoft.com/windows-hardware/test/wpt/"))
+            }
             _ => None,
         }
     }
@@ -408,9 +380,7 @@ pub fn signal(backend: Backend, line: &str) -> Option<Signal> {
                 Some(Signal::Recording)
             } else if line.contains("Stopping xperf") || line.contains("Processing ETL trace") {
                 Some(Signal::Processing)
-            } else if line.contains("Failed to execute elevated helper")
-                || line.contains("Couldn't start elevated helper")
-            {
+            } else if line.contains("Failed to execute elevated helper") || line.contains("Couldn't start elevated helper") {
                 Some(Signal::Failed(Failure::NeedsElevation, true))
             } else if line.contains("requires Administrator privileges") {
                 Some(Signal::Failed(Failure::NeedsElevation, false))
@@ -504,23 +474,13 @@ pub fn start(target: &Target, backend: Backend, tool: Option<&Path>, out_dir: &P
             let _ = sender.send(Event::Line(format!("GET {url}")));
             let _ = sender.send(Event::Recording);
             let result = download(&url, &path, timeout);
-            let result = if cancel.cancelled.load(Ordering::SeqCst) {
-                Err(Failure::Cancelled)
-            } else {
-                result.map(|()| path)
-            };
+            let result = if cancel.cancelled.load(Ordering::SeqCst) { Err(Failure::Cancelled) } else { result.map(|()| path) };
             let _ = sender.send(Event::Finished(result));
         });
-        return Ok(Recording {
-            backend,
-            output,
-            events,
-            control,
-        });
+        return Ok(Recording { backend, output, events, control });
     }
     let tool = tool.ok_or_else(|| Failure::Spawn(format!("{} is not installed", backend.label())))?;
-    let invocation =
-        invocation(target, backend, tool, out_dir).ok_or_else(|| Failure::Spawn("Nothing to record".into()))?;
+    let invocation = invocation(target, backend, tool, out_dir).ok_or_else(|| Failure::Spawn("Nothing to record".into()))?;
     if backend == Backend::Samply && records_etw_itself() {
         let output = invocation.output.clone();
         let (target, samply, worker) = (target.clone(), tool.to_path_buf(), control.clone());
@@ -533,19 +493,10 @@ pub fn start(target: &Target, backend: Backend, tool: Option<&Path>, out_dir: &P
             *worker.pid.lock().unwrap_or_else(|err| err.into_inner()) = None;
             let _ = sender.send(Event::Finished(result));
         });
-        return Ok(Recording {
-            backend,
-            output,
-            events,
-            control,
-        });
+        return Ok(Recording { backend, output, events, control });
     }
     let mut command = Command::new(&invocation.program);
-    command
-        .args(&invocation.args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    command.args(&invocation.args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some(cwd) = &invocation.cwd {
         command.current_dir(cwd);
     }
@@ -567,12 +518,7 @@ pub fn start(target: &Target, backend: Backend, tool: Option<&Path>, out_dir: &P
         *worker.pid.lock().unwrap_or_else(|err| err.into_inner()) = None;
         let _ = sender.send(Event::Finished(result));
     });
-    Ok(Recording {
-        backend,
-        output,
-        events,
-        control,
-    })
+    Ok(Recording { backend, output, events, control })
 }
 
 fn invocation_output_for_http(target: &Target, out_dir: &Path) -> PathBuf {
@@ -597,43 +543,29 @@ pub fn pprof_url(endpoint: &str, seconds: u32) -> String {
     };
     let base = base.trim_end_matches('/');
     if base.contains("/debug/pprof/profile") {
-        if base.contains("seconds=") {
-            base.to_owned()
-        } else {
-            format!("{base}?seconds={seconds}")
-        }
+        if base.contains("seconds=") { base.to_owned() } else { format!("{base}?seconds={seconds}") }
     } else {
         format!("{base}/debug/pprof/profile?seconds={seconds}")
     }
 }
 
 fn download(url: &str, path: &Path, timeout: Duration) -> Result<(), Failure> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_global(Some(timeout))
-        .build()
-        .into();
-    let mut response = agent.get(url).call().map_err(|err| Failure::Exited {
-        code: None,
-        tail: vec![format!("{url}: {err}")],
-    })?;
-    let bytes = response.body_mut().with_config().limit(1 << 30).read_to_vec().map_err(|err| Failure::Exited {
-        code: None,
-        tail: vec![format!("{url}: {err}")],
-    })?;
+    let agent: ureq::Agent =
+        ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(10))).timeout_global(Some(timeout)).build().into();
+    let mut response = agent.get(url).call().map_err(|err| Failure::Exited { code: None, tail: vec![format!("{url}: {err}")] })?;
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(1 << 30)
+        .read_to_vec()
+        .map_err(|err| Failure::Exited { code: None, tail: vec![format!("{url}: {err}")] })?;
     std::fs::write(path, bytes).map_err(|err| Failure::Spawn(format!("{}: {err}", path.display())))
 }
 
 fn display_command(invocation: &Invocation) -> String {
     let program = invocation.program.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     std::iter::once(program)
-        .chain(invocation.args.iter().map(|arg| {
-            if arg.contains(' ') {
-                format!("\"{arg}\"")
-            } else {
-                arg.clone()
-            }
-        }))
+        .chain(invocation.args.iter().map(|arg| if arg.contains(' ') { format!("\"{arg}\"") } else { arg.clone() }))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -686,18 +618,13 @@ fn watch(
     if let Some(failure) = failure {
         return Err(match failure {
             // samply's helper takes the first xperf on the system PATH.
-            Failure::NoTrace { .. } => Failure::NoTrace {
-                old_xperf: crate::etw::old_xperf_on_path().map(|xperf| xperf.version_label()),
-            },
+            Failure::NoTrace { .. } => Failure::NoTrace { old_xperf: crate::etw::old_xperf_on_path().map(|xperf| xperf.version_label()) },
             failure => failure,
         });
     }
     match find_output(backend, &invocation.output) {
         Some(path) => Ok(path),
-        None => Err(Failure::Exited {
-            code: status.and_then(|status| status.code()),
-            tail,
-        }),
+        None => Err(Failure::Exited { code: status.and_then(|status| status.code()), tail }),
     }
 }
 
@@ -712,14 +639,10 @@ fn find_output(backend: Backend, expected: &Path) -> Option<PathBuf> {
     }
     let dir = expected.parent()?;
     let stem = expected.file_name()?.to_string_lossy().split('.').next()?.to_owned();
-    std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .find(|path| {
-            let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-            name.starts_with(&stem) && name.ends_with(".speedscope.json")
-        })
+    std::fs::read_dir(dir).ok()?.flatten().map(|entry| entry.path()).find(|path| {
+        let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        name.starts_with(&stem) && name.ends_with(".speedscope.json")
+    })
 }
 
 #[cfg(test)]
@@ -728,11 +651,7 @@ mod tests {
     use core::prelude::v1::test;
 
     fn launch(program: &str) -> Target {
-        Target::Launch {
-            program: PathBuf::from(program),
-            args: vec!["app.py".into()],
-            cwd: PathBuf::from("/w"),
-        }
+        Target::Launch { program: PathBuf::from(program), args: vec!["app.py".into()], cwd: PathBuf::from("/w") }
     }
 
     #[test]
@@ -741,50 +660,27 @@ mod tests {
         assert_eq!(backend_for(&launch("/usr/bin/python3"), |_| false), Backend::Samply);
         assert_eq!(backend_for(&launch("/usr/share/dotnet/dotnet"), |_| true), Backend::DotnetTrace);
         assert_eq!(backend_for(&launch("/w/target/release/hot"), |_| true), Backend::Samply);
-        assert_eq!(
-            backend_for(
-                &Target::Attach {
-                    pid: 3,
-                    name: "python.exe".into()
-                },
-                |tool| tool == Tool::PySpy
-            ),
-            Backend::PySpy
-        );
+        assert_eq!(backend_for(&Target::Attach { pid: 3, name: "python.exe".into() }, |tool| tool == Tool::PySpy), Backend::PySpy);
     }
 
     #[test]
     fn samply_records_the_program_after_a_double_dash() {
-        let target = Target::Launch {
-            program: PathBuf::from("/w/hot"),
-            args: vec!["--fast".into()],
-            cwd: PathBuf::from("/w"),
-        };
+        let target = Target::Launch { program: PathBuf::from("/w/hot"), args: vec!["--fast".into()], cwd: PathBuf::from("/w") };
         let invocation = invocation(&target, Backend::Samply, Path::new("/t/samply"), Path::new("/o")).unwrap();
         let dash = invocation.args.iter().position(|arg| arg == "--").unwrap();
         assert_eq!(&invocation.args[..3], ["record", "--save-only", "--unstable-presymbolicate"]);
         assert_eq!(&invocation.args[dash + 1..], ["/w/hot", "--fast"]);
         assert!(invocation.output.to_string_lossy().ends_with(".json.gz"));
         assert_eq!(invocation.cwd, Some(PathBuf::from("/w")));
-        let attach = super::invocation(
-            &Target::Attach {
-                pid: 42,
-                name: "api".into(),
-            },
-            Backend::Samply,
-            Path::new("/t/samply"),
-            Path::new("/o"),
-        )
-        .unwrap();
+        let attach =
+            super::invocation(&Target::Attach { pid: 42, name: "api".into() }, Backend::Samply, Path::new("/t/samply"), Path::new("/o"))
+                .unwrap();
         assert!(attach.args.ends_with(&["--pid".into(), "42".into()]));
     }
 
     #[test]
     fn go_tests_use_the_runtime_profiler() {
-        let target = Target::GoTest {
-            dir: PathBuf::from("/w/store"),
-            run: Some("TestOrder".into()),
-        };
+        let target = Target::GoTest { dir: PathBuf::from("/w/store"), run: Some("TestOrder".into()) };
         let invocation = invocation(&target, Backend::GoTest, Path::new("go"), Path::new("/o")).unwrap();
         assert_eq!(invocation.args[..3], ["test", "-count=1", "-cpuprofile"]);
         assert!(invocation.args.ends_with(&["-run".into(), "TestOrder".into(), ".".into()]));
@@ -795,10 +691,7 @@ mod tests {
     fn pprof_endpoints() {
         assert_eq!(pprof_url(":6060", 30), "http://localhost:6060/debug/pprof/profile?seconds=30");
         assert_eq!(pprof_url("api:8080/", 5), "http://api:8080/debug/pprof/profile?seconds=5");
-        assert_eq!(
-            pprof_url("http://h/debug/pprof/profile?seconds=9", 30),
-            "http://h/debug/pprof/profile?seconds=9"
-        );
+        assert_eq!(pprof_url("http://h/debug/pprof/profile?seconds=9", 30), "http://h/debug/pprof/profile?seconds=9");
     }
 
     #[test]
@@ -821,10 +714,7 @@ mod tests {
             signal(Backend::Samply, "samply requires Administrator privileges for profiling on Windows."),
             Some(Signal::Failed(Failure::NeedsElevation, false))
         );
-        assert_eq!(
-            signal(Backend::Samply, "Could not find an xperf installation."),
-            Some(Signal::Failed(Failure::XperfMissing, false))
-        );
+        assert_eq!(signal(Backend::Samply, "Could not find an xperf installation."), Some(Signal::Failed(Failure::XperfMissing, false)));
         assert_eq!(
             signal(Backend::Samply, "'/proc/sys/kernel/perf_event_paranoid' is currently set to 2."),
             Some(Signal::Failed(Failure::PerfEventsRestricted, false))
@@ -858,13 +748,14 @@ Processing ETL trace...
             .collect();
         assert_eq!(failures.first(), Some(&Failure::NoTrace { old_xperf: None }));
         assert_eq!(
-            signal(Backend::Samply, r#"[samply\src\windows\etw_gecko.rs:40:9] &result = Err(Os { code: -2147024890, message: "The handle is invalid." })"#),
+            signal(
+                Backend::Samply,
+                r#"[samply\src\windows\etw_gecko.rs:40:9] &result = Err(Os { code: -2147024890, message: "The handle is invalid." })"#
+            ),
             Some(Signal::Failed(Failure::NoTrace { old_xperf: None }, false))
         );
 
-        let old = Failure::NoTrace {
-            old_xperf: Some("6.3.9600".into()),
-        };
+        let old = Failure::NoTrace { old_xperf: Some("6.3.9600".into()) };
         assert_eq!(old.title(), "The trace was never written");
         assert!(old.guidance().contains("xperf 6.3.9600"));
         assert!(old.guidance().contains("Run Dove as administrator"));
@@ -875,10 +766,7 @@ Processing ETL trace...
     /// The sentence under a failure is never the recorder's raw output.
     #[test]
     fn guidance_is_a_sentence_not_a_log() {
-        let exited = Failure::Exited {
-            code: Some(1),
-            tail: vec!["line one".into(), "line two".into()],
-        };
+        let exited = Failure::Exited { code: Some(1), tail: vec!["line one".into(), "line two".into()] };
         assert_eq!(exited.title(), "The recorder stopped with exit code 1");
         for failure in [
             exited,

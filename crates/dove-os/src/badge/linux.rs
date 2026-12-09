@@ -23,8 +23,14 @@ pub fn set_count(_window: RawWindowHandle, count: usize, _description: &str) -> 
     let mut properties: HashMap<&str, Value<'_>> = HashMap::new();
     properties.insert("count", Value::from(i64::try_from(count).unwrap_or(i64::MAX)));
     properties.insert("count-visible", Value::from(count > 0));
-    bus.emit_signal(None::<zbus::names::BusName<'_>>, launcher_path(&app).as_str(), "com.canonical.Unity.LauncherEntry", "Update", &(app.as_str(), properties))
-        .map_err(|error| Error::Os(error.to_string()))
+    bus.emit_signal(
+        None::<zbus::names::BusName<'_>>,
+        launcher_path(&app).as_str(),
+        "com.canonical.Unity.LauncherEntry",
+        "Update",
+        &(app.as_str(), properties),
+    )
+    .map_err(|error| Error::Os(error.to_string()))
 }
 
 /// The object path the signal comes from: any valid path will do; this one

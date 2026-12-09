@@ -35,15 +35,10 @@ pub fn ring(size: Pixels, arc: Sweep, color: Hsla, track: Hsla) -> impl IntoElem
     canvas(
         |_, _, _| {},
         move |bounds, _, window, cx| {
-            let center = point(
-                bounds.origin.x + bounds.size.width / 2.,
-                bounds.origin.y + bounds.size.height / 2.,
-            );
+            let center = point(bounds.origin.x + bounds.size.width / 2., bounds.origin.y + bounds.size.height / 2.);
             paint_arc(window, center, radius, stroke, 0., 1., track);
             match arc {
-                Sweep::Fraction(fraction) if fraction > 0. => {
-                    paint_arc(window, center, radius, stroke, 0., fraction.min(1.), color)
-                }
+                Sweep::Fraction(fraction) if fraction > 0. => paint_arc(window, center, radius, stroke, 0., fraction.min(1.), color),
                 Sweep::Fraction(_) => {}
                 Sweep::Spin(since) => {
                     let step = spinner::step_time(window, cx);

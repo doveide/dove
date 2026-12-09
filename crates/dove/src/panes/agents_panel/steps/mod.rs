@@ -127,7 +127,10 @@ pub(super) enum Object {
     Note(SharedString),
     /// An agent: its role's mark and its name ("Reviewer"); `None`, a
     /// teammate's agent (a laptop): "Alice's agent".
-    Agent { name: SharedString, role: Option<crate::kit::Role> },
+    Agent {
+        name: SharedString,
+        role: Option<crate::kit::Role>,
+    },
     /// What never ran, struck through, in mono ("git push origin main").
     Struck(SharedString),
     /// A name as the app shows it, in full colour: a button's “Save
@@ -340,8 +343,8 @@ pub(super) fn stands_alone(call: &ToolCall) -> bool {
     call.card.is_some() && kind_of(call).is_card(call)
 }
 
-pub(super) use web::shows_image;
 pub(super) use asks::pause_said_again;
+pub(super) use web::shows_image;
 
 /// The kind named `id`.
 fn kind(id: &str) -> &'static dyn Kind {
@@ -405,7 +408,21 @@ fn base(item: usize, call: &ToolCall, kind: &dyn Kind, facts: &Facts) -> Step {
         _ => None,
     };
     let kind = kind.id();
-    Step { item, kind, icon: icon_of(call), verb, object, detail: None, counts: None, badge: None, end, opens: false, shows_body: false, opened: None, time }
+    Step {
+        item,
+        kind,
+        icon: icon_of(call),
+        verb,
+        object,
+        detail: None,
+        counts: None,
+        badge: None,
+        end,
+        opens: false,
+        shows_body: false,
+        opened: None,
+        time,
+    }
 }
 
 /// How a call ended, from its status, its output and the questions open.
@@ -421,9 +438,13 @@ pub(super) fn end_of(call: &ToolCall, facts: &Facts) -> End {
         ToolStatus::Failed => {
             let output = call.output.trim_start();
             // A command you stopped mid-run ends "[Cancelled]" in its own words.
-            if output.starts_with("Not run: the user stopped") || output.starts_with("Interrupted: the user stopped") || output.trim_end().ends_with("[Cancelled]") {
+            if output.starts_with("Not run: the user stopped")
+                || output.starts_with("Interrupted: the user stopped")
+                || output.trim_end().ends_with("[Cancelled]")
+            {
                 End::Stopped
-            } else if output.starts_with("Not run:") || output.starts_with("Stopped by a guard") || output.starts_with("Dropped by a guard") {
+            } else if output.starts_with("Not run:") || output.starts_with("Stopped by a guard") || output.starts_with("Dropped by a guard")
+            {
                 End::NeverRan
             } else {
                 End::Failed(None)
@@ -543,7 +564,11 @@ pub(super) fn line(call: &ToolCall, running: bool) -> (SharedString, Object) {
             let tool = title.split_once(": ").map_or(title, |(tool, _)| tool).trim_start_matches("$ ");
             let rest = subject(call);
             let verb = if running { "Using" } else { "Used" };
-            if rest == tool { (verb.into(), Object::Code(tool.to_string().into())) } else { (verb.into(), Object::Note(format!("{tool} · {rest}").into())) }
+            if rest == tool {
+                (verb.into(), Object::Code(tool.to_string().into()))
+            } else {
+                (verb.into(), Object::Note(format!("{tool} · {rest}").into()))
+            }
         }
     }
 }
@@ -687,7 +712,9 @@ pub(super) fn count(n: usize, one: &str, many: &str) -> String {
 pub(super) fn changed_files(steps: &[Step], items: &[Item]) -> Vec<(PathBuf, Option<(usize, usize)>)> {
     let mut files: Vec<(PathBuf, Option<(usize, usize)>)> = Vec::new();
     // A guard's line names the call it acted on: the call counts once.
-    for call in steps.iter().filter(|step| step.kind != guard::ID).filter_map(|step| call_at(items, step.item)).filter(|call| changes_files(call)) {
+    for call in
+        steps.iter().filter(|step| step.kind != guard::ID).filter_map(|step| call_at(items, step.item)).filter(|call| changes_files(call))
+    {
         let counts = call_counts(call);
         for path in paths_of(call) {
             match files.iter_mut().find(|(known, _)| *known == path) {
@@ -712,7 +739,11 @@ pub(super) fn turn_stopped(steps: &[Step], items: &[Item]) -> bool {
 
 /// Whether the user stopped `call` alone: its result says the turn goes on.
 fn stopped_alone(call: &ToolCall) -> bool {
-    call.output.trim_start().lines().next().is_some_and(|first| first.starts_with("Interrupted: the user stopped") && first.contains("your turn goes on"))
+    call.output
+        .trim_start()
+        .lines()
+        .next()
+        .is_some_and(|first| first.starts_with("Interrupted: the user stopped") && first.contains("your turn goes on"))
 }
 
 /// The line over a log: "Working 24s" / "Worked 38s" ("Thought 4s" when
@@ -738,10 +769,13 @@ pub(super) fn header(steps: &[Step], items: &[Item], live: bool, open: bool, too
     };
     let rest: Vec<String> = if live || open || stopped || waiting {
         let changed = changed_files(steps, items).len();
-        [(steps.len() > 1).then(|| count(steps.len(), "step", "steps")), (changed > 0).then(|| format!("{} changed", count(changed, "file", "files")))]
-            .into_iter()
-            .flatten()
-            .collect()
+        [
+            (steps.len() > 1).then(|| count(steps.len(), "step", "steps")),
+            (changed > 0).then(|| format!("{} changed", count(changed, "file", "files"))),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
     } else if only_thought {
         Vec::new()
     } else {

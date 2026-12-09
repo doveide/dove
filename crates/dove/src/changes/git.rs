@@ -195,14 +195,10 @@ pub(super) fn load(root: &Arc<Path>, compare: &GitCompare) -> anyhow::Result<Loa
     let (paths, later) = compare::compare_first(root, &old, &new)?;
     let paired = later.then(|| {
         let (root, old, new) = (root.clone(), old.clone(), new.clone());
-        Box::new(move || Ok(drafts(&root, &compare::compare(&root, &old, &new)?, &old, &new))) as Box<dyn FnOnce() -> anyhow::Result<Vec<FileDraft>> + Send>
+        Box::new(move || Ok(drafts(&root, &compare::compare(&root, &old, &new)?, &old, &new)))
+            as Box<dyn FnOnce() -> anyhow::Result<Vec<FileDraft>> + Send>
     });
-    Ok(Loaded {
-        title,
-        against,
-        drafts: drafts(root, &paths, &old, &new),
-        paired,
-    })
+    Ok(Loaded { title, against, drafts: drafts(root, &paths, &old, &new), paired })
 }
 
 /// What discarding `file` from the working tree takes, in the shape
@@ -218,10 +214,9 @@ fn discards(file: &ChangeFile) -> Vec<FileDiff> {
     };
     let path = &*file.display;
     match (file.status, file.old_display.as_deref()) {
-        (FileStatus::Renamed { .. }, Some(old)) => vec![
-            diff(None, Some(path), FileChange::Added),
-            diff(Some(old), None, FileChange::Deleted),
-        ],
+        (FileStatus::Renamed { .. }, Some(old)) => {
+            vec![diff(None, Some(path), FileChange::Added), diff(Some(old), None, FileChange::Deleted)]
+        }
         (FileStatus::Added, _) => vec![diff(None, Some(path), FileChange::Added)],
         (FileStatus::Deleted, _) => vec![diff(Some(path), None, FileChange::Deleted)],
         _ => vec![diff(Some(path), Some(path), FileChange::Modified)],
@@ -300,7 +295,12 @@ impl ChangeSet {
         let mut written: Vec<PathBuf> = files.iter().flat_map(|file| file.new_path.iter().chain(&file.old_path)).cloned().collect();
         written.dedup();
         if matches!(&self.origin, Origin::Git(origin) if origin.compare == GitCompare::Local) {
-            return self.act_discarding(what, written, move || dove_git::restore(&root, "HEAD", &paths).map_err(|err| format!("{err:#}")), cx);
+            return self.act_discarding(
+                what,
+                written,
+                move || dove_git::restore(&root, "HEAD", &paths).map_err(|err| format!("{err:#}")),
+                cx,
+            );
         }
         let diffs: Vec<FileDiff> = files.into_iter().flat_map(discards).collect();
         self.act_discarding(
@@ -319,11 +319,7 @@ impl ChangeSet {
 
 /// The paths of `files` relative to their root, both ends of a rename.
 pub(super) fn relative_paths(files: &[&ChangeFile]) -> Vec<String> {
-    files
-        .iter()
-        .flat_map(|file| std::iter::once(&file.display).chain(&file.old_display))
-        .map(|path| path.to_string())
-        .collect()
+    files.iter().flat_map(|file| std::iter::once(&file.display).chain(&file.old_display)).map(|path| path.to_string()).collect()
 }
 
 #[cfg(test)]
@@ -364,11 +360,7 @@ pub(super) mod tests {
             SideText::Absent => None,
             other => panic!("not text: {other:?}"),
         };
-        loaded
-            .drafts
-            .iter()
-            .map(|draft| (draft.display.clone(), draft.status, text(&draft.old), text(&draft.new)))
-            .collect()
+        loaded.drafts.iter().map(|draft| (draft.display.clone(), draft.status, text(&draft.old), text(&draft.new))).collect()
     }
 
     fn file(path: &str, status: FileStatus, old: Option<&str>, new: Option<&str>) -> (String, FileStatus, Option<String>, Option<String>) {
@@ -418,10 +410,7 @@ pub(super) mod tests {
         assert_eq!(root_commit.against, "nothing (the first commit)");
         assert_eq!(
             shown(&root_commit),
-            vec![
-                file("a.txt", FileStatus::Added, None, Some("one\ntwo\n")),
-                file("old.rs", FileStatus::Added, None, Some(&body)),
-            ]
+            vec![file("a.txt", FileStatus::Added, None, Some("one\ntwo\n")), file("old.rs", FileStatus::Added, None, Some(&body)),]
         );
         // Two revisions outright: main's file shows as removed by feature.
         let direct = load(&root, &GitCompare::Revisions { old: "main".into(), new: "feature".into() }).unwrap();
@@ -498,11 +487,8 @@ pub(super) mod tests {
         ]);
         let files: Vec<&ChangeFile> = table.files().iter().collect();
         assert_eq!(relative_paths(&files), ["b.rs", "a.rs", "c.rs", "d.rs"]);
-        let plan: Vec<(Option<String>, Option<String>, FileChange)> = files
-            .iter()
-            .flat_map(|file| discards(file))
-            .map(|diff| (diff.old_path, diff.new_path, diff.change))
-            .collect();
+        let plan: Vec<(Option<String>, Option<String>, FileChange)> =
+            files.iter().flat_map(|file| discards(file)).map(|diff| (diff.old_path, diff.new_path, diff.change)).collect();
         assert_eq!(
             plan,
             vec![

@@ -38,9 +38,7 @@ pub(super) fn paste_kind(entries: &[ClipboardEntry]) -> Paste {
     if !files.is_empty() {
         return Paste::Files(files);
     }
-    let text = entries
-        .iter()
-        .any(|entry| matches!(entry, ClipboardEntry::String(string) if !string.text().trim().is_empty()));
+    let text = entries.iter().any(|entry| matches!(entry, ClipboardEntry::String(string) if !string.text().trim().is_empty()));
     let images: Vec<Image> = entries
         .iter()
         .filter_map(|entry| match entry {
@@ -71,10 +69,7 @@ pub(super) fn stored_as(format: ImageFormat) -> (&'static str, Option<image::Ima
 /// Where pasted images are kept: they stay on disk so the transcript can
 /// show them after the message is sent.
 pub(super) fn paste_dir() -> PathBuf {
-    dove_home::data_local_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("dove")
-        .join("pasted")
+    dove_home::data_local_dir().unwrap_or_else(std::env::temp_dir).join("dove").join("pasted")
 }
 
 /// Write `image` into `dir` as `pasted-<stamp>.<ext>` (`-2`, `-3`… when
@@ -87,9 +82,7 @@ pub(super) fn save_image(image: &Image, dir: &Path, stamp: &str) -> anyhow::Resu
         Some(format) => {
             let decoded = image::load_from_memory_with_format(&image.bytes, format).context("can't read the pasted image")?;
             let mut png = Cursor::new(Vec::new());
-            decoded
-                .write_to(&mut png, image::ImageFormat::Png)
-                .context("can't convert the pasted image to PNG")?;
+            decoded.write_to(&mut png, image::ImageFormat::Png).context("can't convert the pasted image to PNG")?;
             png.into_inner()
         }
     };
@@ -177,9 +170,7 @@ mod tests {
     fn saves_and_converts_pasted_bitmaps() {
         let dir = std::env::temp_dir().join(format!("dove-composer-test-{}", std::process::id()));
         let mut bmp = Cursor::new(Vec::new());
-        image::RgbaImage::from_pixel(2, 2, image::Rgba([217, 128, 99, 255]))
-            .write_to(&mut bmp, image::ImageFormat::Bmp)
-            .unwrap();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([217, 128, 99, 255])).write_to(&mut bmp, image::ImageFormat::Bmp).unwrap();
         let pasted = Image { format: ImageFormat::Bmp, bytes: bmp.into_inner(), id: 1 };
         let first = save_image(&pasted, &dir, "t").unwrap();
         let second = save_image(&pasted, &dir, "t").unwrap();

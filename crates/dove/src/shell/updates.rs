@@ -45,8 +45,13 @@ pub enum UpdateState {
     #[default]
     Unknown,
     Checking,
-    UpToDate { checked: SystemTime },
-    Newer { version: String, checked: SystemTime },
+    UpToDate {
+        checked: SystemTime,
+    },
+    Newer {
+        version: String,
+        checked: SystemTime,
+    },
     Failed(String),
 }
 

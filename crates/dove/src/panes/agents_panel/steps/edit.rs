@@ -38,7 +38,8 @@ impl Kind for Edit {
         if !matches!(step.end, End::Failed(_) | End::NeverRan) {
             step.counts = call_counts(call);
         }
-        let has_change = call.diff.is_some() || matches!(&call.card, Some(ToolCard::Edit(card)) if card.files.iter().any(|file| !file.hunks.is_empty()));
+        let has_change =
+            call.diff.is_some() || matches!(&call.card, Some(ToolCard::Edit(card)) if card.files.iter().any(|file| !file.hunks.is_empty()));
         step.opens = has_change && !running;
         step.shows_body = has_change && running;
         step
@@ -110,8 +111,16 @@ pub(in crate::panes::agents_panel) fn diff_rows(call: &ToolCall) -> Vec<DiffRow>
         let (old_lines, new_lines): (Vec<&str>, Vec<&str>) = (old.lines().collect(), change.new_text.lines().collect());
         let diff = Diff::new(old, &change.new_text, &DiffOptions::default());
         for block in diff.blocks() {
-            rows.extend(block.old.clone().map(|ix| DiffRow { added: false, text: old_lines.get(ix).copied().unwrap_or_default().to_string(), line: None }));
-            rows.extend(block.new.clone().map(|ix| DiffRow { added: true, text: new_lines.get(ix).copied().unwrap_or_default().to_string(), line: Some(ix as u32 + 1) }));
+            rows.extend(block.old.clone().map(|ix| DiffRow {
+                added: false,
+                text: old_lines.get(ix).copied().unwrap_or_default().to_string(),
+                line: None,
+            }));
+            rows.extend(block.new.clone().map(|ix| DiffRow {
+                added: true,
+                text: new_lines.get(ix).copied().unwrap_or_default().to_string(),
+                line: Some(ix as u32 + 1),
+            }));
         }
         return rows;
     }
@@ -142,8 +151,9 @@ pub(in crate::panes::agents_panel) fn dedent(rows: &mut [DiffRow]) {
 /// "Show full", and Undo and Keep while the change waits for you.
 fn actions(path: PathBuf, line: u32, body: &Body, cx: &mut Context<TaskView>) -> AnyElement {
     let t = body.t;
-    let pending = crate::changes::sessions::existing(&body.view.session, cx)
-        .and_then(|set| set.read(cx).files().iter().find(|file| file.new_path.as_deref() == Some(path.as_path())).map(|file| (set.clone(), file.id)));
+    let pending = crate::changes::sessions::existing(&body.view.session, cx).and_then(|set| {
+        set.read(cx).files().iter().find(|file| file.new_path.as_deref() == Some(path.as_path())).map(|file| (set.clone(), file.id))
+    });
     let open = path.clone();
     let mut row = h_flex()
         .w_full()
@@ -163,11 +173,11 @@ fn actions(path: PathBuf, line: u32, body: &Body, cx: &mut Context<TaskView>) ->
         .child(div().flex_1());
     if let Some((set, file)) = pending {
         let keep = set.clone();
-        row = row
-            .child(Btn::new(body.at.id("edit-undo"), "Undo").on_click(move |_, window, cx| undo(&set, file, window, cx)))
-            .child(Btn::new(body.at.id("edit-keep"), "Keep").primary().on_click(move |_, _, cx| {
+        row = row.child(Btn::new(body.at.id("edit-undo"), "Undo").on_click(move |_, window, cx| undo(&set, file, window, cx))).child(
+            Btn::new(body.at.id("edit-keep"), "Keep").primary().on_click(move |_, _, cx| {
                 keep.update(cx, |set, cx| set.keep(Some(file), cx)).detach();
-            }));
+            }),
+        );
     }
     row.into_any_element()
 }

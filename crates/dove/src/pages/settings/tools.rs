@@ -30,7 +30,9 @@ const READ: &[Choice] = &[
 
 const CHANGE: &[Choice] = &[
     Choice::new(Def::Str("ask"), "Ask").desc("AI waits for you and shows what it asks the tool.").icon(IconName::Eye, Hue::Yellow),
-    Choice::new(Def::Str("allow"), "Allow").desc("Runs without asking. Its calls stay in the task's history.").icon(IconName::Check, Hue::Green),
+    Choice::new(Def::Str("allow"), "Allow")
+        .desc("Runs without asking. Its calls stay in the task's history.")
+        .icon(IconName::Check, Hue::Green),
     Choice::new(Def::Str("deny"), "Never").desc("AI has to do without these tools.").icon(IconName::X, Hue::Red),
 ];
 

@@ -77,9 +77,9 @@ fn runs_tests(activity: &str) -> bool {
     let Some(command) = activity.trim().strip_prefix("$ ") else {
         return false;
     };
-    command.split_whitespace().any(|word| {
-        matches!(word, "test" | "jest" | "vitest" | "pytest" | "ctest" | "nextest") || word.ends_with("/pytest")
-    })
+    command
+        .split_whitespace()
+        .any(|word| matches!(word, "test" | "jest" | "vitest" | "pytest" | "ctest" | "nextest") || word.ends_with("/pytest"))
 }
 
 /// Whether a tool title says the agent waits for others.
@@ -92,9 +92,7 @@ fn waits(activity: &str) -> bool {
 pub(crate) fn waits_on(agent: &Subagent) -> Option<&str> {
     let activity = first_line(agent.activity.as_deref()?);
     let (name, subject) = activity.split_once(": ")?;
-    matches!(name.trim(), "wait_agents" | "ask_agent")
-        .then(|| subject.trim().trim_start_matches('@'))
-        .filter(|subject| !subject.is_empty())
+    matches!(name.trim(), "wait_agents" | "ask_agent").then(|| subject.trim().trim_start_matches('@')).filter(|subject| !subject.is_empty())
 }
 
 /// How a run's workers stand: at it, finished (done or stopped), cut off
@@ -164,11 +162,8 @@ pub(crate) fn first_line(text: &str) -> &str {
 /// when each started (earliest first; unknown starts last), then as the
 /// lead reported them. `started` gives an agent's start by its id.
 pub(crate) fn list_order(subagents: &[Subagent], started: impl Fn(&str) -> Option<Instant>) -> Vec<usize> {
-    let mut order: Vec<(Phase, Option<Instant>, usize)> = subagents
-        .iter()
-        .enumerate()
-        .map(|(ix, agent)| (phase(agent), started(&agent.id), ix))
-        .collect();
+    let mut order: Vec<(Phase, Option<Instant>, usize)> =
+        subagents.iter().enumerate().map(|(ix, agent)| (phase(agent), started(&agent.id), ix)).collect();
     order.sort_by(|a, b| {
         a.0.cmp(&b.0)
             .then_with(|| match (a.1, b.1) {
@@ -345,10 +340,7 @@ pub(crate) fn open_questions<'a>(messages: &'a [FlockMessage], workers: &[&str])
     let answered = |id: &str| {
         messages.iter().any(|message| {
             message.kind == MessageKind::Answer
-                && message
-                    .reply_to
-                    .as_deref()
-                    .is_some_and(|reply| reply.trim_start_matches('#') == id.trim_start_matches('#'))
+                && message.reply_to.as_deref().is_some_and(|reply| reply.trim_start_matches('#') == id.trim_start_matches('#'))
         })
     };
     messages
@@ -366,21 +358,14 @@ pub(crate) fn open_questions<'a>(messages: &'a [FlockMessage], workers: &[&str])
 pub(crate) fn needs(approvals: &[&Approval], held: &[Held], messages: &[FlockMessage], workers: &[&str]) -> Vec<Need> {
     let mut out: Vec<Need> = approvals
         .iter()
-        .map(|approval| Need::Approval {
-            id: approval.id.clone(),
-            worker: split_worker(&approval.title).0.map(Arc::from),
-        })
+        .map(|approval| Need::Approval { id: approval.id.clone(), worker: split_worker(&approval.title).0.map(Arc::from) })
         .collect();
     let mut merges: Vec<&Held> = held.iter().collect();
     merges.sort_by(|a, b| b.clean.cmp(&a.clean).then_with(|| a.worker.cmp(&b.worker)));
-    out.extend(merges.into_iter().map(|held| Need::Merge {
-        worker: held.worker.clone(),
-        clean: held.clean,
-    }));
-    out.extend(open_questions(messages, workers).into_iter().map(|message| Need::Question {
-        id: message.id.clone(),
-        from: message.from.clone(),
-    }));
+    out.extend(merges.into_iter().map(|held| Need::Merge { worker: held.worker.clone(), clean: held.clean }));
+    out.extend(
+        open_questions(messages, workers).into_iter().map(|message| Need::Question { id: message.id.clone(), from: message.from.clone() }),
+    );
     out
 }
 
@@ -402,23 +387,13 @@ pub(crate) fn timeline(spans: &[(Instant, Option<Instant>)], now: Instant) -> Ti
     let Some(origin) = spans.iter().map(|(start, _)| *start).min() else {
         return Timeline { total: Duration::ZERO, bars: Vec::new(), ticks: Vec::new() };
     };
-    let end = if spans.iter().any(|(_, end)| end.is_none()) {
-        now
-    } else {
-        spans.iter().filter_map(|(_, end)| *end).max().unwrap_or(now)
-    };
+    let end = if spans.iter().any(|(_, end)| end.is_none()) { now } else { spans.iter().filter_map(|(_, end)| *end).max().unwrap_or(now) };
     let total = end.saturating_duration_since(origin).max(Duration::from_secs(1));
     let at = |instant: Instant| (instant.saturating_duration_since(origin).as_secs_f32() / total.as_secs_f32()).clamp(0., 1.);
-    let bars = spans
-        .iter()
-        .map(|(start, finish)| (at(*start), at(finish.unwrap_or(now).max(*start))))
-        .collect();
+    let bars = spans.iter().map(|(start, finish)| (at(*start), at(finish.unwrap_or(now).max(*start)))).collect();
     let step = tick_step(total);
-    let ticks = (0..)
-        .map(|n| step * n)
-        .take_while(|tick| *tick <= total)
-        .map(|tick| (tick.as_secs_f32() / total.as_secs_f32(), tick))
-        .collect();
+    let ticks =
+        (0..).map(|n| step * n).take_while(|tick| *tick <= total).map(|tick| (tick.as_secs_f32() / total.as_secs_f32(), tick)).collect();
     Timeline { total, bars, ticks }
 }
 
@@ -506,13 +481,7 @@ pub(crate) fn graph_layout(heights: &[f32], width: f32, min_height: f32) -> Grap
     let stack = if heights.is_empty() { 0. } else { y - CARD_GAP + TOP };
     let height = stack.max(min_height);
     let middle = height / 2. - NODE_H / 2.;
-    GraphLayout {
-        plan: (PLAN_X + shift, middle),
-        cards,
-        judge: (JUDGE_X + shift, middle),
-        merge: (MERGE_X + shift, middle),
-        height,
-    }
+    GraphLayout { plan: (PLAN_X + shift, middle), cards, judge: (JUDGE_X + shift, middle), merge: (MERGE_X + shift, middle), height }
 }
 
 /// Where a steer goes.
@@ -601,14 +570,7 @@ mod tests {
     }
 
     fn task(id: &str, status: TaskState, by: Option<&str>) -> BoardTask {
-        BoardTask {
-            id: id.into(),
-            title: format!("{id} title"),
-            detail: None,
-            status,
-            claimed_by: by.map(Arc::from),
-            note: None,
-        }
+        BoardTask { id: id.into(), title: format!("{id} title"), detail: None, status, claimed_by: by.map(Arc::from), note: None }
     }
 
     fn message(id: &str, from: &str, to: &str, kind: MessageKind, reply_to: Option<&str>) -> FlockMessage {
@@ -730,10 +692,7 @@ mod tests {
     fn needs_you_gathers_approvals_held_changes_then_open_questions() {
         let first = approval("a1", "[bench] $ cmake --build build/bench -j 16");
         let second = approval("a2", "Edit the config?");
-        let held = vec![
-            Held { worker: "zeta".into(), clean: false },
-            Held { worker: "docs".into(), clean: true },
-        ];
+        let held = vec![Held { worker: "zeta".into(), clean: false }, Held { worker: "docs".into(), clean: true }];
         let messages = vec![
             // Asked the lead, unanswered: queued.
             message("12", "frame-graph", "Flock", MessageKind::Question, None),

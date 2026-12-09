@@ -26,21 +26,20 @@ use alacritty_terminal::{
     event::{Event as AlacEvent, EventListener, WindowSize},
     event_loop::{EventLoop, Msg, Notifier},
     grid::{Dimensions, Scroll},
-    vte::ansi::{ClearMode, Handler as _},
     index::{Column, Line, Point as AlacPoint, Side},
     selection::{Selection, SelectionType},
     sync::FairMutex,
     term::{Config, TermMode, cell::Flags},
     tty,
+    vte::ansi::{ClearMode, Handler as _},
     vte::ansi::{CursorShape, CursorStyle, Processor},
 };
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, ContentMask, Context, EventEmitter, FocusHandle, Focusable, Font, FontStyle,
-    FontWeight, Hsla, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoAction, ParentElement, Pixels, Point, Render,
-    ScrollEvent, SharedString, StatefulInteractiveElement as _, StrikethroughStyle, Styled, Task, TextAlign, TextRun,
-    UnderlineStyle, Window, canvas, div, fill, font, outline, point, prelude::FluentBuilder as _,
-    px, size, AppContext as _, Entity,
+    AnyElement, App, AppContext as _, Bounds, ClipboardItem, ContentMask, Context, Entity, EventEmitter, FocusHandle, Focusable, Font,
+    FontStyle, FontWeight, Hsla, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, NoAction, ParentElement, Pixels, Point, Render, ScrollEvent, SharedString, StatefulInteractiveElement as _,
+    StrikethroughStyle, Styled, Task, TextAlign, TextRun, UnderlineStyle, Window, canvas, div, fill, font, outline, point,
+    prelude::FluentBuilder as _, px, size,
 };
 use gpui_kit::component::input;
 
@@ -73,20 +72,11 @@ fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("shift-insert", input::Paste, context),
     ];
     if cfg!(target_os = "macos") {
-        bindings.extend([
-            KeyBinding::new("cmd-c", input::Copy, context),
-            KeyBinding::new("cmd-v", input::Paste, context),
-        ]);
+        bindings.extend([KeyBinding::new("cmd-c", input::Copy, context), KeyBinding::new("cmd-v", input::Paste, context)]);
     } else if cfg!(windows) {
-        bindings.extend([
-            KeyBinding::new("ctrl-c", NoAction, context),
-            KeyBinding::new("ctrl-v", input::Paste, context),
-        ]);
+        bindings.extend([KeyBinding::new("ctrl-c", NoAction, context), KeyBinding::new("ctrl-v", input::Paste, context)]);
     } else {
-        bindings.extend([
-            KeyBinding::new("ctrl-c", NoAction, context),
-            KeyBinding::new("ctrl-v", NoAction, context),
-        ]);
+        bindings.extend([KeyBinding::new("ctrl-c", NoAction, context), KeyBinding::new("ctrl-v", NoAction, context)]);
     }
     bindings
 }
@@ -196,11 +186,7 @@ impl TerminalOptions {
             TerminalCursor::Bar => CursorShape::Beam,
             TerminalCursor::Underline => CursorShape::Underline,
         };
-        Config {
-            scrolling_history: self.scrollback,
-            default_cursor_style: CursorStyle { shape, blinking: false },
-            ..Config::default()
-        }
+        Config { scrolling_history: self.scrollback, default_cursor_style: CursorStyle { shape, blinking: false }, ..Config::default() }
     }
 }
 
@@ -238,11 +224,7 @@ fn url_at(cells: &[char], column: usize) -> Option<String> {
                     ']' => '[',
                     _ => '{',
                 };
-                if trimmed.matches(close).count() > trimmed.matches(open).count() {
-                    &trimmed[..trimmed.len() - 1]
-                } else {
-                    trimmed
-                }
+                if trimmed.matches(close).count() > trimmed.matches(open).count() { &trimmed[..trimmed.len() - 1] } else { trimmed }
             }
             _ => trimmed,
         };
@@ -259,10 +241,7 @@ fn url_at(cells: &[char], column: usize) -> Option<String> {
 /// The characters of the line through grid `point` as the program wrote it,
 /// the rows it wrapped onto joined, and where `point` is among them: a wide
 /// character (CJK) is one of them, not the two cells it covers.
-fn wrapped_line(
-    grid: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>,
-    point: AlacPoint,
-) -> (Vec<char>, usize) {
+fn wrapped_line(grid: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>, point: AlacPoint) -> (Vec<char>, usize) {
     let last = Column(grid.columns() - 1);
     let wraps = |line: Line| grid[line][last].flags.contains(Flags::WRAPLINE);
     let mut first = point.line;
@@ -310,10 +289,7 @@ impl EventListener for Listener {
     fn send_event(&self, event: AlacEvent) {
         let reply = matches!(
             event,
-            AlacEvent::PtyWrite(_)
-                | AlacEvent::ColorRequest(..)
-                | AlacEvent::TextAreaSizeRequest(_)
-                | AlacEvent::ClipboardLoad(..)
+            AlacEvent::PtyWrite(_) | AlacEvent::ColorRequest(..) | AlacEvent::TextAreaSizeRequest(_) | AlacEvent::ClipboardLoad(..)
         );
         if reply && self.mute_replies.load(Ordering::Relaxed) {
             return;
@@ -411,11 +387,7 @@ impl EventEmitter<TerminalEvent> for TerminalView {}
 
 impl TerminalView {
     /// Spawn the default shell in `working_directory` and attach a view to it.
-    pub fn spawn(
-        working_directory: Option<PathBuf>,
-        style: TerminalStyle,
-        cx: &mut App,
-    ) -> anyhow::Result<Entity<Self>> {
+    pub fn spawn(working_directory: Option<PathBuf>, style: TerminalStyle, cx: &mut App) -> anyhow::Result<Entity<Self>> {
         let shell = dove_os::shells::default();
         Self::spawn_program(shell.program.to_string_lossy().into_owned(), shell.args, working_directory, style, cx)
     }
@@ -443,10 +415,7 @@ impl TerminalView {
     ) -> anyhow::Result<Entity<Self>> {
         tty::setup_env();
 
-        let grid_size = GridSize {
-            columns: 80,
-            lines: 24,
-        };
+        let grid_size = GridSize { columns: 80, lines: 24 };
         let shell_name: SharedString = std::path::Path::new(&program)
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
@@ -461,12 +430,8 @@ impl TerminalView {
             #[cfg(windows)]
             escape_args: true,
         };
-        let window_size = WindowSize {
-            num_lines: grid_size.lines as u16,
-            num_cols: grid_size.columns as u16,
-            cell_width: 8,
-            cell_height: 16,
-        };
+        let window_size =
+            WindowSize { num_lines: grid_size.lines as u16, num_cols: grid_size.columns as u16, cell_width: 8, cell_height: 16 };
         let pty = tty::new(&options, window_size, 0)?;
         #[cfg(windows)]
         let pid = pty.child_watcher().pid().map(std::num::NonZeroU32::get);
@@ -475,10 +440,7 @@ impl TerminalView {
 
         let (events_tx, events_rx) = smol::channel::unbounded();
         let listener = Listener::new(events_tx);
-        let config = Config {
-            scrolling_history: SCROLLBACK_LINES,
-            ..Config::default()
-        };
+        let config = Config { scrolling_history: SCROLLBACK_LINES, ..Config::default() };
         let term = Arc::new(FairMutex::new(Term::new(config, &grid_size, listener.clone())));
         let event_loop = EventLoop::new(term.clone(), listener, pty, true, false)?;
         let notifier = Notifier(event_loop.channel());
@@ -503,43 +465,35 @@ impl TerminalView {
         style: TerminalStyle,
         cx: &mut App,
     ) -> anyhow::Result<Entity<Self>> {
-        let grid_size = GridSize {
-            columns: usize::from(size.0.max(2)),
-            lines: usize::from(size.1.max(1)),
-        };
+        let grid_size = GridSize { columns: usize::from(size.0.max(2)), lines: usize::from(size.1.max(1)) };
         let (events_tx, events_rx) = smol::channel::unbounded();
         let listener = Listener::new(events_tx);
-        let config = Config {
-            scrolling_history: SCROLLBACK_LINES,
-            ..Config::default()
-        };
+        let config = Config { scrolling_history: SCROLLBACK_LINES, ..Config::default() };
         let term = Arc::new(FairMutex::new(Term::new(config, &grid_size, listener.clone())));
         let reader_term = term.clone();
-        std::thread::Builder::new()
-            .name("dove-terminal-stream".into())
-            .spawn(move || {
-                // The same parse-then-wake cycle alacritty's event loop runs.
-                let mut parser: Processor = Processor::new();
-                for event in events {
-                    match event {
-                        StreamEvent::Replay(bytes) => {
-                            listener.mute_replies.store(true, Ordering::Relaxed);
-                            parser.advance(&mut *reader_term.lock(), &bytes);
-                            listener.mute_replies.store(false, Ordering::Relaxed);
-                            listener.send_event(AlacEvent::Wakeup);
-                        }
-                        StreamEvent::Output(bytes) => {
-                            parser.advance(&mut *reader_term.lock(), &bytes);
-                            listener.send_event(AlacEvent::Wakeup);
-                        }
-                        StreamEvent::Exited(code) => {
-                            listener.send_event(AlacEvent::ChildExit(dove_os::process::exit_status(code)));
-                            return;
-                        }
+        std::thread::Builder::new().name("dove-terminal-stream".into()).spawn(move || {
+            // The same parse-then-wake cycle alacritty's event loop runs.
+            let mut parser: Processor = Processor::new();
+            for event in events {
+                match event {
+                    StreamEvent::Replay(bytes) => {
+                        listener.mute_replies.store(true, Ordering::Relaxed);
+                        parser.advance(&mut *reader_term.lock(), &bytes);
+                        listener.mute_replies.store(false, Ordering::Relaxed);
+                        listener.send_event(AlacEvent::Wakeup);
+                    }
+                    StreamEvent::Output(bytes) => {
+                        parser.advance(&mut *reader_term.lock(), &bytes);
+                        listener.send_event(AlacEvent::Wakeup);
+                    }
+                    StreamEvent::Exited(code) => {
+                        listener.send_event(AlacEvent::ChildExit(dove_os::process::exit_status(code)));
+                        return;
                     }
                 }
-                listener.send_event(AlacEvent::ChildExit(dove_os::process::exit_status(-1)));
-            })?;
+            }
+            listener.send_event(AlacEvent::ChildExit(dove_os::process::exit_status(-1)));
+        })?;
         Ok(Self::build(term, PtyLink::Stream(link), events_rx, name, working_directory, grid_size, style, cx))
     }
 
@@ -811,11 +765,7 @@ impl TerminalView {
         }
         let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
         let text = text.replace("\r\n", "\r").replace('\n', "\r");
-        let payload = if bracketed {
-            format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', ""))
-        } else {
-            text
-        };
+        let payload = if bracketed { format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', "")) } else { text };
         self.scroll_to_bottom(cx);
         self.write(payload.into_bytes());
     }
@@ -886,10 +836,7 @@ impl TerminalView {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
             AlacEvent::ClipboardLoad(_, format) => {
-                let text = cx
-                    .read_from_clipboard()
-                    .and_then(|item| item.text())
-                    .unwrap_or_default();
+                let text = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
                 self.write(format(&text).into_bytes());
             }
             AlacEvent::ColorRequest(index, format) => {
@@ -1037,16 +984,9 @@ impl TerminalView {
         let y = f32::from(position.y - geometry.origin.y).max(0.);
         let column = ((x / cell_width) as usize).min(self.grid_size.columns.saturating_sub(1));
         let row = ((y / line_height) as usize).min(self.grid_size.lines.saturating_sub(1));
-        let side = if x % cell_width > cell_width / 2. {
-            Side::Right
-        } else {
-            Side::Left
-        };
+        let side = if x % cell_width > cell_width / 2. { Side::Right } else { Side::Left };
         let offset = self.term.lock().grid().display_offset() as i32;
-        (
-            AlacPoint::new(Line(row as i32 - offset), Column(column)),
-            side,
-        )
+        (AlacPoint::new(Line(row as i32 - offset), Column(column)), side)
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1106,8 +1046,7 @@ impl TerminalView {
 
     fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let line_height = self.geometry.line_height.max(px(1.));
-        let delta = f32::from(event.delta.pixel_delta(line_height).y) / f32::from(line_height)
-            + self.scroll_remainder;
+        let delta = f32::from(event.delta.pixel_delta(line_height).y) / f32::from(line_height) + self.scroll_remainder;
         let lines = delta.trunc() as i32;
         self.scroll_remainder = delta - lines as f32;
         if lines == 0 {
@@ -1260,14 +1199,7 @@ impl TerminalView {
             if extend {
                 segments.last_mut().unwrap().text.push_str(&text);
             } else {
-                segments.push(Segment {
-                    column,
-                    text,
-                    runs_font: cell_font,
-                    color: fg,
-                    underline,
-                    strikethrough,
-                });
+                segments.push(Segment { column, text, runs_font: cell_font, color: fg, underline, strikethrough });
             }
         }
 
@@ -1279,22 +1211,16 @@ impl TerminalView {
             && cursor_row >= 0
             && (cursor_row as usize) < lines)
             .then(|| {
-                let (text, cell_font, _, wide) = cursor_cell
-                    .clone()
-                    .unwrap_or_else(|| (String::new(), base_font.clone(), palette.background, false));
-                let shape = if focused {
-                    content.cursor.shape
-                } else {
-                    CursorShape::HollowBlock
-                };
+                let (text, cell_font, _, wide) =
+                    cursor_cell.clone().unwrap_or_else(|| (String::new(), base_font.clone(), palette.background, false));
+                let shape = if focused { content.cursor.shape } else { CursorShape::HollowBlock };
                 CursorPaint {
                     row: cursor_row as usize,
                     column: cursor_point.column.0,
                     width_cells: if wide { 2 } else { 1 },
                     shape,
                     color: palette.cursor,
-                    text: (shape == CursorShape::Block && !text.trim().is_empty())
-                        .then_some((text, cell_font, palette.background)),
+                    text: (shape == CursorShape::Block && !text.trim().is_empty()).then_some((text, cell_font, palette.background)),
                 }
             });
         if let Some(colors) = self.failures {
@@ -1307,13 +1233,7 @@ impl TerminalView {
             }
         }
 
-        Frame {
-            geometry,
-            background: self.fill_background.then_some(palette.background),
-            rects,
-            rows,
-            cursor,
-        }
+        Frame { geometry, background: self.fill_background.then_some(palette.background), rects, rows, cursor }
     }
 }
 
@@ -1347,12 +1267,7 @@ fn is_failure_line(line: &str) -> bool {
 }
 
 fn paint_frame(frame: Frame, bounds: Bounds<Pixels>, font_size: Pixels, window: &mut Window, cx: &mut App) {
-    let Geometry {
-        origin,
-        cell_width,
-        line_height,
-        cursor_height,
-    } = frame.geometry;
+    let Geometry { origin, cell_width, line_height, cursor_height } = frame.geometry;
     if let Some(background) = frame.background {
         window.paint_quad(fill(bounds, background));
     }
@@ -1378,22 +1293,10 @@ fn paint_frame(frame: Frame, bounds: Bounds<Pixels>, font_size: Pixels, window: 
             font: run_font.clone(),
             color,
             background_color: None,
-            underline: underline.then(|| UnderlineStyle {
-                thickness: px(1.),
-                color: Some(color),
-                wavy: false,
-            }),
-            strikethrough: strikethrough.then(|| StrikethroughStyle {
-                thickness: px(1.),
-                color: Some(color),
-            }),
+            underline: underline.then(|| UnderlineStyle { thickness: px(1.), color: Some(color), wavy: false }),
+            strikethrough: strikethrough.then(|| StrikethroughStyle { thickness: px(1.), color: Some(color) }),
         };
-        let shaped = window.text_system().shape_line(
-            SharedString::from(text.to_string()),
-            font_size,
-            &[run],
-            Some(cell_width),
-        );
+        let shaped = window.text_system().shape_line(SharedString::from(text.to_string()), font_size, &[run], Some(cell_width));
         let _ = shaped.paint(at, line_height, TextAlign::Left, None, window, cx);
     };
 
@@ -1415,16 +1318,10 @@ fn paint_frame(frame: Frame, bounds: Bounds<Pixels>, font_size: Pixels, window: 
     }
 
     if let Some(cursor) = frame.cursor {
-        let at = point(
-            origin.x + cell_width * cursor.column as f32,
-            origin.y + line_height * cursor.row as f32,
-        );
+        let at = point(origin.x + cell_width * cursor.column as f32, origin.y + line_height * cursor.row as f32);
         let full = Bounds::new(at, size(cell_width * cursor.width_cells as f32, line_height));
         // Block and hollow cursors cover the glyph box, not the whole line.
-        let glyph_box = Bounds::new(
-            point(at.x, at.y + ((line_height - cursor_height) / 2.).round()),
-            size(full.size.width, cursor_height),
-        );
+        let glyph_box = Bounds::new(point(at.x, at.y + ((line_height - cursor_height) / 2.).round()), size(full.size.width, cursor_height));
         match cursor.shape {
             CursorShape::Block => {
                 window.paint_quad(fill(glyph_box, cursor.color).corner_radii(CURSOR_RADIUS));
@@ -1433,20 +1330,14 @@ fn paint_frame(frame: Frame, bounds: Bounds<Pixels>, font_size: Pixels, window: 
                 }
             }
             CursorShape::Underline => {
-                let rect = Bounds::new(
-                    point(at.x, at.y + line_height - px(2.)),
-                    size(full.size.width, px(2.)),
-                );
+                let rect = Bounds::new(point(at.x, at.y + line_height - px(2.)), size(full.size.width, px(2.)));
                 window.paint_quad(fill(rect, cursor.color));
             }
             CursorShape::Beam => {
                 window.paint_quad(fill(Bounds::new(at, size(px(2.), line_height)), cursor.color));
             }
             CursorShape::HollowBlock => {
-                window.paint_quad(
-                    outline(glyph_box, cursor.color, gpui::BorderStyle::Solid)
-                        .corner_radii(CURSOR_RADIUS),
-                );
+                window.paint_quad(outline(glyph_box, cursor.color, gpui::BorderStyle::Solid).corner_radii(CURSOR_RADIUS));
             }
             CursorShape::Hidden => {}
         }
@@ -1602,7 +1493,8 @@ mod tests {
         use gpui::{Action as _, KeyContext, Keymap, Keystroke};
         let keymap = Keymap::new(super::bindings());
         let stack = [KeyContext::parse(super::KEY_CONTEXT).unwrap()];
-        let action = |keys| keymap.bindings_for_input(&[Keystroke::parse(keys).unwrap()], &stack).0.first().map(|binding| binding.action().name());
+        let action =
+            |keys| keymap.bindings_for_input(&[Keystroke::parse(keys).unwrap()], &stack).0.first().map(|binding| binding.action().name());
         let paste = super::input::Paste.name();
         assert_eq!(action("ctrl-v"), cfg!(windows).then_some(paste), "Linux's Ctrl+V is the shell's quoted insert");
         assert_eq!(action("ctrl-c"), None, "Ctrl+C is the shell's interrupt");

@@ -669,7 +669,6 @@ pub fn unified_line(diff: &Diff, row: usize) -> (Side, usize) {
     }
 }
 
-
 /// The line `row` shows in `mode`. In split a row has a line per side and
 /// `side` picks one; in unified a row has one line and `side` is ignored.
 pub fn row_line(diff: &Diff, mode: Mode, side: Side, row: usize) -> Option<(Side, usize)> {
@@ -715,7 +714,8 @@ mod tests {
     /// `count` lines with the lines in `changed` replaced.
     fn edited(count: usize, changed: &[usize]) -> (String, String) {
         let old = numbered(count);
-        let new = (0..count).map(|line| if changed.contains(&line) { format!("changed {line}\n") } else { format!("line {line}\n") }).collect();
+        let new =
+            (0..count).map(|line| if changed.contains(&line) { format!("changed {line}\n") } else { format!("line {line}\n") }).collect();
         (old, new)
     }
 
@@ -880,14 +880,7 @@ mod tests {
         let kinds: Vec<_> = sheet.items.iter().map(|item| item.kind.clone()).collect();
         assert_eq!(
             kinds,
-            [
-                ItemKind::Header,
-                ItemKind::Fold(0),
-                ItemKind::Rows(7..15),
-                ItemKind::Fold(1),
-                ItemKind::Rows(58..66),
-                ItemKind::Fold(2),
-            ]
+            [ItemKind::Header, ItemKind::Fold(0), ItemKind::Rows(7..15), ItemKind::Fold(1), ItemKind::Rows(58..66), ItemKind::Fold(2),]
         );
         assert_eq!(covered(&sheet, &regions, &[], Mode::Unified), diff.row_count());
         assert_eq!(sheet.height, f64::from(HEADER_HEIGHT) + 3. * f64::from(FOLD_HEIGHT) + 16. * LINE);
@@ -967,7 +960,8 @@ mod tests {
 
     #[test]
     fn side_by_side_a_changed_line_faces_what_it_became_and_the_rest_faces_nothing() {
-        let old = "fn spawn(settings: &Settings) {\n    let debounce = Duration::from_millis(150);\n    start(debounce);\n    old_only();\n}\n";
+        let old =
+            "fn spawn(settings: &Settings) {\n    let debounce = Duration::from_millis(150);\n    start(debounce);\n    old_only();\n}\n";
         let new = "fn spawn(settings: &Settings) {\n    let debounce = settings.gutter.debounce();\n    if settings.gutter.on_save_only {\n        return on_save();\n    }\n    start(debounce);\n}\n";
         let diff = Diff::new(old, new, &DiffOptions::default());
         assert_eq!(
@@ -1211,7 +1205,10 @@ mod tests {
         assert_eq!(first_new_line(&sheet, &diff, Mode::Unified, None, top(30)), Some((30, top(31))));
         // Side by side they share a row.
         let (split, _) = self::sheet(&diff, &new, Mode::Split, &[FoldOpen::default(); 2], &[]);
-        assert_eq!(first_new_line(&split, &diff, Mode::Split, None, split.row_top(30, None).unwrap()), Some((30, split.row_top(30, None).unwrap())));
+        assert_eq!(
+            first_new_line(&split, &diff, Mode::Split, None, split.row_top(30, None).unwrap()),
+            Some((30, split.row_top(30, None).unwrap()))
+        );
         // In the fold that ends the file there is none.
         assert_eq!(first_new_line(&sheet, &diff, Mode::Unified, None, sheet.height - 1.), None);
     }

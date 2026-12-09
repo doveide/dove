@@ -185,9 +185,7 @@ impl Guest {
     fn lost(&mut self, reason: String) -> Flow {
         self.welcomed = false;
         if !self.admitted {
-            return Flow::Stop(ShareEvent::Ended(format!(
-                "Lost the connection to the host before it answered: {reason}"
-            )));
+            return Flow::Stop(ShareEvent::Ended(format!("Lost the connection to the host before it answered: {reason}")));
         }
         log::info!("Live Share: lost the connection to the host ({reason}); reconnecting");
         self.offline = Some(Instant::now());
@@ -246,12 +244,8 @@ impl Guest {
         self.backlog.flush(wire);
         if self.admitted {
             // Back after a drop: say who left meanwhile; Admitted has the rest.
-            let gone: Vec<PeerId> = self
-                .others
-                .iter()
-                .filter(|other| !peers.iter().any(|peer| peer.id == other.id))
-                .map(|other| other.id.clone())
-                .collect();
+            let gone: Vec<PeerId> =
+                self.others.iter().filter(|other| !peers.iter().any(|peer| peer.id == other.id)).map(|other| other.id.clone()).collect();
             for peer in gone {
                 self.emit(ShareEvent::PeerLeft { peer, reason: "Left while you were disconnected.".into() });
             }

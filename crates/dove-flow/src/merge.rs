@@ -126,17 +126,17 @@ impl Merge {
                 ("wire", Some(item)) => wires.push(item),
                 ("graph", Some(item)) => {
                     graph.insert(name.to_owned(), item);
-                },
+                }
                 ("graph", None) => {
                     graph.remove(name);
-                },
+                }
                 ("flow", Some(item)) => {
                     object.insert(name.to_owned(), item);
-                },
+                }
                 ("flow", None) => {
                     object.remove(name);
-                },
-                _ => {},
+                }
+                _ => {}
             }
         }
         graph.insert("nodes".into(), Json::Array(nodes));
@@ -199,7 +199,7 @@ fn items(flow: &Flow) -> Vec<(String, Json)> {
     let Ok(Json::Object(object)) = serde_json::to_value(flow) else { return out };
     for (key, value) in object {
         match key.as_str() {
-            "id" | "rev" => {},
+            "id" | "rev" => {}
             "graph" => {
                 let Json::Object(graph) = value else { continue };
                 for (field, value) in graph {
@@ -209,7 +209,7 @@ fn items(flow: &Flow) -> Vec<(String, Json)> {
                         (field, value) => out.push((format!("graph:{field}"), value)),
                     }
                 }
-            },
+            }
             _ => out.push((format!("flow:{key}"), value)),
         }
     }
@@ -257,22 +257,27 @@ fn conflict(key: &str, yours: &Flow, theirs: &Flow, y: &Option<Json>, t: &Option
             match (&a, &b) {
                 (Some(a), Some(b)) => match (&a.kind, &b.kind) {
                     (NodeKind::Agent(x) | NodeKind::TeamLead(x), NodeKind::Agent(z) | NodeKind::TeamLead(z)) if x.model != z.model => {
-                        Conflict { key: key.into(), title: format!("{title_of}'s model"), yours: model_name(&x.model), theirs: model_name(&z.model) }
-                    },
+                        Conflict {
+                            key: key.into(),
+                            title: format!("{title_of}'s model"),
+                            yours: model_name(&x.model),
+                            theirs: model_name(&z.model),
+                        }
+                    }
                     (NodeKind::RunCommand { command: x, .. }, NodeKind::RunCommand { command: z, .. }) if x != z => {
                         Conflict { key: key.into(), title: format!("{title_of} command"), yours: x.clone(), theirs: z.clone() }
-                    },
+                    }
                     _ => {
                         // Theirs as a change from yours: "Enough? asks “…”".
                         let theirs_says = diff::summary(&diff::diff(&with_node(yours, a), &with_node(theirs, b), model_name).changes);
                         Conflict { key: key.into(), title: title_of, yours: "as it is".into(), theirs: theirs_says }
-                    },
+                    }
                 },
                 (None, Some(_)) => Conflict { key: key.into(), title: title_of, yours: gone, theirs: "changed".into() },
                 (Some(_), None) => Conflict { key: key.into(), title: title_of, yours: "changed".into(), theirs: gone },
                 (None, None) => Conflict { key: key.into(), title: title_of, yours: gone.clone(), theirs: gone },
             }
-        },
+        }
         "wire" => {
             let words = |flow: &Flow, value: &Option<Json>| match value {
                 None => gone.clone(),
@@ -280,11 +285,16 @@ fn conflict(key: &str, yours: &Flow, theirs: &Flow, y: &Option<Json>, t: &Option
             };
             let title = wire_title(yours, y).or_else(|| wire_title(theirs, t)).unwrap_or_else(|| "A wire".into());
             Conflict { key: key.into(), title, yours: words(yours, y), theirs: words(theirs, t) }
-        },
+        }
         "flow" if name == "limits" => {
             let (y_words, t_words) = limits_words(y.as_ref(), t.as_ref());
-            Conflict { key: key.into(), title: field_title(name), yours: y_words.unwrap_or_else(|| gone.clone()), theirs: t_words.unwrap_or(gone) }
-        },
+            Conflict {
+                key: key.into(),
+                title: field_title(name),
+                yours: y_words.unwrap_or_else(|| gone.clone()),
+                theirs: t_words.unwrap_or(gone),
+            }
+        }
         _ => {
             let text = |value: &Option<Json>| match value {
                 None => gone.clone(),
@@ -292,7 +302,7 @@ fn conflict(key: &str, yours: &Flow, theirs: &Flow, y: &Option<Json>, t: &Option
                 Some(other) => other.to_string(),
             };
             Conflict { key: key.into(), title: field_title(name), yours: text(y), theirs: text(t) }
-        },
+        }
     }
 }
 
@@ -312,11 +322,15 @@ fn limits_words(yours: Option<&Json>, theirs: Option<&Json>) -> (Option<String>,
             let (a, b) = (parts(yours), parts(theirs));
             let differ: Vec<usize> = (0..3).filter(|&ix| a[ix] != b[ix]).collect();
             let words = |side: &[String; 3]| {
-                let shown: Vec<&str> = if differ.is_empty() { side.iter().map(String::as_str).collect() } else { differ.iter().map(|&ix| side[ix].as_str()).collect() };
+                let shown: Vec<&str> = if differ.is_empty() {
+                    side.iter().map(String::as_str).collect()
+                } else {
+                    differ.iter().map(|&ix| side[ix].as_str()).collect()
+                };
                 shown.join(", ")
             };
             (Some(words(&a)), Some(words(&b)))
-        },
+        }
         (yours, theirs) => (yours.map(|value| parts(value).join(", ")), theirs.map(|value| parts(value).join(", "))),
     }
 }
@@ -336,7 +350,7 @@ fn field_title(field: &str) -> String {
         other => {
             let mut chars = other.chars();
             chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
-        },
+        }
     }
 }
 
@@ -363,7 +377,7 @@ fn wire_words(_: &Flow, value: &Json) -> String {
             let mut object: Map<String, Json> = value.as_object().cloned().unwrap_or_default();
             object.remove("id");
             Json::Object(object).to_string()
-        },
+        }
     }
 }
 

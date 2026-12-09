@@ -111,37 +111,37 @@ pub fn ports(kind: &NodeKind, swarms: &BTreeMap<SwarmId, Swarm>) -> Vec<Port> {
                 optional(labelled(output("hands", Delegate), "hands work to")),
                 optional(typed(result, returns.ty)),
             ]
-        },
+        }
         NodeKind::Swarm { swarm } => {
             let mut ports = vec![optional(input("start", Exec)), input("task", Task), talk(), optional(output("then", Exec))];
             let outputs = swarms.get(swarm).map(swarm_outputs).unwrap_or_default();
             ports.extend(outputs.iter().map(|name| output(name, Data)));
             ports
-        },
+        }
         NodeKind::SwarmInput => vec![optional(output("then", Exec)), output("task", Work)],
         NodeKind::SwarmOutput { outputs } => {
             let mut ports = vec![optional(input("done", Exec))];
             ports.extend(outputs.iter().map(|name| multi(input(name, Data))));
             ports
-        },
+        }
         NodeKind::Branch { condition } => {
             let mut ports = vec![input("check", Exec), optional(input("value", Data)), output("yes", Exec), output("no", Exec)];
             if matches!(condition, crate::model::Condition::Judge { .. }) {
                 ports.push(optional(output("reason", Data)));
             }
             ports
-        },
+        }
         NodeKind::Parallel { lanes } => {
             let mut ports = vec![input("start", Exec), input("task", Task)];
             ports.extend((0..*lanes).map(|index| output(&lane(index), Work)));
             ports
-        },
+        }
         NodeKind::WaitForAll { inputs } => {
             let mut ports: Vec<Port> = (0..*inputs).map(|index| input(&lane(index), Data)).collect();
             ports.push(output("then", Exec));
             ports.push(output("all", Data));
             ports
-        },
+        }
         NodeKind::LoopUntil { .. } => vec![
             input("start", Exec),
             input("again", Exec),
@@ -152,7 +152,7 @@ pub fn ports(kind: &NodeKind, swarms: &BTreeMap<SwarmId, Swarm>) -> Vec<Port> {
         ],
         NodeKind::AskMeFirst { .. } => {
             vec![input("ask", Exec), optional(input("context", Data)), output("approved", Exec), output("declined", Exec)]
-        },
+        }
         NodeKind::RunTests { .. } | NodeKind::Build { .. } => vec![
             input("check", Exec),
             optional(input("input", Data)),
@@ -176,9 +176,15 @@ pub fn ports(kind: &NodeKind, swarms: &BTreeMap<SwarmId, Swarm>) -> Vec<Port> {
             optional(output("failed", Exec)),
             optional(output("url", Data)),
         ],
-        NodeKind::OnPrompt | NodeKind::OnPrComment { .. } | NodeKind::OnFileSave { .. } | NodeKind::OnSchedule { .. } | NodeKind::OnMerge { .. } | NodeKind::OnIssue { .. } | NodeKind::OnPullRequest { .. } => {
+        NodeKind::OnPrompt
+        | NodeKind::OnPrComment { .. }
+        | NodeKind::OnFileSave { .. }
+        | NodeKind::OnSchedule { .. }
+        | NodeKind::OnMerge { .. }
+        | NodeKind::OnIssue { .. }
+        | NodeKind::OnPullRequest { .. } => {
             vec![output("then", Exec), output("task", Work)]
-        },
+        }
         NodeKind::ReportToYou(_) => vec![input("report", Exec), multi(input("results", Data))],
     }
 }
@@ -218,10 +224,18 @@ pub fn infer(from: &Port, to: &Port) -> Option<WireKind> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
     MissingNode(String),
-    MissingPort { node: String, port: String },
-    Mismatch { from: String, to: String },
+    MissingPort {
+        node: String,
+        port: String,
+    },
+    Mismatch {
+        from: String,
+        to: String,
+    },
     /// An input that takes one wire already has one.
-    Taken { port: String },
+    Taken {
+        port: String,
+    },
     SelfWire,
 }
 
@@ -245,8 +259,7 @@ impl std::fmt::Display for Refusal {
 pub fn connect(graph: &Graph, swarms: &BTreeMap<SwarmId, Swarm>, from: &PortRef, to: &PortRef) -> Result<WireKind, Refusal> {
     let lookup = |end: &PortRef| -> Result<Port, Refusal> {
         let node = graph.node(&end.node).ok_or_else(|| Refusal::MissingNode(end.node.0.clone()))?;
-        find(&node.kind, swarms, &end.port)
-            .ok_or_else(|| Refusal::MissingPort { node: end.node.0.clone(), port: end.port.0.clone() })
+        find(&node.kind, swarms, &end.port).ok_or_else(|| Refusal::MissingPort { node: end.node.0.clone(), port: end.port.0.clone() })
     };
     let (out, into) = (lookup(from)?, lookup(to)?);
     let kind = infer(&out, &into).ok_or_else(|| Refusal::Mismatch { from: out.label.clone(), to: into.label.clone() })?;

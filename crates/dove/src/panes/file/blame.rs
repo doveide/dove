@@ -239,7 +239,10 @@ impl FilePanel {
                     .take(lines)
                     .filter_map(|(line, &commit)| {
                         let role = data.who(&data.blame.commits[commit]).role?;
-                        Some(LineBackground::new(rope.line_start_offset(line)..rope.line_end_offset(line), with_alpha(role.color(&t), 0x0d)))
+                        Some(LineBackground::new(
+                            rope.line_start_offset(line)..rope.line_end_offset(line),
+                            with_alpha(role.color(&t), 0x0d),
+                        ))
                     })
                     .collect()
             }
@@ -266,22 +269,36 @@ impl FilePanel {
     /// selection, beside an agent's change nobody kept, or while a Ctrl+I
     /// change waits.
     pub(super) fn sync_blame_note(&mut self, cx: &mut Context<Self>) {
-        let wanted_here = self.deps.project.read(cx).git_root().is_some_and(crate::pages::settings::git::blame_line) && !self.ai.has_change() && self.ai.prompt.is_none();
+        let wanted_here = self.deps.project.read(cx).git_root().is_some_and(crate::pages::settings::git::blame_line)
+            && !self.ai.has_change()
+            && self.ai.prompt.is_none();
         let editor = self.editor.read(cx);
         let line = editor.cursor_position().line as usize;
         let selecting = !editor.selected_range().is_empty();
-        let words = self.blame.data.as_ref().filter(|_| wanted_here && !self.blame.shown && !selecting && !self.rendered && !self.agent_changes.covers(line)).and_then(|data| {
-            let commit = data.blame.commit_of(line).filter(|commit| !commit.is_uncommitted())?;
-            let who = data.who(commit);
-            Some(SharedString::from(format!("{}, {} \u{b7} {}", who.short(), gitkit::long_ago(gitkit::now_unix() - commit.time), commit.summary)))
-        });
+        let words = self
+            .blame
+            .data
+            .as_ref()
+            .filter(|_| wanted_here && !self.blame.shown && !selecting && !self.rendered && !self.agent_changes.covers(line))
+            .and_then(|data| {
+                let commit = data.blame.commit_of(line).filter(|commit| !commit.is_uncommitted())?;
+                let who = data.who(commit);
+                Some(SharedString::from(format!(
+                    "{}, {} \u{b7} {}",
+                    who.short(),
+                    gitkit::long_ago(gitkit::now_unix() - commit.time),
+                    commit.summary
+                )))
+            });
         let wanted = words.map(|words| (line, words));
         if wanted == self.blame.noted {
             return;
         }
         let rope = self.editor.read(cx).text().clone();
         let notes = match &wanted {
-            Some((line, words)) => vec![LineAnnotation::note(rope.line_start_offset(*line)..rope.line_end_offset(*line), words.clone(), tokens(cx).text_faint)],
+            Some((line, words)) => {
+                vec![LineAnnotation::note(rope.line_start_offset(*line)..rope.line_end_offset(*line), words.clone(), tokens(cx).text_faint)]
+            }
             None => Vec::new(),
         };
         match &self.blame.note {
@@ -340,7 +357,9 @@ impl FilePanel {
         // line not laid out) shows it near the pane's bottom, wherever on
         // the run the pointer is, so the card stays put on the way to it.
         let floor = pane.bottom() - px(140.);
-        let bottom = editor.range_to_bounds(&(rope.line_start_offset(last)..rope.line_start_offset(last))).map_or(floor, |bounds| bounds.bottom().min(floor));
+        let bottom = editor
+            .range_to_bounds(&(rope.line_start_offset(last)..rope.line_start_offset(last)))
+            .map_or(floor, |bounds| bounds.bottom().min(floor));
         self.show_card(CardAt { line, at: point(pane.left() + px(60.), bottom + px(8.)) }, cx);
     }
 
@@ -474,7 +493,15 @@ impl FilePanel {
                 .border_color(t.veil(0x0f))
                 .child(Icon::new(IconName::RotateCcwClock).size(px(15.)).text_color(t.text_secondary))
                 .child(div().text_size(px(12.)).text_color(t.text).child("Blame: who last changed each line"))
-                .child(div().flex().items_center().gap(px(5.)).child(swatch(t.pink, "today")).child(swatch(t.veil(0x73), "this week")).child(swatch(t.veil(0x1f), "older")))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(swatch(t.pink, "today"))
+                        .child(swatch(t.veil(0x73), "this week"))
+                        .child(swatch(t.veil(0x1f), "older")),
+                )
                 .child(div().flex_1())
                 .child(
                     div()
@@ -552,7 +579,9 @@ impl FilePanel {
     fn render_commit_card(&self, data: &FileBlame, commit: &BlameCommit, line: usize, t: &Tokens, cx: &mut Context<Self>) -> Div {
         let who = data.who(commit);
         let task = data.task(&commit.id);
-        let session = task.as_deref().and_then(|task| crate::tasks::tasks(cx).into_iter().find(|summary| summary.title.as_ref() == task).map(|summary| summary.session));
+        let session = task.as_deref().and_then(|task| {
+            crate::tasks::tasks(cx).into_iter().find(|summary| summary.title.as_ref() == task).map(|summary| summary.session)
+        });
         let stat = self.blame.stats.get(&commit.id).copied();
         let name = match who.role {
             Some(role) => role.label().to_owned(),
@@ -561,11 +590,24 @@ impl FilePanel {
         let id = commit.id.clone();
         let mut buttons = div().flex().items_center().gap(px(6.)).pt(px(2.));
         if let Some(session) = session {
-            buttons = buttons.child(Btn::new("blame-open-task", "Open the task").primary().icon(IconName::Bot).on_click(move |_, window, cx| crate::pages::agents::open_task(session.clone(), window, cx)));
+            buttons = buttons.child(
+                Btn::new("blame-open-task", "Open the task")
+                    .primary()
+                    .icon(IconName::Bot)
+                    .on_click(move |_, window, cx| crate::pages::agents::open_task(session.clone(), window, cx)),
+            );
         }
         buttons = buttons
-            .child(Btn::new("blame-see-change", "See the change").outline().on_click(move |_, window, cx| crate::pages::changes::show_commit(id.clone(), window, cx)))
-            .child(Btn::new("blame-line-history", "Line history").outline().on_click(cx.listener(move |this, _, _, cx| this.open_line_history(line, cx))));
+            .child(
+                Btn::new("blame-see-change", "See the change")
+                    .outline()
+                    .on_click(move |_, window, cx| crate::pages::changes::show_commit(id.clone(), window, cx)),
+            )
+            .child(
+                Btn::new("blame-line-history", "Line history")
+                    .outline()
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_line_history(line, cx))),
+            );
         div()
             .w(px(CARD_WIDTH))
             .flex()
@@ -586,11 +628,26 @@ impl FilePanel {
                     .gap(px(7.))
                     .when_some(who.role, |this, role| this.child(role_icon(role, 13., t)))
                     .child(div().flex_none().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(name))
-                    .when_some(task, |this, task| this.child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.text_muted).child(format!("in task {task}"))))
+                    .when_some(task, |this, task| {
+                        this.child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.text_muted).child(format!("in task {task}")))
+                    })
                     .child(div().flex_1())
-                    .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(gitkit::long_ago(gitkit::now_unix() - commit.time))),
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.5))
+                            .text_color(t.text_muted)
+                            .child(gitkit::long_ago(gitkit::now_unix() - commit.time)),
+                    ),
             )
-            .child(div().text_size(px(13.5)).line_height(px(19.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(commit.summary.clone()))
+            .child(
+                div()
+                    .text_size(px(13.5))
+                    .line_height(px(19.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text)
+                    .child(commit.summary.clone()),
+            )
             .child(
                 div()
                     .flex()
@@ -659,7 +716,12 @@ impl FilePanel {
             Some(Err(error)) => note_row(error.clone(), t),
             Some(Ok(history)) => {
                 let now = gitkit::now_unix();
-                let current = self.blame.data.as_ref().and_then(|data| data.blame.commit_of(self.editor.read(cx).cursor_position().line as usize)).map(|commit| commit.id.clone());
+                let current = self
+                    .blame
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.blame.commit_of(self.editor.read(cx).cursor_position().line as usize))
+                    .map(|commit| commit.id.clone());
                 let mut rows = div().id("blame-file-history").flex().flex_col().overflow_y_scroll();
                 let mut shown = 0;
                 for (ix, commit) in history.commits.iter().enumerate() {
@@ -673,7 +735,10 @@ impl FilePanel {
                     rows = rows.child(history_row(ix, commit, &who, task, picked, now, t, cx));
                 }
                 if shown == 0 {
-                    rows = rows.child(note_row(if filter == Filter::Agents { "No agent changed this file." } else { "Nobody but agents changed this file." }, t));
+                    rows = rows.child(note_row(
+                        if filter == Filter::Agents { "No agent changed this file." } else { "Nobody but agents changed this file." },
+                        t,
+                    ));
                 }
                 rows.into_any_element()
             }
@@ -697,7 +762,9 @@ impl FilePanel {
             .border_b_1()
             .border_color(t.veil(0x0f))
             .child(Icon::new(IconName::RotateCcwClock).size(px(15.)).text_color(t.text_secondary))
-            .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(format!("Line {} over time", line + 1)))
+            .child(
+                div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(format!("Line {} over time", line + 1)),
+            )
             .child(div().flex_1())
             .child(div().text_size(px(11.5)).text_color(t.text_muted).child(count));
         let body = match read {
@@ -717,15 +784,8 @@ impl FilePanel {
                     // lines (git's diff can pair a rewrite that way) is
                     // still a change, in green.
                     let origin = ix + 1 == versions.len() && version.removed.is_empty();
-                    let mut block = div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .py(px(8.))
-                        .px(px(12.))
-                        .border_b_1()
-                        .border_color(t.veil(0x0f))
-                        .child(
+                    let mut block =
+                        div().flex().flex_col().gap(px(4.)).py(px(8.)).px(px(12.)).border_b_1().border_color(t.veil(0x0f)).child(
                             div()
                                 .flex()
                                 .items_center()
@@ -735,7 +795,12 @@ impl FilePanel {
                                     None => Icon::new(IconName::GitBranch).size(px(14.)).text_color(t.text_muted).into_any_element(),
                                 })
                                 .child(div().text_size(px(12.)).text_color(t.text).child(who.words()))
-                                .child(div().text_size(px(11.5)).text_color(t.text_muted).child(crate::pages::changes::model::ago(now - version.commit.time))),
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(t.text_muted)
+                                        .child(crate::pages::changes::model::ago(now - version.commit.time)),
+                                ),
                         );
                     // An empty side would still highlight as one blank line.
                     if !version.removed.is_empty() {
@@ -745,7 +810,8 @@ impl FilePanel {
                     }
                     if !version.added.is_empty() {
                         for (text, highlights) in gitkit::highlighted(&version.added, language, cx) {
-                            block = block.child(gitkit::code_row(None, text, highlights, if origin { Mark::Plain } else { Mark::Added }, t));
+                            block =
+                                block.child(gitkit::code_row(None, text, highlights, if origin { Mark::Plain } else { Mark::Added }, t));
                         }
                     }
                     list = list.child(block);
@@ -759,7 +825,10 @@ impl FilePanel {
 
 /// The renderer of the blame column: a row per visible line, with the
 /// commit's who, why and when on the first line of each run.
-fn column_renderer(data: Arc<FileBlame>, pane: WeakEntity<FilePanel>) -> impl Fn(&[MarginLine], &mut Window, &mut App) -> AnyElement + 'static {
+fn column_renderer(
+    data: Arc<FileBlame>,
+    pane: WeakEntity<FilePanel>,
+) -> impl Fn(&[MarginLine], &mut Window, &mut App) -> AnyElement + 'static {
     move |lines, _, cx| {
         let t = tokens(cx);
         let now = gitkit::now_unix();
@@ -811,7 +880,13 @@ fn column_renderer(data: Arc<FileBlame>, pane: WeakEntity<FilePanel>) -> impl Fn
                         .pl(px(8.))
                         .pr(px(10.))
                         .when_some(who.role.filter(|_| !commit.is_uncommitted()), |this, role| this.child(role_icon(role, 13., &t)))
-                        .child(div().flex_none().text_size(px(11.5)).text_color(if who.role.is_some() { t.text } else { t.text_secondary }).child(name))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(11.5))
+                                .text_color(if who.role.is_some() { t.text } else { t.text_secondary })
+                                .child(name),
+                        )
                         .child(div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(summary))
                         .child(div().flex_none().text_size(px(11.)).text_color(t.text_faint).child(age)),
                 );
@@ -835,9 +910,20 @@ fn age_color(age: Age, t: &Tokens) -> Hsla {
 /// A file history row: who (an agent's icon, else a branch), the summary,
 /// who in words, when, the task it came from, the short id.
 #[allow(clippy::too_many_arguments)] // A row is drawn from its commit and what is known about it.
-fn history_row(ix: usize, commit: &CommitInfo, who: &Who, task: Option<String>, picked: bool, now: i64, t: &Tokens, cx: &mut Context<FilePanel>) -> Stateful<Div> {
+fn history_row(
+    ix: usize,
+    commit: &CommitInfo,
+    who: &Who,
+    task: Option<String>,
+    picked: bool,
+    now: i64,
+    t: &Tokens,
+    cx: &mut Context<FilePanel>,
+) -> Stateful<Div> {
     let id = commit.id.clone();
-    let session = task.as_deref().and_then(|task| crate::tasks::tasks(cx).into_iter().find(|summary| summary.title.as_ref() == task).map(|summary| summary.session));
+    let session = task
+        .as_deref()
+        .and_then(|task| crate::tasks::tasks(cx).into_iter().find(|summary| summary.title.as_ref() == task).map(|summary| summary.session));
     div()
         .id(("blame-history-row", ix))
         .flex()
@@ -862,14 +948,26 @@ fn history_row(ix: usize, commit: &CommitInfo, who: &Who, task: Option<String>, 
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(div().truncate().text_size(px(12.5)).when(picked, |this| this.font_weight(FontWeight::MEDIUM)).text_color(t.text).child(commit.summary.clone()))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(12.5))
+                        .when(picked, |this| this.font_weight(FontWeight::MEDIUM))
+                        .text_color(t.text)
+                        .child(commit.summary.clone()),
+                )
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(6.))
                         .child(div().text_size(px(11.5)).text_color(t.text_muted).child(who.words()))
-                        .child(div().text_size(px(11.5)).text_color(t.text_faint).child(gitkit::short_age(now - commit.time).replace(" h", "h")))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(t.text_faint)
+                                .child(gitkit::short_age(now - commit.time).replace(" h", "h")),
+                        )
                         .when_some(task, |this, task| {
                             this.child(
                                 div()
@@ -895,7 +993,14 @@ fn history_row(ix: usize, commit: &CommitInfo, who: &Who, task: Option<String>, 
                         }),
                 ),
         )
-        .child(div().flex_none().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_faint).child(commit.short_id().to_owned()))
+        .child(
+            div()
+                .flex_none()
+                .font_family(t.mono_font.clone())
+                .text_size(px(11.))
+                .text_color(t.text_faint)
+                .child(commit.short_id().to_owned()),
+        )
 }
 
 fn note_row(words: impl Into<SharedString>, t: &Tokens) -> AnyElement {

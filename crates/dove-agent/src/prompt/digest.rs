@@ -53,8 +53,8 @@ const TOOLCHAINS_WAIT: Duration = Duration::from_secs(4);
 /// Starts looking up the installed toolchains when `cwd` is empty (but for
 /// hidden entries): its digest lists them.
 pub fn prewarm(cwd: &Path) {
-    let empty = std::fs::read_dir(cwd)
-        .is_ok_and(|entries| entries.flatten().all(|entry| entry.file_name().to_string_lossy().starts_with('.')));
+    let empty =
+        std::fs::read_dir(cwd).is_ok_and(|entries| entries.flatten().all(|entry| entry.file_name().to_string_lossy().starts_with('.')));
     if empty {
         toolchains::start();
     }
@@ -80,12 +80,7 @@ struct Item {
 }
 
 /// The digest; `installed`: the toolchains line for an empty folder.
-pub(crate) fn digest_with(
-    cwd: &Path,
-    budget: usize,
-    on_path: &dyn Fn(&str) -> bool,
-    installed: &dyn Fn() -> Option<String>,
-) -> String {
+pub(crate) fn digest_with(cwd: &Path, budget: usize, on_path: &dyn Fn(&str) -> bool, installed: &dyn Fn() -> Option<String>) -> String {
     let tree = walk(cwd);
     let git = git_line(cwd);
     let manifests = manifests(cwd, &tree);
@@ -151,8 +146,8 @@ pub(crate) fn digest_with(
                 Section::Tree => {
                     out.push_str(&tree_heading);
                     out.push('\n');
-                },
-                Section::Git | Section::Toolchains => {},
+                }
+                Section::Git | Section::Toolchains => {}
             }
         }
         out.push_str(&item.text);
@@ -366,7 +361,7 @@ fn manifest(root: &Path, path: &str, name: &str, nested: bool) -> Option<Manifes
         "requirements.txt" => {
             let count = read(&file).lines().filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#')).count();
             (Kind::Python, vec![format!("{count} requirements")])
-        },
+        }
         "CMakeLists.txt" => (Kind::CMake, cmake(&read(&file), nested)),
         "go.mod" => {
             let text = read(&file);
@@ -376,13 +371,13 @@ fn manifest(root: &Path, path: &str, name: &str, nested: bool) -> Option<Manifes
                 parts.push("test: go test ./...".into());
             }
             (Kind::Go, parts)
-        },
+        }
         "Makefile" | "makefile" | "GNUmakefile" => (Kind::Make, make(&read(&file))),
         "pom.xml" => (Kind::Maven, vec!["Maven".into(), "test: mvn test".into()]),
         "build.gradle" | "build.gradle.kts" => {
             let wrapper = if has("gradlew") { "./gradlew" } else { "gradle" };
             (Kind::Gradle, vec!["Gradle".into(), format!("test: {wrapper} test")])
-        },
+        }
         "Gemfile" => (Kind::Ruby, vec!["Bundler".into()]),
         "deno.json" | "deno.jsonc" => (Kind::Deno, vec!["Deno".into(), "test: deno test".into()]),
         "meson.build" => (Kind::Other, vec!["Meson".into(), "test: meson test -C build".into()]),
@@ -391,7 +386,7 @@ fn manifest(root: &Path, path: &str, name: &str, nested: bool) -> Option<Manifes
         "build.zig" => (Kind::Other, vec!["Zig".into(), "test: zig build test".into()]),
         _ if name.ends_with(".sln") || name.ends_with(".csproj") || name.ends_with(".fsproj") => {
             (Kind::Dotnet, vec![".NET".into(), "test: dotnet test".into()])
-        },
+        }
         _ => return None,
     };
     let summary = if parts.is_empty() { path.to_owned() } else { format!("{path}: {}", parts.join("; ")) };
@@ -441,7 +436,8 @@ fn cargo(text: &str, nested: bool) -> Vec<String> {
     if let Some(members) = get("workspace", "members") {
         parts.push(format!("workspace of {}", named(&strings(members))));
     }
-    let bins: Vec<String> = entries.iter().filter(|(s, k, _)| s == "bin" && k == "name").map(|(_, _, v)| v.trim_matches('"').to_owned()).collect();
+    let bins: Vec<String> =
+        entries.iter().filter(|(s, k, _)| s == "bin" && k == "name").map(|(_, _, v)| v.trim_matches('"').to_owned()).collect();
     if !bins.is_empty() {
         parts.push(format!("binaries {}", named(&bins)));
     }
@@ -597,7 +593,7 @@ fn toolchains(manifests: &[Manifest], root: &Path) -> Vec<&'static str> {
                 } else {
                     &["node", "npm"]
                 }
-            },
+            }
             Kind::Python if root.join("uv.lock").is_file() => &["python", "uv"],
             Kind::Python => &["python", "pip"],
             Kind::CMake => &["cmake", "ninja"],

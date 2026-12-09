@@ -203,10 +203,22 @@ const CATEGORIES: [(Category, &str); 6] = [
 /// Popular, in the order the catalog lists them: API keys first, then the
 /// subscriptions.
 const POPULAR: &[&str] = &[
-    "anthropic-api", "openai", "google", "openrouter", "groq", "mistral", "deepseek", "xai", "ollama", "lm-studio", "anthropic", "openai-codex",
+    "anthropic-api",
+    "openai",
+    "google",
+    "openrouter",
+    "groq",
+    "mistral",
+    "deepseek",
+    "xai",
+    "ollama",
+    "lm-studio",
+    "anthropic",
+    "openai-codex",
 ];
 
-const BIG_CLOUDS: &[&str] = &["amazon-bedrock", "bedrock-mantle", "google-vertex", "azure", "snowflake", "coreweave", "cloudflare-workers-ai", "nvidia"];
+const BIG_CLOUDS: &[&str] =
+    &["amazon-bedrock", "bedrock-mantle", "google-vertex", "azure", "snowflake", "coreweave", "cloudflare-workers-ai", "nvidia"];
 
 /// How many models "Show the 20 most used instead" shows of a gateway.
 const MOST_USED: usize = 20;
@@ -273,8 +285,9 @@ const COMPATIBLE_DESCRIPTION: &str = "vLLM, LM Studio, llama.cpp or your own: gi
 /// Whether the search finds "Any OpenAI-compatible server": its name,
 /// what it says, and what such servers are called.
 fn matches_compatible(query: &str) -> bool {
-    let haystack = format!("any openai-compatible openai compatible server {COMPATIBLE_DESCRIPTION} custom self-hosted endpoint url sglang litellm")
-        .to_lowercase();
+    let haystack =
+        format!("any openai-compatible openai compatible server {COMPATIBLE_DESCRIPTION} custom self-hosted endpoint url sglang litellm")
+            .to_lowercase();
     query.split_whitespace().all(|word| haystack.contains(&word.to_lowercase()))
 }
 
@@ -458,7 +471,8 @@ impl ProviderDialog {
         let count = models::picker_models(cx).iter().filter(|(choice, _)| choice.provider == *provider).count();
         self.model_search.update(cx, |field, cx| field.set_placeholder(format!("Search {count} models"), window, cx));
         let id = provider.clone();
-        let read = cx.background_executor().spawn(async move { dove_agents::native::sessions().and_then(|sessions| sessions.models_used(&id)) });
+        let read =
+            cx.background_executor().spawn(async move { dove_agents::native::sessions().and_then(|sessions| sessions.models_used(&id)) });
         let provider = provider.clone();
         self.used_task = Some(cx.spawn(async move |this, cx| {
             let used = read.await.unwrap_or_else(|error| {
@@ -548,7 +562,10 @@ impl ProviderDialog {
         state.check = Check::Checking;
         state.task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(providers::CHECK_DELAY).await;
-            let result = cx.background_executor().spawn(async move { flows::check(&provider, &base_url, &key).map_err(|error| format!("{error:#}")) }).await;
+            let result = cx
+                .background_executor()
+                .spawn(async move { flows::check(&provider, &base_url, &key).map_err(|error| format!("{error:#}")) })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 if let Some(state) = &mut this.key {
                     state.check = match result {
@@ -705,7 +722,10 @@ impl ProviderDialog {
         self.probe = Probe::Checking;
         self.probe_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(providers::CHECK_DELAY).await;
-            let result = cx.background_executor().spawn(async move { dove_llm::auth::server_models(&url, &key).map_err(|error| format!("{error:#}")) }).await;
+            let result = cx
+                .background_executor()
+                .spawn(async move { dove_llm::auth::server_models(&url, &key).map_err(|error| format!("{error:#}")) })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 this.probe = match result {
                     Ok(models) => Probe::Reached(models),
@@ -867,69 +887,94 @@ impl ProviderDialog {
         }
         let total = list.len();
         let is_connected = |provider: &Provider| connected.iter().any(|id| *id == *provider.id() || *id == provider.credential());
-        let search = div()
-            .w_full()
-            .pt(px(12.))
-            .pb(px(10.))
-            .px(px(18.))
-            .child(
+        let search = div().w_full().pt(px(12.)).pb(px(10.)).px(px(18.)).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(7.))
+                .w_full()
+                .h(px(32.))
+                .px(px(10.))
+                .rounded(px(8.))
+                .bg(t.veil(0x0f))
+                .border(px(if searching { 1.5 } else { 1. }))
+                .border_color(if searching { t.blue } else { t.veil(0x14) })
+                .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted))
+                .child(div().flex_1().min_w_0().child(Input::new(&self.search).appearance(false).px_0().py_0().text_size(px(13.))))
+                .when(searching, |this| {
+                    this.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.5))
+                            .line_height(px(14.))
+                            .text_color(t.text_muted)
+                            .child(format!("{} of {total}", shown.len())),
+                    )
+                }),
+        );
+        let cats = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(px(1.))
+            .w(px(190.))
+            .pl(px(12.))
+            .pr(px(8.))
+            .pb(px(8.))
+            .children(CATEGORIES.iter().map(|(category, label)| {
+                let on = !searching && self.category == *category;
+                let count = list.iter().filter(|provider| in_category(provider, *category)).count();
+                let category = *category;
                 div()
+                    .id(*label)
                     .flex()
                     .items_center()
-                    .gap(px(7.))
+                    .gap(px(8.))
                     .w_full()
-                    .h(px(32.))
+                    .h(px(30.))
                     .px(px(10.))
-                    .rounded(px(8.))
-                    .bg(t.veil(0x0f))
-                    .border(px(if searching { 1.5 } else { 1. }))
-                    .border_color(if searching { t.blue } else { t.veil(0x14) })
-                    .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted))
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.search).appearance(false).px_0().py_0().text_size(px(13.))))
-                    .when(searching, |this| {
-                        this.child(div().flex_none().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(format!("{} of {total}", shown.len())))
-                    }),
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .when(on, |this| this.bg(with_alpha(t.blue, 0x2e)))
+                    .when(!on, |this| this.hover(|this| this.bg(t.veil(0x0a))))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.category = category;
+                        this.search.update(cx, |field, cx| field.set_value("", window, cx));
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(12.5))
+                            .line_height(px(15.))
+                            .text_color(if searching { t.text_muted } else { t.text })
+                            .child(*label),
+                    )
+                    .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(count.to_string()))
+            }))
+            .child(
+                div()
+                    .id("cat-compatible")
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .w_full()
+                    .h(px(30.))
+                    .px(px(10.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .hover(|this| this.bg(t.veil(0x0a)))
+                    .on_click(cx.listener(|this, _, window, cx| this.enter(Dialog::Compatible, window, cx)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(12.5))
+                            .line_height(px(15.))
+                            .text_color(if searching { t.text_muted } else { t.text })
+                            .child("OpenAI-compatible"),
+                    )
+                    .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child("any")),
             );
-        let cats = div().flex().flex_col().flex_none().gap(px(1.)).w(px(190.)).pl(px(12.)).pr(px(8.)).pb(px(8.)).children(CATEGORIES.iter().map(|(category, label)| {
-            let on = !searching && self.category == *category;
-            let count = list.iter().filter(|provider| in_category(provider, *category)).count();
-            let category = *category;
-            div()
-                .id(*label)
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .w_full()
-                .h(px(30.))
-                .px(px(10.))
-                .rounded(px(7.))
-                .cursor_pointer()
-                .when(on, |this| this.bg(with_alpha(t.blue, 0x2e)))
-                .when(!on, |this| this.hover(|this| this.bg(t.veil(0x0a))))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.category = category;
-                    this.search.update(cx, |field, cx| field.set_value("", window, cx));
-                    cx.notify();
-                }))
-                .child(div().flex_1().text_size(px(12.5)).line_height(px(15.)).text_color(if searching { t.text_muted } else { t.text }).child(*label))
-                .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(count.to_string()))
-        }))
-        .child(
-            div()
-                .id("cat-compatible")
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .w_full()
-                .h(px(30.))
-                .px(px(10.))
-                .rounded(px(7.))
-                .cursor_pointer()
-                .hover(|this| this.bg(t.veil(0x0a)))
-                .on_click(cx.listener(|this, _, window, cx| this.enter(Dialog::Compatible, window, cx)))
-                .child(div().flex_1().text_size(px(12.5)).line_height(px(15.)).text_color(if searching { t.text_muted } else { t.text }).child("OpenAI-compatible"))
-                .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child("any")),
-        );
         let mut rows: Vec<AnyElement> = shown
             .iter()
             .enumerate()
@@ -976,8 +1021,22 @@ impl ProviderDialog {
                             .flex()
                             .flex_col()
                             .gap(px(2.))
-                            .child(div().text_size(px(13.)).line_height(px(16.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(provider.entry.name.clone()))
-                            .child(div().truncate().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(description(provider))),
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .line_height(px(16.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.text)
+                                    .child(provider.entry.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .line_height(px(14.))
+                                    .text_color(t.text_muted)
+                                    .child(description(provider)),
+                            ),
                     )
                     .child(status)
                     .into_any_element()
@@ -1021,15 +1080,34 @@ impl ProviderDialog {
                             .flex()
                             .flex_col()
                             .gap(px(2.))
-                            .child(div().text_size(px(13.)).line_height(px(16.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child("Any OpenAI-compatible server"))
-                            .child(div().truncate().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(COMPATIBLE_DESCRIPTION)),
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .line_height(px(16.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.text)
+                                    .child("Any OpenAI-compatible server"),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .line_height(px(14.))
+                                    .text_color(t.text_muted)
+                                    .child(COMPATIBLE_DESCRIPTION),
+                            ),
                     )
                     .child(Icon::new(IconName::ChevronRight).size(px(12.)).text_color(t.text_muted))
                     .into_any_element(),
             );
         }
         let empty = rows.is_empty().then(|| {
-            div().px(px(10.)).py(px(12.)).text_size(px(12.5)).text_color(t.text_muted).child("No provider matches. Not listed? Add it as an OpenAI-compatible server.")
+            div()
+                .px(px(10.))
+                .py(px(12.))
+                .text_size(px(12.5))
+                .text_color(t.text_muted)
+                .child("No provider matches. Not listed? Add it as an OpenAI-compatible server.")
         });
         div()
             .flex()
@@ -1038,26 +1116,21 @@ impl ProviderDialog {
             .child(self.head("Add a provider".into(), false, t, cx))
             .child(search)
             .child(
-                div()
-                    .flex()
-                    .w_full()
-                    .h(px(336.))
-                    .child(cats)
-                    .child(
-                        div()
-                            .id("provider-list")
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .gap(px(2.))
-                            .h_full()
-                            .pl(px(4.))
-                            .pr(px(14.))
-                            .pb(px(8.))
-                            .overflow_y_scroll()
-                            .children(rows)
-                            .children(empty),
-                    ),
+                div().flex().w_full().h(px(336.)).child(cats).child(
+                    div()
+                        .id("provider-list")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .gap(px(2.))
+                        .h_full()
+                        .pl(px(4.))
+                        .pr(px(14.))
+                        .pb(px(8.))
+                        .overflow_y_scroll()
+                        .children(rows)
+                        .children(empty),
+                ),
             )
             .child(
                 div()
@@ -1072,9 +1145,9 @@ impl ProviderDialog {
                     .border_color(t.veil(0x12))
                     .child(Icon::new(IconName::Braces).size(px(12.)).text_color(t.text_muted))
                     .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_muted).child("Not listed?"))
-                    .child(
-                        kit::link("add-compatible", "Add any OpenAI-compatible server", 12., t, |window, cx| open(Dialog::Compatible, window, cx)),
-                    )
+                    .child(kit::link("add-compatible", "Add any OpenAI-compatible server", 12., t, |window, cx| {
+                        open(Dialog::Compatible, window, cx)
+                    }))
                     .child(div().flex_1())
                     .child(
                         div()
@@ -1084,7 +1157,9 @@ impl ProviderDialog {
                             .text_color(t.text_faint)
                             .cursor_pointer()
                             .hover(|this| this.text_color(t.text_muted))
-                            .on_click(|_, _, cx| cx.open_url("https://github.com/doveide/dove/blob/main/crates/dove-llm/src/catalog/providers.json"))
+                            .on_click(|_, _, cx| {
+                                cx.open_url("https://github.com/doveide/dove/blob/main/crates/dove-llm/src/catalog/providers.json")
+                            })
                             .child("Providers are open source too: add one on GitHub"),
                     ),
             )
@@ -1095,11 +1170,7 @@ impl ProviderDialog {
     fn provider_head(info: &Provider, t: &Tokens) -> Div {
         // A server you added yourself (models.yml, not the catalog) has no
         // price dove knows: its line only counts its models.
-        let price = if info.local {
-            Some("free")
-        } else {
-            dove_llm::catalog::spec::providers().get(info.id()).map(|_| "pay per use")
-        };
+        let price = if info.local { Some("free") } else { dove_llm::catalog::spec::providers().get(info.id()).map(|_| "pay per use") };
         let line = match price {
             Some(price) => format!("{} · {price}", description(info)),
             None => description(info),
@@ -1116,18 +1187,40 @@ impl ProviderDialog {
                     .flex()
                     .flex_col()
                     .gap(px(3.))
-                    .child(div().text_size(px(15.)).line_height(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(info.entry.name.clone()))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .line_height(px(18.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text)
+                            .child(info.entry.name.clone()),
+                    )
                     .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text_muted).child(line)),
             )
             .when_some(site, |this, site| {
                 let label = format!("Get a key at {}", providers::host_of(&site).trim_start_matches("platform."));
-                this.child(div().id("key-site").pl(px(12.)).text_size(px(12.)).line_height(px(15.)).text_color(t.blue).cursor_pointer().hover(|this| this.underline()).on_click(move |_, _, cx| cx.open_url(&site)).child(label))
+                this.child(
+                    div()
+                        .id("key-site")
+                        .pl(px(12.))
+                        .text_size(px(12.))
+                        .line_height(px(15.))
+                        .text_color(t.blue)
+                        .cursor_pointer()
+                        .hover(|this| this.underline())
+                        .on_click(move |_, _, cx| cx.open_url(&site))
+                        .child(label),
+                )
             })
     }
 
     fn render_connect(&self, id: &Arc<str>, window: &mut Window, t: &Tokens, cx: &mut Context<Self>) -> Div {
         let Some(info) = providers::provider(id, cx) else {
-            return div().flex().flex_col().child(self.head(format!("Connect {id}").into(), self.from_catalog, t, cx)).child(div().p(px(22.)).text_color(t.text_muted).child("Reading the provider…"));
+            return div()
+                .flex()
+                .flex_col()
+                .child(self.head(format!("Connect {id}").into(), self.from_catalog, t, cx))
+                .child(div().p(px(22.)).text_color(t.text_muted).child("Reading the provider…"));
         };
         let options: Vec<AnyElement> = ways(&info)
             .into_iter()
@@ -1141,14 +1234,32 @@ impl ProviderDialog {
                     Way::Saved => ("Use the key you saved".into(), Some(mono(info.key_hint.clone().unwrap_or_default(), t))),
                     Way::Machine => (
                         format!("Use {} on this computer", info.entry.name),
-                        Some(div().text_size(px(11.5)).line_height(px(15.)).text_color(t.text_muted).child(if info.base_url.is_empty() { "Dove finds it while it runs.".to_string() } else { format!("Dove looks for it at {}", info.base_url) }).into_any_element()),
+                        Some(
+                            div()
+                                .text_size(px(11.5))
+                                .line_height(px(15.))
+                                .text_color(t.text_muted)
+                                .child(if info.base_url.is_empty() {
+                                    "Dove finds it while it runs.".to_string()
+                                } else {
+                                    format!("Dove looks for it at {}", info.base_url)
+                                })
+                                .into_any_element(),
+                        ),
                     ),
                     Way::SignIn(index) => (
                         format!("Sign in with {}", info.entry.name),
-                        Some(div().text_size(px(11.5)).line_height(px(15.)).text_color(t.text_muted).child(match info.entry.methods.get(index) {
-                            Some(Method::Device) => "Enter a code on its page; your plan pays.",
-                            _ => "Opens its page in your browser; your plan pays.",
-                        }).into_any_element()),
+                        Some(
+                            div()
+                                .text_size(px(11.5))
+                                .line_height(px(15.))
+                                .text_color(t.text_muted)
+                                .child(match info.entry.methods.get(index) {
+                                    Some(Method::Device) => "Enter a code on its page; your plan pays.",
+                                    _ => "Opens its page in your browser; your plan pays.",
+                                })
+                                .into_any_element(),
+                        ),
                     ),
                     Way::Paste => (
                         "Paste a key".into(),
@@ -1221,27 +1332,41 @@ impl ProviderDialog {
                 .text_size(px(12.))
                 .text_color(t.text)
                 .on_click(cx.listener(|this, _, _, cx| this.copy_code(cx)))
-                .child(Icon::new(if login.view.copied { IconName::Check } else { IconName::Copy }).size(px(12.)).text_color(t.text_secondary))
+                .child(
+                    Icon::new(if login.view.copied { IconName::Check } else { IconName::Copy }).size(px(12.)).text_color(t.text_secondary),
+                )
                 .child(if login.view.copied { "Copied" } else { "Copy" });
-            let submit = kit::primary_button("login-continue", "Continue", t, |_, _| {}).on_click(cx.listener(|this, _, window, cx| this.submit_answer(window, cx)));
+            let submit = kit::primary_button("login-continue", "Continue", t, |_, _| {})
+                .on_click(cx.listener(|this, _, window, cx| this.submit_answer(window, cx)));
             let cancel = ui::small_button("login-cancel", None, "Cancel", t).on_click(cx.listener(|this, _, _, cx| {
                 this.cancel_login();
                 cx.notify();
             }));
             Some(
-                login::panel(&login.view, &self.answer, 0., PanelButtons { cancel: cancel.into_any_element(), submit: submit.into_any_element(), copy: copy.into_any_element() }, t)
-                    .into_any_element(),
+                login::panel(
+                    &login.view,
+                    &self.answer,
+                    0.,
+                    PanelButtons { cancel: cancel.into_any_element(), submit: submit.into_any_element(), copy: copy.into_any_element() },
+                    t,
+                )
+                .into_any_element(),
             )
         } else if let Some(error) = &self.error {
             Some(error_line(error.clone(), t))
         } else {
             match self.key.as_ref().map(|key| key.check.clone()).filter(|_| self.way == Some(Way::Paste)) {
-                Some(Check::Checking) => Some(div().text_size(px(12.)).text_color(t.text_muted).child("Checking the key…").into_any_element()),
+                Some(Check::Checking) => {
+                    Some(div().text_size(px(12.)).text_color(t.text_muted).child("Checking the key…").into_any_element())
+                }
                 Some(Check::Invalid(why)) => Some(error_line(why, t)),
-                Some(Check::Valid(count)) => Some(ok_line(match count {
-                    Some(count) => format!("{} accepted this key · {count} models", info.entry.name),
-                    None => format!("{} accepted this key", info.entry.name),
-                }, t)),
+                Some(Check::Valid(count)) => Some(ok_line(
+                    match count {
+                        Some(count) => format!("{} accepted this key · {count} models", info.entry.name),
+                        None => format!("{} accepted this key", info.entry.name),
+                    },
+                    t,
+                )),
                 _ => None,
             }
         };
@@ -1251,48 +1376,50 @@ impl ProviderDialog {
             None => false,
         } && !self.busy;
         let _ = window;
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .child(self.head(format!("Connect {}", info.entry.name).into(), self.from_catalog, t, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.))
-                    .w_full()
-                    .pt(px(18.))
-                    .px(px(22.))
-                    .pb(px(16.))
-                    .child(Self::provider_head(&info, t))
-                    .children(options)
-                    .when(info.key_help().is_some(), |this| {
-                        this.child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(format!("Keys are stored in {}, never in settings.json.", dove_os::secrets::keychain_label())))
-                    })
-                    .children(status)
-                    .child(
+        div().flex().flex_col().w_full().child(self.head(format!("Connect {}", info.entry.name).into(), self.from_catalog, t, cx)).child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(14.))
+                .w_full()
+                .pt(px(18.))
+                .px(px(22.))
+                .pb(px(16.))
+                .child(Self::provider_head(&info, t))
+                .children(options)
+                .when(info.key_help().is_some(), |this| {
+                    this.child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .w_full()
-                            .pt(px(10.))
-                            .child(div().flex_1())
-                            .child(ui::small_button("connect-cancel", None, "Cancel", t).on_click(|_, _, cx| close(cx)))
-                            .child(
-                                kit::primary_button("connect-go", if self.busy { "Connecting…" } else { "Connect" }, t, |_, _| {})
-                                    .when(!ready, |this| this.opacity(0.5))
-                                    .on_click(cx.listener(|this, _, window, cx| this.connect(Some(window), cx))),
-                            ),
-                    ),
-            )
+                            .text_size(px(11.5))
+                            .line_height(px(14.))
+                            .text_color(t.text_muted)
+                            .child(format!("Keys are stored in {}, never in settings.json.", dove_os::secrets::keychain_label())),
+                    )
+                })
+                .children(status)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .w_full()
+                        .pt(px(10.))
+                        .child(div().flex_1())
+                        .child(ui::small_button("connect-cancel", None, "Cancel", t).on_click(|_, _, cx| close(cx)))
+                        .child(
+                            kit::primary_button("connect-go", if self.busy { "Connecting…" } else { "Connect" }, t, |_, _| {})
+                                .when(!ready, |this| this.opacity(0.5))
+                                .on_click(cx.listener(|this, _, window, cx| this.connect(Some(window), cx))),
+                        ),
+                ),
+        )
     }
 
     fn render_models(&self, id: &Arc<str>, t: &Tokens, cx: &mut Context<Self>) -> Div {
         let info = providers::provider(id, cx);
         let name = info.as_ref().map_or_else(|| id.to_string(), |info| info.entry.name.clone());
-        let all: Vec<ModelChoice> = models::picker_models(cx).into_iter().map(|(choice, _)| choice).filter(|choice| *choice.provider == **id).collect();
+        let all: Vec<ModelChoice> =
+            models::picker_models(cx).into_iter().map(|(choice, _)| choice).filter(|choice| *choice.provider == **id).collect();
         let shown_set = models::shown_models(id);
         let is_shown = |choice: &ModelChoice| shown_set.as_ref().is_none_or(|shown| shown.contains(&*choice.id));
         let shown_count = all.iter().filter(|choice| is_shown(choice)).count();
@@ -1323,11 +1450,22 @@ impl ProviderDialog {
                 .child(kit::checkbox(on, t))
                 .child(div().flex_none().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child(choice.name.clone()))
                 .when(with_maker, |this| {
-                    this.children(maker_of(choice).map(|maker| div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(ui::capitalized(&maker))))
+                    this.children(maker_of(choice).map(|maker| {
+                        div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(ui::capitalized(&maker))
+                    }))
                 })
                 .child(div().flex_1())
                 .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(ui::context_label(choice.context)))
-                .child(div().flex().justify_end().w(px(56.)).text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(ui::price_label(choice.price)))
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .w(px(56.))
+                        .text_size(px(11.5))
+                        .line_height(px(14.))
+                        .text_color(t.text_muted)
+                        .child(ui::price_label(choice.price)),
+                )
                 .child(
                     div()
                         .id(SharedString::from(format!("star-{}", choice.id)))
@@ -1353,12 +1491,20 @@ impl ProviderDialog {
                 .w_full()
                 .child(self.head(name.clone().into(), self.from_catalog, t, cx))
                 .child(div().px(px(22.)).py(px(24.)).text_size(px(12.5)).text_color(t.text_muted).child(waiting))
-                .child(div().flex().w_full().px(px(22.)).pb(px(16.)).child(div().flex_1()).child(kit::primary_button("models-done", "Done", t, |_, cx| close(cx))));
+                .child(div().flex().w_full().px(px(22.)).pb(px(16.)).child(div().flex_1()).child(kit::primary_button(
+                    "models-done",
+                    "Done",
+                    t,
+                    |_, cx| close(cx),
+                )));
         }
         if gateway {
             let query = self.model_search.read(cx).value().to_lowercase();
             let mut sections: Vec<(String, Vec<&ModelChoice>)> = Vec::new();
-            for choice in all.iter().filter(|choice| (!self.only_shown || is_shown(choice)) && (query.trim().is_empty() || format!("{} {}", choice.name, choice.id).to_lowercase().contains(query.trim()))) {
+            for choice in all.iter().filter(|choice| {
+                (!self.only_shown || is_shown(choice))
+                    && (query.trim().is_empty() || format!("{} {}", choice.name, choice.id).to_lowercase().contains(query.trim()))
+            }) {
                 let maker = maker_of(choice).unwrap_or_else(|| "other".into());
                 match sections.iter_mut().find(|(known, _)| *known == maker) {
                     Some((_, list)) => list.push(choice),
@@ -1368,7 +1514,18 @@ impl ProviderDialog {
             let mut rows: Vec<AnyElement> = Vec::new();
             for (maker, list) in sections {
                 rows.push(
-                    div().flex_none().w_full().pt(px(8.)).pb(px(3.)).px(px(9.)).text_size(px(10.5)).line_height(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_muted).child(maker.to_uppercase()).into_any_element(),
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .pt(px(8.))
+                        .pb(px(3.))
+                        .px(px(9.))
+                        .text_size(px(10.5))
+                        .line_height(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_muted)
+                        .child(maker.to_uppercase())
+                        .into_any_element(),
                 );
                 for choice in list {
                     rows.push(row(choice, true, cx));
@@ -1386,125 +1543,136 @@ impl ProviderDialog {
                         this.only_shown = only;
                         cx.notify();
                     }))
-                    .child(div().text_size(px(12.)).line_height(px(15.)).when(on, |this| this.font_weight(FontWeight::MEDIUM).text_color(t.text)).when(!on, |this| this.text_color(t.text_secondary)).child(label))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(15.))
+                            .when(on, |this| this.font_weight(FontWeight::MEDIUM).text_color(t.text))
+                            .when(!on, |this| this.text_color(t.text_secondary))
+                            .child(label),
+                    )
             };
             let provider = id.to_string();
-            return div()
-                .flex()
-                .flex_col()
-                .w_full()
-                .child(self.head(format!("{name} models").into(), false, t, cx))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .w_full()
-                        .py(px(12.))
-                        .px(px(18.))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .w_full()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(7.))
-                                        .flex_1()
-                                        .h(px(30.))
-                                        .px(px(10.))
-                                        .rounded(px(7.))
-                                        .bg(t.veil(0x0f))
-                                        .border_1()
-                                        .border_color(t.veil(0x14))
-                                        .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted))
-                                        .child(div().flex_1().min_w_0().child(Input::new(&self.model_search).appearance(false).px_0().py_0().text_size(px(12.5)))),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap(px(2.))
-                                        .p(px(2.))
-                                        .rounded(px(7.))
-                                        .bg(t.veil(0x0f))
-                                        .child(seg("All".into(), !self.only_shown, false, cx))
-                                        .child(seg(format!("Shown · {shown_count}"), self.only_shown, true, cx)),
-                                ),
-                        )
-                        .child(div().id("gateway-models").flex().flex_col().gap(px(1.)).w_full().h(px(260.)).overflow_y_scroll().children(rows))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .w_full()
-                                .pt(px(8.))
-                                .border_t_1()
-                                .border_color(t.veil(0x12))
-                                .child(match self.most_used(id, &all) {
-                                    Some(top) => kit::link("show-most-used", format!("Show the {} most used instead", top.len()), 12., t, move |_, cx| {
-                                        models::set_shown_models(&provider, Some(top.clone()), cx)
-                                    }),
-                                    None => kit::link("show-every", format!("Show all {} instead", all.len()), 12., t, move |_, cx| models::set_shown_models(&provider, None, cx)),
-                                })
-                                .child(div().flex_1())
-                                .child(kit::primary_button("models-done", "Done", t, |_, cx| close(cx))),
-                        ),
-                );
-        }
-        let limit = if self.show_all { all.len() } else { all.len().min(5) };
-        let rows: Vec<AnyElement> = all.iter().take(limit).map(|choice| row(choice, false, cx)).collect();
-        let count = all.len();
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .child(self.head(name.clone().into(), self.from_catalog, t, cx))
-            .child(
+            return div().flex().flex_col().w_full().child(self.head(format!("{name} models").into(), false, t, cx)).child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(14.))
+                    .gap(px(8.))
                     .w_full()
-                    .pt(px(18.))
-                    .px(px(22.))
-                    .pb(px(16.))
-                    .children(info.as_ref().map(|info| Self::provider_head(info, t)))
+                    .py(px(12.))
+                    .px(px(18.))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(8.))
                             .w_full()
-                            .px(px(12.))
-                            .py(px(9.))
-                            .rounded(px(8.))
-                            .bg(with_alpha(t.green, 0x14))
-                            .border_1()
-                            .border_color(with_alpha(t.green, 0x4d))
-                            .child(Icon::new(IconName::CircleCheck).size(px(15.)).text_color(t.green))
-                            .child(div().text_size(px(12.5)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(match count {
-                                1 => "Connected · 1 model found".to_string(),
-                                count => format!("Connected · {count} models found"),
-                            }))
-                            .child(div().flex_1())
-                            .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child("Show in pickers")),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.))
+                                    .flex_1()
+                                    .h(px(30.))
+                                    .px(px(10.))
+                                    .rounded(px(7.))
+                                    .bg(t.veil(0x0f))
+                                    .border_1()
+                                    .border_color(t.veil(0x14))
+                                    .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Input::new(&self.model_search).appearance(false).px_0().py_0().text_size(px(12.5))),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(2.))
+                                    .p(px(2.))
+                                    .rounded(px(7.))
+                                    .bg(t.veil(0x0f))
+                                    .child(seg("All".into(), !self.only_shown, false, cx))
+                                    .child(seg(format!("Shown · {shown_count}"), self.only_shown, true, cx)),
+                            ),
                     )
+                    .child(div().id("gateway-models").flex().flex_col().gap(px(1.)).w_full().h(px(260.)).overflow_y_scroll().children(rows))
                     .child(
                         div()
-                            .id("connected-models")
                             .flex()
-                            .flex_col()
-                            .gap(px(1.))
+                            .items_center()
+                            .gap(px(6.))
                             .w_full()
-                            .max_h(px(240.))
-                            .overflow_y_scroll()
-                            .children(rows)
-                            .when(count > limit, |this| {
-                                this.child(div().pt(px(4.)).px(px(10.)).child(
+                            .pt(px(8.))
+                            .border_t_1()
+                            .border_color(t.veil(0x12))
+                            .child(match self.most_used(id, &all) {
+                                Some(top) => kit::link(
+                                    "show-most-used",
+                                    format!("Show the {} most used instead", top.len()),
+                                    12.,
+                                    t,
+                                    move |_, cx| models::set_shown_models(&provider, Some(top.clone()), cx),
+                                ),
+                                None => kit::link("show-every", format!("Show all {} instead", all.len()), 12., t, move |_, cx| {
+                                    models::set_shown_models(&provider, None, cx)
+                                }),
+                            })
+                            .child(div().flex_1())
+                            .child(kit::primary_button("models-done", "Done", t, |_, cx| close(cx))),
+                    ),
+            );
+        }
+        let limit = if self.show_all { all.len() } else { all.len().min(5) };
+        let rows: Vec<AnyElement> = all.iter().take(limit).map(|choice| row(choice, false, cx)).collect();
+        let count = all.len();
+        div().flex().flex_col().w_full().child(self.head(name.clone().into(), self.from_catalog, t, cx)).child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(14.))
+                .w_full()
+                .pt(px(18.))
+                .px(px(22.))
+                .pb(px(16.))
+                .children(info.as_ref().map(|info| Self::provider_head(info, t)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .w_full()
+                        .px(px(12.))
+                        .py(px(9.))
+                        .rounded(px(8.))
+                        .bg(with_alpha(t.green, 0x14))
+                        .border_1()
+                        .border_color(with_alpha(t.green, 0x4d))
+                        .child(Icon::new(IconName::CircleCheck).size(px(15.)).text_color(t.green))
+                        .child(div().text_size(px(12.5)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(
+                            match count {
+                                1 => "Connected · 1 model found".to_string(),
+                                count => format!("Connected · {count} models found"),
+                            },
+                        ))
+                        .child(div().flex_1())
+                        .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child("Show in pickers")),
+                )
+                .child(
+                    div()
+                        .id("connected-models")
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.))
+                        .w_full()
+                        .max_h(px(240.))
+                        .overflow_y_scroll()
+                        .children(rows)
+                        .when(count > limit, |this| {
+                            this.child(
+                                div().pt(px(4.)).px(px(10.)).child(
                                     div()
                                         .id("show-all-models")
                                         .text_size(px(12.))
@@ -1516,21 +1684,22 @@ impl ProviderDialog {
                                             cx.notify();
                                         }))
                                         .child(format!("Show all {count}")),
-                                ))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .w_full()
-                            .pt(px(10.))
-                            .child(div().flex_1())
-                            .child(ui::small_button("star-later", None, "Star more later", t).on_click(|_, _, cx| close(cx)))
-                            .child(kit::primary_button("models-done", "Done", t, |_, cx| close(cx))),
-                    ),
-            )
+                                ),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .w_full()
+                        .pt(px(10.))
+                        .child(div().flex_1())
+                        .child(ui::small_button("star-later", None, "Star more later", t).on_click(|_, _, cx| close(cx)))
+                        .child(kit::primary_button("models-done", "Done", t, |_, cx| close(cx))),
+                ),
+        )
     }
 
     fn render_compatible(&self, t: &Tokens, cx: &mut Context<Self>) -> Div {
@@ -1585,11 +1754,15 @@ impl ProviderDialog {
                             .items_center()
                             .gap(px(6.))
                             .child(Icon::new(IconName::CircleCheck).size(px(12.)).text_color(t.green))
-                            .child(div().text_size(px(12.5)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(match models.len() {
-                                0 => "Reached the server · it lists no models".to_string(),
-                                1 => "Reached the server · 1 model".to_string(),
-                                count => format!("Reached the server · {count} models"),
-                            })),
+                            .child(
+                                div().text_size(px(12.5)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(
+                                    match models.len() {
+                                        0 => "Reached the server · it lists no models".to_string(),
+                                        1 => "Reached the server · 1 model".to_string(),
+                                        count => format!("Reached the server · {count} models"),
+                                    },
+                                ),
+                            ),
                     )
                     .child(mono(if models.is_empty() { self.url.read(cx).value().trim().to_string() } else { models.join(" · ") }, t))
                     .into_any_element(),
@@ -1597,38 +1770,40 @@ impl ProviderDialog {
             Probe::Failed(why) => Some(error_line(why.clone(), t)),
         };
         let ready = matches!(self.probe, Probe::Reached(_)) && !self.name.read(cx).value().trim().is_empty() && !self.busy;
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .child(self.head("Add an OpenAI-compatible server".into(), true, t, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    .w_full()
-                    .pt(px(18.))
-                    .px(px(22.))
-                    .pb(px(16.))
-                    .child(field("Name", None, &self.name, false))
-                    .child(field("Base URL", None, &self.url, true))
-                    .child(field("API key", Some("optional"), &self.server_key, true))
-                    .children(found)
-                    .children(self.error.clone().map(|error| error_line(error, t)))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .w_full()
-                            .pt(px(12.))
-                            .child(ui::small_button("probe-again", None, "Check again", t).on_click(cx.listener(|this, _, _, cx| this.probe_later(cx))))
-                            .child(div().flex_1())
-                            .child(ui::small_button("compatible-cancel", None, "Cancel", t).on_click(|_, _, cx| close(cx)))
-                            .child(kit::primary_button("compatible-add", "Add", t, |_, _| {}).when(!ready, |this| this.opacity(0.5)).on_click(cx.listener(|this, _, _, cx| this.add_server(cx)))),
-                    ),
-            )
+        div().flex().flex_col().w_full().child(self.head("Add an OpenAI-compatible server".into(), true, t, cx)).child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .w_full()
+                .pt(px(18.))
+                .px(px(22.))
+                .pb(px(16.))
+                .child(field("Name", None, &self.name, false))
+                .child(field("Base URL", None, &self.url, true))
+                .child(field("API key", Some("optional"), &self.server_key, true))
+                .children(found)
+                .children(self.error.clone().map(|error| error_line(error, t)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .w_full()
+                        .pt(px(12.))
+                        .child(
+                            ui::small_button("probe-again", None, "Check again", t)
+                                .on_click(cx.listener(|this, _, _, cx| this.probe_later(cx))),
+                        )
+                        .child(div().flex_1())
+                        .child(ui::small_button("compatible-cancel", None, "Cancel", t).on_click(|_, _, cx| close(cx)))
+                        .child(
+                            kit::primary_button("compatible-add", "Add", t, |_, _| {})
+                                .when(!ready, |this| this.opacity(0.5))
+                                .on_click(cx.listener(|this, _, _, cx| this.add_server(cx))),
+                        ),
+                ),
+        )
     }
 
     fn render_budget(&self, id: &Arc<str>, t: &Tokens, cx: &mut Context<Self>) -> Div {
@@ -1732,7 +1907,17 @@ fn radio(on: bool, t: &Tokens) -> Div {
 
 fn pill(text: &'static str, color: Hsla, t: &Tokens) -> AnyElement {
     let _ = t;
-    div().flex_none().px(px(7.)).py(px(2.)).rounded(px(5.)).bg(with_alpha(color, 0x24)).text_size(px(11.5)).line_height(px(14.)).text_color(color).child(text).into_any_element()
+    div()
+        .flex_none()
+        .px(px(7.))
+        .py(px(2.))
+        .rounded(px(5.))
+        .bg(with_alpha(color, 0x24))
+        .text_size(px(11.5))
+        .line_height(px(14.))
+        .text_color(color)
+        .child(text)
+        .into_any_element()
 }
 
 fn mono(text: String, t: &Tokens) -> AnyElement {

@@ -22,9 +22,9 @@ use gpui_kit::component::{
     Icon, Sizable as _,
     input::{Input, InputEvent, InputState, Rope},
 };
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use gpui_kit::component::{h_flex, v_flex};
 
 use super::parts::{ask_footer, centred_state, primary_button, progress_bar, skeleton_row, state_button};
 use crate::{
@@ -47,10 +47,13 @@ use crate::{
 /// The Outline's key context.
 const CONTEXT: &str = "DoveOutline";
 
-actions!(outline, [
-    /// Ask AI to explain the selected symbol (the footer's button).
-    ExplainSymbol
-]);
+actions!(
+    outline,
+    [
+        /// Ask AI to explain the selected symbol (the footer's button).
+        ExplainSymbol
+    ]
+);
 
 pub fn register(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("ctrl-i", ExplainSymbol, Some(CONTEXT))]);
@@ -110,12 +113,7 @@ pub fn shown_name<'a>(word: &str, name: &'a str) -> &'a str {
 fn shows_detail(kind: SymbolKind) -> bool {
     matches!(
         kind,
-        SymbolKind::FIELD
-            | SymbolKind::PROPERTY
-            | SymbolKind::CONSTANT
-            | SymbolKind::VARIABLE
-            | SymbolKind::ENUM_MEMBER
-            | SymbolKind::KEY
+        SymbolKind::FIELD | SymbolKind::PROPERTY | SymbolKind::CONSTANT | SymbolKind::VARIABLE | SymbolKind::ENUM_MEMBER | SymbolKind::KEY
     )
 }
 
@@ -556,7 +554,8 @@ impl OutlineView {
     /// Select the symbol 0-based `line` is in.
     fn follow_line(&mut self, line: u32, cx: &mut Context<Self>) {
         let at = at_line(&self.symbols, line);
-        let in_imports = at.is_none() && self.imports.is_some_and(|(_, first)| line >= first && line < first + 40)
+        let in_imports = at.is_none()
+            && self.imports.is_some_and(|(_, first)| line >= first && line < first + 40)
             && self.symbols.iter().all(|symbol| symbol.lines.0 > line);
         if at == self.current && in_imports == self.imports_current {
             return;
@@ -663,7 +662,9 @@ impl OutlineView {
 
     /// A starting or stopped server's state, read again on the tick.
     fn refresh_server(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.status, Status::Starting(_) | Status::Missing(_) | Status::Stopped(_) | Status::Loading) && self.fetch_task.is_none() {
+        if matches!(self.status, Status::Starting(_) | Status::Missing(_) | Status::Stopped(_) | Status::Loading)
+            && self.fetch_task.is_none()
+        {
             self.fetch(Duration::ZERO, cx);
         }
     }
@@ -795,8 +796,7 @@ impl OutlineView {
     /// Write what the file's server wrote to stderr into
     /// `<data>/dove/server-logs/<server>.log` and open it.
     fn show_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(server) = self.file.as_ref().and_then(WeakEntity::upgrade).and_then(|file| file.read(cx).language_server())
-        else {
+        let Some(server) = self.file.as_ref().and_then(WeakEntity::upgrade).and_then(|file| file.read(cx).language_server()) else {
             return;
         };
         let name = server.server_now(cx).map_or("language-server", |now| now.name);
@@ -823,11 +823,7 @@ impl OutlineView {
         let name = self.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         let (prompt, lines) = match self.current.as_ref().and_then(|path| symbol_at(&self.symbols, path)) {
             Some(symbol) => (
-                format!(
-                    "Explain {} `{}` in {name}: what it does, why, and what calls it.",
-                    kind_word(symbol.kind, rust).0,
-                    symbol.name
-                ),
+                format!("Explain {} `{}` in {name}: what it does, why, and what calls it.", kind_word(symbol.kind, rust).0, symbol.name),
                 Some((symbol.lines.0 + 1, symbol.lines.1 + 1)),
             ),
             None => (format!("Explain {name}: what it does and its main parts."), None),
@@ -972,9 +968,8 @@ impl OutlineView {
             })
             .child(div().flex_1())
             .when_some(mark, |this, mark| {
-                this.child(role_icon(mark.role, 13., t)).when(mark.new, |this| {
-                    this.child(div().flex_none().text_size(px(11.)).text_color(t.green).child("new"))
-                })
+                this.child(role_icon(mark.role, 13., t))
+                    .when(mark.new, |this| this.child(div().flex_none().text_size(px(11.)).text_color(t.green).child("new")))
             })
             .when(testing && mark.is_none(), |this| this.child(role_icon(Role::Tester, 15., t)))
             .into_any_element()
@@ -1014,15 +1009,7 @@ impl OutlineView {
                             .w(px(200.))
                             .gap(px(5.))
                             .when_some(done, |this, done| this.child(progress_bar(done, 3., true, t)))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .text_center()
-                                    .truncate()
-                                    .text_size(px(11.5))
-                                    .text_color(t.text_muted)
-                                    .child(work),
-                            )
+                            .child(div().w_full().text_center().truncate().text_size(px(11.5)).text_color(t.text_muted).child(work))
                             .into_any_element(),
                     );
                 }
@@ -1087,8 +1074,14 @@ impl OutlineView {
             .and_then(|file| file.read(cx).language_server())
             .and_then(|server| server.missing(cx));
         let Some(missing) = missing else {
-            return centred_state(icon(IconName::PackagePlus, t.text_secondary), format!("{name} isn't installed"), "The outline needs it.", Vec::new(), t)
-                .into_any_element();
+            return centred_state(
+                icon(IconName::PackagePlus, t.text_secondary),
+                format!("{name} isn't installed"),
+                "The outline needs it.",
+                Vec::new(),
+                t,
+            )
+            .into_any_element();
         };
         let folder = installs::folder(missing.server).to_owned();
         let job = installs::installs(cx).read(cx).job(&folder).map(|job| match job {
@@ -1201,48 +1194,59 @@ impl OutlineView {
                     .border_1()
                     .border_color(with_alpha(t.red, 0x59))
                     .child(
-                        h_flex()
-                            .gap(px(7.))
-                            .child(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.red))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .line_height(px(17.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.text)
-                                    .child(format!("{name} stopped")),
-                            ),
+                        h_flex().gap(px(7.)).child(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.red)).child(
+                            div()
+                                .text_size(px(12.5))
+                                .line_height(px(17.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text)
+                                .child(format!("{name} stopped")),
+                        ),
                     )
                     .child(div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(body))
                     .child(
                         h_flex()
                             .gap(px(6.))
                             .pt(px(2.))
-                            .child(primary_button("outline-restart", "Restart", t, cx.listener(move |this, _, _, cx| {
-                                if let Some(server) =
-                                    file.as_ref().and_then(WeakEntity::upgrade).and_then(|file| file.read(cx).language_server())
-                                {
-                                    server.restart(cx);
-                                    this.status = Status::Loading;
-                                    cx.notify();
-                                }
-                            })))
-                            .child(state_button("outline-show-log", None, "Show log", t, cx.listener(|this, _, window, cx| {
-                                this.show_log(window, cx);
-                            }))),
+                            .child(primary_button(
+                                "outline-restart",
+                                "Restart",
+                                t,
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(server) =
+                                        file.as_ref().and_then(WeakEntity::upgrade).and_then(|file| file.read(cx).language_server())
+                                    {
+                                        server.restart(cx);
+                                        this.status = Status::Loading;
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                            .child(state_button(
+                                "outline-show-log",
+                                None,
+                                "Show log",
+                                t,
+                                cx.listener(|this, _, window, cx| {
+                                    this.show_log(window, cx);
+                                }),
+                            )),
                     ),
             )
             .child(
                 h_flex()
                     .gap(px(10.))
                     .px(px(4.))
-                    .child(super::parts::ai_button("outline-explain-stop", "Explain", t, cx.listener(
-                        move |this, _, window, cx| {
+                    .child(super::parts::ai_button(
+                        "outline-explain-stop",
+                        "Explain",
+                        t,
+                        cx.listener(move |this, _, window, cx| {
                             let prompt = format!("The {name} language server stopped: \"{explain_reason}\" Why, and how do I fix it?");
                             let code = this.file.is_some().then(|| CodeRef { path: this.path.clone(), lines: None, text: None });
                             agents_panel::ask(prompt, code, window, cx);
-                        },
-                    )))
+                        }),
+                    ))
                     .child(
                         div()
                             .id("outline-server-settings")
@@ -1387,11 +1391,7 @@ impl Render for OutlineView {
         let controls = has_file && matches!(self.status, Status::Loading | Status::Ready);
         let name: SharedString = self.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default().into();
         let count = self.rows.len() + usize::from(self.imports.is_some());
-        let current_name = self
-            .current
-            .as_ref()
-            .and_then(|path| symbol_at(&self.symbols, path))
-            .map(|symbol| symbol.name.clone());
+        let current_name = self.current.as_ref().and_then(|path| symbol_at(&self.symbols, path)).map(|symbol| symbol.name.clone());
         let follow = self.follow;
         let sort = self.sort;
         let menu = self.menu.as_ref().map(|(menu, _)| crate::kit::menu_overlay(menu, cx));
@@ -1402,9 +1402,7 @@ impl Render for OutlineView {
                 count,
                 cx.processor(|this, range: Range<usize>, _, cx| {
                     let t = tokens(cx);
-                    range
-                        .map(|ix| div().w_full().pb(px(ROW_GAP)).child(this.render_row(ix, &t, cx)).into_any_element())
-                        .collect::<Vec<_>>()
+                    range.map(|ix| div().w_full().pb(px(ROW_GAP)).child(this.render_row(ix, &t, cx)).into_any_element()).collect::<Vec<_>>()
                 }),
             )
             .size_full()
@@ -1439,7 +1437,15 @@ impl Render for OutlineView {
                                 .text_color(t.text)
                                 .child(name.clone()),
                         )
-                        .child(div().flex_shrink(1.).min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(short_dir(&relative))),
+                        .child(
+                            div()
+                                .flex_shrink(1.)
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .text_color(t.text_muted)
+                                .child(short_dir(&relative)),
+                        ),
                 )
             })
             .when(controls, |this| {
@@ -1455,9 +1461,10 @@ impl Render for OutlineView {
                             .border_color(t.veil(0x14))
                             .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted))
                             .child(
-                                div().flex_1().min_w_0().child(
-                                    Input::new(&self.filter).small().appearance(false).cleanable(true).px_0().text_size(px(12.5)),
-                                ),
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.filter).small().appearance(false).cleanable(true).px_0().text_size(px(12.5))),
                             ),
                     ),
                 )
@@ -1492,7 +1499,9 @@ impl Render for OutlineView {
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.follow = !this.follow;
-                                    if this.follow && let Some(cursor) = this.last_cursor {
+                                    if this.follow
+                                        && let Some(cursor) = this.last_cursor
+                                    {
                                         this.follow_line(cursor.0.saturating_sub(1), cx);
                                     }
                                     cx.notify();
@@ -1534,9 +1543,13 @@ impl Render for OutlineView {
                     Some(symbol) => format!("Explain {symbol}"),
                     None => format!("Explain {name}"),
                 };
-                this.child(ask_footer("outline-explain", label, crate::palette::keys_for(&ExplainSymbol, cx).unwrap_or_default(), &t, cx.listener(|this, _, window, cx| {
-                    this.explain(window, cx)
-                })))
+                this.child(ask_footer(
+                    "outline-explain",
+                    label,
+                    crate::palette::keys_for(&ExplainSymbol, cx).unwrap_or_default(),
+                    &t,
+                    cx.listener(|this, _, window, cx| this.explain(window, cx)),
+                ))
             })
             .children(menu)
     }
@@ -1554,14 +1567,18 @@ mod tests {
 
     fn gutter() -> Vec<OutlineSymbol> {
         vec![
-            symbol("GutterWatcher", SymbolKind::STRUCT, (3, 6), vec![
-                symbol("debounce", SymbolKind::FIELD, (4, 4), vec![]),
-                symbol("task", SymbolKind::FIELD, (5, 5), vec![]),
-            ]),
-            symbol("GutterWatcher", SymbolKind::OBJECT, (8, 30), vec![
-                symbol("spawn", SymbolKind::FUNCTION, (9, 18), vec![]),
-                symbol("on_save", SymbolKind::FUNCTION, (20, 24), vec![]),
-            ]),
+            symbol(
+                "GutterWatcher",
+                SymbolKind::STRUCT,
+                (3, 6),
+                vec![symbol("debounce", SymbolKind::FIELD, (4, 4), vec![]), symbol("task", SymbolKind::FIELD, (5, 5), vec![])],
+            ),
+            symbol(
+                "GutterWatcher",
+                SymbolKind::OBJECT,
+                (8, 30),
+                vec![symbol("spawn", SymbolKind::FUNCTION, (9, 18), vec![]), symbol("on_save", SymbolKind::FUNCTION, (20, 24), vec![])],
+            ),
             symbol("MAX_HUNKS", SymbolKind::CONSTANT, (32, 32), vec![]),
             symbol("tests", SymbolKind::MODULE, (34, 50), vec![symbol("respects_setting", SymbolKind::FUNCTION, (36, 40), vec![])]),
         ]
@@ -1676,10 +1693,16 @@ mod tests {
     fn a_stop_is_explained_in_the_servers_own_words_first() {
         let log = |lines: &[&str]| lines.iter().map(|line| line.to_string()).collect::<Vec<_>>();
         let failed = Some("initialize failed: the language server closed the connection (exit code: 1)");
-        assert_eq!(stop_reason(failed, &log(&["starting", "It ran out of memory (4 GB limit).", ""])), "It ran out of memory (4 GB limit). ");
+        assert_eq!(
+            stop_reason(failed, &log(&["starting", "It ran out of memory (4 GB limit).", ""])),
+            "It ran out of memory (4 GB limit). "
+        );
         // A panic's last line is a hint, not the reason.
         assert_eq!(
-            stop_reason(failed, &log(&["thread 'main' panicked at oom", "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"])),
+            stop_reason(
+                failed,
+                &log(&["thread 'main' panicked at oom", "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"])
+            ),
             "Thread 'main' panicked at oom. "
         );
         assert_eq!(stop_reason(failed, &[]), "Initialize failed: the language server closed the connection (exit code: 1). ");

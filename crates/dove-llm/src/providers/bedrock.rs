@@ -134,8 +134,14 @@ impl Provider for BedrockProvider {
 // ----- region and URL ---------------------------------------------------------------
 
 /// Default region per cross-region inference-profile geo.
-const GEO_DEFAULT_REGION: &[(&str, &str)] =
-    &[("us", "us-east-1"), ("us-gov", "us-gov-west-1"), ("eu", "eu-west-1"), ("apac", "ap-southeast-1"), ("au", "ap-southeast-2"), ("jp", "ap-northeast-1")];
+const GEO_DEFAULT_REGION: &[(&str, &str)] = &[
+    ("us", "us-east-1"),
+    ("us-gov", "us-gov-west-1"),
+    ("eu", "eu-west-1"),
+    ("apac", "ap-southeast-1"),
+    ("au", "ap-southeast-2"),
+    ("jp", "ap-northeast-1"),
+];
 
 fn arn_region(model_id: &str) -> Option<String> {
     let parts: Vec<&str> = model_id.splitn(6, ':').collect();
@@ -160,7 +166,8 @@ pub(crate) fn resolve_region(model_id: &str, env: &dyn Fn(&str) -> Option<String
         return region;
     }
     let ambient = aws::ambient_region(env, None);
-    let geo = model_id.split_once('.').map(|(prefix, _)| prefix).and_then(|prefix| GEO_DEFAULT_REGION.iter().find(|(geo, _)| *geo == prefix));
+    let geo =
+        model_id.split_once('.').map(|(prefix, _)| prefix).and_then(|prefix| GEO_DEFAULT_REGION.iter().find(|(geo, _)| *geo == prefix));
     match geo {
         Some((geo, default)) => ambient.filter(|region| region_serves_geo(region, geo)).unwrap_or_else(|| (*default).to_owned()),
         None => ambient.unwrap_or_else(|| "us-east-1".to_owned()),
@@ -193,7 +200,9 @@ fn request_url(model: &Model, region: &str) -> ((String, String), String, String
 fn aws_uri_encode(text: &str) -> String {
     text.bytes()
         .map(|byte| match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')' => (byte as char).to_string(),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')' => {
+                (byte as char).to_string()
+            }
             other => format!("%{other:02X}"),
         })
         .collect()
@@ -227,7 +236,9 @@ fn build_body(model: &Model, ctx: &Context, opts: &StreamOptions) -> Body {
     }
     let mut body = Map::new();
     let has_tool_blocks = wire.iter().any(|message| {
-        message["content"].as_array().is_some_and(|blocks| blocks.iter().any(|block| block.get("toolUse").is_some() || block.get("toolResult").is_some()))
+        message["content"]
+            .as_array()
+            .is_some_and(|blocks| blocks.iter().any(|block| block.get("toolUse").is_some() || block.get("toolResult").is_some()))
     });
     body.insert("messages".into(), Value::Array(wire));
     let system: Vec<Value> = ctx.system.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(|text| json!({ "text": text })).collect();
@@ -380,9 +391,11 @@ fn convert_messages(model: &Model, messages: &[Message]) -> Vec<Value> {
                             let input = if arguments.is_object() { arguments.clone() } else { json!({}) };
                             blocks.push(json!({ "toolUse": { "toolUseId": tool_id(id), "name": name, "input": input } }));
                         }
-                        Content::Thinking { thinking, thinking_signature } => match thinking_signature.as_deref().filter(|s| !s.is_empty()) {
+                        Content::Thinking { thinking, thinking_signature } => match thinking_signature.as_deref().filter(|s| !s.is_empty())
+                        {
                             // Only a model that streamed a signature can take it back.
-                            Some(signature) => blocks.push(json!({ "reasoningContent": { "reasoningText": { "text": thinking, "signature": signature } } })),
+                            Some(signature) => blocks
+                                .push(json!({ "reasoningContent": { "reasoningText": { "text": thinking, "signature": signature } } })),
                             None if thinking.trim().is_empty() => {}
                             None => blocks.push(json!({ "text": demote_thinking(model, thinking) })),
                         },
@@ -435,16 +448,23 @@ fn read_stream(turn: &mut Turn<'_>, body: impl std::io::Read, sentinel: bool) ->
     let mut stop: Option<String> = None;
     for message in eventstream::Reader::new(body) {
         let message = message.map_err(Ending::Error)?;
-        let payload: Value = if message.payload.is_empty() { json!({}) } else { serde_json::from_slice(&message.payload).unwrap_or(Value::Null) };
+        let payload: Value =
+            if message.payload.is_empty() { json!({}) } else { serde_json::from_slice(&message.payload).unwrap_or(Value::Null) };
         match message.header(":message-type") {
             Some("exception") => {
                 let kind = message.header(":exception-type").unwrap_or("Exception");
-                let detail = payload["message"].as_str().map(str::to_owned).unwrap_or_else(|| String::from_utf8_lossy(&message.payload).into_owned());
+                let detail = payload["message"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| String::from_utf8_lossy(&message.payload).into_owned());
                 return Err(Ending::Error(format!("HTTP {}: {kind}: {detail}", exception_status(kind))));
             }
             Some("error") => {
                 let code = message.header(":error-code").unwrap_or("UnknownError");
-                let detail = message.header(":error-message").map(str::to_owned).unwrap_or_else(|| String::from_utf8_lossy(&message.payload).into_owned());
+                let detail = message
+                    .header(":error-message")
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| String::from_utf8_lossy(&message.payload).into_owned());
                 return Err(Ending::Error(format!("HTTP {}: {code}: {detail}", exception_status(code))));
             }
             Some("event") => {}
@@ -515,10 +535,16 @@ fn read_stream(turn: &mut Turn<'_>, body: impl std::io::Read, sentinel: bool) ->
         Some("end_turn" | "stop_sequence") => Ok(StopReason::Stop),
         Some("max_tokens" | "model_context_window_exceeded") => Ok(StopReason::Length),
         Some("tool_use") => Ok(StopReason::ToolUse),
-        Some("guardrail_intervened") => Err(Ending::Error("Response blocked by Amazon Bedrock guardrail (stop reason: guardrail_intervened).".into())),
-        Some("content_filtered") => Err(Ending::Error("Response filtered by Amazon Bedrock content filters (stop reason: content_filtered).".into())),
+        Some("guardrail_intervened") => {
+            Err(Ending::Error("Response blocked by Amazon Bedrock guardrail (stop reason: guardrail_intervened).".into()))
+        }
+        Some("content_filtered") => {
+            Err(Ending::Error("Response filtered by Amazon Bedrock content filters (stop reason: content_filtered).".into()))
+        }
         Some(other) => Err(Ending::Error(format!("Generation failed with stop reason: {other}"))),
-        None => Err(Ending::Error("stream_incomplete: Bedrock stream ended without messageStop (connection dropped or response truncated)".into())),
+        None => Err(Ending::Error(
+            "stream_incomplete: Bedrock stream ended without messageStop (connection dropped or response truncated)".into(),
+        )),
     }
 }
 
@@ -533,7 +559,10 @@ mod tests {
     };
 
     fn frame(event: &str, payload: Value) -> Vec<u8> {
-        eventstream::encode(&[(":event-type", event), (":content-type", "application/json"), (":message-type", "event")], payload.to_string().as_bytes())
+        eventstream::encode(
+            &[(":event-type", event), (":content-type", "application/json"), (":message-type", "event")],
+            payload.to_string().as_bytes(),
+        )
     }
 
     /// Recorded Converse stream: reasoning with a signature, text, a tool
@@ -559,7 +588,8 @@ mod tests {
 
     fn claude(base: &str) -> Model {
         let mut model = model(Api::BedrockConverseStream, "amazon-bedrock", "us.anthropic.claude-sonnet-4-5", base);
-        model.thinking = Some(ThinkingSpec { mode: ThinkingMode::Budget, efforts: vec![Effort::Low, Effort::Medium, Effort::High], budgets: None });
+        model.thinking =
+            Some(ThinkingSpec { mode: ThinkingMode::Budget, efforts: vec![Effort::Low, Effort::Medium, Effort::High], budgets: None });
         model
     }
 
@@ -573,7 +603,12 @@ mod tests {
     }
 
     fn read_tool() -> ToolSpec {
-        ToolSpec { name: "read".into(), description: "Read a file".into(), parameters: json!({ "type": "object", "properties": { "path": { "type": "string" } } }), strict: false }
+        ToolSpec {
+            name: "read".into(),
+            description: "Read a file".into(),
+            parameters: json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
+            strict: false,
+        }
     }
 
     #[test]
@@ -597,7 +632,10 @@ mod tests {
         let authorization = request.header("authorization").unwrap();
         assert!(authorization.starts_with("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/"), "{authorization}");
         assert!(authorization.contains("/us-east-1/bedrock/aws4_request"), "{authorization}");
-        assert!(authorization.contains("SignedHeaders=accept;content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token"), "{authorization}");
+        assert!(
+            authorization.contains("SignedHeaders=accept;content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token"),
+            "{authorization}"
+        );
         // The signature verifies: re-sign what the server saw.
         let date = request.header("x-amz-date").unwrap();
         let iso = format!("{}-{}-{}T{}:{}:{}Z", &date[0..4], &date[4..6], &date[6..8], &date[9..11], &date[11..13], &date[13..15]);
@@ -621,7 +659,10 @@ mod tests {
         assert_eq!(body["system"], json!([{ "text": "sys" }, { "cachePoint": { "type": "default" } }]));
         assert_eq!(body["messages"][0]["content"], json!([{ "text": "read a.rs" }, { "cachePoint": { "type": "default" } }]));
         assert_eq!(body["toolConfig"]["tools"][0]["toolSpec"]["name"], "read");
-        assert_eq!(body["additionalModelRequestFields"], json!({ "thinking": { "type": "enabled", "budget_tokens": 8192, "display": "summarized" } }));
+        assert_eq!(
+            body["additionalModelRequestFields"],
+            json!({ "thinking": { "type": "enabled", "budget_tokens": 8192, "display": "summarized" } })
+        );
         assert_eq!(body["inferenceConfig"]["maxTokens"], 8192 + 1024, "max tokens above the thinking budget");
     }
 
@@ -629,7 +670,10 @@ mod tests {
     fn bearer_key_replay_parallel_results_and_sentinel() {
         let stream = [
             frame("messageStart", json!({ "role": "assistant" })),
-            frame("contentBlockStart", json!({ "contentBlockIndex": 0, "start": { "toolUse": { "toolUseId": "x", "name": NO_TOOLS_SENTINEL } } })),
+            frame(
+                "contentBlockStart",
+                json!({ "contentBlockIndex": 0, "start": { "toolUse": { "toolUseId": "x", "name": NO_TOOLS_SENTINEL } } }),
+            ),
             frame("contentBlockDelta", json!({ "contentBlockIndex": 0, "delta": { "toolUse": { "input": "{}" } } })),
             frame("contentBlockDelta", json!({ "contentBlockIndex": 1, "delta": { "text": "Done." } })),
             frame("messageStop", json!({ "stopReason": "tool_use" })),
@@ -637,10 +681,16 @@ mod tests {
         .concat();
         let (base, requests) = serve(vec![(200, "application/vnd.amazon.eventstream", stream)]);
         let mut model = claude(&base);
-        model.thinking = Some(ThinkingSpec { mode: ThinkingMode::AnthropicAdaptive, efforts: vec![Effort::Low, Effort::High], budgets: None });
-        let call = |id: &str| Content::ToolCall { id: id.into(), name: "read".into(), arguments: json!({ "path": id }), thought_signature: None };
+        model.thinking =
+            Some(ThinkingSpec { mode: ThinkingMode::AnthropicAdaptive, efforts: vec![Effort::Low, Effort::High], budgets: None });
+        let call =
+            |id: &str| Content::ToolCall { id: id.into(), name: "read".into(), arguments: json!({ "path": id }), thought_signature: None };
         let assistant = Message::Assistant(AssistantMessage {
-            content: vec![Content::Thinking { thinking: "plan".into(), thinking_signature: Some("sig".into()) }, call("t1"), call("t2|item")],
+            content: vec![
+                Content::Thinking { thinking: "plan".into(), thinking_signature: Some("sig".into()) },
+                call("t1"),
+                call("t2|item"),
+            ],
             api: Api::BedrockConverseStream,
             provider: "amazon-bedrock".into(),
             model: model.id.clone(),
@@ -655,10 +705,20 @@ mod tests {
             if image {
                 content.push(Content::Image { data: "iVBOR".into(), mime_type: "image/png".into() });
             }
-            Message::ToolResult(ToolResultMessage { tool_call_id: id.into(), tool_name: "read".into(), content, is_error: error, timestamp: 2 })
+            Message::ToolResult(ToolResultMessage {
+                tool_call_id: id.into(),
+                tool_name: "read".into(),
+                content,
+                is_error: error,
+                timestamp: 2,
+            })
         };
         // No tools offered this turn, but the history has tool blocks.
-        let ctx = Context { system: vec![], messages: vec![user("go"), assistant, result("t1", false, false), result("t2|item", true, true)], tools: vec![] };
+        let ctx = Context {
+            system: vec![],
+            messages: vec![user("go"), assistant, result("t1", false, false), result("t2|item", true, true)],
+            tools: vec![],
+        };
         let auth = ResolvedAuth { kind: AuthKind::ApiKey, token: "bedrock-key".into(), ..Default::default() };
         let opts = StreamOptions { effort: Some(Effort::High), cache: CacheRetention::None, temperature: Some(0.5), ..Default::default() };
         let (_, message) = collect(&BedrockProvider { credentials: fake_credentials }, &model, &ctx, &opts, &auth);
@@ -670,7 +730,10 @@ mod tests {
         assert!(request.header("x-amz-date").is_none());
         let body = &request.body;
         assert_eq!(body["toolConfig"]["tools"][0]["toolSpec"]["name"], NO_TOOLS_SENTINEL);
-        assert_eq!(body["additionalModelRequestFields"], json!({ "thinking": { "type": "adaptive" }, "output_config": { "effort": "high" } }));
+        assert_eq!(
+            body["additionalModelRequestFields"],
+            json!({ "thinking": { "type": "adaptive" }, "output_config": { "effort": "high" } })
+        );
         assert!(body["inferenceConfig"].get("temperature").is_none(), "no sampling with thinking");
         let messages = body["messages"].as_array().unwrap();
         assert_eq!(messages[1]["content"][0], json!({ "reasoningContent": { "reasoningText": { "text": "plan", "signature": "sig" } } }));
@@ -687,7 +750,10 @@ mod tests {
     fn exceptions_http_errors_and_truncation() {
         let throttled = [
             frame("messageStart", json!({ "role": "assistant" })),
-            eventstream::encode(&[(":message-type", "exception"), (":exception-type", "throttlingException")], br#"{"message":"Too many requests"}"#),
+            eventstream::encode(
+                &[(":message-type", "exception"), (":exception-type", "throttlingException")],
+                br#"{"message":"Too many requests"}"#,
+            ),
         ]
         .concat();
         let (base, _r) = serve(vec![(200, "application/vnd.amazon.eventstream", throttled)]);
@@ -702,7 +768,11 @@ mod tests {
         let (_, message) = collect(&BedrockProvider::default(), &claude(&base), &ctx, &StreamOptions::default(), &bearer);
         assert!(message.error_message.unwrap().starts_with("HTTP 400"));
 
-        let cut = [frame("messageStart", json!({ "role": "assistant" })), frame("contentBlockDelta", json!({ "contentBlockIndex": 0, "delta": { "text": "par" } }))].concat();
+        let cut = [
+            frame("messageStart", json!({ "role": "assistant" })),
+            frame("contentBlockDelta", json!({ "contentBlockIndex": 0, "delta": { "text": "par" } })),
+        ]
+        .concat();
         let (base, _r) = serve(vec![(200, "application/vnd.amazon.eventstream", cut)]);
         let (_, message) = collect(&BedrockProvider::default(), &claude(&base), &ctx, &StreamOptions::default(), &bearer);
         assert_eq!(crate::classify_error(None, message.error_message.as_deref().unwrap()), crate::ErrorClass::Retryable);
@@ -710,12 +780,17 @@ mod tests {
 
     #[test]
     fn regions_and_urls() {
-        let env = |pairs: &'static [(&'static str, &'static str)]| move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).to_owned());
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).to_owned())
+        };
         assert_eq!(resolve_region("eu.anthropic.claude-opus-5-5", &env(&[("AWS_REGION", "us-west-2")])), "eu-west-1");
         assert_eq!(resolve_region("eu.anthropic.claude-opus-5-5", &env(&[("AWS_REGION", "eu-central-1")])), "eu-central-1");
         assert_eq!(resolve_region("jp.anthropic.claude", &env(&[("AWS_REGION", "ap-southeast-1")])), "ap-northeast-1");
         assert_eq!(resolve_region("anthropic.claude-v2", &env(&[])), "us-east-1");
-        assert_eq!(resolve_region("arn:aws:bedrock:ap-south-1:123:inference-profile/x", &env(&[("AWS_REGION", "us-east-1")])), "ap-south-1");
+        assert_eq!(
+            resolve_region("arn:aws:bedrock:ap-south-1:123:inference-profile/x", &env(&[("AWS_REGION", "us-east-1")])),
+            "ap-south-1"
+        );
         let mut model = claude("https://bedrock-runtime.us-east-1.amazonaws.com");
         model.id = "arn:aws:bedrock:eu-west-3:1:application-inference-profile/abc".into();
         let ((host, _), url, path) = request_url(&model, "eu-west-3");

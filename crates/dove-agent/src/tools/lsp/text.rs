@@ -49,13 +49,7 @@ pub fn line_of(text: &str, row: usize) -> &str {
 /// `column` (1-based, in characters) in `text`. A symbol that isn't on the
 /// line is looked for on the lines nearest it; `occurrence` (1-based) picks
 /// among several on one line. Without either, the line's first word.
-pub fn locate(
-    text: &str,
-    line: usize,
-    symbol: Option<&str>,
-    column: Option<usize>,
-    occurrence: Option<usize>,
-) -> Result<Located, String> {
+pub fn locate(text: &str, line: usize, symbol: Option<&str>, column: Option<usize>, occurrence: Option<usize>) -> Result<Located, String> {
     let lines: Vec<&str> = text.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line)).collect();
     let count = if text.ends_with('\n') { lines.len() - 1 } else { lines.len() };
     if line == 0 || line > count.max(1) {
@@ -319,11 +313,9 @@ mod tests {
         let edit = |line, start, end, new: &str| {
             lsp::TextEdit::new(lsp::Range::new(lsp::Position::new(line, start), lsp::Position::new(line, end)), new.into())
         };
-        let edits = [edit(0, 4, 5, "alpha"), edit(1, 8, 9, "alpha"), edit(1, 12, 13, "alpha"), edit(1, 0, 0, "// x\n"), edit(1, 0, 0, "// y\n")];
-        assert_eq!(
-            apply_edits(text, &edits, PositionEncoding::Utf16).unwrap(),
-            "let alpha = 1;\r\n// x\n// y\nlet b = alpha + alpha;\n"
-        );
+        let edits =
+            [edit(0, 4, 5, "alpha"), edit(1, 8, 9, "alpha"), edit(1, 12, 13, "alpha"), edit(1, 0, 0, "// x\n"), edit(1, 0, 0, "// y\n")];
+        assert_eq!(apply_edits(text, &edits, PositionEncoding::Utf16).unwrap(), "let alpha = 1;\r\n// x\n// y\nlet b = alpha + alpha;\n");
         assert!(apply_edits(text, &[edit(0, 0, 5, ""), edit(0, 3, 6, "")], PositionEncoding::Utf8).is_err());
         // Past the end clamps.
         assert_eq!(apply_edits("ab", &[edit(3, 0, 0, "!")], PositionEncoding::Utf8).unwrap(), "ab!");

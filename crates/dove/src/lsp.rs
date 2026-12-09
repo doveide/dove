@@ -39,8 +39,8 @@ mod words;
 
 pub use agent::serve_agents;
 pub use edits::RenameTarget;
-pub use signature::Signature;
 pub use outline::OutlineSymbol;
+pub use signature::Signature;
 pub use symbols::Symbol;
 
 use std::{
@@ -54,7 +54,6 @@ use std::{
 
 use anyhow::{Result, anyhow};
 use dove_build::{Diagnostic, Related, Severity};
-use dove_os::paths::same_path;
 use dove_lsp::{
     ApplyEditRequest, Backoff, Client, Event, LanguageServer, PositionEncoding, ServerConfig, ServerInfo,
     install::{Blocked, Plan},
@@ -63,9 +62,10 @@ use dove_lsp::{
     registry::{Language, Server, registry},
     uri_to_path,
 };
+use dove_os::paths::same_path;
 use gpui_kit::component::input::{
-    CodeActionProvider, CompletionProvider, DefinitionProvider, EditorState, HoverProvider, InputEdit,
-    InputEditsEvent, Rope, RopeExt as _, ShowCompletions, ShowDocumentHandler,
+    CodeActionProvider, CompletionProvider, DefinitionProvider, EditorState, HoverProvider, InputEdit, InputEditsEvent, Rope, RopeExt as _,
+    ShowCompletions, ShowDocumentHandler,
 };
 use gpui_kit::*;
 
@@ -196,9 +196,7 @@ impl Entry {
 
     /// The server's name: the one found, else the language's first.
     fn name(&self) -> &'static str {
-        self.spec
-            .or_else(|| registry().servers_of(self.language).next())
-            .map_or(self.language.id.as_str(), |server| server.id.as_str())
+        self.spec.or_else(|| registry().servers_of(self.language).next()).map_or(self.language.id.as_str(), |server| server.id.as_str())
     }
 
     /// Its share of the problems store.
@@ -246,11 +244,7 @@ pub fn language_status(language: &str, cx: &App) -> Option<ServerStatus> {
     let store = cx.try_global::<LspGlobal>()?.0.read(cx);
     let mut statuses = store.entries.iter().filter(|entry| entry.language.id == language).map(|entry| entry.status.clone());
     let first = statuses.next()?;
-    Some(if first == ServerStatus::Running {
-        first
-    } else {
-        statuses.find(|status| *status == ServerStatus::Running).unwrap_or(first)
-    })
+    Some(if first == ServerStatus::Running { first } else { statuses.find(|status| *status == ServerStatus::Running).unwrap_or(first) })
 }
 
 /// `path` was rewritten on disk without an editor (Changes resolved a
@@ -285,8 +279,7 @@ fn server_root(language: &Language, path: &Path, project: &Path) -> PathBuf {
     if path.starts_with(project) {
         return project.to_path_buf();
     }
-    let markers: Vec<&str> =
-        registry().servers_of(language).flat_map(|server| server.root_markers.iter().map(String::as_str)).collect();
+    let markers: Vec<&str> = registry().servers_of(language).flat_map(|server| server.root_markers.iter().map(String::as_str)).collect();
     path.ancestors()
         .skip(1)
         .find(|dir| markers.iter().any(|marker| dir.join(marker).exists()))
@@ -324,9 +317,7 @@ pub fn automation_state(cx: &App) -> serde_json::Value {
                 .collect()
         })
         .unwrap_or_default();
-    let jobs: Vec<serde_json::Value> = installs::try_installs(cx)
-        .map(|installs| installs.read(cx).automation_state())
-        .unwrap_or_default();
+    let jobs: Vec<serde_json::Value> = installs::try_installs(cx).map(|installs| installs.read(cx).automation_state()).unwrap_or_default();
     serde_json::json!({
         "servers": entries,
         "bars": crate::chrome::server_bar::automation_state(),
@@ -356,12 +347,7 @@ pub fn attach(
     store.update(cx, |store, _| store.plain.remove(&editor_id));
     let uri = path_to_uri(path);
     let uri_key = uri.as_str().to_owned();
-    let doc_editor = DocEditor {
-        id: editor_id,
-        editor: editor.downgrade(),
-        window: window.window_handle(),
-        workspace,
-    };
+    let doc_editor = DocEditor { id: editor_id, editor: editor.downgrade(), window: window.window_handle(), workspace };
     let key = store.update(cx, |store, cx| store.open(language, &root, path, uri.clone(), language_id, doc_editor, cx));
 
     let weak = store.downgrade();
@@ -383,33 +369,17 @@ pub fn attach(
         .detach();
     }
     Some(LspDocument {
-        provider: Rc::new(DocProvider {
-            store: weak,
-            key,
-            uri,
-            uri_key,
-            path: path.to_path_buf(),
-            language_id,
-        }),
+        provider: Rc::new(DocProvider { store: weak, key, uri, uri_key, path: path.to_path_buf(), language_id }),
         _link: Link::Editor { _edits: edits },
     })
 }
 
 /// `editor` shows `path`, which no server covers: register it for word
 /// completion and give it the words provider.
-fn attach_plain(
-    store: &Entity<LspStore>,
-    editor: &Entity<EditorState>,
-    path: &Path,
-    language_id: &'static str,
-    cx: &mut App,
-) {
+fn attach_plain(store: &Entity<LspStore>, editor: &Entity<EditorState>, path: &Path, language_id: &'static str, cx: &mut App) {
     let editor_id = editor.entity_id();
     let fresh = store.update(cx, |store, _| {
-        store
-            .plain
-            .insert(editor_id, PlainDoc { path: path.to_path_buf(), language_id, editor: editor.downgrade() })
-            .is_none()
+        store.plain.insert(editor_id, PlainDoc { path: path.to_path_buf(), language_id, editor: editor.downgrade() }).is_none()
     });
     // Once per editor (a renamed file registers again).
     if fresh {
@@ -419,11 +389,7 @@ fn attach_plain(
         })
         .detach();
     }
-    let provider = Rc::new(WordsProvider {
-        store: store.downgrade(),
-        path: path.to_path_buf(),
-        language_id,
-    });
+    let provider = Rc::new(WordsProvider { store: store.downgrade(), path: path.to_path_buf(), language_id });
     install_completion_only(editor, provider, cx);
 }
 
@@ -455,14 +421,7 @@ pub fn hold(path: &Path, root: &Path, text: Rope, cx: &mut App) -> Option<LspDoc
         .detach();
     }
     Some(LspDocument {
-        provider: Rc::new(DocProvider {
-            store: weak,
-            key,
-            uri,
-            uri_key,
-            path: path.to_path_buf(),
-            language_id,
-        }),
+        provider: Rc::new(DocProvider { store: weak, key, uri, uri_key, path: path.to_path_buf(), language_id }),
         _link: Link::Held { _hold: hold },
     })
 }
@@ -497,8 +456,12 @@ impl LspDocument {
 /// What keeps a document open.
 enum Link {
     /// An editor's edits, forwarded.
-    Editor { _edits: Subscription },
-    Held { _hold: Entity<Hold> },
+    Editor {
+        _edits: Subscription,
+    },
+    Held {
+        _hold: Entity<Hold>,
+    },
 }
 
 /// One [`hold`] on a file; its release lets go.
@@ -587,19 +550,23 @@ impl LspDocument {
         self.provider
             .store
             .upgrade()
-            .and_then(|store| store.read(cx).entries.get(self.provider.key)?.docs.get(&self.provider.uri_key)?.synced.as_ref().map(|synced| synced == text))
+            .and_then(|store| {
+                store
+                    .read(cx)
+                    .entries
+                    .get(self.provider.key)?
+                    .docs
+                    .get(&self.provider.uri_key)?
+                    .synced
+                    .as_ref()
+                    .map(|synced| synced == text)
+            })
             .unwrap_or(false)
     }
 
     /// Where the symbol at `offset` (bytes in `rope`) is defined, in
     /// characters.
-    pub fn definitions(
-        &self,
-        rope: &Rope,
-        offset: usize,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Task<Result<Vec<lsp::LocationLink>>> {
+    pub fn definitions(&self, rope: &Rope, offset: usize, window: &mut Window, cx: &mut App) -> Task<Result<Vec<lsp::LocationLink>>> {
         self.provider.definitions(rope, offset, window, cx)
     }
 
@@ -1152,7 +1119,8 @@ impl LspStore {
             doc.editors.retain(|editor| editor.editor.upgrade().is_some());
             // An editor's text, else the text a view holds the file with.
             let first = doc.editors.first().and_then(|editor| editor.editor.upgrade());
-            let Some(rope) = first.map(|first| first.read(cx).text().clone()).or_else(|| doc.held.as_ref().map(|held| held.text.clone())) else {
+            let Some(rope) = first.map(|first| first.read(cx).text().clone()).or_else(|| doc.held.as_ref().map(|held| held.text.clone()))
+            else {
                 continue;
             };
             doc.version += 1;
@@ -1176,11 +1144,8 @@ impl LspStore {
         entry.info = None;
         entry.label = None;
         // Clear the files this server reported on, not every server's.
-        let reported: Vec<PathBuf> = entry
-            .diagnostics
-            .drain()
-            .filter_map(|(uri, _)| uri.parse::<lsp::Uri>().ok().as_ref().and_then(uri_to_path))
-            .collect();
+        let reported: Vec<PathBuf> =
+            entry.diagnostics.drain().filter_map(|(uri, _)| uri.parse::<lsp::Uri>().ok().as_ref().and_then(uri_to_path)).collect();
         for (uri_key, doc) in &mut entry.docs {
             doc.synced = None;
             // Completion offers words until the server is back.
@@ -1241,11 +1206,7 @@ impl LspStore {
                 changes
             }
             _ => {
-                vec![lsp::TextDocumentContentChangeEvent {
-                    range: None,
-                    range_length: None,
-                    text: latest.to_string(),
-                }]
+                vec![lsp::TextDocumentContentChangeEvent { range: None, range_length: None, text: latest.to_string() }]
             }
         };
         doc.version += 1;
@@ -1262,10 +1223,7 @@ impl LspStore {
             return;
         };
         let text = if info.save_includes_text() {
-            doc.editors
-                .first()
-                .and_then(|editor| editor.editor.upgrade())
-                .map(|editor| editor.read(cx).text().to_string())
+            doc.editors.first().and_then(|editor| editor.editor.upgrade()).map(|editor| editor.read(cx).text().to_string())
         } else {
             None
         };
@@ -1320,22 +1278,12 @@ impl LspStore {
             *counter += 1;
             *counter
         };
-        let open = entry
-            .docs
-            .get(&uri_key)
-            .and_then(|doc| doc.editors.first())
-            .and_then(|editor| editor.editor.upgrade());
+        let open = entry.docs.get(&uri_key).and_then(|doc| doc.editors.first()).and_then(|editor| editor.editor.upgrade());
         let diagnostics = params.diagnostics;
         match open {
             Some(editor) => {
                 let rope = editor.read(cx).text().clone();
-                let converted = to_problems(
-                    &path,
-                    &diagnostics,
-                    &|row| rope.slice_line(row as usize).to_string(),
-                    encoding,
-                    server,
-                );
+                let converted = to_problems(&path, &diagnostics, &|row| rope.slice_line(row as usize).to_string(), encoding, server);
                 entry.diagnostics.insert(uri_key, diagnostics);
                 problems::store(cx).update(cx, |problems, cx| problems.replace_file(origin, &path, converted, &root, cx));
             }
@@ -1362,8 +1310,7 @@ impl LspStore {
                     let _ = this.update(cx, |store, cx| {
                         let current = store.entries[key].published.get(&uri_key).copied();
                         if current == Some(generation) {
-                            problems::store(cx)
-                                .update(cx, |problems, cx| problems.replace_file(origin, &path, converted, &root, cx));
+                            problems::store(cx).update(cx, |problems, cx| problems.replace_file(origin, &path, converted, &root, cx));
                         }
                     });
                 })
@@ -1399,12 +1346,7 @@ impl LspStore {
 
     /// Apply a server's workspace edit: in the editor for open files, on
     /// disk for the rest.
-    fn apply_workspace_edit(
-        &mut self,
-        key: usize,
-        edit: &lsp::WorkspaceEdit,
-        cx: &mut Context<Self>,
-    ) -> Result<(), String> {
+    fn apply_workspace_edit(&mut self, key: usize, edit: &lsp::WorkspaceEdit, cx: &mut Context<Self>) -> Result<(), String> {
         let encoding = self.entries[key].encoding();
         if let Some(changes) = &edit.document_changes {
             match changes {
@@ -1498,12 +1440,7 @@ impl LspStore {
 
 /// Give `editor` the server's features, or with no server running only
 /// completion (of words) through `provider`.
-fn install(
-    editor: &Entity<EditorState>,
-    provider: Rc<DocProvider>,
-    server: Option<(&ServerInfo, WeakEntity<Workspace>)>,
-    cx: &mut App,
-) {
+fn install(editor: &Entity<EditorState>, provider: Rc<DocProvider>, server: Option<(&ServerInfo, WeakEntity<Workspace>)>, cx: &mut App) {
     let Some((info, workspace)) = server else {
         install_completion_only(editor, provider, cx);
         return;
@@ -1514,11 +1451,8 @@ fn install(
         features.definition_provider = info.has_definition().then(|| provider.clone() as Rc<dyn DefinitionProvider>);
         // Without the server's completion, the provider offers words.
         features.completion_provider = Some(provider.clone() as Rc<dyn CompletionProvider>);
-        features.code_action_providers = if info.has_code_actions() {
-            vec![provider.clone() as Rc<dyn CodeActionProvider>]
-        } else {
-            Vec::new()
-        };
+        features.code_action_providers =
+            if info.has_code_actions() { vec![provider.clone() as Rc<dyn CodeActionProvider>] } else { Vec::new() };
         let own = provider.path.clone();
         let show_document: ShowDocumentHandler = Rc::new(move |params, window, cx| {
             // Within the file the editor moves by itself.
@@ -1528,9 +1462,7 @@ fn install(
             let start = params.selection.map(|range| range.start).unwrap_or_default();
             let workspace = workspace.clone();
             window.defer(cx, move |window, cx| {
-                let _ = workspace.update(cx, |workspace, cx| {
-                    workspace.open_file_at(path, start.line + 1, start.character + 1, window, cx)
-                });
+                let _ = workspace.update(cx, |workspace, cx| workspace.open_file_at(path, start.line + 1, start.character + 1, window, cx));
             });
             true
         });
@@ -1555,10 +1487,7 @@ fn install_completion_only(editor: &Entity<EditorState>, completion: Rc<dyn Comp
 /// The texts of the other documents open in `language_id`, for word
 /// completion in `path`.
 fn other_texts(store: &WeakEntity<LspStore>, language_id: &str, path: &Path, cx: &App) -> Vec<Rope> {
-    store
-        .upgrade()
-        .map(|store| store.read(cx).open_texts(language_id, path, cx))
-        .unwrap_or_default()
+    store.upgrade().map(|store| store.read(cx).open_texts(language_id, path, cx)).unwrap_or_default()
 }
 
 /// Whether typing `new_text` may start a word to complete.
@@ -1627,14 +1556,7 @@ struct DocProvider {
 
 impl DocProvider {
     fn for_doc(store: WeakEntity<LspStore>, key: usize, uri_key: String, doc: &Doc) -> Rc<Self> {
-        Rc::new(DocProvider {
-            store,
-            key,
-            uri: doc.uri.clone(),
-            uri_key,
-            path: doc.path.clone(),
-            language_id: doc.language_id,
-        })
+        Rc::new(DocProvider { store, key, uri: doc.uri.clone(), uri_key, path: doc.path.clone(), language_id: doc.language_id })
     }
 
     fn running(&self, cx: &App) -> Option<(Client, Arc<ServerInfo>)> {
@@ -1655,15 +1577,9 @@ impl DocProvider {
             return Task::ready(Ok(Vec::new()));
         }
         let encoding = info.encoding;
-        let range = lsp::Range::new(
-            lsp_position(rope, range.start, encoding),
-            lsp_position(rope, range.end, encoding),
-        );
-        let diagnostics = self
-            .store
-            .upgrade()
-            .map(|store| store.read(cx).diagnostics_in(self.key, &self.uri_key, range))
-            .unwrap_or_default();
+        let range = lsp::Range::new(lsp_position(rope, range.start, encoding), lsp_position(rope, range.end, encoding));
+        let diagnostics =
+            self.store.upgrade().map(|store| store.read(cx).diagnostics_in(self.key, &self.uri_key, range)).unwrap_or_default();
         let request = client.code_actions(self.uri.clone(), range, diagnostics, None);
         cx.background_executor().spawn(async move {
             let mut actions: Vec<lsp::CodeAction> = request
@@ -1671,20 +1587,15 @@ impl DocProvider {
                 .unwrap_or_default()
                 .into_iter()
                 .filter_map(|item| match item {
-                    lsp::CodeActionOrCommand::Command(command) => Some(lsp::CodeAction {
-                        title: command.title.clone(),
-                        command: Some(command),
-                        ..Default::default()
-                    }),
+                    lsp::CodeActionOrCommand::Command(command) => {
+                        Some(lsp::CodeAction { title: command.title.clone(), command: Some(command), ..Default::default() })
+                    }
                     lsp::CodeActionOrCommand::CodeAction(action) => action.disabled.is_none().then_some(action),
                 })
                 .collect();
             // Preferred fixes, then other fixes, then the rest.
             actions.sort_by_key(|action| {
-                let fix = action
-                    .kind
-                    .as_ref()
-                    .is_some_and(|kind| kind.as_str().starts_with(lsp::CodeActionKind::QUICKFIX.as_str()));
+                let fix = action.kind.as_ref().is_some_and(|kind| kind.as_str().starts_with(lsp::CodeActionKind::QUICKFIX.as_str()));
                 (action.is_preferred != Some(true), !fix)
             });
             Ok(actions)
@@ -1702,8 +1613,7 @@ impl DocProvider {
         let request = client.references(self.uri.clone(), lsp_position(rope, offset, encoding));
         let rope = rope.clone();
         let own = self.path.clone();
-        cx.background_executor()
-            .spawn(async move { Ok(references_from(request.await?.unwrap_or_default(), &rope, &own, encoding)) })
+        cx.background_executor().spawn(async move { Ok(references_from(request.await?.unwrap_or_default(), &rope, &own, encoding)) })
     }
 
     fn goto(&self, goto: Goto, rope: &Rope, offset: usize, cx: &mut App) -> Task<Result<Vec<Reference>>> {
@@ -1712,11 +1622,10 @@ impl DocProvider {
         };
         let encoding = info.encoding;
         let position = lsp_position(rope, offset, encoding);
-        let request: std::pin::Pin<Box<dyn Future<Output = dove_lsp::Result<Option<lsp::GotoDefinitionResponse>>> + Send>> =
-            match goto {
-                Goto::TypeDefinition => Box::pin(client.type_definition(self.uri.clone(), position)),
-                Goto::Implementation => Box::pin(client.implementation(self.uri.clone(), position)),
-            };
+        let request: std::pin::Pin<Box<dyn Future<Output = dove_lsp::Result<Option<lsp::GotoDefinitionResponse>>> + Send>> = match goto {
+            Goto::TypeDefinition => Box::pin(client.type_definition(self.uri.clone(), position)),
+            Goto::Implementation => Box::pin(client.implementation(self.uri.clone(), position)),
+        };
         let rope = rope.clone();
         let own = self.path.clone();
         cx.background_executor().spawn(async move {
@@ -1741,8 +1650,7 @@ impl DocProvider {
         }
         let request = client.prepare_rename(self.uri.clone(), lsp_position(rope, offset, encoding));
         let rope = rope.clone();
-        cx.background_executor()
-            .spawn(async move { Ok(edits::rename_target(&rope, offset, encoding, Some(request.await?))) })
+        cx.background_executor().spawn(async move { Ok(edits::rename_target(&rope, offset, encoding, Some(request.await?))) })
     }
 
     fn rename(&self, rope: &Rope, target: &RenameTarget, new_name: String, cx: &mut App) -> Task<Result<usize>> {
@@ -1757,9 +1665,7 @@ impl DocProvider {
             let Some(edit) = request.await? else {
                 return Ok(0);
             };
-            store
-                .update(cx, |store, cx| store.apply_workspace_edit(key, &edit, cx))?
-                .map_err(anyhow::Error::msg)?;
+            store.update(cx, |store, cx| store.apply_workspace_edit(key, &edit, cx))?.map_err(anyhow::Error::msg)?;
             Ok(edits::files_in(&edit))
         })
     }
@@ -1774,8 +1680,7 @@ impl DocProvider {
         };
         let request = client.document_symbols(self.uri.clone());
         let path = self.path.clone();
-        cx.background_executor()
-            .spawn(async move { Ok(symbols::of_document(request.await?, &path, &rope, info.encoding)) })
+        cx.background_executor().spawn(async move { Ok(symbols::of_document(request.await?, &path, &rope, info.encoding)) })
     }
 
     fn outline(&self, cx: &mut App) -> Task<Result<Vec<OutlineSymbol>>> {
@@ -1786,8 +1691,7 @@ impl DocProvider {
             return Task::ready(Err(anyhow!("the language server has not opened the file yet")));
         };
         let request = client.document_symbols(self.uri.clone());
-        cx.background_executor()
-            .spawn(async move { Ok(outline::of_response(request.await?, &rope, info.encoding)) })
+        cx.background_executor().spawn(async move { Ok(outline::of_response(request.await?, &rope, info.encoding)) })
     }
 
     fn format(&self, cx: &mut App) -> Task<Result<bool>> {
@@ -1882,10 +1786,8 @@ impl DocProvider {
             is_retrigger: retrigger,
             active_signature_help: None,
         };
-        let request =
-            client.signature_help(self.uri.clone(), lsp_position(rope, offset, info.encoding), Some(context));
-        cx.background_executor()
-            .spawn(async move { Ok(request.await?.as_ref().and_then(signature::shown)) })
+        let request = client.signature_help(self.uri.clone(), lsp_position(rope, offset, info.encoding), Some(context));
+        cx.background_executor().spawn(async move { Ok(request.await?.as_ref().and_then(signature::shown)) })
     }
 
     fn perform(&self, action: lsp::CodeAction, cx: &mut App) -> Task<Result<()>> {
@@ -1894,22 +1796,17 @@ impl DocProvider {
         };
         let store = self.store.clone();
         let key = self.key;
-        let resolve =
-            (action.edit.is_none() && info.resolves_code_actions()).then(|| client.resolve_code_action(action.clone()));
+        let resolve = (action.edit.is_none() && info.resolves_code_actions()).then(|| client.resolve_code_action(action.clone()));
         cx.spawn(async move |cx| {
             let action = match resolve {
                 Some(resolve) => resolve.await?,
                 None => action,
             };
             if let Some(edit) = &action.edit {
-                store
-                    .update(cx, |store, cx| store.apply_workspace_edit(key, edit, cx))?
-                    .map_err(anyhow::Error::msg)?;
+                store.update(cx, |store, cx| store.apply_workspace_edit(key, edit, cx))?.map_err(anyhow::Error::msg)?;
             }
             if let Some(command) = action.command {
-                client
-                    .execute_command(command.command, command.arguments.unwrap_or_default())
-                    .await?;
+                client.execute_command(command.command, command.arguments.unwrap_or_default()).await?;
             }
             Ok(())
         })
@@ -1935,13 +1832,7 @@ impl HoverProvider for DocProvider {
 }
 
 impl DefinitionProvider for DocProvider {
-    fn definitions(
-        &self,
-        text: &Rope,
-        offset: usize,
-        _: &mut Window,
-        cx: &mut App,
-    ) -> Task<Result<Vec<lsp::LocationLink>>> {
+    fn definitions(&self, text: &Rope, offset: usize, _: &mut Window, cx: &mut App) -> Task<Result<Vec<lsp::LocationLink>>> {
         let Some((client, info)) = self.running(cx) else {
             return Task::ready(Ok(Vec::new()));
         };
@@ -1968,11 +1859,8 @@ impl DefinitionProvider for DocProvider {
                             link.target_selection_range = editor_range(&rope, link.target_selection_range, encoding);
                         }
                         Some(path) => {
-                            let text = files
-                                .entry(path.clone())
-                                .or_insert_with(|| std::fs::read_to_string(&path).unwrap_or_default());
-                            let lines: Vec<&str> =
-                                text.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line)).collect();
+                            let text = files.entry(path.clone()).or_insert_with(|| std::fs::read_to_string(&path).unwrap_or_default());
+                            let lines: Vec<&str> = text.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line)).collect();
                             let convert = |range: lsp::Range| text_range(&lines, range, encoding);
                             link.target_range = convert(link.target_range);
                             link.target_selection_range = convert(link.target_selection_range);
@@ -2000,9 +1888,9 @@ impl CompletionProvider for DocProvider {
         let others = other_texts(&self.store, self.language_id, &self.path, cx);
         let rope = text.clone();
         let Some((client, info)) = self.running(cx).filter(|(_, info)| info.has_completion()) else {
-            return cx.background_executor().spawn(async move {
-                Ok(lsp::CompletionResponse::Array(words::items(words::collect(&rope, offset, &others))))
-            });
+            return cx
+                .background_executor()
+                .spawn(async move { Ok(lsp::CompletionResponse::Array(words::items(words::collect(&rope, offset, &others)))) });
         };
         let encoding = info.encoding;
         let request = client.completion(self.uri.clone(), lsp_position(text, offset, encoding), Some(trigger));
@@ -2063,11 +1951,7 @@ impl CompletionProvider for DocProvider {
         let encoding = info.encoding;
         // The item's edits are in the editor's characters by now: the
         // server gets it without them, and they stay unless it sends new ones.
-        let request = client.completion_resolve(lsp::CompletionItem {
-            text_edit: None,
-            additional_text_edits: None,
-            ..item.clone()
-        });
+        let request = client.completion_resolve(lsp::CompletionItem { text_edit: None, additional_text_edits: None, ..item.clone() });
         let name = info.name.clone();
         cx.background_executor().spawn(async move {
             let mut resolved = match request.await {
@@ -2119,11 +2003,7 @@ impl CompletionProvider for DocProvider {
         if ends_in_word(new_text) {
             return true;
         }
-        self.running(cx).is_some_and(|(_, info)| {
-            info.completion_triggers()
-                .iter()
-                .any(|trigger| trigger.ends_with(last))
-        })
+        self.running(cx).is_some_and(|(_, info)| info.completion_triggers().iter().any(|trigger| trigger.ends_with(last)))
     }
 }
 
@@ -2135,7 +2015,8 @@ fn shape_call_completion(item: &mut lsp::CompletionItem) {
     if !matches!(item.kind, Some(lsp::CompletionItemKind::FUNCTION | lsp::CompletionItemKind::METHOD)) {
         return;
     }
-    let Some(description) = item.label_details.as_ref().and_then(|details| details.description.clone()).or_else(|| item.detail.clone()) else {
+    let Some(description) = item.label_details.as_ref().and_then(|details| details.description.clone()).or_else(|| item.detail.clone())
+    else {
         return;
     };
     let snippet = match &item.text_edit {
@@ -2144,7 +2025,8 @@ fn shape_call_completion(item: &mut lsp::CompletionItem) {
         None => item.insert_text.as_deref(),
     };
     let inserts_itself = snippet.is_some();
-    let Some(summary) = call_summary(&description, snippet.filter(|_| item.insert_text_format == Some(lsp::InsertTextFormat::SNIPPET))) else {
+    let Some(summary) = call_summary(&description, snippet.filter(|_| item.insert_text_format == Some(lsp::InsertTextFormat::SNIPPET)))
+    else {
         return;
     };
     let details = item.label_details.get_or_insert_with(Default::default);
@@ -2311,19 +2193,13 @@ fn apply_resource_op(operation: &lsp::ResourceOp) -> Result<(), String> {
             if path.exists() && !overwrite {
                 Ok(())
             } else {
-                path.parent()
-                    .map_or(Ok(()), std::fs::create_dir_all)
-                    .and_then(|()| std::fs::write(&path, ""))
+                path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&path, ""))
             }
         }
         lsp::ResourceOp::Rename(rename) => std::fs::rename(path_of(&rename.old_uri)?, path_of(&rename.new_uri)?),
         lsp::ResourceOp::Delete(delete) => {
             let path = path_of(&delete.uri)?;
-            if path.is_dir() {
-                std::fs::remove_dir_all(&path)
-            } else {
-                std::fs::remove_file(&path)
-            }
+            if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) }
         }
     };
     result.map_err(|err| err.to_string())
@@ -2381,9 +2257,7 @@ fn apply_to_text(text: &str, edits: &[lsp::TextEdit], encoding: PositionEncoding
         let Some(&start) = line_starts.get(position.line as usize) else {
             return text.len();
         };
-        let end = line_starts
-            .get(position.line as usize + 1)
-            .map_or(text.len(), |&next| next - 1);
+        let end = line_starts.get(position.line as usize + 1).map_or(text.len(), |&next| next - 1);
         let line = &text[start..end];
         let line = line.strip_suffix('\r').unwrap_or(line);
         start + encoding.byte_of_column(line, position.character)
@@ -2415,21 +2289,14 @@ fn references_from(locations: Vec<lsp::Location>, rope: &Rope, own: &Path, encod
             }
             line_text(rope, row)
         } else {
-            let text = files
-                .entry(path.clone())
-                .or_insert_with(|| std::fs::read_to_string(&path).unwrap_or_default());
+            let text = files.entry(path.clone()).or_insert_with(|| std::fs::read_to_string(&path).unwrap_or_default());
             let Some(line) = text.split('\n').nth(row) else {
                 continue;
             };
             line.strip_suffix('\r').unwrap_or(line).to_owned()
         };
         let col = char_column(&line, location.range.start.character, encoding);
-        references.push(Reference {
-            path,
-            line: location.range.start.line + 1,
-            col: col + 1,
-            text: line.trim().to_owned(),
-        });
+        references.push(Reference { path, line: location.range.start.line + 1, col: col + 1, text: line.trim().to_owned() });
     }
     references.dedup_by(|a, b| a.path == b.path && a.line == b.line && a.col == b.col);
     references
@@ -2500,8 +2367,25 @@ fn to_problems(
 /// Sources dove does not know of go under the server's name.
 fn source_name(server: &'static str, source: Option<&str>) -> &'static str {
     const KNOWN: &[&str] = &[
-        "clang-tidy", "clangd", "rustc", "clippy", "rust-analyzer", "gopls", "go", "vet", "staticcheck",
-        "typescript", "ts", "eslint", "Pyright", "pyright", "pylsp", "pyflakes", "pycodestyle", "mypy", "ruff",
+        "clang-tidy",
+        "clangd",
+        "rustc",
+        "clippy",
+        "rust-analyzer",
+        "gopls",
+        "go",
+        "vet",
+        "staticcheck",
+        "typescript",
+        "ts",
+        "eslint",
+        "Pyright",
+        "pyright",
+        "pylsp",
+        "pyflakes",
+        "pycodestyle",
+        "mypy",
+        "ruff",
     ];
     match source.map(str::trim) {
         Some("clang") if server == "clangd" => server,
@@ -2538,7 +2422,11 @@ fn status_label(name: &str, version: Option<&str>) -> SharedString {
 enum Lookup {
     /// Switched off in Settings.
     Off,
-    Found { found: Found, compile_commands: Option<PathBuf>, settings: Option<serde_json::Value> },
+    Found {
+        found: Found,
+        compile_commands: Option<PathBuf>,
+        settings: Option<serde_json::Value>,
+    },
     /// Not installed: what dove would install, and what that takes.
     Missing(Option<(&'static Server, Result<Plan, Blocked>)>),
 }
@@ -2590,25 +2478,18 @@ fn compile_commands_dir(root: &Path) -> Option<PathBuf> {
     let children = |dir: &Path| -> Vec<PathBuf> {
         std::fs::read_dir(dir)
             .map(|entries| {
-                entries
-                    .flatten()
-                    .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-                    .map(|entry| entry.path())
-                    .collect()
+                entries.flatten().filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir())).map(|entry| entry.path()).collect()
             })
             .unwrap_or_default()
     };
     dirs.extend(children(&root.join("build")));
     dirs.extend(children(&root.join("out").join("build")));
-    dirs.extend(children(root).into_iter().filter(|dir| {
-        dir.file_name()
-            .is_some_and(|name| name.to_string_lossy().starts_with("cmake-build-"))
-    }));
+    dirs.extend(
+        children(root).into_iter().filter(|dir| dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with("cmake-build-"))),
+    );
     dirs.into_iter()
         .filter_map(|dir| {
-            let modified = std::fs::metadata(dir.join("compile_commands.json"))
-                .and_then(|meta| meta.modified())
-                .ok()?;
+            let modified = std::fs::metadata(dir.join("compile_commands.json")).and_then(|meta| meta.modified()).ok()?;
             Some((modified, dir))
         })
         .max_by_key(|(modified, _): &(SystemTime, PathBuf)| *modified)
@@ -2758,10 +2639,7 @@ mod tests {
             lsp::TextEdit::new(range((0, 0), (0, 0)), "// two\n".into()),
             lsp::TextEdit::new(range((2, 3), (2, 3)), "!".into()),
         ];
-        assert_eq!(
-            apply_to_text(text, &edits, PositionEncoding::Utf16),
-            "#include <mutex>\n// two\na\r\nflush_locked(x);\nbar!\n"
-        );
+        assert_eq!(apply_to_text(text, &edits, PositionEncoding::Utf16), "#include <mutex>\n// two\na\r\nflush_locked(x);\nbar!\n");
     }
 
     #[test]

@@ -42,11 +42,11 @@ use std::{
 
 use dove_git::ChangeKind;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::{Interpolate, Transition, transition};
 use gpui_kit::component::{
     Icon,
     dock::{PanelInfo, PanelState, panel_handle, register_panel},
 };
-use gpui_kit::base::{Interpolate, Transition, transition};
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
@@ -83,13 +83,7 @@ fn policy(duration: Duration) -> Transition {
 /// `target`, eased over `base` (scaled by the pace setting) from wherever the
 /// value was when the target last changed. State lives under `id` in the
 /// element tree being rendered.
-pub(crate) fn ease<T: Interpolate + PartialEq + 'static>(
-    id: ElementId,
-    target: T,
-    base: Duration,
-    window: &mut Window,
-    cx: &mut App,
-) -> T {
+pub(crate) fn ease<T: Interpolate + PartialEq + 'static>(id: ElementId, target: T, base: Duration, window: &mut Window, cx: &mut App) -> T {
     transition(id, target, policy(motion::duration(base, cx)), window, cx)
 }
 
@@ -109,13 +103,7 @@ pub(crate) fn mix(from: Hsla, to: Hsla, amount: f32) -> Hsla {
     }
     let (a, b) = (from.to_rgb(), to.to_rgb());
     let lerp = |x: f32, y: f32| x + (y - x) * amount;
-    Rgba {
-        r: lerp(a.r, b.r),
-        g: lerp(a.g, b.g),
-        b: lerp(a.b, b.b),
-        a: lerp(a.a, b.a),
-    }
-    .into()
+    Rgba { r: lerp(a.r, b.r), g: lerp(a.g, b.g), b: lerp(a.b, b.b), a: lerp(a.a, b.a) }.into()
 }
 
 /// What every pane needs from the workspace.
@@ -219,10 +207,7 @@ pub fn register(cx: &mut App) {
     });
     register_panel(cx, file::PANEL_NAME, |context, window, cx| {
         let deps = cx.global::<PaneDeps>().clone();
-        let state = read_info::<FileState>(context.info()).unwrap_or(FileState {
-            path: PathBuf::new(),
-            rendered: false,
-        });
+        let state = read_info::<FileState>(context.info()).unwrap_or(FileState { path: PathBuf::new(), rendered: false });
         panel_handle(cx.new(|cx| file::FilePanel::new(deps, state.path, state.rendered, window, cx)))
     });
     register_panel(cx, terminal::PANEL_NAME, |context, window, cx| {
@@ -233,7 +218,9 @@ pub fn register(cx: &mut App) {
             .filter(|cwd| cwd.is_dir() || crate::remote::is_remote(cwd))
             .unwrap_or_else(|| deps.project.read(cx).root().to_path_buf());
         panel_handle(cx.new(|cx| match state.shell {
-            Some((name, program, args)) => terminal::TerminalPanel::with_shell(deps, cwd, terminal::Shell { name: name.into(), program, args }, window, cx),
+            Some((name, program, args)) => {
+                terminal::TerminalPanel::with_shell(deps, cwd, terminal::Shell { name: name.into(), program, args }, window, cx)
+            }
             None => terminal::TerminalPanel::resume(deps, cwd, state.session, state.daemon, state.size, window, cx),
         }))
     });
@@ -272,10 +259,8 @@ pub fn register(cx: &mut App) {
     // in a layout, so its pane comes back on the working tree.
     register_panel(cx, changes_view::PANEL_NAME, |context, window, cx| {
         let deps = cx.global::<PaneDeps>().clone();
-        let open = read_info::<changes_view::OpenChanges>(context.info()).unwrap_or(changes_view::OpenChanges {
-            source: changes_view::Source::WorkingTree,
-            root: None,
-        });
+        let open = read_info::<changes_view::OpenChanges>(context.info())
+            .unwrap_or(changes_view::OpenChanges { source: changes_view::Source::WorkingTree, root: None });
         panel_handle(cx.new(|cx| changes_view::ChangesView::git(deps, open, window, cx)))
     });
     diff_surface::register(cx);
@@ -321,10 +306,7 @@ pub fn home_relative(path: &Path) -> SharedString {
 
 /// The editor language for a path, by extension (names gpui-component knows).
 pub fn language_for(path: &Path) -> &'static str {
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
+    let name = path.file_name().map(|name| name.to_string_lossy().to_lowercase()).unwrap_or_default();
     if name == "makefile" {
         return "make";
     }
@@ -334,10 +316,7 @@ pub fn language_for(path: &Path) -> &'static str {
     if name == "cmakelists.txt" {
         return "cmake";
     }
-    let extension = path
-        .extension()
-        .map(|extension| extension.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
+    let extension = path.extension().map(|extension| extension.to_string_lossy().to_lowercase()).unwrap_or_default();
     match extension.as_str() {
         "rs" => "rust",
         "ts" | "mts" | "cts" => "typescript",
@@ -390,7 +369,8 @@ mod state_tests {
 
     #[test]
     fn a_shell_chosen_from_plus_is_saved_with_its_terminal() {
-        let state = TerminalState { shell: Some(("Git Bash".into(), "bash.exe".into(), vec!["--login".into()])), ..TerminalState::default() };
+        let state =
+            TerminalState { shell: Some(("Git Bash".into(), "bash.exe".into(), vec!["--login".into()])), ..TerminalState::default() };
         let read: TerminalState = serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
         assert_eq!(read.shell, state.shell);
         let older: TerminalState = serde_json::from_str(r#"{"cwd": null}"#).unwrap();

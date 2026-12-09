@@ -75,12 +75,8 @@ pub(crate) fn refresh(_provider: &ProviderSpec, stored: &OAuthCredentials, _env:
 fn login_with(endpoints: &Endpoints, ui: &dyn LoginUi) -> anyhow::Result<OAuthCredentials> {
     let pkce = Pkce::new();
     let uuid = uuid_v4();
-    let query = form_encode([
-        ("challenge", pkce.challenge.as_str()),
-        ("uuid", uuid.as_str()),
-        ("mode", "login"),
-        ("redirectTarget", "cli"),
-    ]);
+    let query =
+        form_encode([("challenge", pkce.challenge.as_str()), ("uuid", uuid.as_str()), ("mode", "login"), ("redirectTarget", "cli")]);
     ui.open_url(&format!("{}?{query}", endpoints.login));
     ui.progress("Waiting for browser authentication...");
     let (access, refresh) = poll(endpoints, ui, &uuid, &pkce.verifier)?;
@@ -146,30 +142,18 @@ fn refresh_with(endpoints: &Endpoints, stored: &OAuthCredentials) -> anyhow::Res
     // Cursor answers a session it will not renew with 200, an empty token
     // and `shouldLogout`.
     if response.body.get("shouldLogout").and_then(Json::as_bool) == Some(true) {
-        return Err(TokenError {
-            status: 401,
-            message: "invalid_grant: Cursor ended this session; sign in to Cursor again".to_owned(),
-        }
-        .into());
+        return Err(
+            TokenError { status: 401, message: "invalid_grant: Cursor ended this session; sign in to Cursor again".to_owned() }.into()
+        );
     }
     let Some(access) = response.body.get("access_token").and_then(Json::as_str).filter(|token| !token.is_empty()) else {
         bail!("Cursor token refresh returned no access token");
     };
     // The renewal answers only an access token; the IDE keeps its stored
     // refresh token unless a rotated one comes back.
-    let refresh = response
-        .body
-        .get("refresh_token")
-        .and_then(Json::as_str)
-        .filter(|token| !token.is_empty())
-        .unwrap_or(&stored.refresh)
-        .to_owned();
-    let refreshed = OAuthCredentials {
-        access: access.to_owned(),
-        refresh,
-        expires: token_expiry(access),
-        ..stored.clone()
-    };
+    let refresh =
+        response.body.get("refresh_token").and_then(Json::as_str).filter(|token| !token.is_empty()).unwrap_or(&stored.refresh).to_owned();
+    let refreshed = OAuthCredentials { access: access.to_owned(), refresh, expires: token_expiry(access), ..stored.clone() };
     // A login stored before email capture gains it here.
     Ok(if stored.email.is_some() { refreshed } else { with_email(endpoints, refreshed) })
 }

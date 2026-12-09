@@ -323,7 +323,16 @@ impl Render for ImageViewer {
             .gap(px(4.))
             .border_b_1()
             .border_color(t.veil(0x14))
-            .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(image.title()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text)
+                    .child(image.title()),
+            )
             .when(count > 1, |this| {
                 this.child(
                     div()
@@ -419,9 +428,11 @@ impl Render for ImageViewer {
             overlay.into_any_element()
         } else {
             overlay
-                .with_animation(("image-viewer-fade", self.generation), Animation::new(fade_in).with_easing(ease_out_quint()), |overlay, delta| {
-                    overlay.opacity(delta)
-                })
+                .with_animation(
+                    ("image-viewer-fade", self.generation),
+                    Animation::new(fade_in).with_easing(ease_out_quint()),
+                    |overlay, delta| overlay.opacity(delta),
+                )
                 .into_any_element()
         };
         deferred(overlay).with_priority(PRIORITY).into_any_element()

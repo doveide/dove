@@ -181,11 +181,7 @@ impl Kind {
     /// What Settings asks for now. "An agent needs me" always shows in Dove.
     pub fn channels(self) -> Channels {
         let get = |channel: &str| store::get::<bool>(&self.setting(channel), None);
-        Channels {
-            dove: self == Kind::NeedsYou || get("dove"),
-            windows: get("windows"),
-            sound: self.has_sound() && get("sound"),
-        }
+        Channels { dove: self == Kind::NeedsYou || get("dove"), windows: get("windows"), sound: self.has_sound() && get("sound") }
     }
 }
 
@@ -588,7 +584,10 @@ pub fn pause_end(pause: Pause, now: DateTime<Local>) -> i64 {
         Pause::HourFromNow => (now + Span::hours(1)).timestamp_millis(),
         Pause::UntilMorning => {
             let morning = (now + Span::days(1)).date_naive().and_time(NaiveTime::from_hms_opt(QUIET_TO, 0, 0).unwrap_or_default());
-            Local.from_local_datetime(&morning).earliest().map_or_else(|| (now + Span::hours(12)).timestamp_millis(), |at| at.timestamp_millis())
+            Local
+                .from_local_datetime(&morning)
+                .earliest()
+                .map_or_else(|| (now + Span::hours(12)).timestamp_millis(), |at| at.timestamp_millis())
         }
         Pause::UntilResumed => FOREVER_MS,
     }
@@ -690,7 +689,10 @@ pub fn day_of(at: DateTime<Local>, now: DateTime<Local>) -> Day {
 fn trim(entries: &mut Vec<Entry>) {
     while entries.len() > KEEP {
         // The oldest read one, else the oldest that doesn't need you.
-        let ix = entries.iter().rposition(|entry| entry.read && !entry.needs_you()).or_else(|| entries.iter().rposition(|entry| !entry.needs_you()));
+        let ix = entries
+            .iter()
+            .rposition(|entry| entry.read && !entry.needs_you())
+            .or_else(|| entries.iter().rposition(|entry| !entry.needs_you()));
         match ix {
             Some(ix) => {
                 entries.remove(ix);

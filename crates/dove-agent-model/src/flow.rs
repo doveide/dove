@@ -63,26 +63,79 @@ pub enum FlowEvent {
     /// The flow the session runs: at start, after `SetFlow`, on resume. `file`
     /// is its `.dove-flow` JSON as it runs, so the live view never draws a
     /// newer edit than what runs.
-    Loaded { flow: Arc<str>, name: String, rev: u32, chosen_by: ChosenBy, file: Arc<str> },
-    RunStarted { run: RunId, trigger: NodePath, at: i64, budget_usd: Option<f64> },
-    Node { run: RunId, node: NodePath, state: NodeState, detail: Option<String> },
+    Loaded {
+        flow: Arc<str>,
+        name: String,
+        rev: u32,
+        chosen_by: ChosenBy,
+        file: Arc<str>,
+    },
+    RunStarted {
+        run: RunId,
+        trigger: NodePath,
+        at: i64,
+        budget_usd: Option<f64>,
+    },
+    Node {
+        run: RunId,
+        node: NodePath,
+        state: NodeState,
+        detail: Option<String>,
+    },
     /// A copy of an agent node: binds a `Subagent` (its id) to its node.
-    Copy { run: RunId, node: NodePath, agent: Arc<str>, state: NodeState },
+    Copy {
+        run: RunId,
+        node: NodePath,
+        agent: Arc<str>,
+        state: NodeState,
+    },
     /// "9 of 12 done" on a swarm or a many-copy node.
-    Progress { run: RunId, node: NodePath, done: u32, total: u32 },
+    Progress {
+        run: RunId,
+        node: NodePath,
+        done: u32,
+        total: u32,
+    },
     /// Something travelled a wire (`scope/wire`): a token, a result ("findings · 3 docs"),
     /// a message between agents that can talk.
-    Wire { run: RunId, wire: Arc<str>, pulse: Pulse, label: String },
-    Spend { run: RunId, node: Option<NodePath>, node_usd: f64, total_usd: f64 },
+    Wire {
+        run: RunId,
+        wire: Arc<str>,
+        pulse: Pulse,
+        label: String,
+    },
+    Spend {
+        run: RunId,
+        node: Option<NodePath>,
+        node_usd: f64,
+        total_usd: f64,
+    },
     /// The run's budget: `Warning` at 80 %; `Paused` once spent — every agent
     /// waits before its next request until the user raises the limit
     /// (`Command::SetRunBudget`, or an option of the approval it raises) or stops.
-    Budget { run: RunId, total_usd: f64, limit_usd: f64, state: BudgetState },
+    Budget {
+        run: RunId,
+        total_usd: f64,
+        limit_usd: f64,
+        state: BudgetState,
+    },
     /// A Report to you destination was delivered (or previewed in a test run).
-    Reported { run: RunId, destination: String, ok: bool, preview: bool, detail: String },
+    Reported {
+        run: RunId,
+        destination: String,
+        ok: bool,
+        preview: bool,
+        detail: String,
+    },
     /// `files`: what the run changed in the project, measured from where it
     /// began, across resumes (the built-in flow's, in a repository).
-    RunFinished { run: RunId, outcome: RunOutcome, cost_usd: f64, duration_ms: u64, files: Option<usize> },
+    RunFinished {
+        run: RunId,
+        outcome: RunOutcome,
+        cost_usd: f64,
+        duration_ms: u64,
+        files: Option<usize>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

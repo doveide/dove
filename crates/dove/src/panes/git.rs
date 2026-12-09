@@ -52,11 +52,7 @@ pub struct GitPanel {
 
 impl GitPanel {
     pub fn new(deps: PaneDeps, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let message = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(3, 8)
-                .placeholder("Commit message")
-        });
+        let message = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 8).placeholder("Commit message"));
         let subscriptions = vec![cx.observe(&deps.project, |_, _, cx| cx.notify())];
         Self {
             deps,
@@ -106,39 +102,19 @@ impl GitPanel {
     }
 
     fn stage(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.run(
-            "Stage failed",
-            move |root| dove_git::stage(&root, &[path]).map(|_| None),
-            window,
-            cx,
-        );
+        self.run("Stage failed", move |root| dove_git::stage(&root, &[path]).map(|_| None), window, cx);
     }
 
     fn unstage(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.run(
-            "Unstage failed",
-            move |root| dove_git::unstage(&root, &[path]).map(|_| None),
-            window,
-            cx,
-        );
+        self.run("Unstage failed", move |root| dove_git::unstage(&root, &[path]).map(|_| None), window, cx);
     }
 
     fn stage_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.run(
-            "Stage failed",
-            |root| dove_git::stage_all(&root).map(|_| None),
-            window,
-            cx,
-        );
+        self.run("Stage failed", |root| dove_git::stage_all(&root).map(|_| None), window, cx);
     }
 
     fn unstage_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.run(
-            "Unstage failed",
-            |root| dove_git::unstage_all(&root).map(|_| None),
-            window,
-            cx,
-        );
+        self.run("Unstage failed", |root| dove_git::unstage_all(&root).map(|_| None), window, cx);
     }
 
     fn set_amend(&mut self, amend: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -149,9 +125,7 @@ impl GitPanel {
             && let Some(root) = self.git_root(cx)
             && let Ok(Some(previous)) = dove_git::head_message(&root)
         {
-            self.message.update(cx, |message, cx| {
-                message.set_value(previous.trim_end().to_string(), window, cx)
-            });
+            self.message.update(cx, |message, cx| message.set_value(previous.trim_end().to_string(), window, cx));
         }
         cx.notify();
     }
@@ -172,9 +146,7 @@ impl GitPanel {
         };
         self.busy = true;
         cx.notify();
-        let work = cx
-            .background_executor()
-            .spawn(async move { dove_git::commit(&root, &message, amend) });
+        let work = cx.background_executor().spawn(async move { dove_git::commit(&root, &message, amend) });
         self.task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -185,8 +157,7 @@ impl GitPanel {
                         let verb = if this.amend { "Amended" } else { "Committed" };
                         notify(window, cx, NoticeLevel::Success, format!("{verb} {id}"));
                         this.amend = false;
-                        this.message
-                            .update(cx, |message, cx| message.set_value("", window, cx));
+                        this.message.update(cx, |message, cx| message.set_value("", window, cx));
                     }
                     Err(err) => notify(window, cx, NoticeLevel::Error, format!("Commit failed: {err:#}")),
                 }
@@ -233,12 +204,7 @@ impl GitPanel {
             .gap(px(6.))
             .text_size(px(12.))
             .line_height(px(15.))
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.text_secondary)
-                    .child(label),
-            )
+            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text_secondary).child(label))
             .child(div().text_color(t.text_muted).child(count.to_string()))
             .child(div().flex_1())
             .when(hovered && count > 0, |this| {
@@ -266,14 +232,7 @@ impl GitPanel {
             }))
     }
 
-    fn render_file(
-        &self,
-        file: &FileStatus,
-        staged: bool,
-        ix: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    fn render_file(&self, file: &FileStatus, staged: bool, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let t = tokens(cx);
         let kind = if staged { file.staged } else { file.unstaged }.unwrap_or(ChangeKind::Modified);
         let stat: LineStat = if staged { file.staged_stat } else { file.unstaged_stat };
@@ -343,15 +302,7 @@ impl GitPanel {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .child(div().flex_none().text_color(t.text).child(name))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .text_size(t.status_size)
-                            .text_color(t.text_muted)
-                            .child(dir),
-                    ),
+                    .child(div().min_w_0().overflow_hidden().text_ellipsis().text_size(t.status_size).text_color(t.text_muted).child(dir)),
             )
             .child(
                 h_flex()
@@ -365,34 +316,25 @@ impl GitPanel {
             .child(
                 // Stage / unstage shows on hover; the slot keeps the counts
                 // from shifting when it appears.
-                div()
-                    .flex_none()
-                    .size(px(22.))
-                    .when(self.hovered == Some(row), |this| {
-                        this.child(
-                            Button::new(SharedString::from(format!("{id}:toggle")))
-                                .ghost()
-                                .size(px(22.))
-                                .p_0()
-                                .rounded(px(6.))
-                                .bg(t.raised_bg)
-                                .child(
-                                    Icon::new(if staged { IconName::Minus } else { IconName::Plus })
-                                        .size(px(13.))
-                                        .text_color(t.text_secondary),
-                                )
-                                .disabled(self.busy)
-                                .tooltip(if staged { "Unstage" } else { "Stage" })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    if staged {
-                                        this.unstage(path.clone(), window, cx)
-                                    } else {
-                                        this.stage(path.clone(), window, cx)
-                                    }
-                                })),
-                        )
-                    }),
+                div().flex_none().size(px(22.)).when(self.hovered == Some(row), |this| {
+                    this.child(
+                        Button::new(SharedString::from(format!("{id}:toggle")))
+                            .ghost()
+                            .size(px(22.))
+                            .p_0()
+                            .rounded(px(6.))
+                            .bg(t.raised_bg)
+                            .child(
+                                Icon::new(if staged { IconName::Minus } else { IconName::Plus }).size(px(13.)).text_color(t.text_secondary),
+                            )
+                            .disabled(self.busy)
+                            .tooltip(if staged { "Unstage" } else { "Stage" })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                if staged { this.unstage(path.clone(), window, cx) } else { this.stage(path.clone(), window, cx) }
+                            })),
+                    )
+                }),
             )
     }
 }
@@ -426,47 +368,35 @@ impl Panel for GitPanel {
         let t = tokens(cx);
         let project = self.deps.project.read(cx);
         let branch = project.git().map(|git| &git.branch);
-        h_flex()
-            .gap(px(7.))
-            .child(Icon::new(IconName::GitBranch).small().text_color(t.accent))
-            .map(|this| match branch {
-                Some(branch) => this
-                    .child(div().min_w_0().truncate().child(branch.name.clone()))
-                    .when(branch.ahead > 0, |this| {
-                        this.child(div().text_color(t.git_added).child(format!("↑{}", branch.ahead)))
-                    })
-                    .when(branch.behind > 0, |this| {
-                        this.child(div().text_color(t.git_modified).child(format!("↓{}", branch.behind)))
-                    })
-                    .when_some(branch.upstream.clone(), |this, upstream| {
-                        this.child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::NORMAL)
-                                .text_color(t.text_muted)
-                                .child(upstream),
-                        )
-                    }),
-                None => this.child(div().min_w_0().truncate().child("Source control")),
-            })
+        h_flex().gap(px(7.)).child(Icon::new(IconName::GitBranch).small().text_color(t.accent)).map(|this| match branch {
+            Some(branch) => this
+                .child(div().min_w_0().truncate().child(branch.name.clone()))
+                .when(branch.ahead > 0, |this| this.child(div().text_color(t.git_added).child(format!("↑{}", branch.ahead))))
+                .when(branch.behind > 0, |this| this.child(div().text_color(t.git_modified).child(format!("↓{}", branch.behind))))
+                .when_some(branch.upstream.clone(), |this, upstream| {
+                    this.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(t.text_muted)
+                            .child(upstream),
+                    )
+                }),
+            None => this.child(div().min_w_0().truncate().child("Source control")),
+        })
     }
 
     /// How many files changed (the status bar's change count).
     fn title_suffix(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let t = tokens(cx);
         let changes = self.deps.project.read(cx).git()?.files.len();
-        Some(
-            div()
-                .text_size(t.status_size)
-                .text_color(t.text_muted)
-                .child(match changes {
-                    0 => SharedString::new_static("no changes"),
-                    1 => SharedString::new_static("1 change"),
-                    n => format!("{n} changes").into(),
-                }),
-        )
+        Some(div().text_size(t.status_size).text_color(t.text_muted).child(match changes {
+            0 => SharedString::new_static("no changes"),
+            1 => SharedString::new_static("1 change"),
+            n => format!("{n} changes").into(),
+        }))
     }
 
     fn zoom_control(&self, _: &App) -> Option<PanelControl> {
@@ -547,12 +477,7 @@ impl Render for GitPanel {
                         |this, window, cx| this.unstage_all(window, cx),
                         cx,
                     ))
-                    .children(
-                        git.staged()
-                            .enumerate()
-                            .map(|(ix, file)| self.render_file(file, true, ix, window, cx))
-                            .collect::<Vec<_>>(),
-                    )
+                    .children(git.staged().enumerate().map(|(ix, file)| self.render_file(file, true, ix, window, cx)).collect::<Vec<_>>())
                     .child(self.render_section_header(
                         "Changes",
                         unstaged_count,
@@ -562,20 +487,10 @@ impl Render for GitPanel {
                         cx,
                     ))
                     .children(
-                        git.unstaged()
-                            .enumerate()
-                            .map(|(ix, file)| self.render_file(file, false, ix, window, cx))
-                            .collect::<Vec<_>>(),
+                        git.unstaged().enumerate().map(|(ix, file)| self.render_file(file, false, ix, window, cx)).collect::<Vec<_>>(),
                     )
                     .when(staged_count == 0 && unstaged_count == 0, |this| {
-                        this.child(
-                            div()
-                                .px(px(4.))
-                                .py(px(8.))
-                                .text_size(t.row_size)
-                                .text_color(t.text_muted)
-                                .child("Working tree clean"),
-                        )
+                        this.child(div().px(px(4.)).py(px(8.)).text_size(t.row_size).text_color(t.text_muted).child("Working tree clean"))
                     }),
             )
             .child(
@@ -594,12 +509,7 @@ impl Render for GitPanel {
                         .child(
                             // The editor's own 4px inset lines the text up with
                             // the card's 12px padding.
-                            div().mx(px(-4.)).child(
-                                Textarea::new(&self.message)
-                                    .appearance(false)
-                                    .xsmall()
-                                    .text_size(t.ui_size),
-                            ),
+                            div().mx(px(-4.)).child(Textarea::new(&self.message).appearance(false).xsmall().text_size(t.ui_size)),
                         )
                         .child(
                             h_flex()
@@ -610,18 +520,8 @@ impl Render for GitPanel {
                                         .checked(self.amend)
                                         .disabled(busy)
                                         .text_size(px(12.))
-                                        .child(
-                                            div()
-                                                .text_color(if busy {
-                                                    t.text_muted
-                                                } else {
-                                                    t.text_secondary
-                                                })
-                                                .child("Amend"),
-                                        )
-                                        .on_click(cx.listener(|this, checked: &bool, window, cx| {
-                                            this.set_amend(*checked, window, cx)
-                                        })),
+                                        .child(div().text_color(if busy { t.text_muted } else { t.text_secondary }).child("Amend"))
+                                        .on_click(cx.listener(|this, checked: &bool, window, cx| this.set_amend(*checked, window, cx))),
                                 )
                                 .child(div().flex_1())
                                 .child(

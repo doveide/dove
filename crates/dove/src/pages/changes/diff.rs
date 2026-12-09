@@ -271,13 +271,12 @@ impl ChangesPage {
                             .child(skeleton("changes-diff-skeleton-name", px(120.).into(), 10., &t, cx)),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(9.))
-                            .pt(px(16.))
-                            .pl(px(56.))
-                            .children(LINES.iter().enumerate().map(|(ix, width)| skeleton_veiled(("changes-diff-skeleton", ix), px(*width).into(), 9., 0x0d, &t, cx))),
+                        div().flex().flex_col().gap(px(9.)).pt(px(16.)).pl(px(56.)).children(
+                            LINES
+                                .iter()
+                                .enumerate()
+                                .map(|(ix, width)| skeleton_veiled(("changes-diff-skeleton", ix), px(*width).into(), 9., 0x0d, &t, cx)),
+                        ),
                     )
                     .into_any_element();
             }
@@ -300,7 +299,11 @@ impl ChangesPage {
         let (path, display) = match &pick {
             Pick::Mine(path) => (self.root.as_ref().map(|root| root.join(path)).unwrap_or_default(), path.clone()),
             Pick::Agent { path, .. } => {
-                let display = self.root.as_deref().and_then(|root| path.strip_prefix(root).ok()).map_or_else(|| path.to_string_lossy().into_owned(), |path| path.to_string_lossy().replace('\\', "/"));
+                let display = self
+                    .root
+                    .as_deref()
+                    .and_then(|root| path.strip_prefix(root).ok())
+                    .map_or_else(|| path.to_string_lossy().into_owned(), |path| path.to_string_lossy().replace('\\', "/"));
                 (path.clone(), display)
             }
         };
@@ -308,7 +311,10 @@ impl ChangesPage {
         column = column.child(self.render_diff_header(&path, &display, false, None, &t, cx));
         if let Pick::Agent { session, .. } = &pick
             && let Some(group) = Self::group_of(groups, *session)
-            && let Some(file) = group.files.iter().find(|file| file.new_path.as_deref() == Some(path.as_path()) || file.old_path.as_deref() == Some(path.as_path()))
+            && let Some(file) = group
+                .files
+                .iter()
+                .find(|file| file.new_path.as_deref() == Some(path.as_path()) || file.old_path.as_deref() == Some(path.as_path()))
         {
             column = column.child(self.render_attribution(group, file, false, &t, cx));
         } else if self.diff.kept_banner && matches!(pick, Pick::Mine(_)) {
@@ -320,7 +326,15 @@ impl ChangesPage {
 
     /// The file's header: icon, name, folder, counts, then Unified/Split (or
     /// Viewed and Next file while reviewing) and Open file.
-    pub(super) fn render_diff_header(&mut self, path: &Path, display: &str, reviewing: bool, viewed: Option<bool>, t: &Tokens, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_diff_header(
+        &mut self,
+        path: &Path,
+        display: &str,
+        reviewing: bool,
+        viewed: Option<bool>,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let (name, _) = model::name_and_folder(display);
         let mut folder = model::folder_of(display).to_string();
         let added_file = self.diff.sections.first().is_some_and(|section| section.diff.old.is_empty() && !section.diff.new.is_empty());
@@ -329,7 +343,8 @@ impl ChangesPage {
         }
         let (added, removed) = self.diff.sections.iter().fold((0, 0), |(a, r), section| (a + section.diff.added, r + section.diff.removed));
         let open = path.to_path_buf();
-        let line = self.diff.sections.first().and_then(|section| section.diff.hunks.first()).map_or(0, |hunk| hunk.part.new.start as u32 + 1);
+        let line =
+            self.diff.sections.first().and_then(|section| section.diff.hunks.first()).map_or(0, |hunk| hunk.part.new.start as u32 + 1);
         div()
             .flex()
             .flex_none()
@@ -345,7 +360,17 @@ impl ChangesPage {
             .child(div().flex_none().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(name))
             .child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.text_muted).child(folder))
             .when(self.diff.status == Status::Ready, |this| {
-                this.child(div().flex().flex_none().gap(px(8.)).text_size(px(12.)).child(div().text_color(t.green).child(format!("+{}", super::files::thousands(added)))).when(removed > 0 || !added_file, |this| this.child(div().text_color(t.red).child(format!("\u{2212}{}", super::files::thousands(removed))))))
+                this.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .gap(px(8.))
+                        .text_size(px(12.))
+                        .child(div().text_color(t.green).child(format!("+{}", super::files::thousands(added))))
+                        .when(removed > 0 || !added_file, |this| {
+                            this.child(div().text_color(t.red).child(format!("\u{2212}{}", super::files::thousands(removed))))
+                        }),
+                )
             })
             .child(div().flex_1())
             .map(|this| match viewed {
@@ -363,7 +388,10 @@ impl ChangesPage {
                             .child(super::files::checkbox(if viewed { model::Staged::All } else { model::Staged::No }, t))
                             .child(div().text_size(px(12.)).text_color(t.text_secondary).child("Viewed")),
                     )
-                    .child(link("changes-next-file", "Next file", t.blue, t, cx.listener(|this, _, _, cx| this.next_review_file(cx))).text_size(px(12.))),
+                    .child(
+                        link("changes-next-file", "Next file", t.blue, t, cx.listener(|this, _, _, cx| this.next_review_file(cx)))
+                            .text_size(px(12.)),
+                    ),
                 None => this.child(self.render_layout_switch(t, cx)).child(
                     div()
                         .id("changes-open-file")
@@ -422,11 +450,24 @@ impl ChangesPage {
     }
 
     /// Who changed the file, with Undo and Keep for it.
-    pub(super) fn render_attribution(&mut self, group: &Group, file: &ChangeFile, reviewing: bool, t: &Tokens, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_attribution(
+        &mut self,
+        group: &Group,
+        file: &ChangeFile,
+        reviewing: bool,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let role = super::file_role(&group.task.session, file, cx);
         let wrote = reviewing && file.old_path.is_none();
         let who = super::file_agent(&group.task.session, file, cx);
-        let what = if wrote { format!("{who} wrote this file") } else if reviewing { format!("{who} changed this file") } else { format!("{who} changed this file in {}", group.task.title) };
+        let what = if wrote {
+            format!("{who} wrote this file")
+        } else if reviewing {
+            format!("{who} changed this file")
+        } else {
+            format!("{who} changed this file in {}", group.task.title)
+        };
         let note: SharedString = if reviewing {
             review_step(&group.task.session, file, cx).map_or_else(|| "not kept yet".into(), |step| format!("for {step}").into())
         } else {
@@ -449,10 +490,15 @@ impl ChangesPage {
             .child(div().flex_none().text_size(px(12.5)).text_color(t.text).child(what))
             .child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.text_muted).child(note))
             .child(div().flex_1())
-            .child(crate::kit::Btn::new("changes-undo-file", undo_label).on_click(cx.listener(move |this, _, window, cx| {
-                this.undo_agent(set.clone(), session.clone(), Some(id), window, cx)
-            })))
-            .child(crate::kit::Btn::new("changes-keep-file", keep_label).primary().on_click(cx.listener(move |this, _, _, cx| this.keep_file(&keep_group, &keep_file, cx))))
+            .child(
+                crate::kit::Btn::new("changes-undo-file", undo_label)
+                    .on_click(cx.listener(move |this, _, window, cx| this.undo_agent(set.clone(), session.clone(), Some(id), window, cx))),
+            )
+            .child(
+                crate::kit::Btn::new("changes-keep-file", keep_label)
+                    .primary()
+                    .on_click(cx.listener(move |this, _, _, cx| this.keep_file(&keep_group, &keep_file, cx))),
+            )
     }
 
     /// The hunks, or why there are none.
@@ -466,11 +512,33 @@ impl ChangesPage {
                     .flex_col()
                     .gap(px(8.))
                     .p(px(16.))
-                    .children((0..8usize).map(|ix| crate::kit::skeleton(("changes-diff-skeleton", ix), relative(0.3 + (ix % 4) as f32 * 0.12).into(), 10., &t, cx)))
+                    .children((0..8usize).map(|ix| {
+                        crate::kit::skeleton(("changes-diff-skeleton", ix), relative(0.3 + (ix % 4) as f32 * 0.12).into(), 10., &t, cx)
+                    }))
                     .into_any_element();
             }
-            Status::Failed(error) => return centered(empty_note(IconName::TriangleAlert, with_alpha(t.red, 0x1f), t.red, "Couldn't read this change", error, 320., &t)),
-            Status::Binary => return centered(empty_note(IconName::File, t.veil(0x0f), t.text_secondary, "Not text", "This file isn't text, so there are no lines to compare.", 260., &t)),
+            Status::Failed(error) => {
+                return centered(empty_note(
+                    IconName::TriangleAlert,
+                    with_alpha(t.red, 0x1f),
+                    t.red,
+                    "Couldn't read this change",
+                    error,
+                    320.,
+                    &t,
+                ));
+            }
+            Status::Binary => {
+                return centered(empty_note(
+                    IconName::File,
+                    t.veil(0x0f),
+                    t.text_secondary,
+                    "Not text",
+                    "This file isn't text, so there are no lines to compare.",
+                    260.,
+                    &t,
+                ));
+            }
             Status::Ready => {}
         }
         if self.diff.sections.iter().any(|section| section.diff.too_big()) && !self.diff.show_big {
@@ -480,7 +548,11 @@ impl ChangesPage {
         let split = self.diff.split;
         // The line to reveal: its section, hunk and row.
         let reveal = self.diff.reveal.take().and_then(|line| {
-            self.diff.sections.iter().enumerate().find_map(|(ix, section)| section.diff.row_of_line(line, split).map(|(hunk, row)| (ix, hunk, row)))
+            self.diff
+                .sections
+                .iter()
+                .enumerate()
+                .find_map(|(ix, section)| section.diff.row_of_line(line, split).map(|(hunk, row)| (ix, hunk, row)))
         });
         if let Some((_, hunk, _)) = reveal
             && hunk >= hunks::SHOWN
@@ -498,7 +570,13 @@ impl ChangesPage {
             cx.on_next_frame(window, |_, _, cx| cx.notify());
         }
         let scrolled = -f32::from(self.diff.scroll.offset().y);
-        let mut sight = Sight { top: scrolled - OVERSCAN, bottom: scrolled + f32::from(window.viewport_size().height) + OVERSCAN, y: 0., gap: 0., rows: Vec::new() };
+        let mut sight = Sight {
+            top: scrolled - OVERSCAN,
+            bottom: scrolled + f32::from(window.viewport_size().height) + OVERSCAN,
+            y: 0.,
+            gap: 0.,
+            rows: Vec::new(),
+        };
         if split && sight.sees(COLUMNS) {
             sight.push(COLUMNS, split_columns(self.diff.sections.first().map(|section| section.kind), &t).into_any_element());
         }
@@ -557,10 +635,16 @@ impl ChangesPage {
                     .py(px(10.))
                     .px(px(14.))
                     .child(
-                        link(("changes-more-hunks", ix), if more == 1 { "1 more hunk".to_string() } else { format!("{more} more hunks") }, t.blue, t, cx.listener(|this, _, _, cx| {
-                            this.diff.expanded = true;
-                            cx.notify();
-                        }))
+                        link(
+                            ("changes-more-hunks", ix),
+                            if more == 1 { "1 more hunk".to_string() } else { format!("{more} more hunks") },
+                            t.blue,
+                            t,
+                            cx.listener(|this, _, _, cx| {
+                                this.diff.expanded = true;
+                                cx.notify();
+                            }),
+                        )
                         .text_size(px(12.)),
                     )
                     .into_any_element(),
@@ -574,8 +658,12 @@ impl ChangesPage {
             link(id(label), label, color, t, cx.listener(move |this, _, window, cx| this.act_on_hunk(section, number, act, window, cx)))
         };
         let actions: Vec<Stateful<Div>> = match kind {
-            SectionKind::Agent => vec![action("Undo hunk", t.text_secondary, HunkAct::Undo, cx), action("Keep hunk", t.blue, HunkAct::Keep, cx)],
-            SectionKind::Unstaged => vec![action("Undo hunk", t.text_secondary, HunkAct::Discard, cx), action("Stage hunk", t.blue, HunkAct::Stage, cx)],
+            SectionKind::Agent => {
+                vec![action("Undo hunk", t.text_secondary, HunkAct::Undo, cx), action("Keep hunk", t.blue, HunkAct::Keep, cx)]
+            }
+            SectionKind::Unstaged => {
+                vec![action("Undo hunk", t.text_secondary, HunkAct::Discard, cx), action("Stage hunk", t.blue, HunkAct::Stage, cx)]
+            }
             SectionKind::Staged => vec![action("Unstage hunk", t.blue, HunkAct::Unstage, cx)],
             SectionKind::View => Vec::new(),
         };
@@ -588,14 +676,31 @@ impl ChangesPage {
             .pl(px(14.))
             .pr(px(12.))
             .bg(t.veil(0x08))
-            .child(div().min_w_0().truncate().font_family(t.mono_font.clone()).text_size(px(11.5)).text_color(t.text_muted).child(hunk.header()))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(t.mono_font.clone())
+                    .text_size(px(11.5))
+                    .text_color(t.text_muted)
+                    .child(hunk.header()),
+            )
             .child(div().flex_1())
             .children(actions)
     }
 
     /// One unified row.
     #[allow(clippy::too_many_arguments)] // A row needs its section, file and colours; bundling them would only rename the same values.
-    fn render_row(&self, section: usize, row: usize, file: &Arc<FileDiff>, colors: &Arc<[Highlights; 2]>, kind: SectionKind, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(
+        &self,
+        section: usize,
+        row: usize,
+        file: &Arc<FileDiff>,
+        colors: &Arc<[Highlights; 2]>,
+        kind: SectionKind,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let at = file.diff.row(row);
         let (bg, sign, sign_color) = match at.kind {
             RowKind::Removed => (Some(with_alpha(t.red, 0x17)), "-", t.red),
@@ -685,10 +790,21 @@ impl ChangesPage {
             )
             // The pick lies over the line's own tint, as a selection does.
             .when(picked, |this| {
-                this.child(div().absolute().left_0().top_0().size_full().bg(with_alpha(t.blue, 0x2e))).child(div().absolute().left_0().top_0().w(px(3.)).h_full().bg(t.blue))
+                this.child(div().absolute().left_0().top_0().size_full().bg(with_alpha(t.blue, 0x2e)))
+                    .child(div().absolute().left_0().top_0().w(px(3.)).h_full().bg(t.blue))
             })
             .child(numbers)
-            .child(div().flex().flex_none().w(px(SIGN)).justify_center().font_family(t.mono_font.clone()).text_size(px(12.)).text_color(sign_color).child(sign))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .w(px(SIGN))
+                    .justify_center()
+                    .font_family(t.mono_font.clone())
+                    .text_size(px(12.))
+                    .text_color(sign_color)
+                    .child(sign),
+            )
             .child(code)
             .when(hovered && changed && kind != SectionKind::View && self.diff.picked.is_none(), |this| {
                 // Clear of the line's end, out of the way of the pointer on it.
@@ -715,8 +831,14 @@ impl ChangesPage {
                 .child(label)
         };
         let chips: Vec<Stateful<Div>> = match kind {
-            SectionKind::Agent => vec![chip("changes-undo-line", "Undo line", t.text_secondary, HunkAct::Undo, cx), chip("changes-keep-line", "Keep line", t.blue, HunkAct::Keep, cx)],
-            SectionKind::Unstaged => vec![chip("changes-undo-line", "Undo line", t.text_secondary, HunkAct::Discard, cx), chip("changes-stage-line", "Stage line", t.blue, HunkAct::Stage, cx)],
+            SectionKind::Agent => vec![
+                chip("changes-undo-line", "Undo line", t.text_secondary, HunkAct::Undo, cx),
+                chip("changes-keep-line", "Keep line", t.blue, HunkAct::Keep, cx),
+            ],
+            SectionKind::Unstaged => vec![
+                chip("changes-undo-line", "Undo line", t.text_secondary, HunkAct::Discard, cx),
+                chip("changes-stage-line", "Stage line", t.blue, HunkAct::Stage, cx),
+            ],
             SectionKind::Staged => vec![chip("changes-unstage-line", "Unstage line", t.blue, HunkAct::Unstage, cx)],
             SectionKind::View => Vec::new(),
         };
@@ -779,8 +901,12 @@ impl ChangesPage {
                 .child(label)
         };
         let acts: Vec<Stateful<Div>> = match kind {
-            SectionKind::Agent => vec![button("changes-keep-lines", "Keep", HunkAct::Keep, cx), button("changes-undo-lines", "Undo", HunkAct::Undo, cx)],
-            SectionKind::Unstaged => vec![button("changes-stage-lines", "Stage", HunkAct::Stage, cx), button("changes-undo-lines", "Undo", HunkAct::Discard, cx)],
+            SectionKind::Agent => {
+                vec![button("changes-keep-lines", "Keep", HunkAct::Keep, cx), button("changes-undo-lines", "Undo", HunkAct::Undo, cx)]
+            }
+            SectionKind::Unstaged => {
+                vec![button("changes-stage-lines", "Stage", HunkAct::Stage, cx), button("changes-undo-lines", "Undo", HunkAct::Discard, cx)]
+            }
             SectionKind::Staged => vec![button("changes-unstage-lines", "Unstage", HunkAct::Unstage, cx)],
             SectionKind::View => Vec::new(),
         };
@@ -823,7 +949,11 @@ impl ChangesPage {
                 .border_1()
                 .border_color(t.veil(0x1f))
                 .shadow(vec![t.drop_shadow(8., 22., 0x90)])
-                .child(div().py(px(3.)).px(px(8.)).text_size(px(12.)).text_color(t.text_muted).child(if lines == 1 { "1 line".to_string() } else { format!("{lines} lines") }))
+                .child(div().py(px(3.)).px(px(8.)).text_size(px(12.)).text_color(t.text_muted).child(if lines == 1 {
+                    "1 line".to_string()
+                } else {
+                    format!("{lines} lines")
+                }))
                 .children(acts)
                 .when(kind != SectionKind::View, |this| this.child(div().w(px(1.)).h(px(16.)).bg(t.veil(0x1f))))
                 .child(
@@ -921,7 +1051,11 @@ pub enum HunkAct {
 fn undone_file(root: Option<&Path>, path: &Path) -> Option<super::Undone> {
     let relative = path.strip_prefix(root?).ok()?.to_string_lossy().replace('\\', "/");
     let before = Some(std::fs::read(path).ok()?);
-    Some(super::Undone { path: relative, files: vec![crate::changes::Snapshot { path: path.to_path_buf(), before, after: None }], at: std::time::Instant::now() })
+    Some(super::Undone {
+        path: relative,
+        files: vec![crate::changes::Snapshot { path: path.to_path_buf(), before, after: None }],
+        at: std::time::Instant::now(),
+    })
 }
 
 impl ChangesPage {
@@ -965,7 +1099,19 @@ impl ChangesPage {
                                 file.after = std::fs::read(&file.path).ok();
                             }
                             let (name, _) = model::name_and_folder(&undone.path);
-                            crate::workspace::notify(window, cx, crate::project::NoticeLevel::Info, format!(concat!("Undid lines in {}. ", crate::actions::secondary_name!(), "+Z or History \u{203a} Bring back puts them back."), name));
+                            crate::workspace::notify(
+                                window,
+                                cx,
+                                crate::project::NoticeLevel::Info,
+                                format!(
+                                    concat!(
+                                        "Undid lines in {}. ",
+                                        crate::actions::secondary_name!(),
+                                        "+Z or History \u{203a} Bring back puts them back."
+                                    ),
+                                    name
+                                ),
+                            );
                             this.undone.push(undone);
                             // The Ctrl+Z the notice offers reaches the page,
                             // unless a text box has the keys.
@@ -997,7 +1143,11 @@ impl ChangesPage {
     fn quote(&self, section: usize, rows: Range<usize>) -> Option<(String, String)> {
         let section = self.diff.sections.get(section)?;
         let part = section.diff.part_of_rows(rows.clone())?;
-        let display = self.root.as_deref().and_then(|root| section.path.strip_prefix(root).ok()).map_or_else(|| section.path.to_string_lossy().into_owned(), |path| path.to_string_lossy().replace('\\', "/"));
+        let display = self
+            .root
+            .as_deref()
+            .and_then(|root| section.path.strip_prefix(root).ok())
+            .map_or_else(|| section.path.to_string_lossy().into_owned(), |path| path.to_string_lossy().replace('\\', "/"));
         let mut text = String::new();
         for row in rows {
             let at = section.diff.diff.row(row);
@@ -1010,7 +1160,11 @@ impl ChangesPage {
             text.push_str(section.diff.line(side, line));
             text.push('\n');
         }
-        let lines = if part.new.is_empty() { format!("{display} (removed lines near line {})", part.new.start + 1) } else { format!("{display}:{}-{}", part.new.start + 1, part.new.end) };
+        let lines = if part.new.is_empty() {
+            format!("{display} (removed lines near line {})", part.new.start + 1)
+        } else {
+            format!("{display}:{}-{}", part.new.start + 1, part.new.end)
+        };
         Some((lines, text))
     }
 
@@ -1028,7 +1182,13 @@ impl ChangesPage {
         let Some(set) = self.diff.sections.get(section).map(|section| section.set.clone()) else { return };
         let Some(session) = set.read(cx).agent_session().map(|(session, _)| session.clone()) else { return };
         self.diff.picked = None;
-        session.update(cx, |session, cx| session.prompt(format!("Look at these lines you changed in {place} again; they are not right yet:\n\n```diff\n{text}```"), Vec::new(), cx));
+        session.update(cx, |session, cx| {
+            session.prompt(
+                format!("Look at these lines you changed in {place} again; they are not right yet:\n\n```diff\n{text}```"),
+                Vec::new(),
+                cx,
+            )
+        });
         self.open_chat(session, window, cx);
     }
 }
@@ -1083,7 +1243,18 @@ fn side_row(file: &FileDiff, colors: &[Highlights; 2], row: usize, t: &Tokens) -
             .items_center()
             .h_full()
             .when_some(bg, |this, bg| this.bg(bg))
-            .child(div().flex().flex_none().justify_end().w(px(34.)).pr(px(8.)).font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_faint).children(line.map(|line| (line + 1).to_string())))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .justify_end()
+                    .w(px(34.))
+                    .pr(px(8.))
+                    .font_family(t.mono_font.clone())
+                    .text_size(px(11.))
+                    .text_color(t.text_faint)
+                    .children(line.map(|line| (line + 1).to_string())),
+            )
             .children(line.map(|line| code_text(file, colors, side, line, side == Side::Old && changed, t)))
     };
     div()

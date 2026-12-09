@@ -14,9 +14,7 @@ use russh::keys::ssh_key::public::KeyData;
 use russh::keys::{Algorithm, PrivateKey, PublicKey};
 use russh::server::{Auth, Msg, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId};
-use russh_sftp::protocol::{
-    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode, Version,
-};
+use russh_sftp::protocol::{Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode, Version};
 
 use super::connect::{self, DirectOptions};
 use super::*;
@@ -36,11 +34,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "dove-sftp-test-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
+        let path = std::env::temp_dir().join(format!("dove-sftp-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         Self(path)
@@ -88,11 +82,7 @@ impl TestServer {
         let served = root.0.clone();
         runtime.spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
-                let handler = SshSession {
-                    root: served.clone(),
-                    authorized: authorized.clone(),
-                    channels: HashMap::new(),
-                };
+                let handler = SshSession { root: served.clone(), authorized: authorized.clone(), channels: HashMap::new() };
                 let config = config.clone();
                 tokio::spawn(async move {
                     if let Ok(session) = russh::server::run_stream(config, socket, handler).await {
@@ -192,12 +182,7 @@ impl russh::server::Handler for SshSession {
         Ok(())
     }
 
-    async fn subsystem_request(
-        &mut self,
-        channel: ChannelId,
-        name: &str,
-        session: &mut Session,
-    ) -> Result<(), Self::Error> {
+    async fn subsystem_request(&mut self, channel: ChannelId, name: &str, session: &mut Session) -> Result<(), Self::Error> {
         match self.channels.remove(&channel) {
             Some(stream) if name == "sftp" => {
                 session.channel_success(channel)?;
@@ -319,13 +304,7 @@ impl russh_sftp::server::Handler for SftpFs {
         Ok(ok(id))
     }
 
-    async fn open(
-        &mut self,
-        id: u32,
-        filename: String,
-        flags: OpenFlags,
-        _attrs: FileAttributes,
-    ) -> Result<Handle, Self::Error> {
+    async fn open(&mut self, id: u32, filename: String, flags: OpenFlags, _attrs: FileAttributes) -> Result<Handle, Self::Error> {
         let file = std::fs::OpenOptions::new()
             .read(flags.contains(OpenFlags::READ))
             .write(flags.contains(OpenFlags::WRITE))
@@ -506,10 +485,7 @@ fn sftp_no_usable_key() {
     let server = TestServer::start();
     let pool = server.pool("missing-key");
     let error = pool.home("test-box", TIMEOUT).unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "no SSH key to log in to test-box as tester: none in an agent, and no unencrypted key among missing-key"
-    );
+    assert_eq!(error.to_string(), "no SSH key to log in to test-box as tester: none in an agent, and no unencrypted key among missing-key");
 }
 
 #[test]
@@ -557,10 +533,7 @@ fn sftp_timeout_leaves_the_attempt_running() {
 
 #[test]
 fn sftp_openssh_command_line() {
-    assert_eq!(
-        connect::openssh_args("build-box"),
-        ["-s", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", "build-box", "sftp"]
-    );
+    assert_eq!(connect::openssh_args("build-box"), ["-s", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", "build-box", "sftp"]);
 }
 
 #[test]

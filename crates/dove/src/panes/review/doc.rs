@@ -211,13 +211,19 @@ impl ReviewDoc {
                 let mut review = saved.review;
                 self.bases = saved.bases;
                 // No composer is open after a restart: drafts are kept.
-                let open: Vec<ThreadId> = review.threads().iter().filter(|thread| thread.state == ThreadState::Draft && !thread.kept).map(|thread| thread.id).collect();
+                let open: Vec<ThreadId> = review
+                    .threads()
+                    .iter()
+                    .filter(|thread| thread.state == ThreadState::Draft && !thread.kept)
+                    .map(|thread| thread.id)
+                    .collect();
                 for id in open {
                     let _ = review.keep_draft(id);
                 }
                 // Nothing follows an agent's work across a restart: what it
                 // was working on is sent and waits for it again.
-                let working: Vec<ThreadId> = review.threads().iter().filter(|thread| thread.state == ThreadState::Working).map(|thread| thread.id).collect();
+                let working: Vec<ThreadId> =
+                    review.threads().iter().filter(|thread| thread.state == ThreadState::Working).map(|thread| thread.id).collect();
                 for id in working {
                     let _ = review.stop(id);
                 }
@@ -356,7 +362,8 @@ impl ReviewDoc {
             }) else {
                 return;
             };
-            let written = cx.background_executor().spawn(async move { store.save(&json, &bases).map_err(|err| format!("{store}: {err}")) }).await;
+            let written =
+                cx.background_executor().spawn(async move { store.save(&json, &bases).map_err(|err| format!("{store}: {err}")) }).await;
             if let Err(message) = written {
                 log::warn!("review: could not save: {message}");
             }
@@ -368,7 +375,12 @@ impl ReviewDoc {
     fn snapshot(&self) -> Option<(Store, String, HashMap<String, Arc<str>>)> {
         let store = self.store.clone()?;
         let json = self.review.to_json().ok()?;
-        let bases = self.bases.iter().filter(|(path, _)| self.review.threads().iter().any(|thread| &thread.anchor.path == *path)).map(|(path, text)| (path.clone(), text.clone())).collect();
+        let bases = self
+            .bases
+            .iter()
+            .filter(|(path, _)| self.review.threads().iter().any(|thread| &thread.anchor.path == *path))
+            .map(|(path, text)| (path.clone(), text.clone()))
+            .collect();
         Some((store, json, bases))
     }
 

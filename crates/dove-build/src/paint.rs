@@ -47,13 +47,8 @@ impl Painted {
     }
 }
 
-const SEVERITIES: [(&str, Role); 5] = [
-    ("fatal error", Role::Error),
-    ("error", Role::Error),
-    ("warning", Role::Warning),
-    ("note", Role::Note),
-    ("help", Role::Note),
-];
+const SEVERITIES: [(&str, Role); 5] =
+    [("fatal error", Role::Error), ("error", Role::Error), ("warning", Role::Warning), ("note", Role::Note), ("help", Role::Note)];
 
 const CARGO_VERBS: [&str; 12] = [
     "Compiling",
@@ -111,11 +106,8 @@ pub fn paint(line: &str) -> Painted {
     }
     // cargo's status lines: `   Compiling dove v0.1.0`.
     if indent > 0
-        && let Some(verb) = CARGO_VERBS.iter().find(|verb| {
-            trimmed
-                .strip_prefix(**verb)
-                .is_some_and(|rest| rest.starts_with(' ') || rest.is_empty())
-        })
+        && let Some(verb) =
+            CARGO_VERBS.iter().find(|verb| trimmed.strip_prefix(**verb).is_some_and(|rest| rest.starts_with(' ') || rest.is_empty()))
     {
         painted.push(indent..indent + verb.len(), Role::Success, true);
         return painted;
@@ -179,19 +171,12 @@ mod tests {
     use super::*;
 
     fn roles(line: &str) -> Vec<(&str, Role)> {
-        paint(line)
-            .spans
-            .into_iter()
-            .map(|paint| (&line[paint.range], paint.role))
-            .collect()
+        paint(line).spans.into_iter().map(|paint| (&line[paint.range], paint.role)).collect()
     }
 
     #[test]
     fn ninja_lines() {
-        assert_eq!(
-            roles("[139/388] Building CXX object src/render/CMakeFiles/render.dir/device.cpp.o"),
-            vec![("[139/388] ", Role::Muted)]
-        );
+        assert_eq!(roles("[139/388] Building CXX object src/render/CMakeFiles/render.dir/device.cpp.o"), vec![("[139/388] ", Role::Muted)]);
         let failed = paint("FAILED: src/render/CMakeFiles/render.dir/queue.cpp.o");
         assert!(failed.failure);
         assert_eq!(failed.spans.iter().map(|paint| paint.bold).collect::<Vec<_>>(), vec![true, false]);
@@ -210,22 +195,13 @@ mod tests {
                 (" no matching member function for call to 'flush'", Role::Strong),
             ]
         );
-        assert_eq!(
-            roles("a.cpp:3:1: warning: unused [-Wunused]")[1],
-            ("warning:", Role::Warning)
-        );
+        assert_eq!(roles("a.cpp:3:1: warning: unused [-Wunused]")[1], ("warning:", Role::Warning));
     }
 
     #[test]
     fn msvc_and_cargo_diagnostics() {
-        assert_eq!(
-            roles(r"C:\k\queue.cpp(13,9): error C2039: 'flush': is not a member")[1],
-            ("error C2039:", Role::Error)
-        );
-        assert_eq!(
-            roles("error[E0425]: cannot find value `x` in this scope")[0],
-            ("error[E0425]:", Role::Error)
-        );
+        assert_eq!(roles(r"C:\k\queue.cpp(13,9): error C2039: 'flush': is not a member")[1], ("error C2039:", Role::Error));
+        assert_eq!(roles("error[E0425]: cannot find value `x` in this scope")[0], ("error[E0425]:", Role::Error));
         assert_eq!(roles("error: could not compile `dove`")[0], ("error:", Role::Error));
         // Prose that mentions an error is left alone.
         assert!(roles("1 warning and 1 error generated.").is_empty());

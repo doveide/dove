@@ -32,10 +32,8 @@ impl FileData {
     /// Diff `old` with `new`. With `hide_whitespace`, lines that differ only
     /// in whitespace count as unchanged.
     pub fn new(revision: u64, old: Arc<str>, new: Arc<str>, hide_whitespace: bool) -> Self {
-        let options = DiffOptions {
-            whitespace: if hide_whitespace { Whitespace::IgnoreAll } else { Whitespace::Exact },
-            ..DiffOptions::default()
-        };
+        let options =
+            DiffOptions { whitespace: if hide_whitespace { Whitespace::IgnoreAll } else { Whitespace::Exact }, ..DiffOptions::default() };
         let diff = Diff::new(&old, &new, &options);
         let old_widths = line_widths(&old, diff.old_lines());
         let new_widths = line_widths(&new, diff.new_lines());

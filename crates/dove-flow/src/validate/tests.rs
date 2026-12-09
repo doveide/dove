@@ -1,11 +1,11 @@
-use crate::model::Condition;
-use serde_json::Map;
 use super::*;
+use crate::model::Condition;
 use crate::{
     model::{AgentLimits, FlowId, FlowLimits, McpGrants, PortId, PortRef, ReportNode, ReportWhen, TalkMode, ToolGrants},
     parse,
     templates::{TEMPLATES, template},
 };
+use serde_json::Map;
 
 const DEFAULT: &str = include_str!("../../tests/fixtures/default.dove-flow");
 const REVERSE: &str = include_str!("../../tests/fixtures/reverse-engineering.dove-flow");
@@ -27,11 +27,11 @@ fn with(kind: NodeKind, change: impl FnOnce(&mut AgentNode)) -> NodeKind {
         NodeKind::Agent(mut agent) => {
             change(&mut agent);
             NodeKind::Agent(agent)
-        },
+        }
         NodeKind::TeamLead(mut agent) => {
             change(&mut agent);
             NodeKind::TeamLead(agent)
-        },
+        }
         other => other,
     }
 }
@@ -58,7 +58,16 @@ fn graph(nodes: Vec<Node>, wires: &[(&str, &str)], swarms: &BTreeMap<SwarmId, Sw
             (Some(out), Some(into)) => ports::infer(&out, &into).unwrap_or(WireKind::RunsNext),
             _ => WireKind::RunsNext,
         };
-        graph.wires.push(Wire { after_limit: Default::default(), ask: None, via: Vec::new(), id: WireId::new(format!("w{}", i + 1)), kind, from, to, retry: None });
+        graph.wires.push(Wire {
+            after_limit: Default::default(),
+            ask: None,
+            via: Vec::new(),
+            id: WireId::new(format!("w{}", i + 1)),
+            kind,
+            from,
+            to,
+            retry: None,
+        });
     }
     graph
 }
@@ -166,10 +175,10 @@ fn f03_one_on_prompt_per_graph() {
 
 #[test]
 fn f04_every_node_runs() {
-    let flow = grow(vec![n("docs", agent("Docs reader")), n("tests", NodeKind::RunTests { title: "Tests".into(), filter: None })], &[(
-        "docs.then",
-        "tests.check",
-    )]);
+    let flow = grow(
+        vec![n("docs", agent("Docs reader")), n("tests", NodeKind::RunTests { title: "Tests".into(), filter: None })],
+        &[("docs.then", "tests.check")],
+    );
     let problems: Vec<Problem> = validate(&flow).into_iter().filter(|problem| problem.code == "F04").collect();
     assert_eq!(problems.len(), 2, "{problems:#?}");
     assert_problem(&problems[0], Severity::Error, &[node_at("docs")], "‘Docs reader’ never runs: nothing starts it or hands it work.");
@@ -208,15 +217,17 @@ fn f05_wires_fit_their_ports() {
 
     // A data input that takes one wire.
     let branch = NodeKind::Branch { condition: Condition::Passed };
-    let flow = grow(vec![n("a", agent("Coder")), n("b", branch)], &[
-        ("lead.hands", "a.task"),
-        ("lead.result", "b.value"),
-        ("a.result", "b.value"),
-        ("r.report", "b.check"),
-    ]);
-    let problem =
-        validate(&flow).into_iter().find(|problem| problem.code == "F05" && problem.message.contains("one wire")).unwrap();
-    assert_problem(&problem, Severity::Error, &[node_at("b"), wire_at("w5"), wire_at("w6")], "‘value’ of ‘Branch’ takes one wire; remove the others.");
+    let flow = grow(
+        vec![n("a", agent("Coder")), n("b", branch)],
+        &[("lead.hands", "a.task"), ("lead.result", "b.value"), ("a.result", "b.value"), ("r.report", "b.check")],
+    );
+    let problem = validate(&flow).into_iter().find(|problem| problem.code == "F05" && problem.message.contains("one wire")).unwrap();
+    assert_problem(
+        &problem,
+        Severity::Error,
+        &[node_at("b"), wire_at("w5"), wire_at("w6")],
+        "‘value’ of ‘Branch’ takes one wire; remove the others.",
+    );
 
     // Its own results.
     let flow = grow(vec![], &[("lead.result", "lead.inputs")]);
@@ -284,7 +295,10 @@ fn f06_runs_next_circles_go_through_loop_until_or_a_retry() {
         to: end("lead.start"),
         retry: None,
     });
-    assert_eq!(one(&own, "F06").message.split(':').nth(1).unwrap(), " Lead → Lead. Route it through Loop until, or make the wire back a retry.");
+    assert_eq!(
+        one(&own, "F06").message.split(':').nth(1).unwrap(),
+        " Lead → Lead. Route it through Loop until, or make the wire back a retry."
+    );
 
     // Work the flow hands on counts too: Parallel's lane back into an agent that starts it.
     let lanes = make(
@@ -304,7 +318,10 @@ fn f06_runs_next_circles_go_through_loop_until_or_a_retry() {
             ("b.then", "r.report"),
         ],
     );
-    assert_eq!(one(&lanes, "F06").message.split(':').nth(1).unwrap(), " Parallel → A → Parallel. Route it through Loop until, or make the wire back a retry.");
+    assert_eq!(
+        one(&lanes, "F06").message.split(':').nth(1).unwrap(),
+        " Parallel → A → Parallel. Route it through Loop until, or make the wire back a retry."
+    );
 }
 
 #[test]
@@ -336,7 +353,14 @@ fn f07_counts_in_range_and_retries_only_back_into_an_agent() {
                 n("b", agent("Builder")),
                 n("r", report()),
             ],
-            &[("p.then", "l.start"), ("l.body", "b.start"), ("p.task", "b.task"), ("b.then", "l.again"), ("l.done", "r.report"), ("l.gaveUp", "r.report")],
+            &[
+                ("p.then", "l.start"),
+                ("l.body", "b.start"),
+                ("p.task", "b.task"),
+                ("b.then", "l.again"),
+                ("l.done", "r.report"),
+                ("l.gaveUp", "r.report"),
+            ],
         )
     };
     assert_problem(&one(&looped(0), "F07"), Severity::Error, &[node_at("l")], "Loop until needs ‘at most’ (1–20 rounds).");
@@ -376,20 +400,29 @@ fn f08_an_agent_gets_work() {
             ("s.then", "r.report"),
         ],
     );
-    assert_problem(&one(&flow, "F08"), Severity::Error, &[node_at("s")], "‘Synthesizer’ gets no work: wire its task from a trigger or another agent.");
+    assert_problem(
+        &one(&flow, "F08"),
+        Severity::Error,
+        &[node_at("s")],
+        "‘Synthesizer’ gets no work: wire its task from a trigger or another agent.",
+    );
     let mut fixed = flow.clone();
     let swarms = BTreeMap::new();
-    fixed.graph = graph(fixed.graph.nodes.clone(), &[
-        ("p.then", "par.start"),
-        ("p.task", "par.task"),
-        ("par.a", "a.task"),
-        ("par.b", "b.task"),
-        ("a.result", "w.a"),
-        ("b.result", "w.b"),
-        ("w.then", "s.start"),
-        ("w.all", "s.inputs"),
-        ("s.then", "r.report"),
-    ], &swarms);
+    fixed.graph = graph(
+        fixed.graph.nodes.clone(),
+        &[
+            ("p.then", "par.start"),
+            ("p.task", "par.task"),
+            ("par.a", "a.task"),
+            ("par.b", "b.task"),
+            ("a.result", "w.a"),
+            ("b.result", "w.b"),
+            ("w.then", "s.start"),
+            ("w.all", "s.inputs"),
+            ("s.then", "r.report"),
+        ],
+        &swarms,
+    );
     assert_eq!(validate(&fixed), []);
 }
 
@@ -397,15 +430,14 @@ fn f08_an_agent_gets_work() {
 fn f09_delegated_or_run_by_the_flow() {
     let flow = make(
         vec![n("p", NodeKind::OnPrompt), n("o", lead("Orchestrator")), n("ida", agent("IDA Agent")), n("r", report())],
-        &[
-            ("p.then", "o.start"),
-            ("p.task", "o.task"),
-            ("o.hands", "ida.task"),
-            ("o.then", "ida.start"),
-            ("ida.then", "r.report"),
-        ],
+        &[("p.then", "o.start"), ("p.task", "o.task"), ("o.hands", "ida.task"), ("o.then", "ida.start"), ("ida.then", "r.report")],
     );
-    assert_problem(&one(&flow, "F09"), Severity::Error, &[node_at("ida")], "‘IDA Agent’ gets work from Orchestrator and from the flow. Pick one.");
+    assert_problem(
+        &one(&flow, "F09"),
+        Severity::Error,
+        &[node_at("ida")],
+        "‘IDA Agent’ gets work from Orchestrator and from the flow. Pick one.",
+    );
     // A retry back into a delegated agent doesn't count, nor does handing work to itself.
     let reverse = crate::parse(REVERSE).unwrap();
     none(&reverse, "F09");
@@ -416,12 +448,16 @@ fn f09_delegated_or_run_by_the_flow() {
 fn f10_a_delegation_target_has_a_purpose() {
     let summarizer = with(agent("Summarizer"), |agent| agent.purpose = "  ".into());
     let flow = grow(vec![n("ida", agent("IDA Agent")), n("s", summarizer)], &[("lead.hands", "ida.task"), ("ida.hands", "s.task")]);
-    assert_problem(&one(&flow, "F10"), Severity::Error, &[node_at("s")], "‘Summarizer’ has no purpose. IDA Agent reads it to decide when to hand it work.");
-    let both = grow(vec![n("ida", agent("IDA Agent")), n("s", with(agent("Summarizer"), |agent| agent.purpose.clear()))], &[
-        ("lead.hands", "ida.task"),
-        ("ida.hands", "s.task"),
-        ("lead.hands", "s.task"),
-    ]);
+    assert_problem(
+        &one(&flow, "F10"),
+        Severity::Error,
+        &[node_at("s")],
+        "‘Summarizer’ has no purpose. IDA Agent reads it to decide when to hand it work.",
+    );
+    let both = grow(
+        vec![n("ida", agent("IDA Agent")), n("s", with(agent("Summarizer"), |agent| agent.purpose.clear()))],
+        &[("lead.hands", "ida.task"), ("ida.hands", "s.task"), ("lead.hands", "s.task")],
+    );
     assert_eq!(one(&both, "F10").message, "‘Summarizer’ has no purpose. IDA Agent and Lead read it to decide when to hand it work.");
     // The flow's own agents need none.
     let mut quiet = base();
@@ -432,7 +468,12 @@ fn f10_a_delegation_target_has_a_purpose() {
 #[test]
 fn f11_names_are_unique_and_not_reserved() {
     let flow = grow(vec![n("a", agent("Worker")), n("b", agent(" worker "))], &[("lead.hands", "a.task"), ("lead.hands", "b.task")]);
-    assert_problem(&one(&flow, "F11"), Severity::Error, &[node_at("a"), node_at("b")], "Two agents are called ‘Worker’. Agents address each other by name.");
+    assert_problem(
+        &one(&flow, "F11"),
+        Severity::Error,
+        &[node_at("a"), node_at("b")],
+        "Two agents are called ‘Worker’. Agents address each other by name.",
+    );
     let three = grow(vec![n("a", agent("Lead")), n("b", agent("LEAD"))], &[("lead.hands", "a.task"), ("lead.hands", "b.task")]);
     assert_eq!(one(&three, "F11").message, "Three agents are called ‘Lead’. Agents address each other by name.");
 
@@ -492,7 +533,8 @@ fn f12_delegation_fits_the_depth() {
     let own = grow(vec![n("w", agent("Worker"))], &[("lead.hands", "w.task"), ("w.hands", "w.task")]);
     none(&own, "F12");
     // A circle between two agents counts once.
-    let circle = grow(vec![n("a", agent("A")), n("b", agent("B"))], &[("lead.hands", "a.task"), ("a.hands", "b.task"), ("b.hands", "a.task")]);
+    let circle =
+        grow(vec![n("a", agent("A")), n("b", agent("B"))], &[("lead.hands", "a.task"), ("a.hands", "b.task"), ("b.hands", "a.task")]);
     none(&circle, "F12");
 
     // Swarms nest: the flow runs the swarm (its lead at 1), whose researcher
@@ -521,14 +563,18 @@ fn f12_delegation_fits_the_depth() {
         &[],
     );
     nested.swarms = swarms;
-    nested.graph = graph(nested.graph.nodes.clone(), &[
-        ("p.then", "par.start"),
-        ("p.task", "par.task"),
-        ("par.a", "sw.task"),
-        ("par.b", "b.task"),
-        ("sw.then", "r.report"),
-        ("b.then", "r.report"),
-    ], &nested.swarms);
+    nested.graph = graph(
+        nested.graph.nodes.clone(),
+        &[
+            ("p.then", "par.start"),
+            ("p.task", "par.task"),
+            ("par.a", "sw.task"),
+            ("par.b", "b.task"),
+            ("sw.then", "r.report"),
+            ("b.then", "r.report"),
+        ],
+        &nested.swarms,
+    );
     let problem = one(&nested, "F12");
     assert_eq!(
         problem.message,
@@ -544,7 +590,12 @@ fn f13_copies_fit_max_agents() {
     let summarizer = with(agent("Summarizer"), |agent| agent.limits.copies = 12);
     let mut flow = grow(vec![n("s", summarizer)], &[("lead.hands", "s.task")]);
     flow.limits.max_agents = 8;
-    assert_problem(&one(&flow, "F13"), Severity::Error, &[node_at("s")], "Summarizer can run 12 copies but the flow allows 8 agents at once.");
+    assert_problem(
+        &one(&flow, "F13"),
+        Severity::Error,
+        &[node_at("s")],
+        "Summarizer can run 12 copies but the flow allows 8 agents at once.",
+    );
     flow.limits.max_agents = 12;
     none(&flow, "F13");
     let mut zero = base();
@@ -556,7 +607,12 @@ fn f13_copies_fit_max_agents() {
     assert_eq!(one(&many, "F13").message, "‘Lead’ can run at most 64 copies at once.");
     let mut none_at_once = base();
     none_at_once.limits.max_agents = 0;
-    assert_problem(&one(&none_at_once, "F13"), Severity::Error, &[Target::Flow], "The flow allows no agents at once; set max agents to 1 or more.");
+    assert_problem(
+        &one(&none_at_once, "F13"),
+        Severity::Error,
+        &[Target::Flow],
+        "The flow allows no agents at once; set max agents to 1 or more.",
+    );
 }
 
 #[test]
@@ -580,7 +636,8 @@ fn f14_on_prompt_reaches_one_agent_first() {
     // One then pin into both, and a Judge that waits for both (139811 "At the
     // same time"): the Judge's answer is the one.
     let both = |judged: bool| {
-        let mut wires = vec![("p.then", "a.start"), ("p.then", "b.start"), ("p.task", "a.task"), ("p.task", "b.task"), ("a.then", "j.start")];
+        let mut wires =
+            vec![("p.then", "a.start"), ("p.then", "b.start"), ("p.task", "a.task"), ("p.task", "b.task"), ("a.then", "j.start")];
         if judged {
             wires.push(("b.then", "j.start"));
         }
@@ -605,11 +662,10 @@ fn f15_a_swarm_has_one_input_and_an_output() {
         vec![n("p", NodeKind::OnPrompt), n("sw", NodeKind::Swarm { swarm: SwarmId::new("s") }), n("r", report())],
         &[("p.task", "sw.task"), ("sw.then", "r.report")],
     );
-    flow.swarms.insert(SwarmId::new("s"), Swarm {
-        name: "Research swarm".into(),
-        graph: graph(vec![n("x", agent("Researcher"))], &[], &BTreeMap::new()),
-        ..Swarm::default()
-    });
+    flow.swarms.insert(
+        SwarmId::new("s"),
+        Swarm { name: "Research swarm".into(), graph: graph(vec![n("x", agent("Researcher"))], &[], &BTreeMap::new()), ..Swarm::default() },
+    );
     let problems: Vec<Problem> = validate(&flow).into_iter().filter(|problem| problem.code == "F15").collect();
     let messages: Vec<&str> = problems.iter().map(|problem| problem.message.as_str()).collect();
     assert_eq!(messages, ["‘Research swarm’ has no Swarm input.", "‘Research swarm’ has no Swarm output."]);
@@ -633,7 +689,16 @@ fn f16_triggers_are_set_up() {
     let trigger = |kind: NodeKind| {
         let mut flow = base();
         flow.graph.nodes.push(n("t", kind));
-        flow.graph.wires.push(Wire { after_limit: Default::default(), ask: None, via: Vec::new(), id: WireId::new("w9"), kind: WireKind::RunsNext, from: end("t.then"), to: end("r.report"), retry: None });
+        flow.graph.wires.push(Wire {
+            after_limit: Default::default(),
+            ask: None,
+            via: Vec::new(),
+            id: WireId::new("w9"),
+            kind: WireKind::RunsNext,
+            from: end("t.then"),
+            to: end("r.report"),
+            retry: None,
+        });
         flow
     };
     let save = trigger(NodeKind::OnFileSave { pattern: " ".into(), debounce_ms: 500 });
@@ -692,8 +757,14 @@ fn f17_mcp_calls_have_their_arguments() {
 #[test]
 fn f18_wait_for_all_joins_two_paths() {
     let flow = grow(vec![n("w", NodeKind::WaitForAll { inputs: 2 })], &[("lead.result", "w.a"), ("w.then", "r.report")]);
-    assert_problem(&one(&flow, "F18"), Severity::Error, &[node_at("w")], "Wait for all is waiting on one path; connect another, or remove it.");
-    let flow = grow(vec![n("w", NodeKind::WaitForAll { inputs: 2 })], &[("lead.result", "w.a"), ("lead.result", "w.b"), ("w.then", "r.report")]);
+    assert_problem(
+        &one(&flow, "F18"),
+        Severity::Error,
+        &[node_at("w")],
+        "Wait for all is waiting on one path; connect another, or remove it.",
+    );
+    let flow =
+        grow(vec![n("w", NodeKind::WaitForAll { inputs: 2 })], &[("lead.result", "w.a"), ("lead.result", "w.b"), ("w.then", "r.report")]);
     none(&flow, "F18");
 }
 
@@ -716,7 +787,12 @@ fn w02_a_conductor_flow_reports() {
         vec![n("p", NodeKind::OnPrompt), n("par", NodeKind::Parallel { lanes: 2 }), n("a", agent("A")), n("b", agent("B"))],
         &[("p.then", "par.start"), ("p.task", "par.task"), ("par.a", "a.task"), ("par.b", "b.task")],
     );
-    assert_problem(&one(&flow, "W02"), Severity::Warning, &[Target::Flow], "Nothing reports back; you'll only see this run in the live view.");
+    assert_problem(
+        &one(&flow, "W02"),
+        Severity::Warning,
+        &[Target::Flow],
+        "Nothing reports back; you'll only see this run in the live view.",
+    );
     // An entry agent answers in the chat.
     let mut entry = base();
     entry.graph.nodes.remove(2);
@@ -741,7 +817,12 @@ fn w04_one_debugger_one_copy() {
         agent.limits.copies = 3;
     });
     let flow = grow(vec![n("c", cpp)], &[("lead.hands", "c.task")]);
-    assert_problem(&one(&flow, "W04"), Severity::Warning, &[node_at("c")], "C++ Agent can run 3 copies that would share one debugger. Set copies at once to 1.");
+    assert_problem(
+        &one(&flow, "W04"),
+        Severity::Warning,
+        &[node_at("c")],
+        "C++ Agent can run 3 copies that would share one debugger. Set copies at once to 1.",
+    );
 }
 
 #[test]
@@ -751,7 +832,12 @@ fn w06_many_editing_copies_get_their_own_repo() {
         agent.limits.copies = 6;
     });
     let flow = grow(vec![n("c", coder)], &[("lead.hands", "c.task")]);
-    assert_problem(&one(&flow, "W06"), Severity::Warning, &[node_at("c")], "6 copies of Coder edit the same tree. Turn on their own copy of the repo.");
+    assert_problem(
+        &one(&flow, "W06"),
+        Severity::Warning,
+        &[node_at("c")],
+        "6 copies of Coder edit the same tree. Turn on their own copy of the repo.",
+    );
     let mut own = flow.clone();
     own.graph.nodes[3].kind = with(own.graph.nodes[3].kind.clone(), |agent| agent.limits.own_worktree = true);
     none(&own, "W06");
@@ -774,9 +860,8 @@ fn errors_come_first() {
 
 #[test]
 fn the_default_flow_and_every_template_are_valid() {
-    let errors = |flow: &Flow| -> Vec<Problem> {
-        validate(flow).into_iter().filter(|problem| problem.severity == Severity::Error).collect()
-    };
+    let errors =
+        |flow: &Flow| -> Vec<Problem> { validate(flow).into_iter().filter(|problem| problem.severity == Severity::Error).collect() };
     let warnings = |flow: &Flow| -> Vec<&'static str> { validate(flow).into_iter().map(|problem| problem.code).collect() };
     for text in [DEFAULT, REVERSE, RESEARCH] {
         let flow = crate::parse(text).unwrap();
@@ -821,11 +906,9 @@ impl ModelAvailability for Catalog {
         match selector {
             "openai/gpt-6-astra" | "openai/gpt-6-astra:xhigh" => {
                 ModelStatus::Ready { model: "gpt-6-astra".into(), max_effort: Some(Effort::High) }
-            },
+            }
             "anthropic/claude-opus-5-5" => ModelStatus::SignedOut { model: "claude-opus-5-5".into(), provider: "Anthropic".into() },
-            "deepseek/deepseek-v4.1-flash" => {
-                ModelStatus::SignedOut { model: "deepseek-v4.1-flash".into(), provider: "DeepSeek".into() }
-            },
+            "deepseek/deepseek-v4.1-flash" => ModelStatus::SignedOut { model: "deepseek-v4.1-flash".into(), provider: "DeepSeek".into() },
             "@worker" => ModelStatus::Parent,
             _ => ModelStatus::Unknown,
         }
@@ -835,10 +918,13 @@ impl ModelAvailability for Catalog {
 #[test]
 fn c01_c02_c06_models_are_listed_signed_in_and_think_as_asked() {
     let model = |id: &str, model: &str, effort: Option<Effort>| {
-        n(id, with(agent(&format!("Agent {id}")), |agent| {
-            agent.model = model.into();
-            agent.effort = effort;
-        }))
+        n(
+            id,
+            with(agent(&format!("Agent {id}")), |agent| {
+                agent.model = model.into();
+                agent.effort = effort;
+            }),
+        )
     };
     let flow = grow(
         vec![
@@ -863,13 +949,24 @@ fn c01_c02_c06_models_are_listed_signed_in_and_think_as_asked() {
     let problems = check_models(&flow, &Catalog);
     let found: Vec<(&str, Severity, &str)> =
         problems.iter().map(|problem| (problem.code, problem.severity, problem.message.as_str())).collect();
-    assert_eq!(found, [
-        ("C06", Severity::Warning, "gpt-6-astra thinks at most ‘high’; xhigh runs as high."),
-        ("C02", Severity::Error, "claude-opus-5-5 needs an Anthropic sign-in. Sign in under Settings › Providers, or pick another model."),
-        ("C02", Severity::Error, "deepseek-v4.1-flash needs a DeepSeek sign-in. Sign in under Settings › Providers, or pick another model."),
-        ("C01", Severity::Error, "‘gpt-6-nova’ isn't in the model list."),
-        ("C06", Severity::Warning, "gpt-6-astra thinks at most ‘high’; xhigh runs as high."),
-    ]);
+    assert_eq!(
+        found,
+        [
+            ("C06", Severity::Warning, "gpt-6-astra thinks at most ‘high’; xhigh runs as high."),
+            (
+                "C02",
+                Severity::Error,
+                "claude-opus-5-5 needs an Anthropic sign-in. Sign in under Settings › Providers, or pick another model."
+            ),
+            (
+                "C02",
+                Severity::Error,
+                "deepseek-v4.1-flash needs a DeepSeek sign-in. Sign in under Settings › Providers, or pick another model."
+            ),
+            ("C01", Severity::Error, "‘gpt-6-nova’ isn't in the model list."),
+            ("C06", Severity::Warning, "gpt-6-astra thinks at most ‘high’; xhigh runs as high."),
+        ]
+    );
     assert_eq!(problems[1].at, [node_at("b")]);
     // Combined with the structural rules, errors first.
     let all = validate_with(&flow, &Catalog);
@@ -897,7 +994,11 @@ impl Rng {
 fn random_kind(rng: &mut Rng, swarms: &[SwarmId]) -> NodeKind {
     let role = ["Lead", "Worker", "Flock", "parent", "", "Docs reader"][rng.below(6)];
     let mut node = AgentNode { role: role.into(), purpose: ["", "Does it."][rng.below(2)].into(), ..AgentNode::default() };
-    node.limits = AgentLimits { copies: [0, 1, 3, 12, 70][rng.below(5)], budget_per_task: [None, Some(0.5), Some(-1.0)][rng.below(3)], ..AgentLimits::default() };
+    node.limits = AgentLimits {
+        copies: [0, 1, 3, 12, 70][rng.below(5)],
+        budget_per_task: [None, Some(0.5), Some(-1.0)][rng.below(3)],
+        ..AgentLimits::default()
+    };
     if rng.below(2) == 0 {
         node.tools = ToolGrants { builtin: [Builtin::Debugger, Builtin::EditFiles].into(), mcp: McpGrants::All };
     }
@@ -1004,7 +1105,7 @@ fn random_flows_validate_without_panicking_and_problems_point_at_real_things() {
                 match target {
                     Target::Node { scope, node } => assert!(graph(scope).node(node).is_some(), "seed {seed}: {problem:?}"),
                     Target::Wire { scope, wire } => assert!(graph(scope).wire(wire).is_some(), "seed {seed}: {problem:?}"),
-                    Target::Flow => {},
+                    Target::Flow => {}
                 }
             }
         }
@@ -1031,5 +1132,8 @@ fn two_nodes_or_wires_with_one_id_are_an_error() {
     let wire = flow.graph.wire(&WireId::new("w6")).unwrap().clone();
     flow.graph.wires.push(wire);
     let found: Vec<Vec<Target>> = validate(&flow).into_iter().filter(|problem| problem.code == "F19").map(|problem| problem.at).collect();
-    assert_eq!(found, [vec![Target::Node { scope: None, node: NodeId::new("n3") }], vec![Target::Wire { scope: None, wire: WireId::new("w6") }]]);
+    assert_eq!(
+        found,
+        [vec![Target::Node { scope: None, node: NodeId::new("n3") }], vec![Target::Wire { scope: None, wire: WireId::new("w6") }]]
+    );
 }

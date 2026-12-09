@@ -246,12 +246,9 @@ pub(super) fn derive(
 
     // A file deleted and a file created with much the same text is one file
     // that moved.
-    let deleted: Vec<usize> = (0..changes.len())
-        .filter(|&ix| changes[ix].before.is_some() && changes[ix].after.is_none())
-        .collect();
-    let created: Vec<usize> = (0..changes.len())
-        .filter(|&ix| changes[ix].before.is_none() && changes[ix].restorable && changes[ix].after.is_some())
-        .collect();
+    let deleted: Vec<usize> = (0..changes.len()).filter(|&ix| changes[ix].before.is_some() && changes[ix].after.is_none()).collect();
+    let created: Vec<usize> =
+        (0..changes.len()).filter(|&ix| changes[ix].before.is_none() && changes[ix].restorable && changes[ix].after.is_some()).collect();
     let display = |path: &Path| facts::display_path(cwd, path);
     let mut moved_to: HashMap<usize, (usize, u8)> = HashMap::new();
     let mut moved_from: HashMap<usize, usize> = HashMap::new();
@@ -284,11 +281,7 @@ pub(super) fn derive(
                         agents.push(agent.clone());
                     }
                 }
-                (
-                    FileStatus::Renamed { similarity },
-                    Some(from.path.clone()),
-                    memory(&from.before).unwrap_or(TextSource::Missing),
-                )
+                (FileStatus::Renamed { similarity }, Some(from.path.clone()), memory(&from.before).unwrap_or(TextSource::Missing))
             }
             None => {
                 let status = match (&change.before, &change.after) {
@@ -391,8 +384,7 @@ impl AgentOrigin {
             Some(file) => {
                 let file = file?;
                 let of_file = |change: &&FileChanges| {
-                    file.new_path.as_deref() == Some(change.path.as_path())
-                        || file.old_path.as_deref() == Some(change.path.as_path())
+                    file.new_path.as_deref() == Some(change.path.as_path()) || file.old_path.as_deref() == Some(change.path.as_path())
                 };
                 Some(self.changes.iter().filter(of_file).cloned().collect())
             }
@@ -464,12 +456,8 @@ impl ChangeSet {
             return;
         }
         origin.fingerprint = Some(fingerprint);
-        let transcript = Transcript {
-            items: session.items(),
-            workers: session.worker_edits(),
-            cwd: session.cwd(),
-            lead: &session.info().name,
-        };
+        let transcript =
+            Transcript { items: session.items(), workers: session.worker_edits(), cwd: session.cwd(), lead: &session.info().name };
         let derived = derive(&transcript, &origin.who, origin.span, &origin.settled, &origin.overrides);
         origin.changes = derived.changes;
         origin.last_edit = derived.last_edit;
@@ -535,7 +523,12 @@ impl ChangeSet {
     /// error names the files that could not be restored. What the files
     /// held and which edits were pending is kept, so the undo can be taken
     /// back ([`Self::put_back`]).
-    pub(super) fn undo_agent(&mut self, file: Option<super::FileId>, plan: UndoPlan, cx: &mut Context<Self>) -> Task<Result<(), SharedString>> {
+    pub(super) fn undo_agent(
+        &mut self,
+        file: Option<super::FileId>,
+        plan: UndoPlan,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), SharedString>> {
         let paths = match self.agent_paths(file) {
             Ok(paths) => paths,
             Err(err) => return Task::ready(Err(err)),
@@ -561,11 +554,7 @@ impl ChangeSet {
                     this.remember_undone(what, snapshots, settled, cx);
                 }
             });
-            if errors.is_empty() {
-                Ok(())
-            } else {
-                Err(format!("Couldn't restore {}", errors.join("; ")).into())
-            }
+            if errors.is_empty() { Ok(()) } else { Err(format!("Couldn't restore {}", errors.join("; ")).into()) }
         })
     }
 
@@ -675,7 +664,8 @@ impl ChangeSet {
         let session = origin.session.read(cx);
         let mine = edits_of(edits::session_edits(session.items(), session.worker_edits()), &origin.who);
         for file in files {
-            let left = origin.overrides.get(&file.path).and_then(|chosen| chosen.head.as_ref()).or_else(|| origin.kept_heads.get(&file.path));
+            let left =
+                origin.overrides.get(&file.path).and_then(|chosen| chosen.head.as_ref()).or_else(|| origin.kept_heads.get(&file.path));
             let Some((number, text)) = left else { continue };
             if number.checked_sub(1).and_then(|ix| mine.get(ix)).is_some_and(|edit| turn.contains(&edit.at)) {
                 (file.added, file.removed) = edits::line_counts(file.before.as_deref(), text);
@@ -706,9 +696,20 @@ fn pending_in(all: Vec<Edit<'_>>, who: &Who, settled: &Settled, turn: Range<usiz
 /// (every part kept, none of it written over), its edits are settled
 /// instead, as Keep on the file settles them: a turn that made them reads
 /// kept though a later edit of the file waits.
-fn keep_base(settled: &mut Settled, overrides: &mut HashMap<PathBuf, Override>, changes: &[FileChanges], last_edit: &HashMap<PathBuf, usize>, path: PathBuf, text: String) {
+fn keep_base(
+    settled: &mut Settled,
+    overrides: &mut HashMap<PathBuf, Override>,
+    changes: &[FileChanges],
+    last_edit: &HashMap<PathBuf, usize>,
+    path: PathBuf,
+    text: String,
+) {
     let written_over = overrides.get(&path).is_some_and(|chosen| chosen.head.is_some());
-    let whole = changes.iter().find(|change| change.path == path).and_then(|change| change.after.as_deref()).is_some_and(|after| edits::same_text(after, &text));
+    let whole = changes
+        .iter()
+        .find(|change| change.path == path)
+        .and_then(|change| change.after.as_deref())
+        .is_some_and(|after| edits::same_text(after, &text));
     if let Some(&last) = last_edit.get(&path)
         && whole
         && !written_over
@@ -770,7 +771,14 @@ mod tests {
         (items, workers)
     }
 
-    fn derived(items: &[Item], workers: &[WorkerEdit], who: Who, span: Span, settled: &Settled, overrides: &HashMap<PathBuf, Override>) -> Derived {
+    fn derived(
+        items: &[Item],
+        workers: &[WorkerEdit],
+        who: Who,
+        span: Span,
+        settled: &Settled,
+        overrides: &HashMap<PathBuf, Override>,
+    ) -> Derived {
         let transcript = Transcript { items, workers, cwd: Path::new("/repo"), lead: "Flock" };
         derive(&transcript, &who, span, settled, overrides)
     }
@@ -809,11 +817,8 @@ mod tests {
 
     /// `(display, status, old text, new text)` of each file, by path.
     fn shown(derived: &Derived) -> Vec<(&str, FileStatus, Option<&str>, Option<&str>)> {
-        let mut files: Vec<_> = derived
-            .drafts
-            .iter()
-            .map(|draft| (draft.display.as_str(), draft.status, text(&draft.old), text(&draft.new)))
-            .collect();
+        let mut files: Vec<_> =
+            derived.drafts.iter().map(|draft| (draft.display.as_str(), draft.status, text(&draft.old), text(&draft.new))).collect();
         files.sort_by_key(|file| file.0);
         files
     }
@@ -1045,10 +1050,7 @@ mod tests {
         let change = derived(&items, &workers, Who::Everyone, Span::Session, &settled, &HashMap::new());
         assert_eq!(
             shown(&change),
-            vec![
-                ("new.rs", FileStatus::Added, None, Some("x\n")),
-                ("src/a.rs", FileStatus::Modified, Some("2\n"), Some("2\n3\n")),
-            ]
+            vec![("new.rs", FileStatus::Added, None, Some("x\n")), ("src/a.rs", FileStatus::Modified, Some("2\n"), Some("2\n3\n")),]
         );
         // The range still names every edit of the session.
         assert_eq!(change.range, Some(EditRange { first: 1, last: 6, total: 6 }));

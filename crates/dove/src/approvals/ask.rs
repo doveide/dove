@@ -78,7 +78,12 @@ impl<'a> Offer<'a> {
     fn picked(&self, answering: Option<&Answering>) -> Vec<Arc<str>> {
         match answering.and_then(|answering| answering.picked.clone()) {
             Some(picked) => picked,
-            None if !self.several => self.choices.first().filter(|option| option.label.ends_with(RECOMMENDED)).map(|option| vec![option.id.clone()]).unwrap_or_default(),
+            None if !self.several => self
+                .choices
+                .first()
+                .filter(|option| option.label.ends_with(RECOMMENDED))
+                .map(|option| vec![option.id.clone()])
+                .unwrap_or_default(),
             None => Vec::new(),
         }
     }
@@ -101,13 +106,21 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, cx: &mut App) -
     // Ids repeat across tasks (every task's first question is `ask-1-0`).
     let id = format!("{}-{}", session.entity_id(), approval.id);
 
-    let header = h_flex()
-        .w_full()
-        .items_start()
-        .gap(px(6.))
-        .child(Icon::new(IconName::MessageCircle).size(px(15.)).text_color(t.blue))
-        .child(div().flex_1().min_w_0().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(approval.title.clone()));
-    let detail = approval.detail.clone().map(|detail| div().w_full().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(detail));
+    let header =
+        h_flex().w_full().items_start().gap(px(6.)).child(Icon::new(IconName::MessageCircle).size(px(15.)).text_color(t.blue)).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(12.))
+                .line_height(px(15.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.text)
+                .child(approval.title.clone()),
+        );
+    let detail = approval
+        .detail
+        .clone()
+        .map(|detail| div().w_full().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(detail));
 
     let mut rows: Vec<AnyElement> = offer
         .choices
@@ -167,7 +180,7 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, cx: &mut App) -
                         open_field(&session, &approval, window, cx);
                     })
                     .into_any_element()
-            },
+            }
         }
     });
 
@@ -181,10 +194,12 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, cx: &mut App) -
     });
     let send = {
         let (session, approval) = (session.clone(), approval.clone());
-        primary(format!("ask-send-{id}").into(), "Send", false, &t).when(!can_send, |this| this.opacity(0.5).cursor_default()).on_click(move |_, window, cx| {
-            cx.stop_propagation();
-            send(&session, &approval, window, cx);
-        })
+        primary(format!("ask-send-{id}").into(), "Send", false, &t).when(!can_send, |this| this.opacity(0.5).cursor_default()).on_click(
+            move |_, window, cx| {
+                cx.stop_propagation();
+                send(&session, &approval, window, cx);
+            },
+        )
     };
     Some(
         v_flex()
@@ -234,7 +249,17 @@ fn option_row(id: String, label: String, recommended: bool, on: bool, several: b
         .child(mark)
         .child(div().min_w_0().text_size(px(12.)).line_height(px(15.)).text_color(if on { t.text } else { t.text_secondary }).child(label))
         .when(recommended, |this| {
-            this.child(div().flex_none().px(px(5.)).rounded(px(4.)).bg(t.veil(0x0f)).text_size(px(10.5)).line_height(px(13.)).text_color(t.text_muted).child("recommended"))
+            this.child(
+                div()
+                    .flex_none()
+                    .px(px(5.))
+                    .rounded(px(4.))
+                    .bg(t.veil(0x0f))
+                    .text_size(px(10.5))
+                    .line_height(px(13.))
+                    .text_color(t.text_muted)
+                    .child("recommended"),
+            )
         })
 }
 
@@ -254,7 +279,7 @@ fn pick(session: &Entity<AgentSession>, approval: &Approval, choice: Arc<str>, c
         match picked.iter().position(|known| *known == choice) {
             Some(at) => {
                 picked.remove(at);
-            },
+            }
             None => picked.push(choice),
         }
         state.picked = Some(picked);
@@ -297,7 +322,7 @@ fn open_field(session: &Entity<AgentSession>, approval: &Approval, window: &mut 
             };
             answering(session, approval, cx).field = Some((field.clone(), enter));
             field
-        },
+        }
     };
     field.update(cx, |field, cx| field.focus(window, cx));
     cx.refresh_windows();
@@ -318,7 +343,9 @@ fn send(session: &Entity<AgentSession>, approval: &Approval, window: &mut Window
         (offer.picked(state), typed)
     };
     if picked.is_empty() && typed.is_none() {
-        if offer.written_only() || cx.try_global::<Asks>().and_then(|asks| asks.0.get(&key(session, approval))).is_some_and(|state| state.other) {
+        if offer.written_only()
+            || cx.try_global::<Asks>().and_then(|asks| asks.0.get(&key(session, approval))).is_some_and(|state| state.other)
+        {
             open_field(session, approval, window, cx);
         }
         return;
@@ -347,7 +374,8 @@ mod tests {
     /// The dialog the runtime makes of a question (`ask-1-0`).
     fn question(options: &[&str], multiple: bool, recommended: Option<usize>) -> Approval {
         let options = options.iter().map(|label| AskOption { label: (*label).to_owned(), detail: None }).collect();
-        AskQuestion { id: "q".into(), text: "Which?".into(), detail: None, options, multiple, other: true, recommended }.approval("ask-1-0".into())
+        AskQuestion { id: "q".into(), text: "Which?".into(), detail: None, options, multiple, other: true, recommended }
+            .approval("ask-1-0".into())
     }
 
     #[test]
@@ -358,7 +386,10 @@ mod tests {
         let clicked = Answering { picked: Some(vec!["0".into()]), ..Default::default() };
         assert_eq!(offer.picked(Some(&clicked)), [Arc::<str>::from("0")]);
         assert!(Offer::of(&question(&["JSON", "SQLite"], false, None)).picked(None).is_empty());
-        assert!(Offer::of(&question(&["auth", "billing"], true, Some(0))).picked(None).is_empty(), "nothing is ticked for you where several go");
+        assert!(
+            Offer::of(&question(&["auth", "billing"], true, Some(0))).picked(None).is_empty(),
+            "nothing is ticked for you where several go"
+        );
         let free = question(&[], false, None);
         let offer = Offer::of(&free);
         assert!(offer.written_only() && offer.dismiss.is_some(), "a question without choices shows its field and Dismiss");

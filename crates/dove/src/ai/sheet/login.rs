@@ -41,7 +41,10 @@ pub(crate) enum LoginEvent {
     Progress(String),
     /// Show the field with this prompt. `paste`: the redirect URL or code
     /// of a browser login, asked while the browser runs.
-    Prompt { prompt: LoginPrompt, paste: bool },
+    Prompt {
+        prompt: LoginPrompt,
+        paste: bool,
+    },
     /// The browser answered first: hide the paste field.
     Dismissed,
     Finished(Result<(), String>),
@@ -272,12 +275,7 @@ fn field_box(field: &Entity<InputState>, secret: bool, t: &Tokens) -> Div {
         .border_1()
         .border_color(t.border_strong)
         .when(secret, |row| row.child(Icon::new(IconName::Lock).size(px(13.)).text_color(t.text_muted)))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(Input::new(field).appearance(false).px_0().py_0().text_size(t.row_size)),
-        )
+        .child(div().flex_1().min_w_0().child(Input::new(field).appearance(false).px_0().py_0().text_size(t.row_size)))
 }
 
 /// The buttons a login panel needs from its page (they change the page).
@@ -294,13 +292,7 @@ pub(crate) struct PanelButtons {
 /// the page again and, while the login takes one, the paste field; or the
 /// login's progress.
 pub(crate) fn panel(view: &LoginView, field: &Entity<InputState>, indent: f32, buttons: PanelButtons, t: &Tokens) -> Div {
-    let message = div()
-        .flex_1()
-        .min_w_0()
-        .text_size(px(TEXT_SIZE))
-        .line_height(px(18.))
-        .text_color(t.text_secondary)
-        .child(view.message());
+    let message = div().flex_1().min_w_0().text_size(px(TEXT_SIZE)).line_height(px(18.)).text_color(t.text_secondary).child(view.message());
     let column = v_flex().flex_none().w_full().gap(px(8.)).pl(px(indent)).pr(px(12.)).pt(px(2.)).pb(px(10.));
     let PanelButtons { cancel, submit, copy } = buttons;
     let answer_row = |prompt: &LoginPrompt, cancel: AnyElement, submit: AnyElement| {
@@ -371,9 +363,7 @@ pub(crate) fn panel(view: &LoginView, field: &Entity<InputState>, indent: f32, b
     });
     let column = column.child(h_flex().w_full().gap(px(8.)).child(message).children(reopen));
     match &view.paste {
-        Some(paste) => column
-            .child(waiting(paste.message.clone().into()))
-            .child(answer_row(paste, cancel, submit)),
+        Some(paste) => column.child(waiting(paste.message.clone().into())).child(answer_row(paste, cancel, submit)),
         None => {
             let status = match (&view.url, &view.progress) {
                 (_, Some(progress)) => progress.clone(),

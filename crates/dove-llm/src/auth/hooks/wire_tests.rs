@@ -11,7 +11,11 @@ use crate::{
     auth::oauth::OAuthCredentials,
     catalog::spec,
     providers::{
-        Provider, anthropic::AnthropicProvider, copilot, openai_chat::ChatProvider, openai_responses::ResponsesProvider,
+        Provider,
+        anthropic::AnthropicProvider,
+        copilot,
+        openai_chat::ChatProvider,
+        openai_responses::ResponsesProvider,
         test_support::{collect, model, serve, sse, text_of, user},
     },
     types::{Api, AuthKind, Content, Context, Message, ResolvedAuth, StopReason, StreamOptions, ToolResultMessage, UserMessage},
@@ -30,12 +34,8 @@ const MESSAGES_SSE: &str = "event: message_start\ndata: {\"type\":\"message_star
 
 /// The login as the store would hand it to a wire.
 fn resolved(provider: &str, credentials: &OAuthCredentials) -> ResolvedAuth {
-    let mut auth = ResolvedAuth {
-        kind: AuthKind::OAuth,
-        token: credentials.access.clone(),
-        credential_id: Some(7),
-        ..ResolvedAuth::default()
-    };
+    let mut auth =
+        ResolvedAuth { kind: AuthKind::OAuth, token: credentials.access.clone(), credential_id: Some(7), ..ResolvedAuth::default() };
     let hook = super::request_auth(provider).expect("request-auth hook");
     hook(spec::provider(provider).unwrap(), credentials, &mut auth).unwrap();
     auth
@@ -108,10 +108,8 @@ fn copilot_tool_turns_are_agent_initiated_and_images_flag_vision() {
     let (base, requests) = serve(vec![sse(CHAT_SSE)]);
     let model = copilot_model(Api::OpenAiChat, &base, "gpt-x");
     let auth = resolved(copilot::PROVIDER, &copilot_login(None, None));
-    let image = Message::User(UserMessage {
-        content: vec![Content::Image { data: "AA==".into(), mime_type: "image/png".into() }],
-        timestamp: 1,
-    });
+    let image =
+        Message::User(UserMessage { content: vec![Content::Image { data: "AA==".into(), mime_type: "image/png".into() }], timestamp: 1 });
     let result = Message::ToolResult(ToolResultMessage {
         tool_call_id: "call_1".into(),
         tool_name: "read".into(),
@@ -160,7 +158,8 @@ fn kimi_requests_carry_the_device_fingerprint() {
 fn muse_requests_send_the_minted_key_not_the_account_token() {
     let (base, requests) = serve(vec![sse(RESPONSES_SSE)]);
     let model = model(Api::OpenAiResponses, muse_code::PROVIDER, "muse-spark-1.3", &format!("{base}/v1"));
-    let access = serde_json::to_string(&muse_code::MuseCredential { oauth_access_token: "meta-at".into(), api_key: "mk-1".into() }).unwrap();
+    let access =
+        serde_json::to_string(&muse_code::MuseCredential { oauth_access_token: "meta-at".into(), api_key: "mk-1".into() }).unwrap();
     let login = OAuthCredentials { access, expires: crate::auth::common::NEVER_EXPIRES, ..Default::default() };
     let auth = resolved(muse_code::PROVIDER, &login);
     let (_, message) = collect(&ResponsesProvider::openai(), &model, &chat_ctx(), &StreamOptions::default(), &auth);

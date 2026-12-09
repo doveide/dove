@@ -57,18 +57,18 @@ pub(crate) fn own(agent_dir: &Path, session: &str) -> Result<Owned, Elsewhere> {
         Err(error) => {
             log::warn!("can't mark session {session} as open ({}): {error}", path.display());
             return Ok(Owned { path: None });
-        },
+        }
     };
     match file.try_lock() {
         Ok(()) => {
             held.insert(path.clone(), (file, 1));
             Ok(Owned { path: Some(path) })
-        },
+        }
         Err(TryLockError::WouldBlock) => Err(Elsewhere),
         Err(TryLockError::Error(error)) => {
             log::warn!("can't lock {}: {error}", path.display());
             Ok(Owned { path: None })
-        },
+        }
     }
 }
 

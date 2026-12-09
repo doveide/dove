@@ -73,11 +73,20 @@ pub(crate) enum ClientMsg {
     },
     List,
     Create(SpawnSpec),
-    Kill { id: u64 },
+    Kill {
+        id: u64,
+    },
     /// Turns the connection into that session's attachment: from then on
     /// data frames are input, and closing the connection detaches.
-    Attach { id: u64, cols: u16, rows: u16 },
-    Resize { cols: u16, rows: u16 },
+    Attach {
+        id: u64,
+        cols: u16,
+        rows: u16,
+    },
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -90,13 +99,24 @@ pub(crate) enum ServerMsg {
         build: String,
     },
     Sessions(Vec<SessionInfo>),
-    Created { id: u64 },
+    Created {
+        id: u64,
+    },
     Done,
     /// Followed by one data frame of `replay_len` bytes when non-zero, then
     /// live output.
-    Attached { info: Box<SessionInfo>, offline_ms: Option<u64>, replay_len: u64 },
-    Exited { code: i32 },
-    Error { code: ErrorCode, message: String },
+    Attached {
+        info: Box<SessionInfo>,
+        offline_ms: Option<u64>,
+        replay_len: u64,
+    },
+    Exited {
+        code: i32,
+    },
+    Error {
+        code: ErrorCode,
+        message: String,
+    },
 }
 
 /// The `io::ErrorKind` a daemon error maps back to on the client.
@@ -212,10 +232,7 @@ mod tests {
 
         let mut r = wire.as_slice();
         let Some(Frame::Control(json)) = read_frame(&mut r).unwrap() else { panic!("expected control") };
-        assert_eq!(
-            parse_control::<ClientMsg>(&json).unwrap(),
-            hello
-        );
+        assert_eq!(parse_control::<ClientMsg>(&json).unwrap(), hello);
         assert_eq!(read_frame(&mut r).unwrap(), Some(Frame::Data(binary)));
         let Some(Frame::Control(json)) = read_frame(&mut r).unwrap() else { panic!("expected control") };
         assert_eq!(parse_control::<ClientMsg>(&json).unwrap(), ClientMsg::Create(spec));

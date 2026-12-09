@@ -25,7 +25,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{clamp_effort, effort_name};
-use crate::{session::{Entry, EntryBody}, tools::bash};
+use crate::{
+    session::{Entry, EntryBody},
+    tools::bash,
+};
 
 /// The custom entry an Auto session saves: `{"state": "on", "level"}` when
 /// it starts, `{"state": "escalated", "from", "to", "reason", "detail",
@@ -179,7 +182,7 @@ impl AutoEffort {
         match self.looped_at {
             None => self.looped_at = Some(step),
             Some(first) if first < step => self.note(Reason::LoopGuard, firing.name.clone()),
-            Some(_) => {},
+            Some(_) => {}
         }
     }
 
@@ -194,7 +197,7 @@ impl AutoEffort {
                     match bash::check_outcome(command, &text(result), result.is_error) {
                         Some(true) => {
                             self.failing.remove(command.trim());
-                        },
+                        }
                         Some(false) => {
                             let fixing = self.failing.entry(command.trim().to_owned()).or_default();
                             if fixing.edited {
@@ -205,17 +208,17 @@ impl AutoEffort {
                                 let detail = format!("`{}` after {} fixes", clip(command.trim(), 80), fixing.rounds);
                                 self.note(Reason::CheckFailing, detail);
                             }
-                        },
-                        None => {},
+                        }
+                        None => {}
                     }
-                },
+                }
                 "write" | "edit" if !result.is_error => self.failing.values_mut().for_each(|fixing| fixing.edited = true),
                 "task" => {
                     if let Some(found) = says_stuck(&text(result)) {
                         self.note(Reason::Stuck, format!("a helper: “{found}”"));
                     }
-                },
-                _ => {},
+                }
+                _ => {}
             }
         }
     }
@@ -276,7 +279,7 @@ pub(crate) fn restore(branch: &[Entry]) -> Option<AutoEffort> {
             let reason = serde_json::from_value(data.get("reason")?.clone()).ok()?;
             let detail = data.get("detail").and_then(Json::as_str).unwrap_or_default().to_owned();
             Some(AutoEffort { escalated: Some(Escalation { reason, detail }), ..AutoEffort::default() })
-        },
+        }
         _ => None,
     }
 }

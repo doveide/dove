@@ -27,8 +27,19 @@ pub(crate) const MAX_AGENTS_WAIT_SECS: u64 = 600;
 
 /// The names of [`flock_tools`], in their order.
 pub(crate) const NAMES: [&str; 13] = [
-    "message", "inbox", "ack", "ask_agent", "answer", "agents", "wait_agents", "handoff", "tasks", "task_add",
-    "task_claim", "task_done", "task_release",
+    "message",
+    "inbox",
+    "ack",
+    "ask_agent",
+    "answer",
+    "agents",
+    "wait_agents",
+    "handoff",
+    "tasks",
+    "task_add",
+    "task_claim",
+    "task_done",
+    "task_release",
 ];
 
 /// The coordination tools for `member`.
@@ -236,11 +247,7 @@ impl Tool for FlockTool {
                     },
                 }),
             ),
-            Kind::TaskClaim => (
-                "task_claim",
-                TASK_CLAIM,
-                json!({ "type": "object", "properties": { "id": id }, "required": ["id"] }),
-            ),
+            Kind::TaskClaim => ("task_claim", TASK_CLAIM, json!({ "type": "object", "properties": { "id": id }, "required": ["id"] })),
             Kind::TaskDone => (
                 "task_done",
                 TASK_DONE,
@@ -347,9 +354,7 @@ impl FlockTool {
             .and_then(Json::as_array)
             .map(|list| list.iter().filter_map(Json::as_str).map(str::to_owned).collect())
             .unwrap_or_default();
-        let timeout = util::num_arg(args, "timeout_seconds")
-            .map_or(AGENTS_WAIT_SECS, |n| n.max(1.0) as u64)
-            .min(MAX_AGENTS_WAIT_SECS);
+        let timeout = util::num_arg(args, "timeout_seconds").map_or(AGENTS_WAIT_SECS, |n| n.max(1.0) as u64).min(MAX_AGENTS_WAIT_SECS);
         let waited = self.member.wait_agents(&names, Duration::from_secs(timeout), cx.abort)?;
         Ok(render_waited(&waited, timeout, cx))
     }
@@ -363,13 +368,11 @@ impl FlockTool {
     fn ask(&self, args: &Json, cx: &ToolCx) -> Result<String, String> {
         let to = util::str_arg(args, "to").unwrap_or_default();
         let question = util::str_arg(args, "question").unwrap_or_default();
-        let timeout = util::num_arg(args, "timeout_seconds")
-            .map_or(ASK_WAIT_SECS, |n| n.max(1.0) as u64)
-            .min(MAX_ASK_WAIT_SECS);
+        let timeout = util::num_arg(args, "timeout_seconds").map_or(ASK_WAIT_SECS, |n| n.max(1.0) as u64).min(MAX_ASK_WAIT_SECS);
         match self.member.ask(to, question, Duration::from_secs(timeout), cx.abort)? {
             Asked::Answered { question, answer } => {
                 Ok(format!("@{} answered question #{question} (answer #{}):\n{}", answer.from, answer.id, answer.body))
-            },
+            }
             Asked::TimedOut { question, to } => Ok(format!(
                 "No answer from @{to} within {timeout}s (question #{question}). Its answer will reach you in a briefing \
                  when it comes; carry on with what you can, or ask again."
@@ -563,8 +566,19 @@ mod tests {
         assert_eq!(
             names,
             [
-                "message", "inbox", "ack", "ask_agent", "answer", "agents", "wait_agents", "handoff", "tasks",
-                "task_add", "task_claim", "task_done", "task_release"
+                "message",
+                "inbox",
+                "ack",
+                "ask_agent",
+                "answer",
+                "agents",
+                "wait_agents",
+                "handoff",
+                "tasks",
+                "task_add",
+                "task_claim",
+                "task_done",
+                "task_release"
             ]
         );
         let lead_tools = flock_tools(&root);

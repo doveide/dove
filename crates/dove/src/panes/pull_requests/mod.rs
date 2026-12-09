@@ -293,7 +293,8 @@ impl PullRequestsPanel {
         let filter = self.filter.read(cx).value().to_lowercase();
         let words: Vec<String> = filter.split_whitespace().map(str::to_owned).collect();
         let mut rows = Vec::new();
-        for (section, prs) in [(Section::Waiting, &inbox.review_requested), (Section::Yours, &inbox.mine), (Section::Merged, &inbox.merged)] {
+        for (section, prs) in [(Section::Waiting, &inbox.review_requested), (Section::Yours, &inbox.mine), (Section::Merged, &inbox.merged)]
+        {
             if section == Section::Merged && !self.merged_open && words.is_empty() {
                 continue;
             }
@@ -432,7 +433,11 @@ impl PullRequestsPanel {
                 .child(Icon::new(IconName::MessageSquare).size(px(15.)))
                 .child(pr.comments.to_string())
         });
-        let tip: SharedString = if pr.unread == 1 { "1 new comment since you last looked".into() } else { format!("{} new comments since you last looked", pr.unread).into() };
+        let tip: SharedString = if pr.unread == 1 {
+            "1 new comment since you last looked".into()
+        } else {
+            format!("{} new comments since you last looked", pr.unread).into()
+        };
         h_flex()
             .id(("pr-row", number))
             .relative()
@@ -472,7 +477,15 @@ impl PullRequestsPanel {
                         h_flex()
                             .min_w_0()
                             .gap(px(10.))
-                            .child(div().min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(pr.title.clone()))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.text)
+                                    .child(pr.title.clone()),
+                            )
                             .child(div().flex_none().text_size(px(13.)).text_color(t.text_muted).child(format!("#{number}"))),
                     )
                     .child(meta),
@@ -490,14 +503,36 @@ impl PullRequestsPanel {
     /// What stands in for the list: why GitHub could not be asked, with the
     /// way to fix it, or that nothing is open.
     fn empty_state(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
-        let (icon, title, detail, fix): (IconName, SharedString, Option<SharedString>, Option<(&'static str, GhStatus)>) = match &self.error {
-            Some(GhError::Missing) => (IconName::Download, "The GitHub CLI is not installed".into(), Some("dove reads pull requests through gh, as you.".into()), Some(("Install GitHub CLI", GhStatus::Missing))),
-            Some(GhError::SignedOut) => (IconName::LogIn, "gh is not signed in".into(), Some("Sign in once; dove asks GitHub as you.".into()), Some(("Connect GitHub", GhStatus::SignedOut))),
-            Some(GhError::NoRemote) => (IconName::CloudOff, "No GitHub remote".into(), Some("This project's repository has no remote on github.com.".into()), None),
-            Some(GhError::RateLimited) => (IconName::Clock, "GitHub's rate limit is used up".into(), Some("dove tries again in a minute.".into()), None),
-            Some(GhError::Other(message)) => (IconName::TriangleAlert, "GitHub could not be read".into(), Some(message.clone().into()), None),
+        let (icon, title, detail, fix): (IconName, SharedString, Option<SharedString>, Option<(&'static str, GhStatus)>) = match &self.error
+        {
+            Some(GhError::Missing) => (
+                IconName::Download,
+                "The GitHub CLI is not installed".into(),
+                Some("dove reads pull requests through gh, as you.".into()),
+                Some(("Install GitHub CLI", GhStatus::Missing)),
+            ),
+            Some(GhError::SignedOut) => (
+                IconName::LogIn,
+                "gh is not signed in".into(),
+                Some("Sign in once; dove asks GitHub as you.".into()),
+                Some(("Connect GitHub", GhStatus::SignedOut)),
+            ),
+            Some(GhError::NoRemote) => {
+                (IconName::CloudOff, "No GitHub remote".into(), Some("This project's repository has no remote on github.com.".into()), None)
+            }
+            Some(GhError::RateLimited) => {
+                (IconName::Clock, "GitHub's rate limit is used up".into(), Some("dove tries again in a minute.".into()), None)
+            }
+            Some(GhError::Other(message)) => {
+                (IconName::TriangleAlert, "GitHub could not be read".into(), Some(message.clone().into()), None)
+            }
             None if self.inbox.is_none() => (IconName::LoaderCircle, "Reading pull requests\u{2026}".into(), None, None),
-            None if self.filter.read(cx).value().is_empty() => (IconName::GitPullRequest, "Nothing waits for you".into(), Some("No open pull requests of yours or for your review.".into()), None),
+            None if self.filter.read(cx).value().is_empty() => (
+                IconName::GitPullRequest,
+                "Nothing waits for you".into(),
+                Some("No open pull requests of yours or for your review.".into()),
+                None,
+            ),
             None => (IconName::Search, "No pull request matches the filter".into(), None, None),
         };
         let deps = self.deps.clone();
@@ -540,13 +575,15 @@ impl PullRequestsPanel {
         });
         let status = match (&login, self.loading.is_some()) {
             (_, true) if self.inbox.is_none() => "Reading through gh\u{2026}".to_string(),
-            (Some(login), loading) => format!("Through gh as {login} \u{b7} {}", if loading { "updating\u{2026}".to_string() } else { updated.unwrap_or_default() }),
+            (Some(login), loading) => format!(
+                "Through gh as {login} \u{b7} {}",
+                if loading { "updating\u{2026}".to_string() } else { updated.unwrap_or_default() }
+            ),
             (None, _) => "Through gh".to_string(),
         };
         let flock = window.is_action_available(&AskFlock { number: 0 }, cx);
-        let hint = |key: &'static str, label: &'static str| {
-            h_flex().gap(px(5.)).child(div().text_color(t.text_muted).child(key)).child(label)
-        };
+        let hint =
+            |key: &'static str, label: &'static str| h_flex().gap(px(5.)).child(div().text_color(t.text_muted).child(key)).child(label);
         let dot = || div().child("\u{b7}");
         h_flex()
             .flex_none()
@@ -605,7 +642,16 @@ impl Panel for PullRequestsPanel {
             .gap(px(8.))
             .child(tile(IconName::GitPullRequest, t.status_done))
             .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child("Pull requests"))
-            .children(repo.map(|repo| div().ml(px(8.)).min_w_0().truncate().text_size(px(12.5)).font_weight(FontWeight::NORMAL).text_color(t.text_muted).child(repo)))
+            .children(repo.map(|repo| {
+                div()
+                    .ml(px(8.))
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(t.text_muted)
+                    .child(repo)
+            }))
     }
 
     /// The filter, Refresh and New.
@@ -635,7 +681,9 @@ impl Panel for PullRequestsPanel {
                             }
                         }))
                         .child(Icon::new(IconName::Search).size(px(13.)).text_color(t.text_muted).flex_none())
-                        .child(div().flex_1().min_w_0().child(Input::new(&self.filter).small().appearance(false).px_0().text_size(px(12.5)))),
+                        .child(
+                            div().flex_1().min_w_0().child(Input::new(&self.filter).small().appearance(false).px_0().text_size(px(12.5))),
+                        ),
                 )
                 .child(
                     div()
@@ -648,7 +696,11 @@ impl Panel for PullRequestsPanel {
                         .rounded(px(7.))
                         .cursor_pointer()
                         .hover(|style| style.bg(t.text.opacity(0.07)))
-                        .child(Icon::new(IconName::RefreshCw).size(px(14.)).text_color(if loading { t.text_muted.opacity(0.5) } else { t.text_secondary }))
+                        .child(Icon::new(IconName::RefreshCw).size(px(14.)).text_color(if loading {
+                            t.text_muted.opacity(0.5)
+                        } else {
+                            t.text_secondary
+                        }))
                         .tooltip(|window, cx| Tooltip::new("Refresh").build(window, cx))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh(cx))),
                 )
@@ -698,7 +750,9 @@ impl Render for PullRequestsPanel {
             Some(inbox) if self.error.is_none() || !shown.is_empty() || !inbox.merged.is_empty() => {
                 let mut list = v_flex().id("pr-list").size_full().pb(px(12.)).overflow_y_scroll().track_scroll(&self.scroll);
                 let mut index = 0;
-                for (section, prs) in [(Section::Waiting, &inbox.review_requested), (Section::Yours, &inbox.mine), (Section::Merged, &inbox.merged)] {
+                for (section, prs) in
+                    [(Section::Waiting, &inbox.review_requested), (Section::Yours, &inbox.mine), (Section::Merged, &inbox.merged)]
+                {
                     let rows: Vec<&PrSummary> = shown.iter().filter(|(in_section, _)| *in_section == section).map(|(_, pr)| pr).collect();
                     let total = if filtering { rows.len() } else { prs.len() };
                     if total == 0 && (filtering || section != Section::Yours) {
@@ -726,18 +780,22 @@ impl Render for PullRequestsPanel {
                         );
                     }
                     if section == Section::Yours && prs.is_empty() {
-                        list = list.child(div().flex_none().px(px(12.)).py(px(4.)).text_size(px(12.5)).text_color(t.text_muted).child("No open pull requests of yours."));
+                        list = list.child(
+                            div()
+                                .flex_none()
+                                .px(px(12.))
+                                .py(px(4.))
+                                .text_size(px(12.5))
+                                .text_color(t.text_muted)
+                                .child("No open pull requests of yours."),
+                        );
                     }
                     for pr in rows {
                         list = list.child(self.row(section, pr, selected == Some(pr.number), now, &t, cx));
                     }
                     index += 1;
                 }
-                if shown.is_empty() && filtering {
-                    self.empty_state(&t, cx)
-                } else {
-                    list.into_any_element()
-                }
+                if shown.is_empty() && filtering { self.empty_state(&t, cx) } else { list.into_any_element() }
             }
             _ => self.empty_state(&t, cx),
         };

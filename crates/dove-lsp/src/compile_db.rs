@@ -43,7 +43,8 @@ const MAX_ENTRIES: usize = 500_000;
 const BUILD_DEPTH: usize = 3;
 /// The `AdditionalOptions` that mean the same to `clang-cl`: the rest
 /// (warnings, code generation) don't change what a file says.
-const KEPT_OPTIONS: &[&str] = &["/D", "/U", "/I", "/FI", "/std:", "/Zc:", "/permissive", "/utf-8", "/source-charset:", "/external:I", "/EH", "/GR"];
+const KEPT_OPTIONS: &[&str] =
+    &["/D", "/U", "/I", "/FI", "/std:", "/Zc:", "/permissive", "/utf-8", "/source-charset:", "/external:I", "/EH", "/GR"];
 
 /// How one source compiles.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,11 +146,8 @@ pub fn commands(root: &Path, visual_studio: bool, msvc: Option<&Path>) -> Vec<Co
 
 /// [`commands`] for the sources and projects `walk` found.
 fn commands_of(walk: Walk, root: &Path, visual_studio: bool, msvc: Option<&Path>) -> Vec<Command> {
-    let mut projects: Vec<Project> = if visual_studio {
-        walk.projects.iter().filter_map(|path| Project::read(path, root, msvc)).collect()
-    } else {
-        Vec::new()
-    };
+    let mut projects: Vec<Project> =
+        if visual_studio { walk.projects.iter().filter_map(|path| Project::read(path, root, msvc)).collect() } else { Vec::new() };
     // The project compiling the most files gives the flags of the rest.
     projects.sort_by_key(|project| std::cmp::Reverse(project.files.len()));
     let mut listed = HashSet::new();
@@ -220,7 +218,9 @@ impl Walk {
                 if SKIPPED.contains(&name.as_ref()) {
                     continue;
                 }
-                if (top && (BUILD_DIRS.contains(&name.as_ref()) || name.starts_with("cmake-build-"))) || path.join("CMakeCache.txt").is_file() {
+                if (top && (BUILD_DIRS.contains(&name.as_ref()) || name.starts_with("cmake-build-")))
+                    || path.join("CMakeCache.txt").is_file()
+                {
                     self.visit_build(&path, BUILD_DEPTH);
                 } else {
                     dirs.push(path);
@@ -368,7 +368,9 @@ impl Project {
                 .and_then(|node| node.text())
                 .unwrap_or_default()
         };
-        let list = |name: &str| setting(name).split(';').map(str::trim).filter(|item| !item.is_empty() && !item.contains("%(")).collect::<Vec<_>>();
+        let list = |name: &str| {
+            setting(name).split(';').map(str::trim).filter(|item| !item.is_empty() && !item.contains("%(")).collect::<Vec<_>>()
+        };
         // MSVC's target, and its headers: a clangd that can't ask Visual
         // Studio's installer (a MinGW build) finds neither by itself.
         let target = match group.and_then(|group| group.attribute("Condition")) {
@@ -418,7 +420,8 @@ fn msvc_tools() -> Option<PathBuf> {
             };
             for edition in editions.flatten() {
                 let vc = edition.path().join("VC");
-                let Ok(version) = std::fs::read_to_string(vc.join("Auxiliary").join("Build").join("Microsoft.VCToolsVersion.default.txt")) else {
+                let Ok(version) = std::fs::read_to_string(vc.join("Auxiliary").join("Build").join("Microsoft.VCToolsVersion.default.txt"))
+                else {
                     continue;
                 };
                 let version = version.trim();
@@ -483,7 +486,10 @@ mod tests {
         write_file(&src.join("render/New.cpp"), "");
         write_file(&root.join("build/CMakeCache.txt"), "");
         write_file(&root.join("build/CMakeFiles/3.31/CompilerIdCXX/CMakeCXXCompilerId.cpp"), "");
-        write_file(&root.join("build/ZERO_CHECK.vcxproj"), r#"<?xml version="1.0"?><Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003"></Project>"#);
+        write_file(
+            &root.join("build/ZERO_CHECK.vcxproj"),
+            r#"<?xml version="1.0"?><Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003"></Project>"#,
+        );
         let project = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <Project DefaultTargets="Build" ToolsVersion="17.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
@@ -576,7 +582,10 @@ mod tests {
     fn without_a_build_the_usual_folders_are_included() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        write_file(&root.join("CMakeLists.txt"), "project(x)\nset(CMAKE_CXX_STANDARD 20) # newest\ntarget_compile_features(x PRIVATE c_std_11)\n");
+        write_file(
+            &root.join("CMakeLists.txt"),
+            "project(x)\nset(CMAKE_CXX_STANDARD 20) # newest\ntarget_compile_features(x PRIVATE c_std_11)\n",
+        );
         write_file(&root.join("src/a/b.cpp"), "");
         write_file(&root.join("src/c.c"), "");
         write_file(&root.join("build/gen.cpp"), "");

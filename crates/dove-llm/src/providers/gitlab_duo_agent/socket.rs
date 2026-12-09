@@ -16,7 +16,10 @@ use tungstenite::{
 pub(crate) enum Frame {
     Text(String),
     /// The server (or the connection) closed: the close code and reason.
-    Closed { code: u16, reason: String },
+    Closed {
+        code: u16,
+        reason: String,
+    },
 }
 
 pub(crate) trait Socket: Send {
@@ -72,7 +75,8 @@ impl Socket for Tungstenite {
                 Ok(Message::Text(text)) => return Ok(Some(Frame::Text(text.as_str().to_owned()))),
                 Ok(Message::Binary(bytes)) => return Ok(Some(Frame::Text(String::from_utf8_lossy(&bytes).into_owned()))),
                 Ok(Message::Close(frame)) => {
-                    let (code, reason) = frame.map_or((1005, String::new()), |frame| (u16::from(frame.code), frame.reason.as_str().to_owned()));
+                    let (code, reason) =
+                        frame.map_or((1005, String::new()), |frame| (u16::from(frame.code), frame.reason.as_str().to_owned()));
                     return Ok(Some(Frame::Closed { code, reason }));
                 }
                 // Pings are answered inside tungstenite on the next read/write.

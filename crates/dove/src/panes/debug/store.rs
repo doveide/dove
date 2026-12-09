@@ -23,8 +23,8 @@ use dove_dap::{
     AdapterCommand, AdapterId, LaunchConfig, RequestKind, install, launch,
     process::ProcessInfo,
     protocol::{
-        DataBreakpoint, EvaluateResponse, ExceptionBreakpointsFilter, OutputEvent, Scope, Source,
-        SourceBreakpoint, StackFrame, StoppedEvent, Variable,
+        DataBreakpoint, EvaluateResponse, ExceptionBreakpointsFilter, OutputEvent, Scope, Source, SourceBreakpoint, StackFrame,
+        StoppedEvent, Variable,
     },
     session::{Granularity, Session, SessionEvent, StartOptions, Started},
 };
@@ -72,10 +72,14 @@ pub enum Phase {
         config: LaunchConfig,
         command: AdapterCommand,
     },
-    Starting { config: LaunchConfig },
+    Starting {
+        config: LaunchConfig,
+    },
     Live(Live),
     /// The last session ended (`message`: why, or how the program exited).
-    Ended { message: SharedString },
+    Ended {
+        message: SharedString,
+    },
 }
 
 /// Whether the program runs or waits.
@@ -155,10 +159,7 @@ impl FrameCode {
             return FrameCode::File(path.to_path_buf());
         }
         if source.has_reference() {
-            return FrameCode::Served {
-                path: served_path(source),
-                disassembly: source.module().is_some(),
-            };
+            return FrameCode::Served { path: served_path(source), disassembly: source.module().is_some() };
         }
         FrameCode::Missing
     }
@@ -225,11 +226,7 @@ pub struct Watchpoint {
 
 impl Live {
     pub fn session(&self) -> Option<&Arc<Session>> {
-        self.sessions
-            .iter()
-            .find(|(id, _)| *id == self.active)
-            .or_else(|| self.sessions.first())
-            .map(|(_, session)| session)
+        self.sessions.iter().find(|(id, _)| *id == self.active).or_else(|| self.sessions.first()).map(|(_, session)| session)
     }
 
     pub fn adapter(&self) -> AdapterId {
@@ -491,8 +488,7 @@ fn state_path(root: &Path) -> PathBuf {
 
 /// The project folder the workspace has open.
 fn project_root(cx: &App) -> Option<PathBuf> {
-    cx.try_global::<PaneDeps>()
-        .map(|deps| deps.project.read(cx).root().to_path_buf())
+    cx.try_global::<PaneDeps>().map(|deps| deps.project.read(cx).root().to_path_buf())
 }
 
 impl DebugStore {
@@ -503,10 +499,8 @@ impl DebugStore {
             return;
         }
         self.root = Some(root.to_path_buf());
-        self.persisted = std::fs::read_to_string(state_path(root))
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
+        self.persisted =
+            std::fs::read_to_string(state_path(root)).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
         self.statuses.clear();
         self.revision += 1;
         cx.notify();
@@ -555,10 +549,7 @@ impl DebugStore {
 
     /// Whether a session runs, or is on its way.
     pub fn is_active(&self) -> bool {
-        matches!(
-            self.phase,
-            Phase::Preparing | Phase::Building { .. } | Phase::Starting { .. } | Phase::Live(_)
-        )
+        matches!(self.phase, Phase::Preparing | Phase::Building { .. } | Phase::Starting { .. } | Phase::Live(_))
     }
 
     /// The agent driving the session (see [`super::driver`]).
@@ -631,12 +622,7 @@ impl DebugStore {
             return Vec::new();
         };
         let key = path_key(path);
-        let shown_here = |ix: usize| {
-            live.code
-                .get(ix)
-                .and_then(FrameCode::path)
-                .is_some_and(|shown| path_key(shown) == key)
-        };
+        let shown_here = |ix: usize| live.code.get(ix).and_then(FrameCode::path).is_some_and(|shown| path_key(shown) == key);
         let mut pointers = Vec::new();
         if let Some(stop) = live.frames.get(live.stop_frame).filter(|_| shown_here(live.stop_frame)) {
             let kind = if live.panic().is_some() { Pointer::Panic } else { Pointer::Stop };
@@ -830,11 +816,7 @@ impl DebugStore {
         for (asked, got) in requested.iter().zip(set) {
             self.statuses.insert(
                 (key.clone(), asked.line),
-                BreakpointStatus {
-                    id: got.id,
-                    verified: got.verified,
-                    message: got.message.clone().map(Into::into),
-                },
+                BreakpointStatus { id: got.id, verified: got.verified, message: got.message.clone().map(Into::into) },
             );
         }
         self.revision += 1;
@@ -845,19 +827,13 @@ impl DebugStore {
 
     pub fn set_exception_filter(&mut self, filter: &str, on: bool, cx: &mut Context<Self>) {
         let Some((adapter, _)) = self.current_filters() else { return };
-        let mut enabled: Vec<String> = self
-            .exception_filters()
-            .into_iter()
-            .filter(|(_, enabled)| *enabled)
-            .map(|(filter, _)| filter.filter)
-            .collect();
+        let mut enabled: Vec<String> =
+            self.exception_filters().into_iter().filter(|(_, enabled)| *enabled).map(|(filter, _)| filter.filter).collect();
         enabled.retain(|existing| existing != filter);
         if on {
             enabled.push(filter.to_owned());
         }
-        self.persisted
-            .exception_filters
-            .insert(adapter.label().to_owned(), enabled.clone());
+        self.persisted.exception_filters.insert(adapter.label().to_owned(), enabled.clone());
         self.save(cx);
         cx.notify();
         let Some(live) = self.live() else { return };
@@ -865,9 +841,7 @@ impl DebugStore {
         self.tasks.push(cx.spawn(async move |this, cx| {
             for session in sessions {
                 if let Err(err) = session.set_exception_breakpoints(&enabled).await {
-                    let _ = this.update(cx, |this, cx| {
-                        this.push_console(LineKind::Error, format!("Exception breakpoints: {err}"), cx)
-                    });
+                    let _ = this.update(cx, |this, cx| this.push_console(LineKind::Error, format!("Exception breakpoints: {err}"), cx));
                 }
             }
         }));
@@ -957,17 +931,8 @@ impl DebugStore {
             self.fail_quietly("Could not start the build".to_owned(), cx);
             return;
         };
-        self.push_console(
-            LineKind::Info,
-            "Building the project first: it has no run target yet".to_owned(),
-            cx,
-        );
-        self.configuring = Some(Configuring {
-            run: Some(run),
-            root,
-            active_file,
-            generation: build::run_generation(cx),
-        });
+        self.push_console(LineKind::Info, "Building the project first: it has no run target yet".to_owned(), cx);
+        self.configuring = Some(Configuring { run: Some(run), root, active_file, generation: build::run_generation(cx) });
         self.show_build(cx);
     }
 
@@ -979,9 +944,7 @@ impl DebugStore {
         if let Phase::Building { run, config, .. } = &self.phase
             && let Some(why) = build::replaced(*run, cx)
         {
-            self.phase = Phase::Ended {
-                message: format!("{why}: {} was not started", config.name).into(),
-            };
+            self.phase = Phase::Ended { message: format!("{why}: {} was not started", config.name).into() };
             cx.notify();
             return;
         }
@@ -1067,10 +1030,7 @@ impl DebugStore {
         self.phase = Phase::Installing {
             adapter,
             config: config.clone(),
-            progress: install::Progress {
-                message: format!("Installing {}…", adapter.label()),
-                fraction: None,
-            },
+            progress: install::Progress { message: format!("Installing {}…", adapter.label()), fraction: None },
             cancel: cancel.clone(),
         };
         self.push_console(LineKind::Info, format!("Installing {}: {}", adapter.label(), install::describe(adapter)), cx);
@@ -1112,19 +1072,11 @@ impl DebugStore {
                     }
                     Err(_) if cancel.load(Ordering::Relaxed) => {
                         this.push_console(LineKind::Info, format!("Installing {} was cancelled", adapter.label()), cx);
-                        this.phase = Phase::NeedsAdapter {
-                            adapter,
-                            how: install::describe(adapter).into(),
-                            config,
-                        };
+                        this.phase = Phase::NeedsAdapter { adapter, how: install::describe(adapter).into(), config };
                         cx.notify();
                     }
                     Err(err) => {
-                        this.phase = Phase::NeedsAdapter {
-                            adapter,
-                            how: install::describe(adapter).into(),
-                            config,
-                        };
+                        this.phase = Phase::NeedsAdapter { adapter, how: install::describe(adapter).into(), config };
                         this.push_console(LineKind::Error, format!("Installing {} failed: {err}", adapter.label()), cx);
                         this.notify_window(NoticeLevel::Error, format!("Installing {} failed: {err}", adapter.label()), cx);
                         cx.notify();
@@ -1196,9 +1148,7 @@ impl DebugStore {
         if success {
             self.launch(config, command, cx);
         } else {
-            self.phase = Phase::Ended {
-                message: format!("The build failed: {} was not started", config.name).into(),
-            };
+            self.phase = Phase::Ended { message: format!("The build failed: {} was not started", config.name).into() };
             cx.notify();
         }
     }
@@ -1348,11 +1298,7 @@ impl DebugStore {
     // Events.
 
     fn session_by_id(&self, id: u64) -> Option<Arc<Session>> {
-        self.live()?
-            .sessions
-            .iter()
-            .find(|(session, _)| *session == id)
-            .map(|(_, session)| session.clone())
+        self.live()?.sessions.iter().find(|(session, _)| *session == id).map(|(_, session)| session.clone())
     }
 
     fn on_event(&mut self, id: u64, event: SessionEvent, cx: &mut Context<Self>) {
@@ -1431,9 +1377,7 @@ impl DebugStore {
             SessionEvent::Invalidated if active => self.reload_frame(cx),
             // Delve and CodeLLDB run the program with their own stdio, so its
             // output is theirs; their own startup line is not the program's.
-            SessionEvent::Log(line) if !line.starts_with("DAP server listening at") => {
-                self.push_console(LineKind::Stdout, line, cx)
-            }
+            SessionEvent::Log(line) if !line.starts_with("DAP server listening at") => self.push_console(LineKind::Stdout, line, cx),
             _ => {}
         }
     }
@@ -1485,10 +1429,7 @@ impl DebugStore {
         let Some(live) = self.live_mut() else { return };
         live.epoch += 1;
         let text = stopped.text.clone().or(stopped.description.clone());
-        live.status = Status::Paused {
-            reason: stopped.reason.clone().into(),
-            text: text.map(Into::into),
-        };
+        live.status = Status::Paused { reason: stopped.reason.clone().into(), text: text.map(Into::into) };
         let thread = stopped.thread_id.or(live.thread).or_else(|| live.threads.first().map(|row| row.id));
         live.thread = thread;
         for row in &mut live.threads {
@@ -1614,7 +1555,9 @@ impl DebugStore {
                         live.frame = if panicked {
                             printed_place
                                 .as_ref()
-                                .and_then(|place| printed_frame(live.code.iter().map(FrameCode::path).zip(frames.iter().map(|frame| frame.line)), place))
+                                .and_then(|place| {
+                                    printed_frame(live.code.iter().map(FrameCode::path).zip(frames.iter().map(|frame| frame.line)), place)
+                                })
                                 .or_else(|| live.code.iter().position(own))
                                 .or_else(|| live.code.iter().position(FrameCode::is_file))
                                 .unwrap_or(0)
@@ -1726,12 +1669,8 @@ impl DebugStore {
                 match result {
                     Ok(scopes) => {
                         live.scopes = scopes;
-                        let open: Vec<i64> = live
-                            .scopes
-                            .iter()
-                            .filter(|scope| !closed_by_default(scope))
-                            .map(|scope| scope.variables_reference)
-                            .collect();
+                        let open: Vec<i64> =
+                            live.scopes.iter().filter(|scope| !closed_by_default(scope)).map(|scope| scope.variables_reference).collect();
                         let reopened: Vec<i64> = live
                             .scopes
                             .iter()
@@ -1763,9 +1702,8 @@ impl DebugStore {
                 Ok(text) => text,
                 Err(err) => {
                     let name = source.name.clone().unwrap_or_default();
-                    let _ = this.update(cx, |this, cx| {
-                        this.push_console(LineKind::Error, format!("Reading the code of {name}: {err}"), cx)
-                    });
+                    let _ =
+                        this.update(cx, |this, cx| this.push_console(LineKind::Error, format!("Reading the code of {name}: {err}"), cx));
                     return;
                 }
             };
@@ -1930,12 +1868,7 @@ impl DebugStore {
                 if live.watchpoints.iter().any(|watchpoint| watchpoint.data_id == data_id) {
                     return;
                 }
-                live.watchpoints.push(Watchpoint {
-                    name: shown.clone(),
-                    data_id,
-                    description: info.description.into(),
-                    verified: None,
-                });
+                live.watchpoints.push(Watchpoint { name: shown.clone(), data_id, description: info.description.into(), verified: None });
                 this.send_watchpoints(cx);
             });
         });
@@ -1978,7 +1911,11 @@ impl DebugStore {
                             if let Some(watchpoint) = live.watchpoints.iter_mut().find(|watchpoint| &watchpoint.data_id == id) {
                                 watchpoint.verified = Some(breakpoint.verified);
                                 if !breakpoint.verified {
-                                    failed.push(format!("{}: {}", watchpoint.name, breakpoint.message.unwrap_or_else(|| "not set".to_owned())));
+                                    failed.push(format!(
+                                        "{}: {}",
+                                        watchpoint.name,
+                                        breakpoint.message.unwrap_or_else(|| "not set".to_owned())
+                                    ));
                                 }
                             }
                         }
@@ -2104,11 +2041,7 @@ impl DebugStore {
             if (flat && default_open) || (!others && !default_open) {
                 continue;
             }
-            let open = if default_open {
-                !self.collapsed_scopes.contains(&key)
-            } else {
-                self.expanded.contains(&key)
-            };
+            let open = if default_open { !self.collapsed_scopes.contains(&key) } else { self.expanded.contains(&key) };
             rows.push(VarRow {
                 key: key.clone(),
                 depth: 0,
@@ -2140,15 +2073,13 @@ impl DebugStore {
             return false;
         };
         !live.scopes.is_empty()
-            && live
-                .scopes
-                .iter()
-                .filter(|scope| !closed_by_default(scope))
-                .all(|scope| match live.children.get(&scope.variables_reference) {
+            && live.scopes.iter().filter(|scope| !closed_by_default(scope)).all(|scope| {
+                match live.children.get(&scope.variables_reference) {
                     Some(Children::Loaded(variables)) => variables.is_empty(),
                     Some(Children::Loading | Children::Failed(_)) => false,
                     None => scope.variables_reference <= 0,
-                })
+                }
+            })
     }
 
     /// The watch expressions as rows, with their values and open children.
@@ -2167,13 +2098,9 @@ impl DebugStore {
                     value_kind(&value.result),
                 ),
                 Some(WatchValue::Error(err)) => (err.clone(), None, None, 0, ValueKind::Other),
-                Some(WatchValue::Unavailable(reason)) => (
-                    SharedString::new_static("not available in this frame"),
-                    Some(reason.clone()),
-                    None,
-                    0,
-                    ValueKind::Other,
-                ),
+                Some(WatchValue::Unavailable(reason)) => {
+                    (SharedString::new_static("not available in this frame"), Some(reason.clone()), None, 0, ValueKind::Other)
+                }
                 Some(WatchValue::Pending) => (SharedString::new_static("…"), None, None, 0, ValueKind::Other),
                 None => (SharedString::new_static("not available"), None, None, 0, ValueKind::Other),
             };
@@ -2251,7 +2178,11 @@ impl DebugStore {
 
     // Stepping.
 
-    fn with_session(&mut self, cx: &mut Context<Self>, run: impl AsyncFnOnce(Arc<Session>, i64) -> Result<(), dove_dap::client::ClientError> + 'static) {
+    fn with_session(
+        &mut self,
+        cx: &mut Context<Self>,
+        run: impl AsyncFnOnce(Arc<Session>, i64) -> Result<(), dove_dap::client::ClientError> + 'static,
+    ) {
         let Some(live) = self.live() else { return };
         let Some(session) = live.session().cloned() else { return };
         let thread = live.thread.or_else(|| live.threads.first().map(|row| row.id)).unwrap_or(0);
@@ -2325,9 +2256,7 @@ impl DebugStore {
                 if own.is_some() && build::running_id(cx) == own {
                     build::stop(cx);
                 }
-                self.phase = Phase::Ended {
-                    message: "Stopped before the program started".into(),
-                };
+                self.phase = Phase::Ended { message: "Stopped before the program started".into() };
                 self.tasks.clear();
                 cx.notify();
             }
@@ -2402,11 +2331,7 @@ impl DebugStore {
     // Workspace.
 
     /// Run `f` on the workspace, in the window debugging started from.
-    fn with_workspace(
-        &self,
-        cx: &mut Context<Self>,
-        f: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
-    ) {
+    fn with_workspace(&self, cx: &mut Context<Self>, f: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static) {
         let Some(workspace) = cx.try_global::<PaneDeps>().map(|deps| deps.workspace.clone()) else {
             return;
         };
@@ -2510,9 +2435,7 @@ fn stop_on_panics(config: &mut LaunchConfig) {
 /// where the user looks, not the line inside the function.
 fn printed_frame<'a>(frames: impl IntoIterator<Item = (Option<&'a Path>, u32)>, place: &crate::pages::run::log::Place) -> Option<usize> {
     let wanted = path_key(&place.path);
-    frames
-        .into_iter()
-        .position(|(path, line)| line == place.line && path.is_some_and(|path| Path::new(&path_key(path)).ends_with(&wanted)))
+    frames.into_iter().position(|(path, line)| line == place.line && path.is_some_and(|path| Path::new(&path_key(path)).ends_with(&wanted)))
 }
 
 /// Whether a frame (by its name) is the panic hook's `rust_panic`
@@ -2591,16 +2514,12 @@ fn served_path(source: &Source) -> PathBuf {
         Some(_) => source.path.as_deref().and_then(|path| path.rsplit(['/', '\\']).next()),
         None => source.name.as_deref(),
     };
-    std::env::temp_dir()
-        .join("dove-debug-sources")
-        .join(sanitize(name.filter(|name| !name.is_empty()).unwrap_or("source")))
+    std::env::temp_dir().join("dove-debug-sources").join(sanitize(name.filter(|name| !name.is_empty()).unwrap_or("source")))
 }
 
 /// A file name safe to write.
 fn sanitize(name: &str) -> String {
-    name.chars()
-        .map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '`') { c } else { '_' })
-        .collect()
+    name.chars().map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '`') { c } else { '_' }).collect()
 }
 
 /// The configuration F5 debugs: the first of `.dove/launch.json` (or
@@ -2633,8 +2552,7 @@ fn pick_config(
     }
     Err(match file_error {
         Some(err) => err,
-        None => "Nothing to debug: no .dove/launch.json, no run target, and the file in front is not a script dove can debug"
-            .to_owned(),
+        None => "Nothing to debug: no .dove/launch.json, no run target, and the file in front is not a script dove can debug".to_owned(),
     })
 }
 
@@ -2698,10 +2616,7 @@ mod tests {
         }));
         let code = FrameCode::of(&ntdll);
         assert!(code.is_disassembly());
-        assert_eq!(
-            code.path().and_then(Path::file_name).and_then(|name| name.to_str()),
-            Some("ntdll.dll`NtWaitForWorkViaWorkerFactory")
-        );
+        assert_eq!(code.path().and_then(Path::file_name).and_then(|name| name.to_str()), Some("ntdll.dll`NtWaitForWorkViaWorkerFactory"));
         // A served source that is not disassembly (js-debug's eval code).
         let eval = FrameCode::of(&frame(serde_json::json!({"name": "<eval>/VM12", "sourceReference": 12})));
         assert!(!eval.is_disassembly() && !eval.is_file());
@@ -2714,7 +2629,10 @@ mod tests {
 
     #[test]
     fn a_stop_says_why_where_and_on_which_thread() {
-        let paused = |reason: &str, text: Option<&str>| Status::Paused { reason: reason.to_owned().into(), text: text.map(|text| text.to_owned().into()) };
+        let paused = |reason: &str, text: Option<&str>| Status::Paused {
+            reason: reason.to_owned().into(),
+            text: text.map(|text| text.to_owned().into()),
+        };
         let mut top = frame(serde_json::json!({"name": "gutter.rs", "path": "/code/dove/crates/dove-git/src/gutter.rs"}));
         top.line = 47;
         let line = stop_line(&paused("breakpoint", None), Some(&top), Some("main")).expect("a breakpoint says so");
@@ -2733,7 +2651,9 @@ mod tests {
 
     #[test]
     fn a_panic_in_a_track_caller_function_pauses_at_its_caller() {
-        let place = crate::pages::run::log::panic_place("thread 'main' (22768) panicked at crates/dove-git/src/gutter.rs:47:17:").expect("a panic line").1;
+        let place = crate::pages::run::log::panic_place("thread 'main' (22768) panicked at crates/dove-git/src/gutter.rs:47:17:")
+            .expect("a panic line")
+            .1;
         let gutter = Path::new("C:/code/dove/crates/dove-git/src/gutter.rs");
         let other = Path::new("C:/code/dove/crates/dove-git/src/xgutter.rs");
         // rust_panic, then the function that panicked (line 93), then its caller.

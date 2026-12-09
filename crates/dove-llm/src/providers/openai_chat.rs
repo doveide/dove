@@ -13,15 +13,14 @@ use serde_json::{Map, Value, json};
 use super::{
     Ending, IMAGE_OMITTED, Provider, Turn, copilot,
     deepseek_dsml::{DsmlHealing, Healed},
-    demote_thinking, effort_str, endpoint, merge_headers, normalize_tool_id, prepare_messages, resolve_effort, result_text,
-    same_model,
+    demote_thinking, effort_str, endpoint, merge_headers, normalize_tool_id, prepare_messages, resolve_effort, result_text, same_model,
 };
 use crate::{
     http::{self, Failure},
     sse::SseReader,
     types::{
-        Api, AuthKind, Content, Context, Effort, MaxTokensField, Message, Model, ReasoningFormat, ResolvedAuth,
-        StopReason, StreamEvent, StreamOptions,
+        Api, AuthKind, Content, Context, Effort, MaxTokensField, Message, Model, ReasoningFormat, ResolvedAuth, StopReason, StreamEvent,
+        StreamOptions,
     },
 };
 
@@ -77,7 +76,11 @@ impl Provider for ChatProvider {
                 };
                 let outcome = read_stream(turn, response.into_reader(), model, reported_cost)?;
                 // A clean `stop` with nothing in it is the known empty-completion failure: retry.
-                if outcome == StopReason::Stop && !turn.has_visible_content() && turn.msg.usage.output <= 1 && empty_retries < MAX_EMPTY_RETRIES {
+                if outcome == StopReason::Stop
+                    && !turn.has_visible_content()
+                    && turn.msg.usage.output <= 1
+                    && empty_retries < MAX_EMPTY_RETRIES
+                {
                     empty_retries += 1;
                     turn.msg.content.clear();
                     turn.msg.usage = Default::default();
@@ -99,10 +102,8 @@ fn is_effort_rejection(body: &str) -> bool {
 }
 
 fn headers(model: &Model, ctx: &Context, auth: &ResolvedAuth) -> Vec<(String, String)> {
-    let mut headers = vec![
-        ("content-type".to_owned(), "application/json".to_owned()),
-        ("accept".to_owned(), "text/event-stream".to_owned()),
-    ];
+    let mut headers =
+        vec![("content-type".to_owned(), "application/json".to_owned()), ("accept".to_owned(), "text/event-stream".to_owned())];
     // Keyless local servers get no bogus bearer.
     if auth.kind != AuthKind::None && !auth.token.is_empty() {
         headers.push(("authorization".to_owned(), format!("Bearer {}", auth.token)));
@@ -153,9 +154,8 @@ fn build_body(model: &Model, ctx: &Context, opts: &StreamOptions, effort: Option
     let messages = prepare_messages(model, &ctx.messages);
     let mut wire = Vec::new();
     let shared = Context::shared_system_len(&ctx.system);
-    let blocks = |blocks: &[String]| -> String {
-        blocks.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n")
-    };
+    let blocks =
+        |blocks: &[String]| -> String { blocks.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n") };
     let (mut system, own) = (blocks(&ctx.system[..shared]), blocks(&ctx.system[shared..]));
     let mut converted = convert_messages(model, &messages);
     if !own.is_empty() {
@@ -163,7 +163,7 @@ fn build_body(model: &Model, ctx: &Context, opts: &StreamOptions, effort: Option
             Some(first) => match &mut first["content"] {
                 Value::String(text) => *text = format!("{own}\n\n{text}"),
                 Value::Array(parts) => parts.insert(0, json!({ "type": "text", "text": own })),
-                _ => {},
+                _ => {}
             },
             None if system.is_empty() => system = own,
             None => system = format!("{system}\n\n{own}"),
@@ -225,7 +225,8 @@ fn apply_reasoning(body: &mut Value, model: &Model, effort: Option<Effort>) {
         }
         ReasoningFormat::OpenRouter => {
             if let Some(effort) = effort {
-                body["reasoning"] = if compat.reasoning_effort { json!({ "effort": effort_str(effort) }) } else { json!({ "enabled": true }) };
+                body["reasoning"] =
+                    if compat.reasoning_effort { json!({ "effort": effort_str(effort) }) } else { json!({ "enabled": true }) };
             }
         }
         ReasoningFormat::Zai => {
@@ -316,7 +317,9 @@ fn convert_messages(model: &Model, messages: &[Message]) -> Vec<Value> {
                         Content::Text { text: chunk, .. } => text.push_str(chunk),
                         Content::Thinking { thinking, thinking_signature } if same => {
                             // The field it streamed in replays it, or DeepSeek's `reasoning_content`.
-                            if let Some(field) = REASONING_FIELDS.iter().copied().find(|field| thinking_signature.as_deref() == Some(*field)) {
+                            if let Some(field) =
+                                REASONING_FIELDS.iter().copied().find(|field| thinking_signature.as_deref() == Some(*field))
+                            {
                                 if replay.is_some() {
                                     own_reasoning.push(thinking);
                                 } else {
@@ -336,7 +339,11 @@ fn convert_messages(model: &Model, messages: &[Message]) -> Vec<Value> {
                                 "type": "function",
                                 "function": { "name": name, "arguments": arguments.to_string() },
                             }));
-                            if let Some(detail) = thought_signature.as_deref().and_then(|sig| serde_json::from_str::<Value>(sig).ok()).filter(Value::is_object) {
+                            if let Some(detail) = thought_signature
+                                .as_deref()
+                                .and_then(|sig| serde_json::from_str::<Value>(sig).ok())
+                                .filter(Value::is_object)
+                            {
                                 details.push(detail);
                             }
                         }
@@ -513,7 +520,9 @@ fn read_stream(turn: &mut Turn<'_>, body: impl Read, model: &Model, reported_cos
         let delta = &choice["delta"];
         if delta.is_object() {
             // Reasoning: the first non-empty field this chunk carries.
-            if let Some((field, text)) = REASONING_FIELDS.iter().find_map(|field| delta[*field].as_str().filter(|t| !t.is_empty()).map(|t| (*field, t))) {
+            if let Some((field, text)) =
+                REASONING_FIELDS.iter().find_map(|field| delta[*field].as_str().filter(|t| !t.is_empty()).map(|t| (*field, t)))
+            {
                 let index = match open {
                     Some(Open::Thinking(index)) => index,
                     _ => {
@@ -658,7 +667,13 @@ fn push_text(turn: &mut Turn<'_>, open: &mut Option<Open>, tokens: &mut Option<S
 /// What [`DsmlHealing`] made of DeepSeek's visible text: text, `<think>`
 /// reasoning (unless a reasoning field streams it already), and the tool
 /// calls it wrote as text, as structured calls.
-fn apply_healed(turn: &mut Turn<'_>, open: &mut Option<Open>, tokens: &mut Option<SpecialTokens>, events: Vec<Healed>, reasoning_seen: bool) {
+fn apply_healed(
+    turn: &mut Turn<'_>,
+    open: &mut Option<Open>,
+    tokens: &mut Option<SpecialTokens>,
+    events: Vec<Healed>,
+    reasoning_seen: bool,
+) {
     for event in events {
         match event {
             Healed::Text(text) => push_text(turn, open, tokens, &text),
@@ -811,7 +826,12 @@ mod tests {
             "data: [DONE]\n\n",
         );
         let (base, requests) = serve(vec![sse(sse_body)]);
-        let compat = Compat { reasoning_format: ReasoningFormat::OpenRouter, reasoning_effort: true, usage_in_streaming: true, ..Default::default() };
+        let compat = Compat {
+            reasoning_format: ReasoningFormat::OpenRouter,
+            reasoning_effort: true,
+            usage_in_streaming: true,
+            ..Default::default()
+        };
         let mut model = chat(&base, "openrouter", "anthropic/claude-sonnet-5", compat);
         model.thinking = Some(ThinkingSpec { mode: ThinkingMode::Effort, efforts: vec![Effort::Low, Effort::High], budgets: None });
         let ctx = Context { system: vec!["sys".into()], messages: vec![user("go")], tools: vec![read_tool()] };
@@ -848,7 +868,8 @@ mod tests {
             "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":256}}\n\n",
         );
         let (base, requests) = serve(vec![sse(sse_body)]);
-        let compat = Compat { developer_role: true, max_tokens_field: MaxTokensField::MaxTokens, mistral_tool_ids: true, ..Default::default() };
+        let compat =
+            Compat { developer_role: true, max_tokens_field: MaxTokensField::MaxTokens, mistral_tool_ids: true, ..Default::default() };
         let model = chat(&base, "lm-studio", "qwen3", compat);
         let assistant = Message::Assistant(AssistantMessage {
             content: vec![
@@ -908,7 +929,8 @@ mod tests {
         let (base, requests) = serve(vec![(429, "application/json", limited.to_vec()), (429, "application/json", limited.to_vec())]);
         let ctx = Context { system: vec![], messages: vec![user("hi")], tools: vec![] };
         let started = std::time::Instant::now();
-        let (_, message) = collect(&ChatProvider, &chat(&base, "groq", "llama", Compat::default()), &ctx, &StreamOptions::default(), &api_key("k"));
+        let (_, message) =
+            collect(&ChatProvider, &chat(&base, "groq", "llama", Compat::default()), &ctx, &StreamOptions::default(), &api_key("k"));
         let error = message.error_message.unwrap();
         assert!(error.starts_with("HTTP 429"), "{error}");
         assert_eq!(crate::classify_error(None, &error), crate::ErrorClass::Retryable);
@@ -917,13 +939,15 @@ mod tests {
 
         let filtered = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"},\"finish_reason\":\"content_filter\"}]}\n\n";
         let (base, _requests) = serve(vec![sse(filtered)]);
-        let (_, message) = collect(&ChatProvider, &chat(&base, "openai", "gpt", Compat::default()), &ctx, &StreamOptions::default(), &api_key("k"));
+        let (_, message) =
+            collect(&ChatProvider, &chat(&base, "openai", "gpt", Compat::default()), &ctx, &StreamOptions::default(), &api_key("k"));
         assert_eq!(message.stop_reason, StopReason::Error);
         assert_eq!(message.error_message.as_deref(), Some("Provider finish_reason: content_filter"));
 
         let truncated = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
         let (base, _requests) = serve(vec![sse(truncated)]);
-        let (_, message) = collect(&ChatProvider, &chat(&base, "openai", "gpt", Compat::default()), &ctx, &StreamOptions::default(), &api_key("k"));
+        let (_, message) =
+            collect(&ChatProvider, &chat(&base, "openai", "gpt", Compat::default()), &ctx, &StreamOptions::default(), &api_key("k"));
         assert_eq!(crate::classify_error(None, message.error_message.as_deref().unwrap()), crate::ErrorClass::Retryable);
     }
 
@@ -1009,7 +1033,11 @@ mod tests {
         ]);
         let model = deepseek_model(&base, "deepseek", "deepseek-v4-pro");
         let opts = StreamOptions { effort: Some(Effort::High), ..Default::default() };
-        let mut ctx = Context { system: vec!["You are dove.".into(), "<agent>cwd</agent>".into()], messages: vec![user("read a and b")], tools: vec![read_tool()] };
+        let mut ctx = Context {
+            system: vec!["You are dove.".into(), "<agent>cwd</agent>".into()],
+            messages: vec![user("read a and b")],
+            tools: vec![read_tool()],
+        };
         let mut bodies: Vec<(Value, String)> = Vec::new();
         for step in 0..4 {
             let (_, message) = collect(&ChatProvider, &model, &ctx, &opts, &api_key("ds"));
@@ -1017,10 +1045,14 @@ mod tests {
             bodies.push((request.body, String::from_utf8(request.raw).unwrap()));
             // DeepSeek bills cache hits apart: they are cache reads, the misses plain input.
             assert_eq!((message.usage.cache_read, message.usage.input, message.usage.cache_write), ([0, 1000, 1100, 1200][step], 100, 0));
-            let calls: Vec<String> = message.content.iter().filter_map(|block| match block {
-                Content::ToolCall { id, .. } => Some(id.clone()),
-                _ => None,
-            }).collect();
+            let calls: Vec<String> = message
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    Content::ToolCall { id, .. } => Some(id.clone()),
+                    _ => None,
+                })
+                .collect();
             ctx.messages.push(Message::Assistant(message));
             for id in calls {
                 ctx.messages.push(tool_result(&id, &format!("contents of {id}")));
@@ -1135,10 +1167,13 @@ mod tests {
         let openrouter = deepseek_model("https://openrouter.ai/api/v1", "openrouter", "deepseek/deepseek-v4-pro");
         let messages = vec![
             user("go"),
-            own(&openrouter, vec![
-                Content::Thinking { thinking: "Read it.".into(), thinking_signature: Some("reasoning".into()) },
-                Content::ToolCall { id: "call_1".into(), name: "read".into(), arguments: json!({}), thought_signature: None },
-            ]),
+            own(
+                &openrouter,
+                vec![
+                    Content::Thinking { thinking: "Read it.".into(), thinking_signature: Some("reasoning".into()) },
+                    Content::ToolCall { id: "call_1".into(), name: "read".into(), arguments: json!({}), thought_signature: None },
+                ],
+            ),
             tool_result("call_1", "ok"),
             own(&openrouter, vec![Content::Text { text: "Done.".into(), text_signature: None }]),
             user("and?"),

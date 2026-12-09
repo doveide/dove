@@ -102,10 +102,11 @@ pub fn parse(raw: &str, arrived: &str, stderr: bool) -> LogLine {
     let mut rest = text.trim_start();
     let mut time = None;
     // env_logger's `[2024-01-01T12:00:00Z INFO  target] message`.
-    let bracketed = rest.starts_with('[') && rest.find(']').is_some_and(|end| {
-        let inside = &rest[1..end];
-        inside.split_whitespace().any(|word| Level::parse(word).is_some())
-    });
+    let bracketed = rest.starts_with('[')
+        && rest.find(']').is_some_and(|end| {
+            let inside = &rest[1..end];
+            inside.split_whitespace().any(|word| Level::parse(word).is_some())
+        });
     let mut level = None;
     let mut target = None;
     if bracketed {
@@ -245,9 +246,7 @@ pub fn place_of(word: &str) -> Option<Place> {
     let last = parts.next()?;
     let (path, line) = match (parts.next(), parts.next()) {
         // path:line:col
-        (Some(line), Some(path)) if line.bytes().all(|b| b.is_ascii_digit()) && last.bytes().all(|b| b.is_ascii_digit()) => {
-            (path, line)
-        }
+        (Some(line), Some(path)) if line.bytes().all(|b| b.is_ascii_digit()) && last.bytes().all(|b| b.is_ascii_digit()) => (path, line),
         // path:line
         (Some(path), rest) => {
             let path = match rest {
@@ -263,15 +262,12 @@ pub fn place_of(word: &str) -> Option<Place> {
     if !SOURCE_EXTENSIONS.contains(&extension) {
         return None;
     }
-    Some(Place {
-        path: PathBuf::from(path),
-        line,
-    })
+    Some(Place { path: PathBuf::from(path), line })
 }
 
 const SOURCE_EXTENSIONS: &[&str] = &[
-    "rs", "go", "py", "js", "mjs", "cjs", "ts", "tsx", "jsx", "c", "cc", "cpp", "cxx", "h", "hpp", "cs", "java", "kt",
-    "swift", "rb", "php", "zig", "lua",
+    "rs", "go", "py", "js", "mjs", "cjs", "ts", "tsx", "jsx", "c", "cc", "cpp", "cxx", "h", "hpp", "cs", "java", "kt", "swift", "rb",
+    "php", "zig", "lua",
 ];
 
 /// `library/std/src/panicking.rs` of `/rustc/<commit>/library/std/src/panicking.rs`:
@@ -315,19 +311,12 @@ pub fn last_panic<'a>(lines: impl DoubleEndedIterator<Item = &'a str> + Clone) -
     let ix = all.iter().rposition(|line| panic_place(line).is_some())?;
     let (thread, place) = panic_place(all[ix])?;
     // The old form keeps the message on the same line, in quotes.
-    let inline = all[ix]
-        .split_once("panicked at '")
-        .and_then(|(_, rest)| rest.rsplit_once("', "))
-        .map(|(message, _)| message.to_owned());
+    let inline = all[ix].split_once("panicked at '").and_then(|(_, rest)| rest.rsplit_once("', ")).map(|(message, _)| message.to_owned());
     let message = inline
         .or_else(|| all.get(ix + 1).map(|line| line.trim().to_owned()))
         .filter(|message| !message.is_empty() && !message.starts_with("note:"))
         .unwrap_or_default();
-    Some(Panic {
-        thread,
-        place,
-        message: message.into(),
-    })
+    Some(Panic { thread, place, message: message.into() })
 }
 
 /// Lines a [`DebugLog`] keeps.
@@ -404,11 +393,7 @@ mod tests {
 
     #[test]
     fn the_designs_plain_records_split_into_their_parts() {
-        let line = parse(
-            "14:02:11.904 WARN dove-git::gutter refresh took 182ms (budget 16ms) gutter.rs:61",
-            "09:00:00.000",
-            false,
-        );
+        let line = parse("14:02:11.904 WARN dove-git::gutter refresh took 182ms (budget 16ms) gutter.rs:61", "09:00:00.000", false);
         assert_eq!(line.time.as_ref(), "14:02:11.904");
         assert_eq!(line.level, Some(Level::Warn));
         assert_eq!(line.target.as_deref(), Some("dove-git::gutter"));
@@ -418,11 +403,7 @@ mod tests {
 
     #[test]
     fn tracing_and_env_logger_records_read_the_same() {
-        let tracing = parse(
-            "2024-05-01T14:02:07.118123Z  INFO dove_settings: loaded ~/.config/dove/settings.json",
-            "x",
-            false,
-        );
+        let tracing = parse("2024-05-01T14:02:07.118123Z  INFO dove_settings: loaded ~/.config/dove/settings.json", "x", false);
         assert_eq!(tracing.time.as_ref(), "14:02:07.118");
         assert_eq!(tracing.level, Some(Level::Info));
         assert_eq!(tracing.target.as_deref(), Some("dove_settings"));
@@ -516,7 +497,10 @@ mod tests {
     #[test]
     fn a_backtrace_place_in_std_is_a_part_of_rusts_own_library() {
         let part = |path: &str| rust_library_part(Path::new(path));
-        assert_eq!(part("/rustc/90b35a6239c3d8bdabc530a6a0816f7ff89a0aaf/library/std/src/panicking.rs"), Some(PathBuf::from("library/std/src/panicking.rs")));
+        assert_eq!(
+            part("/rustc/90b35a6239c3d8bdabc530a6a0816f7ff89a0aaf/library/std/src/panicking.rs"),
+            Some(PathBuf::from("library/std/src/panicking.rs"))
+        );
         assert_eq!(part(r"/rustc/90b35a6239c/library\core\src\panicking.rs"), Some(PathBuf::from("library/core/src/panicking.rs")));
         assert_eq!(part("src/main.rs"), None);
         assert_eq!(part("/home/me/rustc/abc/library/x.rs"), None);

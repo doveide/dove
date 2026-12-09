@@ -123,8 +123,11 @@ fn name(path: &str) -> &str {
 /// had its line endings changed on the way still matches.
 fn line_set(text: &str) -> Vec<u64> {
     let lines = LineIndex::new(text);
-    let mut hashes: Vec<u64> =
-        (0..lines.len()).map(|line| lines.line(text, line).trim()).filter(|line| !line.is_empty()).map(|line| fnv1a(0, line.as_bytes())).collect();
+    let mut hashes: Vec<u64> = (0..lines.len())
+        .map(|line| lines.line(text, line).trim())
+        .filter(|line| !line.is_empty())
+        .map(|line| fnv1a(0, line.as_bytes()))
+        .collect();
     hashes.sort_unstable();
     hashes
 }
@@ -210,7 +213,8 @@ mod tests {
 
     #[test]
     fn empty_and_blank_files_are_never_renames() {
-        let renames = find_renames(&[file("a.txt", ""), file("b.txt", "\n\n")], &[file("c.txt", ""), file("d.txt", "\n\n\n")], RENAME_THRESHOLD);
+        let renames =
+            find_renames(&[file("a.txt", ""), file("b.txt", "\n\n")], &[file("c.txt", ""), file("d.txt", "\n\n\n")], RENAME_THRESHOLD);
         assert!(renames.pairs.is_empty());
     }
 
@@ -220,7 +224,8 @@ mod tests {
         let edited: Vec<String> = texts.iter().map(|text| text.clone() + "// moved\n").collect();
         let old_paths: Vec<String> = (0..120).map(|n| format!("old/file_{n}.rs")).collect();
         // Files 0..60 keep their name in a new directory; the rest are renamed outright.
-        let new_paths: Vec<String> = (0..120).map(|n| if n < 60 { format!("new/file_{n}.rs") } else { format!("new/renamed_{n}.rs") }).collect();
+        let new_paths: Vec<String> =
+            (0..120).map(|n| if n < 60 { format!("new/file_{n}.rs") } else { format!("new/renamed_{n}.rs") }).collect();
         let deleted: Vec<FileText> = old_paths.iter().zip(&texts).map(|(path, text)| file(path, text)).collect();
         let added: Vec<FileText> = new_paths.iter().zip(&edited).map(|(path, text)| file(path, text)).collect();
         let renames = find_renames(&deleted, &added, RENAME_THRESHOLD);

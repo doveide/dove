@@ -198,18 +198,11 @@ impl LibSyms {
         };
         let name = strings.get(entry.symbol as usize)?;
         // The symbol's own frame (the others are what was inlined at its start).
-        let frame = entry.frames.as_ref().and_then(|frames| {
-            frames
-                .iter()
-                .find(|frame| frame.function == Some(entry.symbol))
-                .or(frames.last())
-        });
+        let frame =
+            entry.frames.as_ref().and_then(|frames| frames.iter().find(|frame| frame.function == Some(entry.symbol)).or(frames.last()));
         Some(Symbol {
             name,
-            file: frame
-                .and_then(|frame| frame.file)
-                .and_then(|file| strings.get(file as usize))
-                .map(String::as_str),
+            file: frame.and_then(|frame| frame.file).and_then(|file| strings.get(file as usize)).map(String::as_str),
             line: frame.and_then(|frame| frame.line).unwrap_or(0),
         })
     }
@@ -240,9 +233,7 @@ pub fn sniff(bytes: &[u8]) -> bool {
 pub fn parse(bytes: &[u8], sidecar: Option<&[u8]>, name: &str) -> Result<Profile, String> {
     let raw: Raw = serde_json::from_slice(bytes).map_err(|err| format!("Not a Firefox profile: {err}"))?;
     let syms: Option<Syms> = match sidecar {
-        Some(bytes) => {
-            Some(serde_json::from_slice(bytes).map_err(|err| format!("Unreadable samply symbol file: {err}"))?)
-        }
+        Some(bytes) => Some(serde_json::from_slice(bytes).map_err(|err| format!("Unreadable samply symbol file: {err}"))?),
         None => None,
     };
     let product = raw.meta.product.clone().filter(|product| !product.is_empty());
@@ -279,12 +270,8 @@ pub fn parse(bytes: &[u8], sidecar: Option<&[u8]>, name: &str) -> Result<Profile
     let sym_strings = syms.as_ref().map_or(&empty, |syms| &syms.string_table);
 
     // Sample times, made relative to the first sample of any thread.
-    let first_time = raw
-        .threads
-        .iter()
-        .filter_map(|thread| sample_times(&thread.samples).into_iter().reduce(f64::min))
-        .reduce(f64::min)
-        .unwrap_or(0.);
+    let first_time =
+        raw.threads.iter().filter_map(|thread| sample_times(&thread.samples).into_iter().reduce(f64::min)).reduce(f64::min).unwrap_or(0.);
 
     let shared_strings = raw.shared.as_ref().and_then(|shared| shared.string_array.as_ref());
     for thread in &raw.threads {
@@ -317,15 +304,10 @@ pub fn parse(bytes: &[u8], sidecar: Option<&[u8]>, name: &str) -> Result<Profile
                 .get(func)
                 .copied()
                 .flatten()
-                .and_then(|resource| {
-                    thread.resource_table.as_ref()?.lib.get(usize::try_from(resource).ok()?).copied().flatten()
-                })
+                .and_then(|resource| thread.resource_table.as_ref()?.lib.get(usize::try_from(resource).ok()?).copied().flatten())
                 .and_then(|lib| libs.get(usize::try_from(lib).ok()?));
             let module = lib.map(|(module, _)| *module);
-            let symbol = lib
-                .and_then(|(_, syms)| *syms)
-                .zip(address)
-                .and_then(|(syms, address)| syms.lookup(sym_strings, address));
+            let symbol = lib.and_then(|(_, syms)| *syms).zip(address).and_then(|(syms, address)| syms.lookup(sym_strings, address));
             let native = frames
                 .native_symbol
                 .get(at)
@@ -411,18 +393,12 @@ mod tests {
 
     #[test]
     fn sidecar_sits_beside_the_profile() {
-        assert_eq!(
-            sidecar_path(Path::new("/t/prof.json.gz")),
-            PathBuf::from("/t/prof.json.syms.json")
-        );
+        assert_eq!(sidecar_path(Path::new("/t/prof.json.gz")), PathBuf::from("/t/prof.json.syms.json"));
         assert_eq!(sidecar_path(Path::new("/t/p.json")), PathBuf::from("/t/p.json.syms.json"));
     }
 
     #[test]
     fn ids_match_across_spellings() {
-        assert_eq!(
-            normalized_id("cfd9926a-f780-eaaa-5f29-719cda4a3767"),
-            normalized_id("CFD9926AF780EAAA5F29719CDA4A37670")
-        );
+        assert_eq!(normalized_id("cfd9926a-f780-eaaa-5f29-719cda4a3767"), normalized_id("CFD9926AF780EAAA5F29719CDA4A37670"));
     }
 }

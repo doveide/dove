@@ -57,12 +57,7 @@ pub struct LeadPanel {
 impl LeadPanel {
     /// The block of `orchestration`; `None` only for one restored from a
     /// saved layout, which removes itself.
-    pub fn new(
-        deps: PaneDeps,
-        orchestration: Option<Entity<Orchestration>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(deps: PaneDeps, orchestration: Option<Entity<Orchestration>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let composer_deps = match orchestration.as_ref().map(|orchestration| orchestration.read(cx).session().read(cx)) {
             Some(session) => ComposerDeps { cwd: session.cwd().to_path_buf(), agent_name: session.title() },
             None => ComposerDeps { cwd: deps.project.read(cx).root().to_path_buf(), agent_name: "the lead".into() },
@@ -135,14 +130,7 @@ impl LeadPanel {
             crate::workspace::notify(window, cx, crate::project::NoticeLevel::Info, steer_placeholder(true));
             return;
         }
-        let names: Vec<String> = orchestration
-            .read(cx)
-            .session()
-            .read(cx)
-            .subagents()
-            .iter()
-            .map(|agent| agent.name.clone())
-            .collect();
+        let names: Vec<String> = orchestration.read(cx).session().read(cx).subagents().iter().map(|agent| agent.name.clone()).collect();
         let workers: Vec<&str> = names.iter().map(String::as_str).collect();
         let (worker, body) = match model::parse_steer(&text, &workers) {
             model::Steer::One(worker, body) => (Some(worker), body),
@@ -170,14 +158,9 @@ impl LeadPanel {
         // `task` call, else the latest; the lead's answer follows it. The
         // runtime's own messages (`<system-reminder>`, briefings) are not
         // prompts.
-        let task_at = items
-            .iter()
-            .rposition(|item| matches!(item, Item::Tool(call) if call.kind == ToolKind::Task));
+        let task_at = items.iter().rposition(|item| matches!(item, Item::Tool(call) if call.kind == ToolKind::Task));
         let typed = |item: &Item| matches!(item, Item::User { text, .. } if !crate::panes::agent::turns::is_injected(text));
-        let prompt_at = items[..task_at.unwrap_or(items.len())]
-            .iter()
-            .rposition(typed)
-            .or_else(|| items.iter().rposition(typed));
+        let prompt_at = items[..task_at.unwrap_or(items.len())].iter().rposition(typed).or_else(|| items.iter().rposition(typed));
         let prompt = prompt_at.and_then(|ix| match &items[ix] {
             Item::User { text, .. } => Some(clip(text, PROMPT_CHARS)),
             _ => None,
@@ -232,10 +215,7 @@ impl LeadPanel {
                     .text_size(px(13.))
                     .line_height(px(20.))
                     .text_color(t.text)
-                    .child(
-                        gpui_kit::component::text::TextView::markdown("orchestration-lead-answer", answer)
-                            .selectable(true),
-                    ),
+                    .child(gpui_kit::component::text::TextView::markdown("orchestration-lead-answer", answer).selectable(true)),
             );
         }
         for (ix, row) in rows.iter().enumerate() {
@@ -338,13 +318,7 @@ impl LeadPanel {
                             .text_color(t.text_muted)
                             .child(SharedString::from(format!("{count} · {role}"))),
                     )
-                    .child(
-                        div()
-                            .font_family(t.mono_font.clone())
-                            .text_size(px(12.))
-                            .text_color(t.text)
-                            .child(format_cost(total)),
-                    ),
+                    .child(div().font_family(t.mono_font.clone()).text_size(px(12.)).text_color(t.text).child(format_cost(total))),
             );
         for ix in order {
             let agent = &subagents[ix];
@@ -367,9 +341,7 @@ impl LeadPanel {
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
                     .managed_tooltip(|window, cx| Tooltip::new("Watch this worker").build(window, cx))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.open_worker(name.clone(), window, cx)
-                    }))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_worker(name.clone(), window, cx)))
                     .child(div().flex_none().size(px(7.)).rounded_full().bg(phase_color(phase, t)))
                     .child(flock_logo(px(18.), t))
                     .child(
@@ -438,13 +410,7 @@ impl LeadPanel {
                     line.child(Icon::new(IconName::CircleCheck).size(px(13.)).text_color(t.status_done))
                 })
                 .child(div().text_size(px(12.5)).text_color(t.text_secondary).child(SharedString::from(label)))
-                .child(
-                    div()
-                        .font_family(t.mono_font.clone())
-                        .text_size(px(12.))
-                        .text_color(t.text_muted)
-                        .child(SharedString::from(clock)),
-                ),
+                .child(div().font_family(t.mono_font.clone()).text_size(px(12.)).text_color(t.text_muted).child(SharedString::from(clock))),
         )
     }
 }
@@ -538,12 +504,7 @@ impl BasePanel for LeadPanel {
         self.orchestration.is_some() || self.empty
     }
 
-    fn on_added_to(
-        &mut self,
-        _: WeakEntity<gpui_kit::component::dock::TabGroup>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_added_to(&mut self, _: WeakEntity<gpui_kit::component::dock::TabGroup>, window: &mut Window, cx: &mut Context<Self>) {
         if self.orchestration.is_none() && !self.empty {
             remove_later(&self.deps, cx.entity(), window, cx);
         }
@@ -577,18 +538,12 @@ impl Panel for LeadPanel {
             .min_w_0()
             .overflow_hidden()
             .children(session.map(|session| agent_logo(session.info(), px(22.), &t)))
-            .child(
-                div()
-                    .flex_none()
-                    .whitespace_nowrap()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.text)
-                    .child(session.map_or_else(
-                        || SharedString::new_static("Orchestrator"),
-                        |session| SharedString::from(session.info().name.to_string()),
-                    )),
-            )
+            .child(div().flex_none().whitespace_nowrap().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(
+                session.map_or_else(
+                    || SharedString::new_static("Orchestrator"),
+                    |session| SharedString::from(session.info().name.to_string()),
+                ),
+            ))
             .children(role.map(|role| {
                 div()
                     .min_w_0()
@@ -636,12 +591,8 @@ impl Panel for LeadPanel {
 impl Render for LeadPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
-        let root = v_flex()
-            .id("orchestration-lead")
-            .track_focus(&self.focus_handle)
-            .size_full()
-            .font_family(t.ui_font.clone())
-            .text_color(t.text);
+        let root =
+            v_flex().id("orchestration-lead").track_focus(&self.focus_handle).size_full().font_family(t.ui_font.clone()).text_color(t.text);
         let Some(session) = self.session(cx).cloned() else {
             if !self.empty {
                 return root;

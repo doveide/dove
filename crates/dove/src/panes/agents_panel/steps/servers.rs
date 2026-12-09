@@ -14,7 +14,11 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, h_flex};
 use gpui_kit::*;
 
-use super::{Body, Kind, Tone, card, log::pill, testing::{foot, quiet_link, with_workspace}};
+use super::{
+    Body, Kind, Tone, card,
+    log::pill,
+    testing::{foot, quiet_link, with_workspace},
+};
 use crate::{
     kit::Control as _,
     panes::agents_panel::{
@@ -146,13 +150,17 @@ fn command_line(command: &str, t: &Tokens) -> Div {
         .font_family(t.mono_font.clone())
         .text_size(px(11.5))
         .child(div().flex_none().text_color(t.text_faint).child("$"))
-        .child(div().min_w_0().truncate().text_color(t.text).child(SharedString::from(command.lines().next().unwrap_or_default().to_string())))
+        .child(
+            div().min_w_0().truncate().text_color(t.text).child(SharedString::from(command.lines().next().unwrap_or_default().to_string())),
+        )
 }
 
 /// Whether no later call of `items` has a card of the same service.
 fn latest(items: &[Item], call: &ToolCall, service: &ServiceCard) -> bool {
     let Some(at) = items.iter().position(|item| matches!(item, Item::Tool(other) if other.id == call.id)) else { return true };
-    !items[at + 1..].iter().any(|item| matches!(item, Item::Tool(other) if matches!(&other.card, Some(ToolCard::Service(card)) if card.name == service.name)))
+    !items[at + 1..]
+        .iter()
+        .any(|item| matches!(item, Item::Tool(other) if matches!(&other.card, Some(ToolCard::Service(card)) if card.name == service.name)))
 }
 
 /// Where it is now, by what its process says first (it may have ended

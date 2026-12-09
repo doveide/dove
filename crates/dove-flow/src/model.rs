@@ -234,18 +234,31 @@ pub enum NodeKind {
     /// guidance and `flockThinking`.
     TeamLead(AgentNode),
     /// A collapsed subflow; its ports come from its Swarm input and output.
-    Swarm { swarm: SwarmId },
+    Swarm {
+        swarm: SwarmId,
+    },
     /// Inside a swarm: where the swarm's work comes in.
     SwarmInput,
     /// Inside a swarm: its named result ports (`findings`).
-    SwarmOutput { outputs: Vec<String> },
+    SwarmOutput {
+        outputs: Vec<String>,
+    },
     // Flow control
-    Branch { condition: Condition },
+    Branch {
+        condition: Condition,
+    },
     /// Hands the task to `lanes` outputs at once (2..=8).
-    Parallel { lanes: u8 },
+    Parallel {
+        lanes: u8,
+    },
     /// Joins `inputs` results (2..=8).
-    WaitForAll { inputs: u8 },
-    LoopUntil { condition: Condition, max_rounds: u8 },
+    WaitForAll {
+        inputs: u8,
+    },
+    LoopUntil {
+        condition: Condition,
+        max_rounds: u8,
+    },
     /// An approval gate: the run waits for your answer ("Ask you").
     AskMeFirst {
         question: String,
@@ -267,26 +280,71 @@ pub enum NodeKind {
         notify: bool,
     },
     // Tools
-    RunCommand { title: String, command: String, #[serde(default)] timeout_secs: Option<u32> },
-    RunTests { title: String, #[serde(default)] filter: Option<String> },
-    Build { title: String, #[serde(default)] check_only: bool },
-    Commit { message: CommitMessage, #[serde(default)] push: bool },
+    RunCommand {
+        title: String,
+        command: String,
+        #[serde(default)]
+        timeout_secs: Option<u32>,
+    },
+    RunTests {
+        title: String,
+        #[serde(default)]
+        filter: Option<String>,
+    },
+    Build {
+        title: String,
+        #[serde(default)]
+        check_only: bool,
+    },
+    Commit {
+        message: CommitMessage,
+        #[serde(default)]
+        push: bool,
+    },
     /// Commits what the run changed on a new branch, pushes it and opens a
     /// pull request (`gh pr create`); `title` blank: written from the changes.
-    OpenPullRequest { #[serde(default)] title: String, #[serde(default)] draft: bool },
+    OpenPullRequest {
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        draft: bool,
+    },
     /// One MCP tool call; string arguments are templates (`{summary}`).
-    McpTool { title: String, server: String, tool: String, #[serde(default)] args: Map<String, Json> },
+    McpTool {
+        title: String,
+        server: String,
+        tool: String,
+        #[serde(default)]
+        args: Map<String, Json>,
+    },
     // Triggers
     OnPrompt,
-    OnPrComment { filter: PrCommentFilter },
-    OnFileSave { pattern: String, #[serde(default = "default_debounce")] debounce_ms: u32 },
-    OnSchedule { schedule: Schedule },
+    OnPrComment {
+        filter: PrCommentFilter,
+    },
+    OnFileSave {
+        pattern: String,
+        #[serde(default = "default_debounce")]
+        debounce_ms: u32,
+    },
+    OnSchedule {
+        schedule: Schedule,
+    },
     /// A pull request merged into `branch` (`None`: the repository's default branch).
-    OnMerge { #[serde(default)] branch: Option<String> },
+    OnMerge {
+        #[serde(default)]
+        branch: Option<String>,
+    },
     /// A new GitHub issue (with `label`, when set).
-    OnIssue { #[serde(default)] label: Option<String> },
+    OnIssue {
+        #[serde(default)]
+        label: Option<String>,
+    },
     /// A pull request opened against `branch` (`None`: any).
-    OnPullRequest { #[serde(default)] branch: Option<String> },
+    OnPullRequest {
+        #[serde(default)]
+        branch: Option<String>,
+    },
     // Output
     ReportToYou(ReportNode),
 }
@@ -305,7 +363,16 @@ impl NodeKind {
     }
 
     pub fn is_trigger(&self) -> bool {
-        matches!(self, NodeKind::OnPrompt | NodeKind::OnPrComment { .. } | NodeKind::OnFileSave { .. } | NodeKind::OnSchedule { .. } | NodeKind::OnMerge { .. } | NodeKind::OnIssue { .. } | NodeKind::OnPullRequest { .. })
+        matches!(
+            self,
+            NodeKind::OnPrompt
+                | NodeKind::OnPrComment { .. }
+                | NodeKind::OnFileSave { .. }
+                | NodeKind::OnSchedule { .. }
+                | NodeKind::OnMerge { .. }
+                | NodeKind::OnIssue { .. }
+                | NodeKind::OnPullRequest { .. }
+        )
     }
 
     /// An Ask me node asking `question`, answered with Approve / Change….
@@ -441,7 +508,8 @@ pub enum Builtin {
 }
 
 impl Builtin {
-    pub const ALL: [Builtin; 6] = [Builtin::Terminal, Builtin::EditFiles, Builtin::Debugger, Builtin::Browser, Builtin::Computer, Builtin::Web];
+    pub const ALL: [Builtin; 6] =
+        [Builtin::Terminal, Builtin::EditFiles, Builtin::Debugger, Builtin::Browser, Builtin::Computer, Builtin::Web];
 
     /// What it gives an agent, in a few words (Build with AI's model reads them).
     pub fn gives(self) -> &'static str {
@@ -665,7 +733,11 @@ pub enum Condition {
     Field { path: String, equals: Json },
     /// The light model (or `model`, a selector) answers yes or no from the
     /// value, and says why on the Check's `reason`.
-    Judge { question: String, #[serde(default, skip_serializing_if = "String::is_empty")] model: String },
+    Judge {
+        question: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        model: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -673,7 +745,9 @@ pub enum Condition {
 pub enum CommitMessage {
     /// Written by the light model from the staged diff and the run's results.
     Written,
-    Template { text: String },
+    Template {
+        text: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -683,16 +757,24 @@ pub enum PrCommentFilter {
     Mentions,
     Any,
     /// Comments on pull requests with this label.
-    Label { label: String },
+    Label {
+        label: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Schedule {
-    EveryMinutes { minutes: u32 },
+    EveryMinutes {
+        minutes: u32,
+    },
     /// `at` is local `HH:MM`.
-    Daily { at: String },
-    Weekdays { at: String },
+    Daily {
+        at: String,
+    },
+    Weekdays {
+        at: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

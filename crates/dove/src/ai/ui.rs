@@ -34,7 +34,13 @@ pub fn brand(provider: &str, t: &Tokens) -> AnyElement {
     match crate::chrome::provider_logo::logo("", Some(provider)) {
         Some(path) if provider != "openrouter" && !provider.starts_with("ollama") => {
             let size = if provider.starts_with("anthropic") { 12. } else { 14. };
-            div().flex_none().w(px(19.)).flex().justify_center().child(svg().path(path).size(px(size)).text_color(t.text)).into_any_element()
+            div()
+                .flex_none()
+                .w(px(19.))
+                .flex()
+                .justify_center()
+                .child(svg().path(path).size(px(size)).text_color(t.text))
+                .into_any_element()
         }
         _ => {
             let (icon, size) = if is_gateway(provider) {
@@ -75,7 +81,19 @@ fn maker(name: &str) -> Option<&'static str> {
 
 /// A gateway serves many makers' models through one key.
 pub fn is_gateway(provider: &str) -> bool {
-    matches!(provider, "openrouter" | "vercel-ai-gateway" | "cloudflare-ai-gateway" | "requesty" | "litellm" | "kilo" | "zenmux" | "aimlapi" | "nanogpt" | "opencode-zen")
+    matches!(
+        provider,
+        "openrouter"
+            | "vercel-ai-gateway"
+            | "cloudflare-ai-gateway"
+            | "requesty"
+            | "litellm"
+            | "kilo"
+            | "zenmux"
+            | "aimlapi"
+            | "nanogpt"
+            | "opencode-zen"
+    )
 }
 
 /// Whether a row names the model's provider after it: not when the model
@@ -91,11 +109,7 @@ pub fn context_label(tokens: u32) -> String {
     }
     let base = if tokens.is_multiple_of(1024) { 1024. } else { 1000. };
     let tokens = f64::from(tokens);
-    if tokens >= base * base {
-        format!("{}M", (tokens / (base * base)).round())
-    } else {
-        format!("{}K", (tokens / base).round())
-    }
+    if tokens >= base * base { format!("{}M", (tokens / (base * base)).round()) } else { format!("{}K", (tokens / base).round()) }
 }
 
 /// A price per million tokens: $15, $0.30, free.
@@ -130,7 +144,14 @@ pub fn section_header(title: impl Into<SharedString>, right: impl IntoElement, t
         .gap(px(8.))
         .w_full()
         .px(px(4.))
-        .child(div().text_size(px(12.5)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_secondary).child(title.into()))
+        .child(
+            div()
+                .text_size(px(12.5))
+                .line_height(px(15.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.text_secondary)
+                .child(title.into()),
+        )
         .child(div().flex_1())
         .child(right)
 }
@@ -272,10 +293,12 @@ pub fn model_select(key: impl Into<SharedString>, job: Job, window: &mut Window,
                             .child(choice.group.clone()),
                     )
                 }),
-            None => this.child(div().min_w_0().truncate().text_size(px(12.5)).line_height(px(15.)).text_color(t.text_muted).child(match current.clone() {
-                Some(selector) => SharedString::from(selector.to_string()),
-                None => "Choose a model".into(),
-            })),
+            None => this.child(div().min_w_0().truncate().text_size(px(12.5)).line_height(px(15.)).text_color(t.text_muted).child(
+                match current.clone() {
+                    Some(selector) => SharedString::from(selector.to_string()),
+                    None => "Choose a model".into(),
+                },
+            )),
         })
         .child(div().flex_none().child(Icon::new(IconName::ChevronDown).size(px(14.)).text_color(t.text_muted)))
         .child(picker::anchor(format!("model-{key}")))
@@ -389,7 +412,12 @@ pub fn permissions_header(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement
 /// team" flow runs its tasks with the lead, worker, reviewer and tester.
 pub fn team_header(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
     let t = tokens(cx);
-    section_header("The team", div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child("used by the Default team flow"), &t).into_any_element()
+    section_header(
+        "The team",
+        div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child("used by the Default team flow"),
+        &t,
+    )
+    .into_any_element()
 }
 
 /// "Push or publish: Always asks", which no setting changes.
@@ -445,7 +473,13 @@ struct RoleRow {
 }
 
 const TEAM: [RoleRow; 4] = [
-    RoleRow { role: "lead", label: "Lead", description: "Splits your request into steps and hands them to the roles below.", icon: IconName::Bot, icon_size: 19. },
+    RoleRow {
+        role: "lead",
+        label: "Lead",
+        description: "Splits your request into steps and hands them to the roles below.",
+        icon: IconName::Bot,
+        icon_size: 19.,
+    },
     RoleRow { role: "worker", label: "Worker", description: "Writes the code.", icon: IconName::Pencil, icon_size: 13. },
     RoleRow { role: "reviewer", label: "Reviewer", description: "Reads changes and runs checks.", icon: IconName::Eye, icon_size: 15. },
     RoleRow { role: "runner", label: "Tester", description: "Writes and runs tests.", icon: IconName::FlaskConical, icon_size: 15. },
@@ -531,26 +565,20 @@ fn team_row(
                 .child(div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_muted).child(description)),
         )
         .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(8.))
-                .child(select)
-                .child(
-                    div()
-                        .id(id)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(22.))
-                        .rounded(px(5.))
-                        .cursor_pointer()
-                        .hover(|this| this.bg(t.veil(0x14)))
-                        .tooltip(move |window, cx| Tooltip::new(edit_tip).build(window, cx))
-                        .on_click(move |_, window, cx| edit(window, cx))
-                        .child(Icon::new(IconName::Pencil).size(px(13.)).text_color(t.text_secondary)),
-                ),
+            div().flex().flex_none().items_center().gap(px(8.)).child(select).child(
+                div()
+                    .id(id)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(22.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|this| this.bg(t.veil(0x14)))
+                    .tooltip(move |window, cx| Tooltip::new(edit_tip).build(window, cx))
+                    .on_click(move |_, window, cx| edit(window, cx))
+                    .child(Icon::new(IconName::Pencil).size(px(13.)).text_color(t.text_secondary)),
+            ),
         )
         .into_any_element()
 }
@@ -639,14 +667,25 @@ fn read_custom_roles(agent_dir: &std::path::Path, root: Option<&std::path::Path>
     let mut roles: Vec<CustomRole> = Vec::new();
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        let mut paths: Vec<PathBuf> = entries.filter_map(Result::ok).map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|ext| ext == "md")).collect();
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
+            .collect();
         paths.sort();
         for path in paths {
-            let Some(def) = std::fs::read_to_string(&path).ok().and_then(|text| dove_agent::subagent::defs::parse_agent(&text)) else { continue };
+            let Some(def) = std::fs::read_to_string(&path).ok().and_then(|text| dove_agent::subagent::defs::parse_agent(&text)) else {
+                continue;
+            };
             if TEAM.iter().any(|spec| spec.role == def.name) || roles.iter().any(|role| role.name == def.name) {
                 continue;
             }
-            roles.push(CustomRole { model: def.model.first().map(|model| Arc::from(model.trim())), name: def.name, description: def.description, path });
+            roles.push(CustomRole {
+                model: def.model.first().map(|model| Arc::from(model.trim())),
+                name: def.name,
+                description: def.description,
+                path,
+            });
         }
     }
     roles
@@ -664,20 +703,17 @@ pub fn team_custom(_: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
         .children(roles.into_iter().enumerate().map(|(ix, role)| {
             let select = model_select(format!("custom-{}", role.path.display()), Job::Custom(role.path.clone()), window, cx);
             let path = role.path.clone();
-            div()
-                .w_full()
-                .when(ix + 1 < count, |this| this.border_b_1().border_color(t.veil(0x0f)))
-                .child(team_row(
-                    ElementId::Name(format!("custom-edit-{}", role.path.display()).into()),
-                    Icon::new(IconName::Sparkles).size(px(15.)).text_color(t.purple).into_any_element(),
-                    role.name.into(),
-                    None,
-                    role.description.into(),
-                    select,
-                    "Edit this role",
-                    move |window, cx| open_file(path.clone(), window, cx),
-                    &t,
-                ))
+            div().w_full().when(ix + 1 < count, |this| this.border_b_1().border_color(t.veil(0x0f))).child(team_row(
+                ElementId::Name(format!("custom-edit-{}", role.path.display()).into()),
+                Icon::new(IconName::Sparkles).size(px(15.)).text_color(t.purple).into_any_element(),
+                role.name.into(),
+                None,
+                role.description.into(),
+                select,
+                "Edit this role",
+                move |window, cx| open_file(path.clone(), window, cx),
+                &t,
+            ))
         }))
         .into_any_element()
 }
@@ -727,7 +763,13 @@ pub fn team_add(_: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
             .on_click(|_, window, cx| start_add_role(window, cx))
             .child(Icon::new(IconName::Plus).size(px(15.)).text_color(t.blue))
             .child(div().text_size(px(13.)).line_height(px(16.)).text_color(t.blue).child("Add a role"))
-            .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_muted).child("e.g. a security reviewer on Opus, or a researcher with web search"))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(15.))
+                    .text_color(t.text_muted)
+                    .child("e.g. a security reviewer on Opus, or a researcher with web search"),
+            )
             .into_any_element(),
         Some(field) => {
             let _ = window;
@@ -782,9 +824,7 @@ fn create_role(window: &mut Window, cx: &mut App) {
         "---\nname: {slug}\ndescription: \"{title}: say what it does, so the lead knows when to hand it work.\"\nrole: worker\n---\n\
          You are the {title}. Describe what you do, what you check, and how you hand your work in.\n"
     );
-    let made = std::fs::create_dir_all(dir.join("agents")).and_then(|_| {
-        if path.exists() { Ok(()) } else { std::fs::write(&path, text) }
-    });
+    let made = std::fs::create_dir_all(dir.join("agents")).and_then(|_| if path.exists() { Ok(()) } else { std::fs::write(&path, text) });
     cx.set_global(AddRole::default());
     match made {
         Ok(()) => {

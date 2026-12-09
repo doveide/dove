@@ -25,12 +25,7 @@ fn guard(id: &str, text: &str) -> Guard {
 }
 
 fn call(id: &str, name: &str, args: Json, output: &str, is_error: bool) -> Block {
-    Block::Call(Call {
-        id: id.into(),
-        name: name.into(),
-        args,
-        result: Some(CallResult { is_error, output: output.into() }),
-    })
+    Block::Call(Call { id: id.into(), name: name.into(), args, result: Some(CallResult { is_error, output: output.into() }) })
 }
 
 /// A step costing `cents` cents for 1000 tokens (100 of them output).
@@ -62,17 +57,26 @@ fn never() -> AtomicBool {
     AtomicBool::new(false)
 }
 
-const NO_UNWRAP: &str =
-    "---\ncondition: '\\.unwrap\\(\\)'\nscope: tool:edit(*.rs)\n---\nDon't unwrap in library code; return the error.\n";
+const NO_UNWRAP: &str = "---\ncondition: '\\.unwrap\\(\\)'\nscope: tool:edit(*.rs)\n---\nDon't unwrap in library code; return the error.\n";
 
 #[test]
 fn a_pattern_guard_replays_over_what_the_agent_wrote() {
     let steps = vec![
         step(0, 1, vec![call("c0", "bash", json!({ "command": "ls" }), "src", false)]),
-        step(1, 2, vec![
-            Block::Thinking("I'll just unwrap it".into()),
-            call("c1", "edit", json!({ "path": "src/lib.rs", "old_string": "x?", "new_string": "let n = parse(s).unwrap();" }), "ok", false),
-        ]),
+        step(
+            1,
+            2,
+            vec![
+                Block::Thinking("I'll just unwrap it".into()),
+                call(
+                    "c1",
+                    "edit",
+                    json!({ "path": "src/lib.rs", "old_string": "x?", "new_string": "let n = parse(s).unwrap();" }),
+                    "ok",
+                    false,
+                ),
+            ],
+        ),
         step(2, 1, vec![Block::Text("Done: it calls .unwrap() now.".into())]),
     ];
     let transcripts = [chat("a", steps.clone()), chat("b", vec![step(0, 1, vec![Block::Text("Nothing to do.".into())])])];
@@ -85,7 +89,8 @@ fn a_pattern_guard_replays_over_what_the_agent_wrote() {
     assert!(hit.excerpt.contains(".unwrap()"), "{}", hit.excerpt);
     assert_eq!(hit.summary, "matched in `edit` on src/lib.rs");
     // The call never runs: it, and the step undoing it.
-    let call_tokens = json!({ "path": "src/lib.rs", "old_string": "x?", "new_string": "let n = parse(s).unwrap();" }).to_string().len() as u64 / 4 * 2;
+    let call_tokens =
+        json!({ "path": "src/lib.rs", "old_string": "x?", "new_string": "let n = parse(s).unwrap();" }).to_string().len() as u64 / 4 * 2;
     assert_eq!(hit.tokens_saved, call_tokens);
     assert!((hit.usd_saved - call_tokens as f64 * 0.0001).abs() < 1e-9, "{}", hit.usd_saved);
     assert_eq!((found.chats, found.steps, found.chats_hit()), (2, 4, 1));
@@ -105,21 +110,29 @@ fn a_pattern_guard_replays_over_what_the_agent_wrote() {
 /// `cargo test` failing the same way, then a fix.
 fn failing_loop() -> Transcript {
     let fail = |n: usize| {
-        step(n, (n + 1) as u32, vec![call(&format!("c{n}"), "bash", json!({ "command": "cargo test" }), "error[E0425]: cannot find value `x`", true)])
+        step(
+            n,
+            (n + 1) as u32,
+            vec![call(&format!("c{n}"), "bash", json!({ "command": "cargo test" }), "error[E0425]: cannot find value `x`", true)],
+        )
     };
-    chat("loop", vec![
-        fail(0),
-        fail(1),
-        fail(2),
-        fail(3),
-        step(4, 5, vec![call("c4", "write", json!({ "path": "src/lib.rs", "content": "let x = 1;" }), "ok", false)]),
-        step(5, 6, vec![Block::Text("Fixed.".into())]),
-    ])
+    chat(
+        "loop",
+        vec![
+            fail(0),
+            fail(1),
+            fail(2),
+            fail(3),
+            step(4, 5, vec![call("c4", "write", json!({ "path": "src/lib.rs", "content": "let x = 1;" }), "ok", false)]),
+            step(5, 6, vec![Block::Text("Fixed.".into())]),
+        ],
+    )
 }
 
 #[test]
 fn a_behaviour_guard_replays_over_what_the_agent_did_and_counts_the_retries_it_saves() {
-    let same = guard("same", "---\nkind: behaviour\ndetector: same_failure\nthreshold: 2\nladder: [nudge, pause]\n---\nSame error ×{count}.\n");
+    let same =
+        guard("same", "---\nkind: behaviour\ndetector: same_failure\nthreshold: 2\nladder: [nudge, pause]\n---\nSame error ×{count}.\n");
     let found = backtest(&same, &[failing_loop()], &never()).unwrap();
     let rungs: Vec<(usize, Option<GuardResponse>)> = found.hits.iter().rev().map(|hit| (hit.step, hit.response)).collect();
     // The second failure nudges, the third pauses; let go on, it counts again.
@@ -228,7 +241,8 @@ fn saved_chats_and_their_workers_load_as_transcripts() {
              CREATE TABLE flock_agents (session_id TEXT, name TEXT, agent TEXT, role TEXT);",
         )
         .unwrap();
-        db.execute("INSERT INTO flock_entries VALUES (?1, 'Csv', 0, ?2)", rusqlite::params![&*session.id, worker_entry.to_string()]).unwrap();
+        db.execute("INSERT INTO flock_entries VALUES (?1, 'Csv', 0, ?2)", rusqlite::params![&*session.id, worker_entry.to_string()])
+            .unwrap();
         db.execute("INSERT INTO flock_agents VALUES (?1, 'Csv', 'worker', 'task')", [&*session.id]).unwrap();
     }
     let other = store.create(&dir.join("elsewhere")).unwrap();
@@ -331,7 +345,9 @@ fn a_draft_must_parse_fire_on_its_own_step_and_not_everywhere() {
 }
 
 fn reply(text: &str, cost: f64) -> AssistantMessage {
-    let Message::Assistant(mut message) = assistant(vec![Content::Text { text: text.into(), text_signature: None }], cost) else { unreachable!() };
+    let Message::Assistant(mut message) = assistant(vec![Content::Text { text: text.into(), text_signature: None }], cost) else {
+        unreachable!()
+    };
     message.stop_reason = StopReason::Stop;
     message
 }
@@ -367,13 +383,23 @@ fn a_suggestion_is_drafted_once_kept_and_saved_or_dismissed_by_the_user() {
     let (suggestion, replies) = learn::draft(&job, &mut ask);
     let suggestion = suggestion.expect("a suggestion");
     assert_eq!(replies.len(), 2);
-    assert!(asked[0].contains("<call tool=\"bash\">{\"command\":\"rm -rf build\"}</call>") && asked[0].contains("Don't delete the build folder"));
+    assert!(
+        asked[0].contains("<call tool=\"bash\">{\"command\":\"rm -rf build\"}</call>")
+            && asked[0].contains("Don't delete the build folder")
+    );
     assert!(asked[1].contains("turned down: it doesn't fire on the step it was drafted from"), "{}", asked[1]);
     assert!((suggestion.cost_usd - 0.003).abs() < 1e-9);
-    assert_eq!((&*suggestion.guard, suggestion.kind, suggestion.status), ("no-rm-build", dove_agent_model::GuardKind::Pattern, SuggestionStatus::Open));
+    assert_eq!(
+        (&*suggestion.guard, suggestion.kind, suggestion.status),
+        ("no-rm-build", dove_agent_model::GuardKind::Pattern, SuggestionStatus::Open)
+    );
     assert_eq!(suggestion.summary, "rewind `rm -rf build` in bash");
     assert_eq!(suggestion.anchor.as_deref(), Some("t1"));
-    assert!(suggestion.text.contains("rm\\\\s+-rf\\\\s+build") && suggestion.text.ends_with("run `cargo clean` instead.\n"), "{}", suggestion.text);
+    assert!(
+        suggestion.text.contains("rm\\\\s+-rf\\\\s+build") && suggestion.text.ends_with("run `cargo clean` instead.\n"),
+        "{}",
+        suggestion.text
+    );
     assert_eq!(learn::suggestions(&agent_dir, Some(&cwd)), std::slice::from_ref(&suggestion));
     assert!(learn::suggestions(&agent_dir, Some(&dir.join("elsewhere"))).is_empty());
 

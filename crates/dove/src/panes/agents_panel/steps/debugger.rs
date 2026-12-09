@@ -42,7 +42,8 @@ impl Kind for Debugger {
         step.verb = line.verb.into();
         step.object = line.object;
         // An evaluation says what it read: "= 150ms".
-        let value = (op == "eval" && matches!(step.end, End::Took(_))).then(|| value_of(&call.output)).flatten().map(|value| format!("= {value}"));
+        let value =
+            (op == "eval" && matches!(step.end, End::Took(_))).then(|| value_of(&call.output)).flatten().map(|value| format!("= {value}"));
         step.detail = line.detail.or(value).map(SharedString::from);
         if let Some(badge) = line.badge {
             step.badge = Some(badge);
@@ -91,7 +92,13 @@ impl Kind for Debugger {
     }
 
     fn group(&self, _: &[&ToolCall], steps: &[&Step]) -> GroupLine {
-        GroupLine { icon: IconName::Bug, verb: "Debugged".into(), object: Object::Note(count(steps.len(), "move", "moves").into()), counts: None, end: group_end(steps) }
+        GroupLine {
+            icon: IconName::Bug,
+            verb: "Debugged".into(),
+            object: Object::Note(count(steps.len(), "move", "moves").into()),
+            counts: None,
+            end: group_end(steps),
+        }
     }
 
     fn tally(&self, calls: &[&ToolCall]) -> Option<String> {
@@ -102,7 +109,8 @@ impl Kind for Debugger {
 /// Whether a debug session waits, paused, for the agent driving it (not
 /// one you took over or started yourself).
 fn agent_paused(cx: &App) -> bool {
-    crate::panes::debug::store::read(cx).is_some_and(|store| store.live().is_some_and(|live| live.is_paused()) && store.driver().is_some_and(|driver| !driver.taken))
+    crate::panes::debug::store::read(cx)
+        .is_some_and(|store| store.live().is_some_and(|live| live.is_paused()) && store.driver().is_some_and(|driver| !driver.taken))
 }
 
 /// A `debug` call's op and what it is about, from its title (`debug break
@@ -145,7 +153,8 @@ fn line_of(op: &str, subject: &str, card: Option<&DebugCard>, running: bool) -> 
         "breakpoints" => line(IconName::Bug, pick("Listing the breakpoints", "Listed the breakpoints"), Object::Nothing),
         "exceptions" => line(IconName::Bug, pick("Setting the exceptions", "Set the exceptions"), Object::Nothing),
         "start" => {
-            let program = card.map(|card| card.program.clone()).filter(|program| !program.is_empty()).unwrap_or_else(|| short_place(subject));
+            let program =
+                card.map(|card| card.program.clone()).filter(|program| !program.is_empty()).unwrap_or_else(|| short_place(subject));
             let object = if program.is_empty() { Object::Nothing } else { Object::Code(program.into()) };
             let mut started = line(IconName::Play, pick("Starting", "Started"), object);
             if !running && let Some(card) = card.filter(|card| card.state == DebugState::Ended) {
@@ -171,10 +180,16 @@ fn line_of(op: &str, subject: &str, card: Option<&DebugCard>, running: bool) -> 
                 "step_in" => (IconName::ArrowDown, "Stepping into", "Stepped into"),
                 _ => (IconName::ArrowUp, "Stepping out", "Stepped out"),
             };
-            let landed = card.and_then(|card| card.location.as_ref()).map_or(Object::Nothing, |place| Object::Place(place_label(&place.path, place.line).into()));
+            let landed = card
+                .and_then(|card| card.location.as_ref())
+                .map_or(Object::Nothing, |place| Object::Place(place_label(&place.path, place.line).into()));
             line(icon, pick(now, done), if running { Object::Nothing } else { landed })
         }
-        "eval" => line(IconName::Braces, pick("Reading", "Read"), if subject.is_empty() { Object::Nothing } else { Object::Code(subject.to_string().into()) }),
+        "eval" => line(
+            IconName::Braces,
+            pick("Reading", "Read"),
+            if subject.is_empty() { Object::Nothing } else { Object::Code(subject.to_string().into()) },
+        ),
         "vars" => line(IconName::Braces, pick("Reading the variables", "Read the variables"), Object::Nothing),
         "stack" => line(IconName::Braces, pick("Reading the call stack", "Read the call stack"), Object::Nothing),
         "threads" => line(IconName::Braces, pick("Listing the threads", "Listed the threads"), Object::Nothing),
@@ -291,13 +306,20 @@ fn stop_card(card: &DebugCard, paused_at: Option<SystemTime>, body: &Body, cx: &
             .gap(px(7.))
             .h(px(18.))
             .child(Icon::new(IconName::ArrowRight).size(px(13.)).text_color(mark))
-            .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.text).child(SharedString::from(reason_label(&card.reason))))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(t.text)
+                    .child(SharedString::from(reason_label(&card.reason))),
+            )
             .children(place.map(|place| {
                 let label = place_label(&place.path, place.line);
-                card::link(at.id("debug-where"), label.clone(), t)
-                    .font_family(t.mono_font.clone())
-                    .text_size(px(11.))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_file_at(place.path.clone(), place.line, window, cx)))
+                card::link(at.id("debug-where"), label.clone(), t).font_family(t.mono_font.clone()).text_size(px(11.)).on_click(
+                    cx.listener(move |this, _: &ClickEvent, window, cx| this.open_file_at(place.path.clone(), place.line, window, cx)),
+                )
             })),
     );
     if !card.stack.is_empty() {
@@ -312,7 +334,12 @@ fn stop_card(card: &DebugCard, paused_at: Option<SystemTime>, body: &Body, cx: &
                 .gap(px(6.))
                 .rounded(px(5.))
                 .when(top, |this| this.bg(with_alpha(mark, 0x1f)))
-                .child(div().flex_none().w(px(13.)).when(top, |this| this.child(Icon::new(IconName::ArrowRight).size(px(13.)).text_color(mark))))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(13.))
+                        .when(top, |this| this.child(Icon::new(IconName::ArrowRight).size(px(13.)).text_color(mark))),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -323,14 +350,23 @@ fn stop_card(card: &DebugCard, paused_at: Option<SystemTime>, body: &Body, cx: &
                         .text_color(if top { t.text } else { t.text_secondary })
                         .child(SharedString::from(frame.name.clone())),
                 )
-                .child(div().flex_none().font_family(t.mono_font.clone()).text_size(px(10.5)).text_color(t.text_muted).child(SharedString::from(frame.place.clone())));
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(t.mono_font.clone())
+                        .text_size(px(10.5))
+                        .text_color(t.text_muted)
+                        .child(SharedString::from(frame.place.clone())),
+                );
             inner = inner.child(match frame.location.clone() {
                 Some(place) => {
                     let hover = t.veil(0x0d);
                     row.control(accesskit::Role::Link, format!("Open {} at {}", frame.name, frame.place), t)
                         .cursor_pointer()
                         .when(!top, |this| this.hover(move |this| this.bg(hover)))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_file_at(place.path.clone(), place.line, window, cx)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.open_file_at(place.path.clone(), place.line, window, cx)
+                        }))
                         .into_any_element()
                 }
                 None => row.into_any_element(),
@@ -338,15 +374,25 @@ fn stop_card(card: &DebugCard, paused_at: Option<SystemTime>, body: &Body, cx: &
         }
     }
     if !card.locals.is_empty() {
-        inner = inner.child(label("LOCALS", t)).child(v_flex().w_full().pl(px(23.)).gap(px(2.)).children(card.locals.iter().map(|local| {
-            h_flex()
-                .w_full()
-                .h(px(18.))
-                .font_family(t.mono_font.clone())
-                .text_size(px(11.))
-                .child(div().flex_none().w(px(126.)).truncate().text_color(t.text_secondary).child(SharedString::from(local.name.clone())))
-                .child(div().flex_1().min_w_0().truncate().text_color(if local.null { t.yellow } else { t.text }).child(SharedString::from(local.value.clone())))
-        })));
+        inner =
+            inner.child(label("LOCALS", t)).child(v_flex().w_full().pl(px(23.)).gap(px(2.)).children(card.locals.iter().map(|local| {
+                h_flex()
+                    .w_full()
+                    .h(px(18.))
+                    .font_family(t.mono_font.clone())
+                    .text_size(px(11.))
+                    .child(
+                        div().flex_none().w(px(126.)).truncate().text_color(t.text_secondary).child(SharedString::from(local.name.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(if local.null { t.yellow } else { t.text })
+                            .child(SharedString::from(local.value.clone())),
+                    )
+            })));
     }
     let ago = paused_at.and_then(|at| SystemTime::now().duration_since(at).ok()).map(|ago| format!("Paused {} ago", super::clock(ago)));
     let open = card::link(at.id("debug-open"), "Open in Debug panel →", t)
@@ -448,7 +494,10 @@ mod tests {
             (line.verb, line.object)
         };
         assert_eq!(words("break", "src/gutter.rs:47", None, false), ("Set a breakpoint", Object::Place("gutter.rs:47".into())));
-        assert_eq!(words("start", "target/debug/deps/dove_git-1a2b.exe", Some(&paused), false), ("Started", Object::Code("dove-git tests".into())));
+        assert_eq!(
+            words("start", "target/debug/deps/dove_git-1a2b.exe", Some(&paused), false),
+            ("Started", Object::Code("dove-git tests".into()))
+        );
         assert_eq!(words("start", "target/debug/dove.exe", None, true), ("Starting", Object::Code("dove.exe".into())));
         assert_eq!(words("continue", "", Some(&paused), false), ("Paused at", Object::Place("gutter.rs:47".into())));
         assert_eq!(words("continue", "", None, true), ("Running to the next stop", Object::Nothing));

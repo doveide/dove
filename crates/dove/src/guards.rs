@@ -242,9 +242,9 @@ impl GuardLibrary {
             return;
         }
         let Some(agent_dir) = dove_agents::native::agent_dir() else { return };
-        let task = cx.background_executor().spawn(async move {
-            ids.into_iter().filter(|id| engine::is_false_alarm(&agent_dir, id)).collect::<Vec<_>>()
-        });
+        let task = cx
+            .background_executor()
+            .spawn(async move { ids.into_iter().filter(|id| engine::is_false_alarm(&agent_dir, id)).collect::<Vec<_>>() });
         self._writes.retain(|task| !task.is_ready());
         self._writes.push(cx.spawn(async move |this, cx| {
             let wrong = task.await;

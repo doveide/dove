@@ -26,8 +26,8 @@ pub fn worker_transcript(sessions: &Arc<SessionStore>, session_id: &str, agent: 
 }
 
 pub use defs::{AgentDef, DEFAULT_AGENT, bundled_definition, discover_agents};
-pub use isolation::MergeMode;
 use dove_llm::{AbortSignal, Effort, Json, Usage};
+pub use isolation::MergeMode;
 
 /// Given to [`crate::ToolCx`] for `task`. `call` is the `task` call's id:
 /// at most [`registry::MAX_CONCURRENCY`] agents of one call run at once.

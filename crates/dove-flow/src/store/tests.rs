@@ -151,10 +151,7 @@ fn delete_moves_to_the_trash_and_unmaps_only_that_flow() {
     assert_eq!(index.default, None);
     assert_eq!(
         index.projects,
-        BTreeMap::from([
-            ("c:/code/dove".to_owned(), other.id.clone()),
-            ("c:/code/plain".to_owned(), FlowId::new(BUILTIN_ID)),
-        ])
+        BTreeMap::from([("c:/code/dove".to_owned(), other.id.clone()), ("c:/code/plain".to_owned(), FlowId::new(BUILTIN_ID)),])
     );
     assert_eq!(store.flows().len(), 1);
 
@@ -195,7 +192,10 @@ fn import_gives_a_new_id_and_a_free_name() {
     lower.name = "reverse ENGINEERING".into();
     assert_eq!(store.create(lower).unwrap().name, "reverse ENGINEERING (5)");
 
-    assert_eq!(store.import(&temp.0.join("missing.dove-flow")).map(|_| ()).unwrap_err().to_string().split(':').next(), Some("Can't read the flow"));
+    assert_eq!(
+        store.import(&temp.0.join("missing.dove-flow")).map(|_| ()).unwrap_err().to_string().split(':').next(),
+        Some("Can't read the flow")
+    );
     fs::write(&copy, "{\"format\":\"other\",\"version\":1}").unwrap();
     assert_eq!(store.import(&copy), Err(LoadError::NotAFlow));
 }
@@ -389,12 +389,17 @@ fn list_shows_files_that_dont_open_and_they_can_still_be_exported_and_deleted() 
     let store = FlowStore::open(&temp.0);
     let mut good = reverse();
     store.save(&mut good).unwrap();
-    let newer = REVERSE.replacen("\"version\": 1", "\"version\": 3", 1).replacen("\"name\": \"Reverse engineering\"", "\"name\": \"From the future\"", 1);
+    let newer = REVERSE.replacen("\"version\": 1", "\"version\": 3", 1).replacen(
+        "\"name\": \"Reverse engineering\"",
+        "\"name\": \"From the future\"",
+        1,
+    );
     fs::write(store.dir().join("newer.dove-flow"), &newer).unwrap();
     fs::write(store.dir().join("damaged.dove-flow"), "{\"format\": \"dove-flow\", \"name\": ").unwrap();
     fs::write(store.dir().join("foreign.dove-flow"), "{\"format\": \"something\", \"version\": 1, \"name\": \"Not ours\"}").unwrap();
     // A flow a user copied in under a plain file name is one of theirs.
-    fs::write(store.dir().join("My copy.dove-flow"), REVERSE.replacen("\"name\": \"Reverse engineering\"", "\"name\": \"My copy\"", 1)).unwrap();
+    fs::write(store.dir().join("My copy.dove-flow"), REVERSE.replacen("\"name\": \"Reverse engineering\"", "\"name\": \"My copy\"", 1))
+        .unwrap();
     // Not flow files: other extensions, the index, a temp file.
     fs::write(store.dir().join("notes.txt"), "x").unwrap();
     store.set_default(Some(&good.id)).unwrap();
@@ -403,13 +408,16 @@ fn list_shows_files_that_dont_open_and_they_can_still_be_exported_and_deleted() 
     let list = store.list();
     let rows: Vec<(&str, &str, Option<&LoadError>)> =
         list.iter().map(|flow| (flow.id.as_str(), flow.name.as_str(), flow.unavailable.as_ref())).collect();
-    assert_eq!(rows, [
-        ("damaged", "damaged", Some(&LoadError::Json("EOF while parsing a value at line 1 column 32".into()))),
-        ("newer", "From the future", Some(&LoadError::Newer { version: 3 })),
-        ("My copy", "My copy", None),
-        ("foreign", "Not ours", Some(&LoadError::NotAFlow)),
-        (good.id.as_str(), "Reverse engineering", None),
-    ]);
+    assert_eq!(
+        rows,
+        [
+            ("damaged", "damaged", Some(&LoadError::Json("EOF while parsing a value at line 1 column 32".into()))),
+            ("newer", "From the future", Some(&LoadError::Newer { version: 3 })),
+            ("My copy", "My copy", None),
+            ("foreign", "Not ours", Some(&LoadError::NotAFlow)),
+            (good.id.as_str(), "Reverse engineering", None),
+        ]
+    );
     let newer_row = &list[1];
     assert_eq!((newer_row.rev, newer_row.agents, newer_row.errors), (7, 0, 0));
     assert_eq!(newer_row.path, store.dir().join("newer.dove-flow"));

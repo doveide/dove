@@ -84,12 +84,11 @@ pub(crate) fn session_edits<'a>(items: &'a [Item], workers: &'a [WorkerEdit]) ->
             _ => None,
         })
         .collect();
-    edits.extend(
-        workers
-            .iter()
-            .filter(|edit| !edit.held && changes_a_file(&edit.call))
-            .map(|edit| Edit { at: edit.after_item, agent: Some(&edit.agent), call: &edit.call }),
-    );
+    edits.extend(workers.iter().filter(|edit| !edit.held && changes_a_file(&edit.call)).map(|edit| Edit {
+        at: edit.after_item,
+        agent: Some(&edit.agent),
+        call: &edit.call,
+    }));
     edits.sort_by_key(|edit| (edit.at, edit.agent.is_none()));
     edits
 }
@@ -222,9 +221,10 @@ std::thread_local! {
 pub(crate) fn edit_counts(old: Option<&str>, new: &str) -> (usize, usize, Option<usize>) {
     let diff = Diff::new(old.unwrap_or_default(), new, &DiffOptions::default());
     let summary = diff.summary();
-    let last = diff.blocks().last().map(|block| {
-        if block.new.is_empty() { block.new.start.min(diff.new_lines().len().saturating_sub(1)) } else { block.new.end - 1 }
-    });
+    let last = diff
+        .blocks()
+        .last()
+        .map(|block| if block.new.is_empty() { block.new.start.min(diff.new_lines().len().saturating_sub(1)) } else { block.new.end - 1 });
     (summary.added, summary.removed, last)
 }
 
@@ -325,10 +325,7 @@ pub(crate) fn apply_undo(plan: &UndoPlan) -> Vec<String> {
     let mut errors = Vec::new();
     for (path, action) in &plan.steps {
         let result = match action {
-            UndoAction::Write(text) => path
-                .parent()
-                .map_or(Ok(()), std::fs::create_dir_all)
-                .and_then(|()| std::fs::write(path, text)),
+            UndoAction::Write(text) => path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(path, text)),
             UndoAction::Remove => std::fs::remove_file(path),
         };
         if let Err(err) = result {
@@ -355,11 +352,7 @@ pub(crate) mod tests {
             status: ToolStatus::Done,
             output: String::new(),
             locations: vec![PathBuf::from(path)],
-            diff: Some(Diff {
-                path: PathBuf::from(path),
-                old_text: old.map(str::to_owned),
-                new_text: new.into(),
-            }),
+            diff: Some(Diff { path: PathBuf::from(path), old_text: old.map(str::to_owned), new_text: new.into() }),
             duration: None,
             card: None,
             input: None,
@@ -368,11 +361,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn user(id: &str) -> Item {
-        Item::User {
-            id: id.into(),
-            text: "go".into(),
-            attachments: Vec::new(),
-        }
+        Item::User { id: id.into(), text: "go".into(), attachments: Vec::new() }
     }
 
     #[test]
@@ -397,26 +386,11 @@ pub(crate) mod tests {
             Item::Tool(edit("e3", "new.rs", None, "x\n")),
         ];
         let workers = vec![
-            WorkerEdit {
-                agent: "Worker".into(),
-                call: edit("w1", "b.rs", Some("b\n"), "B\n"),
-                after_item: 4,
-                held: false,
-            },
+            WorkerEdit { agent: "Worker".into(), call: edit("w1", "b.rs", Some("b\n"), "B\n"), after_item: 4, held: false },
             // Arrived during the first turn.
-            WorkerEdit {
-                agent: "Worker".into(),
-                call: edit("w0", "c.rs", Some("c\n"), "C\n"),
-                after_item: 2,
-                held: false,
-            },
+            WorkerEdit { agent: "Worker".into(), call: edit("w0", "c.rs", Some("c\n"), "C\n"), after_item: 2, held: false },
             // Held in an isolated worker's copy: not in the tree.
-            WorkerEdit {
-                agent: "Isolated".into(),
-                call: edit("h0", "d.rs", Some("d\n"), "D\n"),
-                after_item: 4,
-                held: true,
-            },
+            WorkerEdit { agent: "Isolated".into(), call: edit("h0", "d.rs", Some("d\n"), "D\n"), after_item: 4, held: true },
         ];
         let files = turn_changes(&items, 2..6, &workers, cwd);
         let summary: Vec<(&Path, Option<&str>, Option<&str>, usize, usize)> = files
@@ -433,10 +407,7 @@ pub(crate) mod tests {
         );
         assert_eq!(files[1].agents, vec![Arc::<str>::from("Worker")]);
         let first = turn_changes(&items, 0..2, &workers, cwd);
-        assert_eq!(first.iter().map(|file| file.path.as_path()).collect::<Vec<_>>(), [
-            Path::new("/repo/a.rs"),
-            Path::new("/repo/c.rs")
-        ]);
+        assert_eq!(first.iter().map(|file| file.path.as_path()).collect::<Vec<_>>(), [Path::new("/repo/a.rs"), Path::new("/repo/c.rs")]);
         assert_ne!(fingerprint(&items, 2..6, &workers), fingerprint(&items, 0..2, &workers));
     }
 
@@ -505,14 +476,10 @@ pub(crate) mod tests {
                 agents: Vec::new(),
             },
         ];
-        let disk: HashMap<PathBuf, String> = [
-            ("/repo/a.rs", "new\r\n"),
-            ("/repo/new.rs", "x\n"),
-            ("/repo/edited.rs", "2\nby hand\n"),
-        ]
-        .into_iter()
-        .map(|(path, text)| (PathBuf::from(path), text.to_string()))
-        .collect();
+        let disk: HashMap<PathBuf, String> = [("/repo/a.rs", "new\r\n"), ("/repo/new.rs", "x\n"), ("/repo/edited.rs", "2\nby hand\n")]
+            .into_iter()
+            .map(|(path, text)| (PathBuf::from(path), text.to_string()))
+            .collect();
         let plan = undo_plan(&files, |path| disk.get(path).cloned());
         assert_eq!(
             plan.steps,
@@ -550,7 +517,10 @@ pub(crate) mod tests {
                 .map(|(path, text)| (PathBuf::from(path), text))
                 .collect();
         count_from_now(&mut files, |path| disk.get(path).cloned());
-        assert_eq!(files.iter().map(|file| (file.path.clone(), file.added, file.removed)).collect::<Vec<_>>(), [(PathBuf::from("/repo/CHANGELOG.md"), 6, 0)]);
+        assert_eq!(
+            files.iter().map(|file| (file.path.clone(), file.added, file.removed)).collect::<Vec<_>>(),
+            [(PathBuf::from("/repo/CHANGELOG.md"), 6, 0)]
+        );
     }
 
     #[test]

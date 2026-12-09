@@ -216,30 +216,16 @@ pub fn build(snaps: Vec<AgentSnap>, filter: DockAgents) -> DockModel {
     // Stable: within a group, the store's order (latest activity first).
     agents.sort_by_key(|snap| snap.state.rank());
     let needs_you = agents.iter().filter(|snap| snap.state == AgentState::NeedsYou).count();
-    let working = agents
-        .iter()
-        .filter(|snap| matches!(snap.state, AgentState::Working | AgentState::Starting))
-        .count();
+    let working = agents.iter().filter(|snap| matches!(snap.state, AgentState::Working | AgentState::Starting)).count();
     let interrupted = agents.iter().filter(|snap| snap.state == AgentState::Interrupted).count();
     let avatars = agents.len().min(MAX_AVATARS);
-    DockModel {
-        interrupted,
-        overflow: agents.len() - avatars,
-        avatars,
-        needs_you,
-        working,
-        running_total,
-        cost,
-        agents,
-    }
+    DockModel { interrupted, overflow: agents.len() - avatars, avatars, needs_you, working, running_total, cost, agents }
 }
 
 impl DockModel {
     /// The first question an agent is waiting on, and that agent.
     pub fn approval(&self) -> Option<(&AgentSnap, &ApprovalSnap)> {
-        self.agents
-            .iter()
-            .find_map(|snap| snap.approval.as_ref().map(|approval| (snap, approval)))
+        self.agents.iter().find_map(|snap| snap.approval.as_ref().map(|approval| (snap, approval)))
     }
 
     /// The bar's first line and its dot: "1 needs you", "3 working", "2
@@ -290,9 +276,7 @@ impl DockModel {
 
     /// The session row of `session`, if it is shown.
     pub fn session(&self, session: u64) -> Option<&AgentSnap> {
-        self.agents
-            .iter()
-            .find(|snap| snap.key.session == session && snap.key.worker.is_none())
+        self.agents.iter().find(|snap| snap.key.session == session && snap.key.worker.is_none())
     }
 }
 
@@ -305,7 +289,10 @@ pub fn percent(progress: f32) -> SharedString {
 #[derive(Clone, Debug, PartialEq)]
 pub enum DockEvent {
     /// A new question to answer.
-    NeedsYou { key: AgentKey, approval: Arc<str> },
+    NeedsYou {
+        key: AgentKey,
+        approval: Arc<str>,
+    },
     /// Finished its turn or task.
     Done(AgentKey),
     Failed(AgentKey),
@@ -336,16 +323,17 @@ pub fn describe(event: &DockEvent, snap: &AgentSnap) -> (SharedString, SharedStr
             (format!("{} needs you", snap.label).into(), question.map(ApprovalSnap::notice).unwrap_or_default())
         }
         DockEvent::Done(_) => {
-            let stats = if snap.edits.added + snap.edits.removed > 0 { format!("+{} −{} · ", snap.edits.added, snap.edits.removed) } else { Default::default() };
+            let stats = if snap.edits.added + snap.edits.removed > 0 {
+                format!("+{} −{} · ", snap.edits.added, snap.edits.removed)
+            } else {
+                Default::default()
+            };
             (format!("{} finished", snap.label).into(), format!("{stats}{}", snap.activity).into())
         }
         DockEvent::Failed(_) => (format!("{} failed", snap.label).into(), snap.activity.clone()),
         DockEvent::Edited { file, added, removed, .. } => {
             let counts = if added + removed > 0 { format!("+{added} −{removed}") } else { snap.label.to_string() };
-            (
-                format!("edited {}", file.clone().unwrap_or_else(|| "a file".into())).into(),
-                format!("{} · {counts}", snap.label).into(),
-            )
+            (format!("edited {}", file.clone().unwrap_or_else(|| "a file".into())).into(), format!("{} · {counts}", snap.label).into())
         }
     }
 }
@@ -358,14 +346,9 @@ pub fn events(prev: &[AgentSnap], next: &[AgentSnap]) -> Vec<DockEvent> {
     for snap in next {
         let before = prev.iter().find(|old| old.key == snap.key);
         if let Some(approval) = &snap.approval
-            && before
-                .and_then(|old| old.approval.as_ref())
-                .is_none_or(|old| old.id != approval.id)
+            && before.and_then(|old| old.approval.as_ref()).is_none_or(|old| old.id != approval.id)
         {
-            events.push(DockEvent::NeedsYou {
-                key: snap.key.clone(),
-                approval: approval.id.clone(),
-            });
+            events.push(DockEvent::NeedsYou { key: snap.key.clone(), approval: approval.id.clone() });
         }
         let Some(before) = before else {
             continue;
@@ -398,10 +381,7 @@ mod tests {
 
     fn snap(session: u64, worker: Option<&str>, state: AgentState, cost: f64) -> AgentSnap {
         AgentSnap {
-            key: AgentKey {
-                session,
-                worker: worker.map(Arc::from),
-            },
+            key: AgentKey { session, worker: worker.map(Arc::from) },
             name: "Flock".into(),
             label: format!("Flock · {}", worker.unwrap_or("lead")).into(),
             activity: "".into(),
@@ -416,11 +396,7 @@ mod tests {
     }
 
     fn approval(id: &str) -> ApprovalSnap {
-        let option = |id: &str, kind| ApprovalOption {
-            id: id.into(),
-            label: id.into(),
-            kind,
-        };
+        let option = |id: &str, kind| ApprovalOption { id: id.into(), label: id.into(), kind };
         ApprovalSnap {
             id: id.into(),
             title: "bench wants to run a command".into(),
@@ -451,10 +427,7 @@ mod tests {
     fn rows_put_who_needs_you_first_then_work_then_the_rest() {
         let model = build(frame_agents(), DockAgents::All);
         let order: Vec<_> = model.agents.iter().map(|snap| snap.label.to_string()).collect();
-        assert_eq!(
-            order,
-            ["Flock · lead", "Flock · lead", "Flock · frame-graph", "Flock · queue", "Flock · docs"]
-        );
+        assert_eq!(order, ["Flock · lead", "Flock · lead", "Flock · frame-graph", "Flock · queue", "Flock · docs"]);
         assert_eq!(model.agents[0].key.session, 2);
         assert_eq!((model.avatars, model.overflow), (3, 2));
         assert_eq!((model.needs_you, model.working, model.running_total), (1, 3, 4));
@@ -533,32 +506,16 @@ mod tests {
         // gets a new question.
         after[3].state = AgentState::Done;
         after[2].state = AgentState::Failed;
-        after[0].edits = EditStamp {
-            count: 1,
-            added: 84,
-            removed: 12,
-            file: Some("render/queue.cpp".into()),
-        };
+        after[0].edits = EditStamp { count: 1, added: 84, removed: 12, file: Some("render/queue.cpp".into()) };
         after[4].approval = Some(approval("a2"));
-        let key = |session: u64, worker: Option<&str>| AgentKey {
-            session,
-            worker: worker.map(Arc::from),
-        };
+        let key = |session: u64, worker: Option<&str>| AgentKey { session, worker: worker.map(Arc::from) };
         assert_eq!(
             events(&before, &after),
             [
-                DockEvent::Edited {
-                    key: key(1, None),
-                    file: Some("render/queue.cpp".into()),
-                    added: 84,
-                    removed: 12,
-                },
+                DockEvent::Edited { key: key(1, None), file: Some("render/queue.cpp".into()), added: 84, removed: 12 },
                 DockEvent::Failed(key(1, Some("frame-graph"))),
                 DockEvent::Done(key(1, Some("queue"))),
-                DockEvent::NeedsYou {
-                    key: key(2, None),
-                    approval: "a2".into(),
-                },
+                DockEvent::NeedsYou { key: key(2, None), approval: "a2".into() },
             ]
         );
         // Nothing changed: nothing to say; a newcomer that is already done
@@ -573,11 +530,7 @@ mod tests {
     /// not what its choices imply. An approval's still names the command.
     #[test]
     fn a_question_is_announced_by_what_it_asks() {
-        let option = |label: &str, kind| ApprovalOption {
-            id: label.into(),
-            label: label.into(),
-            kind,
-        };
+        let option = |label: &str, kind| ApprovalOption { id: label.into(), label: label.into(), kind };
         let mut asking = snap(3, None, AgentState::NeedsYou, 0.);
         asking.approval = Some(ApprovalSnap {
             id: "ask-1-0".into(),
@@ -590,16 +543,10 @@ mod tests {
             ],
         });
         let needs = |snap: &AgentSnap| {
-            let event = DockEvent::NeedsYou {
-                key: snap.key.clone(),
-                approval: snap.approval.as_ref().unwrap().id.clone(),
-            };
+            let event = DockEvent::NeedsYou { key: snap.key.clone(), approval: snap.approval.as_ref().unwrap().id.clone() };
             describe(&event, snap)
         };
-        assert_eq!(
-            needs(&asking),
-            ("Flock · lead needs you".into(), "deploy.sh asks `Continue? [y/N]`. Let it go on?".into())
-        );
+        assert_eq!(needs(&asking), ("Flock · lead needs you".into(), "deploy.sh asks `Continue? [y/N]`. Let it go on?".into()));
         // One that only takes a written answer is a question too.
         asking.approval.as_mut().unwrap().options.remove(0);
         assert_eq!(needs(&asking).1, SharedString::from("deploy.sh asks `Continue? [y/N]`. Let it go on?"));
@@ -631,10 +578,7 @@ mod tests {
                 option("Stop this copy", ApprovalKind::RejectOnce),
             ],
         });
-        assert_eq!(
-            needs(&spent).1,
-            SharedString::from("Flock flow ‘Research’: the other agents of the run go on meanwhile.")
-        );
+        assert_eq!(needs(&spent).1, SharedString::from("Flock flow ‘Research’: the other agents of the run go on meanwhile."));
     }
 
     #[test]

@@ -42,13 +42,18 @@ pub fn parse_status(text: &str) -> Account {
             && scopes.is_none()
             && let Some((_, list)) = line.split_once("Token scopes:")
         {
-            scopes = Some(list.split(',').map(|scope| scope.trim().trim_matches(['\'', '"']).to_owned()).filter(|scope| !scope.is_empty()).collect());
+            scopes = Some(
+                list.split(',').map(|scope| scope.trim().trim_matches(['\'', '"']).to_owned()).filter(|scope| !scope.is_empty()).collect(),
+            );
         }
     }
     match login {
         // A token from GH_TOKEN or a fine-grained one lists no scopes: it
         // reaches what it was made for, private repositories included.
-        Some(login) => Account::SignedIn { private_repos: scopes.is_none_or(|scopes| scopes.is_empty() || scopes.iter().any(|scope| scope == "repo")), login },
+        Some(login) => Account::SignedIn {
+            private_repos: scopes.is_none_or(|scopes| scopes.is_empty() || scopes.iter().any(|scope| scope == "repo")),
+            login,
+        },
         None => Account::SignedOut,
     }
 }

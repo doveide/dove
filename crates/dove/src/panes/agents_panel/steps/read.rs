@@ -31,7 +31,12 @@ impl Kind for Read {
         match files.len() {
             0 => {}
             1 => {
-                step.detail = lines_read(call).into_iter().next().and_then(|(_, lines)| lines).filter(|lines| lines.starts_with("line")).map(SharedString::from);
+                step.detail = lines_read(call)
+                    .into_iter()
+                    .next()
+                    .and_then(|(_, lines)| lines)
+                    .filter(|lines| lines.starts_with("line"))
+                    .map(SharedString::from);
                 step.object = Object::Files(files);
             }
             // Opened, the files are listed under it: "Read 2 files".
@@ -46,24 +51,27 @@ impl Kind for Read {
 
     fn body(&self, call: &ToolCall, _: &Step, body: &Body, cx: &mut Context<TaskView>) -> Option<AnyElement> {
         let t = body.t;
-        let rows = lines_read(call).into_iter().enumerate().map(|(ix, (path, lines))| {
-            let name = SharedString::from(file_name(&path));
-            let line = lines.as_deref().and_then(first_line).unwrap_or(0);
-            let label = format!("Open {name}{}", lines.as_deref().map(|lines| format!(", {lines}")).unwrap_or_default());
-            let hover = t.veil(0x0d);
-            h_flex()
-                .id(body.at.id(&format!("read-{ix}")))
-                .control(accesskit::Role::Link, label, t)
-                .gap(px(6.))
-                .h(px(14.))
-                .rounded(px(3.))
-                .cursor_pointer()
-                .hover(move |this| this.bg(hover))
-                .child(crate::panes::file_icon(&path, t.text_muted, t).size(px(14.)))
-                .child(div().flex_none().text_size(px(11.5)).text_color(t.text).child(name))
-                .children(lines.map(|lines| div().min_w_0().truncate().text_size(px(11.)).text_color(t.text_muted).child(SharedString::from(lines))))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_file_at(path.clone(), line, window, cx)))
-        });
+        let rows =
+            lines_read(call).into_iter().enumerate().map(|(ix, (path, lines))| {
+                let name = SharedString::from(file_name(&path));
+                let line = lines.as_deref().and_then(first_line).unwrap_or(0);
+                let label = format!("Open {name}{}", lines.as_deref().map(|lines| format!(", {lines}")).unwrap_or_default());
+                let hover = t.veil(0x0d);
+                h_flex()
+                    .id(body.at.id(&format!("read-{ix}")))
+                    .control(accesskit::Role::Link, label, t)
+                    .gap(px(6.))
+                    .h(px(14.))
+                    .rounded(px(3.))
+                    .cursor_pointer()
+                    .hover(move |this| this.bg(hover))
+                    .child(crate::panes::file_icon(&path, t.text_muted, t).size(px(14.)))
+                    .child(div().flex_none().text_size(px(11.5)).text_color(t.text).child(name))
+                    .children(lines.map(|lines| {
+                        div().min_w_0().truncate().text_size(px(11.)).text_color(t.text_muted).child(SharedString::from(lines))
+                    }))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_file_at(path.clone(), line, window, cx)))
+            });
         Some(v_flex().w_full().pl(px(body.indent)).gap(px(5.)).children(rows).into_any_element())
     }
 
@@ -144,9 +152,8 @@ fn footer_lines(text: &str) -> Option<String> {
 fn selector_lines(title: &str) -> Option<String> {
     let (_, selector) = title.strip_prefix("read: ")?.rsplit_once(':')?;
     let selector = selector.trim();
-    (!selector.is_empty() && selector.chars().all(|c| c.is_ascii_digit() || c == '-')).then(|| {
-        if selector.contains('-') { format!("lines {}", selector.replace('-', "–")) } else { format!("line {selector}") }
-    })
+    (!selector.is_empty() && selector.chars().all(|c| c.is_ascii_digit() || c == '-'))
+        .then(|| if selector.contains('-') { format!("lines {}", selector.replace('-', "–")) } else { format!("line {selector}") })
 }
 
 /// The first line number of "lines 30–88".

@@ -35,17 +35,11 @@ pub fn relay_if_asked(arg: &OsStr, mut rest: impl Iterator<Item = OsString>) -> 
     let url = if arg == URL_ARG {
         rest.next()
     } else {
-        Some(arg.to_owned()).filter(|arg| {
-            arg.to_str()
-                .and_then(scheme_of)
-                .is_some_and(|scheme| scheme.eq_ignore_ascii_case(INSTALLED_SCHEME))
-        })
+        Some(arg.to_owned())
+            .filter(|arg| arg.to_str().and_then(scheme_of).is_some_and(|scheme| scheme.eq_ignore_ascii_case(INSTALLED_SCHEME)))
     };
     let Some(url) = url else { return false };
-    let sent = url
-        .into_string()
-        .map_err(|_| Error::Os("the callback URL is not UTF-8".into()))
-        .and_then(|url| relay(&url));
+    let sent = url.into_string().map_err(|_| Error::Os("the callback URL is not UTF-8".into())).and_then(|url| relay(&url));
     if let Err(err) = sent {
         log::warn!("URL callback relay: {err}");
     }
@@ -252,7 +246,7 @@ fn exec_argument(value: &str) -> String {
             '"' | '`' | '$' => {
                 out.push_str("\\\\");
                 out.push(c);
-            },
+            }
             '\\' => out.push_str("\\\\\\\\"),
             '%' => out.push_str("%%"),
             c => out.push(c),

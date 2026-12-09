@@ -75,9 +75,9 @@ pub fn wanted(moves: &[FileMove], cx: &App) -> bool {
         return false;
     };
     global.0.read(cx).entries.iter().any(|entry| {
-        entry.running().is_some_and(|(_, info)| {
-            moves.iter().any(|item| inside(&item.from, &entry.root) && wants(info.will_rename_filters(), item))
-        })
+        entry
+            .running()
+            .is_some_and(|(_, info)| moves.iter().any(|item| inside(&item.from, &entry.root) && wants(info.will_rename_filters(), item)))
     })
 }
 
@@ -169,11 +169,7 @@ fn filter_takes(filter: &lsp::FileOperationFilter, path: &Path, is_dir: bool) ->
         _ => {}
     }
     let ignore_case = filter.pattern.options.as_ref().and_then(|options| options.ignore_case).unwrap_or(false);
-    let Ok(glob) = GlobBuilder::new(&filter.pattern.glob)
-        .case_insensitive(ignore_case)
-        .literal_separator(true)
-        .build()
-    else {
+    let Ok(glob) = GlobBuilder::new(&filter.pattern.glob).case_insensitive(ignore_case).literal_separator(true).build() else {
         return false;
     };
     glob.compile_matcher().is_match(path.to_string_lossy().replace('\\', "/"))
@@ -267,10 +263,8 @@ mod tests {
         let kept = text_only(server);
         assert!(matches!(&kept.document_changes, Some(lsp::DocumentChanges::Edits(edits)) if edits.len() == 1));
         assert_eq!(text_edits_in(&kept), 2);
-        let plain = lsp::WorkspaceEdit {
-            changes: Some([(uri, vec![edit("use crate::gutter_lib;")])].into_iter().collect()),
-            ..Default::default()
-        };
+        let plain =
+            lsp::WorkspaceEdit { changes: Some([(uri, vec![edit("use crate::gutter_lib;")])].into_iter().collect()), ..Default::default() };
         assert_eq!(text_edits_in(&plain), 1);
         assert_eq!(imports_label(0), None);
         assert_eq!(imports_label(1).as_deref(), Some("updates 1 import"));

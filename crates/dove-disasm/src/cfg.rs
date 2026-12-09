@@ -59,10 +59,7 @@ impl Cfg {
             return Cfg::default();
         }
         let index_of = |addr: u64| insns.binary_search_by_key(&addr, |insn| insn.addr).ok();
-        let flows: Vec<Flow> = insns
-            .iter()
-            .map(|insn| isa::flow(arch, &insn.mnemonic, &insn.operands))
-            .collect();
+        let flows: Vec<Flow> = insns.iter().map(|insn| isa::flow(arch, &insn.mnemonic, &insn.operands)).collect();
         let mut leader = vec![false; insns.len()];
         let mut targeted = vec![false; insns.len()];
         leader[0] = true;
@@ -114,12 +111,7 @@ impl Cfg {
             }
             blocks[bx].succs = succs;
         }
-        let mut cfg = Cfg {
-            blocks,
-            block_of,
-            loops: Vec::new(),
-            irreducible: false,
-        };
+        let mut cfg = Cfg { blocks, block_of, loops: Vec::new(), irreducible: false };
         cfg.find_loops();
         cfg
     }
@@ -237,13 +229,7 @@ impl Cfg {
                     work.extend(self.blocks[block].preds.iter().copied().filter(|pred| idom[*pred].is_some()));
                 }
                 let blocks: Vec<usize> = (0..self.blocks.len()).filter(|bx| body[*bx]).collect();
-                Loop {
-                    header,
-                    blocks,
-                    latches,
-                    parent: None,
-                    depth: 1,
-                }
+                Loop { header, blocks, latches, parent: None, depth: 1 }
             })
             .collect();
         // Outer loops first, then by address.
@@ -252,8 +238,7 @@ impl Cfg {
             let parent = (0..loops.len())
                 .filter(|&other| other != ix)
                 .filter(|&other| {
-                    loops[other].blocks.len() > loops[ix].blocks.len()
-                        && loops[ix].blocks.iter().all(|block| loops[other].contains(*block))
+                    loops[other].blocks.len() > loops[ix].blocks.len() && loops[ix].blocks.iter().all(|block| loops[other].contains(*block))
                 })
                 .min_by_key(|&other| loops[other].blocks.len());
             loops[ix].parent = parent;
@@ -290,27 +275,17 @@ impl Cfg {
     /// The innermost loop around instruction `insn`.
     pub fn innermost_loop(&self, insn: usize) -> Option<usize> {
         let block = *self.block_of.get(insn)?;
-        self.loops
-            .iter()
-            .enumerate()
-            .filter(|(_, lp)| lp.contains(block))
-            .max_by_key(|(_, lp)| lp.depth)
-            .map(|(ix, _)| ix)
+        self.loops.iter().enumerate().filter(|(_, lp)| lp.contains(block)).max_by_key(|(_, lp)| lp.depth).map(|(ix, _)| ix)
     }
 
     /// Instruction indices of `lp`, in address order.
     pub fn loop_insns(&self, lp: &Loop) -> Vec<usize> {
-        lp.blocks
-            .iter()
-            .flat_map(|&block| self.blocks[block].start..self.blocks[block].end)
-            .collect()
+        lp.blocks.iter().flat_map(|&block| self.blocks[block].start..self.blocks[block].end).collect()
     }
 
     /// The innermost loops (no loop nested inside).
     pub fn innermost_loops(&self) -> Vec<usize> {
-        (0..self.loops.len())
-            .filter(|&ix| !self.loops.iter().any(|other| other.parent == Some(ix)))
-            .collect()
+        (0..self.loops.len()).filter(|&ix| !self.loops.iter().any(|other| other.parent == Some(ix))).collect()
     }
 }
 
@@ -319,14 +294,7 @@ mod tests {
     use super::*;
 
     fn insn(addr: u64, mnemonic: &str, target: Option<u64>) -> Insn {
-        Insn {
-            addr,
-            mnemonic: mnemonic.into(),
-            operands: String::new(),
-            target,
-            comment: None,
-            source: None,
-        }
+        Insn { addr, mnemonic: mnemonic.into(), operands: String::new(), target, comment: None, source: None }
     }
 
     /// The frame's total_weight: a test/je guard, one loop with a branch
@@ -334,18 +302,18 @@ mod tests {
     fn total_weight() -> Vec<Insn> {
         vec![
             insn(0x00, "test", None),
-            insn(0x03, "je", Some(0x2a)),       // → .LBB0_1
+            insn(0x03, "je", Some(0x2a)), // → .LBB0_1
             insn(0x05, "shl", None),
             insn(0x09, "vxorps", None),
             insn(0x0d, "xor", None),
-            insn(0x0f, "cmp", None),            // .LBB0_4 (loop header)
-            insn(0x14, "je", Some(0x1c)),       // → .LBB0_6
+            insn(0x0f, "cmp", None),      // .LBB0_4 (loop header)
+            insn(0x14, "je", Some(0x1c)), // → .LBB0_6
             insn(0x16, "vaddss", None),
-            insn(0x1c, "add", None),            // .LBB0_6
+            insn(0x1c, "add", None), // .LBB0_6
             insn(0x20, "cmp", None),
-            insn(0x23, "jne", Some(0x0f)),      // back-edge
+            insn(0x23, "jne", Some(0x0f)), // back-edge
             insn(0x25, "ret", None),
-            insn(0x2a, "vxorps", None),         // .LBB0_1
+            insn(0x2a, "vxorps", None), // .LBB0_1
             insn(0x2e, "ret", None),
         ]
     }
@@ -375,13 +343,13 @@ mod tests {
         // for i { for j { body } }
         let insns = vec![
             insn(0x00, "xor", None),
-            insn(0x02, "xor", None),            // outer header
-            insn(0x04, "add", None),            // inner header
+            insn(0x02, "xor", None), // outer header
+            insn(0x04, "add", None), // inner header
             insn(0x06, "cmp", None),
-            insn(0x08, "jne", Some(0x04)),      // inner back-edge
+            insn(0x08, "jne", Some(0x04)), // inner back-edge
             insn(0x0a, "inc", None),
             insn(0x0c, "cmp", None),
-            insn(0x0e, "jne", Some(0x02)),      // outer back-edge
+            insn(0x0e, "jne", Some(0x02)), // outer back-edge
             insn(0x10, "ret", None),
         ];
         let cfg = Cfg::build(Arch::X86_64, &insns);
@@ -399,11 +367,11 @@ mod tests {
     fn a_jump_into_the_middle_of_a_cycle_is_irreducible() {
         // entry branches to either A or B; A ↔ B.
         let insns = vec![
-            insn(0x00, "je", Some(0x08)),       // → B
-            insn(0x02, "nop", None),            // A
-            insn(0x04, "jmp", Some(0x08)),      // A → B
-            insn(0x08, "nop", None),            // B
-            insn(0x0a, "jne", Some(0x02)),      // B → A
+            insn(0x00, "je", Some(0x08)),  // → B
+            insn(0x02, "nop", None),       // A
+            insn(0x04, "jmp", Some(0x08)), // A → B
+            insn(0x08, "nop", None),       // B
+            insn(0x0a, "jne", Some(0x02)), // B → A
             insn(0x0c, "ret", None),
         ];
         let cfg = Cfg::build(Arch::X86_64, &insns);

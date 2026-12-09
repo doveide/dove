@@ -110,9 +110,10 @@ impl HotSourcePanel {
                 lines,
                 total,
             }));
-            let path = loaded.profile.funcs[func as usize].file.clone().map(|path| {
-                if path.is_relative() { store.root().join(path) } else { path }
-            });
+            let path = loaded.profile.funcs[func as usize]
+                .file
+                .clone()
+                .map(|path| if path.is_relative() { store.root().join(path) } else { path });
             match path {
                 Some(path) if self.file.as_ref().is_none_or(|file| file.path != path) => self.load(path, cx),
                 Some(_) if changed_func => self.reveal(cx),
@@ -132,16 +133,9 @@ impl HotSourcePanel {
         let (Some(heat), Some(file)) = (&self.heat, &self.file) else {
             return;
         };
-        let declared = self
-            .store
-            .read(cx)
-            .loaded
-            .as_ref()
-            .map_or(0, |loaded| loaded.profile.funcs[heat.func as usize].line);
-        let start = Some(declared)
-            .filter(|line| *line > 0)
-            .or_else(|| heat.lines.iter().flatten().map(|stat| stat.line).min())
-            .unwrap_or(1);
+        let declared = self.store.read(cx).loaded.as_ref().map_or(0, |loaded| loaded.profile.funcs[heat.func as usize].line);
+        let start =
+            Some(declared).filter(|line| *line > 0).or_else(|| heat.lines.iter().flatten().map(|stat| stat.line).min()).unwrap_or(1);
         let row = (start as usize).saturating_sub(2).min(file.lines.len().saturating_sub(1));
         self.scroll.scroll_to_item(row, ScrollStrategy::Top);
     }
@@ -207,42 +201,25 @@ impl HotSourcePanel {
             .w_full()
             .h(px(ROW))
             .when(hottest, |this| this.bg(t.danger.opacity(0.1)))
-            .child(
-                h_flex()
-                    .flex_none()
-                    .w(px(HEAT))
-                    .pr(px(8.))
-                    .gap(px(6.))
-                    .justify_end()
-                    .when_some(stat, |this, stat| {
-                        this.child(
-                            div()
-                                .font_family(t.mono_font.clone())
-                                .text_size(px(11.))
-                                .text_color(t.text_muted)
-                                .child(analysis::format_time_compact(stat.total)),
-                        )
-                        .child(
-                            div()
-                                .relative()
-                                .flex_none()
-                                .w(px(HEAT_BAR))
-                                .h(px(6.))
-                                .rounded(px(3.))
-                                .bg(t.border)
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .left_0()
-                                        .top_0()
-                                        .h_full()
-                                        .w(px((HEAT_BAR * fill).max(1.)))
-                                        .rounded(px(3.))
-                                        .bg(t.danger),
-                                ),
-                        )
-                    }),
-            )
+            .child(h_flex().flex_none().w(px(HEAT)).pr(px(8.)).gap(px(6.)).justify_end().when_some(stat, |this, stat| {
+                this.child(
+                    div()
+                        .font_family(t.mono_font.clone())
+                        .text_size(px(11.))
+                        .text_color(t.text_muted)
+                        .child(analysis::format_time_compact(stat.total)),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .w(px(HEAT_BAR))
+                        .h(px(6.))
+                        .rounded(px(3.))
+                        .bg(t.border)
+                        .child(div().absolute().left_0().top_0().h_full().w(px((HEAT_BAR * fill).max(1.))).rounded(px(3.)).bg(t.danger)),
+                )
+            }))
             .child(
                 div()
                     .flex_none()
@@ -387,11 +364,7 @@ impl Panel for HotSourcePanel {
 
     fn dropdown_menu(&mut self, menu: PopupMenu, _: &mut Window, cx: &mut Context<Self>) -> PopupMenu {
         let this = cx.entity();
-        let has_source = self
-            .store
-            .read(cx)
-            .selected
-            .is_some_and(|func| source_location(self.store.read(cx), func).is_some());
+        let has_source = self.store.read(cx).selected.is_some_and(|func| source_location(self.store.read(cx), func).is_some());
         menu.item(
             PopupMenuItem::new("Open in editor")
                 .icon(IconName::FileCode)
@@ -415,10 +388,7 @@ impl Render for HotSourcePanel {
         let store = self.store.read(cx);
         let name = store.selected_name().map(str::to_owned);
         let has_lines = store.loaded.as_ref().is_some_and(|loaded| loaded.has_lines);
-        let samply = store
-            .loaded
-            .as_ref()
-            .is_some_and(|loaded| loaded.profile.source == Some(dove_profile::Source::Samply));
+        let samply = store.loaded.as_ref().is_some_and(|loaded| loaded.profile.source == Some(dove_profile::Source::Samply));
         let empty = |message: String, detail: Option<&'static str>| {
             v_flex()
                 .size_full()
@@ -427,23 +397,17 @@ impl Render for HotSourcePanel {
                 .gap(px(6.))
                 .p(px(16.))
                 .child(div().text_size(px(12.5)).text_color(t.text_secondary).child(message))
-                .children(detail.map(|detail| {
-                    div()
-                        .max_w(px(420.))
-                        .text_center()
-                        .text_size(px(12.))
-                        .text_color(t.text_muted)
-                        .child(detail)
-                }))
+                .children(
+                    detail.map(|detail| div().max_w(px(420.)).text_center().text_size(px(12.)).text_color(t.text_muted).child(detail)),
+                )
         };
         let body = match (&self.file, name) {
             (_, None) => empty("Select a function to see its hot lines".into(), None).into_any_element(),
             (None, Some(name)) if self.loading.is_some() => empty(format!("Opening {name}…"), None).into_any_element(),
-            (None, Some(name)) => empty(
-                format!("No source for {name}"),
-                Some("The profile has no file for it: system code, or a binary without debug info."),
-            )
-            .into_any_element(),
+            (None, Some(name)) => {
+                empty(format!("No source for {name}"), Some("The profile has no file for it: system code, or a binary without debug info."))
+                    .into_any_element()
+            }
             (Some(file), Some(_)) => {
                 let file = file.clone();
                 let heat = self.heat.clone();
@@ -473,9 +437,7 @@ impl Render for HotSourcePanel {
                             "profile-source",
                             count,
                             cx.processor(move |this, range: Range<usize>, _, cx| {
-                                range
-                                    .map(|ix| this.render_line(ix, &file, heat.as_deref(), cx))
-                                    .collect::<Vec<_>>()
+                                range.map(|ix| this.render_line(ix, &file, heat.as_deref(), cx)).collect::<Vec<_>>()
                             }),
                         )
                         .flex_1()
@@ -485,12 +447,7 @@ impl Render for HotSourcePanel {
                     .into_any_element()
             }
         };
-        div()
-            .id("dove-profile-source")
-            .track_focus(&self.focus_handle)
-            .size_full()
-            .font_family(t.ui_font.clone())
-            .child(body)
+        div().id("dove-profile-source").track_focus(&self.focus_handle).size_full().font_family(t.ui_font.clone()).child(body)
     }
 }
 

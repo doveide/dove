@@ -107,7 +107,14 @@ pub(crate) fn head(icon: gpui_kit::assets::IconName, title: impl Into<SharedStri
 }
 
 /// [`head`] with the icon's size and colour (`None`: the words') and the words' size.
-pub(crate) fn head_with(icon: gpui_kit::assets::IconName, icon_size: f32, icon_color: Option<Hsla>, title: impl Into<SharedString>, title_size: f32, cx: &App) -> Div {
+pub(crate) fn head_with(
+    icon: gpui_kit::assets::IconName,
+    icon_size: f32,
+    icon_color: Option<Hsla>,
+    title: impl Into<SharedString>,
+    title_size: f32,
+    cx: &App,
+) -> Div {
     let t = tokens(cx);
     div()
         .flex()

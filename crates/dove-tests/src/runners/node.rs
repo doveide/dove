@@ -32,8 +32,8 @@ use regex::Regex;
 use serde::Deserialize;
 
 use crate::{
-    Command, DebugTarget, Discovery, Failure, Kind, Location, OutputParser, Outcome, Project, RunPlan, Selection,
-    TestCase, TestEvent, TestResult, TestRunner,
+    Command, DebugTarget, Discovery, Failure, Kind, Location, Outcome, OutputParser, Project, RunPlan, Selection, TestCase, TestEvent,
+    TestResult, TestRunner,
     formats::{
         junit::{assertion_values, relative_path, report_path},
         tap::{self, TapParser, TapResult},
@@ -53,19 +53,8 @@ const PATTERN_LIMIT: usize = 16_000;
 /// Folders never searched for test files.
 const SKIPPED_DIRS: &[&str] = &["node_modules", "dist", "build", "coverage", "out"];
 /// Test frameworks whose packages aren't `node --test` projects.
-const FRAMEWORKS: &[&str] = &[
-    "vitest",
-    "jest",
-    "mocha",
-    "ava",
-    "jasmine",
-    "tap",
-    "uvu",
-    "karma",
-    "@playwright/test",
-    "cypress",
-    "react-scripts",
-];
+const FRAMEWORKS: &[&str] =
+    &["vitest", "jest", "mocha", "ava", "jasmine", "tap", "uvu", "karma", "@playwright/test", "cypress", "react-scripts"];
 
 impl TestRunner for NodeRunner {
     fn kinds(&self) -> &'static [Kind] {
@@ -77,9 +66,10 @@ impl TestRunner for NodeRunner {
         let mut projects = Vec::new();
         for dir in dirs {
             let Some(manifest) = Manifest::read(dir) else { continue };
-            let name = manifest.name.clone().unwrap_or_else(|| {
-                dir.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned())
-            });
+            let name = manifest
+                .name
+                .clone()
+                .unwrap_or_else(|| dir.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned()));
             let project = |kind: Kind, base_args: Vec<String>| Project {
                 kind,
                 root: dir.clone(),
@@ -146,9 +136,8 @@ impl TestRunner for NodeRunner {
         match project.kind {
             Kind::Vitest => {
                 let report = report_path("vitest", "json");
-                let mut command = node(project)
-                    .args(["run", "--reporter=verbose", "--reporter=json"])
-                    .arg(format!("--outputFile={}", report.display()));
+                let mut command =
+                    node(project).args(["run", "--reporter=verbose", "--reporter=json"]).arg(format!("--outputFile={}", report.display()));
                 if let Some(cases) = selected {
                     command = command.args(files_of(cases));
                     if let Some(pattern) = name_pattern(cases, "(?: > | )") {
@@ -222,10 +211,13 @@ impl TestRunner for NodeRunner {
             }
             Kind::Jest => {
                 let pattern = name_pattern(one, " ").unwrap_or_default();
-                Command::new(&project.program, &project.root)
-                    .arg("--inspect-brk")
-                    .args(&project.base_args)
-                    .args(["--runInBand", "--runTestsByPath", file, "--testNamePattern", pattern.as_str()])
+                Command::new(&project.program, &project.root).arg("--inspect-brk").args(&project.base_args).args([
+                    "--runInBand",
+                    "--runTestsByPath",
+                    file,
+                    "--testNamePattern",
+                    pattern.as_str(),
+                ])
             }
             _ => {
                 let pattern = node_pattern(&project.root, file, &[name]).unwrap_or_default();
@@ -269,12 +261,7 @@ impl TestRunner for NodeRunner {
                 (project.root.join(file), vec![format!("--test-name-pattern={pattern}")], Vec::new())
             }
         };
-        Ok(DebugTarget::Node {
-            program,
-            runtime_args,
-            args,
-            cwd: project.root.clone(),
-        })
+        Ok(DebugTarget::Node { program, runtime_args, args, cwd: project.root.clone() })
     }
 }
 
@@ -306,11 +293,7 @@ impl Manifest {
             .collect();
         Some(Manifest {
             name: json.get("name").and_then(|name| name.as_str()).map(str::to_owned),
-            test_script: json
-                .pointer("/scripts/test")
-                .and_then(|script| script.as_str())
-                .unwrap_or("")
-                .to_owned(),
+            test_script: json.pointer("/scripts/test").and_then(|script| script.as_str()).unwrap_or("").to_owned(),
             dependencies,
         })
     }
@@ -346,11 +329,7 @@ fn bin_entry(dir: &Path, package: &str) -> Option<PathBuf> {
 /// folder, or test files at its root.
 fn has_node_tests(dir: &Path) -> bool {
     dir.join("test").is_dir()
-        || std::fs::read_dir(dir).is_ok_and(|entries| {
-            entries
-                .flatten()
-                .any(|entry| is_node_test(&entry.file_name().to_string_lossy()))
-        })
+        || std::fs::read_dir(dir).is_ok_and(|entries| entries.flatten().any(|entry| is_node_test(&entry.file_name().to_string_lossy())))
 }
 
 const SCRIPT_EXTENSIONS: &[&str] = &["js", "mjs", "cjs", "ts", "mts", "cts"];
@@ -375,8 +354,7 @@ fn is_node_test(rel: &str) -> bool {
 fn is_vitest_file(rel: &str) -> bool {
     let file = rel.rsplit_once('/').map_or(rel, |(_, file)| file);
     let Some((stem, extension)) = file.rsplit_once('.') else { return false };
-    (SCRIPT_EXTENSIONS.contains(&extension) || matches!(extension, "jsx" | "tsx"))
-        && (stem.ends_with(".test") || stem.ends_with(".spec"))
+    (SCRIPT_EXTENSIONS.contains(&extension) || matches!(extension, "jsx" | "tsx")) && (stem.ends_with(".test") || stem.ends_with(".spec"))
 }
 
 /// The files under `root` that `wanted` picks, relative and `/`-separated,
@@ -391,7 +369,9 @@ fn test_files(root: &Path, wanted: fn(&str) -> bool) -> Vec<String> {
         .require_git(false)
         .filter_entry(|entry| {
             let name = entry.file_name().to_string_lossy();
-            entry.depth() == 0 || !entry.file_type().is_some_and(|kind| kind.is_dir()) || !(name.starts_with('.') || SKIPPED_DIRS.contains(&name.as_ref()))
+            entry.depth() == 0
+                || !entry.file_type().is_some_and(|kind| kind.is_dir())
+                || !(name.starts_with('.') || SKIPPED_DIRS.contains(&name.as_ref()))
         })
         .build();
     let mut files: Vec<String> = walk
@@ -467,13 +447,7 @@ fn name_pattern(cases: &[TestCase], joint: &str) -> Option<String> {
 /// matched too.
 fn node_pattern(root: &Path, rel: &str, names: &[&str]) -> Option<String> {
     let tests: HashSet<String> = std::fs::read_to_string(root.join(rel))
-        .map(|source| {
-            scan(&source)
-                .into_iter()
-                .filter(|test| !test.suite)
-                .map(|test| test.titles.join(TITLES))
-                .collect()
-        })
+        .map(|source| scan(&source).into_iter().filter(|test| !test.suite).map(|test| test.titles.join(TITLES)).collect())
         .unwrap_or_default();
     let mut alternatives: Vec<String> = Vec::new();
     let mut add = |titles: &[&str]| {
@@ -587,12 +561,7 @@ fn scan(source: &str) -> Vec<Scanned> {
                 {
                     let mut titles: Vec<String> = open.iter().map(|(_, title)| title.clone()).collect();
                     titles.push(call.title.clone());
-                    out.push(Scanned {
-                        titles,
-                        line,
-                        col: (index - line_start) as u32 + 1,
-                        suite: call.suite,
-                    });
+                    out.push(Scanned { titles, line, col: (index - line_start) as u32 + 1, suite: call.suite });
                     count_lines(index, call.paren, &mut line, &mut line_start);
                     depth += 1;
                     open.push((depth, call.title));
@@ -790,23 +759,14 @@ struct JsonLocation {
 /// The tests `vitest list --json` printed (`[{name: "a > b", file}]`),
 /// `None` when it printed no list.
 fn parse_vitest_list(text: &str, root: &Path, package: &str) -> Option<Vec<TestCase>> {
-    let start = if text.trim_start().starts_with('[') {
-        text.len() - text.trim_start().len()
-    } else {
-        text.find("\n[")? + 1
-    };
-    let listed = serde_json::Deserializer::from_str(&text[start..])
-        .into_iter::<Vec<Listed>>()
-        .next()?
-        .ok()?;
+    let start = if text.trim_start().starts_with('[') { text.len() - text.trim_start().len() } else { text.find("\n[")? + 1 };
+    let listed = serde_json::Deserializer::from_str(&text[start..]).into_iter::<Vec<Listed>>().next()?.ok()?;
     Some(
         listed
             .into_iter()
             .map(|test| {
                 let rel = relative_path(root, &test.file).unwrap_or_else(|| test.file.replace('\\', "/"));
-                let location = test
-                    .location
-                    .map(|at| Location::new(resolve(root, &test.file), at.line, at.column));
+                let location = test.location.map(|at| Location::new(resolve(root, &test.file), at.line, at.column));
                 case(&rel, test.name.split(" > ").collect::<Vec<_>>().join(TITLES), package, location)
             })
             .collect(),
@@ -866,24 +826,12 @@ fn parse_report(json: &str, root: &Path, package: &str, source: &'static str) ->
             let location = test.location.map(|at| Location::new(&path, at.line, at.column));
             let case = case(&rel, titles.join(TITLES), package, location);
             let mut result = TestResult::new(case.id.clone(), outcome);
-            result.duration = test
-                .duration
-                .filter(|ms| ms.is_finite() && *ms >= 0.0)
-                .map(|ms| Duration::from_secs_f64(ms / 1000.0));
+            result.duration = test.duration.filter(|ms| ms.is_finite() && *ms >= 0.0).map(|ms| Duration::from_secs_f64(ms / 1000.0));
             if outcome == Outcome::Failed {
                 let message = dove_build::ansi::strip(&test.failures.join("\n\n")).into_owned();
                 let (expected, actual) = assertion_values(&message).unzip();
-                let frames: String = message
-                    .lines()
-                    .filter(|line| line.trim_start().starts_with("at "))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                result.failure = Some(Failure {
-                    location: tap::stack_location(&frames, root),
-                    message,
-                    expected,
-                    actual,
-                });
+                let frames: String = message.lines().filter(|line| line.trim_start().starts_with("at ")).collect::<Vec<_>>().join("\n");
+                result.failure = Some(Failure { location: tap::stack_location(&frames, root), message, expected, actual });
             }
             results.push((case, result));
         }
@@ -896,15 +844,9 @@ fn parse_report(json: &str, root: &Path, package: &str, source: &'static str) ->
 fn file_error(message: &str, path: PathBuf, source: &'static str) -> Diagnostic {
     static PLACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\((\d+):(\d+)\)|:(\d+):(\d+)").expect("valid regex"));
     let message = dove_build::ansi::strip(message);
-    let first = message
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with('●'))
-        .unwrap_or("test file failed to run");
+    let first = message.lines().map(str::trim).find(|line| !line.is_empty() && !line.starts_with('●')).unwrap_or("test file failed to run");
     let (line, col) = PLACE.captures(first).map_or((0, 0), |captures| {
-        let number = |a: usize, b: usize| {
-            captures.get(a).or_else(|| captures.get(b)).and_then(|m| m.as_str().parse().ok()).unwrap_or(0)
-        };
+        let number = |a: usize, b: usize| captures.get(a).or_else(|| captures.get(b)).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
         (number(1, 3), number(2, 4))
     });
     Diagnostic {
@@ -931,10 +873,7 @@ struct Reported {
 impl Reported {
     fn new(selection: Option<&[TestCase]>) -> Self {
         let selected: Option<HashSet<String>> = selection.map(|cases| cases.iter().map(|case| case.id.clone()).collect());
-        Self {
-            announced: selected.clone().unwrap_or_default(),
-            selected,
-        }
+        Self { announced: selected.clone().unwrap_or_default(), selected }
     }
 
     fn report(&mut self, case: TestCase, result: TestResult, out: &mut Vec<TestEvent>) {
@@ -949,13 +888,7 @@ impl Reported {
     }
 }
 
-fn json_plan(
-    project: &Project,
-    live: Live,
-    report: PathBuf,
-    selection: Option<&[TestCase]>,
-    command: Command,
-) -> RunPlan {
+fn json_plan(project: &Project, live: Live, report: PathBuf, selection: Option<&[TestCase]>, command: Command) -> RunPlan {
     RunPlan {
         steps: vec![command],
         parser: Box::new(JsonParser {
@@ -1010,8 +943,7 @@ fn mark(c: char) -> Option<Outcome> {
 
 /// ` 12ms`, ` (12 ms)` or ` 1.2s` at the end of `text`, split off.
 fn trailing_duration(text: &str) -> (&str, Option<Duration>) {
-    static DURATION: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r" \(?(\d+(?:\.\d+)?) ?(ms|s)\)?$").expect("valid regex"));
+    static DURATION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r" \(?(\d+(?:\.\d+)?) ?(ms|s)\)?$").expect("valid regex"));
     match DURATION.captures(text) {
         Some(captures) => {
             let value: f64 = captures[1].parse().unwrap_or(0.0);
@@ -1057,12 +989,7 @@ impl VitestLive {
         let mut parts = path.split(" > ");
         let file = parts.next()?.replace('\\', "/");
         let titles: Vec<String> = parts.map(str::to_owned).collect();
-        (!titles.is_empty()).then_some(LiveResult {
-            file,
-            titles,
-            outcome,
-            duration,
-        })
+        (!titles.is_empty()).then_some(LiveResult { file, titles, outcome, duration })
     }
 }
 
@@ -1077,8 +1004,7 @@ struct JestLive {
 
 impl JestLive {
     fn line(&mut self, text: &str) -> Option<LiveResult> {
-        static HEADER: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"^(?:PASS|FAIL) (.+?)(?: \(\d.*\))?$").expect("valid regex"));
+        static HEADER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:PASS|FAIL) (.+?)(?: \(\d.*\))?$").expect("valid regex"));
         if let Some(captures) = HEADER.captures(text) {
             self.file = Some(captures[1].trim().replace('\\', "/"));
             self.describes.clear();
@@ -1114,12 +1040,7 @@ impl JestLive {
         let (title, duration) = trailing_duration(rest);
         let mut titles: Vec<String> = self.describes[..level].to_vec();
         titles.push(title.to_owned());
-        Some(LiveResult {
-            file: self.file.clone()?,
-            titles,
-            outcome,
-            duration,
-        })
+        Some(LiveResult { file: self.file.clone()?, titles, outcome, duration })
     }
 }
 
@@ -1287,8 +1208,7 @@ mod tests {
             ("parent with subtests › first child", 29, false),
             ("parent with subtests › second child", 30, false),
         ];
-        let expected: Vec<(String, u32, bool)> =
-            expected.iter().map(|(name, line, suite)| (name.to_string(), *line, *suite)).collect();
+        let expected: Vec<(String, u32, bool)> = expected.iter().map(|(name, line, suite)| (name.to_string(), *line, *suite)).collect();
         assert_eq!(names(&scanned), expected);
         assert_eq!(scanned[5].col, 3);
     }
@@ -1296,13 +1216,10 @@ mod tests {
     #[test]
     fn scans_vitest_like_vitest_lists() {
         let scanned = scan(include_str!("../../fixtures/node/cart.test.js"));
-        let tests: Vec<(String, u32)> = scanned
-            .iter()
-            .filter(|test| !test.suite)
-            .map(|test| (test.titles.join(TITLES), test.line))
-            .collect();
-        let listed = parse_vitest_list(include_str!("../../fixtures/node/vitest-list.json"), Path::new(VITEST_ROOT), "vit")
-            .expect("a list");
+        let tests: Vec<(String, u32)> =
+            scanned.iter().filter(|test| !test.suite).map(|test| (test.titles.join(TITLES), test.line)).collect();
+        let listed =
+            parse_vitest_list(include_str!("../../fixtures/node/vitest-list.json"), Path::new(VITEST_ROOT), "vit").expect("a list");
         // vitest lists neither skipped nor todo tests; reading the file finds them too.
         for case in &listed {
             let line = case.location.as_ref().map(|at| at.line);
@@ -1329,20 +1246,12 @@ describe.skip("outer", function () {
 it("after")
 "#;
         let found: Vec<(String, u32, bool)> = names(&scan(source));
-        assert_eq!(
-            found,
-            [
-                ("outer".to_string(), 10, true),
-                ("outer › inner".to_string(), 11, false),
-                ("after".to_string(), 13, false),
-            ]
-        );
+        assert_eq!(found, [("outer".to_string(), 10, true), ("outer › inner".to_string(), 11, false), ("after".to_string(), 13, false),]);
     }
 
     #[test]
     fn vitest_list() {
-        let cases = parse_vitest_list(include_str!("../../fixtures/node/vitest-list.json"), Path::new(VITEST_ROOT), "vit")
-            .expect("a list");
+        let cases = parse_vitest_list(include_str!("../../fixtures/node/vitest-list.json"), Path::new(VITEST_ROOT), "vit").expect("a list");
         assert_eq!(cases.len(), 4);
         let percent = &cases[2];
         assert_eq!(percent.id, "src/cart.test.js\u{1f}cart › discounts › applies percent");
@@ -1421,15 +1330,10 @@ it("after")
 
     #[test]
     fn selected_runs_report_only_the_selection() {
-        let listed = parse_vitest_list(include_str!("../../fixtures/node/vitest-list.json"), Path::new(VITEST_ROOT), "vit")
-            .expect("a list");
+        let listed =
+            parse_vitest_list(include_str!("../../fixtures/node/vitest-list.json"), Path::new(VITEST_ROOT), "vit").expect("a list");
         let selection = [listed[1].clone()];
-        let mut parser = json_parser(
-            Kind::Vitest,
-            VITEST_ROOT,
-            include_str!("../../fixtures/node/vitest-report.json"),
-            Some(&selection),
-        );
+        let mut parser = json_parser(Kind::Vitest, VITEST_ROOT, include_str!("../../fixtures/node/vitest-report.json"), Some(&selection));
         let events = run(parser.as_mut(), &[include_str!("../../fixtures/node/vitest-run.txt")]);
         assert!(!events.iter().any(|event| matches!(event, TestEvent::Discovered(_))));
         let ids: Vec<&str> = finished(&events).iter().map(|r| r.id.as_str()).collect();
@@ -1490,10 +1394,8 @@ it("after")
     #[test]
     fn jest_listed_files() {
         let root = Path::new("C:/work/shop");
-        let files: Vec<String> = include_str!("../../fixtures/node/jest-list.txt")
-            .lines()
-            .filter_map(|line| relative_path(root, line.trim()))
-            .collect();
+        let files: Vec<String> =
+            include_str!("../../fixtures/node/jest-list.txt").lines().filter_map(|line| relative_path(root, line.trim())).collect();
         assert_eq!(files, ["src/cart.test.js", "test/orders.test.js"]);
     }
 
@@ -1507,10 +1409,8 @@ it("after")
             tap: None,
             results: Reported::new(None),
         };
-        let events = run(
-            &mut parser,
-            &[include_str!("../../fixtures/tap/node-math.tap"), include_str!("../../fixtures/tap/node-syntax-error.tap")],
-        );
+        let events =
+            run(&mut parser, &[include_str!("../../fixtures/tap/node-math.tap"), include_str!("../../fixtures/tap/node-syntax-error.tap")]);
         let results = finished(&events);
         assert_eq!(results.len(), 9);
         assert_eq!(results[5].id, "test/math.test.js\u{1f}orders › refunds › refunds in full");
@@ -1534,8 +1434,8 @@ it("after")
 
     #[test]
     fn plans() {
-        let listed = parse_vitest_list(include_str!("../../fixtures/node/vitest-list.json"), Path::new(VITEST_ROOT), "vit")
-            .expect("a list");
+        let listed =
+            parse_vitest_list(include_str!("../../fixtures/node/vitest-list.json"), Path::new(VITEST_ROOT), "vit").expect("a list");
         let vitest = project(Kind::Vitest, VITEST_ROOT);
         let all = NodeRunner.plan(&vitest, Selection::All).expect("plans");
         assert_eq!(&all.steps[0].args[..4], ["C:/shop/node_modules/vitest/vitest.mjs", "run", "--reporter=verbose", "--reporter=json"]);
@@ -1548,10 +1448,7 @@ it("after")
 
         let jest = project(Kind::Jest, VITEST_ROOT);
         let some = NodeRunner.plan(&jest, Selection::Cases(&listed[1..2])).expect("plans");
-        assert_eq!(
-            &some.steps[0].args[6..],
-            ["--runTestsByPath", "src/cart.test.js", "--testNamePattern", "^(?:cart totals)$"]
-        );
+        assert_eq!(&some.steps[0].args[6..], ["--runTestsByPath", "src/cart.test.js", "--testNamePattern", "^(?:cart totals)$"]);
         let debug = NodeRunner.debug(&jest, &listed[1]).expect("debugs");
         assert_eq!(&debug.args[..2], ["--inspect-brk", "C:/shop/node_modules/jest/bin/jest.js"]);
         assert!(debug.args.contains(&"--runInBand".to_owned()));
@@ -1573,8 +1470,8 @@ it("after")
 
     #[test]
     fn debug_targets() {
-        let listed = parse_vitest_list(include_str!("../../fixtures/node/vitest-list.json"), Path::new(VITEST_ROOT), "vit")
-            .expect("a list");
+        let listed =
+            parse_vitest_list(include_str!("../../fixtures/node/vitest-list.json"), Path::new(VITEST_ROOT), "vit").expect("a list");
         let strings = |args: &[&str]| args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<String>>();
         let vitest = NodeRunner.debug_target(&project(Kind::Vitest, VITEST_ROOT), &listed[1]).expect("a target");
         assert_eq!(
@@ -1616,11 +1513,8 @@ it("after")
         let dir = std::env::temp_dir().join(format!("dove-node-pattern-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("test")).expect("creates the folder");
         std::fs::write(dir.join("test/math.test.js"), include_str!("../../fixtures/node/math.test.js")).expect("writes");
-        let pattern = node_pattern(
-            &dir,
-            "test/math.test.js",
-            &["parent with subtests › second child", "orders › refunds › refunds in full", "a.b"],
-        );
+        let pattern =
+            node_pattern(&dir, "test/math.test.js", &["parent with subtests › second child", "orders › refunds › refunds in full", "a.b"]);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(
             pattern.as_deref(),

@@ -14,7 +14,11 @@ use serde_json::{Map, Value};
 
 use super::kit;
 use crate::{
-    first_run::{keymap::{self, Keymap, PRESET_ID}, theme_choice::ThemeChoice, vscode},
+    first_run::{
+        keymap::{self, Keymap, PRESET_ID},
+        theme_choice::ThemeChoice,
+        vscode,
+    },
     settings::{
         registry::{self, Control},
         store::{self, Scope},
@@ -40,10 +44,13 @@ impl Source {
     /// Where its extensions are installed (`~/.vscode/extensions`).
     fn extensions_dir(self) -> Option<PathBuf> {
         let home = dove_home::home_dir()?;
-        Some(home.join(match self {
-            Source::VsCode => ".vscode",
-            Source::Cursor => ".cursor",
-        }).join("extensions"))
+        Some(
+            home.join(match self {
+                Source::VsCode => ".vscode",
+                Source::Cursor => ".cursor",
+            })
+            .join("extensions"),
+        )
     }
 }
 
@@ -241,7 +248,8 @@ pub fn map_settings(object: &Map<String, Value>) -> (Vec<(&'static str, Value)>,
             Some(converted) => settings.push((target.id, converted)),
             None => {
                 let written = value.to_string();
-                let written = if written.chars().count() > 30 { format!("{}…", written.chars().take(29).collect::<String>()) } else { written };
+                let written =
+                    if written.chars().count() > 30 { format!("{}…", written.chars().take(29).collect::<String>()) } else { written };
                 skipped.push(format!("{from}: {written}"));
             }
         }
@@ -372,7 +380,8 @@ pub fn apply(found: &Found, source: Source, picks: Picks, cx: &mut App) -> Strin
         Source::VsCode => "VS Code",
         Source::Cursor => "Cursor",
     };
-    let said = if parts.is_empty() { format!("Nothing to import from {from}") } else { format!("Imported {} from {from}", parts.join(", ")) };
+    let said =
+        if parts.is_empty() { format!("Nothing to import from {from}") } else { format!("Imported {} from {from}", parts.join(", ")) };
     match skipped_line(&found.skipped) {
         Some(skipped) => format!("{said}. {skipped}"),
         None => said,
@@ -409,12 +418,8 @@ fn settings_line(settings: &[(&'static str, Value)]) -> String {
     if settings.is_empty() {
         return "None that Dove has.".to_string();
     }
-    let labels: Vec<String> = settings
-        .iter()
-        .filter_map(|(id, _)| registry::find(id))
-        .take(3)
-        .map(|setting| setting.label.to_lowercase())
-        .collect();
+    let labels: Vec<String> =
+        settings.iter().filter_map(|(id, _)| registry::find(id)).take(3).map(|setting| setting.label.to_lowercase()).collect();
     let like = match labels.as_slice() {
         [] => String::new(),
         [one] => format!(", like {one}"),
@@ -553,7 +558,14 @@ impl Render for ImportDialog {
                     .bg(t.raised_bg)
                     .shadow(vec![t.drop_shadow(20., 50., 0xc0)])
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(div().text_size(px(15.)).line_height(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Import settings"))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .line_height(px(18.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text)
+                            .child("Import settings"),
+                    )
                     .child(
                         div()
                             .flex()
@@ -584,14 +596,26 @@ impl Render for ImportDialog {
                         div()
                             .flex()
                             .flex_col()
-                            .child(check("import-settings", self.settings, !found.settings.is_empty(), "Editor settings", settings_with_skipped, |this| {
-                                this.settings = !this.settings
-                            }))
+                            .child(check(
+                                "import-settings",
+                                self.settings,
+                                !found.settings.is_empty(),
+                                "Editor settings",
+                                settings_with_skipped,
+                                |this| this.settings = !this.settings,
+                            ))
                             .child(check("import-keys", self.keys, present, "Keyboard shortcuts", keys_line, |this| this.keys = !this.keys))
-                            .child(check("import-theme", self.theme, found.theme.is_some(), "Theme", theme_line, |this| this.theme = !this.theme))
-                            .child(check("import-extensions", self.extensions, !found.built_in.is_empty(), "Extensions", extensions_line, |this| {
-                                this.extensions = !this.extensions
-                            })),
+                            .child(check("import-theme", self.theme, found.theme.is_some(), "Theme", theme_line, |this| {
+                                this.theme = !this.theme
+                            }))
+                            .child(check(
+                                "import-extensions",
+                                self.extensions,
+                                !found.built_in.is_empty(),
+                                "Extensions",
+                                extensions_line,
+                                |this| this.extensions = !this.extensions,
+                            )),
                     )
                     .child(
                         div()
@@ -663,11 +687,20 @@ mod tests {
         let general = |id| crate::pages::settings::general::SETTINGS.iter().find(|setting| setting.id == id).unwrap();
         let none = Map::new();
         let auto_save = general(crate::pages::settings::general::AUTO_SAVE);
-        assert_eq!(convert("files.autoSave", &json!("afterDelay"), auto_save, &object(json!({"files.autoSaveDelay": 1000}))), Some(json!(1000)));
+        assert_eq!(
+            convert("files.autoSave", &json!("afterDelay"), auto_save, &object(json!({"files.autoSaveDelay": 1000}))),
+            Some(json!(1000))
+        );
         assert_eq!(convert("files.autoSave", &json!("off"), auto_save, &none), Some(json!(0)));
         // A delay dove doesn't offer takes the nearest one, never Off.
-        assert_eq!(convert("files.autoSave", &json!("afterDelay"), auto_save, &object(json!({"files.autoSaveDelay": 1234}))), Some(json!(1000)));
-        assert_eq!(convert("files.autoSave", &json!("afterDelay"), auto_save, &object(json!({"files.autoSaveDelay": 1}))), Some(json!(1000)));
+        assert_eq!(
+            convert("files.autoSave", &json!("afterDelay"), auto_save, &object(json!({"files.autoSaveDelay": 1234}))),
+            Some(json!(1000))
+        );
+        assert_eq!(
+            convert("files.autoSave", &json!("afterDelay"), auto_save, &object(json!({"files.autoSaveDelay": 1}))),
+            Some(json!(1000))
+        );
         let hide = general(crate::pages::settings::general::HIDE);
         assert_eq!(
             convert("files.exclude", &json!({"**/.git": true, "**/dist": false, "out": true}), hide, &none),
@@ -706,7 +739,10 @@ mod tests {
         assert_eq!(skipped_line(&[]), None);
         let skipped: Vec<String> = (1..=6).map(|n| format!("a.b{n}: 0")).collect();
         assert_eq!(skipped_line(&skipped[..1]).as_deref(), Some("Not brought over, no match in Dove: a.b1: 0."));
-        assert_eq!(skipped_line(&skipped).as_deref(), Some("Not brought over, no match in Dove: a.b1: 0, a.b2: 0, a.b3: 0, a.b4: 0 and 2 more."));
+        assert_eq!(
+            skipped_line(&skipped).as_deref(),
+            Some("Not brought over, no match in Dove: a.b1: 0, a.b2: 0, a.b3: 0, a.b4: 0 and 2 more.")
+        );
     }
 
     #[test]

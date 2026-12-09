@@ -228,7 +228,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("work.gitconfig"), "[init]\n\tdefaultBranch = trunk\n").unwrap();
         std::fs::write(dir.join("gitconfig"), "[include]\n\tpath = work.gitconfig\n").unwrap();
-        let read = cli::command("git", &dir).env("GIT_CONFIG_GLOBAL", dir.join("gitconfig")).args(GET_GLOBAL).arg("init.defaultBranch").output().unwrap();
+        let read = cli::command("git", &dir)
+            .env("GIT_CONFIG_GLOBAL", dir.join("gitconfig"))
+            .args(GET_GLOBAL)
+            .arg("init.defaultBranch")
+            .output()
+            .unwrap();
         assert_eq!(String::from_utf8_lossy(&read.stdout).trim(), "trunk");
         let _ = std::fs::remove_dir_all(&dir);
     }

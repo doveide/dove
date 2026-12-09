@@ -36,10 +36,7 @@ pub fn ask(who: &str, parts: &RequestParts) -> Ask {
 pub fn failed_output<'a>(outputs: impl DoubleEndedIterator<Item = &'a str>) -> Option<String> {
     let output = outputs.rev().find(|output| !output.trim().is_empty())?;
     let lines = || output.lines().map(str::trim).filter(|line| !line.is_empty());
-    lines()
-        .find(|line| line.starts_with("error") || line.starts_with("Error"))
-        .or_else(|| lines().next_back())
-        .map(str::to_string)
+    lines().find(|line| line.starts_with("error") || line.starts_with("Error")).or_else(|| lines().next_back()).map(str::to_string)
 }
 
 /// The files a request names, from its call's arguments (`detail`, as
@@ -361,7 +358,10 @@ pub fn same_model(a: &str, b: &str) -> bool {
 
 /// What a usage limit on `current` offers to switch to: another model of
 /// the same provider (not a local one), and a local model.
-pub fn limit_choices<'a>(models: &'a [dove_agents::ModelInfo], current: &str) -> (Option<&'a dove_agents::ModelInfo>, Option<&'a dove_agents::ModelInfo>) {
+pub fn limit_choices<'a>(
+    models: &'a [dove_agents::ModelInfo],
+    current: &str,
+) -> (Option<&'a dove_agents::ModelInfo>, Option<&'a dove_agents::ModelInfo>) {
     let local = |info: &&dove_agents::ModelInfo| info.provider.as_deref().is_some_and(is_local_provider);
     let provider = models.iter().find(|info| same_model(&info.id, current)).map(|info| &info.provider);
     let sibling = models
@@ -603,7 +603,12 @@ impl CameTo {
                 .collect();
             return;
         }
-        if !ok || !matches!(dove_agents::tool_kind(name, args), dove_agents::ToolKind::Edit | dove_agents::ToolKind::Delete | dove_agents::ToolKind::Move) {
+        if !ok
+            || !matches!(
+                dove_agents::tool_kind(name, args),
+                dove_agents::ToolKind::Edit | dove_agents::ToolKind::Delete | dove_agents::ToolKind::Move
+            )
+        {
             return;
         }
         let entries: Vec<&serde_json::Value> = match args.get("files").and_then(serde_json::Value::as_array) {
@@ -695,7 +700,11 @@ mod tests {
 
     #[test]
     fn a_usage_limit_offers_another_model_of_the_provider_and_a_local_one() {
-        let model = |id: &str, name: &str, provider: &str| dove_agents::ModelInfo { id: id.into(), name: name.into(), provider: Some(provider.into()) };
+        let model = |id: &str, name: &str, provider: &str| dove_agents::ModelInfo {
+            id: id.into(),
+            name: name.into(),
+            provider: Some(provider.into()),
+        };
         let models = [
             model("fake/claude-opus-5-5", "Opus 5.5", "fake"),
             model("other/gpt-6", "GPT 6", "other"),
@@ -713,7 +722,8 @@ mod tests {
 
     #[test]
     fn a_retry_reads_as_its_cause_its_wait_and_when_a_limit_lifts() {
-        let limit = "HTTP 429: usage_limit_reached: You reached your monthly usage limit. It resets in 6 days. Retrying in 5m (attempt 1 of 5).";
+        let limit =
+            "HTTP 429: usage_limit_reached: You reached your monthly usage limit. It resets in 6 days. Retrying in 5m (attempt 1 of 5).";
         assert_eq!(Stall::of(limit), Some(Stall::Limit));
         let offline = Stall::of("network error: io: Connection refused (os error 61). Retrying in 963ms (attempt 1 of 5).");
         assert_eq!(offline, Some(Stall::Retrying(FailureKind::Connect)));
@@ -768,7 +778,15 @@ mod tests {
         assert!(text.contains("END\n") && !text.contains(&"x".repeat(CARRIED_CHARS + 1)), "too long");
         assert!(!text.contains("Its notes so far"));
         assert!(text.ends_with("The new task:"));
-        let branch = carried_context(&Carried { branch: true, title: "t", brief: None, plan: vec![], files: vec![], notes: Some("n"), report: None });
+        let branch = carried_context(&Carried {
+            branch: true,
+            title: "t",
+            brief: None,
+            plan: vec![],
+            files: vec![],
+            notes: Some("n"),
+            report: None,
+        });
         assert!(branch.contains("carries on separately") && branch.contains("Its notes so far:\nn\n"), "{branch}");
     }
 

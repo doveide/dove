@@ -20,10 +20,7 @@ use super::{
     panel::value_color,
     store::{DebugStore, LineKind, Phase, store},
 };
-use crate::{
-    panes::PaneDeps,
-    theme::tokens,
-};
+use crate::{panes::PaneDeps, theme::tokens};
 
 pub const PANEL_NAME: &str = "dove.debug-console";
 
@@ -141,12 +138,7 @@ impl ConsolePanel {
                     LineKind::Input => row
                         .child(div().flex_none().text_color(t.accent).child("› "))
                         .child(div().text_color(t.text).child(line.text.clone())),
-                    LineKind::Value(kind) => row.child(
-                        div()
-                            .pl(px(15.))
-                            .text_color(value_color(kind, &t))
-                            .child(line.text.clone()),
-                    ),
+                    LineKind::Value(kind) => row.child(div().pl(px(15.)).text_color(value_color(kind, &t)).child(line.text.clone())),
                     LineKind::Error => row.child(div().text_color(t.danger).child(line.text.clone())),
                     LineKind::Stderr => row.child(div().text_color(t.warning).child(line.text.clone())),
                     LineKind::Stdout => row.child(div().text_color(t.text).child(line.text.clone())),
@@ -183,23 +175,17 @@ impl Panel for ConsolePanel {
 
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
-        h_flex()
-            .gap(px(7.))
-            .child(Icon::new(IconName::MessageSquare).size(px(14.)).text_color(t.accent))
-            .child("Debug console")
+        h_flex().gap(px(7.)).child(Icon::new(IconName::MessageSquare).size(px(14.)).text_color(t.accent)).child("Debug console")
     }
 
     fn dropdown_menu(&mut self, menu: PopupMenu, _: &mut Window, cx: &mut Context<Self>) -> PopupMenu {
         let store = self.store.downgrade();
         let empty = self.store.read(cx).console().is_empty();
-        menu.item(
-            gpui_kit::component::menu::PopupMenuItem::new("Clear console")
-                .icon(IconName::Eraser)
-                .disabled(empty)
-                .on_click(move |_, _, cx| {
-                    let _ = store.update(cx, |store, cx| store.clear_console(cx));
-                }),
-        )
+        menu.item(gpui_kit::component::menu::PopupMenuItem::new("Clear console").icon(IconName::Eraser).disabled(empty).on_click(
+            move |_, _, cx| {
+                let _ = store.update(cx, |store, cx| store.clear_console(cx));
+            },
+        ))
     }
 
     fn zoom_control(&self, _: &App) -> Option<PanelControl> {
@@ -226,17 +212,16 @@ impl Render for ConsolePanel {
             .font_family(t.mono_font.clone())
             .text_size(px(12.5))
             // An agent's session: whose it is, and Take over (as in the Run tab).
-            .children(super::driver::strip("debug-console", &t, cx).map(|strip| div().flex_none().w_full().pb(px(8.)).font_family(t.ui_font.clone()).child(strip)))
+            .children(
+                super::driver::strip("debug-console", &t, cx)
+                    .map(|strip| div().flex_none().w_full().pb(px(8.)).font_family(t.ui_font.clone()).child(strip)),
+            )
             .child(
-                uniform_list(
-                    "debug-console-lines",
-                    count,
-                    cx.processor(|this, range: Range<usize>, _, cx| this.render_lines(range, cx)),
-                )
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .track_scroll(&self.scroll),
+                uniform_list("debug-console-lines", count, cx.processor(|this, range: Range<usize>, _, cx| this.render_lines(range, cx)))
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .track_scroll(&self.scroll),
             )
             .child(
                 h_flex()
@@ -249,14 +234,7 @@ impl Render for ConsolePanel {
                     .bg(t.raised_bg)
                     .capture_key_down(cx.listener(Self::on_key))
                     .child(div().flex_none().text_size(px(13.)).text_color(t.accent).child("›"))
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.input)
-                                .appearance(false)
-                                .px_0()
-                                .text_size(px(12.5)),
-                        ),
-                    )
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.input).appearance(false).px_0().text_size(px(12.5))))
                     .child(
                         div()
                             .flex_none()

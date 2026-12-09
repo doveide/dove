@@ -43,7 +43,11 @@ struct Choice {
 /// user's saved ones, as the library lists them.
 fn choices(library: &[LibraryFlow], own: &[LibraryFlow]) -> Vec<Choice> {
     let mut out = vec![Choice { id: BUILTIN_ID.into(), name: DEFAULT.into(), refused: None }];
-    out.extend(own.iter().chain(library).map(|saved| Choice { id: saved.id.as_str().into(), name: saved.name.clone(), refused: refusal(saved) }));
+    out.extend(own.iter().chain(library).map(|saved| Choice {
+        id: saved.id.as_str().into(),
+        name: saved.name.clone(),
+        refused: refusal(saved),
+    }));
     out
 }
 
@@ -68,7 +72,9 @@ fn choice_of(id: &str, root: Option<&Path>) -> FlowChoice {
     let slug = dove_flow::project::referenced(&dove_flow::model::FlowId::new(id)).map(str::to_owned);
     match (slug, root) {
         _ if id == BUILTIN_ID => FlowChoice::Builtin,
-        (Some(slug), Some(root)) => FlowChoice::File(dove_flow::project::dir(root).join(format!("{slug}.{}", dove_flow::project::EXTENSION))),
+        (Some(slug), Some(root)) => {
+            FlowChoice::File(dove_flow::project::dir(root).join(format!("{slug}.{}", dove_flow::project::EXTENSION)))
+        }
         _ => FlowChoice::Saved(id.into()),
     }
 }
@@ -132,7 +138,13 @@ struct Row {
 /// `project`, the name of the flow the project runs (what the chip says
 /// while nothing is picked), "The project's flow" comes first and names it.
 fn rows(choices: Vec<Choice>, current: Option<&str>, project: Option<SharedString>) -> Vec<Row> {
-    let project = project.map(|runs| Row { id: None, name: PROJECT.into(), detail: Some(runs.to_string()), checked: current.is_none(), refused: false });
+    let project = project.map(|runs| Row {
+        id: None,
+        name: PROJECT.into(),
+        detail: Some(runs.to_string()),
+        checked: current.is_none(),
+        refused: false,
+    });
     let saved = choices.into_iter().map(|choice| Row {
         checked: current == Some(&*choice.id),
         refused: choice.refused.is_some(),
@@ -195,7 +207,9 @@ fn named(id: Option<&str>, own: &[LibraryFlow], library: &[LibraryFlow]) -> Stri
     match id {
         None => DEFAULT.into(),
         Some(id) if id == BUILTIN_ID => DEFAULT.into(),
-        Some(id) => own.iter().chain(library).find(|saved| saved.id.as_str() == id).map_or_else(|| id.to_string(), |saved| saved.name.clone()),
+        Some(id) => {
+            own.iter().chain(library).find(|saved| saved.id.as_str() == id).map_or_else(|| id.to_string(), |saved| saved.name.clone())
+        }
     }
 }
 
@@ -224,7 +238,13 @@ mod tests {
         let got: Vec<(&str, Option<&str>)> = choices.iter().map(|choice| (&*choice.id, choice.refused.as_deref())).collect();
         assert_eq!(
             got,
-            [(BUILTIN_ID, None), ("review", None), ("nightly", Some("no On prompt")), ("broken", Some("2 problems")), ("gone", Some("couldn't open"))]
+            [
+                (BUILTIN_ID, None),
+                ("review", None),
+                ("nightly", Some("no On prompt")),
+                ("broken", Some("2 problems")),
+                ("gone", Some("couldn't open"))
+            ]
         );
         assert_eq!(choice_of(BUILTIN_ID, None), FlowChoice::Builtin);
         assert_eq!(choice_of("review", None), FlowChoice::Saved("review".into()));

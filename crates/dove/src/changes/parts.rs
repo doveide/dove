@@ -189,13 +189,7 @@ pub(crate) fn part_patch(old: &str, new: &str, old_path: Option<&str>, new_path:
         _ => FileChange::Modified,
     };
     PartPatch {
-        file: FileDiff {
-            old_path: old_path.map(str::to_owned),
-            new_path: new_path.map(str::to_owned),
-            change,
-            new_mode: None,
-            hunks,
-        },
+        file: FileDiff { old_path: old_path.map(str::to_owned), new_path: new_path.map(str::to_owned), change, new_mode: None, hunks },
         picked,
     }
 }
@@ -219,7 +213,14 @@ pub(crate) fn apply_part(root: &Path, act: Act, patch: &PartPatch) -> anyhow::Re
 /// `part` of the working tree's file `relative` (with `/`), where `index`
 /// is its text in the index and `worktree` its text on disk: the editor's
 /// "Stage this change" and "Revert this change". Blocking.
-pub(crate) fn apply_working_part(git_root: &Path, relative: &str, index: &str, worktree: &str, part: &Part, act: Act) -> anyhow::Result<()> {
+pub(crate) fn apply_working_part(
+    git_root: &Path,
+    relative: &str,
+    index: &str,
+    worktree: &str,
+    part: &Part,
+    act: Act,
+) -> anyhow::Result<()> {
     if !matches!(act, Act::Stage | Act::Discard) {
         anyhow::bail!("only staging or discarding acts on the working tree");
     }
@@ -433,7 +434,14 @@ impl ChangeSet {
     /// them back as they were for an agent's. (Keeping an agent's lines
     /// writes nothing; it is the view's mark.) What a Discard or an Undo
     /// threw away can be put back ([`Self::put_back`]).
-    pub fn act_on_part(&mut self, id: FileId, revision: u64, act: Act, part: Part, cx: &mut Context<Self>) -> Task<Result<(), SharedString>> {
+    pub fn act_on_part(
+        &mut self,
+        id: FileId,
+        revision: u64,
+        act: Act,
+        part: Part,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), SharedString>> {
         let Some(file) = self.table.file(id).filter(|file| file.revision == revision) else {
             return Task::ready(Err(write_error(WriteError::Stale)));
         };
@@ -457,13 +465,17 @@ impl ChangeSet {
                         let patch = part_patch(&old, &new, old_path, Some(path), &part, onto);
                         // Only a discard writes to the file on disk.
                         let written: Vec<PathBuf> = file.disk.iter().filter(|_| act == Act::Discard).cloned().collect();
-                        let (snapshots, result) = snapshotted(&written, || apply_part(&root, act, &patch).map_err(|err| format!("{err:#}")));
+                        let (snapshots, result) =
+                            snapshotted(&written, || apply_part(&root, act, &patch).map_err(|err| format!("{err:#}")));
                         (patch.picked.len(), snapshots, result)
                     });
                     let (lines, snapshots, result) = job.await;
                     let _ = this.update(cx, |this, cx| {
                         if !snapshots.is_empty() {
-                            this.remember_discarded(Discarded { what: lines_of(lines, &named), undone: false, files: snapshots, settled: None }, cx);
+                            this.remember_discarded(
+                                Discarded { what: lines_of(lines, &named), undone: false, files: snapshots, settled: None },
+                                cx,
+                            );
                         }
                         this.refresh(cx);
                     });
@@ -477,10 +489,14 @@ impl ChangeSet {
                 cx.spawn(async move |this, cx| {
                     let (old, new) = both_texts(&texts.await?)?;
                     let read = path.clone();
-                    let job = cx.background_executor().spawn(async move { (changed_lines(&old, &new, &part), undo_part(&old, &new, &part), read_file(&read).ok().flatten()) });
+                    let job = cx.background_executor().spawn(async move {
+                        (changed_lines(&old, &new, &part), undo_part(&old, &new, &part), read_file(&read).ok().flatten())
+                    });
                     let (lines, text, before) = job.await;
                     let text = text.ok_or_else(|| SharedString::new_static("There is no changed line there."))?;
-                    let write = this.update(cx, |this, cx| this.write_text(id, revision, text.clone(), cx)).map_err(|_| SharedString::new_static(GONE))?;
+                    let write = this
+                        .update(cx, |this, cx| this.write_text(id, revision, text.clone(), cx))
+                        .map_err(|_| SharedString::new_static(GONE))?;
                     write.await.map_err(write_error)?;
                     let _ = this.update(cx, |this, cx| {
                         let files = vec![Snapshot { path, before, after: Some(text.into_bytes()) }];
@@ -554,7 +570,9 @@ impl ChangeSet {
         };
         cx.notify();
         let files = entry.files.clone();
-        let job = cx.background_executor().spawn(async move { files.into_iter().map(|snapshot| (put_back(&snapshot), snapshot)).collect::<Vec<_>>() });
+        let job = cx
+            .background_executor()
+            .spawn(async move { files.into_iter().map(|snapshot| (put_back(&snapshot), snapshot)).collect::<Vec<_>>() });
         cx.spawn(async move |this, cx| {
             let results = job.await;
             let mut left = Vec::new();
@@ -566,7 +584,9 @@ impl ChangeSet {
                     Err(why) => {
                         let name = snapshot.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
                         error.get_or_insert_with(|| match why {
-                            PutBackError::Changed => SharedString::from(format!("The lines around it in {name} changed since, so it can't be put back as it was.")),
+                            PutBackError::Changed => SharedString::from(format!(
+                                "The lines around it in {name} changed since, so it can't be put back as it was."
+                            )),
                             PutBackError::Failed(message) => message.into(),
                         });
                         left.push(snapshot);
@@ -637,7 +657,9 @@ mod tests {
         for status in [FileStatus::Deleted, FileStatus::Renamed { similarity: 90 }, FileStatus::Conflicted, FileStatus::TypeChanged] {
             assert!(part_acts(Actions::StageDiscard, true, status, text).is_empty());
         }
-        assert!(part_acts(Actions::StageDiscard, true, FileStatus::Modified, FileKind::Binary { old_size: None, new_size: None }).is_empty());
+        assert!(
+            part_acts(Actions::StageDiscard, true, FileStatus::Modified, FileKind::Binary { old_size: None, new_size: None }).is_empty()
+        );
         assert!(part_acts(Actions::StageDiscard, false, FileStatus::Modified, text).is_empty());
         assert!(part_acts(Actions::None, true, FileStatus::Modified, text).is_empty());
         assert!(Discard.discards() && Undo.discards() && !Stage.discards() && !Keep.discards() && !Unstage.discards());

@@ -64,7 +64,7 @@ impl Watch {
             other => {
                 self.send(&mut pending);
                 (self.sink)(Event::Worker { agent: self.agent.clone(), event: Box::new(other) });
-            },
+            }
         }
     }
 
@@ -134,12 +134,7 @@ mod tests {
             .collect();
         assert_eq!(
             shown,
-            [
-                ("added", String::new()),
-                ("a1", "llo, world!".to_owned()),
-                ("t2", "think".to_owned()),
-                ("status", String::new())
-            ]
+            [("added", String::new()), ("a1", "llo, world!".to_owned()), ("t2", "think".to_owned()), ("status", String::new())]
         );
     }
 

@@ -23,8 +23,12 @@ use gpui_kit::component::input::{Rope, RopeExt as _};
 pub(super) const PREFIXES: [char; 5] = ['?', '>', '@', ':', '#'];
 
 /// The `?` list: each prefix, what it narrows to, an example.
-pub(super) const HELP: [(char, &str, &str); 4] =
-    [('>', "Commands", "> keep"), ('@', "Symbols in code", "@ spawn"), (':', "Go to a line", ": 88"), ('#', "Tasks, flows and runs", "# gutter")];
+pub(super) const HELP: [(char, &str, &str); 4] = [
+    ('>', "Commands", "> keep"),
+    ('@', "Symbols in code", "@ spawn"),
+    (':', "Go to a line", ": 88"),
+    ('#', "Tasks, flows and runs", "# gutter"),
+];
 
 /// Runs `#` lists at most.
 const RUN_ROWS: usize = 5;
@@ -277,7 +281,12 @@ fn used_by(tasks: usize) -> Option<String> {
 
 /// How many tasks ran a flow's `records`.
 fn tasks_in(records: &[RunRecord]) -> usize {
-    records.iter().filter(|record| record.head.by == StartedBy::Task).filter_map(|record| record.head.session.as_deref()).collect::<HashSet<_>>().len()
+    records
+        .iter()
+        .filter(|record| record.head.by == StartedBy::Task)
+        .filter_map(|record| record.head.session.as_deref())
+        .collect::<HashSet<_>>()
+        .len()
 }
 
 /// A run's line as it reads after a row's name: "Failed at Run tests" →
@@ -299,7 +308,11 @@ pub(super) fn flows_and_runs(root: Option<&Path>, live: &HashSet<String>) -> Lis
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis() as i64);
     let records = |id: &FlowId| runs.as_ref().map(|runs| runs.list(id, now)).unwrap_or_default();
     let builtin = records(&FlowId::new(BUILTIN_ID));
-    lists.flows.push(FlowLine { at: FlowRef::Builtin, name: DEFAULT_TEAM.into(), detail: used_by(tasks_in(&builtin)).unwrap_or_else(|| DEFAULT_TEAM_SUMMARY.into()) });
+    lists.flows.push(FlowLine {
+        at: FlowRef::Builtin,
+        name: DEFAULT_TEAM.into(),
+        detail: used_by(tasks_in(&builtin)).unwrap_or_else(|| DEFAULT_TEAM_SUMMARY.into()),
+    });
     for (path, flow) in root.map(dove_flow::project::list).unwrap_or_default() {
         let Ok(flow) = flow else { continue };
         let detail = used_by(tasks_in(&records(&flow.id))).unwrap_or_else(|| flow.summary.clone());
@@ -322,7 +335,11 @@ pub(super) fn flows_and_runs(root: Option<&Path>, live: &HashSet<String>) -> Lis
                 started_at: record.head.started_at,
             });
         }
-        lists.flows.push(FlowLine { at: FlowRef::User(flow.id.clone()), name: flow.name.clone(), detail: used_by(tasks_in(&flow_records)).unwrap_or_else(|| flow.summary.clone()) });
+        lists.flows.push(FlowLine {
+            at: FlowRef::User(flow.id.clone()),
+            name: flow.name.clone(),
+            detail: used_by(tasks_in(&flow_records)).unwrap_or_else(|| flow.summary.clone()),
+        });
     }
     lists.runs.sort_by_key(|run| std::cmp::Reverse(run.started_at));
     lists
@@ -443,7 +460,11 @@ impl Palette {
     fn line_text(&self, path: &Path, cx: &App) -> Rope {
         if let Some(deps) = cx.try_global::<crate::panes::PaneDeps>()
             && let Some(workspace) = deps.workspace.upgrade()
-            && let Some(panel) = workspace.read(cx).file_panels_under(path, cx).into_iter().find(|panel| dove_os::paths::same_path(panel.read(cx).path(), path))
+            && let Some(panel) = workspace
+                .read(cx)
+                .file_panels_under(path, cx)
+                .into_iter()
+                .find(|panel| dove_os::paths::same_path(panel.read(cx).path(), path))
         {
             return panel.read(cx).editor().read(cx).text().clone();
         }
@@ -475,7 +496,11 @@ impl Palette {
         let shown: Vec<(u32, String)> = (at.saturating_sub(1).max(1)..=(at + 1).min(count))
             .map(|n| (n as u32, text.slice_line(n - 1).to_string().trim_end_matches('\r').to_owned()))
             .collect();
-        let mut row = Row::new(Glyph::Icon(IconName::ArrowRight, 13., Ink::Accent), format!("Go to line {line} in {name}"), Run::Line(path.clone(), line, target.col.unwrap_or(1)));
+        let mut row = Row::new(
+            Glyph::Icon(IconName::ArrowRight, 13., Ink::Accent),
+            format!("Go to line {line} in {name}"),
+            Run::Line(path.clone(), line, target.col.unwrap_or(1)),
+        );
         row.detail = Some(format!("of {count}").into());
         vec![Entry::Row(row), Entry::Preview(shown, line, crate::panes::language_for(&path)), Entry::LineTip]
     }
@@ -484,7 +509,8 @@ impl Palette {
     /// matching what follows.
     pub(super) fn tasks_list(&self, query: &str, cx: &App) -> Vec<Entry> {
         let mut entries = Vec::new();
-        let tasks: Vec<TaskSummary> = tasks::tasks(cx).into_iter().filter(|task| query.is_empty() || tasks::matches(task, query, cx)).take(PREFIX_ROWS).collect();
+        let tasks: Vec<TaskSummary> =
+            tasks::tasks(cx).into_iter().filter(|task| query.is_empty() || tasks::matches(task, query, cx)).take(PREFIX_ROWS).collect();
         // The past tasks no open task shows, as the board's Done column.
         let store = crate::agents::AgentStore::read_global(cx);
         let past: Vec<&crate::pages::agents::Past> = self
@@ -521,7 +547,8 @@ impl Palette {
             entries.push(Entry::Row(row));
         }
         let Some(lists) = &self.lists else { return entries };
-        let flows: Vec<&FlowLine> = lists.flows.iter().filter(|flow| query.is_empty() || says(&flow.name, query)).take(PREFIX_ROWS).collect();
+        let flows: Vec<&FlowLine> =
+            lists.flows.iter().filter(|flow| query.is_empty() || says(&flow.name, query)).take(PREFIX_ROWS).collect();
         if !flows.is_empty() {
             entries.push(Entry::Section("Flows".into()));
             for flow in flows {
@@ -552,14 +579,19 @@ impl Palette {
     /// A name that found nothing: the closest name, and what to try.
     pub(super) fn nothing_list(&self, query: &str, cx: &App) -> Vec<Entry> {
         let suggestion = self.context.as_ref().and_then(|context| {
-            let names = context.files.iter().flat_map(|file| path_names(file)).chain(self.symbols.iter().map(|symbol| symbol.name.as_str()));
+            let names =
+                context.files.iter().flat_map(|file| path_names(file)).chain(self.symbols.iter().map(|symbol| symbol.name.as_str()));
             let meant = did_you_mean(query, names)?;
             let lower = meant.to_lowercase();
             let matches = context.files.iter().filter(|file| file.to_lowercase().contains(&lower)).count()
                 + self.symbols.iter().filter(|symbol| symbol.name.to_lowercase().contains(&lower)).count();
             Some((SharedString::from(meant), matches))
         });
-        let mut search = Row::new(Glyph::Icon(IconName::Search, 14., Ink::Secondary), format!("Search inside files for “{query}”"), Run::SearchText(query.to_string()));
+        let mut search = Row::new(
+            Glyph::Icon(IconName::Search, 14., Ink::Secondary),
+            format!("Search inside files for “{query}”"),
+            Run::SearchText(query.to_string()),
+        );
         search.keys = keys_for(&actions::FindInFiles, cx);
         let mut ask = Row::new(Glyph::Icon(IconName::Sparkles, 13., Ink::Ai), "Ask AI where something like it lives", Run::AskHere);
         ask.keys = Some("Tab".into());
@@ -582,7 +614,11 @@ impl Palette {
         let question = question.unwrap_or_else(|| query.clone());
         let project = self.context.as_ref().map(|context| context.project_name.to_string()).unwrap_or_default();
         let root = self.context.as_ref().map(|context| context.root.clone()).unwrap_or_default();
-        let found: Vec<(String, String)> = if self.contents_query == query { self.contents.iter().filter(|(file, _)| !crate::ai::never_send(Some(&root), &root.join(file))).cloned().collect() } else { Vec::new() };
+        let found: Vec<(String, String)> = if self.contents_query == query {
+            self.contents.iter().filter(|(file, _)| !crate::ai::never_send(Some(&root), &root.join(file))).cloned().collect()
+        } else {
+            Vec::new()
+        };
         let prompt = ask_prompt(&question, &project, &found);
         let (sender, receiver) = smol::channel::unbounded::<Result<(Option<String>, String), String>>();
         let work = cx.background_executor().spawn(async move {
@@ -698,20 +734,28 @@ impl Palette {
                             .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.purple).child("Ask AI"))
                             .child(div().flex_1())
                             .children(answer.model.clone().map(|model| {
-                                div().text_size(px(11.)).text_color(t.text_muted).child(crate::panes::file::model_and_cost(&model, answer.cost.as_deref()))
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(t.text_muted)
+                                    .child(crate::panes::file::model_and_cost(&model, answer.cost.as_deref()))
                             })),
                     )
-                    .child(div().text_size(px(12.5)).line_height(px(19.)).text_color(t.text).child(match (&answer.error, answer.text.is_empty()) {
-                        (Some(error), _) => SharedString::from(format!("AI couldn't answer: {error}")),
-                        (None, true) => SharedString::new_static("Asking…"),
-                        (None, false) => SharedString::from(answer.text.clone()),
-                    }))
+                    .child(div().text_size(px(12.5)).line_height(px(19.)).text_color(t.text).child(
+                        match (&answer.error, answer.text.is_empty()) {
+                            (Some(error), _) => SharedString::from(format!("AI couldn't answer: {error}")),
+                            (None, true) => SharedString::new_static("Asking…"),
+                            (None, false) => SharedString::from(answer.text.clone()),
+                        },
+                    ))
                     .when(!refs.is_empty(), |this| {
                         this.child(div().flex().flex_wrap().gap(px(6.)).children(refs.into_iter().enumerate().map(|(ix, (file, line))| {
                             // A short name ("gutter.rs") is the project file it ends.
                             let relative = files
                                 .iter()
-                                .find(|known| known.ends_with(&file) && (known.len() == file.len() || known[..known.len() - file.len()].ends_with('/')))
+                                .find(|known| {
+                                    known.ends_with(&file)
+                                        && (known.len() == file.len() || known[..known.len() - file.len()].ends_with('/'))
+                                })
                                 .cloned();
                             let path = relative.map(|relative| root.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR)));
                             let name = file.rsplit('/').next().unwrap_or(&file).to_string();
@@ -731,12 +775,13 @@ impl Palette {
                                 .text_size(px(11.5))
                                 .text_color(t.text)
                                 .when_some(path, |this, path| {
-                                    this.cursor_pointer().hover(|this| this.bg(t.veil(0x1a))).control(accesskit::Role::Link, format!("{name}:{line}"), t).on_click(
-                                        move |_, window, cx| {
+                                    this.cursor_pointer()
+                                        .hover(|this| this.bg(t.veil(0x1a)))
+                                        .control(accesskit::Role::Link, format!("{name}:{line}"), t)
+                                        .on_click(move |_, window, cx| {
                                             let run = Run::Line(path.clone(), line, 1);
                                             let _ = palette.update(cx, |palette, cx| palette.run(run, false, window, cx));
-                                        },
-                                    )
+                                        })
                                 })
                                 .child(file_icon(Path::new(&name), t.text_secondary, t).size(px(14.)))
                                 .child(SharedString::from(format!("{name}:{line}")))
@@ -790,7 +835,9 @@ impl Palette {
         let mut entries = vec![Entry::Reading(read, total), Entry::Section("Found so far".into())];
         if let Some(context) = &self.context {
             let rows = if self.files { PREFIX_ROWS } else { PER_GROUP };
-            for hit in fuzzy::rank_scored(query, context.files.iter().map(String::as_str), true, rows).into_iter().filter(|hit| hit.score > 0) {
+            for hit in
+                fuzzy::rank_scored(query, context.files.iter().map(String::as_str), true, rows).into_iter().filter(|hit| hit.score > 0)
+            {
                 let mut row = self.file_row(&context.files[hit.ix], None);
                 row.glyph = Glyph::Icon(IconName::FileText, 13., Ink::Secondary);
                 entries.push(Entry::Row(row));
@@ -1000,7 +1047,15 @@ impl Palette {
             .child(crate::kit::spinner(13., t.blue))
             .child(div().text_size(px(12.)).text_color(t.text_secondary).child(words))
             .child(div().flex_1())
-            .child(div().flex_none().w(px(120.)).h(px(4.)).rounded(px(2.)).bg(t.veil(0x1a)).child(div().h_full().w(px(120. * part)).rounded(px(2.)).bg(t.blue)))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(120.))
+                    .h(px(4.))
+                    .rounded(px(2.))
+                    .bg(t.veil(0x1a))
+                    .child(div().h_full().w(px(120. * part)).rounded(px(2.)).bg(t.blue)),
+            )
             .into_any_element()
     }
 
@@ -1046,7 +1101,12 @@ mod tests {
         let answer = "GutterWatcher::spawn calls settings.gutter.debounce() (gutter.rs:41), set in settings.rs:44 and settings.rs:70; settings.rs:44 again, src/lib.rs:3:9.";
         assert_eq!(
             code_refs(answer),
-            [("gutter.rs".to_string(), 41), ("settings.rs".to_string(), 44), ("settings.rs".to_string(), 70), ("src/lib.rs".to_string(), 3)]
+            [
+                ("gutter.rs".to_string(), 41),
+                ("settings.rs".to_string(), 44),
+                ("settings.rs".to_string(), 70),
+                ("src/lib.rs".to_string(), 3)
+            ]
         );
         assert!(code_refs("at 10:30 the build ran; GutterWatcher::spawn").is_empty(), "a time or a path in Rust is no place");
     }
@@ -1097,12 +1157,17 @@ mod tests {
     fn whole_project_without_a_server_finds_names_where_they_are_declared() {
         let root = std::env::temp_dir().join(format!("dove-ctrl-k-declared-{}", std::process::id()));
         std::fs::create_dir_all(root.join("docs")).unwrap();
-        std::fs::write(root.join("gutter.rs"), "use x::refresh;\nimpl W {\n    pub fn refresh_all(&self) {}\n}\nstruct RefreshQueue;\n// refresh it here\n").unwrap();
+        std::fs::write(
+            root.join("gutter.rs"),
+            "use x::refresh;\nimpl W {\n    pub fn refresh_all(&self) {}\n}\nstruct RefreshQueue;\n// refresh it here\n",
+        )
+        .unwrap();
         std::fs::write(root.join("docs/notes.md"), "fn refresh in prose\n").unwrap();
         let files: Vec<String> = ["gutter.rs", "docs/notes.md"].map(String::from).into();
         let re = declaration_matcher("refresh").unwrap();
         let found = declarations(&root, &files, &re, 10, &Arc::default());
-        let names: Vec<(&str, &str, u32, u32)> = found.iter().map(|declared| (declared.name.as_str(), declared.kind, declared.line, declared.column)).collect();
+        let names: Vec<(&str, &str, u32, u32)> =
+            found.iter().map(|declared| (declared.name.as_str(), declared.kind, declared.line, declared.column)).collect();
         assert_eq!(names, [("refresh_all", "function", 3, 12), ("RefreshQueue", "struct", 5, 8)]);
         assert!(declaration_matcher("  ").is_none());
         let _ = std::fs::remove_dir_all(&root);

@@ -26,11 +26,11 @@ use std::{
 };
 
 use dove_build::Job;
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::component::{
     dock::{BasePanel, Panel, PanelControl, PanelEvent, PanelState},
     input::{EditorState, InputEvent, InputState, RopeExt as _},
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::{
@@ -742,11 +742,8 @@ impl RunPage {
             let start = text.line_start_offset(row as usize);
             let Some(line) = editor.range_to_bounds(&(start..start)) else { return StopCheck::Waiting };
             let shown = editor.input_bounds();
-            let delta = stop_scroll(
-                (f32::from(line.top()), f32::from(line.bottom())),
-                (f32::from(shown.top()), f32::from(shown.bottom())),
-                below,
-            );
+            let delta =
+                stop_scroll((f32::from(line.top()), f32::from(line.bottom())), (f32::from(shown.top()), f32::from(shown.bottom())), below);
             if delta.abs() < 0.5 {
                 return StopCheck::Shown(offset.y);
             }
@@ -803,12 +800,27 @@ impl RunPage {
     }
 
     /// Show a menu at `position` (window coordinates).
-    pub(crate) fn open_menu(&mut self, items: Vec<crate::kit::MenuItem>, position: Point<Pixels>, width: f32, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_menu(
+        &mut self,
+        items: Vec<crate::kit::MenuItem>,
+        position: Point<Pixels>,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.open_menu_at(items, position, Anchor::TopLeft, width, window, cx);
     }
 
     /// A menu whose `anchor` corner is at `position`.
-    pub(crate) fn open_menu_at(&mut self, items: Vec<crate::kit::MenuItem>, position: Point<Pixels>, anchor: Anchor, width: f32, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_menu_at(
+        &mut self,
+        items: Vec<crate::kit::MenuItem>,
+        position: Point<Pixels>,
+        anchor: Anchor,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let menu = cx.new(|cx| Menu::new(items, position, anchor, window, cx).width(width));
         let subscription = cx.subscribe(&menu, |this, _, event: &MenuEvent, cx| {
             if matches!(event, MenuEvent::Dismissed) {
@@ -860,13 +872,7 @@ impl RunPage {
                 }
             });
         });
-        self.explain = Some(Explain {
-            about,
-            asked,
-            prompt,
-            answer: None,
-            _task: task,
-        });
+        self.explain = Some(Explain { about, asked, prompt, answer: None, _task: task });
         cx.notify();
     }
 
@@ -944,11 +950,7 @@ impl RunPage {
             self._subscriptions.push(cx.observe(&session, |_, _, cx| cx.notify()));
             for (project, id) in tests {
                 self.handed.retain(|handed| !(handed.project == project && handed.id == id));
-                self.handed.push(Handed {
-                    project,
-                    id,
-                    session: weak.clone(),
-                });
+                self.handed.push(Handed { project, id, session: weak.clone() });
             }
         }
         cx.notify();
@@ -957,9 +959,7 @@ impl RunPage {
     /// Whether test `id` of `project` is with an agent that still works.
     pub(crate) fn fixing(&self, project: &str, id: &str, cx: &App) -> bool {
         self.handed.iter().any(|handed| {
-            handed.project == project
-                && handed.id == id
-                && handed.session.upgrade().is_some_and(|session| session.read(cx).is_working())
+            handed.project == project && handed.id == id && handed.session.upgrade().is_some_and(|session| session.read(cx).is_working())
         })
     }
 }
@@ -968,11 +968,12 @@ impl RunPage {
 /// the answer, or `None` when the timer won.
 async fn futures_select<T: 'static>(a: Task<T>, b: Task<()>) -> Option<T> {
     use smol::future::FutureExt as _;
-    async { Some(a.await) }.or(async {
-        b.await;
-        None
-    })
-    .await
+    async { Some(a.await) }
+        .or(async {
+            b.await;
+            None
+        })
+        .await
 }
 
 /// Reveal a stop at `path`:`line` in the Run view when it is the view in
@@ -987,7 +988,8 @@ pub fn reveal(workspace: &Workspace, path: &Path, line: u32, col: u32, reload: b
     let path = path.to_path_buf();
     page.update(cx, |page, cx| {
         if reload
-            && let Some(file) = page.files.iter().find(|file| debugger::model::path_key(file.read(cx).path()) == debugger::model::path_key(&path))
+            && let Some(file) =
+                page.files.iter().find(|file| debugger::model::path_key(file.read(cx).path()) == debugger::model::path_key(&path))
         {
             file.update(cx, |file, cx| file.reload(window, cx));
         }
@@ -1100,9 +1102,7 @@ impl Render for RunPage {
             .bg(t.hairline)
             .child(div().flex_none().w(px(SIDEBAR_WIDTH)).h_full().child(sidebar))
             .child(div().flex_1().min_w_0().h_full().child(centre))
-            .when_some(inspector, |this, inspector| {
-                this.child(div().flex_none().w(px(INSPECTOR_WIDTH)).h_full().child(inspector))
-            })
+            .when_some(inspector, |this, inspector| this.child(div().flex_none().w(px(INSPECTOR_WIDTH)).h_full().child(inspector)))
             .when_some(self.menu.as_ref(), |this, (menu, _)| this.child(crate::kit::menu_overlay(menu, cx)))
     }
 }
@@ -1151,9 +1151,14 @@ mod tests {
     /// CMake's Check is its build: the row shows once, as Build.
     #[test]
     fn a_check_that_is_the_build_is_listed_once() {
-        let rows = |jobs: &[(Job, &'static str)]| distinct_jobs(jobs.iter().map(|(job, command)| (*job, SharedString::new_static(command))));
-        let cmake = [(Job::Build, "cmake --build build -j 24"), (Job::Test, "ctest --test-dir build"), (Job::Check, "cmake --build build -j 24")];
-        assert_eq!(rows(&cmake), [(Job::Build, SharedString::from("cmake --build build -j 24")), (Job::Test, SharedString::from("ctest --test-dir build"))]);
+        let rows =
+            |jobs: &[(Job, &'static str)]| distinct_jobs(jobs.iter().map(|(job, command)| (*job, SharedString::new_static(command))));
+        let cmake =
+            [(Job::Build, "cmake --build build -j 24"), (Job::Test, "ctest --test-dir build"), (Job::Check, "cmake --build build -j 24")];
+        assert_eq!(
+            rows(&cmake),
+            [(Job::Build, SharedString::from("cmake --build build -j 24")), (Job::Test, SharedString::from("ctest --test-dir build"))]
+        );
         let cargo = [(Job::Build, "cargo build"), (Job::Test, "cargo test"), (Job::Check, "cargo check")];
         assert_eq!(rows(&cargo).len(), 3);
     }

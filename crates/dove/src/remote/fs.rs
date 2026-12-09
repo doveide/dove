@@ -95,11 +95,7 @@ fn fetch(alias: &str, posix: &str, path: &Path, wait: Duration) -> io::Result<Ve
         .read_dir(alias, posix, wait)?
         .into_iter()
         .filter(|entry| entry.name != ".git")
-        .map(|entry| DirEntry {
-            path: path.join(&entry.name),
-            name: entry.name.into(),
-            is_dir: entry.is_dir,
-        })
+        .map(|entry| DirEntry { path: path.join(&entry.name), name: entry.name.into(), is_dir: entry.is_dir })
         .collect();
     entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     Ok(entries)

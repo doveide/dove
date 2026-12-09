@@ -50,10 +50,7 @@ pub struct Notices {
 impl Notices {
     /// Start from `baseline`: what already happened is no news.
     pub fn new(baseline: Vec<AgentSnap>, now: Instant) -> Self {
-        Self {
-            last: baseline,
-            quiet_until: now + QUIET_START,
-        }
+        Self { last: baseline, quiet_until: now + QUIET_START }
     }
 
     /// Take `next` as the latest look and return the notices due: the
@@ -72,11 +69,7 @@ impl Notices {
             .filter_map(|event| {
                 let snap = self.last.iter().find(|snap| snap.key == *event.key())?;
                 let (title, body) = model::describe(event, snap);
-                Some(Notice {
-                    key: event.key().clone(),
-                    title,
-                    body,
-                })
+                Some(Notice { key: event.key().clone(), title, body })
             })
             .collect()
     }
@@ -92,10 +85,7 @@ impl SystemNotices {
     pub fn new(store: &Entity<AgentStore>, cx: &App) -> Self {
         let mut watch = Watch::default();
         let baseline = watch.snapshot(store, cx);
-        Self {
-            watch,
-            notices: Notices::new(baseline, Instant::now()),
-        }
+        Self { watch, notices: Notices::new(baseline, Instant::now()) }
     }
 
     /// Read the agents again and post what is due. `main_active`: Dove's
@@ -117,7 +107,14 @@ impl SystemNotices {
         }
         for notice in due {
             let launch = Activation::Agent(notice.key.session, notice.key.worker.as_deref().map(str::to_string));
-            toast::post(&toast::notification(notice.id().to_string(), notice.title.to_string(), notice.body.to_string(), None, &launch, &[]));
+            toast::post(&toast::notification(
+                notice.id().to_string(),
+                notice.title.to_string(),
+                notice.body.to_string(),
+                None,
+                &launch,
+                &[],
+            ));
         }
     }
 }
@@ -144,10 +141,7 @@ mod tests {
 
     fn agent(session: u64, worker: Option<&str>, state: AgentState) -> AgentSnap {
         AgentSnap {
-            key: AgentKey {
-                session,
-                worker: worker.map(Arc::from),
-            },
+            key: AgentKey { session, worker: worker.map(Arc::from) },
             name: "Flock".into(),
             label: format!("Flock · {}", worker.unwrap_or("lead")).into(),
             activity: "checkout takes discount codes".into(),
@@ -171,19 +165,12 @@ mod tests {
     fn a_finish_in_the_background_is_posted_once() {
         let (mut notices, now) = started(vec![agent(1, None, AgentState::Working)]);
         let mut done = agent(1, None, AgentState::Done);
-        done.edits = EditStamp {
-            count: 2,
-            added: 3,
-            removed: 1,
-            file: None,
-        };
+        done.edits = EditStamp { count: 2, added: 3, removed: 1, file: None };
         let due = notices.update(vec![done.clone()], NotifyOn::default(), false, now);
         assert_eq!(
             due,
             [Notice {
-                key: done.key.clone(),
-                title: "Flock · lead finished".into(),
-                body: "+3 −1 · checkout takes discount codes".into(),
+                key: done.key.clone(), title: "Flock · lead finished".into(), body: "+3 −1 · checkout takes discount codes".into()
             }]
         );
         assert!(notices.update(vec![done], NotifyOn::default(), false, now).is_empty());
@@ -215,28 +202,17 @@ mod tests {
     fn the_notify_toggles_pick_what_is_posted() {
         let working = vec![agent(1, None, AgentState::Working), agent(2, None, AgentState::Working)];
         let after = vec![agent(1, None, AgentState::Done), agent(2, None, AgentState::Failed)];
-        let no_done = NotifyOn {
-            done: false,
-            ..NotifyOn::default()
-        };
+        let no_done = NotifyOn { done: false, ..NotifyOn::default() };
         let (mut notices, now) = started(working.clone());
         let titles: Vec<_> = notices.update(after, no_done, false, now).into_iter().map(|n| n.title).collect();
         assert_eq!(titles, ["Flock · lead failed"]);
 
         // An edit says nothing by default, and something with every edit on.
         let mut edited = working.clone();
-        edited[0].edits = EditStamp {
-            count: 1,
-            added: 5,
-            removed: 0,
-            file: Some("src/cart.rs".into()),
-        };
+        edited[0].edits = EditStamp { count: 1, added: 5, removed: 0, file: Some("src/cart.rs".into()) };
         let (mut notices, now) = started(working.clone());
         assert!(notices.update(edited.clone(), NotifyOn::default(), false, now).is_empty());
-        let every_edit = NotifyOn {
-            every_edit: true,
-            ..NotifyOn::default()
-        };
+        let every_edit = NotifyOn { every_edit: true, ..NotifyOn::default() };
         let (mut notices, now) = started(working);
         let due = notices.update(edited, every_edit, false, now);
         assert_eq!(due.len(), 1);
@@ -246,10 +222,7 @@ mod tests {
 
     #[test]
     fn each_worker_has_its_own_notification() {
-        let (mut notices, now) = started(vec![
-            agent(1, Some("server"), AgentState::Working),
-            agent(1, Some("tests"), AgentState::Working),
-        ]);
+        let (mut notices, now) = started(vec![agent(1, Some("server"), AgentState::Working), agent(1, Some("tests"), AgentState::Working)]);
         let due = notices.update(
             vec![agent(1, Some("server"), AgentState::Done), agent(1, Some("tests"), AgentState::Done)],
             NotifyOn::default(),

@@ -493,8 +493,7 @@ impl<'c> Attempt<'c> {
                 if !self.calls.contains_key(&id) {
                     let name = non_empty(args.string(5)).unwrap_or_else(|| args.string(1));
                     let index = turn.start_tool_call(id.clone(), name);
-                    self.calls
-                        .insert(id.clone(), Call { index, partial: String::new(), announced: decode_args(&args), settled: false });
+                    self.calls.insert(id.clone(), Call { index, partial: String::new(), announced: decode_args(&args), settled: false });
                 }
                 if envelope.is_empty() {
                     self.current = Some(id);
@@ -760,8 +759,8 @@ const INTERACTION_STEP_COMPLETED: u32 = 17;
 
 /// Every `ExecServerMessage` case `agent.proto` models.
 const EXEC_CASES: [u32; 40] = [
-    2, 3, 4, 5, 7, 8, 9, 10, 11, 14, 16, 17, 18, 20, 21, 22, 23, 27, 28, 29, 30, 31, 36, 37, 38, 40, 41, 42, 43, 44,
-    45, 46, 47, 48, 49, 50, 51, 52, 53, 54,
+    2, 3, 4, 5, 7, 8, 9, 10, 11, 14, 16, 17, 18, 20, 21, 22, 23, 27, 28, 29, 30, 31, 36, 37, 38, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
+    50, 51, 52, 53, 54,
 ];
 
 fn exec_case_name(case: u32) -> &'static str {

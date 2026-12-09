@@ -38,10 +38,7 @@ impl Composer {
             self.render_dictated(t, cx)
         } else {
             // The editor's own 4px inset lines the text up with the card's padding.
-            div()
-                .mx(px(-4.))
-                .child(Textarea::new(&self.input).appearance(false).xsmall().text_size(px(13.)))
-                .into_any_element()
+            div().mx(px(-4.)).child(Textarea::new(&self.input).appearance(false).xsmall().text_size(px(13.))).into_any_element()
         };
         let bar = self.render_task_bar(&look, t, window, cx);
         let tip = (self.permission_tip[0] || self.permission_tip[1]).then(|| render_permission_tip(t, cx));
@@ -90,14 +87,7 @@ impl Composer {
             .child(div().flex_none().w(px(2.)).h(px(16.)).rounded(px(1.)).bg(t.text_muted))
             .child(Icon::new(IconName::Reply).size(px(13.)).text_color(t.text_muted))
             .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child("Replying to"))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(11.5))
-                    .text_color(t.text)
-                    .child(SharedString::from(format!("“{preview}”"))),
-            )
+            .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text).child(SharedString::from(format!("“{preview}”"))))
             .child(div().flex_1())
             .child(
                 div()
@@ -199,17 +189,16 @@ impl Composer {
                 .whitespace_nowrap()
                 .when(selected, |this| this.bg(t.veil(0x1a)).font_weight(FontWeight::MEDIUM).text_color(t.text))
                 .when(!selected, |this| {
-                    this.text_color(t.text_secondary)
-                        .cursor_pointer()
-                        .hover(move |this| this.bg(hover))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.text_color(t.text_secondary).cursor_pointer().hover(move |this| this.bg(hover)).on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
                             if let Some(look) = &mut this.task {
                                 look.permission = option;
                             }
                             cx.emit(ComposerEvent::PermissionPicked(option));
                             cx.notify();
-                        }))
+                        },
+                    ))
                 })
                 .child(option.label())
         });
@@ -303,8 +292,7 @@ impl Composer {
                 if listening {
                     mic.bg(with_alpha(danger, 0x26)).child(Icon::new(IconName::Mic).size(px(14.)).text_color(danger))
                 } else {
-                    mic.hover(move |this| this.bg(mic_hover))
-                        .child(Icon::new(IconName::Mic).size(px(14.)).text_color(t.text_secondary))
+                    mic.hover(move |this| this.bg(mic_hover)).child(Icon::new(IconName::Mic).size(px(14.)).text_color(t.text_secondary))
                 }
             })
             .managed_tooltip(move |window, cx| {
@@ -342,7 +330,11 @@ impl Composer {
             // edge is right there).
             .managed_tooltip_aligned(gpui_kit::component::Placement::Top, gpui_kit::base::Align::End, move |window, cx| {
                 // Esc asks to stop; the button stops.
-                let tooltip = if stops { Tooltip::new("Stop") } else { Tooltip::new("Send").key_binding(Keystroke::parse("enter").ok().map(Kbd::new)) };
+                let tooltip = if stops {
+                    Tooltip::new("Stop")
+                } else {
+                    Tooltip::new("Send").key_binding(Keystroke::parse("enter").ok().map(Kbd::new))
+                };
                 tooltip.build(window, cx)
             })
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -472,23 +464,9 @@ fn render_permission_tip(t: &Tokens, cx: &mut Context<Composer>) -> AnyElement {
             .items_start()
             .gap(px(8.))
             .child(
-                div()
-                    .flex_none()
-                    .w(px(86.))
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.text)
-                    .child(option.label()),
+                div().flex_none().w(px(86.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(option.label()),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(12.))
-                    .line_height(px(17.))
-                    .text_color(t.text_secondary)
-                    .child(option.about()),
-            )
+            .child(div().flex_1().min_w_0().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(option.about()))
     };
     let link = t.blue;
     let card = v_flex()

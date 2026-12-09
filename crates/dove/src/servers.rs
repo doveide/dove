@@ -49,7 +49,8 @@ pub fn running(count: usize) -> String {
 /// worktree is its project's), else the folder's.
 pub fn project_label(cwd: &Path, cx: &App) -> SharedString {
     let projects = crate::chrome::agents_manager::open_projects(cx);
-    crate::chrome::agents_manager::project_of(cwd, &projects).unwrap_or_else(|| crate::spending::project_name(&cwd.to_string_lossy()).into())
+    crate::chrome::agents_manager::project_of(cwd, &projects)
+        .unwrap_or_else(|| crate::spending::project_name(&cwd.to_string_lossy()).into())
 }
 
 /// The agent a service names (a Flock worker's name; `None`: the task's
@@ -265,7 +266,10 @@ impl Ledger {
         self.writing = cx.background_executor().spawn(async move {
             let ours: Vec<Server> = running
                 .into_iter()
-                .map(|(server, feed)| Server { members: feed.pids().into_iter().filter_map(|pid| Member::of(pid, &identity)).collect(), ..server })
+                .map(|(server, feed)| Server {
+                    members: feed.pids().into_iter().filter_map(|pid| Member::of(pid, &identity)).collect(),
+                    ..server
+                })
                 .chain(left)
                 .collect();
             if let Err(error) = record::save(&record::path(), &me, &ours, &identity) {
@@ -301,7 +305,15 @@ fn row(id: ElementId, title: String, detail: String, on_stop: impl Fn(&mut App) 
 /// A project's (or the section's) heading.
 fn heading(text: String, cx: &App) -> Div {
     let t = tokens(cx);
-    div().flex().items_center().pt(px(6.)).pb(px(2.)).text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.text_secondary).child(text)
+    div()
+        .flex()
+        .items_center()
+        .pt(px(6.))
+        .pb(px(2.))
+        .text_size(px(11.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(t.text_secondary)
+        .child(text)
 }
 
 /// "viz · localhost:8731".
@@ -411,7 +423,10 @@ mod tests {
     fn the_lines_say_how_many_and_where() {
         let at = |text: &str| Some(text.to_owned());
         assert_eq!(still_running(1, &["localhost:8731".into()]), ("1 server still running".into(), at("· localhost:8731")));
-        assert_eq!(still_running(2, &["localhost:8731".into(), "localhost:5173".into()]), ("2 servers still running".into(), at("· localhost:8731, localhost:5173")));
+        assert_eq!(
+            still_running(2, &["localhost:8731".into(), "localhost:5173".into()]),
+            ("2 servers still running".into(), at("· localhost:8731, localhost:5173"))
+        );
         assert_eq!(still_running(1, &[]), ("1 server still running".into(), None));
         assert_eq!(running(1), "1 server running");
         assert_eq!(running(3), "3 servers running");

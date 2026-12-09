@@ -21,8 +21,7 @@ use super::{Entry, EntryBody, EntryId, SessionContext, SessionId, build_context}
 const SCHEMA_VERSION: i64 = 1;
 /// Bound on a parent walk, so a corrupt cycle cannot loop forever.
 const MAX_BRANCH_HOPS: i64 = 10_000_000;
-const SESSION_COLUMNS: &str =
-    "s.id, s.cwd, s.title, s.title_auto, s.created_at, s.updated_at, s.leaf_entry_id, s.parent_session_id";
+const SESSION_COLUMNS: &str = "s.id, s.cwd, s.title, s.title_auto, s.created_at, s.updated_at, s.leaf_entry_id, s.parent_session_id";
 
 /// The Flock bus's tables in the same file (`subagent::bus`), keyed by
 /// `session_id`: a deleted session's run goes with it.
@@ -253,10 +252,7 @@ impl SessionStore {
     pub fn create(&self, cwd: &Path) -> anyhow::Result<SessionInfo> {
         let id = Uuid::now_v7().to_string();
         let db = self.db();
-        db.execute(
-            "INSERT INTO sessions (id, cwd, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)",
-            params![id, cwd_key(cwd), now_ms()],
-        )?;
+        db.execute("INSERT INTO sessions (id, cwd, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)", params![id, cwd_key(cwd), now_ms()])?;
         session_info(&db, &id)
     }
 
@@ -269,10 +265,8 @@ impl SessionStore {
         if id.is_empty() || !id.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
             bail!("no session {id}");
         }
-        let mut statement =
-            db.prepare(&format!("SELECT {SESSION_COLUMNS} FROM sessions s WHERE s.id LIKE ?1 || '%' LIMIT 2"))?;
-        let mut matches =
-            statement.query_map([id.to_ascii_lowercase()], session_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut statement = db.prepare(&format!("SELECT {SESSION_COLUMNS} FROM sessions s WHERE s.id LIKE ?1 || '%' LIMIT 2"))?;
+        let mut matches = statement.query_map([id.to_ascii_lowercase()], session_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
         match matches.len() {
             0 => bail!("no session {id}"),
             1 => Ok(matches.remove(0)),
@@ -288,11 +282,7 @@ impl SessionStore {
             .query_row("SELECT leaf_entry_id FROM sessions WHERE id = ?1", [session], |row| row.get(0))
             .optional()?
             .ok_or_else(|| anyhow!("no session {session}"))?;
-        let seq: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(seq) + 1, 0) FROM entries WHERE session_id = ?1",
-            [session],
-            |row| row.get(0),
-        )?;
+        let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq) + 1, 0) FROM entries WHERE session_id = ?1", [session], |row| row.get(0))?;
         let id = Uuid::now_v7().to_string();
         let now = now_ms();
         insert_entry(&tx, session, &id, leaf.as_deref(), seq, &entry, now)?;
@@ -310,17 +300,12 @@ impl SessionStore {
         let db = self.db();
         session_info(&db, session)?;
         if let Some(leaf) = leaf {
-            let owned = db
-                .query_row("SELECT 1 FROM entries WHERE id = ?1 AND session_id = ?2", [leaf, session], |_| Ok(()))
-                .optional()?;
+            let owned = db.query_row("SELECT 1 FROM entries WHERE id = ?1 AND session_id = ?2", [leaf, session], |_| Ok(())).optional()?;
             if owned.is_none() {
                 bail!("entry {leaf} is not in session {session}");
             }
         }
-        db.execute(
-            "UPDATE sessions SET leaf_entry_id = ?2, updated_at = ?3 WHERE id = ?1",
-            params![session, leaf, now_ms()],
-        )?;
+        db.execute("UPDATE sessions SET leaf_entry_id = ?2, updated_at = ?3 WHERE id = ?1", params![session, leaf, now_ms()])?;
         Ok(())
     }
 
@@ -344,9 +329,7 @@ impl SessionStore {
             .branch(session)?
             .into_iter()
             .filter_map(|entry| match &entry.body {
-                EntryBody::Message { message: Message::User(user) } => {
-                    Some((entry.id.clone(), joined_text(&user.content)))
-                }
+                EntryBody::Message { message: Message::User(user) } => Some((entry.id.clone(), joined_text(&user.content))),
                 _ => None,
             })
             .collect())
@@ -403,10 +386,7 @@ impl SessionStore {
             return Ok(false);
         }
         let title = (!title.is_empty()).then_some(title);
-        db.execute(
-            "UPDATE sessions SET title = ?2, title_auto = ?3 WHERE id = ?1",
-            params![session, title, auto || title.is_none()],
-        )?;
+        db.execute("UPDATE sessions SET title = ?2, title_auto = ?3 WHERE id = ?1", params![session, title, auto || title.is_none()])?;
         Ok(true)
     }
 
@@ -428,10 +408,7 @@ impl SessionStore {
     /// The approval mode `session` last ran on; `None` when it kept none
     /// (a chat from before modes were kept, or one that followed the config).
     pub fn approval_mode(&self, session: &str) -> anyhow::Result<Option<String>> {
-        Ok(self
-            .db()
-            .query_row("SELECT mode FROM session_modes WHERE session_id = ?1", [session], |row| row.get(0))
-            .optional()?)
+        Ok(self.db().query_row("SELECT mode FROM session_modes WHERE session_id = ?1", [session], |row| row.get(0)).optional()?)
     }
 
     /// Keep that `session` allows `tool` for the rest of it ("Any command,
@@ -485,9 +462,8 @@ impl SessionStore {
              FROM entries WHERE kind = 'message' AND json_extract(body, '$.message.role') = 'assistant'
              GROUP BY session_id",
         )?;
-        let rows = statement.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, Option<String>>(2)?))
-        })?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, Option<String>>(2)?)))?;
         for row in rows {
             if let (session, provider, Some(model)) = row? {
                 let model = match provider {
@@ -510,9 +486,8 @@ impl SessionStore {
                    WHERE kind = 'message' AND json_extract(body, '$.message.role') = 'user'
                    GROUP BY session_id) opening",
         )?;
-        let rows = statement.query_map([crate::prompt::digest::OPEN], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-        })?;
+        let rows =
+            statement.query_map([crate::prompt::digest::OPEN], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))?;
         for row in rows {
             if let (session, Some(text)) = row? {
                 prompts.insert(session, text);
@@ -676,9 +651,7 @@ impl SessionStore {
     pub fn session_flow(&self, session: &str) -> anyhow::Result<Option<(dove_flow::Flow, ChosenBy)>> {
         let row: Option<(String, String)> = self
             .db()
-            .query_row("SELECT flow, chosen_by FROM session_flows WHERE session_id = ?1", [session], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
+            .query_row("SELECT flow, chosen_by FROM session_flows WHERE session_id = ?1", [session], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?;
         let Some((flow, chosen_by)) = row else { return Ok(None) };
         match dove_flow::parse(&flow) {
@@ -686,7 +659,7 @@ impl SessionStore {
             Err(error) => {
                 log::warn!("session {session}: its Flock flow doesn't read: {error}");
                 Ok(None)
-            },
+            }
         }
     }
 
@@ -724,10 +697,7 @@ impl SessionStore {
     /// run dove's closing cuts off still counts what it spent. A finished
     /// run's cost (its end's) stays.
     pub fn flow_run_spent(&self, run: &str, cost_usd: f64) -> anyhow::Result<()> {
-        self.db().execute(
-            "UPDATE flow_runs SET cost_usd = ?2 WHERE run_id = ?1 AND finished_at IS NULL",
-            params![run, cost_usd],
-        )?;
+        self.db().execute("UPDATE flow_runs SET cost_usd = ?2 WHERE run_id = ?1 AND finished_at IS NULL", params![run, cost_usd])?;
         Ok(())
     }
 
@@ -812,10 +782,7 @@ impl SessionStore {
     pub fn worker_transcripts(&self, session: &str) -> anyhow::Result<Vec<WorkerTranscript>> {
         let db = self.db();
         let exists = |table: &str| -> anyhow::Result<bool> {
-            Ok(db
-                .query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |_| Ok(()))
-                .optional()?
-                .is_some())
+            Ok(db.query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |_| Ok(())).optional()?.is_some())
         };
         if !exists("flock_entries")? {
             return Ok(Vec::new());
@@ -939,7 +906,8 @@ fn table_exists(db: &Connection, table: &str) -> rusqlite::Result<bool> {
 fn answers(db: &Connection) -> rusqlite::Result<String> {
     let own = "SELECT session_id, created_at, body FROM entries
                WHERE rowid IN (SELECT MIN(rowid) FROM entries WHERE kind = 'message' AND created_at >= ?1 GROUP BY body)";
-    let asides = "SELECT session_id, created_at, json_object('message', json(body), 'label', label) FROM usage_asides WHERE created_at >= ?1";
+    let asides =
+        "SELECT session_id, created_at, json_object('message', json(body), 'label', label) FROM usage_asides WHERE created_at >= ?1";
     if !table_exists(db, "flock_entries")? {
         return Ok(format!("{own} UNION ALL {asides}"));
     }
@@ -980,10 +948,7 @@ fn insert_entry(
     {
         let text = joined_text(content);
         if !text.trim().is_empty() {
-            db.execute(
-                "INSERT INTO entries_fts (text, session_id, entry_id) VALUES (?1, ?2, ?3)",
-                params![text, session, id],
-            )?;
+            db.execute("INSERT INTO entries_fts (text, session_id, entry_id) VALUES (?1, ?2, ?3)", params![text, session, id])?;
         }
     }
     Ok(())
@@ -1041,9 +1006,7 @@ fn renamed_body(body: &EntryBody, renamed: &HashMap<EntryId, EntryId>) -> EntryB
             first_kept_entry_id: rename(first_kept_entry_id),
             tokens_before: *tokens_before,
         },
-        EntryBody::BranchSummary { from_id, summary } => {
-            EntryBody::BranchSummary { from_id: rename(from_id), summary: summary.clone() }
-        }
+        EntryBody::BranchSummary { from_id, summary } => EntryBody::BranchSummary { from_id: rename(from_id), summary: summary.clone() },
         EntryBody::Label { target_id, label } => EntryBody::Label { target_id: rename(target_id), label: label.clone() },
         other => other.clone(),
     }
@@ -1057,8 +1020,8 @@ mod tests {
     use serde_json::json;
 
     use super::{SCHEMA, SavedRun, SessionStore};
-    use crate::session::testing::{TempDir, assistant, assistant_with, message, text_of, tool_call, tool_result, user};
     use crate::session::EntryBody;
+    use crate::session::testing::{TempDir, assistant, assistant_with, message, text_of, tool_call, tool_result, user};
 
     fn memory() -> SessionStore {
         SessionStore::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap()
@@ -1073,11 +1036,8 @@ mod tests {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         db.execute_batch(SCHEMA).unwrap();
         db.execute_batch(SCHEMA).unwrap();
-        db.execute("INSERT INTO entries_fts (text, session_id, entry_id) VALUES ('hashline tags', 's', 'e')", [])
-            .unwrap();
-        let hits: i64 = db
-            .query_row("SELECT count(*) FROM entries_fts WHERE entries_fts MATCH 'hashline'", [], |row| row.get(0))
-            .unwrap();
+        db.execute("INSERT INTO entries_fts (text, session_id, entry_id) VALUES ('hashline tags', 's', 'e')", []).unwrap();
+        let hits: i64 = db.query_row("SELECT count(*) FROM entries_fts WHERE entries_fts MATCH 'hashline'", [], |row| row.get(0)).unwrap();
         assert_eq!(hits, 1);
     }
 
@@ -1126,8 +1086,10 @@ mod tests {
         assert_eq!(store.chats(1).unwrap().len(), 1);
 
         let db = store.connection();
-        db.execute_batch("CREATE TABLE flock_entries (session_id TEXT NOT NULL, agent TEXT NOT NULL, seq INTEGER NOT NULL, entry TEXT NOT NULL)")
-            .unwrap();
+        db.execute_batch(
+            "CREATE TABLE flock_entries (session_id TEXT NOT NULL, agent TEXT NOT NULL, seq INTEGER NOT NULL, entry TEXT NOT NULL)",
+        )
+        .unwrap();
         db.execute("INSERT INTO flock_entries (session_id, agent, seq, entry) VALUES (?1, 'Worker', 0, '{}')", [&*old]).unwrap();
         drop(db);
         store.delete(&old).unwrap();
@@ -1146,9 +1108,8 @@ mod tests {
         let store = memory();
         let s = store.create(Path::new("/work")).unwrap().id;
         let digest = format!("{}\nsrc/\n</project-digest>", crate::prompt::digest::OPEN);
-        let content = [digest.as_str(), "Make the engine stronger"]
-            .map(|text| Content::Text { text: text.into(), text_signature: None })
-            .to_vec();
+        let content =
+            [digest.as_str(), "Make the engine stronger"].map(|text| Content::Text { text: text.into(), text_signature: None }).to_vec();
         store.append(&s, message(Message::User(UserMessage { content, timestamp: 1 }))).unwrap();
         store.append(&s, message(user("and faster"))).unwrap();
         assert_eq!(store.chats(10).unwrap()[0].first_prompt.as_deref(), Some("Make the engine stronger"));
@@ -1161,7 +1122,9 @@ mod tests {
         assert_eq!(store.interrupted_agents(&s).unwrap(), 0, "no Flock run here");
         let db = store.connection();
         db.execute_batch("CREATE TABLE flock_agents (session_id TEXT NOT NULL, name TEXT NOT NULL, status TEXT NOT NULL)").unwrap();
-        for (name, status) in [("Search", "interrupted"), ("Table", "interrupted"), ("Reviewer", "running"), ("Review", "done"), ("Old", "stopped")] {
+        for (name, status) in
+            [("Search", "interrupted"), ("Table", "interrupted"), ("Reviewer", "running"), ("Review", "done"), ("Old", "stopped")]
+        {
             db.execute("INSERT INTO flock_agents (session_id, name, status) VALUES (?1, ?2, ?3)", [&*s, name, status]).unwrap();
         }
         db.execute("INSERT INTO flock_agents (session_id, name, status) VALUES ('other', 'Search', 'interrupted')", []).unwrap();
@@ -1263,10 +1226,7 @@ mod tests {
         store.append(&s, message(assistant("second answer"))).unwrap();
 
         let users = store.user_messages_on_branch(&s).unwrap();
-        assert_eq!(users.iter().map(|(_, text)| text.as_str()).collect::<Vec<_>>(), [
-            "first question",
-            "second question"
-        ]);
+        assert_eq!(users.iter().map(|(_, text)| text.as_str()).collect::<Vec<_>>(), ["first question", "second question"]);
 
         // Rewind { user_index: 1 }: the leaf becomes that message's parent.
         let target = store.branch(&s).unwrap().into_iter().find(|e| e.id == users[1].0).unwrap();
@@ -1343,11 +1303,7 @@ mod tests {
         store.append(&s, message(assistant("two"))).unwrap();
         let u2 = store.append(&s, message(user("three"))).unwrap();
         store
-            .append(&s, EntryBody::Compaction {
-                summary: "did one and two".into(),
-                first_kept_entry_id: u2.clone(),
-                tokens_before: 10,
-            })
+            .append(&s, EntryBody::Compaction { summary: "did one and two".into(), first_kept_entry_id: u2.clone(), tokens_before: 10 })
             .unwrap();
         let after = store.append(&s, message(assistant("four"))).unwrap();
         store.append(&s, message(user("five"))).unwrap();
@@ -1398,11 +1354,7 @@ mod tests {
             .unwrap();
         store.append(&s, message(tool_result("c1", "fn main() {}"))).unwrap();
         store
-            .append(&s, EntryBody::Compaction {
-                summary: "SUMMARY-OF-OLD".into(),
-                first_kept_entry_id: kept,
-                tokens_before: 1_000,
-            })
+            .append(&s, EntryBody::Compaction { summary: "SUMMARY-OF-OLD".into(), first_kept_entry_id: kept, tokens_before: 1_000 })
             .unwrap();
         store.append(&s, EntryBody::ThinkingLevelChange { level: None }).unwrap();
         store.append(&s, message(user("after compaction"))).unwrap();
@@ -1540,7 +1492,9 @@ mod tests {
         store.flow_run_started(&s, "run-1", "prompt", 10).unwrap();
         store.flow_run_nodes("run-1", r#"{"lead":"Done"}"#).unwrap();
         store.flow_run_spent("run-1", 0.1).unwrap();
-        let cost = |run: &str| -> f64 { store.db().query_row("SELECT cost_usd FROM flow_runs WHERE run_id = ?1", [run], |row| row.get(0)).unwrap() };
+        let cost = |run: &str| -> f64 {
+            store.db().query_row("SELECT cost_usd FROM flow_runs WHERE run_id = ?1", [run], |row| row.get(0)).unwrap()
+        };
         assert_eq!(cost("run-1"), 0.1, "spent while it runs, before any end");
         store.flow_run_finished("run-1", 20, "success", 0.25).unwrap();
         store.flow_run_spent("run-1", 0.3).unwrap();
@@ -1579,9 +1533,11 @@ mod tests {
         store.delete(&s).unwrap();
         let db = store.db();
         let left: i64 = db
-            .query_row("SELECT (SELECT COUNT(*) FROM session_flows WHERE session_id = ?1) + (SELECT COUNT(*) FROM flow_runs)", [&*s], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM session_flows WHERE session_id = ?1) + (SELECT COUNT(*) FROM flow_runs)",
+                [&*s],
+                |row| row.get(0),
+            )
             .unwrap();
         assert_eq!(left, 0, "a deleted chat's flow and runs go with it");
     }
@@ -1629,7 +1585,10 @@ mod tests {
         let mut rows: Vec<(&str, &str, Option<&str>, f64)> =
             usage.iter().map(|answer| (answer.task.as_str(), answer.cwd.as_str(), answer.title.as_deref(), answer.cost)).collect();
         rows.sort_by(|a, b| b.3.total_cmp(&a.3));
-        assert_eq!(rows, [(&*s, "/work/dove", None, 0.5), (&*s, "/work/dove", None, 0.25), ("AI suggestions", "", Some("AI suggestions"), 0.01)]);
+        assert_eq!(
+            rows,
+            [(&*s, "/work/dove", None, 0.5), (&*s, "/work/dove", None, 0.25), ("AI suggestions", "", Some("AI suggestions"), 0.01)]
+        );
         let spent: f64 = store.spend_since(0).unwrap().iter().map(|(_, usd)| usd).sum();
         assert!((spent - 0.76).abs() < 1e-9, "{spent}");
         store.delete(&s).unwrap();

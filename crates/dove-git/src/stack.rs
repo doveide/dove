@@ -81,8 +81,7 @@ fn trunk_of(repo: &Repository) -> Option<String> {
     TRUNK_NAMES
         .iter()
         .find(|name| {
-            repo.find_branch(name, BranchType::Local).is_ok()
-                || repo.find_branch(&format!("origin/{name}"), BranchType::Remote).is_ok()
+            repo.find_branch(name, BranchType::Local).is_ok() || repo.find_branch(&format!("origin/{name}"), BranchType::Remote).is_ok()
         })
         .map(|name| (*name).to_owned())
 }
@@ -106,19 +105,11 @@ pub fn detect(root: &Path) -> Result<Option<Stack>> {
     if head_name == trunk {
         return Ok(None);
     }
-    let local_trunk = repo
-        .find_branch(&trunk, BranchType::Local)
-        .ok()
-        .and_then(|branch| branch.get().target());
-    let remote_trunk = repo
-        .find_branch(&format!("origin/{trunk}"), BranchType::Remote)
-        .ok()
-        .and_then(|branch| branch.get().target());
+    let local_trunk = repo.find_branch(&trunk, BranchType::Local).ok().and_then(|branch| branch.get().target());
+    let remote_trunk = repo.find_branch(&format!("origin/{trunk}"), BranchType::Remote).ok().and_then(|branch| branch.get().target());
     // Rebase onto the upstream when the local trunk only lags behind it.
     let (onto, onto_oid) = match (local_trunk, remote_trunk) {
-        (Some(local), Some(remote)) if remote != local && repo.graph_descendant_of(remote, local)? => {
-            (format!("origin/{trunk}"), remote)
-        }
+        (Some(local), Some(remote)) if remote != local && repo.graph_descendant_of(remote, local)? => (format!("origin/{trunk}"), remote),
         (Some(local), _) => (trunk.clone(), local),
         (None, Some(remote)) => (format!("origin/{trunk}"), remote),
         (None, None) => return Ok(None),
@@ -216,21 +207,9 @@ pub fn detect(root: &Path) -> Result<Option<Stack>> {
         .or_else(|| {
             let remotes = repo.remotes().ok()?;
             let names: Vec<&str> = remotes.iter().filter_map(|name| name.ok().flatten()).collect();
-            names
-                .iter()
-                .find(|name| **name == "origin")
-                .or(names.first())
-                .map(|name| (*name).to_owned())
+            names.iter().find(|name| **name == "origin").or(names.first()).map(|name| (*name).to_owned())
         });
-    Ok(Some(Stack {
-        trunk,
-        onto,
-        base: base.to_string(),
-        branches,
-        current,
-        trunk_ahead,
-        remote,
-    }))
+    Ok(Some(Stack { trunk, onto, base: base.to_string(), branches, current, trunk_ahead, remote }))
 }
 
 /// Whether a rebase stopped part way (on a conflict) and waits for
@@ -265,22 +244,14 @@ pub fn restack(root: &Path, stack: &Stack) -> Result<String> {
             cli::git(root, &["checkout", "--quiet", &top])
                 .context("switching to the top of the stack (commit or stash conflicting changes first)")?;
         }
-        cli::git(
-            root,
-            &["rebase", "--autostash", "--update-refs", "--onto", &stack.onto, &stack.base],
-        )
-        .map(|_| ())
+        cli::git(root, &["rebase", "--autostash", "--update-refs", "--onto", &stack.onto, &stack.base]).map(|_| ())
     } else {
         // One branch at a time, each onto the new tip of the one below.
         let mut result = Ok(());
         let mut old_parent = stack.base.clone();
         let mut new_parent = stack.onto.clone();
         for branch in &stack.branches {
-            result = cli::git(
-                root,
-                &["rebase", "--autostash", "--onto", &new_parent, &old_parent, &branch.name],
-            )
-            .map(|_| ());
+            result = cli::git(root, &["rebase", "--autostash", "--onto", &new_parent, &old_parent, &branch.name]).map(|_| ());
             if result.is_err() {
                 break;
             }
@@ -291,9 +262,7 @@ pub fn restack(root: &Path, stack: &Stack) -> Result<String> {
     };
     if let Err(err) = result {
         if rebase_in_progress(root) {
-            return Err(anyhow!(
-                "the rebase stopped on a conflict; resolve it, then continue or abort the rebase\n{err:#}"
-            ));
+            return Err(anyhow!("the rebase stopped on a conflict; resolve it, then continue or abort the rebase\n{err:#}"));
         }
         return Err(err);
     }
@@ -301,11 +270,7 @@ pub fn restack(root: &Path, stack: &Stack) -> Result<String> {
         cli::git(root, &["checkout", "--quiet", &original])?;
     }
     let count = stack.branches.len();
-    Ok(format!(
-        "Restacked {count} branch{} on {}",
-        if count == 1 { "" } else { "es" },
-        stack.onto
-    ))
+    Ok(format!("Restacked {count} branch{} on {}", if count == 1 { "" } else { "es" }, stack.onto))
 }
 
 /// Continue a rebase that stopped on a conflict, once it is resolved.
@@ -440,12 +405,7 @@ fn parse_pull_requests(text: &str, branches: &[String]) -> Result<HashMap<String
         if replace {
             map.insert(
                 pr.head_ref_name.clone(),
-                PullRequest {
-                    number: pr.number,
-                    state,
-                    base: pr.base_ref_name.clone(),
-                    url: pr.url.clone(),
-                },
+                PullRequest { number: pr.number, state, base: pr.base_ref_name.clone(), url: pr.url.clone() },
             );
         }
     }
@@ -472,10 +432,8 @@ fn pr_state(pr: &GhPr) -> PrState {
         return PrState::ChecksFailed;
     }
     let running = checks.iter().any(|check| {
-        matches!(
-            check.status.as_deref(),
-            Some("QUEUED" | "IN_PROGRESS" | "PENDING" | "WAITING" | "REQUESTED")
-        ) || matches!(check.state.as_deref(), Some("PENDING" | "EXPECTED"))
+        matches!(check.status.as_deref(), Some("QUEUED" | "IN_PROGRESS" | "PENDING" | "WAITING" | "REQUESTED"))
+            || matches!(check.state.as_deref(), Some("PENDING" | "EXPECTED"))
     });
     if running {
         return PrState::ChecksRunning;
@@ -525,10 +483,7 @@ pub fn submit_plan(stack: &Stack, prs: &HashMap<String, PullRequest>) -> Vec<Sub
 /// branch, each based on the branch below it. Rewritten branches are pushed
 /// with `--force-with-lease`, so nothing pushed by someone else is lost.
 pub fn submit(root: &Path, stack: &Stack, prs: &HashMap<String, PullRequest>) -> Result<String> {
-    let remote = stack
-        .remote
-        .clone()
-        .ok_or_else(|| anyhow!("this repository has no remote to push to"))?;
+    let remote = stack.remote.clone().ok_or_else(|| anyhow!("this repository has no remote to push to"))?;
     let plan = submit_plan(stack, prs);
     let mut created = 0;
     for step in &plan {
@@ -542,10 +497,7 @@ pub fn submit(root: &Path, stack: &Stack, prs: &HashMap<String, PullRequest>) ->
             cli::git(root, &args)?;
         }
         if step.create {
-            cli::gh(
-                root,
-                &["pr", "create", "--head", &step.branch, "--base", &step.parent, "--fill"],
-            )?;
+            cli::gh(root, &["pr", "create", "--head", &step.branch, "--base", &step.parent, "--fill"])?;
             created += 1;
         } else if let Some(number) = step.retarget {
             cli::gh(root, &["pr", "edit", &number.to_string(), "--base", &step.parent])?;

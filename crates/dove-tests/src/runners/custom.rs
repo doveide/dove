@@ -19,8 +19,8 @@ use std::{
 use regex::Regex;
 
 use crate::{
-    Command, CustomConfig, CustomFormat, Discovery, Failure, Kind, Location, Outcome, OutputParser, Project, RunPlan,
-    Selection, TestCase, TestEvent, TestResult, TestRunner,
+    Command, CustomConfig, CustomFormat, Discovery, Failure, Kind, Location, Outcome, OutputParser, Project, RunPlan, Selection, TestCase,
+    TestEvent, TestResult, TestRunner,
     formats::{
         junit::{self, JunitCase},
         tap::{TapParser, TapResult},
@@ -51,10 +51,7 @@ impl TestRunner for CustomRunner {
 
     /// The command, whatever `selection` says (see the module docs).
     fn plan(&self, project: &Project, _selection: Selection<'_>) -> Result<RunPlan, String> {
-        let config = project
-            .custom
-            .as_ref()
-            .ok_or_else(|| format!("{} has no custom test command", project.name))?;
+        let config = project.custom.as_ref().ok_or_else(|| format!("{} has no custom test command", project.name))?;
         validate(config)?;
         let shell = dove_os::spawn::shell_line_parts(&config.command);
         let command = Command::new(shell.program, &project.root).args(shell.args);
@@ -62,10 +59,7 @@ impl TestRunner for CustomRunner {
         let format = match &config.format {
             CustomFormat::Regex { pattern } => Format::Regex(Regex::new(pattern).map_err(|err| err.to_string())?),
             CustomFormat::Tap => Format::Tap(Box::new(TapParser::new(&project.root))),
-            CustomFormat::Junit { report } => Format::Junit {
-                report: resolve(&project.root, report.trim()),
-                since: SystemTime::now(),
-            },
+            CustomFormat::Junit { report } => Format::Junit { report: resolve(&project.root, report.trim()), since: SystemTime::now() },
         };
         Ok(RunPlan {
             steps: vec![command],
@@ -91,9 +85,7 @@ pub fn project(root: &Path, config: &CustomConfig) -> Project {
     Project {
         kind: Kind::Custom,
         root: root.to_path_buf(),
-        name: root
-            .file_name()
-            .map_or_else(|| root.to_string_lossy().into_owned(), |name| name.to_string_lossy().into_owned()),
+        name: root.file_name().map_or_else(|| root.to_string_lossy().into_owned(), |name| name.to_string_lossy().into_owned()),
         label: Kind::Custom.label(),
         program: dove_os::spawn::shell_program(),
         base_args: Vec::new(),
@@ -120,9 +112,7 @@ pub fn validate(config: &CustomConfig) -> Result<(), String> {
             Ok(())
         }
         CustomFormat::Tap => Ok(()),
-        CustomFormat::Junit { report } if report.trim().is_empty() => {
-            Err("Enter the path of the JUnit report the command writes".into())
-        }
+        CustomFormat::Junit { report } if report.trim().is_empty() => Err("Enter the path of the JUnit report the command writes".into()),
         CustomFormat::Junit { .. } => Ok(()),
     }
 }
@@ -132,7 +122,10 @@ enum Format {
     Regex(Regex),
     Tap(Box<TapParser>),
     /// The report to read at the end, if written since `since`.
-    Junit { report: PathBuf, since: SystemTime },
+    Junit {
+        report: PathBuf,
+        since: SystemTime,
+    },
 }
 
 struct CustomParser {
@@ -172,10 +165,7 @@ impl CustomParser {
             return;
         };
         if written + REPORT_CLOCK_SLACK < since {
-            out.push(TestEvent::Line(format!(
-                "Ignoring {}: the run didn't write it (it is older than the run)",
-                report.display()
-            )));
+            out.push(TestEvent::Line(format!("Ignoring {}: the run didn't write it (it is older than the run)", report.display())));
             return;
         }
         let parsed = fs::read_to_string(report)
@@ -207,8 +197,7 @@ impl OutputParser for CustomParser {
         match &mut self.format {
             Format::Regex(regex) => {
                 let plain = dove_build::ansi::strip(line);
-                if let Some((case, result)) = regex_result(regex, plain.trim_end_matches('\r'), &self.root, &self.package)
-                {
+                if let Some((case, result)) = regex_result(regex, plain.trim_end_matches('\r'), &self.root, &self.package) {
                     self.report(case, result, out);
                 }
             }
@@ -253,10 +242,7 @@ fn regex_result(regex: &Regex, line: &str, root: &Path, package: &str) -> Option
     }
     let file = captures.name("file").map(|file| file.as_str().trim()).unwrap_or("");
     let location = (!file.is_empty()).then(|| {
-        let line = captures
-            .name("line")
-            .and_then(|line| line.as_str().trim().parse().ok())
-            .unwrap_or(0);
+        let line = captures.name("line").and_then(|line| line.as_str().trim().parse().ok()).unwrap_or(0);
         Location::new(resolve(root, file), line, 0)
     });
     let mut result = TestResult::new(name, outcome);
@@ -268,22 +254,12 @@ fn regex_result(regex: &Regex, line: &str, root: &Path, package: &str) -> Option
     let message = captures.name("message").map(|message| message.as_str().trim()).unwrap_or("");
     match outcome {
         Outcome::Failed => {
-            result.failure = Some(Failure {
-                message: message.to_owned(),
-                location: location.clone(),
-                ..Failure::default()
-            });
+            result.failure = Some(Failure { message: message.to_owned(), location: location.clone(), ..Failure::default() });
         }
         _ if !message.is_empty() => result.output.push(message.to_owned()),
         _ => {}
     }
-    let case = TestCase {
-        id: name.to_owned(),
-        package: package.to_owned(),
-        module: file.to_owned(),
-        name: name.to_owned(),
-        location,
-    };
+    let case = TestCase { id: name.to_owned(), package: package.to_owned(), module: file.to_owned(), name: name.to_owned(), location };
     Some((case, result))
 }
 
@@ -298,48 +274,20 @@ fn tap_result(result: TapResult, root: &Path, package: &str) -> (TestCase, TestR
             path.to_string_lossy().replace('\\', "/")
         })
         .unwrap_or_default();
-    let case = TestCase {
-        id: result.name.clone(),
-        package: package.to_owned(),
-        module,
-        name: result.name.clone(),
-        location: result.location,
-    };
-    let test = TestResult {
-        id: result.name,
-        outcome: result.outcome,
-        duration: result.duration,
-        failure: result.failure,
-        output: result.output,
-    };
+    let case =
+        TestCase { id: result.name.clone(), package: package.to_owned(), module, name: result.name.clone(), location: result.location };
+    let test =
+        TestResult { id: result.name, outcome: result.outcome, duration: result.duration, failure: result.failure, output: result.output };
     (case, test)
 }
 
 /// The case and result of a JUnit test case: `classname.name`, in module
 /// `classname`.
 fn junit_result(case: JunitCase, package: &str) -> (TestCase, TestResult) {
-    let id = if case.classname.is_empty() {
-        case.name.clone()
-    } else {
-        format!("{}.{}", case.classname, case.name)
-    };
-    let location = case
-        .file
-        .map(|file| Location::new(file, case.line.unwrap_or(0), 0));
-    let result = TestResult {
-        id: id.clone(),
-        outcome: case.outcome,
-        duration: case.duration,
-        failure: case.failure,
-        output: case.output,
-    };
-    let test = TestCase {
-        id,
-        package: package.to_owned(),
-        module: case.classname,
-        name: case.name,
-        location,
-    };
+    let id = if case.classname.is_empty() { case.name.clone() } else { format!("{}.{}", case.classname, case.name) };
+    let location = case.file.map(|file| Location::new(file, case.line.unwrap_or(0), 0));
+    let result = TestResult { id: id.clone(), outcome: case.outcome, duration: case.duration, failure: case.failure, output: case.output };
+    let test = TestCase { id, package: package.to_owned(), module: case.classname, name: case.name, location };
     (test, result)
 }
 
@@ -347,13 +295,11 @@ fn junit_result(case: JunitCase, package: &str) -> (TestCase, TestResult) {
 mod tests {
     use super::*;
 
-    const PATTERN: &str = r"^\[(?P<status>\w+)\] (?P<name>\S+) \((?P<duration>[\d.]+) ms\)(?: at (?P<file>[^:]+):(?P<line>\d+): (?P<message>.*))?$";
+    const PATTERN: &str =
+        r"^\[(?P<status>\w+)\] (?P<name>\S+) \((?P<duration>[\d.]+) ms\)(?: at (?P<file>[^:]+):(?P<line>\d+): (?P<message>.*))?$";
 
     fn config(format: CustomFormat) -> CustomConfig {
-        CustomConfig {
-            command: "make check".into(),
-            format,
-        }
+        CustomConfig { command: "make check".into(), format }
     }
 
     fn run(project: &Project, text: &str) -> Vec<TestEvent> {
@@ -399,10 +345,7 @@ mod tests {
         assert!(validate(&config(CustomFormat::Tap)).is_ok());
         assert!(validate(&config(CustomFormat::Junit { report: " ".into() })).is_err());
         assert!(validate(&config(CustomFormat::Junit { report: "out/junit.xml".into() })).is_ok());
-        let empty = CustomConfig {
-            command: "  ".into(),
-            format: CustomFormat::Tap,
-        };
+        let empty = CustomConfig { command: "  ".into(), format: CustomFormat::Tap };
         assert!(validate(&empty).is_err());
     }
 
@@ -415,22 +358,16 @@ mod tests {
         assert_eq!(project.kind, Kind::Custom);
         assert!(CustomRunner.detect(&[root.to_path_buf()]).is_empty());
         assert!(CustomRunner.discover(&project).expect("a discovery").cases.is_empty());
-        assert!(CustomRunner.debug(&project, &TestCase {
-            id: "a".into(),
-            package: "calc".into(),
-            module: String::new(),
-            name: "a".into(),
-            location: None,
-        })
-        .is_err());
+        assert!(
+            CustomRunner
+                .debug(
+                    &project,
+                    &TestCase { id: "a".into(), package: "calc".into(), module: String::new(), name: "a".into(), location: None }
+                )
+                .is_err()
+        );
 
-        let case = TestCase {
-            id: "x".into(),
-            package: "calc".into(),
-            module: String::new(),
-            name: "x".into(),
-            location: None,
-        };
+        let case = TestCase { id: "x".into(), package: "calc".into(), module: String::new(), name: "x".into(), location: None };
         for selection in [Selection::All, Selection::Cases(std::slice::from_ref(&case))] {
             let plan = CustomRunner.plan(&project, selection).expect("a plan");
             assert_eq!(plan.steps.len(), 1);
@@ -445,10 +382,7 @@ mod tests {
     #[test]
     fn the_shell_keeps_quotes_and_operators() {
         let dir = std::env::temp_dir();
-        let config = CustomConfig {
-            command: r#"echo "a  b" && echo second"#.into(),
-            format: CustomFormat::Tap,
-        };
+        let config = CustomConfig { command: r#"echo "a  b" && echo second"#.into(), format: CustomFormat::Tap };
         let project = project(&dir, &config);
         let plan = CustomRunner.plan(&project, Selection::All).expect("a plan");
         let output = crate::output(&plan.steps[0]).expect("the shell runs");
@@ -515,11 +449,7 @@ mod tests {
         // Written before the run: someone else's.
         fs::write(&report, include_str!("../../fixtures/custom/junit.xml")).expect("writing the report");
         let stale = SystemTime::now() - Duration::from_secs(3600);
-        fs::File::options()
-            .write(true)
-            .open(&report)
-            .and_then(|file| file.set_modified(stale))
-            .expect("aging the report");
+        fs::File::options().write(true).open(&report).and_then(|file| file.set_modified(stale)).expect("aging the report");
         let events = run(&project, "");
         assert!(results(&events).1.is_empty());
         assert!(lines(&events).iter().any(|line| line.starts_with("Ignoring")));

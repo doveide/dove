@@ -7,7 +7,10 @@ use std::path::PathBuf;
 
 use dove_git::ChangeKind;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, tooltip::{ManagedTooltipExt as _, Tooltip}};
+use gpui_kit::component::{
+    Icon,
+    tooltip::{ManagedTooltipExt as _, Tooltip},
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -105,11 +108,15 @@ impl ChangesPage {
             })
             .when(count == 0 || busy.is_some(), |this| this.opacity(0.5))
             .when(count > 0 && busy.is_none(), |this| {
-                this.cursor_pointer()
-                    .hover(|this| this.bg(t.veil(0x0d)))
-                    .on_click(cx.listener(|this, _, window, cx| this.push(window, cx)))
+                this.cursor_pointer().hover(|this| this.bg(t.veil(0x0d))).on_click(cx.listener(|this, _, window, cx| this.push(window, cx)))
             })
-            .child(Icon::new(IconName::ArrowUp).size(px(14.)).text_color(if lit { white() } else if rejected { t.red } else { t.text }))
+            .child(Icon::new(IconName::ArrowUp).size(px(14.)).text_color(if lit {
+                white()
+            } else if rejected {
+                t.red
+            } else {
+                t.text
+            }))
             .child(label);
         div()
             .flex()
@@ -122,7 +129,9 @@ impl ChangesPage {
             .border_b_1()
             .border_color(t.veil(0x0f))
             .child(Icon::new(IconName::GitBranch).size(px(14.)).text_color(t.text_secondary))
-            .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(branch))
+            .child(
+                div().flex_1().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(branch),
+            )
             .when(push, |this| this.child(button))
     }
 
@@ -133,8 +142,14 @@ impl ChangesPage {
         let unstaged: Vec<String> = mine.iter().filter(|file| file.staged != Staged::All).map(|file| file.path.clone()).collect();
         // Nothing can be staged while another program holds the index.
         let stage_all = (!unstaged.is_empty() && !dim).then(|| {
-            link("changes-stage-all", "Stage all", t.blue, t, cx.listener(move |this, _, window, cx| this.stage_all(unstaged.clone(), window, cx)))
-                .into_any_element()
+            link(
+                "changes-stage-all",
+                "Stage all",
+                t.blue,
+                t,
+                cx.listener(move |this, _, window, cx| this.stage_all(unstaged.clone(), window, cx)),
+            )
+            .into_any_element()
         });
         let mut column = div().flex().flex_col().child(section(section_label(label, t.text_muted).pt(px(0.5)), stage_all));
         if checking {
@@ -152,7 +167,15 @@ impl ChangesPage {
             })));
         }
         if mine.is_empty() {
-            return column.child(empty_note(IconName::CircleCheck, with_alpha(t.green, 0x1f), t.green, "Nothing to commit", "Your files match the last commit on this branch.", 220., t));
+            return column.child(empty_note(
+                IconName::CircleCheck,
+                with_alpha(t.green, 0x1f),
+                t.green,
+                "Nothing to commit",
+                "Your files match the last commit on this branch.",
+                220.,
+                t,
+            ));
         }
         let mut rows = div().flex().flex_col().gap(px(1.)).px(px(6.)).when(dim, |this| this.opacity(0.5));
         for file in mine {
@@ -170,7 +193,9 @@ impl ChangesPage {
         // shows the row plain under them).
         let hovered = self.hovered_file.as_ref() == Some(&id) && self.menu.is_none() && self.dialog.is_none();
         let arrived = self.arrived.contains_key(&file.path);
-        let blocks = (file.staged == Staged::Partly).then(|| self.snapshot.as_ref().and_then(|snapshot| snapshot.blocks.get(&file.path).copied())).flatten();
+        let blocks = (file.staged == Staged::Partly)
+            .then(|| self.snapshot.as_ref().and_then(|snapshot| snapshot.blocks.get(&file.path).copied()))
+            .flatten();
         let path = file.path.clone();
         let absolute = self.root.as_ref().map(|root| root.join(&file.path)).unwrap_or_default();
         let staged = file.staged;
@@ -194,14 +219,37 @@ impl ChangesPage {
                 .flex()
                 .flex_none()
                 .gap(px(7.))
-                .child(icon_button(("changes-row-open", 0usize), IconName::FileText, 13., "Open file", None, false, t, cx.listener(move |this, _, window, cx| this.open_in_editor(open.clone(), 0, window, cx))))
-                .child(icon_button(("changes-row-undo", 0usize), IconName::Undo2, 11., "Undo changes", None, false, t, cx.listener(move |this, event: &ClickEvent, _, cx| {
-                    // Under the row, reaching back over the names, as the
-                    // design places it.
-                    let at = event.position();
-                    this.dialog = Some(super::Dialog::UndoMine { path: undo.clone(), added, removed, at: point(at.x - px(126.), at.y + px(18.)) });
-                    cx.notify();
-                })))
+                .child(icon_button(
+                    ("changes-row-open", 0usize),
+                    IconName::FileText,
+                    13.,
+                    "Open file",
+                    None,
+                    false,
+                    t,
+                    cx.listener(move |this, _, window, cx| this.open_in_editor(open.clone(), 0, window, cx)),
+                ))
+                .child(icon_button(
+                    ("changes-row-undo", 0usize),
+                    IconName::Undo2,
+                    11.,
+                    "Undo changes",
+                    None,
+                    false,
+                    t,
+                    cx.listener(move |this, event: &ClickEvent, _, cx| {
+                        // Under the row, reaching back over the names, as the
+                        // design places it.
+                        let at = event.position();
+                        this.dialog = Some(super::Dialog::UndoMine {
+                            path: undo.clone(),
+                            added,
+                            removed,
+                            at: point(at.x - px(126.), at.y + px(18.)),
+                        });
+                        cx.notify();
+                    }),
+                ))
                 .child(icon_button(
                     ("changes-row-stage", 0usize),
                     if staged == Staged::All { IconName::Minus } else { IconName::Plus },
@@ -280,34 +328,57 @@ impl ChangesPage {
     /// Everything for one of your files (right-click).
     fn open_mine_menu(&mut self, path: String, staged: Staged, at: Point<Pixels>, cx: &mut Context<Self>) {
         let absolute = self.root.as_ref().map(|root| root.join(&path)).unwrap_or_default();
-        let (added, removed) = self
-            .deps
-            .project
-            .read(cx)
-            .git()
-            .and_then(|git| git.files.iter().find(|file| file.path == path))
-            .map_or((0, 0), |file| (file.staged_stat.added + file.unstaged_stat.added, file.staged_stat.deleted + file.unstaged_stat.deleted));
-        let (open, show, stage, ask, give, copy, files, ignore, undo) =
-            (absolute.clone(), path.clone(), path.clone(), path.clone(), path.clone(), absolute.clone(), absolute.clone(), path.clone(), path.clone());
+        let (added, removed) =
+            self.deps.project.read(cx).git().and_then(|git| git.files.iter().find(|file| file.path == path)).map_or((0, 0), |file| {
+                (file.staged_stat.added + file.unstaged_stat.added, file.staged_stat.deleted + file.unstaged_stat.deleted)
+            });
+        let (open, show, stage, ask, give, copy, files, ignore, undo) = (
+            absolute.clone(),
+            path.clone(),
+            path.clone(),
+            path.clone(),
+            path.clone(),
+            absolute.clone(),
+            absolute.clone(),
+            path.clone(),
+            path.clone(),
+        );
         let stage_label = if staged == Staged::All { "Unstage" } else { "Stage" };
         let rows = vec![
-            Row::Item(Item::new("Open file", move |this, _, window, cx| this.open_in_editor(open.clone(), 0, window, cx)).icon(IconName::FileText, 13.)),
-            Row::Item(Item::new("Show changes", move |this, _, _, cx| this.pick(Pick::Mine(show.clone()), cx)).icon(IconName::GitCompare, 12.)),
+            Row::Item(
+                Item::new("Open file", move |this, _, window, cx| this.open_in_editor(open.clone(), 0, window, cx))
+                    .icon(IconName::FileText, 13.),
+            ),
+            Row::Item(
+                Item::new("Show changes", move |this, _, _, cx| this.pick(Pick::Mine(show.clone()), cx)).icon(IconName::GitCompare, 12.),
+            ),
             Row::Item(
                 Item::new(stage_label, move |this, _, window, cx| this.set_staged(stage.clone(), staged != Staged::All, window, cx))
                     .icon(if staged == Staged::All { IconName::Minus } else { IconName::Plus }, 15.)
                     .keys("Space"),
             ),
             Row::Sep,
-            Row::Item(Item::new("Ask AI about these changes", move |this, _, window, cx| this.ask_about_file(ask.clone(), window, cx)).icon(IconName::Sparkles, 13.).color(|t| t.purple)),
+            Row::Item(
+                Item::new("Ask AI about these changes", move |this, _, window, cx| this.ask_about_file(ask.clone(), window, cx))
+                    .icon(IconName::Sparkles, 13.)
+                    .color(|t| t.purple),
+            ),
             Row::Item(
                 Item::new("Give to an agent", move |this, at, _, cx| this.open_give_menu(give.clone(), at, cx))
                     .icon(IconName::Bot, 19.)
                     .submenu(),
             ),
             Row::Sep,
-            Row::Item(Item::new("Copy path", move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string_lossy().into_owned()))).icon(IconName::Copy, 13.)),
-            Row::Item(Item::new("Show in Files", move |this, _, window, cx| this.show_in_files(files.clone(), window, cx)).icon(IconName::FolderOpen, 14.)),
+            Row::Item(
+                Item::new("Copy path", move |_, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string_lossy().into_owned()))
+                })
+                .icon(IconName::Copy, 13.),
+            ),
+            Row::Item(
+                Item::new("Show in Files", move |this, _, window, cx| this.show_in_files(files.clone(), window, cx))
+                    .icon(IconName::FolderOpen, 14.),
+            ),
             Row::Item(Item::new("Add to .gitignore", move |this, _, window, cx| this.ignore(ignore.clone(), window, cx))),
             Row::Sep,
             Row::Item(
@@ -380,32 +451,33 @@ impl ChangesPage {
         let mut column = div().flex().flex_col().child(section(section_label("From agents · not kept yet", t.pink), None));
         for group in groups {
             let keep = (*group).clone();
-            let mut rows = div()
-                .flex()
-                .flex_col()
-                .gap(px(1.))
-                .pt(px(2.))
-                .pb(px(4.))
-                .px(px(6.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(7.))
-                        .py(px(4.))
-                        .px(px(10.))
-                        .child(role_icon(group.role, 13., t))
-                        .child(div().min_w_0().truncate().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(group.task.title.clone()))
-                        .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(group.role.label()))
-                        .child(div().flex_1())
-                        .child(link(
-                            SharedString::from(format!("changes-keep-all-{}", group.task.session.entity_id())),
-                            "Keep all",
-                            t.blue,
-                            t,
-                            cx.listener(move |this, _, _, cx| this.keep_group(&keep, cx)),
-                        )),
-                );
+            let mut rows = div().flex().flex_col().gap(px(1.)).pt(px(2.)).pb(px(4.)).px(px(6.)).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .py(px(4.))
+                    .px(px(10.))
+                    .child(role_icon(group.role, 13., t))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text)
+                            .child(group.task.title.clone()),
+                    )
+                    .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(group.role.label()))
+                    .child(div().flex_1())
+                    .child(link(
+                        SharedString::from(format!("changes-keep-all-{}", group.task.session.entity_id())),
+                        "Keep all",
+                        t.blue,
+                        t,
+                        cx.listener(move |this, _, _, cx| this.keep_group(&keep, cx)),
+                    )),
+            );
             for file in &group.files {
                 rows = rows.child(self.render_agent_row(group, file, t, cx));
             }
@@ -426,7 +498,8 @@ impl ChangesPage {
     fn render_agent_row(&mut self, group: &Group, file: &ChangeFile, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let session = group.task.session.entity_id();
         let path = file.new_path.clone().or_else(|| file.old_path.clone()).unwrap_or_default();
-        let selected = matches!(&self.picked, Some(Pick::Agent { session: s, path: p }) if *s == session && *p == path) && matches!(self.mode, super::Mode::Changes);
+        let selected = matches!(&self.picked, Some(Pick::Agent { session: s, path: p }) if *s == session && *p == path)
+            && matches!(self.mode, super::Mode::Changes);
         let (name, folder) = model::name_and_folder(&file.display);
         let counts = file.counts;
         let pick = Pick::Agent { session, path: path.clone() };
@@ -454,7 +527,14 @@ impl ChangesPage {
                 }),
             )
             .child(file_icon(&path, t.text_secondary, t).size(px(14.)))
-            .child(div().flex_none().text_size(px(12.5)).when(selected, |this| this.font_weight(FontWeight::MEDIUM)).text_color(t.text).child(name))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(12.5))
+                    .when(selected, |this| this.font_weight(FontWeight::MEDIUM))
+                    .text_color(t.text)
+                    .child(name),
+            )
             .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(folder))
             .child(div().flex_1())
             .when_some(counts, |this, counts| this.child(counts_label(counts.added, counts.removed, 11.5, t)))
@@ -469,16 +549,29 @@ impl ChangesPage {
         let (open, copy) = (path.clone(), path.clone());
         let session = group.task.session.clone();
         let rows = vec![
-            Row::Item(Item::new("Open file", move |this, _, window, cx| this.open_in_editor(open.clone(), 0, window, cx)).icon(IconName::FileText, 13.)),
+            Row::Item(
+                Item::new("Open file", move |this, _, window, cx| this.open_in_editor(open.clone(), 0, window, cx))
+                    .icon(IconName::FileText, 13.),
+            ),
             Row::Item(Item::new("Keep", move |this, _, _, cx| this.keep_file(&keep_group, &keep_file, cx)).icon(IconName::Check, 14.)),
-            Row::Item(Item::new("Open the task", move |this, _, window, cx| this.open_chat(session.clone(), window, cx)).icon(IconName::MessageSquare, 13.)),
-            Row::Sep,
-            Row::Item(Item::new("Copy path", move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string_lossy().into_owned()))).icon(IconName::Copy, 13.)),
+            Row::Item(
+                Item::new("Open the task", move |this, _, window, cx| this.open_chat(session.clone(), window, cx))
+                    .icon(IconName::MessageSquare, 13.),
+            ),
             Row::Sep,
             Row::Item(
-                Item::new("Undo the agent's change", move |this, _, window, cx| this.undo_agent(undo_set.clone(), undo_session.clone(), Some(undo_id), window, cx))
-                    .icon(IconName::Undo2, 11.)
-                    .color(|t| t.red),
+                Item::new("Copy path", move |_, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string_lossy().into_owned()))
+                })
+                .icon(IconName::Copy, 13.),
+            ),
+            Row::Sep,
+            Row::Item(
+                Item::new("Undo the agent's change", move |this, _, window, cx| {
+                    this.undo_agent(undo_set.clone(), undo_session.clone(), Some(undo_id), window, cx)
+                })
+                .icon(IconName::Undo2, 11.)
+                .color(|t| t.red),
             ),
         ];
         self.open_menu(point(at.x + px(4.), at.y + px(6.)), 230., rows, cx);
@@ -522,7 +615,8 @@ impl ChangesPage {
     fn render_banner(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
         let banner = self.banner.as_ref()?;
         let row = div().flex().flex_none().items_center().gap(px(7.)).py(px(8.)).px(px(12.)).border_t_1().border_color(t.veil(0x12));
-        let undo = link("changes-banner-undo", "Undo", t.blue, t, cx.listener(|this, _, window, cx| this.undo_banner(window, cx))).text_size(px(12.));
+        let undo = link("changes-banner-undo", "Undo", t.blue, t, cx.listener(|this, _, window, cx| this.undo_banner(window, cx)))
+            .text_size(px(12.));
         Some(match banner {
             Banner::Committed { made } => row
                 .bg(with_alpha(t.green, 0x14))
@@ -535,7 +629,14 @@ impl ChangesPage {
             Banner::Kept { files, task, role, .. } => row
                 .bg(with_alpha(t.pink, 0x12))
                 .child(role_icon(*role, 13., t))
-                .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).child(format!("Kept {} from {task}", model::files(*files))))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.5))
+                        .text_color(t.text)
+                        .child(format!("Kept {} from {task}", model::files(*files))),
+                )
                 .child(div().flex_1())
                 .child(undo)
                 .into_any_element(),
@@ -589,7 +690,8 @@ impl ChangesPage {
             return div().pt(px(12.)).pb(px(10.)).px(px(14.)).text_size(px(12.)).text_color(t.error_text).child(error).into_any_element();
         }
         let files = self.tracked_file_count(cx);
-        let words = if files > 0 { format!("Checking {} files for changes", thousands(files)) } else { "Checking the files for changes".into() };
+        let words =
+            if files > 0 { format!("Checking {} files for changes", thousands(files)) } else { "Checking the files for changes".into() };
         div()
             .flex()
             .flex_col()
@@ -648,7 +750,10 @@ impl ChangesPage {
                 div().pt(px(12.)).pb(px(4.)).px(px(10.)).child(
                     alert_box(t.yellow, t)
                         .child(alert_title(IconName::TriangleAlert, t.yellow, "Another Git program is busy here", t))
-                        .child(body_text("A file called index.lock is in the way. If no other Git program is running, it's safe to remove.", t))
+                        .child(body_text(
+                            "A file called index.lock is in the way. If no other Git program is running, it's safe to remove.",
+                            t,
+                        ))
                         .child(
                             div()
                                 .py(px(5.))
@@ -666,26 +771,34 @@ impl ChangesPage {
                                 .flex()
                                 .gap(px(6.))
                                 .pt(px(2.))
-                                .child(crate::kit::Btn::new("changes-lock-retry", "Try again").on_click(cx.listener(|this, _, _, cx| this.git_changed(cx))))
-                                .child(crate::kit::Btn::new("changes-lock-remove", "Remove the lock").on_click(cx.listener(|this, _, window, cx| {
-                                    this.run_git(
-                                        "Removing the lock",
-                                        |root| dove_git::sync::remove_index_lock(&root),
-                                        |_, result, window, cx| {
-                                            if let Err(error) = result {
-                                                Self::fail(window, cx, format!("{error:#}"));
-                                            }
-                                        },
-                                        window,
-                                        cx,
-                                    )
-                                }))),
+                                .child(
+                                    crate::kit::Btn::new("changes-lock-retry", "Try again")
+                                        .on_click(cx.listener(|this, _, _, cx| this.git_changed(cx))),
+                                )
+                                .child(crate::kit::Btn::new("changes-lock-remove", "Remove the lock").on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.run_git(
+                                            "Removing the lock",
+                                            |root| dove_git::sync::remove_index_lock(&root),
+                                            |_, result, window, cx| {
+                                                if let Err(error) = result {
+                                                    Self::fail(window, cx, format!("{error:#}"));
+                                                }
+                                            },
+                                            window,
+                                            cx,
+                                        )
+                                    },
+                                ))),
                         ),
                 ),
             )
-            .child(
-                div().flex().pt(px(6.)).px(px(14.)).child(ai_button("changes-lock-who", "What's using it?", t, cx.listener(|this, _, window, cx| this.who_holds_the_lock(window, cx)))),
-            )
+            .child(div().flex().pt(px(6.)).px(px(14.)).child(ai_button(
+                "changes-lock-who",
+                "What's using it?",
+                t,
+                cx.listener(|this, _, window, cx| this.who_holds_the_lock(window, cx)),
+            )))
             .into_any_element()
     }
 
@@ -696,7 +809,9 @@ impl ChangesPage {
             let running = job.await;
             let _ = cx.update(|window, cx| {
                 let words = match running {
-                    Ok(running) if running.is_empty() => "No Git program is running, so nothing is using the lock. It's safe to remove.".to_string(),
+                    Ok(running) if running.is_empty() => {
+                        "No Git program is running, so nothing is using the lock. It's safe to remove.".to_string()
+                    }
                     Ok(running) => format!("Still running: {}. Wait for it to finish, then try again.", running.join(", ")),
                     Err(error) => format!("Couldn't list the running programs: {error}"),
                 };
@@ -713,7 +828,9 @@ impl ChangesPage {
         let replaces = self.push_replaces.is_some();
         let words = match waiting {
             // Your own commits from before an amend or an undo.
-            _ if replaces => "The remote still has the commit you amended or undid. Push to replace it with yours, or pull it back in first.".to_string(),
+            _ if replaces => {
+                "The remote still has the commit you amended or undid. Push to replace it with yours, or pull it back in first.".to_string()
+            }
             0 => "The remote has commits on this branch that you don't have yet. Pull them first, then push again.".to_string(),
             1 => format!("{remote} has 1 commit on this branch that you don't have yet. Pull it first, then push again."),
             n => format!("{remote} has {n} commits on this branch that you don't have yet. Pull them first, then push again."),
@@ -733,14 +850,24 @@ impl ChangesPage {
                             .gap(px(6.))
                             .pt(px(2.))
                             .when(replaces, |this| {
-                                this.child(crate::kit::Btn::new("changes-push-replacing", "Push, replacing the remote's").primary().on_click(cx.listener(|this, _, window, cx| this.push_replacing(window, cx))))
+                                this.child(
+                                    crate::kit::Btn::new("changes-push-replacing", "Push, replacing the remote's")
+                                        .primary()
+                                        .on_click(cx.listener(|this, _, window, cx| this.push_replacing(window, cx))),
+                                )
                             })
-                            .child(crate::kit::Btn::new("changes-pull-push", "Pull, then push").when(!replaces, |this| this.primary()).on_click(cx.listener(|this, _, window, cx| this.ask_pull(true, window, cx))))
+                            .child(
+                                crate::kit::Btn::new("changes-pull-push", "Pull, then push")
+                                    .when(!replaces, |this| this.primary())
+                                    .on_click(cx.listener(|this, _, window, cx| this.ask_pull(true, window, cx))),
+                            )
                             .when(waiting > 0, |this| {
-                                this.child(crate::kit::Btn::new("changes-see-commit", "See the commit").on_click(cx.listener(|this, _, _, cx| {
-                                    this.side.tab = super::side::Tab::History;
-                                    cx.notify();
-                                })))
+                                this.child(crate::kit::Btn::new("changes-see-commit", "See the commit").on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.side.tab = super::side::Tab::History;
+                                        cx.notify();
+                                    },
+                                )))
                             }),
                     ),
             )
@@ -750,12 +877,28 @@ impl ChangesPage {
 
 /// A section's caps row ("YOUR CHANGES · 2") with an action on the right.
 pub(super) fn section(label: Div, action: Option<AnyElement>) -> Div {
-    div().flex().flex_none().items_center().gap(px(6.)).pt(px(14.)).pb(px(6.)).px(px(14.)).child(label).child(div().flex_1()).children(action)
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(6.))
+        .pt(px(14.))
+        .pb(px(6.))
+        .px(px(14.))
+        .child(label)
+        .child(div().flex_1())
+        .children(action)
 }
 
 /// A blue word that does something ("Stage all", "Keep all", "Undo"): a
 /// Tab stop (Enter and Space click it), ringed while focused.
-pub(super) fn link(id: impl Into<ElementId>, label: impl Into<SharedString>, color: Hsla, t: &Tokens, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Stateful<Div> {
+pub(super) fn link(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    color: Hsla,
+    t: &Tokens,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
     let label = label.into();
     div()
         .id(id)
@@ -799,11 +942,11 @@ fn icon_button(
         .managed_tooltip_at(gpui_kit::component::Placement::Bottom, move |window, cx| {
             Tooltip::element(move |_, cx| {
                 let t = tokens(cx);
-                div()
-                    .flex()
-                    .items_center()
-                    .child(div().text_size(px(11.5)).text_color(t.text).child(tip))
-                    .when_some(keys, |this, keys| this.child(div().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child(format!("  {keys}"))))
+                div().flex().items_center().child(div().text_size(px(11.5)).text_color(t.text).child(tip)).when_some(keys, |this, keys| {
+                    this.child(
+                        div().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child(format!("  {keys}")),
+                    )
+                })
             })
             .build(window, cx)
         })
@@ -857,14 +1000,32 @@ pub(super) fn empty_note(icon: IconName, tile: Hsla, ink: Hsla, title: &str, bod
         .gap(px(10.))
         .py(px(16.))
         .px(px(20.))
-        .child(div().flex().items_center().justify_center().size(px(40.)).rounded(px(12.)).bg(tile).child(Icon::new(icon).size(px(12.)).text_color(ink)))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(40.))
+                .rounded(px(12.))
+                .bg(tile)
+                .child(Icon::new(icon).size(px(12.)).text_color(ink)),
+        )
         .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title.to_string()))
         .child(div().w(px(width)).text_center().text_size(px(12.5)).line_height(px(18.)).text_color(t.text_muted).child(body.to_string()))
 }
 
 /// The tinted box of a problem (yellow: busy; red: rejected).
 pub(super) fn alert_box(hue: Hsla, _: &Tokens) -> Div {
-    div().flex().flex_col().gap(px(7.)).py(px(10.)).px(px(12.)).rounded(px(9.)).bg(with_alpha(hue, 0x14)).border_1().border_color(with_alpha(hue, 0x59))
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(7.))
+        .py(px(10.))
+        .px(px(12.))
+        .rounded(px(9.))
+        .bg(with_alpha(hue, 0x14))
+        .border_1()
+        .border_color(with_alpha(hue, 0x59))
 }
 
 fn alert_title(icon: IconName, hue: Hsla, title: &str, t: &Tokens) -> Div {
@@ -881,7 +1042,12 @@ fn body_text(text: impl Into<SharedString>, t: &Tokens) -> Div {
 }
 
 /// A purple AI button ("What's using it?", "Combine with AI").
-pub(super) fn ai_button(id: impl Into<ElementId>, label: &'static str, t: &Tokens, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Stateful<Div> {
+pub(super) fn ai_button(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    t: &Tokens,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
     div()
         .id(id)
         .control(accesskit::Role::Button, label, t)
@@ -917,7 +1083,8 @@ fn working_bar(t: &Tokens, cx: &App) -> AnyElement {
     let part = if sweep.is_zero() {
         part.left_0().into_any_element()
     } else {
-        part.with_animation("changes-working-bar", Animation::new(sweep).repeat(), |part, delta| part.left(relative(delta * 1.55 - 0.55))).into_any_element()
+        part.with_animation("changes-working-bar", Animation::new(sweep).repeat(), |part, delta| part.left(relative(delta * 1.55 - 0.55)))
+            .into_any_element()
     };
     div().relative().h(px(3.)).rounded(px(2.)).overflow_hidden().bg(t.veil(0x1a)).child(part).into_any_element()
 }

@@ -144,18 +144,11 @@ pub struct FlowPanel {
 
 /// A stable number for a card key, for its transitions.
 fn key_id(key: &str) -> u64 {
-    key.bytes()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ byte as u64).wrapping_mul(0x100_0000_01b3))
+    key.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ byte as u64).wrapping_mul(0x100_0000_01b3))
 }
 
 fn shadow(color: Hsla, y: f32, blur: f32) -> Vec<BoxShadow> {
-    vec![BoxShadow {
-        color,
-        offset: point(px(0.), px(y)),
-        blur_radius: px(blur),
-        spread_radius: px(0.),
-        inset: false,
-    }]
+    vec![BoxShadow { color, offset: point(px(0.), px(y)), blur_radius: px(blur), spread_radius: px(0.), inset: false }]
 }
 
 /// Type `program` with `args` into a new terminal tab in the project folder,
@@ -173,8 +166,15 @@ pub(crate) fn run_in_terminal(deps: &PaneDeps, program: PathBuf, args: &[&str], 
 }
 
 /// The GitHub CLI as each package manager names it.
-const GH: dove_os::open::Package =
-    dove_os::open::Package { name: "GitHub CLI", winget: "GitHub.cli", brew: "gh", apt: "gh", dnf: "gh", pacman: "github-cli", zypper: "gh" };
+const GH: dove_os::open::Package = dove_os::open::Package {
+    name: "GitHub CLI",
+    winget: "GitHub.cli",
+    brew: "gh",
+    apt: "gh",
+    dnf: "gh",
+    pacman: "github-cli",
+    zypper: "gh",
+};
 
 /// Install the GitHub CLI (with this machine's package manager), sign in,
 /// or publish the repository, in a dove terminal (they all ask questions).
@@ -318,11 +318,7 @@ impl FlowPanel {
     }
 
     fn dropped(&mut self, column: Column, drag: &CardDrag, window: &mut Window, cx: &mut Context<Self>) {
-        let plan = self
-            .drop
-            .take()
-            .filter(|(target, _)| *target == column)
-            .map(|(_, plan)| plan);
+        let plan = self.drop.take().filter(|(target, _)| *target == column).map(|(_, plan)| plan);
         self.end_drag(cx);
         let Some(board) = self.store.read(cx).board().cloned() else { return };
         let Some(card) = board.card(&drag.key).cloned() else { return };
@@ -353,10 +349,7 @@ impl FlowPanel {
         let subscription = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
             InputEvent::PressEnter { .. } => this.submit_composer(window, cx),
             InputEvent::Blur => {
-                let empty = this
-                    .composer
-                    .as_ref()
-                    .is_some_and(|composer| composer.input.read(cx).value().trim().is_empty());
+                let empty = this.composer.as_ref().is_some_and(|composer| composer.input.read(cx).value().trim().is_empty());
                 if empty {
                     this.composer = None;
                     cx.notify();
@@ -365,12 +358,7 @@ impl FlowPanel {
             _ => {}
         });
         input.update(cx, |input, cx| input.focus(window, cx));
-        self.composer = Some(Composer {
-            column,
-            kind,
-            input,
-            _subscription: subscription,
-        });
+        self.composer = Some(Composer { column, kind, input, _subscription: subscription });
         cx.notify();
     }
 
@@ -395,14 +383,7 @@ impl FlowPanel {
                     return;
                 };
                 self.store.update(cx, |store, cx| {
-                    store.run_step(
-                        "new",
-                        "New branch",
-                        store::Step::StartBranch { name: value, base },
-                        None,
-                        window,
-                        cx,
-                    )
+                    store.run_step("new", "New branch", store::Step::StartBranch { name: value, base }, None, window, cx)
                 });
             }
         }
@@ -414,10 +395,7 @@ impl FlowPanel {
         let path = root.join(WORKFLOW_FILE);
         if !path.exists() {
             let text = serde_json::to_string_pretty(&Workflow::default()).unwrap_or_default();
-            let written = path
-                .parent()
-                .map_or(Ok(()), std::fs::create_dir_all)
-                .and_then(|_| std::fs::write(&path, format!("{text}\n")));
+            let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&path, format!("{text}\n")));
             if let Err(err) = written {
                 notify(window, cx, NoticeLevel::Error, format!("Couldn't write {WORKFLOW_FILE}: {err}"));
                 return;
@@ -437,13 +415,7 @@ impl FlowPanel {
                 .flex_none()
                 .gap(px(6.))
                 .child(dot(8., stage_color(column, t)))
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.text)
-                        .child(column.label()),
-                )
+                .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(column.label()))
         };
         let arrow = || Icon::new(IconName::ArrowRight).size(px(14.)).text_color(t.line_number);
         let auto = |text: String, tip: &'static str| {
@@ -460,26 +432,12 @@ impl FlowPanel {
                 .border_1()
                 .border_color(t.border)
                 .child(Icon::new(IconName::Zap).size(px(12.)).text_color(t.accent))
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(t.text_secondary)
-                        .whitespace_nowrap()
-                        .child(SharedString::from(text)),
-                )
+                .child(div().text_size(px(11.5)).text_color(t.text_secondary).whitespace_nowrap().child(SharedString::from(text)))
                 .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
         };
         let workflow = &board.workflow;
-        let review = if board.github() {
-            workflow.review_chip(&board.ci)
-        } else {
-            "needs GitHub".to_string()
-        };
-        let merge = if board.github() {
-            workflow.merge_chip()
-        } else {
-            format!("local {}", workflow.merge_chip())
-        };
+        let review = if board.github() { workflow.review_chip(&board.ci) } else { "needs GitHub".to_string() };
+        let merge = if board.github() { workflow.merge_chip() } else { format!("local {}", workflow.merge_chip()) };
         h_flex()
             .id("flow-workflow")
             .w_full()
@@ -526,36 +484,14 @@ impl FlowPanel {
         for column in Column::ALL {
             columns.push(self.render_column(column, board, &t, window, cx));
         }
-        h_flex()
-            .id("flow-columns")
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .gap(px(10.))
-            .items_start()
-            .overflow_x_scroll()
-            .children(columns)
+        h_flex().id("flow-columns").flex_1().min_h_0().w_full().gap(px(10.)).items_start().overflow_x_scroll().children(columns)
     }
 
-    fn render_column(
-        &mut self,
-        column: Column,
-        board: &Arc<Board>,
-        t: &Tokens,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_column(&mut self, column: Column, board: &Arc<Board>, t: &Tokens, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let now = Utc::now();
         let entity = cx.entity_id();
-        let cards: Vec<&Card> = board
-            .column(column)
-            .filter(|card| self.visible(card, cx))
-            .collect();
-        let target = self
-            .drop
-            .as_ref()
-            .filter(|(target, _)| *target == column)
-            .map(|(_, plan)| plan);
+        let cards: Vec<&Card> = board.column(column).filter(|card| self.visible(card, cx)).collect();
+        let target = self.drop.as_ref().filter(|(target, _)| *target == column).map(|(_, plan)| plan);
         let over = ease(
             ease_id("flow-column-over", column as u64),
             if target.is_some_and(Result::is_ok) { 1. } else { 0. },
@@ -622,32 +558,27 @@ impl FlowPanel {
                 .bg(t.panel_bg)
                 .border(px(1. + 0.5 * pick))
                 .border_color(border_color)
-            .shadow(shadow(t.shadow.opacity(0.4 + 0.4 * hover), 1. + hover, 3. + 3. * hover))
-            .cursor_pointer()
-            .when(card.column == Column::Merged, |this| this.opacity(0.6))
-            .when(lifted, |this| this.opacity(0.35))
-            .on_hover(cx.listener({
-                let key = key.clone();
-                move |this, hovered: &bool, _, cx| {
-                    let key = Some(key.clone());
-                    if *hovered {
-                        this.hovered = key;
-                    } else if this.hovered == key {
-                        this.hovered = None;
+                .shadow(shadow(t.shadow.opacity(0.4 + 0.4 * hover), 1. + hover, 3. + 3. * hover))
+                .cursor_pointer()
+                .when(card.column == Column::Merged, |this| this.opacity(0.6))
+                .when(lifted, |this| this.opacity(0.35))
+                .on_hover(cx.listener({
+                    let key = key.clone();
+                    move |this, hovered: &bool, _, cx| {
+                        let key = Some(key.clone());
+                        if *hovered {
+                            this.hovered = key;
+                        } else if this.hovered == key {
+                            this.hovered = None;
+                        }
+                        cx.notify();
                     }
-                    cx.notify();
-                }
-            }))
-            .on_click(cx.listener({
-                let key = key.clone();
-                move |this, _, window, cx| this.select(key.clone(), window, cx)
-            }))
-            .on_drag(
-                CardDrag {
-                    key: key.clone(),
-                    board: entity,
-                },
-                move |_, _, _, cx| {
+                }))
+                .on_click(cx.listener({
+                    let key = key.clone();
+                    move |this, _, window, cx| this.select(key.clone(), window, cx)
+                }))
+                .on_drag(CardDrag { key: key.clone(), board: entity }, move |_, _, _, cx| {
                     let preview = cx.new(|_| DragPreview {
                         card: preview_card.clone(),
                         board: preview_board.clone(),
@@ -663,9 +594,8 @@ impl FlowPanel {
                         cx.notify();
                     });
                     preview
-                },
-            )
-            .child(body);
+                })
+                .child(body);
             items.push(element.into_any_element());
         }
         if let Some(plan) = target {
@@ -679,19 +609,8 @@ impl FlowPanel {
             .gap(px(7.))
             .px(px(4.))
             .child(dot(8., stage_color(column, t)))
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.text)
-                    .child(column.label()),
-            )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(t.text_muted)
-                    .child(SharedString::from(cards.len().to_string())),
-            )
+            .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(column.label()))
+            .child(div().text_size(px(12.)).text_color(t.text_muted).child(SharedString::from(cards.len().to_string())))
             .child(div().flex_1())
             .child(header_menu);
 
@@ -711,9 +630,7 @@ impl FlowPanel {
                 let drag = event.drag(cx).clone();
                 this.drag_over(column, &drag, over, cx);
             }))
-            .on_drop::<CardDrag>(cx.listener(move |this, drag: &CardDrag, window, cx| {
-                this.dropped(column, drag, window, cx)
-            }))
+            .on_drop::<CardDrag>(cx.listener(move |this, drag: &CardDrag, window, cx| this.dropped(column, drag, window, cx)))
             .child(header)
             .child(
                 v_flex()
@@ -725,14 +642,7 @@ impl FlowPanel {
                     .overflow_y_scrollbar()
                     .children(items)
                     .when(empty, |this| {
-                        this.child(
-                            div()
-                                .px(px(4.))
-                                .pt(px(2.))
-                                .text_size(px(12.))
-                                .text_color(t.text_muted)
-                                .child(empty_hint(column, board)),
-                        )
+                        this.child(div().px(px(4.)).pt(px(2.)).text_size(px(12.)).text_color(t.text_muted).child(empty_hint(column, board)))
                     }),
             )
             .into_any_element()
@@ -801,13 +711,9 @@ impl FlowPanel {
                     let label = format!("{} · {}", card.id, card.title);
                     let key = card.key.clone();
                     let weak = weak.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(label)
-                            .disabled(plan.is_err())
-                            .on_click(move |_, window, cx| {
-                                let _ = weak.update(cx, |this, cx| this.move_card(&key, column, window, cx));
-                            }),
-                    );
+                    menu = menu.item(PopupMenuItem::new(label).disabled(plan.is_err()).on_click(move |_, window, cx| {
+                        let _ = weak.update(cx, |this, cx| this.move_card(&key, column, window, cx));
+                    }));
                 }
                 menu
             })
@@ -828,19 +734,8 @@ impl FlowPanel {
                     .pt(px(if column == Column::Backlog { 2. } else { 12. }))
                     .pb(px(4.))
                     .child(dot(8., stage_color(column, &t)))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.text)
-                            .child(column.label()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(t.text_muted)
-                            .child(SharedString::from(cards.len().to_string())),
-                    )
+                    .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(column.label()))
+                    .child(div().text_size(px(12.)).text_color(t.text_muted).child(SharedString::from(cards.len().to_string())))
                     .into_any_element(),
             );
             for card in cards {
@@ -935,14 +830,7 @@ impl FlowPanel {
                 );
             }
         }
-        v_flex()
-            .id("flow-list")
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .gap(px(2.))
-            .overflow_y_scrollbar()
-            .children(rows)
+        v_flex().id("flow-list").flex_1().min_h_0().w_full().gap(px(2.)).overflow_y_scrollbar().children(rows)
     }
 
     /// Cards by when they last moved, newest first, a heading per day.
@@ -1063,25 +951,12 @@ impl FlowPanel {
                     .into_any_element(),
             );
         }
-        v_flex()
-            .id("flow-timeline")
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .gap(px(2.))
-            .overflow_y_scrollbar()
-            .children(rows)
+        v_flex().id("flow-timeline").flex_1().min_h_0().w_full().gap(px(2.)).overflow_y_scrollbar().children(rows)
     }
 
     fn render_segments(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let t = tokens(cx);
-        let shown = ease(
-            ease_id("flow-view", cx.entity_id().as_u64()),
-            self.view as usize as f32,
-            SELECT_EASE,
-            window,
-            cx,
-        );
+        let shown = ease(ease_id("flow-view", cx.entity_id().as_u64()), self.view as usize as f32, SELECT_EASE, window, cx);
         let this = cx.weak_entity();
         let segment = |id: &'static str, label: &'static str, view: View| {
             let on = (1. - (shown - view as usize as f32).abs()).clamp(0., 1.);
@@ -1118,9 +993,8 @@ impl FlowPanel {
         let t = tokens(cx);
         let weak = cx.weak_entity();
         let filter = self.filter.clone();
-        let mut labels: Vec<String> = board
-            .map(|board| board.cards.iter().flat_map(|card| card.labels.iter().cloned()).collect())
-            .unwrap_or_default();
+        let mut labels: Vec<String> =
+            board.map(|board| board.cards.iter().flat_map(|card| card.labels.iter().cloned()).collect()).unwrap_or_default();
         labels.sort();
         labels.dedup();
         Button::new("flow-filter")
@@ -1131,11 +1005,7 @@ impl FlowPanel {
             .p_0()
             .tab_stop(false)
             .when(filter.active(), |this| this.bg(t.accent_tint))
-            .child(
-                Icon::new(IconName::Funnel)
-                    .size(px(15.))
-                    .text_color(if filter.active() { t.accent } else { t.text_muted }),
-            )
+            .child(Icon::new(IconName::Funnel).size(px(15.)).text_color(if filter.active() { t.accent } else { t.text_muted }))
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
                 let toggle = |label: &'static str, on: bool, change: fn(&mut Filter)| {
                     let weak = weak.clone();
@@ -1149,9 +1019,7 @@ impl FlowPanel {
                 menu = menu
                     .item(toggle("Mine only", filter.mine, |filter| filter.mine = !filter.mine))
                     .item(toggle("With agents", filter.agents, |filter| filter.agents = !filter.agents))
-                    .item(toggle("Hide merged", filter.hide_merged, |filter| {
-                        filter.hide_merged = !filter.hide_merged
-                    }));
+                    .item(toggle("Hide merged", filter.hide_merged, |filter| filter.hide_merged = !filter.hide_merged));
                 if !labels.is_empty() {
                     menu = menu.separator().label("Label");
                     for label in &labels {
@@ -1204,13 +1072,7 @@ impl FlowPanel {
                         move |style| style.bg(hover)
                     })
                     .child(Icon::new(IconName::Plus).size(px(13.)).text_color(t.panel_bg))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.panel_bg)
-                            .child("New"),
-                    ),
+                    .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.panel_bg).child("New")),
             )
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
                 let compose = |label: &'static str, icon: IconName, column: Column, kind: ComposerKind| {
@@ -1235,11 +1097,7 @@ impl FlowPanel {
 /// Review" and what that does), or why it can't.
 fn drop_zone(column: Column, plan: &Result<Plan, String>, t: &Tokens) -> Div {
     let (color, title, detail): (Hsla, SharedString, SharedString) = match plan {
-        Ok(plan) => (
-            t.accent,
-            format!("Drop to move to {}", column.label()).into(),
-            plan.detail.clone().into(),
-        ),
+        Ok(plan) => (t.accent, format!("Drop to move to {}", column.label()).into(), plan.detail.clone().into()),
         Err(reason) => (t.text_muted, "Can't move here".into(), reason.clone().into()),
     };
     v_flex()
@@ -1255,20 +1113,8 @@ fn drop_zone(column: Column, plan: &Result<Plan, String>, t: &Tokens) -> Div {
         .border_2()
         .border_dashed()
         .border_color(color.opacity(0.533))
-        .child(
-            div()
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(color)
-                .child(title),
-        )
-        .child(
-            div()
-                .text_size(px(11.))
-                .text_color(color)
-                .text_center()
-                .child(detail),
-        )
+        .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(color).child(title))
+        .child(div().text_size(px(11.)).text_color(color).text_center().child(detail))
 }
 
 /// What an empty column says.
@@ -1287,12 +1133,7 @@ fn empty_hint(column: Column, board: &Board) -> &'static str {
 fn event_text(card: &Card, board: &Board) -> String {
     match (&card.pr, &card.branch) {
         (Some(pr), _) if pr.state == gh::PrState::Merged => format!("Merged #{} into {}", pr.number, pr.base),
-        (Some(pr), _) => format!(
-            "{} #{} · {}",
-            if pr.draft { "Draft PR" } else { "PR" },
-            pr.number,
-            pr.head
-        ),
+        (Some(pr), _) => format!("{} #{} · {}", if pr.draft { "Draft PR" } else { "PR" }, pr.number, pr.head),
         (None, Some(branch)) if branch.merged => format!("{} merged into {}", branch.name, board.local.default_branch),
         (None, Some(branch)) => format!("{} · {}", branch.name, branch.subject),
         (None, None) if card.dirty > 0 => format!("{} uncommitted files", card.dirty),
@@ -1314,12 +1155,7 @@ pub struct DragPreview {
 impl Render for DragPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
-        let extras = CardExtras {
-            age: self.age.clone(),
-            checks: &self.checks,
-            agents: Vec::new(),
-            busy: None,
-        };
+        let extras = CardExtras { age: self.age.clone(), checks: &self.checks, agents: Vec::new(), busy: None };
         let opaque = Hsla { a: 1., ..t.panel_bg };
         let tip = self.tip.borrow().clone();
         v_flex()
@@ -1352,18 +1188,12 @@ impl Render for DragPreview {
                         .child(
                             h_flex()
                                 .gap(px(6.))
-                                .child(
-                                    Icon::new(if ok { IconName::Zap } else { IconName::Ban })
-                                        .size(px(13.))
-                                        .text_color(if ok { t.accent } else { t.text_muted }),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(t.text)
-                                        .child(title),
-                                ),
+                                .child(Icon::new(if ok { IconName::Zap } else { IconName::Ban }).size(px(13.)).text_color(if ok {
+                                    t.accent
+                                } else {
+                                    t.text_muted
+                                }))
+                                .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title)),
                         )
                         .child(div().text_size(px(12.)).text_color(t.text_secondary).child(detail)),
                 )
@@ -1460,13 +1290,7 @@ impl Panel for FlowPanel {
                             .bg(t.accent_tint)
                             .hover(|style| style.bg(t.accent_tint.opacity(1.6)))
                             .child(Icon::new(icon).size(px(13.)).text_color(t.accent))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.accent)
-                                    .child(label),
-                            )
+                            .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.accent).child(label))
                             .tooltip(move |window, cx| {
                                 let text: SharedString = match &error {
                                     Some(error) => format!("{error}. Click to try again.").into(),
@@ -1501,12 +1325,10 @@ impl Panel for FlowPanel {
                 .on_click(move |_, _, cx| store.update(cx, |store, cx| store.refresh(cx))),
         );
         if let Some(path) = root.map(|root| root.join(todo::FILE_NAME)).filter(|path| path.is_file()) {
-            menu = menu.item(PopupMenuItem::new("Open TODO.md").icon(IconName::FileText).on_click(
-                move |_, window, cx| {
-                    let path: PathBuf = path.clone();
-                    let _ = workspace.update(cx, |workspace, cx| workspace.open_file(path, window, cx));
-                },
-            ));
+            menu = menu.item(PopupMenuItem::new("Open TODO.md").icon(IconName::FileText).on_click(move |_, window, cx| {
+                let path: PathBuf = path.clone();
+                let _ = workspace.update(cx, |workspace, cx| workspace.open_file(path, window, cx));
+            }));
         }
         menu
     }
@@ -1539,13 +1361,7 @@ impl Render for FlowPanel {
         let board = store.board().cloned();
         let loading = store.is_loading();
         let has_root = self.deps.project.read(cx).git_root().is_some();
-        let root = v_flex()
-            .id("flow")
-            .track_focus(&self.focus_handle)
-            .size_full()
-            .gap(px(12.))
-            .px(px(12.))
-            .py(px(10.));
+        let root = v_flex().id("flow").track_focus(&self.focus_handle).size_full().gap(px(12.)).px(px(12.)).py(px(10.));
         let Some(board) = board else {
             let message = if !has_root {
                 "Flow works on a git repository: this folder isn't one."

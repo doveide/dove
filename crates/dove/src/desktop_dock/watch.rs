@@ -3,7 +3,11 @@
 //! what the dock's toasts and the system notifications
 //! ([`super::notices`]) announce.
 
-use std::{collections::HashMap, sync::Arc, time::{Duration, Instant}};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use dove_agents::{Item, MessageKind, PlanStatus, Status, TaskState};
 use gpui_kit::*;
@@ -82,7 +86,9 @@ impl Watch {
                     })
                     // A command whole (the card says how many lines more,
                     // and allows it only when it shows all); else a line.
-                    .map(|detail| crate::tasks::request_parts(&approval.title, Some(&detail)).command.unwrap_or_else(|| first_line(&detail)).into()),
+                    .map(|detail| {
+                        crate::tasks::request_parts(&approval.title, Some(&detail)).command.unwrap_or_else(|| first_line(&detail)).into()
+                    }),
                 options: approval.options.clone(),
             });
             let work = session.work();
@@ -96,11 +102,7 @@ impl Watch {
             snaps.push(AgentSnap {
                 key: AgentKey { session: id, worker: None },
                 name: name.clone(),
-                label: if session.has_title() {
-                    format!("{name} · {}", session.title()).into()
-                } else {
-                    name.clone()
-                },
+                label: if session.has_title() { format!("{name} · {}", session.title()).into() } else { name.clone() },
                 activity,
                 detail,
                 state,
@@ -122,15 +124,9 @@ impl Watch {
                 };
                 let progress = match state {
                     AgentState::Done => Some(1.),
-                    _ => session
-                        .worker_session(&agent.name)
-                        .and_then(|worker| plan_of(worker.read(cx).items())),
+                    _ => session.worker_session(&agent.name).and_then(|worker| plan_of(worker.read(cx).items())),
                 };
-                let edits_by = session
-                    .worker_edits()
-                    .iter()
-                    .filter(|edit| *edit.agent == *agent.name)
-                    .collect::<Vec<_>>();
+                let edits_by = session.worker_edits().iter().filter(|edit| *edit.agent == *agent.name).collect::<Vec<_>>();
                 let edits = EditStamp {
                     count: edits_by.len(),
                     added: 0,
@@ -158,10 +154,7 @@ impl Watch {
                     .filter(|line| !line.is_empty());
                 let line: SharedString = result.unwrap_or_else(|| plain_line(&row.line)).into();
                 snaps.push(AgentSnap {
-                    key: AgentKey {
-                        session: id,
-                        worker: Some(worker_name),
-                    },
+                    key: AgentKey { session: id, worker: Some(worker_name) },
                     name: name.clone(),
                     label: format!("{name} · {}", agent.name).into(),
                     activity: line.clone(),
@@ -169,9 +162,9 @@ impl Watch {
                     state,
                     progress,
                     cost: agent.usage.cost_usd,
-                    elapsed: session.subagent_span(&agent.id).map(|(start, end)| {
-                        end.unwrap_or_else(Instant::now).saturating_duration_since(start)
-                    }),
+                    elapsed: session
+                        .subagent_span(&agent.id)
+                        .map(|(start, end)| end.unwrap_or_else(Instant::now).saturating_duration_since(start)),
                     approval: None,
                     edits,
                 });
@@ -198,11 +191,7 @@ impl Watch {
 
 /// The session's state, amber whenever a question waits.
 fn session_state(session: &AgentSession) -> AgentState {
-    if session.needs_you() {
-        AgentState::NeedsYou
-    } else {
-        status_state(session.status())
-    }
+    if session.needs_you() { AgentState::NeedsYou } else { status_state(session.status()) }
 }
 
 fn status_state(status: &Status) -> AgentState {
@@ -250,11 +239,7 @@ fn first_line(text: &str) -> String {
 
 /// `path` relative to `cwd`, with `/` separators.
 fn relative_path(path: &std::path::Path, cwd: &std::path::Path) -> SharedString {
-    path.strip_prefix(cwd)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
-        .into()
+    path.strip_prefix(cwd).unwrap_or(path).to_string_lossy().replace('\\', "/").into()
 }
 
 #[cfg(test)]

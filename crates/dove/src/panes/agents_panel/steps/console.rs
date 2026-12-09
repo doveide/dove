@@ -108,9 +108,15 @@ impl Kind for Console {
                 let lines = matter(&call.output);
                 let cut = printed(&call.output) > lines.len();
                 if !lines.is_empty() {
-                    under = under.child(output_block(t).bg(crate::theme::with_alpha(t.red, 0x12)).children(lines.into_iter().map(|(line, bad)| {
-                        div().whitespace_nowrap().overflow_hidden().text_color(if bad { t.error_text } else { t.text_secondary }).child(SharedString::from(line))
-                    })));
+                    under = under.child(output_block(t).bg(crate::theme::with_alpha(t.red, 0x12)).children(lines.into_iter().map(
+                        |(line, bad)| {
+                            div()
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_color(if bad { t.error_text } else { t.text_secondary })
+                                .child(SharedString::from(line))
+                        },
+                    )));
                 }
                 under = under.child(self.finished(call, body, cut, cx));
             }
@@ -129,7 +135,9 @@ impl Kind for Console {
                             .text_size(px(11.))
                             .line_height(px(15.))
                             .text_color(t.text_muted)
-                            .children(lines.into_iter().map(|line| div().whitespace_nowrap().overflow_hidden().child(SharedString::from(line)))),
+                            .children(
+                                lines.into_iter().map(|line| div().whitespace_nowrap().overflow_hidden().child(SharedString::from(line))),
+                            ),
                     );
                 }
                 under = under.child(self.finished(call, body, cut, cx));
@@ -473,7 +481,8 @@ mod tests {
 
     #[test]
     fn a_compile_error_is_what_matters() {
-        let lines = matter("   Compiling a v0.1.0\nerror[E0425]: cannot find value `x` in this scope\n --> src/main.rs:2:5\n  |\n\nExit code 101.");
+        let lines =
+            matter("   Compiling a v0.1.0\nerror[E0425]: cannot find value `x` in this scope\n --> src/main.rs:2:5\n  |\n\nExit code 101.");
         assert_eq!(lines[0], ("error[E0425]: cannot find value `x` in this scope".to_string(), true));
         assert_eq!(lines[1], (" --> src/main.rs:2:5".to_string(), false));
     }
@@ -488,7 +497,19 @@ mod tests {
     #[test]
     fn a_finished_command_types_in_whole_where_it_ran_and_counts_what_it_printed() {
         let input = serde_json::json!({ "command": "cargo build \\\n  --release\n", "cwd": " crates/dove " });
-        let mut call = ToolCall { id: "c".into(), kind: ToolKind::Execute, title: "$ cargo build \\".into(), status: dove_agents::ToolStatus::Done, output: String::new(), locations: Vec::new(), diff: None, duration: None, card: None, input: Some(input), exit: None };
+        let mut call = ToolCall {
+            id: "c".into(),
+            kind: ToolKind::Execute,
+            title: "$ cargo build \\".into(),
+            status: dove_agents::ToolStatus::Done,
+            output: String::new(),
+            locations: Vec::new(),
+            diff: None,
+            duration: None,
+            card: None,
+            input: Some(input),
+            exit: None,
+        };
         assert_eq!(command_line(&call), "cargo build \\\n  --release");
         assert_eq!(ran_in(&call), Some(PathBuf::from("crates/dove")));
         // A session saved without arguments: its title, the session's folder.

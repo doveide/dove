@@ -138,11 +138,18 @@ pub enum FeedEvent {
 /// Where a service is, for a view of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FeedStatus {
-    Running { up: Duration },
+    Running {
+        up: Duration,
+    },
     /// It ended on its own, with its exit code when it had one.
-    Exited { code: Option<i32>, after: Duration },
+    Exited {
+        code: Option<i32>,
+        after: Duration,
+    },
     /// `stop` (or a restart, or the user) ended it.
-    Stopped { after: Duration },
+    Stopped {
+        after: Duration,
+    },
 }
 
 impl ServiceFeed {
@@ -332,11 +339,7 @@ impl State {
     /// Lines numbered `from..` that are still kept.
     fn lines_from(&self, from: u64) -> impl Iterator<Item = (u64, &str)> {
         let skip = from.saturating_sub(self.first) as usize;
-        self.lines
-            .iter()
-            .enumerate()
-            .skip(skip)
-            .map(|(ix, line)| (self.first + ix as u64, line.as_str()))
+        self.lines.iter().enumerate().skip(skip).map(|(ix, line)| (self.first + ix as u64, line.as_str()))
     }
 
     /// The line the stream that printed last left unfinished, from byte
@@ -533,11 +536,7 @@ impl Service {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut state = self.lock();
         while state.exit.is_none() && Instant::now() < deadline {
-            state = self
-                .changed
-                .wait_timeout(state, POLL)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            state = self.changed.wait_timeout(state, POLL).unwrap_or_else(PoisonError::into_inner).0;
         }
     }
 
@@ -615,7 +614,10 @@ impl Service {
         move || {
             let (census, now, printed) = (self.tree.census(), Instant::now(), self.lock().printed);
             let worked = last.as_ref().is_some_and(|(before, at, had)| {
-                let busy = census.as_ref().zip(before.as_ref()).is_some_and(|(census, before)| census.worked_since(before, now.duration_since(*at)));
+                let busy = census
+                    .as_ref()
+                    .zip(before.as_ref())
+                    .is_some_and(|(census, before)| census.worked_since(before, now.duration_since(*at)));
                 printed != *had || busy
             });
             last = Some((census, now, printed));
@@ -733,9 +735,7 @@ impl Services {
     /// One line naming the services still running, for an agent whose work
     /// looks done; `None` when none runs.
     pub fn running_note(&self) -> Option<String> {
-        self.running().map(|running| {
-            format!("Services still running: {running}. Stop each one you no longer need with `service stop`.")
-        })
+        self.running().map(|running| format!("Services still running: {running}. Stop each one you no longer need with `service stop`."))
     }
 
     /// The session ended: so do its services, and everything they started.
@@ -775,18 +775,12 @@ impl Drop for Services {
 fn spawn(name: &str, spec: Spec, artifacts_dir: &Path, limits: Limits) -> Result<Arc<Service>, String> {
     let (reader, stdin) = Stdin::pipe().map_err(|error| format!("Failed to start the command: {error}"))?;
     let mut process = session_command(shell(), &spec.command, spec.scratch.as_deref());
-    process
-        .current_dir(&spec.cwd)
-        .stdin(reader)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    process.current_dir(&spec.cwd).stdin(reader).stdout(Stdio::piped()).stderr(Stdio::piped());
     for (key, value) in &spec.env {
         process.env(key, value);
     }
     ProcessTree::prepare(&mut process);
-    let mut child = process
-        .spawn()
-        .map_err(|error| format!("Failed to start {}: {error}", shell().program.display()))?;
+    let mut child = process.spawn().map_err(|error| format!("Failed to start {}: {error}", shell().program.display()))?;
     // The command's own handle on the reading end of stdin goes with it:
     // the service's processes hold the only ones.
     drop(process);
@@ -843,13 +837,8 @@ impl Service {
     ) -> Arc<Self> {
         let kept = stdin.is_none();
         let _ = std::fs::create_dir_all(artifacts_dir);
-        let slug: String = name
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-            .collect();
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_millis());
+        let slug: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis());
         let log_path = artifacts_dir.join(format!("service-{slug}-{stamp}.log"));
         let log = File::create(&log_path).ok();
         let service = Arc::new(Service {
@@ -948,7 +937,9 @@ impl Services {
         };
         let mut map = self.map();
         // Its program is the first word that sets no variable (`CI=1 npm test`).
-        let sets = |word: &str| word.split_once('=').is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+        let sets = |word: &str| {
+            word.split_once('=').is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        };
         let base = default_name(command.split_whitespace().find(|word| !sets(word)).unwrap_or(command));
         let name = (1usize..)
             .map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") })
@@ -997,7 +988,9 @@ enum Readiness {
     Settled,
     /// It ended before it was ready; `asked`: right after dove's request
     /// for its first page, on that port.
-    Exited { asked: Option<u16> },
+    Exited {
+        asked: Option<u16>,
+    },
     TimedOut,
     /// It stopped for a person before it was ready.
     Waiting(WaitReason),
@@ -1029,12 +1022,10 @@ fn wait_ready(service: &Service, timeout: Duration, stall: bool, cx: &ToolCx) ->
                 FirstPage::HungUp if service.ends_within(HUNG_UP) => Readiness::Exited { asked: Some(port) },
                 // What isn't a web server got a request it didn't expect,
                 // and may say so in its log: the result names the request.
-                FirstPage::HungUp => Readiness::Ready(format!(
-                    "{answered}; it closed the connection on dove's `GET /` without an answer ({SKIP_REQUEST})"
-                )),
-                FirstPage::NotHttp => {
-                    Readiness::Ready(format!("{answered}; its answer to dove's `GET /` was not HTTP ({SKIP_REQUEST})"))
+                FirstPage::HungUp => {
+                    Readiness::Ready(format!("{answered}; it closed the connection on dove's `GET /` without an answer ({SKIP_REQUEST})"))
                 }
+                FirstPage::NotHttp => Readiness::Ready(format!("{answered}; its answer to dove's `GET /` was not HTTP ({SKIP_REQUEST})")),
                 // Given up on: a port that is no web server, or one busy
                 // for long. The wait for it is said, with how to skip it.
                 FirstPage::Silent => Readiness::Ready(format!(
@@ -1137,11 +1128,8 @@ fn render_lines(service: &Service, from: Option<u64>, grep: Option<&Regex>, tail
     let mut state = service.lock();
     let total = state.total();
     let from = from.unwrap_or(state.first);
-    let pool: Vec<&str> = state
-        .lines_from(from)
-        .map(|(_, line)| line)
-        .filter(|line| grep.is_none_or(|regex| regex.is_match(line)))
-        .collect();
+    let pool: Vec<&str> =
+        state.lines_from(from).map(|(_, line)| line).filter(|line| grep.is_none_or(|regex| regex.is_match(line))).collect();
     let mut take = pool.len().min(tail.min(SHOW_LINES));
     let mut bytes = 0;
     for (count, line) in pool.iter().rev().take(take).enumerate() {
@@ -1266,7 +1254,7 @@ impl Tool for ServiceTool {
                     "`name` is required for op `{op}`: the service's, e.g. {{\"op\": \"{op}\", \"name\": \"{example}\"}}. {}",
                     if known.is_empty() { "None started yet.".to_owned() } else { format!("Services: {}.", known.join(", ")) }
                 ));
-            },
+            }
         };
         let name = name.as_str();
         match op {
@@ -1295,17 +1283,13 @@ impl ServiceTool {
 
     fn start(&self, name: &str, args: &Json, cx: &ToolCx) -> ToolOutput {
         if let Some(service) = self.services.get(name).filter(|service| service.running()) {
-            return util::err(format!(
-                "Service `{name}` is already running ({}); use op restart, or stop it first.",
-                service.spec.command
-            ));
+            return util::err(format!("Service `{name}` is already running ({}); use op restart, or stop it first.", service.spec.command));
         }
         let Some(command) = util::str_arg(args, "command").filter(|command| !command.trim().is_empty()) else {
             return util::err("`command` is required to start a service.");
         };
-        let cwd = util::str_arg(args, "cwd")
-            .filter(|cwd| !cwd.trim().is_empty())
-            .map_or_else(|| cx.cwd.to_path_buf(), |cwd| cx.resolve(cwd));
+        let cwd =
+            util::str_arg(args, "cwd").filter(|cwd| !cwd.trim().is_empty()).map_or_else(|| cx.cwd.to_path_buf(), |cwd| cx.resolve(cwd));
         if !cwd.is_dir() {
             return util::err(format!("Working directory does not exist: {}", util::display_path(cx.cwd, &cwd)));
         }
@@ -1387,10 +1371,9 @@ impl ServiceTool {
         let waited = service.started.elapsed();
         let (headline, is_error) = match &readiness {
             Readiness::Ready(how) => (format!("{verb} `{name}` (pid {}): ready, {how}.", service.pid), false),
-            Readiness::Settled => (
-                format!("{verb} `{name}` (pid {}); running after {} (no readiness check given).", service.pid, duration(SETTLE)),
-                false,
-            ),
+            Readiness::Settled => {
+                (format!("{verb} `{name}` (pid {}); running after {} (no readiness check given).", service.pid, duration(SETTLE)), false)
+            }
             Readiness::Exited { asked } => {
                 let code = service.lock().exit.flatten().map_or_else(|| "no code".to_owned(), |code| format!("code {code}"));
                 let after = asked.map_or_else(String::new, |port| {
@@ -1414,11 +1397,7 @@ impl ServiceTool {
             Readiness::Aborted => (format!("Stopped waiting for `{name}`; it is still running."), true),
         };
         let body = render_lines(&service, None, None, DEFAULT_TAIL);
-        let text = format!(
-            "{headline}\n{}\nlog: {}\n{body}",
-            service.status_line(),
-            util::slash(&service.log_path)
-        );
+        let text = format!("{headline}\n{}\nlog: {}\n{body}", service.status_line(), util::slash(&service.log_path));
         let state = match &readiness {
             Readiness::Ready(_) => ServiceState::Ready,
             Readiness::Settled => ServiceState::Running,
@@ -1623,7 +1602,13 @@ mod tests {
         assert_eq!(h.text(&h.run(&tool, json!({}))), h.text(&tool.list()));
         let missing = h.run(&tool, json!({ "op": "stop" }));
         let text = h.text(&missing);
-        assert!(missing.is_error && text.starts_with("`name` is required for op `stop`: the service's, e.g. {\"op\": \"stop\", \"name\": \"web\"}. None started yet."), "{text}");
+        assert!(
+            missing.is_error
+                && text.starts_with(
+                    "`name` is required for op `stop`: the service's, e.g. {\"op\": \"stop\", \"name\": \"web\"}. None started yet."
+                ),
+            "{text}"
+        );
     }
 
     /// A running service with no readiness check, quiet for a minute or
@@ -1656,7 +1641,11 @@ mod tests {
         let started = h.run(&tool, json!({ "op": "start", "name": "baseline", "command": "echo go; sleep 30" }));
         assert!(!started.is_error, "{}", h.text(&started));
         let note = "No output from `baseline` for ";
-        let polls = [json!({ "op": "list" }), json!({ "op": "logs", "name": "baseline" }), json!({ "op": "wait", "name": "baseline", "timeout": 1 })];
+        let polls = [
+            json!({ "op": "list" }),
+            json!({ "op": "logs", "name": "baseline" }),
+            json!({ "op": "wait", "name": "baseline", "timeout": 1 }),
+        ];
         for poll in &polls {
             let text = h.text(&h.run(&tool, poll.clone()));
             assert!(!text.contains(note), "{poll}: {text}");
@@ -1861,7 +1850,8 @@ mod tests {
     }
 
     fn http(status: &str, kind: &str, body: &str) -> Vec<u8> {
-        format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
+        format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+            .into_bytes()
     }
 
     /// Done-when case 3 of #113, on the server's side: the port answers,
@@ -1941,10 +1931,7 @@ mod tests {
         assert!(!out.is_error, "{text}");
         let headline = text.lines().next().unwrap();
         assert!(headline.contains(&format!("ready, port {port} answered after ")), "{text}");
-        assert!(
-            headline.ends_with("s; its answer to dove's `GET /` was not HTTP (`ready_http: false` skips that request)."),
-            "{text}"
-        );
+        assert!(headline.ends_with("s; its answer to dove's `GET /` was not HTTP (`ready_http: false` skips that request)."), "{text}");
         assert!(!text.contains("ERR"), "what it answered is not quoted: {text}");
         assert_eq!(card_of(&out).state, ServiceState::Ready);
     }
@@ -1959,7 +1946,8 @@ mod tests {
         let h = Harness::new();
         let tool = ServiceTool::new(Services::new(None));
         let (port, requests) = serves_while_up(h.path("up"), vec![http("500 Internal Server Error", "text/plain", "boom")]);
-        let start = json!({"op": "start", "name": "db", "command": "touch up; sleep 30", "ready_port": port, "ready_http": false, "timeout": 10});
+        let start =
+            json!({"op": "start", "name": "db", "command": "touch up; sleep 30", "ready_port": port, "ready_http": false, "timeout": 10});
         let out = h.run(&tool, start);
         let text = h.text(&out);
         let headline = text.lines().next().unwrap();
@@ -2021,7 +2009,8 @@ mod tests {
         let h = Harness::new();
         let tool = ServiceTool::new(Services::new(None));
         let up = h.path("up");
-        let pages = vec![http("500 Internal Server Error", "text/plain", "db is not defined"), http("200 OK", "text/html", "<h1>Shop</h1>")];
+        let pages =
+            vec![http("500 Internal Server Error", "text/plain", "db is not defined"), http("200 OK", "text/html", "<h1>Shop</h1>")];
         let (port, _requests) = serves_while_up(up.clone(), pages);
         let start = json!({"op": "start", "name": "web", "command": "touch up; sleep 30", "ready_port": port, "timeout": 10});
         let out = h.run(&tool, start);
@@ -2355,7 +2344,10 @@ mod tests {
         assert!(began.elapsed() < Duration::from_secs(60), "ended at the threshold, not on the timeout: {:?}\n{text}", began.elapsed());
         assert!(!waited.is_error, "a stall is news, not a failed call: {text}");
         assert!(text.starts_with("`nap` looks stalled: no output for "), "{text}");
-        assert!(text.contains("no work on this machine since (no CPU time, no new process). It may be waiting on something elsewhere"), "{text}");
+        assert!(
+            text.contains("no work on this machine since (no CPU time, no new process). It may be waiting on something elsewhere"),
+            "{text}"
+        );
         assert!(text.contains("or be stuck.\nIt is still running."), "{text}");
         assert!(text.contains("`wait` again: a silence is reported once"), "{text}");
         assert_eq!(card_of(&waited).state, ServiceState::Stalled);

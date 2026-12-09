@@ -273,10 +273,7 @@ mod tests {
         // Someone else's user message (mail from another agent) is no echo.
         assert_eq!(deliveries.echoed("@Worker finished"), (None, false));
         assert_eq!(echoed(&mut deliveries, "stop"), Some("user-2"));
-        assert_eq!(
-            states(&deliveries),
-            [("stop", Delivery::Delivered), ("use pnpm", Delivery::Steering), ("stop", Delivery::Steering)]
-        );
+        assert_eq!(states(&deliveries), [("stop", Delivery::Delivered), ("use pnpm", Delivery::Steering), ("stop", Delivery::Steering)]);
         // The same words again are the later message.
         assert_eq!(echoed(&mut deliveries, "stop"), Some("user-4"));
         assert!(deliveries.agent_went_on());

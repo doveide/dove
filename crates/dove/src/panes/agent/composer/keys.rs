@@ -57,9 +57,7 @@ pub(super) fn key_action(key: Key, state: KeyState) -> KeyAction {
     }
     match key {
         Key::Escape => KeyAction::Ignore,
-        _ if state.has_content => KeyAction::Submit {
-            steer: state.busy && (key == Key::CtrlEnter || state.sends_now),
-        },
+        _ if state.has_content => KeyAction::Submit { steer: state.busy && (key == Key::CtrlEnter || state.sends_now) },
         _ => KeyAction::Ignore,
     }
 }

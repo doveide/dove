@@ -185,8 +185,7 @@ impl DesktopDock {
     pub fn monitor_id(cx: &App) -> Option<String> {
         let monitors = platform::monitors();
         let last = Self::settings(cx).monitor;
-        last.filter(|id| monitors.iter().any(|monitor| monitor.id == *id))
-            .or_else(|| monitors.first().map(|monitor| monitor.id.clone()))
+        last.filter(|id| monitors.iter().any(|monitor| monitor.id == *id)).or_else(|| monitors.first().map(|monitor| monitor.id.clone()))
     }
 
     /// Re-check whether the dock should show.
@@ -232,10 +231,7 @@ impl DesktopDock {
 
     fn open(&mut self, cx: &mut Context<Self>) {
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                point(px(0.), px(0.)),
-                size(px(400.), px(120.)),
-            ))),
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(400.), px(120.))))),
             titlebar: None,
             focus: false,
             show: false,
@@ -332,9 +328,7 @@ impl DesktopDock {
 fn any_running(cx: &App) -> bool {
     AgentStore::read_global(cx).sessions().iter().any(|session| {
         let session = session.read(cx);
-        session.needs_you()
-            || is_running(session.status())
-            || session.subagents().iter().any(|agent| is_running(&agent.status))
+        session.needs_you() || is_running(session.status()) || session.subagents().iter().any(|agent| is_running(&agent.status))
     })
 }
 

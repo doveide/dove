@@ -49,24 +49,11 @@ pub(crate) struct EditCheck {
 /// LF text written; `changed`: 1-based inclusive line ranges in `new` that
 /// the call changed. None when disabled, no server is already running+ready
 /// for the file's language, nothing new, or the wait timed out/aborted.
-pub(crate) fn check_after_edit(
-    cx: &ToolCx,
-    path: &Path,
-    old: Option<&str>,
-    new: &str,
-    changed: &[(u32, u32)],
-) -> Option<EditCheck> {
+pub(crate) fn check_after_edit(cx: &ToolCx, path: &Path, old: Option<&str>, new: &str, changed: &[(u32, u32)]) -> Option<EditCheck> {
     check(backend(), cx, path, old, new, changed)
 }
 
-fn check(
-    backend: &dyn LspBackend,
-    cx: &ToolCx,
-    path: &Path,
-    old: Option<&str>,
-    new: &str,
-    changed: &[(u32, u32)],
-) -> Option<EditCheck> {
+fn check(backend: &dyn LspBackend, cx: &ToolCx, path: &Path, old: Option<&str>, new: &str, changed: &[(u32, u32)]) -> Option<EditCheck> {
     // No server covers the file: don't even ask.
     Language::of(path)?;
     if cx.abort.is_aborted() || !Settings::load(cx.agent_dir).0.edit_diagnostics {
@@ -153,7 +140,9 @@ fn placed_errors<'d>(old: &str, new: &str, before: &'d [lsp::Diagnostic]) -> Vec
             let span = match diff.map_line(Side::Old, line) {
                 LineMapping::Kept(at) => at..at + 1,
                 // Its line went: the error may sit on either neighbour.
-                LineMapping::Changed { replaced_by, .. } if replaced_by.is_empty() => replaced_by.start.saturating_sub(1)..replaced_by.start + 1,
+                LineMapping::Changed { replaced_by, .. } if replaced_by.is_empty() => {
+                    replaced_by.start.saturating_sub(1)..replaced_by.start + 1
+                }
                 LineMapping::Changed { replaced_by, .. } => replaced_by,
             };
             Some((span.start as u32..span.end as u32, message(diagnostic)))
@@ -324,9 +313,7 @@ mod tests {
         let check = run(&harness, &fake, &[(2, 2)]).unwrap();
         assert_eq!(check.note, "fake-ls reports new errors at the change:\nL2: expected `;`, found `let`");
         assert_eq!(fake.pushed.lock().unwrap().as_slice(), [NEW.to_owned()]);
-        let ToolCard::Lsp(LspCard::Diagnostics { server, path, errors, warnings, rows }) = check.card else {
-            panic!("a diagnostics card")
-        };
+        let ToolCard::Lsp(LspCard::Diagnostics { server, path, errors, warnings, rows }) = check.card else { panic!("a diagnostics card") };
         assert_eq!((server.as_str(), errors, warnings), ("fake-ls", 1, 0));
         assert_eq!(path, Some(harness.root.join("src/main.rs")));
         assert_eq!(rows.len(), 1);

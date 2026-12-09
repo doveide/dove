@@ -136,18 +136,14 @@ mod tests {
     impl Render for Probe {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let (press, scroll) = (self.0.clone(), self.0.clone());
-            div()
-                .id("probe")
-                .size_full()
-                .on_scroll(move |event, _, _| scroll.borrow_mut().scroll = Some(event.delta))
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(100.))
-                        .top(px(100.))
-                        .size(px(50.))
-                        .on_mouse_down(MouseButton::Left, move |event, _, _| press.borrow_mut().press = Some(event.position)),
-                )
+            div().id("probe").size_full().on_scroll(move |event, _, _| scroll.borrow_mut().scroll = Some(event.delta)).child(
+                div()
+                    .absolute()
+                    .left(px(100.))
+                    .top(px(100.))
+                    .size(px(50.))
+                    .on_mouse_down(MouseButton::Left, move |event, _, _| press.borrow_mut().press = Some(event.position)),
+            )
         }
     }
 
@@ -210,7 +206,15 @@ mod tests {
             None
         }
         fn replace_text_in_range(&mut self, _: Option<Range<usize>>, _: &str, _: &mut Window, _: &mut App) {}
-        fn replace_and_mark_text_in_range(&mut self, _: Option<Range<usize>>, _: &str, _: Option<Range<usize>>, _: &mut Window, _: &mut App) {}
+        fn replace_and_mark_text_in_range(
+            &mut self,
+            _: Option<Range<usize>>,
+            _: &str,
+            _: Option<Range<usize>>,
+            _: &mut Window,
+            _: &mut App,
+        ) {
+        }
         fn unmark_text(&mut self, _: &mut Window, _: &mut App) {}
         fn bounds_for_range(&mut self, range: Range<usize>, _: &mut Window, _: &mut App) -> Option<Bounds<Pixels>> {
             (range == (4..4)).then(|| Bounds::new(point(px(100.), px(40.)), size(px(2.), px(20.))))

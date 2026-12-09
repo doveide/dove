@@ -76,7 +76,9 @@ impl Kind for Testing {
             );
         }
         let open = quiet_link(body.at.id("tests-open"), "Open in Tests \u{2192}", t)
-            .on_click(cx.listener(|_, _: &ClickEvent, window, cx| with_workspace(window, cx, |workspace, window, cx| workspace.show_tests(false, window, cx))))
+            .on_click(cx.listener(|_, _: &ClickEvent, window, cx| {
+                with_workspace(window, cx, |workspace, window, cx| workspace.show_tests(false, window, cx))
+            }))
             .into_any_element();
         Some(card::shell(t).child(head).child(rows).child(foot(left, vec![open], t)).into_any_element())
     }
@@ -97,14 +99,26 @@ fn failure_row(failure: &TestFailure, body: &Body, n: usize, cx: &mut Context<Ta
         .gap(px(6.))
         .rounded(px(4.))
         .child(
-            h_flex()
-                .w_full()
-                .gap(px(7.))
-                .child(Icon::new(IconName::X).size(px(16.)).text_color(t.red))
-                .child(div().min_w_0().truncate().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text).child(SharedString::from(failure.name.clone()))),
+            h_flex().w_full().gap(px(7.)).child(Icon::new(IconName::X).size(px(16.)).text_color(t.red)).child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(t.mono_font.clone())
+                    .text_size(px(11.))
+                    .text_color(t.text)
+                    .child(SharedString::from(failure.name.clone())),
+            ),
         )
         .when(!detail.is_empty(), |this| {
-            this.child(div().pl(px(23.)).min_w_0().truncate().text_size(px(11.)).text_color(t.text_muted).child(SharedString::from(detail.clone())))
+            this.child(
+                div()
+                    .pl(px(23.))
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.))
+                    .text_color(t.text_muted)
+                    .child(SharedString::from(detail.clone())),
+            )
         });
     match failure.location.clone() {
         Some(place) => {
@@ -112,7 +126,9 @@ fn failure_row(failure: &TestFailure, body: &Body, n: usize, cx: &mut Context<Ta
             row.control(accesskit::Role::Button, format!("{} failed: open {}", failure.name, detail), t)
                 .cursor_pointer()
                 .hover(move |this| this.bg(hover))
-                .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| view.open_file_at(place.path.clone(), place.line, window, cx)))
+                .on_click(
+                    cx.listener(move |view, _: &ClickEvent, window, cx| view.open_file_at(place.path.clone(), place.line, window, cx)),
+                )
                 .into_any_element()
         }
         None => row.into_any_element(),
@@ -209,7 +225,11 @@ pub(super) fn foot(left: Vec<AnyElement>, right: Vec<AnyElement>, t: &Tokens) ->
 }
 
 /// Run `act` on the workspace once this event is done.
-pub(super) fn with_workspace(window: &mut Window, cx: &mut Context<TaskView>, act: impl FnOnce(&mut crate::workspace::Workspace, &mut Window, &mut Context<crate::workspace::Workspace>) + 'static) {
+pub(super) fn with_workspace(
+    window: &mut Window,
+    cx: &mut Context<TaskView>,
+    act: impl FnOnce(&mut crate::workspace::Workspace, &mut Window, &mut Context<crate::workspace::Workspace>) + 'static,
+) {
     let Some(workspace) = cx.try_global::<crate::panes::PaneDeps>().map(|deps| deps.workspace.clone()) else { return };
     window.defer(cx, move |window, cx| {
         let _ = workspace.update(cx, |workspace, cx| act(workspace, window, cx));

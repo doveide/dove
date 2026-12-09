@@ -55,8 +55,7 @@ struct Expansion {
 pub(super) fn workspace_root(cwd: &Path) -> PathBuf {
     cwd.ancestors()
         .find(|dir| {
-            std::fs::read_to_string(dir.join("Cargo.toml"))
-                .is_ok_and(|manifest| manifest.lines().any(|line| line.trim() == "[workspace]"))
+            std::fs::read_to_string(dir.join("Cargo.toml")).is_ok_and(|manifest| manifest.lines().any(|line| line.trim() == "[workspace]"))
         })
         .unwrap_or(cwd)
         .to_path_buf()
@@ -87,10 +86,7 @@ pub(super) fn message(parser: &mut Parser, line: &str, out: &mut Vec<BuildEvent>
             // Once the bar gave the total, it counts (artifacts leave out
             // build scripts' runs, so the two counts differ).
             if parser.cargo_total.is_none() {
-                out.push(BuildEvent::Progress {
-                    done: parser.artifacts,
-                    total: None,
-                });
+                out.push(BuildEvent::Progress { done: parser.artifacts, total: None });
             }
         }
         // build-script-executed, build-finished: nothing to show.
@@ -166,13 +162,7 @@ fn convert(parser: &mut Parser, diagnostic: RustcDiagnostic) -> Option<Diagnosti
         col = span.column_start;
         end = Some((span.line_end, span.column_end));
         if let Some(label) = span.label.as_deref().filter(|label| !label.is_empty()) {
-            related.push(Related {
-                path: Some(file.clone()),
-                line,
-                col,
-                severity: Severity::Note,
-                message: label.to_owned(),
-            });
+            related.push(Related { path: Some(file.clone()), line, col, severity: Severity::Note, message: label.to_owned() });
         }
         path = Some(file);
     }
@@ -200,26 +190,10 @@ fn convert(parser: &mut Parser, diagnostic: RustcDiagnostic) -> Option<Diagnosti
                 severity: child_severity,
                 message: child.message.clone(),
             }),
-            None => related.push(Related {
-                path: None,
-                line: 0,
-                col: 0,
-                severity: child_severity,
-                message: child.message.clone(),
-            }),
+            None => related.push(Related { path: None, line: 0, col: 0, severity: child_severity, message: child.message.clone() }),
         }
     }
-    Some(Diagnostic {
-        path,
-        line,
-        col,
-        end,
-        severity,
-        code,
-        message: diagnostic.message,
-        source,
-        related,
-    })
+    Some(Diagnostic { path, line, col, end, severity, code, message: diagnostic.message, source, related })
 }
 
 #[cfg(test)]
@@ -257,12 +231,7 @@ running 1 test"#;
         assert_eq!(error.code.as_deref(), Some("E0425"));
         assert_eq!(error.source, "rustc");
         assert_eq!(error.message, "cannot find value `x` in this scope");
-        assert!(
-            error
-                .path
-                .as_deref()
-                .is_some_and(|path| path.ends_with(Path::new("crates/dove-build/src/lib.rs")))
-        );
+        assert!(error.path.as_deref().is_some_and(|path| path.ends_with(Path::new("crates/dove-build/src/lib.rs"))));
         assert_eq!((error.line, error.col, error.end), (3, 13, Some((3, 14))));
         // The primary label, then the help child.
         assert_eq!(error.related.len(), 2);

@@ -38,10 +38,8 @@ pub struct OutputPanel {
 impl OutputPanel {
     pub fn new(deps: PaneDeps, _: &mut Window, cx: &mut Context<Self>) -> Self {
         let builds = build::builds(cx);
-        let subscriptions = vec![
-            cx.observe(&builds, |this, _, cx| this.follow(cx)),
-            cx.observe(&deps.project, |this, _, cx| this.follow(cx)),
-        ];
+        let subscriptions =
+            vec![cx.observe(&builds, |this, _, cx| this.follow(cx)), cx.observe(&deps.project, |this, _, cx| this.follow(cx))];
         Self { deps, source: Source::Build, focus_handle: cx.focus_handle(), scroll: ScrollHandle::new(), _subscriptions: subscriptions }
     }
 
@@ -191,12 +189,11 @@ impl Render for OutputPanel {
                             Source::Notices => "Nothing from dove yet.",
                         })
                     })
-                    .children(lines.into_iter().map(|(line, failed)| {
-                        div()
-                            .whitespace_nowrap()
-                            .text_color(if failed { t.red } else { t.code_text })
-                            .child(line)
-                    })),
+                    .children(
+                        lines.into_iter().map(|(line, failed)| {
+                            div().whitespace_nowrap().text_color(if failed { t.red } else { t.code_text }).child(line)
+                        }),
+                    ),
             )
     }
 }

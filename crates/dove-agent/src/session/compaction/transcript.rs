@@ -126,12 +126,7 @@ pub(super) fn clamp(transcript: String, model: &Model, max_tokens: u32) -> Strin
     let tail = keep - head;
     let head_end = transcript.char_indices().nth(head).map_or(transcript.len(), |(at, _)| at);
     let tail_start = transcript.char_indices().nth(chars - tail).map_or(transcript.len(), |(at, _)| at);
-    format!(
-        "{}\n\n{}\n\n{}",
-        transcript[..head_end].trim_end(),
-        left_out(chars - keep),
-        transcript[tail_start..].trim_start()
-    )
+    format!("{}\n\n{}\n\n{}", transcript[..head_end].trim_end(), left_out(chars - keep), transcript[tail_start..].trim_start())
 }
 
 /// `text` with every opening or closing boundary tag (any case, spaces

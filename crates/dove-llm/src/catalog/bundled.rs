@@ -242,8 +242,7 @@ fn efforts(values: &[String]) -> Vec<Effort> {
 }
 
 /// Budget-mode efforts for Anthropic (`minimal..=xhigh`).
-const ANTHROPIC_BUDGET_EFFORTS: [Effort; 5] =
-    [Effort::Minimal, Effort::Low, Effort::Medium, Effort::High, Effort::XHigh];
+const ANTHROPIC_BUDGET_EFFORTS: [Effort; 5] = [Effort::Minimal, Effort::Low, Effort::Medium, Effort::High, Effort::XHigh];
 /// Gemini 2.x budget efforts and their default token budgets.
 const GOOGLE_BUDGET_EFFORTS: [Effort; 4] = [Effort::Minimal, Effort::Low, Effort::Medium, Effort::High];
 const DEFAULT_EFFORTS: [Effort; 3] = [Effort::Low, Effort::Medium, Effort::High];
@@ -318,9 +317,8 @@ mod tests {
         }
         assert!(BUNDLED.len() < 300 * 1024, "bundled.json is {} bytes", BUNDLED.len());
         let models = snapshot_models(&snapshot);
-        let find = |provider: &str, id: &str| {
-            models.iter().find(|model| model.provider.as_ref() == provider && model.id.as_ref() == id).cloned()
-        };
+        let find =
+            |provider: &str, id: &str| models.iter().find(|model| model.provider.as_ref() == provider && model.id.as_ref() == id).cloned();
         let opus = find("anthropic", "claude-opus-5-5").expect("Opus 5.5 is bundled");
         assert_eq!(opus.api, Api::AnthropicMessages);
         assert_eq!(opus.base_url.as_ref(), "https://api.anthropic.com");

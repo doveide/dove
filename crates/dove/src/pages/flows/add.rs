@@ -96,13 +96,19 @@ pub(crate) fn link(text: &str) -> Option<Link> {
     let host = parts.next()?;
     let path: Vec<&str> = parts.collect();
     match (host, path.as_slice()) {
-        ("github.com" | "www.github.com", [owner, repo]) => Some(Link::GitHubRepo { owner: (*owner).into(), repo: repo.trim_end_matches(".git").into() }),
-        ("github.com" | "www.github.com", [owner, repo, "blob" | "raw", reference, file @ ..]) if !file.is_empty() => Some(Link::GitHubFile {
-            owner: (*owner).into(),
-            repo: (*repo).into(),
-            raw: format!("https://raw.githubusercontent.com/{owner}/{repo}/{reference}/{}", file.join("/")),
-        }),
-        ("raw.githubusercontent.com", [owner, repo, ..]) => Some(Link::GitHubFile { owner: (*owner).into(), repo: (*repo).into(), raw: text.into() }),
+        ("github.com" | "www.github.com", [owner, repo]) => {
+            Some(Link::GitHubRepo { owner: (*owner).into(), repo: repo.trim_end_matches(".git").into() })
+        }
+        ("github.com" | "www.github.com", [owner, repo, "blob" | "raw", reference, file @ ..]) if !file.is_empty() => {
+            Some(Link::GitHubFile {
+                owner: (*owner).into(),
+                repo: (*repo).into(),
+                raw: format!("https://raw.githubusercontent.com/{owner}/{repo}/{reference}/{}", file.join("/")),
+            })
+        }
+        ("raw.githubusercontent.com", [owner, repo, ..]) => {
+            Some(Link::GitHubFile { owner: (*owner).into(), repo: (*repo).into(), raw: text.into() })
+        }
         _ => Some(Link::Other(text.into())),
     }
 }
@@ -125,7 +131,9 @@ fn read_link(link: &Link) -> Result<Fetched, String> {
     };
     match link {
         Link::Other(url) => Ok(Fetched { flow: parse(&fetch_text(url)?)?, owner: None, stars: None }),
-        Link::GitHubFile { owner, repo, raw } => Ok(Fetched { flow: parse(&fetch_text(raw)?)?, owner: Some(owner.clone()), stars: stars(owner, repo) }),
+        Link::GitHubFile { owner, repo, raw } => {
+            Ok(Fetched { flow: parse(&fetch_text(raw)?)?, owner: Some(owner.clone()), stars: stars(owner, repo) })
+        }
         Link::GitHubRepo { owner, repo } => {
             // Its flows: `.dove/flows`, `flows`, then the root.
             for dir in [".dove/flows", "flows", ""] {
@@ -143,7 +151,7 @@ fn read_link(link: &Link) -> Result<Fetched, String> {
                 }
             }
             Err(format!("{owner}/{repo} has no Dove flow in .dove/flows, flows or its top folder."))
-        },
+        }
     }
 }
 
@@ -196,7 +204,9 @@ pub(crate) fn match_models(flow: &Flow, models: &Models) -> Vec<ModelRow> {
             let exact = models.connected.iter().find(|choice| *choice.id == selector);
             let via = || models.connected.iter().find(|choice| choice.id.rsplit('/').next() == Some(id));
             match exact.or_else(via) {
-                Some(choice) => ModelRow { node: node.id.clone(), role, wanted: id.to_owned(), matched: Some(choice.id.clone()), status: Status::Ready },
+                Some(choice) => {
+                    ModelRow { node: node.id.clone(), role, wanted: id.to_owned(), matched: Some(choice.id.clone()), status: Status::Ready }
+                }
                 None => {
                     let provider_name = models.provider_name(provider);
                     let matched = closest(id, models);
@@ -207,7 +217,7 @@ pub(crate) fn match_models(flow: &Flow, models: &Models) -> Vec<ModelRow> {
                         matched,
                         status: Status::NoKey { provider: provider_name },
                     }
-                },
+                }
             }
         })
         .collect()
@@ -217,8 +227,11 @@ pub(crate) fn match_models(flow: &Flow, models: &Models) -> Vec<ModelRow> {
 /// (`qwen3-coder` → a `qwen3…`), else the lead's.
 fn closest(id: &str, models: &Models) -> Option<Arc<str>> {
     let family = id.split(['-', '.', '_']).next().unwrap_or(id).to_lowercase();
-    let same = models.connected.iter().find(|choice| choice.id.rsplit('/').next().is_some_and(|other| other.to_lowercase().starts_with(&family)));
-    same.map(|choice| choice.id.clone()).or_else(|| models.resolve("@lead")).or_else(|| models.connected.first().map(|choice| choice.id.clone()))
+    let same =
+        models.connected.iter().find(|choice| choice.id.rsplit('/').next().is_some_and(|other| other.to_lowercase().starts_with(&family)));
+    same.map(|choice| choice.id.clone())
+        .or_else(|| models.resolve("@lead"))
+        .or_else(|| models.connected.first().map(|choice| choice.id.clone()))
 }
 
 /// The tool servers the flow's nodes use, with the nodes that use each.
@@ -264,8 +277,11 @@ pub(crate) fn commands(flow: &Flow) -> Vec<String> {
 /// that need a server that isn't installed turned off, where it came from.
 pub(crate) fn prepared(flow: &Flow, models: &BTreeMap<NodeId, Arc<str>>, missing: &BTreeSet<String>, origin: &str) -> Flow {
     let mut flow = flow.clone();
-    let off: BTreeSet<NodeId> = servers(&flow).into_iter().filter(|(server, _)| missing.contains(server)).flat_map(|(_, nodes)| nodes).collect();
-    for node in std::iter::once(&mut flow.graph).chain(flow.swarms.values_mut().map(|swarm| &mut swarm.graph)).flat_map(|graph| &mut graph.nodes) {
+    let off: BTreeSet<NodeId> =
+        servers(&flow).into_iter().filter(|(server, _)| missing.contains(server)).flat_map(|(_, nodes)| nodes).collect();
+    for node in
+        std::iter::once(&mut flow.graph).chain(flow.swarms.values_mut().map(|swarm| &mut swarm.graph)).flat_map(|graph| &mut graph.nodes)
+    {
         if let (Some(model), NodeKind::Agent(agent) | NodeKind::TeamLead(agent)) = (models.get(&node.id), &mut node.kind) {
             agent.model = model.to_string();
         }
@@ -310,7 +326,11 @@ enum State {
     Reading,
     Failed(String),
     /// Read; on the paste tab, waiting for Continue.
-    Found { fetched: Fetched, origin: String, shown: bool },
+    Found {
+        fetched: Fetched,
+        origin: String,
+        shown: bool,
+    },
 }
 
 pub struct AddFlow {
@@ -353,8 +373,8 @@ impl AddFlow {
                         return;
                     }
                     this.read(&text, cx);
-                },
-                _ => {},
+                }
+                _ => {}
             }),
             // Only a change of the text: the box also notifies for its caret.
             cx.subscribe(&paste, |this, paste, event: &InputEvent, cx| {
@@ -437,7 +457,8 @@ impl AddFlow {
     }
 
     fn choose_file(&mut self, cx: &mut Context<Self>) {
-        let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Add flow".into()) });
+        let picked =
+            cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Add flow".into()) });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = picked.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
@@ -446,7 +467,11 @@ impl AddFlow {
                 this.picks.clear();
                 this.skipped.clear();
                 this.state = match text.and_then(|text| parse(&text)) {
-                    Ok(flow) => State::Found { fetched: Fetched { flow, owner: None, stars: None }, origin: path.display().to_string(), shown: true },
+                    Ok(flow) => State::Found {
+                        fetched: Fetched { flow, owner: None, stars: None },
+                        origin: path.display().to_string(),
+                        shown: true,
+                    },
                     Err(error) => State::Failed(error),
                 };
                 cx.notify();
@@ -462,7 +487,8 @@ impl AddFlow {
     fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let State::Found { fetched, origin, .. } = &self.state else { return };
         let rows = match_models(&fetched.flow, &self.models);
-        let mut models: BTreeMap<NodeId, Arc<str>> = rows.into_iter().filter(|row| row.status != Status::Ready).filter_map(|row| Some((row.node, row.matched?))).collect();
+        let mut models: BTreeMap<NodeId, Arc<str>> =
+            rows.into_iter().filter(|row| row.status != Status::Ready).filter_map(|row| Some((row.node, row.matched?))).collect();
         models.extend(self.picks.clone());
         let installed = Self::installed(cx);
         let missing: BTreeSet<String> = servers(&fetched.flow).into_keys().filter(|server| !installed.contains(server)).collect();
@@ -480,11 +506,11 @@ impl AddFlow {
                 crate::flow_triggers::FlowLibrary::refresh_global(cx);
                 dialog::close(cx);
                 notify(window, cx, NoticeLevel::Info, format!("Added {name}. It asks before its first run."));
-            },
+            }
             Err(error) => {
                 self.state = State::Failed(format!("It couldn't be added: {error}"));
                 cx.notify();
-            },
+            }
         }
     }
 
@@ -525,7 +551,10 @@ impl AddFlow {
             }
         };
         let items = vec![
-            MenuItem::new("This project, in .dove/flows").check_icon(self.dest == Dest::Project).disabled(self.root.is_none()).on_select(pick(Dest::Project)),
+            MenuItem::new("This project, in .dove/flows")
+                .check_icon(self.dest == Dest::Project)
+                .disabled(self.root.is_none())
+                .on_select(pick(Dest::Project)),
             MenuItem::new("Just me, on this computer").check_icon(self.dest == Dest::Me).on_select(pick(Dest::Me)),
         ];
         self.open_menu(items, position, window, cx);
@@ -594,7 +623,13 @@ impl AddFlow {
                             .flex()
                             .items_center()
                             .pb(px(4.))
-                            .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text_secondary).child("Its models, matched to yours"))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.text_secondary)
+                                    .child("Its models, matched to yours"),
+                            )
                             .child(div().flex_1())
                             .child(div().text_size(px(11.5)).text_color(t.text_muted).child("change any")),
                     )
@@ -632,21 +667,31 @@ impl AddFlow {
                                     .flex_1()
                                     .gap(px(2.))
                                     .child(div().text_size(px(12.5)).text_color(t.text).child(format!("{name} MCP server")))
-                                    .child(div().text_size(px(11.5)).text_color(t.text_muted).child(format!("Not installed. Without it, {} {} turned off.", names.join(" and "), if names.len() == 1 { "is" } else { "are" }))),
+                                    .child(div().text_size(px(11.5)).text_color(t.text_muted).child(format!(
+                                        "Not installed. Without it, {} {} turned off.",
+                                        names.join(" and "),
+                                        if names.len() == 1 { "is" } else { "are" }
+                                    ))),
                             )
-                            .child(button(SharedString::from(format!("skip-{server}")), "Skip", Look::Outline, &t).on_click(cx.listener(move |this, _, _, cx| {
-                                this.skipped.insert(skip.clone());
-                                cx.notify();
-                            })))
-                            .child(button(SharedString::from(format!("install-{server}")), "Install", Look::Light, &t).on_click(|_, window, cx| {
-                                // Settings › Tools and MCP servers: Add a server. The
-                                // card goes once it is there.
-                                if let Some(workspace) = super::workspace(cx) {
-                                    window.defer(cx, move |window, cx| {
-                                        workspace.update(cx, |workspace, cx| workspace.open_settings_at(crate::settings::registry::Page::Tools, None, window, cx));
-                                    });
-                                }
-                            }))
+                            .child(button(SharedString::from(format!("skip-{server}")), "Skip", Look::Outline, &t).on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.skipped.insert(skip.clone());
+                                    cx.notify();
+                                },
+                            )))
+                            .child(button(SharedString::from(format!("install-{server}")), "Install", Look::Light, &t).on_click(
+                                |_, window, cx| {
+                                    // Settings › Tools and MCP servers: Add a server. The
+                                    // card goes once it is there.
+                                    if let Some(workspace) = super::workspace(cx) {
+                                        window.defer(cx, move |window, cx| {
+                                            workspace.update(cx, |workspace, cx| {
+                                                workspace.open_settings_at(crate::settings::registry::Page::Tools, None, window, cx)
+                                            });
+                                        });
+                                    }
+                                },
+                            ))
                     }))
                     .into_any_element(),
             );
@@ -671,7 +716,13 @@ impl AddFlow {
                             .flex_1()
                             .gap(px(2.))
                             .child(div().text_size(px(12.5)).text_color(t.text).child(format!("It runs commands: {}", commands.join(", "))))
-                            .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child("They still ask you first, the way your permission rules say. Nothing runs until you start it.")),
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .line_height(px(16.))
+                                    .text_color(t.text_muted)
+                                    .child("They still ask you first, the way your permission rules say. Nothing runs until you start it."),
+                            ),
                     )
                     .into_any_element(),
             );
@@ -745,21 +796,24 @@ impl AddFlow {
             .border_b_1()
             .border_color(t.veil(0x0f))
             .child(div().w(px(92.)).flex_none().truncate().text_size(px(12.5)).text_color(t.text).child(row.role))
-            .child(div().w(px(170.)).flex_none().truncate().font_family("JetBrains Mono").text_size(px(11.5)).text_color(t.text_muted).child(row.wanted))
-            .child(Icon::new(IconName::ArrowRight).size(px(12.)).text_color(t.text_faint))
             .child(
                 div()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(shown)
-                    .when_some(match (&row.status, warn) {
-                        (Status::NoKey { provider }, true) => Some(provider.clone()),
-                        _ => None,
-                    }, |this, provider| this.child(div().flex_none().text_size(px(11.5)).text_color(t.yellow).child(format!("no {provider} key")))),
+                    .w(px(170.))
+                    .flex_none()
+                    .truncate()
+                    .font_family("JetBrains Mono")
+                    .text_size(px(11.5))
+                    .text_color(t.text_muted)
+                    .child(row.wanted),
             )
+            .child(Icon::new(IconName::ArrowRight).size(px(12.)).text_color(t.text_faint))
+            .child(div().flex().flex_1().min_w_0().items_center().gap(px(8.)).child(shown).when_some(
+                match (&row.status, warn) {
+                    (Status::NoKey { provider }, true) => Some(provider.clone()),
+                    _ => None,
+                },
+                |this, provider| this.child(div().flex_none().text_size(px(11.5)).text_color(t.yellow).child(format!("no {provider} key"))),
+            ))
             .child(if warn {
                 Icon::new(IconName::TriangleAlert).flex_none().size(px(14.)).text_color(t.yellow)
             } else {
@@ -823,13 +877,18 @@ impl Render for AddFlow {
                 .border_color(t.blue)
                 .child(div().flex_1().min_w_0().child(Input::new(&self.link).appearance(false).px_0().py_0().text_size(px(12.5))))
                 .when(valid, |this| this.child(Icon::new(IconName::CircleCheck).size(px(14.)).text_color(t.green)))
-                .when(matches!(self.state, State::Reading), |this| this.child(div().text_size(px(11.5)).text_color(t.text_muted).child("Reading…")))
+                .when(matches!(self.state, State::Reading), |this| {
+                    this.child(div().text_size(px(11.5)).text_color(t.text_muted).child("Reading…"))
+                })
                 .into_any_element(),
             Tab::File => div()
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .child(button("add-choose-file", "Choose a file…", Look::Outline, &t).on_click(cx.listener(|this, _, _, cx| this.choose_file(cx))))
+                .child(
+                    button("add-choose-file", "Choose a file…", Look::Outline, &t)
+                        .on_click(cx.listener(|this, _, _, cx| this.choose_file(cx))),
+                )
                 .child(div().text_size(px(11.5)).text_color(t.text_muted).child(match &self.state {
                     State::Found { origin, .. } => origin.clone(),
                     _ => "A flow's .json or .dove-flow file".into(),
@@ -850,27 +909,30 @@ impl Render for AddFlow {
                         .text_size(px(11.5))
                         .child(Textarea::new(&self.paste).appearance(false)),
                 )
-                .child(div().flex().items_center().gap(px(6.)).map(|this| match &self.state {
-                    State::Found { fetched, .. } => this
-                        .child(Icon::new(IconName::CircleCheck).size(px(13.)).text_color(t.green))
-                        .child(div().text_size(px(12.)).text_color(t.text).child(recognised(&fetched.flow)))
-                        .child(div().flex_1())
-                        .child(div().text_size(px(11.5)).text_color(t.text_muted).child("Next: match models")),
-                    State::Failed(error) => this
-                        .child(Icon::new(IconName::TriangleAlert).size(px(13.)).text_color(t.yellow))
-                        .child(div().text_size(px(12.)).text_color(t.text_secondary).child(format!("Not a Dove flow: {error}"))),
-                    _ => this,
+                .child(div().flex().items_center().gap(px(6.)).map(|this| {
+                    match &self.state {
+                        State::Found { fetched, .. } => this
+                            .child(Icon::new(IconName::CircleCheck).size(px(13.)).text_color(t.green))
+                            .child(div().text_size(px(12.)).text_color(t.text).child(recognised(&fetched.flow)))
+                            .child(div().flex_1())
+                            .child(div().text_size(px(11.5)).text_color(t.text_muted).child("Next: match models")),
+                        State::Failed(error) => this
+                            .child(Icon::new(IconName::TriangleAlert).size(px(13.)).text_color(t.yellow))
+                            .child(div().text_size(px(12.)).text_color(t.text_secondary).child(format!("Not a Dove flow: {error}"))),
+                        _ => this,
+                    }
                 }))
                 .into_any_element(),
         };
-        let mut body = div().flex().flex_col().gap(px(14.)).pt(px(18.)).px(px(20.)).pb(px(20.)).child(div().flex().child(tabs)).child(source);
+        let mut body =
+            div().flex().flex_col().gap(px(14.)).pt(px(18.)).px(px(20.)).pb(px(20.)).child(div().flex().child(tabs)).child(source);
         let mut shown = false;
         match &self.state {
             State::Found { fetched, shown: true, .. } => {
                 shown = true;
                 let parts = self.render_found(&fetched.clone(), cx);
                 body = body.children(parts);
-            },
+            }
             State::Failed(error) if self.tab != Tab::Paste => {
                 body = body.child(
                     div()
@@ -880,8 +942,8 @@ impl Render for AddFlow {
                         .child(Icon::new(IconName::TriangleAlert).size(px(13.)).text_color(t.yellow))
                         .child(div().text_size(px(12.)).text_color(t.text_secondary).child(error.clone())),
                 );
-            },
-            _ => {},
+            }
+            _ => {}
         }
         let dest = match self.dest {
             Dest::Project => "This project, in .dove/flows",
@@ -925,14 +987,20 @@ impl Render for AddFlow {
             .child(button("add-cancel", "Cancel", Look::Outline, &t).on_click(|_, _, cx| dialog::close(cx)))
             .map(|this| {
                 if self.tab == Tab::Paste && !shown {
-                    this.child(button("add-continue", "Continue", Look::Blue, &t).when(!valid, |this| this.opacity(0.5)).on_click(cx.listener(|this, _, _, cx| {
-                        if let State::Found { shown, .. } = &mut this.state {
-                            *shown = true;
-                            cx.notify();
-                        }
-                    })))
+                    this.child(button("add-continue", "Continue", Look::Blue, &t).when(!valid, |this| this.opacity(0.5)).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            if let State::Found { shown, .. } = &mut this.state {
+                                *shown = true;
+                                cx.notify();
+                            }
+                        }),
+                    ))
                 } else {
-                    this.child(button("add-add", "Add flow", Look::Blue, &t).when(!valid, |this| this.opacity(0.5)).on_click(cx.listener(|this, _, window, cx| this.add(window, cx))))
+                    this.child(
+                        button("add-add", "Add flow", Look::Blue, &t)
+                            .when(!valid, |this| this.opacity(0.5))
+                            .on_click(cx.listener(|this, _, window, cx| this.add(window, cx))),
+                    )
                 }
             });
         div()
@@ -963,7 +1031,10 @@ mod tests {
                 raw: "https://raw.githubusercontent.com/sam-re/dove-flows/main/ghidra-to-rust.json".into()
             })
         );
-        assert_eq!(link("https://github.com/sam-re/dove-flows/"), Some(Link::GitHubRepo { owner: "sam-re".into(), repo: "dove-flows".into() }));
+        assert_eq!(
+            link("https://github.com/sam-re/dove-flows/"),
+            Some(Link::GitHubRepo { owner: "sam-re".into(), repo: "dove-flows".into() })
+        );
         assert_eq!(link("https://example.com/f.json"), Some(Link::Other("https://example.com/f.json".into())));
         assert_eq!(link("sam-re/dove-flows"), None);
     }
@@ -1024,12 +1095,19 @@ mod tests {
             providers: vec![("groq".into(), "Groq".into())],
             ..Models::default()
         };
-        let rows: Vec<(String, String, Option<String>, Status)> =
-            match_models(&flow(), &models).into_iter().map(|row| (row.role, row.wanted, row.matched.map(|id| id.to_string()), row.status)).collect();
+        let rows: Vec<(String, String, Option<String>, Status)> = match_models(&flow(), &models)
+            .into_iter()
+            .map(|row| (row.role, row.wanted, row.matched.map(|id| id.to_string()), row.status))
+            .collect();
         assert_eq!(
             rows,
             [
-                ("Analyst".into(), "qwen3-coder · Groq".into(), Some("ollama/qwen3-coder-30b".into()), Status::NoKey { provider: "Groq".into() }),
+                (
+                    "Analyst".into(),
+                    "qwen3-coder · Groq".into(),
+                    Some("ollama/qwen3-coder-30b".into()),
+                    Status::NoKey { provider: "Groq".into() }
+                ),
                 ("Reverser".into(), "claude-opus-5-5".into(), Some("anthropic/claude-opus-5-5".into()), Status::Ready),
                 ("Coder".into(), "deepseek-v4".into(), Some("openrouter/deepseek-v4".into()), Status::Ready),
             ]
@@ -1061,7 +1139,11 @@ mod tests {
         let inside: Vec<dove_flow::model::Node> = flow.graph.nodes.iter().filter(|node| moved(node)).cloned().collect();
         flow.graph.nodes.retain(|node| !moved(node));
         assert_eq!(inside.len(), 2);
-        let team = dove_flow::model::Swarm { name: "Team".into(), graph: dove_flow::model::Graph { nodes: inside, ..Default::default() }, ..Default::default() };
+        let team = dove_flow::model::Swarm {
+            name: "Team".into(),
+            graph: dove_flow::model::Graph { nodes: inside, ..Default::default() },
+            ..Default::default()
+        };
         flow.swarms.insert(dove_flow::model::SwarmId::new("team"), team);
         assert_eq!(commands(&flow), ["cargo fuzz", "ghidra-headless"]);
         assert_eq!(servers(&flow).keys().collect::<Vec<_>>(), ["ida"]);

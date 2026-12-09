@@ -19,8 +19,8 @@ use windows_sys::Win32::{
     },
     System::{
         Console::{
-            ATTACH_PARENT_PROCESS, AttachConsole, CTRL_C_EVENT, FreeConsole, GenerateConsoleCtrlEvent, GetConsoleOutputCP,
-            GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetStdHandle,
+            ATTACH_PARENT_PROCESS, AttachConsole, CTRL_C_EVENT, FreeConsole, GenerateConsoleCtrlEvent, GetConsoleOutputCP, GetStdHandle,
+            STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetStdHandle,
         },
         Diagnostics::{
             Debug::{GetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX, SetErrorMode},
@@ -72,7 +72,8 @@ impl Tree {
     pub(super) fn adopt_pid(pid: u32) -> io::Result<Self> {
         // SAFETY: a handle this function opens and closes.
         unsafe {
-            let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            let process =
+                OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if process.is_null() {
                 return Err(io::Error::last_os_error());
             }
@@ -221,18 +222,12 @@ fn image_name(pid: u32) -> Option<String> {
 /// `conhost.exe`, which Windows starts for each console program and which
 /// goes away with it.
 fn is_console_host(pid: u32) -> bool {
-    image_name(pid)
-        .is_some_and(|path| path.rsplit(['\\', '/']).next().is_some_and(|name| name.eq_ignore_ascii_case("conhost.exe")))
+    image_name(pid).is_some_and(|path| path.rsplit(['\\', '/']).next().is_some_and(|name| name.eq_ignore_ascii_case("conhost.exe")))
 }
 
 /// A console program's output, without a console window.
 fn quiet_output(program: &str, args: &[&str]) -> io::Result<String> {
-    let output = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()?;
+    let output = Command::new(program).args(args).stdin(Stdio::null()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW).output()?;
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
@@ -382,13 +377,8 @@ pub(super) fn is_elevated() -> bool {
         }
         let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
         let mut size = 0u32;
-        let ok = GetTokenInformation(
-            token,
-            TokenElevation,
-            (&raw mut elevation).cast(),
-            mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut size,
-        );
+        let ok =
+            GetTokenInformation(token, TokenElevation, (&raw mut elevation).cast(), mem::size_of::<TOKEN_ELEVATION>() as u32, &mut size);
         CloseHandle(token);
         ok != 0 && elevation.TokenIsElevated != 0
     }

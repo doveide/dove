@@ -28,6 +28,4 @@ pub use role::{Role, role_icon};
 pub use segmented::Segmented;
 pub use spinner::{icon_or_spinner, spinner};
 pub use status_item::status_item;
-pub use surface::{
-    StepState, avatar, field, popover, section_label, skeleton, skeleton_veiled, steps, vertical_divider,
-};
+pub use surface::{StepState, avatar, field, popover, section_label, skeleton, skeleton_veiled, steps, vertical_divider};

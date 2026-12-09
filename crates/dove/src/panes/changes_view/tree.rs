@@ -120,7 +120,8 @@ impl ChangesView {
     fn tree_rows(&mut self, cx: &App) -> Rc<Vec<TreeRow>> {
         if self.tree.stale {
             let set = self.set.read(cx);
-            let files: Vec<TreeFile<'_>> = set.files().iter().map(|file| TreeFile { path: &file.display, from: file.old_display.as_deref() }).collect();
+            let files: Vec<TreeFile<'_>> =
+                set.files().iter().map(|file| TreeFile { path: &file.display, from: file.old_display.as_deref() }).collect();
             let filter = self.tree.filter.read(cx).value();
             self.tree.rows = Rc::new(tree_rows(&files, &self.tree.collapsed, &filter));
             self.tree.stale = false;
@@ -262,17 +263,38 @@ impl ChangesView {
                     .when(mark != Shown::Top, |this| this.hover(move |style| style.bg(hover)))
                     .when(mark != Shown::No, |this| {
                         let strength = if mark == Shown::Top { 1. } else { 0.55 };
-                        this.child(div().absolute().left(px(0.)).top(px((ROW_HEIGHT - 16.) / 2.)).w(px(2.)).h(px(16.)).rounded(px(1.)).bg(t.accent.opacity(strength)))
+                        this.child(
+                            div()
+                                .absolute()
+                                .left(px(0.))
+                                .top(px((ROW_HEIGHT - 16.) / 2.))
+                                .w(px(2.))
+                                .h(px(16.))
+                                .rounded(px(1.))
+                                .bg(t.accent.opacity(strength)),
+                        )
                     });
                 let line = match row {
                     TreeRow::Folder { path, label, collapsed, files, .. } => {
                         let path = path.clone();
                         line.id(("changes-tree-folder", index))
-                            .child(Icon::new(if *collapsed { IconName::ChevronRight } else { IconName::ChevronDown }).size(px(12.)).text_color(t.text_muted).flex_none())
-                            .child(Icon::new(if *collapsed { IconName::Folder } else { IconName::FolderOpen }).size(px(14.)).text_color(t.text_muted).flex_none())
+                            .child(
+                                Icon::new(if *collapsed { IconName::ChevronRight } else { IconName::ChevronDown })
+                                    .size(px(12.))
+                                    .text_color(t.text_muted)
+                                    .flex_none(),
+                            )
+                            .child(
+                                Icon::new(if *collapsed { IconName::Folder } else { IconName::FolderOpen })
+                                    .size(px(14.))
+                                    .text_color(t.text_muted)
+                                    .flex_none(),
+                            )
                             .child(div().min_w_0().truncate().text_color(t.text_secondary).child(label.clone()))
                             .child(div().flex_1())
-                            .when(*collapsed, |this| this.child(div().flex_none().text_size(px(11.)).text_color(t.text_muted).child(count_label(*files))))
+                            .when(*collapsed, |this| {
+                                this.child(div().flex_none().text_size(px(11.)).text_color(t.text_muted).child(count_label(*files)))
+                            })
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_folder(&path, cx)))
                             .into_any_element()
                     }
@@ -287,7 +309,8 @@ impl ChangesView {
                             None => review.count_on(&file.display),
                         };
                         let badge = (threads > 0).then(|| {
-                            let (threads_view, pr, path) = (self.review.clone(), self.pr.as_ref().map(|(pr, _)| pr.clone()), file.display.to_string());
+                            let (threads_view, pr, path) =
+                                (self.review.clone(), self.pr.as_ref().map(|(pr, _)| pr.clone()), file.display.to_string());
                             super::review::badge(("changes-tree-threads", index), threads, to_check, &t).on_click(move |_, _, cx| {
                                 cx.stop_propagation();
                                 match &pr {
@@ -301,7 +324,14 @@ impl ChangesView {
                             .pl(px(indent + 18.))
                             .child(status_tile(file.status, &t).when(viewed, |this| this.opacity(0.6)))
                             .child(file_icon(Path::new(&*file.display), t.text_muted, &t).size(px(14.)).flex_none())
-                            .child(div().flex_none().max_w_full().truncate().text_color(if viewed { t.text_muted } else { t.text }).child(name.clone()))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .max_w_full()
+                                    .truncate()
+                                    .text_color(if viewed { t.text_muted } else { t.text })
+                                    .child(name.clone()),
+                            )
                             .children(from.clone().map(|from| {
                                 h_flex()
                                     .min_w_0()
@@ -329,7 +359,9 @@ impl ChangesView {
                                     } else {
                                         Icon::new(IconName::Circle).size(px(13.)).text_color(t.line_number)
                                     })
-                                    .tooltip(move |window, cx| Tooltip::new(if viewed { "Look at this file again" } else { "Mark as viewed" }).build(window, cx))
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(if viewed { "Look at this file again" } else { "Mark as viewed" }).build(window, cx)
+                                    })
                                     .on_click(move |_, _, cx| {
                                         cx.stop_propagation();
                                         view.update(cx, |surface, cx| surface.set_viewed(id, !viewed, cx));
@@ -374,8 +406,13 @@ impl ChangesView {
             .child(div().flex_1())
             .when(has_folders && !filtering, |this| {
                 this.child(
-                    icon_button("changes-tree-collapse", if any_open { IconName::ListCollapse } else { IconName::ListTree }, if any_open { "Collapse every folder" } else { "Show every folder" }, &t)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.collapse_folders(cx))),
+                    icon_button(
+                        "changes-tree-collapse",
+                        if any_open { IconName::ListCollapse } else { IconName::ListTree },
+                        if any_open { "Collapse every folder" } else { "Show every folder" },
+                        &t,
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.collapse_folders(cx))),
                 )
             });
 
@@ -420,7 +457,14 @@ impl ChangesView {
 
         let count = rows.len();
         let body = if count == 0 && filtering {
-            div().flex_1().px(px(14.)).pt(px(8.)).text_size(px(12.)).text_color(t.text_muted).child(format!("No file matches \u{201c}{filter}\u{201d}.")).into_any_element()
+            div()
+                .flex_1()
+                .px(px(14.))
+                .pt(px(8.))
+                .text_size(px(12.))
+                .text_color(t.text_muted)
+                .child(format!("No file matches \u{201c}{filter}\u{201d}."))
+                .into_any_element()
         } else {
             uniform_list("changes-tree-rows", count, cx.processor(|this, range: Range<usize>, _, cx| this.tree_range(range, cx)))
                 .track_scroll(&self.tree.scroll)

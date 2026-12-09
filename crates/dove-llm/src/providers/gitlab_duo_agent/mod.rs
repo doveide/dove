@@ -65,11 +65,7 @@ pub struct GitLabDuoAgentProvider {
 
 impl Default for GitLabDuoAgentProvider {
     fn default() -> Self {
-        Self {
-            connector: Arc::new(socket::connect),
-            env: Arc::new(|name| std::env::var(name).ok()),
-            idle_timeout: IDLE_TIMEOUT,
-        }
+        Self { connector: Arc::new(socket::connect), env: Arc::new(|name| std::env::var(name).ok()), idle_timeout: IDLE_TIMEOUT }
     }
 }
 
@@ -247,7 +243,8 @@ impl State {
                 return Ok(MessageEnd::End(SocketEnd::Terminal));
             }
             Some(status @ ("FAILED" | "STOPPED")) => {
-                let message = wire::text_field(&event, "error").or_else(|| wire::text_field(&event, "message")).unwrap_or_else(|| status.to_owned());
+                let message =
+                    wire::text_field(&event, "error").or_else(|| wire::text_field(&event, "message")).unwrap_or_else(|| status.to_owned());
                 let lower = message.to_lowercase();
                 if status == "FAILED" && lower.contains("reached its maximum step limit") {
                     return Ok(MessageEnd::End(SocketEnd::StepLimit));
@@ -281,13 +278,7 @@ impl State {
 
     /// Run the socket until the workflow ends, asks for a tool, or stops
     /// talking. `outgoing` goes first (the start request or the answers).
-    fn run_socket(
-        &mut self,
-        socket: &mut dyn Socket,
-        outgoing: &[Json],
-        idle: Duration,
-        turn: &mut Turn<'_>,
-    ) -> anyhow::Result<SocketEnd> {
+    fn run_socket(&mut self, socket: &mut dyn Socket, outgoing: &[Json], idle: Duration, turn: &mut Turn<'_>) -> anyhow::Result<SocketEnd> {
         for message in outgoing {
             socket.send(&message.to_string())?;
         }
@@ -415,14 +406,20 @@ impl GitLabDuoAgentProvider {
         let settings = Settings::from_env(&*self.env);
         let definition = settings.workflow_definition.clone().unwrap_or_else(|| wire::WORKFLOW_DEFINITION.to_owned());
         let cwd = std::env::current_dir().ok();
-        let account_key = format!("{}\0{}\0{}", sha256_hex(gitlab.token), gitlab.base, cwd.as_ref().map(|cwd| cwd.display().to_string()).unwrap_or_default());
+        let account_key = format!(
+            "{}\0{}\0{}",
+            sha256_hex(gitlab.token),
+            gitlab.base,
+            cwd.as_ref().map(|cwd| cwd.display().to_string()).unwrap_or_default()
+        );
 
         let discover = || {
             gitlab
                 .discover_namespace(&settings, cwd.as_deref())
                 .map_err(|err| anyhow::anyhow!("GitLab Duo Workflow runtime namespace resolution failed: {err:#}"))
         };
-        let cached = if settings.explicit() { None } else { lock(&ACCOUNTS).get(&account_key).and_then(|account| account.namespace.clone()) };
+        let cached =
+            if settings.explicit() { None } else { lock(&ACCOUNTS).get(&account_key).and_then(|account| account.namespace.clone()) };
         let setup = match cached {
             Some(namespace) => match self.setup(model, ctx, gitlab, &settings, &definition, &account_key, &namespace) {
                 Ok(setup) => setup,
@@ -443,8 +440,16 @@ impl GitLabDuoAgentProvider {
                 setup
             }
         };
-        let Setup { rest_namespace_id, create_namespace_id, rest_project_id, socket_project_id, connection, mut workflow_id, model_ref, mut start } =
-            setup;
+        let Setup {
+            rest_namespace_id,
+            create_namespace_id,
+            rest_project_id,
+            socket_project_id,
+            connection,
+            mut workflow_id,
+            model_ref,
+            mut start,
+        } = setup;
 
         let goal_bytes = start["goal"].as_str().map_or(0, str::len);
         if goal_bytes >= wire::GOAL_HARD_OVERFLOW_BYTES {
@@ -467,7 +472,13 @@ impl GitLabDuoAgentProvider {
                 service_endpoint: connection.service_endpoint,
             },
         );
-        let headers = wire::socket_headers(&connection.token, gitlab.base, socket_project_id.as_deref(), Some(&rest_namespace_id), &connection.headers);
+        let headers = wire::socket_headers(
+            &connection.token,
+            gitlab.base,
+            socket_project_id.as_deref(),
+            Some(&rest_namespace_id),
+            &connection.headers,
+        );
         let restart = |workflow_id: &mut String, start: &mut Json| -> anyhow::Result<()> {
             gitlab.stop_workflow(workflow_id);
             *workflow_id = gitlab.create_workflow(&create_namespace_id, rest_project_id.as_deref(), &definition)?;
@@ -519,13 +530,8 @@ impl GitLabDuoAgentProvider {
             };
             if !retry {
                 if end == SocketEnd::Action {
-                    let session = Session {
-                        workflow_id: workflow_id.clone(),
-                        socket,
-                        pending: None,
-                        seen: Seen::default(),
-                        last_boundary_len: None,
-                    };
+                    let session =
+                        Session { workflow_id: workflow_id.clone(), socket, pending: None, seen: Seen::default(), last_boundary_len: None };
                     self.keep(key, session, state, gitlab);
                     return Ok(StopReason::ToolUse);
                 }
@@ -603,16 +609,7 @@ impl GitLabDuoAgentProvider {
                 tools: &ctx.tools,
             },
         )?;
-        Ok(Setup {
-            rest_namespace_id,
-            create_namespace_id,
-            rest_project_id,
-            socket_project_id,
-            connection,
-            workflow_id,
-            model_ref,
-            start,
-        })
+        Ok(Setup { rest_namespace_id, create_namespace_id, rest_project_id, socket_project_id, connection, workflow_id, model_ref, start })
     }
 
     /// Keep the workflow open for the tool's result; without a session to

@@ -56,11 +56,7 @@ pub struct WelcomePanel {
 impl WelcomePanel {
     pub fn new(deps: PaneDeps, cx: &mut Context<Self>) -> Self {
         let _project = cx.observe(&deps.project, |_, _, cx| cx.notify());
-        Self {
-            deps,
-            focus_handle: cx.focus_handle(),
-            _project,
-        }
+        Self { deps, focus_handle: cx.focus_handle(), _project }
     }
 }
 
@@ -89,10 +85,7 @@ impl Panel for WelcomePanel {
 
     /// Colour and weight come from the tab.
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
-            .gap(px(7.))
-            .child(Icon::new(IconName::House).small())
-            .child(div().min_w_0().truncate().child("Welcome"))
+        h_flex().gap(px(7.)).child(Icon::new(IconName::House).small()).child(div().min_w_0().truncate().child("Welcome"))
     }
 
     fn zoom_control(&self, _: &App) -> Option<PanelControl> {
@@ -102,11 +95,7 @@ impl Panel for WelcomePanel {
 
 fn action_button(id: &'static str, icon: IconName, label: &'static str, action: impl Action) -> Button {
     let action: Box<dyn Action> = Box::new(action);
-    Button::new(id)
-        .icon(icon)
-        .label(label)
-        .ghost()
-        .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+    Button::new(id).icon(icon).label(label).ghost().on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
 }
 
 impl Render for WelcomePanel {
@@ -120,22 +109,12 @@ impl Render for WelcomePanel {
         let root = home_relative(project.root());
         base.gap(px(20.))
             .child(crate::kit::dove_mark(112., crate::kit::Ground::of(&t)))
-            .child(
-                div()
-                    .text_size(t.row_size)
-                    .text_color(t.text_muted)
-                    .child(root),
-            )
+            .child(div().text_size(t.row_size).text_color(t.text_muted).child(root))
             .child(
                 v_flex()
                     .gap(px(4.))
                     .child(action_button("welcome-open", IconName::FileSearch, "Open file", FileFinder))
-                    .child(action_button(
-                        "welcome-terminal",
-                        IconName::SquareTerminal,
-                        "New terminal",
-                        NewTerminal,
-                    ))
+                    .child(action_button("welcome-terminal", IconName::SquareTerminal, "New terminal", NewTerminal))
                     .child(action_button("welcome-palette", IconName::Command, "Command palette", CommandPalette))
                     .child(action_button("welcome-folder", IconName::FolderOpen, "Open folder", OpenFolder)),
             )

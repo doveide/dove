@@ -15,8 +15,7 @@ use crate::{
 
 /// Whether Foundry mode is on (`CLAUDE_CODE_USE_FOUNDRY`).
 pub fn enabled(var: Env<'_>) -> bool {
-    var("CLAUDE_CODE_USE_FOUNDRY")
-        .is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    var("CLAUDE_CODE_USE_FOUNDRY").is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
 /// The `anthropic-foundry` env hook.

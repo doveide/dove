@@ -71,15 +71,24 @@ pub(super) enum Row {
     Day(SharedString),
     /// Your message; `user` is its place among the transcript's user
     /// messages, the runtime's included (rewinds name it by that).
-    User { item: usize, user: usize },
+    User {
+        item: usize,
+        user: usize,
+    },
     /// What you wrote to an agent, where it read it: a line of the briefing
     /// the runtime handed it over in.
     Said(SharedString),
-    Reply { item: usize },
+    Reply {
+        item: usize,
+    },
     /// A stretch of work as one work log: the thinking and tool calls of
     /// item `range` of `from`'s transcript; `live` while it is the one at
     /// work (open, its time ticking), else folded under what it did.
-    Log { from: From, range: Range<usize>, live: bool },
+    Log {
+        from: From,
+        range: Range<usize>,
+        live: bool,
+    },
     Plan,
     /// An agent's chat starts with what the plan gave it.
     Brief(SharedString),
@@ -93,13 +102,21 @@ pub(super) enum Row {
     Rewound,
     /// A request you said no to, or a call a Never rule stopped: item
     /// `item` of `from`'s transcript.
-    Outcome { from: From, item: usize },
+    Outcome {
+        from: From,
+        item: usize,
+    },
     /// What an agent handed back (its `yield`), in its own chat: item
     /// `item`, the call.
-    Result { item: usize },
+    Result {
+        item: usize,
+    },
     /// A call that shows as a card of its own between the logs (a web
     /// search, a test run): item `item` of `from`'s transcript.
-    Card { from: From, item: usize },
+    Card {
+        from: From,
+        item: usize,
+    },
 }
 
 /// What the rows are built from, read off the sessions.
@@ -186,7 +203,8 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
                     live |= live_run;
                     // Waiting on the agents it started: the plan shows
                     // them at it, not a log at work.
-                    let waits_on_agents = inputs.task && calls.iter().any(|call| hands_out(call) && matches!(call.status, ToolStatus::Running | ToolStatus::Pending));
+                    let waits_on_agents = inputs.task
+                        && calls.iter().any(|call| hands_out(call) && matches!(call.status, ToolStatus::Running | ToolStatus::Pending));
                     let steps = range.clone().any(|ix| match &items[ix] {
                         Item::Thinking { text, .. } => !text.trim().is_empty(),
                         Item::Tool(call) => is_work(call),
@@ -236,7 +254,8 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
                     }
                 }
                 Part::Notice(ix) => {
-                    let retrying = matches!(&items[*ix], Item::Notice { level: NoticeLevel::Warning, text, .. } if retry_delay(text).is_some());
+                    let retrying =
+                        matches!(&items[*ix], Item::Notice { level: NoticeLevel::Warning, text, .. } if retry_delay(text).is_some());
                     // Only the retry still waiting shows; a later answer
                     // ends it.
                     if retrying {
@@ -648,7 +667,10 @@ impl Reply {
                         *applied = body.to_string();
                     }
                 }
-                (Span::Code { info, code, open }, Some(Segment::Code(block))) if block.code.as_ref() == *code && block.open == *open && block_label(info, *open).1 == block.name.as_ref().map(|name| name.to_string()) => {}
+                (Span::Code { info, code, open }, Some(Segment::Code(block)))
+                    if block.code.as_ref() == *code
+                        && block.open == *open
+                        && block_label(info, *open).1 == block.name.as_ref().map(|name| name.to_string()) => {}
                 (span, _) => {
                     let segment = match span {
                         Span::Text(body) => Segment::Text {
@@ -900,7 +922,13 @@ impl TaskView {
             return None;
         }
         let one = images.len() == 1;
-        let hover = vec![BoxShadow { color: t.veil(0x40), offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(1.), inset: false }];
+        let hover = vec![BoxShadow {
+            color: t.veil(0x40),
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(0.),
+            spread_radius: px(1.),
+            inset: false,
+        }];
         let thumbs = images.iter().enumerate().map(|(index, image)| {
             let name = image.path.file_name().map_or_else(|| image.path.to_string_lossy(), |name| name.to_string_lossy()).into_owned();
             let (all, hover) = (images.clone(), hover.clone());
@@ -925,7 +953,15 @@ impl TaskView {
     }
 
     /// The bar under your hovered message: "10:44  Copy  Edit  Rewind".
-    fn user_actions(&self, item: usize, user: usize, text: &str, sent: Option<SystemTime>, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    fn user_actions(
+        &self,
+        item: usize,
+        user: usize,
+        text: &str,
+        sent: Option<SystemTime>,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let copy = text.to_string();
         let time = sent.map(|sent| SharedString::from(local(sent).format("%H:%M").to_string()));
         // Its height: opening the rewind card takes the bar away (ask_rewind).
@@ -939,21 +975,23 @@ impl TaskView {
             .bg(t.raised_bg)
             .border_1()
             .border_color(t.veil(0x1a))
-            .when_some(time, |this, time| {
-                this.child(div().pl(px(3.)).pr(px(4.)).text_size(px(11.)).text_color(t.text_faint).child(time))
-            })
+            .when_some(time, |this, time| this.child(div().pl(px(3.)).pr(px(4.)).text_size(px(11.)).text_color(t.text_faint).child(time)))
             .child(action("chat-copy", IconName::Copy, "Copy", false, t).on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
             }))
             // An agent's own chat: these would rewind the task, by the
             // agent's messages.
             .when(self.agent.is_none(), |this| {
-                this.child(action("chat-edit", IconName::Pencil, "Edit", false, t).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.start_editing(item, window, cx);
-                })))
-                .child(action("chat-rewind", IconName::Undo2, "Rewind", true, t).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.ask_rewind(item, user, window, cx);
-                })))
+                this.child(action("chat-edit", IconName::Pencil, "Edit", false, t).on_click(cx.listener(
+                    move |this, _: &ClickEvent, window, cx| {
+                        this.start_editing(item, window, cx);
+                    },
+                )))
+                .child(action("chat-rewind", IconName::Undo2, "Rewind", true, t).on_click(cx.listener(
+                    move |this, _: &ClickEvent, window, cx| {
+                        this.ask_rewind(item, user, window, cx);
+                    },
+                )))
             })
             .child(canvas(move |bounds, _, _| bar_height.set(bounds.size.height), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
             .into_any_element()
@@ -1000,9 +1038,10 @@ impl TaskView {
         // The input's own 4px padding sits outside the text column, and it
         // wraps 10px short of its right edge (its caret margin): reach past
         // both so the text wraps at the bubble's 266px, as the design's does.
-        let field = div().ml(px(-4.)).mr(px(-14.)).child(
-            gpui_kit::component::input::Textarea::new(&input).appearance(false).xsmall().text_size(px(12.5)).line_height(px(18.)),
-        );
+        let field = div()
+            .ml(px(-4.))
+            .mr(px(-14.))
+            .child(gpui_kit::component::input::Textarea::new(&input).appearance(false).xsmall().text_size(px(12.5)).line_height(px(18.)));
         h_flex()
             .w_full()
             .justify_end()
@@ -1025,8 +1064,15 @@ impl TaskView {
                             .w_full()
                             .gap(px(8.))
                             .child(div().flex_1())
-                            .child(Btn::new("chat-edit-cancel", "Cancel").on_click(cx.listener(|this, _, window, cx| this.stop_editing(window, cx))))
-                            .child(Btn::new("chat-edit-save", "Save and resend").primary().on_click(cx.listener(|this, _, window, cx| this.save_edit(window, cx)))),
+                            .child(
+                                Btn::new("chat-edit-cancel", "Cancel")
+                                    .on_click(cx.listener(|this, _, window, cx| this.stop_editing(window, cx))),
+                            )
+                            .child(
+                                Btn::new("chat-edit-save", "Save and resend")
+                                    .primary()
+                                    .on_click(cx.listener(|this, _, window, cx| this.save_edit(window, cx))),
+                            ),
                     ),
             )
             .into_any_element()
@@ -1084,7 +1130,15 @@ impl TaskView {
     /// A ```` ```mermaid ```` block drawn: the code block's card with the
     /// diagram's title and kind ("flowchart", "sequence"), Source (the code,
     /// highlighted, instead of the drawing) and Copy over the diagram.
-    fn diagram_card(&self, row: usize, key: (usize, usize), block: &Rc<CodeBlock>, diagram: &Diagram, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    fn diagram_card(
+        &self,
+        row: usize,
+        key: (usize, usize),
+        block: &Rc<CodeBlock>,
+        diagram: &Diagram,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let source = self.diagram_source.contains(&key);
         let title = SharedString::from(diagram.title().unwrap_or("Diagram").to_string());
         let code = block.code.clone();
@@ -1119,11 +1173,7 @@ impl TaskView {
                     .managed_tooltip(|window, cx| Tooltip::new("Copy the source").build(window, cx))
                     .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()))),
             );
-        let body = if source {
-            code_lines(block, key, t)
-        } else {
-            crate::diagram::render(diagram, t, cx)
-        };
+        let body = if source { code_lines(block, key, t) } else { crate::diagram::render(diagram, t, cx) };
         v_flex()
             .w_full()
             .py(px(8.))
@@ -1154,18 +1204,24 @@ impl TaskView {
             .child(action("reply-copy", IconName::Copy, "Copy", false, t).on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
             }))
-            .child(action("reply-reply", IconName::Reply, "Reply", false, t).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.reply_to(&quote, window, cx);
-            })))
+            .child(action("reply-reply", IconName::Reply, "Reply", false, t).on_click(cx.listener(
+                move |this, _: &ClickEvent, window, cx| {
+                    this.reply_to(&quote, window, cx);
+                },
+            )))
             // An agent's own chat: these would rewind the task, by the
             // agent's replies.
             .when(self.agent.is_none(), |this| {
-                this.child(action("reply-rewind", IconName::Undo2, "Rewind to here", false, t).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.rewind_after(item, window, cx);
-                })))
-                .child(action("reply-retry", IconName::RotateCcw, "Retry", false, t).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.retry(item, window, cx);
-                })))
+                this.child(action("reply-rewind", IconName::Undo2, "Rewind to here", false, t).on_click(cx.listener(
+                    move |this, _: &ClickEvent, window, cx| {
+                        this.rewind_after(item, window, cx);
+                    },
+                )))
+                .child(action("reply-retry", IconName::RotateCcw, "Retry", false, t).on_click(cx.listener(
+                    move |this, _: &ClickEvent, window, cx| {
+                        this.retry(item, window, cx);
+                    },
+                )))
             })
             .child(
                 div()
@@ -1232,11 +1288,21 @@ impl TaskView {
             .items_start()
             .gap(px(7.))
             .child(
-                div()
-                    .pt(px(2.))
-                    .child(Icon::new(if level == NoticeLevel::Info { IconName::Info } else { IconName::TriangleAlert }).size(px(12.)).text_color(color)),
+                div().pt(px(2.)).child(
+                    Icon::new(if level == NoticeLevel::Info { IconName::Info } else { IconName::TriangleAlert })
+                        .size(px(12.))
+                        .text_color(color),
+                ),
             )
-            .child(div().flex_1().min_w_0().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(SharedString::from(text)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .text_color(t.text_secondary)
+                    .child(SharedString::from(text)),
+            )
             .into_any_element()
     }
 
@@ -1251,8 +1317,15 @@ impl TaskView {
         const MAX_HEIGHT: f32 = 320.;
         let full_height = if width > 0 { shown_width * height as f32 / width as f32 } else { 180. };
         let shown_height = full_height.min(MAX_HEIGHT);
-        let label = SharedString::from(caption.as_deref().map_or_else(|| "Open image".to_string(), |caption| format!("Open image: {caption}")));
-        let hover = vec![BoxShadow { color: t.veil(0x40), offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(1.), inset: false }];
+        let label =
+            SharedString::from(caption.as_deref().map_or_else(|| "Open image".to_string(), |caption| format!("Open image: {caption}")));
+        let hover = vec![BoxShadow {
+            color: t.veil(0x40),
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(0.),
+            spread_radius: px(1.),
+            inset: false,
+        }];
         v_flex()
             .w_full()
             .gap(px(4.))
@@ -1273,7 +1346,9 @@ impl TaskView {
                         crate::chrome::image_viewer::open(images, index, window, cx);
                     })),
             )
-            .when_some(caption, |this, caption| this.child(div().text_size(px(11.5)).text_color(t.text_muted).child(SharedString::from(caption))))
+            .when_some(caption, |this, caption| {
+                this.child(div().text_size(px(11.5)).text_color(t.text_muted).child(SharedString::from(caption)))
+            })
             .into_any_element()
     }
 
@@ -1366,7 +1441,9 @@ impl TaskView {
         let found = {
             let source = source.read(cx);
             match source.items().get(item) {
-                Some(Item::Tool(call)) => Some((call.clone(), crate::approvals::next_program(source.items(), item), source.times().get(item).copied())),
+                Some(Item::Tool(call)) => {
+                    Some((call.clone(), crate::approvals::next_program(source.items(), item), source.times().get(item).copied()))
+                }
                 _ => None,
             }
         };
@@ -1392,7 +1469,12 @@ impl TaskView {
             (false, true) => (IconName::Check, t.green, "Finished"),
             (false, false) => (IconName::Check, t.green, "Handed in its result"),
         };
-        let lines: Vec<SharedString> = text.lines().map(str::trim_end).filter(|line| !line.trim().is_empty()).map(|line| SharedString::from(line.to_string())).collect();
+        let lines: Vec<SharedString> = text
+            .lines()
+            .map(str::trim_end)
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| SharedString::from(line.to_string()))
+            .collect();
         v_flex()
             .w_full()
             .rounded(px(7.))
@@ -1462,7 +1544,11 @@ fn action(id: &'static str, icon: IconName, label: &'static str, strong: bool, t
         .cursor_pointer()
         .when(strong, |this| this.bg(t.veil(0x17)))
         .hover(move |this| this.bg(hover))
-        .child(Icon::new(icon).size(px(if icon == IconName::Undo2 { 11. } else { 13. })).text_color(if strong { t.text } else { t.text_secondary }))
+        .child(Icon::new(icon).size(px(if icon == IconName::Undo2 { 11. } else { 13. })).text_color(if strong {
+            t.text
+        } else {
+            t.text_secondary
+        }))
         .child(div().text_size(px(11.5)).text_color(if strong { t.text } else { t.text_secondary }).child(label))
 }
 
@@ -1609,16 +1695,23 @@ pub(super) fn provider_of(model: Option<&str>) -> (&'static str, &'static str) {
 mod tests {
     use std::time::{Duration, SystemTime};
 
-    use dove_agents::{Diff, EditCard, EditCardFile, EditHunk, Item, ItemId, PlanEntry, PlanStatus, ToolCall, ToolCard, ToolKind, ToolStatus};
+    use dove_agents::{
+        Diff, EditCard, EditCardFile, EditHunk, Item, ItemId, PlanEntry, PlanStatus, ToolCall, ToolCard, ToolKind, ToolStatus,
+    };
     use gpui_kit::SharedString;
     use gpui_kit::assets::IconName;
 
     use super::super::steps::{
         self, Badge, End, Facts, LONG, Object, Step, Tone, clock,
         edit::{DiffRow, dedent, diff_rows},
-        group_line, groups, header, is_intent, read::lines_read, search, tallies, took_label,
+        group_line, groups, header, is_intent,
+        read::lines_read,
+        search, tallies, took_label,
     };
-    use super::{Diagram, From, Inputs, Row, Span, block_label, build, fence_label, format_tokens, retry_delay, said_in, spans, split_quote, without_selection};
+    use super::{
+        Diagram, From, Inputs, Row, Span, block_label, build, fence_label, format_tokens, retry_delay, said_in, spans, split_quote,
+        without_selection,
+    };
 
     fn at(secs: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + secs)
@@ -1668,7 +1761,16 @@ mod tests {
         let mut further = call(ToolKind::Edit, "write: src/a.rs +1 more (b.rs)", Some("src/b.rs"), ToolStatus::Done);
         further.id = "dove-tool-4-2".into();
         let blank = Item::Assistant { id: "b".into(), text: " ".into() };
-        let items = [user, think, read("a.rs"), blank, Item::Tool(carded), Item::Tool(further), read("c.rs"), Item::Assistant { id: "a".into(), text: "Done".into() }];
+        let items = [
+            user,
+            think,
+            read("a.rs"),
+            blank,
+            Item::Tool(carded),
+            Item::Tool(further),
+            read("c.rs"),
+            Item::Assistant { id: "a".into(), text: "Done".into() },
+        ];
         let times: Vec<SystemTime> = (0..items.len() as u64).map(at).collect();
         let rows = |items: &[Item], working: bool| {
             build(&Inputs {
@@ -1708,7 +1810,14 @@ mod tests {
         // An edit's card is a step of the log around it.
         let mut edited = call(ToolKind::Edit, "edit: src/a.rs", Some("src/a.rs"), ToolStatus::Done);
         edited.card = Some(ToolCard::Edit(EditCard { files: Vec::new(), legacy: false }));
-        let items = [user, read("a.rs"), Item::Tool(searched.clone()), read("b.rs"), Item::Tool(edited), Item::Assistant { id: "a".into(), text: "Done".into() }];
+        let items = [
+            user,
+            read("a.rs"),
+            Item::Tool(searched.clone()),
+            read("b.rs"),
+            Item::Tool(edited),
+            Item::Assistant { id: "a".into(), text: "Done".into() },
+        ];
         let times: Vec<SystemTime> = (0..items.len() as u64).map(at).collect();
         let rows = |items: &[Item], working: bool| {
             build(&Inputs {
@@ -1736,7 +1845,10 @@ mod tests {
             ]
         );
         // At work on the card's call: no log at work after it.
-        assert_eq!(rows(&items[..3], true), [you.clone(), Row::Log { from: From::Shown, range: 1..2, live: false }, Row::Card { from: From::Shown, item: 2 }]);
+        assert_eq!(
+            rows(&items[..3], true),
+            [you.clone(), Row::Log { from: From::Shown, range: 1..2, live: false }, Row::Card { from: From::Shown, item: 2 }]
+        );
         // An agent's card shows in the task chat, where it happened.
         let worker = [read("c.rs"), Item::Tool(searched)];
         let worker_times = [at(30), at(31)];
@@ -1752,7 +1864,10 @@ mod tests {
             said: &[],
             now: at(25),
         });
-        assert_eq!(task, [you, Row::Plan, Row::Log { from: From::Agent(0), range: 0..1, live: false }, Row::Card { from: From::Agent(0), item: 1 }]);
+        assert_eq!(
+            task,
+            [you, Row::Plan, Row::Log { from: From::Agent(0), range: 0..1, live: false }, Row::Card { from: From::Agent(0), item: 1 }]
+        );
     }
 
     #[test]
@@ -1893,7 +2008,8 @@ mod tests {
         let mut searched = call(ToolKind::Search, "search: \"refresh_gutter\" in crates", None, ToolStatus::Done);
         searched.output = "gutter.rs — 2 matches\n  48 | cx.update(|cx| refresh_gutter(cx));\n 112 | fn refresh_gutter(cx: &mut App) {\n\n2 matches in 1 file".into();
         let mut edited = call(ToolKind::Edit, "edit: src/gutter.rs", None, ToolStatus::Done);
-        edited.diff = Some(Diff { path: "src/gutter.rs".into(), old_text: Some("a\nb\nc\n".into()), new_text: "a\nB\nc\nd\ne\nf\n".into() });
+        edited.diff =
+            Some(Diff { path: "src/gutter.rs".into(), old_text: Some("a\nb\nc\n".into()), new_text: "a\nB\nc\nd\ne\nf\n".into() });
         let mut editing = edited.clone();
         editing.id = "editing".into();
         editing.status = ToolStatus::Running;
@@ -1918,14 +2034,20 @@ mod tests {
         let steps = steps_of(&items, &times, true, &[]);
         assert_eq!(steps[0].object, Object::Files(vec!["src/gutter.rs".into(), "src/settings.rs".into()]));
         assert_eq!((steps[1].icon, &steps[1].object), (IconName::FileText, &Object::Note("3 files".into())));
-        assert_eq!((steps[2].verb.as_ref(), &steps[2].object, steps[2].opens), ("Searched", &Object::Code("\"refresh_gutter\"".into()), true));
+        assert_eq!(
+            (steps[2].verb.as_ref(), &steps[2].object, steps[2].opens),
+            ("Searched", &Object::Code("\"refresh_gutter\"".into()), true)
+        );
         assert_eq!((steps[3].verb.as_ref(), steps[3].counts, steps[3].opens), ("Edited", Some((4, 1)), true));
         // Its diff shows as it is written.
         assert_eq!((steps[4].verb.as_ref(), steps[4].opens, steps[4].shows_body), ("Editing", false, true));
         assert_eq!((steps[5].verb.as_ref(), &steps[5].object), ("Writing", &Object::Note("a file".into())));
         // The model's own words are the step.
         assert_eq!((steps[6].verb.as_ref(), &steps[6].object), ("Built a 48k-file test repo", &Object::Nothing));
-        assert_eq!((steps[7].verb.as_ref(), &steps[7].object, steps[7].counts), ("Wrote", &Object::Files(vec!["src/gfx/Shader.cpp".into()]), Some((2, 0))));
+        assert_eq!(
+            (steps[7].verb.as_ref(), &steps[7].object, steps[7].counts),
+            ("Wrote", &Object::Files(vec!["src/gfx/Shader.cpp".into()]), Some((2, 0)))
+        );
     }
 
     #[test]
@@ -2073,7 +2195,10 @@ mod tests {
         let groups = groups(&steps, &items);
         assert_eq!(groups.iter().map(|group| group.steps.len()).collect::<Vec<_>>(), [12, 4, 5, 6]);
         let lines: Vec<_> = groups.iter().map(|group| group_line(group, &steps, &items)).collect();
-        assert_eq!((lines[0].verb.as_ref(), &lines[0].object, &lines[0].end), ("Read", &Object::Note("12 files".into()), &End::Took(Some(Duration::from_secs(6)))));
+        assert_eq!(
+            (lines[0].verb.as_ref(), &lines[0].object, &lines[0].end),
+            ("Read", &Object::Note("12 files".into()), &End::Took(Some(Duration::from_secs(6))))
+        );
         assert_eq!(&lines[1].object, &Object::Note("4 times".into()));
         assert_eq!((lines[2].verb.as_ref(), &lines[2].object, lines[2].counts), ("Edited", &Object::Note("5 files".into()), Some((10, 5))));
         assert_eq!((&lines[3].object, &lines[3].end), (&Object::Note("6 commands".into()), &End::Failed(Some("1 failed".into()))));
@@ -2093,7 +2218,9 @@ mod tests {
         // Opened, a read of two files lists them under a line that counts them.
         let opened = steps_of(&[Item::Tool(several)], &[at(0)], false, &[]).remove(0).opened;
         assert_eq!(opened, Some(Object::Note("2 files".into())));
-        let found = search::found("gutter.rs — 2 matches\n  47 : before\n  48 | refresh_gutter(cx));\n\nwatcher.rs — 1 match\n  27 | refresh_gutter(cx);\n\n3 matches in 2 files · showing 1–3");
+        let found = search::found(
+            "gutter.rs — 2 matches\n  47 : before\n  48 | refresh_gutter(cx));\n\nwatcher.rs — 1 match\n  27 | refresh_gutter(cx);\n\n3 matches in 2 files · showing 1–3",
+        );
         assert_eq!(found.total.as_deref(), Some("3 matches in 2 files"));
         assert_eq!(found.hits.iter().map(|hit| (hit.path.as_str(), hit.line)).collect::<Vec<_>>(), [("gutter.rs", 48), ("watcher.rs", 27)]);
         assert_eq!(search::query("search: \"say \\\"hi\\\"\" in src").as_deref(), Some("\"say \\\"hi\\\"\""));
@@ -2233,7 +2360,12 @@ mod tests {
         let finished = build(&Inputs { agents: vec![(&edited, &worker_times, false)], brief: None, ..inputs });
         assert_eq!(
             finished,
-            [Row::User { item: 0, user: 0 }, Row::Reply { item: 1 }, Row::Plan, Row::Log { from: From::Agent(0), range: 0..1, live: false }]
+            [
+                Row::User { item: 0, user: 0 },
+                Row::Reply { item: 1 },
+                Row::Plan,
+                Row::Log { from: From::Agent(0), range: 0..1, live: false }
+            ]
         );
         // A rewind hides what it drops, with its Undo line: the agents it
         // started, their plan and their work too.
