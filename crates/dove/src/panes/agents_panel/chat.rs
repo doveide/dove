@@ -467,21 +467,27 @@ fn local(time: SystemTime) -> chrono::DateTime<chrono::Local> {
     chrono::DateTime::<chrono::Local>::from(time)
 }
 
-/// The wait of a retry's notice ("… Retrying in 8 s (attempt 1 of 5)."),
-/// in seconds.
+/// The wait of a retry's notice ("… Retrying in 8 s (attempt 1 of 5).",
+/// "Retrying in 1m 30s"), every part of it added up.
 pub(super) fn retry_delay(text: &str) -> Option<Duration> {
-    let rest = text.split("Retrying in ").nth(1)?;
-    let amount: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-    let value: f64 = amount.parse().ok()?;
-    let unit = rest[amount.len()..].trim_start();
-    let seconds = if unit.starts_with("ms") {
-        value / 1000.
-    } else if unit.starts_with('m') && !unit.starts_with("ms") {
-        value * 60.
-    } else {
-        value
-    };
-    Some(Duration::from_secs_f64(seconds))
+    let mut rest = text.split("Retrying in ").nth(1)?;
+    let mut seconds = None;
+    loop {
+        let part = rest.trim_start();
+        let amount: String = part.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        let Ok(value) = amount.parse::<f64>() else { break };
+        let after = part[amount.len()..].trim_start();
+        let unit: String = after.chars().take_while(char::is_ascii_alphabetic).collect();
+        let scale = match unit.as_str() {
+            "ms" => 0.001,
+            "m" | "min" => 60.,
+            "h" => 3600.,
+            _ => 1.,
+        };
+        seconds = Some(seconds.unwrap_or(0.) + value * scale);
+        rest = &after[unit.len()..];
+    }
+    seconds.map(Duration::from_secs_f64)
 }
 
 pub(super) fn lowercase_first(text: &str) -> String {
@@ -2166,6 +2172,8 @@ mod tests {
         assert_eq!(retry_delay("overloaded. Retrying in 8 s (attempt 1 of 5)."), Some(Duration::from_secs(8)));
         assert_eq!(retry_delay("x. Retrying in 500 ms (attempt 1 of 5)."), Some(Duration::from_millis(500)));
         assert_eq!(retry_delay("nothing"), None);
+        assert_eq!(retry_delay("x. Retrying in 1m 30s (attempt 2 of 5)."), Some(Duration::from_secs(90)));
+        assert_eq!(retry_delay("x. Retrying in 1h 05m (attempt 2 of 5)."), Some(Duration::from_secs(3900)));
         assert_eq!(format_tokens(6_200), "6k");
         assert_eq!(format_tokens(188_400), "188k");
         assert_eq!(format_tokens(950), "950");

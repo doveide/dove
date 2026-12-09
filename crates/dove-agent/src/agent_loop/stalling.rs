@@ -35,26 +35,47 @@ pub(super) fn timed_out(text: &str) -> Option<(String, String, String)> {
     Some((server.to_owned(), tool.to_owned(), after.to_owned()))
 }
 
+/// The lines that say what failed ("test checksum_matches_c ... FAILED",
+/// Jest's "FAIL src/x.test.ts" then "● sums › adds").
+fn failure_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().map(str::trim).filter(|line| {
+        line.contains("FAILED")
+            || line.contains("panicked at")
+            || line.starts_with("error[")
+            || line.starts_with("error:")
+            || line.starts_with("FAIL ")
+            || line.starts_with('\u{25cf}')
+            || line.contains("AssertionError")
+            || line.starts_with("Error:")
+    })
+}
+
 /// The line that says what failed ("test checksum_matches_c ... FAILED").
 pub(super) fn failure_line(text: &str) -> Option<String> {
-    text.lines()
-        .map(str::trim)
-        .find(|line| {
-            line.contains("FAILED")
-                || line.contains("panicked at")
-                || line.starts_with("error[")
-                || line.starts_with("error:")
-                || line.starts_with("FAIL ")
-                || line.contains("AssertionError")
-                || line.starts_with("Error:")
-        })
-        .map(|line| line.chars().take(100).collect())
+    failure_lines(text).next().map(|line| line.chars().take(100).collect())
+}
+
+/// What tells one failure from another: every line saying what failed, so
+/// two failures under the same `FAIL src/x.test.ts` differ.
+fn failure_key(text: &str) -> String {
+    failure_lines(text).take(20).collect::<Vec<_>>().join("\n")
+}
+
+/// The check a result came from: its call's tool and command.
+fn check_of(calls: &[(String, String, Json)], result: &ToolResultMessage) -> Option<String> {
+    let (_, name, args) = calls.iter().find(|(id, ..)| *id == result.tool_call_id)?;
+    let command = args.get("command").and_then(Json::as_str).map_or_else(|| args.to_string(), str::to_owned);
+    Some(format!("{name} {command}"))
 }
 
 /// What an agent tried since a failure first came back.
 #[derive(Debug, Default)]
 pub(super) struct Stuck {
+    /// The failure's [`failure_key`], and its first line as the card shows it.
     failure: Option<String>,
+    line: String,
+    /// The check that failed: it passing ends the count.
+    check: Option<String>,
     seen: u32,
     edits: HashMap<String, u32>,
     /// "3 more tries": the failure may come back this often before asking again.
@@ -65,18 +86,27 @@ impl Stuck {
     /// One step's calls and results: the file changed most, how often, and
     /// the failure, once the agent looks stuck.
     pub(super) fn observe(&mut self, calls: &[(String, String, Json)], results: &[ToolResultMessage]) -> Option<(String, u32, String)> {
-        let failed = results
-            .iter()
-            .filter(|result| result.tool_name != write::NAME && result.tool_name != edit::NAME)
-            .find_map(|result| {
-                let text = text_of(&result.content);
-                if result.is_error || text.contains("FAILED") { failure_line(&text) } else { None }
-            });
-        if let Some(line) = &failed
-            && self.failure.as_ref() != Some(line)
+        let checks = || results.iter().filter(|result| result.tool_name != write::NAME && result.tool_name != edit::NAME);
+        // The check that failed now passes: what it tried worked.
+        if self.check.is_some()
+            && checks().any(|result| !result.is_error && !text_of(&result.content).contains("FAILED") && check_of(calls, result) == self.check)
         {
-            *self = Self { failure: Some(line.clone()), ..Self::default() };
+            *self = Self::default();
         }
+        let failed = checks().find_map(|result| {
+            let text = text_of(&result.content);
+            let failed = result.is_error || text.contains("FAILED");
+            failed.then(|| failure_line(&text).map(|line| (failure_key(&text), line, check_of(calls, result)))).flatten()
+        });
+        let failed = failed.map(|(key, line, check)| {
+            if self.failure.as_ref() != Some(&key) {
+                *self = Self { failure: Some(key), line: line.clone(), ..Self::default() };
+            }
+            if check.is_some() {
+                self.check = check;
+            }
+            line
+        });
         for (_, name, args) in calls {
             let paths: Vec<String> = match name.as_str() {
                 write::NAME => write::paths(args).into_iter().map(|path| path.trim().to_owned()).collect(),
@@ -102,7 +132,7 @@ impl Stuck {
     /// back with that file changed in between: what "Looks stuck" says in
     /// place of the same-failure guard's pause.
     pub(super) fn standing(&self) -> Option<(String, u32, String)> {
-        let line = self.failure.clone().filter(|_| self.seen >= 2)?;
+        let line = self.failure.as_ref().filter(|_| self.seen >= 2).map(|_| self.line.clone())?;
         let (file, edits) = self.edits.iter().max_by_key(|(_, edits)| **edits).filter(|(_, edits)| **edits >= 2)?;
         Some((file.clone(), *edits, line))
     }
@@ -261,5 +291,30 @@ mod tests {
         assert_eq!(stuck.observe(&[], &failing), None, "3 more tries first");
         // Another failure starts over.
         assert_eq!(stuck.observe(&edit, &[result("bash", "error: expected `;`", true)]), None);
+    }
+
+    #[test]
+    fn a_passing_check_or_a_different_failure_under_the_same_header_starts_over() {
+        let mut stuck = Stuck::default();
+        let edit = vec![("e".to_owned(), edit::NAME.to_owned(), serde_json::json!({ "path": "src/x.ts", "edits": [] }))];
+        let run = vec![("t".to_owned(), "bash".to_owned(), serde_json::json!({ "command": "npx jest" }))];
+        let jest = |test: &str| [ToolResultMessage { tool_call_id: "t".into(), ..result("bash", &format!("FAIL src/x.test.ts\n  \u{25cf} sums \u{203a} {test}\n"), true) }];
+        for _ in 0..3 {
+            stuck.observe(&edit, &[]);
+            stuck.observe(&run, &jest("adds"));
+        }
+        assert!(stuck.standing().is_some());
+        // It passes: the count starts over.
+        stuck.observe(&run, &[ToolResultMessage { tool_call_id: "t".into(), ..result("bash", "Tests: 3 passed", false) }]);
+        assert!(stuck.standing().is_none());
+        // Another test failing under the same file's header is another failure.
+        for _ in 0..3 {
+            stuck.observe(&edit, &[]);
+            stuck.observe(&run, &jest("adds"));
+        }
+        assert!(stuck.standing().is_some());
+        stuck.observe(&edit, &[]);
+        stuck.observe(&run, &jest("subtracts"));
+        assert!(stuck.standing().is_none(), "a new failure counts from one");
     }
 }
