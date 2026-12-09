@@ -29,9 +29,20 @@ fn start_ref(branch: &str) -> String {
 }
 
 /// The most untracked files copied into a task's worktree: as many as the
-/// agents' own snapshot of a project measures (dove-agent's
-/// `subagent::policy::UNTRACKED_MAX`).
-pub const UNTRACKED_FILES_MAX: usize = 5_000;
+/// agents' own snapshot of a project measures.
+pub const UNTRACKED_FILES_MAX: usize = dove_agent::UNTRACKED_MAX;
+
+/// `git` arguments ending a command with pathspecs for the whole worktree
+/// but caches and installed packages ([`dove_agent::CACHE_DIRS`]): never a
+/// task's work, even where no `.gitignore` says so.
+pub fn with_work_paths<'a>(args: &[&'a str], paths: &'a [String]) -> Vec<&'a str> {
+    args.iter().copied().chain(["--", ":/"]).chain(paths.iter().map(String::as_str)).collect()
+}
+
+/// The exclusions [`with_work_paths`] adds, one per cache folder.
+pub fn not_caches() -> Vec<String> {
+    dove_agent::CACHE_DIRS.iter().map(|dir| format!(":(top,exclude,glob)**/{dir}/**")).collect()
+}
 
 /// The most bytes of untracked files copied into a task's worktree.
 pub const UNTRACKED_BYTES_MAX: u64 = 200 * 1024 * 1024;
@@ -67,8 +78,9 @@ impl std::fmt::Display for LeftOut {
 /// copied as a link.
 pub fn copy_uncommitted(from: &Path, tree: &Path) -> Result<Option<LeftOut>> {
     let from = PathBuf::from(git(from, &["rev-parse", "--show-toplevel"])?.trim());
-    let changed = git(&from, &["diff", "HEAD", "--name-only", "--no-renames", "-z"])?;
-    let untracked = git(&from, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    let caches = not_caches();
+    let changed = git(&from, &with_work_paths(&["diff", "HEAD", "--name-only", "--no-renames", "-z"], &caches))?;
+    let untracked = git(&from, &with_work_paths(&["ls-files", "--others", "--exclude-standard", "-z"], &caches))?;
     let untracked: Vec<&str> = untracked.split('\0').filter(|path| !path.is_empty()).collect();
     let left_out = LeftOut::of(untracked.iter().map(|path| fs::symlink_metadata(from.join(path)).map_or(0, |meta| meta.len())));
     let untracked = if left_out.is_some() { &[][..] } else { &untracked[..] };
@@ -155,7 +167,8 @@ pub fn snapshot(dir: &Path) -> Result<String> {
     if index.exists() {
         fs::copy(&index, &scratch)?;
     }
-    let tree = with_index(dir, &scratch, &["add", "-A"]).and_then(|_| with_index(dir, &scratch, &["write-tree"]));
+    let caches = not_caches();
+    let tree = with_index(dir, &scratch, &with_work_paths(&["add", "-A"], &caches)).and_then(|_| with_index(dir, &scratch, &["write-tree"]));
     let _ = fs::remove_file(&scratch);
     Ok(tree?.trim().to_owned())
 }
@@ -216,9 +229,9 @@ pub struct ChangedSince {
 impl std::fmt::Display for ChangedSince {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let names = self.files.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
-        let count = if self.files.len() == 1 { "1 file".to_owned() } else { format!("{} files", self.files.len()) };
+        let (count, them) = if self.files.len() == 1 { ("1 file".to_owned(), "it") } else { (format!("{} files", self.files.len()), "them") };
         if self.recorded {
-            write!(f, "{count} in {} changed since the task started, and merging would write over them: {names}", self.base)
+            write!(f, "{count} in {} changed since the task started, and merging would write over {them}: {names}", self.base)
         } else {
             write!(f, "{count} uncommitted in {} would be written over by the merge: {names}", self.base)
         }
