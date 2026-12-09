@@ -2,13 +2,18 @@
 //! of it, or a region) as a PNG under `agent_dir/screenshots`, sees it, and
 //! shows it in the chat (`Item::Image`, source `Screenshot`).
 //!
-//! The UI keeps a [`CaptureTarget`] current (the window's id and scale,
-//! the panes' titles and bounds); the tool runs on a tool thread and reads
-//! the pixels through `dove_os::window::capture` (on Windows `PrintWindow`
-//! with DirectComposition content, else the screen; the window server on
-//! macOS; X11's `GetImage` on Linux).
+//! The UI keeps a [`CaptureTarget`] current (each window's id and scale,
+//! the project it shows, its panes' titles and bounds, and which one is in
+//! front); the tool runs on a tool thread, captures the window showing the
+//! calling agent's project, and reads the pixels through
+//! `dove_os::window::capture` (on Windows `PrintWindow` with
+//! DirectComposition content, else the screen; the window server on macOS;
+//! X11's `GetImage` on Linux).
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use dove_agent::tools::{HostTool, ToolCx, ToolOutput, image_output};
 use dove_agents::model::ImageSource;
@@ -16,7 +21,8 @@ use dove_os::window::WindowId;
 use gpui_kit::{Bounds, Pixels, Window};
 use serde_json::{Value, json};
 
-/// What the screenshot tool captures: dove's window, kept current by the UI.
+/// What the screenshot tool captures: dove's windows, kept current by the
+/// UI.
 #[derive(Clone, Default)]
 pub struct CaptureTarget {
     state: Arc<Mutex<TargetState>>,
@@ -24,10 +30,21 @@ pub struct CaptureTarget {
 
 #[derive(Default)]
 struct TargetState {
-    /// The window, once the UI recorded it.
-    window: Option<WindowId>,
+    /// The windows the UI recorded, as it drew them.
+    windows: Vec<Shot>,
+    /// The window in front (the one last worked in).
+    front: Option<gpui_kit::WindowId>,
+}
+
+/// One window the tool can capture.
+#[derive(Clone, Debug, PartialEq)]
+struct Shot {
+    gpui: gpui_kit::WindowId,
+    window: WindowId,
     /// Physical pixels per logical pixel.
     scale: f32,
+    /// The folder of the project it shows; `None` when it shows none.
+    root: Option<PathBuf>,
     /// Pane titles and their bounds in window coordinates (logical px).
     panes: Vec<(String, Bounds<Pixels>)>,
 }
@@ -37,46 +54,95 @@ impl CaptureTarget {
         Self::default()
     }
 
-    /// Capture `window` (its handle and scale factor). Call it again when
-    /// the window's scale may have changed (in render is fine: it's cheap).
-    pub fn set_window(&self, window: &Window) {
+    /// `window` shows the project at `root` (its handle and scale factor);
+    /// `front`: it is the window in front. Call it again when they may
+    /// have changed (in render is fine: it's cheap).
+    pub fn set_window(&self, window: &Window, root: Option<&Path>, front: bool) {
         use raw_window_handle::HasWindowHandle;
         // Fully qualified: `Window::window_handle` is also an inherent method.
-        let id = HasWindowHandle::window_handle(window).ok().and_then(|handle| dove_os::window::id(handle.as_raw()));
+        let Some(id) = HasWindowHandle::window_handle(window).ok().and_then(|handle| dove_os::window::id(handle.as_raw())) else {
+            return;
+        };
+        let gpui = window.window_handle().window_id();
         let mut state = self.state();
-        state.window = id;
-        state.scale = window.scale_factor();
+        let scale = window.scale_factor();
+        match state.windows.iter_mut().find(|shot| shot.gpui == gpui) {
+            Some(shot) => {
+                shot.window = id;
+                shot.scale = scale;
+                if shot.root.as_deref() != root {
+                    shot.root = root.map(Path::to_path_buf);
+                }
+            }
+            None => state.windows.push(Shot { gpui, window: id, scale, root: root.map(Path::to_path_buf), panes: Vec::new() }),
+        }
+        if front {
+            state.front = Some(gpui);
+        }
     }
 
-    /// The panes `pane:<title>` can capture, with their bounds in window
-    /// coordinates.
-    pub fn set_panes(&self, panes: Vec<(String, Bounds<Pixels>)>) {
-        self.state().panes = panes;
+    /// `window` closed: nothing captures it any more.
+    pub fn forget(&self, window: gpui_kit::WindowId) {
+        let mut state = self.state();
+        state.windows.retain(|shot| shot.gpui != window);
+        if state.front == Some(window) {
+            state.front = None;
+        }
     }
 
-    /// The panes' titles and bounds, as last recorded.
+    /// The panes `pane:<title>` can capture in `window`, with their bounds
+    /// in window coordinates.
+    pub fn set_panes(&self, window: gpui_kit::WindowId, panes: Vec<(String, Bounds<Pixels>)>) {
+        if let Some(shot) = self.state().windows.iter_mut().find(|shot| shot.gpui == window) {
+            shot.panes = panes;
+        }
+    }
+
+    /// `window`'s panes' titles and bounds, as last recorded.
     #[cfg(automation)]
-    pub fn panes(&self) -> Vec<(String, Bounds<Pixels>)> {
-        self.state().panes.clone()
+    pub fn panes(&self, window: gpui_kit::WindowId) -> Vec<(String, Bounds<Pixels>)> {
+        self.state().windows.iter().find(|shot| shot.gpui == window).map(|shot| shot.panes.clone()).unwrap_or_default()
     }
 
-    /// The whole client area as RGBA: (width, height, pixels). Call it off
-    /// the UI thread: on Windows the capture waits for the window to paint.
+    /// The whole client area of the window in front as RGBA: (width,
+    /// height, pixels). Call it off the UI thread: on Windows the capture
+    /// waits for the window to paint.
     #[cfg(automation)]
     pub fn capture_rgba(&self) -> Result<(u32, u32, Vec<u8>), String> {
-        let window = self.state().window.ok_or("dove's window isn't available to capture.")?;
+        let window = self.window().ok_or("dove's window isn't available to capture.")?;
         capture_window(window)
     }
 
-    /// The window, once the UI recorded it: what the automation `record`
-    /// (GPUI's Windows frame tap) follows.
-    #[cfg(frame_tap)]
+    /// The window in front, once the UI recorded it: what the automation
+    /// `screenshot` and `record` (GPUI's Windows frame tap) take.
+    #[cfg(automation)]
     pub fn window(&self) -> Option<WindowId> {
-        self.state().window
+        front(&self.state()).map(|shot| shot.window)
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, TargetState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The window in front, else the one recorded last.
+fn front(state: &TargetState) -> Option<&Shot> {
+    state.front.and_then(|front| state.windows.iter().find(|shot| shot.gpui == front)).or_else(|| state.windows.last())
+}
+
+/// The window a screenshot for an agent takes: the one showing its project
+/// (`ours`: whether the agent's work is the project's at that folder), the
+/// innermost when projects nest, the one in front among equals; else the
+/// one in front, with `false` (it shows another project).
+fn pick(state: &TargetState, ours: impl Fn(&Path) -> bool) -> Result<(&Shot, bool), String> {
+    let own = state
+        .windows
+        .iter()
+        .filter(|shot| shot.root.as_deref().is_some_and(&ours))
+        .max_by_key(|shot| (shot.root.as_ref().map_or(0, |root| root.components().count()), state.front == Some(shot.gpui)));
+    match own {
+        Some(shot) => Ok((shot, true)),
+        None => front(state).map(|shot| (shot, false)).ok_or_else(|| "dove's window isn't available to capture.".to_owned()),
     }
 }
 
@@ -148,12 +214,19 @@ impl HostTool for ScreenshotTool {
 impl ScreenshotTool {
     fn capture(&self, args: &Value, cx: &ToolCx) -> Result<ToolOutput, String> {
         let target = args.get("target").and_then(Value::as_str).map(str::trim).unwrap_or("window");
-        let (window, crop, label) = {
+        let (window, crop, label, elsewhere) = {
             let state = self.target.state();
-            let window = state.window.ok_or("dove's window isn't available to capture.")?;
-            let scale = if state.scale > 0.0 { state.scale } else { 1.0 };
-            let (crop, label) = resolve_target(target, args.get("region"), &state.panes, scale)?;
-            (window, crop, label)
+            // The window showing the agent's project (its task worktree's
+            // too), not whichever window drew last.
+            let (shot, own) = pick(&state, |root| crate::tasks::in_project(root)(cx.cwd))?;
+            let scale = if shot.scale > 0.0 { shot.scale } else { 1.0 };
+            let (crop, label) = resolve_target(target, args.get("region"), &shot.panes, scale)?;
+            // No window shows it: the one in front, said so.
+            let elsewhere = (!own).then(|| match &shot.root {
+                Some(root) => format!("no dove window shows this task's project; this is the window in front, showing {}", root.display()),
+                None => "no dove window shows this task's project; this is the window in front".to_owned(),
+            });
+            (shot.window, crop, label, elsewhere)
         };
         let (width, height, pixels) = capture_window(window)?;
         let (width, height, pixels) = match crop {
@@ -173,6 +246,10 @@ impl ScreenshotTool {
             .filter(|caption| !caption.is_empty())
             .map(str::to_owned)
             .unwrap_or(label);
+        let caption = match elsewhere {
+            Some(elsewhere) => format!("{caption} ({elsewhere})"),
+            None => caption,
+        };
         Ok(image_output(&path, Some(caption), ImageSource::Screenshot))
     }
 }
@@ -307,6 +384,40 @@ mod tests {
     use super::*;
     // `gpui_kit::*` brings gpui's `test` macro; keep the built-in one.
     use core::prelude::v1::test;
+
+    fn shot(id: u64, root: Option<&str>) -> Shot {
+        Shot { gpui: gpui_kit::WindowId::from(id), window: WindowId(id as isize), scale: 2.0, root: root.map(PathBuf::from), panes: Vec::new() }
+    }
+
+    /// #300: an agent's screenshot is of the window showing its project,
+    /// not of the window that drew last; else of the one in front, said so.
+    #[test]
+    fn a_screenshot_is_of_the_window_showing_the_agents_project() {
+        let state = TargetState {
+            windows: vec![shot(1, Some("/work/markdown-editor")), shot(2, Some("/work/minecraft-clone")), shot(3, None)],
+            front: Some(gpui_kit::WindowId::from(2)),
+        };
+        let taken = |cwd: &Path| pick(&state, |root| crate::tasks::in_project(root)(cwd)).map(|(shot, own)| (shot.window, own));
+        let md = Path::new("/work/markdown-editor");
+        assert_eq!(taken(&md.join("src")), Ok((WindowId(1), true)), "behind another window, still its own");
+        let tree = crate::shell::branches::task_trees(md).join("task-tables");
+        assert_eq!(taken(&tree), Ok((WindowId(1), true)), "a task on a branch of its own");
+        assert_eq!(taken(Path::new("/work/other")), Ok((WindowId(2), false)), "shown nowhere: the window in front");
+        // Nested projects: the innermost.
+        let nested = TargetState { windows: vec![shot(4, Some("/work")), shot(5, Some("/work/markdown-editor"))], front: None };
+        let inner = pick(&nested, |root| crate::tasks::in_project(root)(&md.join("src"))).unwrap();
+        assert_eq!(inner.0.window, WindowId(5));
+        assert!(pick(&TargetState::default(), |_| true).is_err(), "no window recorded yet");
+    }
+
+    #[test]
+    fn a_closed_window_is_never_captured() {
+        let target = CaptureTarget::new();
+        *target.state() = TargetState { windows: vec![shot(1, Some("/a")), shot(2, Some("/b"))], front: Some(gpui_kit::WindowId::from(1)) };
+        target.forget(gpui_kit::WindowId::from(1));
+        let state = target.state();
+        assert_eq!(pick(&state, |root| root == Path::new("/a")).map(|(shot, own)| (shot.window, own)), Ok((WindowId(2), false)));
+    }
 
     #[test]
     fn targets_resolve_to_physical_crops() {

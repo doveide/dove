@@ -3510,8 +3510,11 @@ impl Focusable for Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Flock's `screenshot` tool captures this window.
-        AgentStore::read_global(cx).capture_target().set_window(window);
+        // Flock's `screenshot` tool captures this window for the agents of
+        // the project it shows.
+        let root = (!self.blank).then(|| self.project.read(cx).root());
+        let front = cx.try_global::<crate::panes::PaneDeps>().is_some_and(|deps| deps.workspace.entity_id() == cx.entity_id());
+        AgentStore::read_global(cx).capture_target().set_window(window, root, front);
         // The focused block follows focus; check only when focus actually
         // moved.
         let focused = window.focused(cx);
