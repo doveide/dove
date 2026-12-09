@@ -824,6 +824,8 @@ pub fn force_delete_branch(root: &Path, name: &str) -> Result<String> {
         }
     }
     cli::git(root, &["branch", "-D", "--quiet", name])?;
+    // A task branch's starting state, kept by dove's task worktrees.
+    let _ = cli::git(root, &["update-ref", "-d", &format!("refs/dove/task-start/{name}")]);
     Ok(tip.trim().to_owned())
 }
 
