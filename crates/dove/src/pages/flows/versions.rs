@@ -174,8 +174,12 @@ impl VersionsView {
         // "Sam's version": who made it, by first name.
         let by = if b.by == "You" { "your".to_owned() } else { format!("{}'s", b.by.split_whitespace().next().unwrap_or(&b.by)) };
         let body = format!("The flow goes back to {by} version. {}'s version stays in the list, so you can come back to it.", self::label(a, now));
-        let (flow, at) = (b.flow.clone(), self.at.clone());
+        let (mut flow, at) = (b.flow.clone(), self.at.clone());
         let current = self.versions.first().map(|version| version.flow.clone());
+        // The flow keeps its own id (its runs are kept by it), whatever the version says.
+        if let Some(current) = &current {
+            flow.id = current.id.clone();
+        }
         let answer = crate::chrome::confirm::Confirm::new(format!("Restore {label}?")).detail(body).cancel("Cancel").choice("Restore").default_choice(1).ask(window, cx);
         cx.spawn_in(window, async move |view, cx| {
             if answer.await != Some(1) {

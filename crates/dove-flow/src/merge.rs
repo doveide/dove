@@ -3,7 +3,9 @@
 //! items (each node, each wire, each of the flow's own fields); an item only
 //! one side changed takes that side, one both changed the same way is kept,
 //! and one both changed differently is a [`Conflict`] the user picks a side
-//! of. Where a node sits never conflicts: yours wins.
+//! of. Where a node sits never conflicts: yours wins. A node or wire each
+//! side added under the same new id (each counted up to `n7`) is two
+//! things, so both are kept.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,7 +14,7 @@ use serde_json::{Map, Value as Json};
 use crate::{
     LoadError,
     diff::{self, node_title},
-    model::{Flow, Node, NodeKind},
+    model::{Flow, Node, NodeId, NodeKind, WireId},
 };
 
 /// One item both sides changed differently.
@@ -45,7 +47,19 @@ pub struct Merge {
 /// `base`, `yours` and `theirs` → the merge, with what conflicts.
 /// `model_name` names model selectors for the conflict lines.
 pub fn merge(base: &Flow, yours: &Flow, theirs: &Flow, model_name: &dyn Fn(&str) -> String) -> Merge {
-    let (b, y, t) = (items(base), items(yours), items(theirs));
+    let theirs = apart(base, yours, theirs);
+    merge_items(items(base), yours, &theirs, model_name)
+}
+
+/// [`merge`] of a flow file both sides added (git has no base side): what
+/// both have differently is a conflict (one id is one node here: both
+/// started from the same flow).
+pub fn merge_added(yours: &Flow, theirs: &Flow, model_name: &dyn Fn(&str) -> String) -> Merge {
+    merge_items(Vec::new(), yours, theirs, model_name)
+}
+
+fn merge_items(b: Vec<(String, Json)>, yours: &Flow, theirs: &Flow, model_name: &dyn Fn(&str) -> String) -> Merge {
+    let (y, t) = (items(yours), items(theirs));
     let mut keys: Vec<String> = y.iter().map(|(key, _)| key.clone()).collect();
     for (key, _) in t.iter().chain(b.iter()) {
         if !keys.contains(key) {
@@ -73,6 +87,18 @@ pub fn merge(base: &Flow, yours: &Flow, theirs: &Flow, model_name: &dyn Fn(&str)
         merged.push((key, value));
     }
     Merge { items: merged, theirs: theirs_items, base: serde_json::to_value(yours).unwrap_or(Json::Null), conflicts }
+}
+
+/// `theirs`' changes since `base` made on `yours` too (Build with AI's
+/// answer to a flow you edited while it thought; the flow's file changed on
+/// disk under your unsaved edits); `None` when one item changed on both
+/// sides differently.
+pub fn onto(base: &Flow, yours: &Flow, theirs: &Flow) -> Option<Flow> {
+    let merge = merge(base, yours, theirs, &|selector| selector.to_owned());
+    if !merge.conflicts.is_empty() {
+        return None;
+    }
+    merge.resolve(&[]).ok()
 }
 
 impl Merge {
@@ -122,6 +148,48 @@ impl Merge {
         flow.graph.wires.retain(|wire| ids.contains(&wire.from.node) && ids.contains(&wire.to.node));
         Ok(flow)
     }
+}
+
+/// `theirs` with each node and wire it added under an id you also added,
+/// with other content, given an id of its own (and its wires following
+/// its node), so the merge keeps both instead of one in the other's place.
+fn apart(base: &Flow, yours: &Flow, theirs: &Flow) -> Flow {
+    fn json(value: &impl serde::Serialize) -> Json {
+        serde_json::to_value(value).unwrap_or(Json::Null)
+    }
+    let differ = |mine: Json, other: Json| unplaced(&Some(mine)) != unplaced(&Some(other));
+    let mut theirs = theirs.clone();
+    let all = [base, yours, &theirs];
+    let mut used: BTreeSet<String> = all.iter().flat_map(|flow| flow.graph.nodes.iter().map(|node| node.id.to_string())).collect();
+    let mut used_wires: BTreeSet<String> = all.iter().flat_map(|flow| flow.graph.wires.iter().map(|wire| wire.id.to_string())).collect();
+    let mut renamed: BTreeMap<NodeId, NodeId> = BTreeMap::new();
+    for node in &mut theirs.graph.nodes {
+        let both = base.graph.node(&node.id).is_none() && yours.graph.node(&node.id).is_some_and(|mine| differ(json(mine), json(&*node)));
+        if both {
+            let fresh = NodeId::new(fresh_id(node.id.as_str(), &mut used));
+            renamed.insert(std::mem::replace(&mut node.id, fresh.clone()), fresh);
+        }
+    }
+    for wire in &mut theirs.graph.wires {
+        for end in [&mut wire.from, &mut wire.to] {
+            if let Some(id) = renamed.get(&end.node) {
+                end.node = id.clone();
+            }
+        }
+        let both = base.graph.wire(&wire.id).is_none() && yours.graph.wire(&wire.id).is_some_and(|mine| differ(json(mine), json(&*wire)));
+        if both {
+            wire.id = WireId::new(fresh_id(wire.id.as_str(), &mut used_wires));
+        }
+    }
+    theirs
+}
+
+/// `n7` → the first of `n1`, `n2`… not in `used` (taken now).
+fn fresh_id(id: &str, used: &mut BTreeSet<String>) -> String {
+    let prefix = id.trim_end_matches(|c: char| c.is_ascii_digit());
+    let fresh = (1..).map(|n| format!("{prefix}{n}")).find(|id| !used.contains(id)).unwrap_or_default();
+    used.insert(fresh.clone());
+    fresh
 }
 
 /// The flow as items: `node:<id>`, `wire:<id>`, `graph:<field>` (beyond
@@ -300,9 +368,14 @@ fn wire_words(_: &Flow, value: &Json) -> String {
 }
 
 /// The three versions git keeps of a conflicted file (`:1:`, `:2:`, `:3:`
-/// of `git show`), parsed; `None` when one doesn't read as a flow.
-pub fn parse_stages(base: &str, yours: &str, theirs: &str) -> Option<(Flow, Flow, Flow)> {
-    Some((crate::parse(base).ok()?, crate::parse(yours).ok()?, crate::parse(theirs).ok()?))
+/// of `git show`; no `:1:` when both sides added the file), parsed; `None`
+/// when one doesn't read as a flow.
+pub fn parse_stages(base: Option<&str>, yours: &str, theirs: &str) -> Option<(Option<Flow>, Flow, Flow)> {
+    let base = match base {
+        Some(base) => Some(crate::parse(base).ok()?),
+        None => None,
+    };
+    Some((base, crate::parse(yours).ok()?, crate::parse(theirs).ok()?))
 }
 
 /// Whether a flow file's text has git's conflict markers in it.

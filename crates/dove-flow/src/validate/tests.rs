@@ -1021,3 +1021,15 @@ fn random_flows_round_trip_byte_stable() {
         assert_eq!(crate::to_json(&again), text, "seed {seed}");
     }
 }
+
+#[test]
+fn two_nodes_or_wires_with_one_id_are_an_error() {
+    let mut flow = parse(REVERSE).unwrap();
+    assert!(validate(&flow).iter().all(|problem| problem.code != "F19"));
+    let twin = Node { at: [0., 600.], ..flow.graph.node(&NodeId::new("n3")).unwrap().clone() };
+    flow.graph.nodes.push(twin);
+    let wire = flow.graph.wire(&WireId::new("w6")).unwrap().clone();
+    flow.graph.wires.push(wire);
+    let found: Vec<Vec<Target>> = validate(&flow).into_iter().filter(|problem| problem.code == "F19").map(|problem| problem.at).collect();
+    assert_eq!(found, [vec![Target::Node { scope: None, node: NodeId::new("n3") }], vec![Target::Wire { scope: None, wire: WireId::new("w6") }]]);
+}
