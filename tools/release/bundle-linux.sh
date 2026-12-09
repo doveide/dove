@@ -23,6 +23,9 @@ name="dove-$version-linux-$arch"
 if [[ -z "$binary" ]]; then
     target="${CARGO_TARGET_DIR:-target}"
     triple="$arch-unknown-linux-gnu"
+    # Every package, dev-dependencies too: build.rs lists them for Settings > About
+    # Dove > Licenses with cargo metadata --offline, and a release build fails without.
+    cargo fetch --locked
     # Keep the line tables in the ELF until objcopy extracts them.
     GGML_NATIVE=OFF CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=off \
         cargo build --release --locked -p dove --target-dir "$target" --target "$triple"

@@ -388,4 +388,22 @@ mod tests {
         assert_eq!(models[0].pricing, Pricing { input: 1.0, output: 2.0, cache_read: 0.0, cache_write: 0.0 });
         assert_eq!(models[0].base_url.as_ref(), "https://api.openai.com/v1");
     }
+
+    /// `bundled.date` is the day this exact snapshot was written, which
+    /// dove's build.rs turns into Settings › Spending's "Updated with Dove ·
+    /// Dec 1". After changing `bundled.json`, set the date and then this
+    /// hash (`shasum -a 256 bundled.json`).
+    #[test]
+    fn the_snapshots_date_is_set_with_the_snapshot() {
+        use sha2::{Digest as _, Sha256};
+        let hash: String = Sha256::digest(BUNDLED.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(
+            hash, "66c7ba8ece4fc3e6d1b566cf177334af8e05fdec0e41a1591d7306fa7ff5e4f7",
+            "bundled.json changed: set bundled.date to the day it did, then this hash"
+        );
+        let date = include_str!("bundled.date").trim();
+        let parts: Vec<u32> = date.split('-').map(|part| part.parse().expect("a number")).collect();
+        assert!(matches!(parts[..], [2025..=9999, 1..=12, 1..=31]), "{date:?} is not a YYYY-MM-DD date");
+        assert_eq!(date.len(), 10);
+    }
 }

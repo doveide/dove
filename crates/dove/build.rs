@@ -10,7 +10,10 @@ fn rev_parse(args: &[&str]) -> Option<String> {
 /// for this target, other than the workspace's own crates), with its
 /// version and license, from `cargo metadata`, for Settings › About Dove ›
 /// Licenses: `$OUT_DIR/licenses.rs` holds `PACKAGES: &[(name, version,
-/// license)]`, sorted by name. Empty when cargo can't say.
+/// license)]`, sorted by name. Empty when cargo can't say, which fails a
+/// release build: a packaged dove must carry the list. `--offline` also
+/// needs the dev-dependencies, which building dove alone never downloads:
+/// the packaging scripts run `cargo fetch --locked` first.
 fn write_licenses() {
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR")).join("licenses.rs");
     println!("cargo:rerun-if-changed=../../Cargo.lock");
@@ -30,6 +33,9 @@ fn write_licenses() {
         },
         Ok(output) => println!("cargo:warning=licenses: cargo metadata failed: {}", String::from_utf8_lossy(&output.stderr).trim()),
         Err(err) => println!("cargo:warning=licenses: could not run cargo metadata: {err}"),
+    }
+    if packages.is_empty() && std::env::var("PROFILE").is_ok_and(|profile| profile == "release") {
+        panic!("licenses: no package list for Settings \u{203a} About Dove \u{203a} Licenses (see the warnings above). Run `cargo fetch --locked`, then build again.");
     }
     let mut code = String::from("pub const PACKAGES: &[(&str, &str, &str)] = &[\n");
     for (name, version, license) in &packages {
@@ -85,6 +91,16 @@ fn dependencies(meta: &serde_json::Value) -> Vec<(String, String, String)> {
     out
 }
 
+/// `2026-02-28` as `Feb 28`; `None` when it isn't a date.
+fn month_and_day(date: &str) -> Option<String> {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let mut parts = date.split('-');
+    let (year, month, day) = (parts.next()?, parts.next()?, parts.next()?);
+    let (month, day) = (month.parse::<usize>().ok()?, day.parse::<u32>().ok()?);
+    let valid = parts.next().is_none() && year.len() == 4 && year.parse::<u32>().is_ok() && (1..=31).contains(&day);
+    Some(format!("{} {day}", MONTHS.get(month.checked_sub(1)?).filter(|_| valid)?))
+}
+
 fn main() {
     write_licenses();
     println!("cargo:rerun-if-changed=../../assets/brand/dove-dark.ico");
@@ -97,18 +113,13 @@ fn main() {
     let commit = rev_parse(&["--short", "HEAD"]).unwrap_or_else(|| "unknown commit".into());
     println!("cargo:rustc-env=DOVE_COMMIT={commit}");
     // When the bundled prices last changed, for Settings › Spending's
-    // "Updated with Dove · Feb 28".
-    println!("cargo:rerun-if-changed=../dove-llm/src/catalog/bundled.json");
-    let prices = Command::new("git")
-        .args(["log", "-1", "--format=%cd", "--date=format:%b %d", "--", "../dove-llm/src/catalog/bundled.json"])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-        .filter(|date| !date.is_empty());
-    let prices = match prices {
-        Some(date) => format!("Updated with Dove \u{b7} {}", date.replace(" 0", " ")),
-        None => "Updated with Dove".into(),
+    // "Updated with Dove · Feb 28": the date kept beside them. Not git's: a
+    // release is built from a clone with one commit, whose date is the build's.
+    println!("cargo:rerun-if-changed=../dove-llm/src/catalog/bundled.date");
+    let date = std::fs::read_to_string("../dove-llm/src/catalog/bundled.date").expect("reading bundled.date");
+    let prices = match month_and_day(date.trim()) {
+        Some(day) => format!("Updated with Dove \u{b7} {day}"),
+        None => panic!("bundled.date is {date:?}, not a YYYY-MM-DD date"),
     };
     println!("cargo:rustc-env=DOVE_PRICES_UPDATED={prices}");
     // `cfg(automation)`: where the automation server runs (src/automation):

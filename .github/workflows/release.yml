@@ -188,6 +188,11 @@ jobs:
         shell: bash
         run: tools/ci/date-by-cache.sh
 
+      # Every package, dev-dependencies too: build.rs lists them for Settings > About Dove >
+      # Licenses with cargo metadata --offline, and a release build fails without.
+      - name: Fetch every package
+        run: cargo fetch --locked
+
       - name: Build dove.exe
         env:
           # whisper.cpp for any x64 CPU (#59), as bundle-windows.ps1 builds it.
