@@ -158,8 +158,12 @@ fn worth_offering(command: &str) -> bool {
 /// The `limit` most frequent commands of a history file's last 2000
 /// entries, ties going to the more recent.
 fn most_frequent(history: &str, limit: usize) -> Vec<SharedString> {
+    // fish keeps a command on each `- cmd: ` line and its time and paths on
+    // the lines below it.
+    let fish = history.lines().any(|line| line.starts_with("- cmd: "));
     let entries: Vec<&str> = history
         .lines()
+        .filter(|line| !fish || line.starts_with("- cmd: "))
         // zsh's extended history: `: 1700000000:0;cargo test`; fish's YAML.
         .map(|line| line.split_once(';').filter(|_| line.starts_with(": ")).map_or(line, |(_, command)| command))
         .map(|line| line.strip_prefix("- cmd: ").unwrap_or(line))
@@ -232,5 +236,11 @@ mod tests {
             assert_eq!(startup_file(r"C:\Program Files\PowerShell\7\pwsh.exe"), "your PowerShell profile");
         }
         assert_eq!(startup_file("/usr/bin/nu"), "its startup files");
+    }
+
+    #[test]
+    fn fish_history_offers_only_its_commands() {
+        let history = "- cmd: cargo test\n  when: 1700000000\n  paths:\n    - src/main.rs\n- cmd: cargo test\n  when: 1700000001\n";
+        assert_eq!(most_frequent(history, 8), vec![SharedString::from("cargo test")]);
     }
 }
