@@ -92,8 +92,8 @@ CREATE TABLE IF NOT EXISTS flow_runs (
 );
 CREATE INDEX IF NOT EXISTS flow_runs_session ON flow_runs(session_id, started_at);
 
--- The project's tree (a git tree id) a built-in run's change is measured
--- from; a resume takes it up.
+-- The project as a built-in run began, its change is measured from (a git
+-- tree id and its big untracked files, as JSON); a resume takes it up.
 CREATE TABLE IF NOT EXISTS flow_run_bases (
     run_id TEXT PRIMARY KEY REFERENCES flow_runs(run_id) ON DELETE CASCADE,
     tree   TEXT NOT NULL
@@ -182,7 +182,8 @@ pub struct SavedRun {
     pub cost_usd: f64,
     /// When it began (ms since the epoch).
     pub started_at: i64,
-    /// The project's tree its change is measured from (the built-in flow's).
+    /// The project its change is measured from (the built-in flow's),
+    /// as `subagent::policy::Base` writes it.
     pub base: Option<String>,
 }
 
@@ -673,7 +674,7 @@ impl SessionStore {
         Ok(())
     }
 
-    /// The project's tree (a git tree id) `run`'s change is measured from.
+    /// The project `run`'s change is measured from (`subagent::policy::Base`).
     pub fn flow_run_base(&self, run: &str, tree: &str) -> anyhow::Result<()> {
         self.db().execute("INSERT OR REPLACE INTO flow_run_bases (run_id, tree) VALUES (?1, ?2)", params![run, tree])?;
         Ok(())
