@@ -2,21 +2,29 @@
 //! open task shows sit in Done by the day they last changed (today's under
 //! Done today, the days before behind "Show 6 earlier tasks"); for the
 //! open ones the board takes the same time, so a task dove reopened on
-//! start keeps its day. One dove's closing cut off says so, not what it
-//! came to: it didn't end.
+//! start keeps its day. One dove's closing cut off is no past task: the
+//! project reopens it when it opens ([`reopen_cut_off`]), and until then
+//! its card says where it stopped, not what it came to.
 
 use std::{
+    cell::RefCell,
     collections::HashMap,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
 };
 
-use dove_agent::{Entry, EntryBody};
+use dove_agent::{Entry, EntryBody, SessionStore};
 use dove_llm::{Content, Message};
-use gpui_kit::SharedString;
+use gpui_kit::{App, AppContext as _, SharedString, Subscription};
 
 use super::board::CameTo;
-use crate::{agents::Interruption, kit::Role, panes::agent::history::Chat, tasks::Outcome};
+use crate::{
+    agents::{AgentStore, AgentStoreEvent, Interruption},
+    kit::Role,
+    panes::agent::history::Chat,
+    tasks::Outcome,
+};
 
 /// The most chats read: a project's history, not every chat ever.
 const CHAT_LIMIT: usize = 300;
@@ -118,12 +126,81 @@ pub fn load(root: &Path, known: &[Past]) -> anyhow::Result<Loaded> {
             }
         }
         let said = said(&entries);
-        let cut_off = dove_agent::session::interrupted_turn(&entries);
-        let agents = store.interrupted_agents(&chat.id)?;
-        let interrupted = (cut_off || agents > 0).then_some(Interruption { agents });
+        let interrupted = interruption(&store, &chat.id, &entries)?;
         loaded.past.push(past(chat, came, said, interrupted));
     }
     Ok(loaded)
+}
+
+/// What dove's closing cut off in chat `id` whose branch is `entries`: its
+/// own turn, or agents it had started; `None` when it ended.
+fn interruption(store: &SessionStore, id: &str, entries: &[Entry]) -> anyhow::Result<Option<Interruption>> {
+    let agents = store.interrupted_agents(id)?;
+    Ok((agents > 0 || dove_agent::session::interrupted_turn(entries)).then_some(Interruption { agents }))
+}
+
+/// The chats in `store` of the project at `root` dove's closing cut off,
+/// with the folder each ran in. Blocking (SQLite): call it off the UI
+/// thread.
+fn cut_off(store: &SessionStore, root: &Path) -> anyhow::Result<Vec<(Arc<str>, PathBuf)>> {
+    let ours = crate::tasks::in_project(root);
+    let mut found = Vec::new();
+    for summary in store.chats(CHAT_LIMIT)? {
+        let session = summary.session;
+        if ours(&session.cwd) && interruption(store, &session.id, &store.branch(&session.id)?)?.is_some() {
+            found.push((session.id, session.cwd));
+        }
+    }
+    Ok(found)
+}
+
+/// The project at `root` opens: the tasks dove's closing cut off in it go
+/// on as tasks again, each in the folder it ran in, as the ones its agents
+/// panel kept do (a task started while another project was shown isn't in
+/// that panel's layout). Each waits in Needs you with Resume (or goes on by
+/// itself, with Resume interrupted tasks on), counted wherever tasks are,
+/// whether the board was ever opened or not. A chat a task already shows,
+/// or whose folder is gone, is left alone.
+pub fn reopen_cut_off(root: PathBuf, cx: &mut App) {
+    if root.as_os_str().is_empty() {
+        return;
+    }
+    let read = cx.background_spawn(async move { cut_off(&*dove_agents::native::sessions()?, &root) });
+    cx.spawn(async move |cx| {
+        match read.await {
+            Ok(found) if !found.is_empty() => cx.update(|cx| reopen_once_startable(found, cx)),
+            Ok(_) => {},
+            Err(error) => log::warn!("reading the project's interrupted tasks failed: {error:#}"),
+        }
+    })
+    .detach();
+}
+
+/// Reopen `found` now when an agent can start, else once one can.
+fn reopen_once_startable(found: Vec<(Arc<str>, PathBuf)>, cx: &mut App) {
+    if reopen(&found, cx) {
+        return;
+    }
+    let waiting: Rc<RefCell<Option<Subscription>>> = Rc::default();
+    let held = waiting.clone();
+    let store = AgentStore::global(cx);
+    *waiting.borrow_mut() = Some(cx.subscribe(&store, move |_, event: &AgentStoreEvent, cx| {
+        if matches!(event, AgentStoreEvent::Changed) && reopen(&found, cx) {
+            held.borrow_mut().take();
+        }
+    }));
+}
+
+/// Start each of `found` no task shows yet; false while no agent can start.
+fn reopen(found: &[(Arc<str>, PathBuf)], cx: &mut App) -> bool {
+    let store = AgentStore::global(cx);
+    let Some(info) = store.read(cx).startable().cloned() else { return false };
+    for (id, cwd) in found {
+        if cwd.is_dir() && store.read(cx).session_of_chat(id, cx).is_none() {
+            store.update(cx, |store, cx| store.start_restored(&info, cwd.clone(), Some(id.clone()), cx));
+        }
+    }
+    true
 }
 
 /// A saved transcript's first prompt (without the project digest opening
@@ -269,5 +346,43 @@ mod tests {
         let opening = Message::User(UserMessage { content: vec![text(&digest), text("Make the engine stronger")], timestamp: 0 });
         let entry = Entry { id: "e1".into(), parent_id: None, seq: 0, created_at: 0, body: EntryBody::Message { message: opening } };
         assert_eq!(super::said(&[entry]).0.as_deref(), Some("Make the engine stronger"));
+    }
+
+    /// A project opening finds what dove's closing cut off in it (its own
+    /// turn, or an agent still at work), not what ended or another
+    /// project's.
+    #[test]
+    fn a_project_finds_the_tasks_dove_closing_cut_off_in_it() {
+        use dove_agent::{
+            EntryBody, SessionStore,
+            session::context::{TURN_END, TURN_START},
+        };
+        use dove_llm::{Content, Message, UserMessage};
+        let dir = std::env::temp_dir().join(format!("dove-cut-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (project, other) = (dir.join("project"), dir.join("other"));
+        for folder in [&project, &other] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let (project, other) = (std::fs::canonicalize(project).unwrap(), std::fs::canonicalize(other).unwrap());
+        let store = SessionStore::open(&dir.join("agent")).unwrap();
+        let turn = |kind: &str| EntryBody::Custom { custom_type: kind.into(), data: serde_json::Value::Null };
+        let asked = |text: &str| EntryBody::Message {
+            message: Message::User(UserMessage { content: vec![Content::Text { text: text.into(), text_signature: None }], timestamp: 0 }),
+        };
+        let chat = |cwd: &std::path::Path, entries: Vec<EntryBody>| {
+            let id = store.create(cwd).unwrap().id;
+            for entry in entries {
+                store.append(&id, entry).unwrap();
+            }
+            id
+        };
+        let cut = chat(&project, vec![turn(TURN_START), asked("build it")]);
+        chat(&project, vec![turn(TURN_START), asked("fix it"), turn(TURN_END)]);
+        chat(&other, vec![turn(TURN_START), asked("elsewhere")]);
+        let found: Vec<_> = super::cut_off(&store, &project).unwrap().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(found, [cut]);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
