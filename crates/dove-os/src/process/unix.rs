@@ -205,6 +205,10 @@ pub(super) fn is_elevated() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+pub(super) fn can_elevate() -> bool {
+    false
+}
+
 pub(super) fn relaunch_elevated(_args: &[OsString], _refused: &str) -> crate::Result<()> {
     Err(crate::Error::Unsupported("dove runs as the user here, never as root"))
 }

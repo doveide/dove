@@ -71,10 +71,10 @@ pub const SETTINGS: &[Setting] = &[
     Setting::new(RUN_AS_ADMIN, Page::General, "Starting up", "Run Dove as administrator", Def::Bool(false), Control::Toggle)
         .desc(
             "The profiler records without asking Windows each time. Windows then blocks dragging files and folders \
-             in from File Explorer, and terminals end when Dove closes. Applies the next time Dove starts.",
+             in from File Explorer, and terminals end when Dove closes. Applies the next time Dove starts. Only on an administrator account.",
         )
         .words("admin administrator elevated elevation uac profiler profiling record drag drop explorer terminal daemon")
-        .when(on_windows),
+        .when(admin_account),
     Setting::new(AUTO_SAVE, Page::General, "Files", "Save automatically", Def::Int(0), Control::Select(AUTO_SAVE_CHOICES))
         .desc("Saved files are what agents and the terminal see.")
         .words("autosave delay")
@@ -109,8 +109,10 @@ pub const SETTINGS: &[Setting] = &[
 ];
 
 /// Running as administrator is a Windows matter.
-fn on_windows(_: &App) -> bool {
-    cfg!(windows)
+/// An administrator's account on Windows: running elevated, or able to be
+/// (a standard account can't run Dove as itself with administrator rights).
+fn admin_account(_: &App) -> bool {
+    cfg!(windows) && (dove_os::process::is_elevated() || dove_os::process::can_elevate())
 }
 
 /// Live Share's conflicting-edits choice, kept with the agents' guards.

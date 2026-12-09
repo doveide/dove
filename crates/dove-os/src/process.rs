@@ -276,6 +276,14 @@ pub fn is_elevated() -> bool {
     imp::is_elevated()
 }
 
+/// Whether dove runs under an administrator account with its rights held
+/// back (Windows' limited token), so [`relaunch_elevated`] asks only for a
+/// yes, in the same account. A standard account would be asked for another
+/// account's password and run as that account. Never off Windows.
+pub fn can_elevate() -> bool {
+    imp::can_elevate()
+}
+
 /// Start this binary again with administrator rights and `args`, through
 /// UAC: `Ok` once the elevated copy has started (the caller then exits).
 /// When the user says no, `refused` is shown in a message box and an error
