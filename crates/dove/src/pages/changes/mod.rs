@@ -153,8 +153,12 @@ pub struct ChangesPage {
     menu: Option<menu::Open>,
     dialog: Option<Dialog>,
     banner: Option<Banner>,
-    /// A git operation under way ("Pushing…").
+    /// A git operation under way ("Pushing…"): the last started of
+    /// `running`.
     busy: Option<SharedString>,
+    /// Every operation under way, in the order started: a push still runs
+    /// after a staging started and finished.
+    running: Vec<SharedString>,
     /// The last push was turned away: the remote has commits this branch
     /// does not. The left column says so and offers Pull, then push.
     push_rejected: bool,
@@ -241,6 +245,7 @@ impl ChangesPage {
             dialog: None,
             banner: None,
             busy: None,
+            running: Vec::new(),
             push_rejected: false,
             push_replaces: None,
             pushed_hint: false,
@@ -304,8 +309,8 @@ impl ChangesPage {
             .git()
             .map(|git| git.files.iter().filter(|file| model::Staged::of(file) == model::Staged::Partly).map(|file| file.path.clone()).collect())
             .unwrap_or_default();
-        let file = self.side.file.clone();
-        let job = cx.background_executor().spawn(async move { repo::read(&root, &partly, file.as_ref().map(|(path, line)| (path.as_str(), *line))) });
+        let (file, history) = (self.side.file.clone(), self.side.history);
+        let job = cx.background_executor().spawn(async move { repo::read(&root, &partly, file.as_ref().map(|(path, line)| (path.as_str(), *line)), history) });
         self.reading = Some(cx.spawn(async move |this, cx| {
             let read = job.await;
             let _ = this.update(cx, |this, cx| {
@@ -417,13 +422,14 @@ impl ChangesPage {
         cx: &mut Context<Self>,
     ) {
         let Some(root) = self.root.clone() else { return };
-        self.busy = Some(format!("{label}\u{2026}").into());
+        let label: SharedString = format!("{label}\u{2026}").into();
+        self.start_busy(label.clone());
         cx.notify();
         let job = cx.background_executor().spawn(async move { work(root) });
         cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.busy = None;
+                this.end_busy(&label);
                 done(this, result, window, cx);
                 this.deps.project.update(cx, |project, cx| project.refresh_git(cx));
                 this.git_changed(cx);
@@ -431,6 +437,21 @@ impl ChangesPage {
             });
         })
         .detach();
+    }
+
+    /// An operation labelled `label` starts: it is what the page shows busy.
+    fn start_busy(&mut self, label: SharedString) {
+        self.running.push(label.clone());
+        self.busy = Some(label);
+    }
+
+    /// The operation labelled `label` ended: busy shows the last one still
+    /// running, if any.
+    fn end_busy(&mut self, label: &SharedString) {
+        if let Some(ix) = self.running.iter().position(|running| running == label) {
+            self.running.remove(ix);
+        }
+        self.busy = self.running.last().cloned();
     }
 
     /// Tell the user `message` went wrong.

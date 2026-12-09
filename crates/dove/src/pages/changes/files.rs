@@ -708,14 +708,15 @@ impl ChangesPage {
 
     /// The remote turned the push away.
     fn render_rejected(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
-        let waiting = self.snapshot.as_ref().map_or(0, |snapshot| snapshot.incoming.len());
+        let waiting = self.snapshot.as_ref().map_or(0, |snapshot| snapshot.incoming_count);
+        let remote = if self.snapshot.as_ref().is_some_and(|snapshot| snapshot.github) { "GitHub" } else { "The remote" };
         let replaces = self.push_replaces.is_some();
         let words = match waiting {
             // Your own commits from before an amend or an undo.
             _ if replaces => "The remote still has the commit you amended or undid. Push to replace it with yours, or pull it back in first.".to_string(),
             0 => "The remote has commits on this branch that you don't have yet. Pull them first, then push again.".to_string(),
-            1 => "GitHub has 1 commit on this branch that you don't have yet. Pull it first, then push again.".to_string(),
-            n => format!("GitHub has {n} commits on this branch that you don't have yet. Pull them first, then push again."),
+            1 => format!("{remote} has 1 commit on this branch that you don't have yet. Pull it first, then push again."),
+            n => format!("{remote} has {n} commits on this branch that you don't have yet. Pull them first, then push again."),
         };
         div()
             .pt(px(12.))

@@ -337,6 +337,13 @@ pub fn repo(root: &Path) -> Result<(String, String), GhError> {
     parse::repo(&json).ok_or(GhError::NoRemote)
 }
 
+/// The web address of the repository of `root`, on whichever GitHub host
+/// it is (github.com, or a GitHub Enterprise server).
+pub fn repo_url(root: &Path) -> Result<String, GhError> {
+    let json = gh(&["repo", "view", "--json", "url"], root, None)?;
+    parse::repo_url(&json).ok_or(GhError::NoRemote)
+}
+
 const PR_FIELDS: &str = "number title isDraft updatedAt mergedAt url author{login} headRefName baseRefName reviewDecision \
     commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename \
     ...on CheckRun{status conclusion} ...on StatusContext{state}}}}}}} \

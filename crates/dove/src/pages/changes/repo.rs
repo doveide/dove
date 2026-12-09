@@ -14,8 +14,12 @@ use dove_git::{
     sync::{self, LastFetch, MergeState},
 };
 
-/// Commits the history lists.
+/// Commits the history lists at first, and how many more each "Show more"
+/// adds.
 pub const HISTORY: usize = 60;
+
+/// Incoming commits listed at most; the rest are counted.
+pub const INCOMING: usize = 50;
 
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
@@ -33,8 +37,12 @@ pub struct Snapshot {
     pub me: Option<String>,
     /// The agents each commit names as having helped, by id.
     pub assisted: HashMap<String, Vec<String>>,
-    /// Commits on the upstream not merged yet.
+    /// Commits on the upstream not merged yet, the newest [`INCOMING`].
     pub incoming: Vec<CommitInfo>,
+    /// How many commits on the upstream are not merged yet.
+    pub incoming_count: usize,
+    /// The upstream's remote is on github.com.
+    pub github: bool,
     /// For a partly staged file: its blocks staged and its blocks in all.
     pub blocks: HashMap<String, (usize, usize)>,
     /// The repository has no commit yet.
@@ -46,21 +54,28 @@ pub struct Snapshot {
 
 /// Read the repository at `root`. `partly`: the files with both staged and
 /// unstaged changes; `file`: the history of this file only (of one line of
-/// it, when a line is given).
-pub fn read(root: &Path, partly: &[String], file: Option<(&str, Option<u32>)>) -> anyhow::Result<Snapshot> {
-    let log = dove_git::log::read_log(root, &LogScope::Revisions(vec!["HEAD".into()]), HISTORY)?;
+/// it, when a line is given); `history`: how many commits to list.
+pub fn read(root: &Path, partly: &[String], file: Option<(&str, Option<u32>)>, history: usize) -> anyhow::Result<Snapshot> {
+    let log = dove_git::log::read_log(root, &LogScope::Revisions(vec!["HEAD".into()]), history)?;
     let unborn = log.refs.head.is_none();
     let commits = match file {
-        Some((path, Some(line))) if !unborn => sync::line_log(root, path, line, HISTORY)?,
-        Some((path, None)) if !unborn => sync::file_log(root, path, HISTORY)?,
+        Some((path, Some(line))) if !unborn => sync::line_log(root, path, line, history)?,
+        Some((path, None)) if !unborn => sync::file_log(root, path, history)?,
         _ => log.commits,
     };
+    let upstream = sync::upstream(root);
+    let github = upstream
+        .as_deref()
+        .and_then(|upstream| dove_git::branchwork::remote_url(root, upstream.split('/').next()?))
+        .is_some_and(|url| url.to_ascii_lowercase().contains("github.com"));
+    let (incoming, incoming_count) = sync::incoming(root, INCOMING).unwrap_or_default();
     let ids: Vec<String> = commits.iter().map(|commit| commit.id.clone()).collect();
     let remote = sync::remotes(root).is_ok_and(|remotes| !remotes.is_empty());
     Ok(Snapshot {
         // With no remote there is nowhere to push to.
         push: if remote { sync::push_count(root).unwrap_or(0) } else { 0 },
-        upstream: sync::upstream(root),
+        upstream,
+        github,
         merge: sync::merge_state(root)?,
         fetched: sync::last_fetch(root),
         remote,
@@ -69,7 +84,8 @@ pub fn read(root: &Path, partly: &[String], file: Option<(&str, Option<u32>)>) -
         log: commits,
         refs: log.refs,
         me: log.me,
-        incoming: sync::incoming(root).unwrap_or_default(),
+        incoming,
+        incoming_count,
         blocks: partly.iter().filter_map(|path| Some((path.clone(), staged_blocks(root, path)?))).collect(),
         unborn,
         done: sync::branches(root).map(|branches| branches.local.into_iter().filter(|branch| branch.merged).map(|branch| branch.name).collect()).unwrap_or_default(),
@@ -110,7 +126,7 @@ mod tests {
         std::fs::write(root.join("a.txt"), "a\n").unwrap();
         git(&root, &["add", "a.txt"]);
         git(&root, &["-c", "user.name=Dove Test", "-c", "user.email=dove@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "one"]);
-        let snapshot = read(&root, &[], None).unwrap();
+        let snapshot = read(&root, &[], None, HISTORY).unwrap();
         let _ = std::fs::remove_dir_all(&root);
         assert!(!snapshot.remote);
         assert_eq!(snapshot.push, 0);

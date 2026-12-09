@@ -1189,7 +1189,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   picked file's diff, Unified or Split, hunk by hunk under the code each is in, with Keep
   and Undo for an agent's hunk and Stage, Unstage and Undo for yours, the same for one
   line under the pointer or lines dragged over in the numbers. Right: History (the commit
-  rail, a commit's ⋯ menu: show, explain, check out, branch from here, revert, copy hash,
+  rail, Show more for older commits, a commit's ⋯ menu: show, explain, check out, branch from here, revert, copy hash,
   open on GitHub), Branches (find, new, switch, delete merged) and Pull requests (`gh`,
   with Pre-review with AI). Reviewing a task goes through its files with Viewed and Next
   file, Keep or Undo per file or all, and what the task was about; when every file is kept

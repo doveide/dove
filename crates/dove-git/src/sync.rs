@@ -62,7 +62,7 @@ pub fn remotes(root: &Path) -> Result<Vec<String>> {
 /// `origin` (or the only remote) and that becomes its upstream.
 pub fn push(root: &Path) -> Result<()> {
     if upstream(root).is_some() {
-        return cli::git(root, &["push", "--quiet"]).map(drop);
+        return cli::git_within(root, &["push", "--quiet"], cli::NETWORK_LIMIT).map(drop);
     }
     let remotes = remotes(root)?;
     let Some(remote) = remotes.iter().find(|name| *name == "origin").or(remotes.first()) else {
@@ -72,7 +72,7 @@ pub fn push(root: &Path) -> Result<()> {
     if branch == "HEAD" {
         bail!("No branch is checked out, so there is nothing to push. Make a branch first.");
     }
-    cli::git(root, &["push", "--quiet", "--set-upstream", remote, &branch]).map(drop)
+    cli::git_within(root, &["push", "--quiet", "--set-upstream", remote, &branch], cli::NETWORK_LIMIT).map(drop)
 }
 
 /// Whether a failed push was turned away because the remote has commits
@@ -115,7 +115,7 @@ pub fn push_replacing(root: &Path, expected: &str) -> Result<()> {
     let remote = cli::git(root, &["config", "--get", &format!("branch.{branch}.remote")])?;
     let merge = cli::git(root, &["config", "--get", &format!("branch.{branch}.merge")])?;
     let merge = merge.trim();
-    cli::git(root, &["push", "--quiet", &format!("--force-with-lease={merge}:{expected}"), remote.trim(), &format!("HEAD:{merge}")]).map(drop)
+    cli::git_within(root, &["push", "--quiet", &format!("--force-with-lease={merge}:{expected}"), remote.trim(), &format!("HEAD:{merge}")], cli::NETWORK_LIMIT).map(drop)
 }
 
 /// How a pull ended.
@@ -151,7 +151,7 @@ pub fn pull(root: &Path, mode: PullMode) -> Result<Pulled> {
         PullMode::Merge => &["pull", "--no-rebase", "--no-edit", "--quiet"],
         PullMode::Rebase => &["pull", "--rebase", "--autostash", "--quiet"],
     };
-    match cli::git(root, how) {
+    match cli::git_within(root, how, cli::NETWORK_LIMIT) {
         Ok(_) => {
             let after = cli::git(root, &["rev-parse", "HEAD"])?;
             Ok(if before == after { Pulled::UpToDate } else { Pulled::Merged })
@@ -504,12 +504,15 @@ pub fn resolve_by_deleting(root: &Path, path: &str) -> Result<()> {
 }
 
 /// The commits the upstream has that the checked-out branch does not,
-/// newest first (as last fetched).
-pub fn incoming(root: &Path) -> Result<Vec<CommitInfo>> {
+/// newest first (as last fetched), at most `limit`, and how many there are
+/// in all.
+pub fn incoming(root: &Path, limit: usize) -> Result<(Vec<CommitInfo>, usize)> {
     if upstream(root).is_none() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
-    log_lines(&cli::git(root, &["log", LOG_FORMAT, "HEAD..@{u}"])?)
+    let commits = log_lines(&cli::git(root, &["log", LOG_FORMAT, &format!("-{limit}"), "HEAD..@{u}"])?)?;
+    let all = if commits.len() < limit { commits.len() } else { count(root, &["rev-list", "--count", "HEAD..@{u}"])? };
+    Ok((commits, all))
 }
 
 /// What [`log_lines`] reads.
