@@ -46,6 +46,14 @@ pub fn supported() -> bool {
         .all(window::supported)
 }
 
+/// Whether this OS (and session) can show the driving windows (the bar,
+/// the outline, the steps and the heads-up): placed, on top, never taking
+/// the focus, the outline letting clicks through. No region: macOS has
+/// them too.
+pub fn driving_supported() -> bool {
+    [Op::Place, Op::NoActivate, Op::ClickThrough, Op::Screens].into_iter().all(window::supported)
+}
+
 fn os_rect(rect: Rect) -> window::Rect {
     window::Rect::new(rect.x, rect.y, rect.w, rect.h)
 }
@@ -165,4 +173,18 @@ pub fn clear_backdrop(native: Native) {
 /// back behind it.
 pub fn fullscreen_app() -> bool {
     window::fullscreen_app().unwrap_or(false)
+}
+
+// Only macOS's answers are pinned here.
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    /// macOS has no window regions for the dock, but the driving windows
+    /// (and so the heads-up) need none.
+    #[test]
+    fn macos_shows_the_driving_windows_without_the_dock() {
+        assert!(!supported());
+        assert!(driving_supported());
+    }
 }

@@ -127,6 +127,11 @@ pub(super) fn check() -> Result<()> {
     Ok(())
 }
 
+/// A window's kind and elements are read through Accessibility.
+pub(super) fn reads_windows() -> bool {
+    unsafe { AXIsProcessTrusted() }
+}
+
 fn os(text: impl Into<String>) -> Error {
     Error::Os(text.into())
 }
@@ -241,23 +246,17 @@ pub(super) fn windows() -> Result<Vec<Window>> {
     let me = std::process::id() as i32;
     let front = frontmost_pid();
     let mut foreground_found = false;
-    let mut titles: Vec<(i32, Vec<(u32, String)>)> = Vec::new();
+    // Each app is asked for its windows once, and only an app with a window
+    // to ask about (a title to read, an off-screen window): one that doesn't
+    // answer would cost its wait for every window.
+    let mut apps: Vec<(i32, Vec<(u32, Ax)>)> = Vec::new();
     Ok(infos(kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements, kCGNullWindowID)
         .into_iter()
         .filter(|info| info.layer == 0)
         .map(|info| {
             let title = match info.name.clone() {
                 Some(name) if recording => name,
-                _ => {
-                    let ix = match titles.iter().position(|(pid, _)| *pid == info.pid) {
-                        Some(ix) => ix,
-                        None => {
-                            titles.push((info.pid, ax_titles(info.pid)));
-                            titles.len() - 1
-                        },
-                    };
-                    titles[ix].1.iter().find(|(id, _)| *id == info.id).map(|(_, title)| title.clone()).unwrap_or_default()
-                },
+                _ => app_window(&mut apps, info.pid, info.id).and_then(|ax| ax.string("AXTitle")).unwrap_or_default(),
             };
             let foreground = !foreground_found && info.onscreen && Some(info.pid) == front;
             foreground_found |= foreground;
@@ -269,23 +268,43 @@ pub(super) fn windows() -> Result<Vec<Window>> {
                 pid: info.pid as u32,
                 bounds: info.bounds,
                 visible: info.onscreen && info.alpha > 0.0,
-                minimized: !info.onscreen && ax_window(info.pid, info.id).is_some_and(|ax| ax.bool("AXMinimized") == Some(true)),
+                minimized: !info.onscreen && app_window(&mut apps, info.pid, info.id).is_some_and(|ax| ax.bool("AXMinimized") == Some(true)),
                 foreground,
             }
         })
         .collect())
 }
 
-/// The titles of process `pid`'s windows, by window id, as Accessibility
-/// reads them.
-fn ax_titles(pid: i32) -> Vec<(u32, String)> {
+/// How long a listing waits for an app's answer, in seconds.
+const LISTING_PATIENCE: f32 = 0.25;
+
+/// Window `id` of process `pid` as Accessibility reads it, the process's
+/// windows asked for once into `apps`.
+fn app_window(apps: &mut Vec<(i32, Vec<(u32, Ax)>)>, pid: i32, id: u32) -> Option<Ax> {
+    let ix = match apps.iter().position(|(of, _)| *of == pid) {
+        Some(ix) => ix,
+        None => {
+            apps.push((pid, ax_windows(pid)));
+            apps.len() - 1
+        },
+    };
+    apps[ix].1.iter().find(|(of, _)| *of == id).map(|(_, ax)| ax.clone())
+}
+
+/// Process `pid`'s windows as Accessibility reads them, by window id, each
+/// waiting [`LISTING_PATIENCE`] at most for an answer.
+fn ax_windows(pid: i32) -> Vec<(u32, Ax)> {
     if unsafe { !AXIsProcessTrusted() } {
         return Vec::new();
     }
-    Ax::application(pid)
-        .children("AXWindows")
+    let app = Ax::application(pid);
+    unsafe { AXUIElementSetMessagingTimeout(app.0, LISTING_PATIENCE) };
+    app.children("AXWindows")
         .into_iter()
-        .filter_map(|window| Some((window.window_id()?, window.string("AXTitle").unwrap_or_default())))
+        .filter_map(|window| {
+            unsafe { AXUIElementSetMessagingTimeout(window.0, LISTING_PATIENCE) };
+            Some((window.window_id()?, window))
+        })
         .collect()
 }
 
@@ -567,7 +586,9 @@ impl Ax {
         if self.set("AXSelected", &CFBoolean::true_value().as_CFType()) == AX_SUCCESS {
             return Some("Selected");
         }
-        if has("AXShowMenu") && self.perform("AXShowMenu") == AX_SUCCESS {
+        // Elsewhere (a text field) AXShowMenu is the context menu, not what
+        // a click does.
+        if has("AXShowMenu") && expands_by_menu(&self.raw_role().0) && self.perform("AXShowMenu") == AX_SUCCESS {
             return Some("Expanded");
         }
         None
@@ -577,6 +598,12 @@ impl Ax {
     pub(super) fn click_point(&self) -> Option<(i32, i32)> {
         self.bounds().ok().filter(|bounds| !bounds.is_empty()).map(|bounds| bounds.center())
     }
+}
+
+/// Whether an element of Accessibility role `role` opens its list through
+/// `AXShowMenu`, as a click on it does.
+fn expands_by_menu(role: &str) -> bool {
+    matches!(role, "AXPopUpButton" | "AXMenuButton" | "AXComboBox" | "AXMenuBarItem")
 }
 
 /// UI Automation's name for an Accessibility role.
@@ -735,16 +762,30 @@ fn focused_window() -> Option<(i32, Option<u32>, String)> {
 }
 
 /// Whether a window of `pid` with id `id` belongs to `window`: it is the
-/// window, or a sheet, menu or popup of its app over it.
+/// window, or a sheet, dialog, menu or popup of its app over it (not
+/// another of its documents that overlaps it).
 fn belongs(pid: i32, id: Option<u32>, window: &Window) -> bool {
     if pid as u32 != window.pid {
         return false;
     }
     match id {
         Some(id) if id as isize == window.id => true,
-        Some(id) => info(id as isize).is_some_and(|other| other.layer != 0 || window.bounds.contains(other.bounds.center())),
+        Some(id) => info(id as isize).is_some_and(|other| {
+            other.layer != 0
+                || (window.bounds.contains(other.bounds.center())
+                    && ax_window(pid, id).is_some_and(|ax| {
+                        let (role, subrole) = ax.raw_role();
+                        over_its_window(&role, subrole.as_deref())
+                    }))
+        }),
         None => false,
     }
+}
+
+/// Whether a window of Accessibility role `role` (and `subrole`) is one its
+/// app shows over another of its windows, not a window of its own.
+fn over_its_window(role: &str, subrole: Option<&str>) -> bool {
+    matches!(role, "AXSheet" | "AXDrawer" | "AXPopover") || matches!(subrole, Some("AXDialog" | "AXSystemDialog" | "AXFloatingWindow"))
 }
 
 pub(super) fn foreground_is(window: &Window) -> Result<()> {
@@ -807,14 +848,15 @@ pub(super) fn focus(window: &Window) -> Result<()> {
 }
 
 /// The window a click at `point` lands on: the front one there, dove's own
-/// ones left out unless `window` is one (its overlays let clicks through).
+/// ones that let clicks through left out (the outline), unless `window` is
+/// dove's.
 fn window_at(point: (i32, i32), window: &Window) -> Option<Info> {
     let me = std::process::id() as i32;
     infos(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID).into_iter().find(|info| {
         info.alpha > 0.0
             && info.layer < 1000
             && info.bounds.contains(point)
-            && (info.pid != me || window.pid == me as u32)
+            && (info.pid != me || window.pid == me as u32 || !crate::window::passes_clicks(crate::window::WindowId(info.id as isize)))
             && !info.owner.is_empty()
     })
 }
@@ -880,8 +922,10 @@ pub(super) fn move_pointer(point: (i32, i32)) -> Result<()> {
         None => (CGEventType::MouseMoved, CGMouseButton::Left),
     };
     post(CGEvent::new_mouse_event(source()?, kind, at, button))?;
-    let now = pointer()?;
-    if (now.x - at.x).abs() > 2.0 || (now.y - at.y).abs() > 2.0 {
+    // The event is posted, not handled, by the time `post` returns: give
+    // the window server a moment to move the pointer.
+    let there = || pointer().is_ok_and(|now| (now.x - at.x).abs() <= 2.0 && (now.y - at.y).abs() <= 2.0);
+    if !wait_for(Duration::from_millis(100), there) {
         return Err(os("macOS didn't let me move the pointer. Nothing was clicked."));
     }
     Ok(())
@@ -1006,12 +1050,13 @@ fn flag(modifier: u16) -> CGEventFlags {
 
 pub(super) fn press(mods: &[u16], key: Key) -> Result<()> {
     trusted()?;
-    let (code, text) = match key {
-        Key::Vk(vk) => (mac_key(vk).ok_or_else(|| os(format!("Key 0x{vk:02X} has no key on a Mac keyboard.")))?, None),
-        Key::Char(c) => (0, Some(c.to_string())),
-    };
+    let (code, shift, text) = chord_key(&LAYOUT.lock().unwrap_or_else(PoisonError::into_inner), key)?;
+    let mut mods = mods.to_vec();
+    if shift && !mods.contains(&VK_SHIFT) {
+        mods.push(VK_SHIFT);
+    }
     let mut flags = CGEventFlags::empty();
-    for &modifier in mods {
+    for &modifier in &mods {
         flags |= flag(modifier);
         key_event(mac_key(modifier).unwrap_or_default(), true, flags, None)?;
     }
@@ -1022,6 +1067,141 @@ pub(super) fn press(mods: &[u16], key: Key) -> Result<()> {
         key_event(mac_key(modifier).unwrap_or_default(), false, flags, None)?;
     }
     Ok(())
+}
+
+// ---- the keyboard layout ----
+//
+// A shortcut is the key the layout types its letter with: ⌘A is key Q's
+// position on AZERTY. The Text Input Sources API traps off the main
+// thread, so dove reads the layout there ([`read_keyboard_layout`]) and
+// chords use what it read.
+
+/// A key of a keyboard layout: the character it types, its key code, and
+/// whether Shift is held for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LayoutKey {
+    c: char,
+    code: u16,
+    shift: bool,
+}
+
+/// The current layout's keys as last read; empty until read (the fixed US
+/// key codes of [`mac_key`] then).
+static LAYOUT: Mutex<Vec<LayoutKey>> = Mutex::new(Vec::new());
+
+/// The key codes of a Mac keyboard's typing keys (`kVK_ANSI_A` to
+/// `kVK_ANSI_Grave`, ISO's extra key included).
+const TYPING_KEYS: std::ops::Range<u16> = 0..0x33;
+
+/// The keys of a layout `translate` reads (a key code and Shift to the
+/// character it types): each character with its first key, without Shift
+/// where it can.
+fn layout_keys(translate: impl Fn(u16, bool) -> Option<char>) -> Vec<LayoutKey> {
+    let mut keys: Vec<LayoutKey> = Vec::new();
+    for shift in [false, true] {
+        for code in TYPING_KEYS {
+            if let Some(c) = translate(code, shift).filter(|c| !c.is_control())
+                && !keys.iter().any(|key| key.c == c)
+            {
+                keys.push(LayoutKey { c, code, shift });
+            }
+        }
+    }
+    keys
+}
+
+/// The key code `key` is pressed with on `layout`, whether Shift goes with
+/// it, and the text its event carries. A letter or digit is the key that
+/// types it without Shift (else the US key's place); a character is the key
+/// that types it.
+fn chord_key(layout: &[LayoutKey], key: Key) -> Result<(u16, bool, Option<String>)> {
+    let find = |c: char| layout.iter().find(|key| key.c == c);
+    match key {
+        Key::Vk(vk @ (0x30..=0x39 | 0x41..=0x5A)) => {
+            let typed = find(char::from(vk as u8).to_ascii_lowercase()).filter(|key| !key.shift).map(|key| key.code);
+            Ok((typed.or_else(|| mac_key(vk)).unwrap_or_default(), false, None))
+        },
+        Key::Vk(vk) => Ok((mac_key(vk).ok_or_else(|| os(format!("Key 0x{vk:02X} has no key on a Mac keyboard.")))?, false, None)),
+        Key::Char(c) => match find(c) {
+            Some(key) => Ok((key.code, key.shift, Some(c.to_string()))),
+            None if layout.is_empty() => Ok((0, false, Some(c.to_string()))),
+            None => Err(os(format!("`{c}` has no key on this keyboard layout; use op `type`."))),
+        },
+    }
+}
+
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    static kTISPropertyUnicodeKeyLayoutData: CFStringRef;
+    fn TISCopyCurrentKeyboardLayoutInputSource() -> *mut c_void;
+    fn TISGetInputSourceProperty(source: *mut c_void, key: CFStringRef) -> *const c_void;
+    fn LMGetKbdType() -> u8;
+    fn UCKeyTranslate(
+        layout: *const c_void,
+        code: u16,
+        action: u16,
+        modifiers: u32,
+        keyboard_type: u32,
+        options: u32,
+        dead_key_state: *mut u32,
+        max_length: usize,
+        length: *mut usize,
+        chars: *mut u16,
+    ) -> i32;
+}
+
+unsafe extern "C" {
+    /// Non-zero on the main thread (libSystem).
+    fn pthread_main_np() -> i32;
+}
+
+/// `kUCKeyActionDown`, `kUCKeyTranslateNoDeadKeysMask`, and Shift
+/// (`shiftKey >> 8`) as `UCKeyTranslate` takes them.
+const UC_KEY_DOWN: u16 = 0;
+const UC_NO_DEAD_KEYS: u32 = 1;
+const UC_SHIFT: u32 = 0x02;
+
+/// Read the current keyboard layout for the chords to come. Does nothing
+/// off the main thread (a test's).
+pub(super) fn read_keyboard_layout() {
+    if unsafe { pthread_main_np() } == 0 {
+        return;
+    }
+    // SAFETY: the main thread; the source is released after its layout
+    // data was read.
+    let keys = unsafe {
+        let source = TISCopyCurrentKeyboardLayoutInputSource();
+        if source.is_null() {
+            return;
+        }
+        let data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
+        let keys = if data.is_null() {
+            Vec::new()
+        } else {
+            let layout = core_foundation::data::CFDataGetBytePtr(data as core_foundation::data::CFDataRef).cast::<c_void>();
+            let kind = u32::from(LMGetKbdType());
+            layout_keys(|code, shift| {
+                let (mut dead, mut length, mut chars) = (0u32, 0usize, [0u16; 4]);
+                let modifiers = if shift { UC_SHIFT } else { 0 };
+                let status = UCKeyTranslate(
+                    layout,
+                    code,
+                    UC_KEY_DOWN,
+                    modifiers,
+                    kind,
+                    UC_NO_DEAD_KEYS,
+                    &raw mut dead,
+                    chars.len(),
+                    &raw mut length,
+                    chars.as_mut_ptr(),
+                );
+                (status == 0 && length == 1).then(|| char::from_u32(u32::from(chars[0]))).flatten()
+            })
+        };
+        CFRelease(source.cast_const());
+        keys
+    };
+    *LAYOUT.lock().unwrap_or_else(PoisonError::into_inner) = keys;
 }
 
 // ---- clipboard ----
@@ -1122,12 +1302,20 @@ const MAC_ESCAPE: i64 = 0x35;
 static HOLD: AtomicBool = AtomicBool::new(false);
 /// The tap's mach port, to enable it again when the system turned it off.
 static TAP: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
-static STARTED: Once = Once::new();
+/// The tap's thread runs (or is starting); cleared when it couldn't make
+/// the tap, so that the next hold tries again (the permission granted
+/// since).
+static STARTED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn hold_stop_key(hold: bool) {
     HOLD.store(hold, Ordering::SeqCst);
-    if hold {
-        STARTED.call_once(start_tap);
+    if hold && !STARTED.swap(true, Ordering::SeqCst) {
+        start_tap();
+    }
+    // Off while nothing drives: the tap sees no key then.
+    let tap = TAP.load(Ordering::SeqCst);
+    if !tap.is_null() {
+        unsafe { CGEventTapEnable(tap, hold) };
     }
 }
 
@@ -1141,7 +1329,7 @@ fn start_tap() {
             |_, kind, event| {
                 if matches!(kind, CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput) {
                     let tap = TAP.load(Ordering::SeqCst);
-                    if !tap.is_null() {
+                    if !tap.is_null() && HOLD.load(Ordering::SeqCst) {
                         unsafe { CGEventTapEnable(tap, true) };
                     }
                     return None;
@@ -1159,19 +1347,27 @@ fn start_tap() {
         );
         let Ok(tap) = tap else {
             log::warn!("Esc can't stop input driving: no event tap (dove lacks the Accessibility permission)");
+            STARTED.store(false, Ordering::SeqCst);
             return;
         };
-        TAP.store(tap.mach_port.as_concrete_TypeRef() as *mut c_void, Ordering::SeqCst);
         let Ok(source) = tap.mach_port.create_runloop_source(0) else {
             log::warn!("Esc can't stop input driving: the event tap has no run loop source");
+            STARTED.store(false, Ordering::SeqCst);
             return;
         };
         CFRunLoop::get_current().add_source(&source, unsafe { kCFRunLoopCommonModes });
         tap.enable();
+        let port = tap.mach_port.as_concrete_TypeRef() as *mut c_void;
+        TAP.store(port, Ordering::SeqCst);
+        // Released while the tap was being made.
+        if !HOLD.load(Ordering::SeqCst) {
+            unsafe { CGEventTapEnable(port, false) };
+        }
         CFRunLoop::run_current();
     });
     if let Err(error) = spawned {
         log::warn!("can't start the Esc tap thread: {error}");
+        STARTED.store(false, Ordering::SeqCst);
     }
 }
 
@@ -1197,5 +1393,50 @@ mod tests {
         assert_eq!(mac_key(0x70), Some(0x7A), "F1");
         assert_eq!(mac_key(VK_META), Some(0x37));
         assert_eq!(mac_key(0x5D), None, "no menu key");
+    }
+
+    #[test]
+    fn chords_are_the_keys_the_layout_types_them_with() {
+        // French AZERTY: A and Q, Z and W swapped, `,` on the M key, digits
+        // with Shift.
+        let azerty = layout_keys(|code, shift| match (code, shift) {
+            (0x00, false) => Some('q'),
+            (0x0C, false) => Some('a'),
+            (0x0D, false) => Some('z'),
+            (0x06, false) => Some('w'),
+            (0x12, false) => Some('&'),
+            (0x12, true) => Some('1'),
+            (0x2E, false) => Some(','),
+            (0x2E, true) => Some('?'),
+            (0x24, _) => Some('\r'),
+            _ => None,
+        });
+        assert!(!azerty.iter().any(|key| key.c == '\r'), "no control characters");
+        let vk = |c: u8| Key::Vk(u16::from(c));
+        assert_eq!(chord_key(&azerty, vk(b'A')).unwrap(), (0x0C, false, None), "⌘A is not ⌘Q");
+        assert_eq!(chord_key(&azerty, vk(b'W')).unwrap(), (0x06, false, None), "⌘W is not ⌘Z");
+        assert_eq!(chord_key(&azerty, vk(b'Q')).unwrap(), (0x00, false, None));
+        assert_eq!(chord_key(&azerty, vk(b'1')).unwrap(), (0x12, false, None), "a digit typed with Shift: its key");
+        assert_eq!(chord_key(&azerty, Key::Char(',')).unwrap(), (0x2E, false, Some(",".into())));
+        assert_eq!(chord_key(&azerty, Key::Char('?')).unwrap(), (0x2E, true, Some("?".into())));
+        assert!(chord_key(&azerty, Key::Char('§')).is_err());
+        assert_eq!(chord_key(&azerty, Key::Vk(0x70)).unwrap(), (0x7A, false, None), "F1 is where it is");
+        // Not read yet: the US places.
+        assert_eq!(chord_key(&[], vk(b'A')).unwrap(), (0x00, false, None));
+        assert_eq!(chord_key(&[], Key::Char(',')).unwrap(), (0, false, Some(",".into())));
+    }
+
+    #[test]
+    fn only_a_menus_element_is_clicked_by_showing_its_menu() {
+        assert!(expands_by_menu("AXPopUpButton") && expands_by_menu("AXMenuButton"));
+        assert!(!expands_by_menu("AXTextField") && !expands_by_menu("AXStaticText"));
+    }
+
+    #[test]
+    fn sheets_and_dialogs_are_over_their_window_documents_are_not() {
+        assert!(over_its_window("AXSheet", None));
+        assert!(over_its_window("AXWindow", Some("AXDialog")));
+        assert!(!over_its_window("AXWindow", Some("AXStandardWindow")));
+        assert!(!over_its_window("AXWindow", None));
     }
 }
