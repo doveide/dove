@@ -98,15 +98,40 @@ fn pid_t(pid: u32) -> Option<libc::pid_t> {
     libc::pid_t::try_from(pid).ok().filter(|&pid| pid > 0)
 }
 
+/// How long [`kill_tree`] gives a process to end on SIGTERM before SIGKILL.
+const TERM_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+/// How often [`kill_tree`] looks whether it ended in that time.
+const TERM_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
 pub(super) fn kill_tree(pid: u32) {
     let Some(pid) = pid_t(pid) else { return };
     // SAFETY: plain signals.
-    unsafe {
-        if libc::kill(-pid, libc::SIGTERM) != 0 {
+    let target = unsafe {
+        if libc::kill(-pid, libc::SIGTERM) == 0 {
+            -pid
+        } else if libc::kill(pid, libc::SIGTERM) == 0 {
             // It leads no group: it alone.
-            libc::kill(pid, libc::SIGTERM);
+            pid
+        } else {
+            return;
         }
-    }
+    };
+    // One that ignores SIGTERM (or hangs handling it) gets SIGKILL after
+    // the grace, on a thread of its own so the caller can reap it meanwhile.
+    let _ = std::thread::Builder::new().name("dove-kill-tree".into()).spawn(move || {
+        let deadline = std::time::Instant::now() + TERM_GRACE;
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(TERM_POLL);
+            // SAFETY: signal 0 only checks that the process (group) exists.
+            if unsafe { libc::kill(target, 0) } != 0 {
+                return;
+            }
+        }
+        // SAFETY: a plain signal to what SIGTERM was sent to.
+        unsafe {
+            libc::kill(target, libc::SIGKILL);
+        }
+    });
 }
 
 pub(super) fn alive(pid: u32) -> bool {

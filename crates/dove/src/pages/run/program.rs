@@ -18,6 +18,7 @@ use std::{
 
 use dove_build::RunCommand;
 use dove_dap::LaunchConfig;
+use dove_os::process::{Ended, ProcessTree};
 use gpui_kit::*;
 
 use super::{
@@ -44,11 +45,11 @@ pub enum Phase {
     /// It could not start: nothing to run, or the program would not launch.
     Failed { message: SharedString },
     Running { pid: u32, started: Instant },
-    /// It ended: `stopped` by the user, else on its own with `code`;
+    /// It ended: `stopped` by the user, else on its own, as `ended` says;
     /// `panic` when its output says it panicked.
     Ended {
         pid: u32,
-        code: Option<i32>,
+        ended: Ended,
         after: Duration,
         stopped: bool,
         panic: Option<Panic>,
@@ -60,10 +61,36 @@ impl Phase {
         matches!(self, Phase::Running { .. })
     }
 
-    /// It ended on its own with a failure (a non-zero code or a panic).
+    /// It ended on its own with a failure: a panic, a non-zero code, a
+    /// signal (Unix) or a crash status (Windows).
     pub fn crashed(&self) -> bool {
-        matches!(self, Phase::Ended { stopped: false, code, panic, .. } if panic.is_some() || code.is_some_and(|code| code != 0))
+        matches!(self, Phase::Ended { stopped: false, ended, panic, .. } if panic.is_some() || failed(*ended))
     }
+}
+
+/// Whether a program that ended on its own as `ended` failed: a non-zero
+/// code, a signal (a segfault, `abort()`, an out-of-memory kill) or a
+/// Windows crash status.
+fn failed(ended: Ended) -> bool {
+    match ended {
+        Ended::Success | Ended::Unknown => false,
+        Ended::Code(code) => code != 0,
+        Ended::Signal { .. } | Ended::Crash { .. } => true,
+    }
+}
+
+/// How a program ended, in words for "crashed after 3 s (…)": "exit code
+/// 101", "signal SIGSEGV", "status 0xC0000005 (access violation)"; `None`
+/// for a clean exit or one that can't be told.
+pub fn ended_words(ended: Ended) -> Option<String> {
+    Some(match ended {
+        Ended::Success | Ended::Unknown => return None,
+        Ended::Code(code) => format!("exit code {code}"),
+        Ended::Signal { name: Some(name), .. } => format!("signal {name}"),
+        Ended::Signal { number, name: None } => format!("signal {number}"),
+        Ended::Crash { status, name: Some(name) } => format!("status 0x{status:08X} ({name})"),
+        Ended::Crash { status, name: None } => format!("status 0x{status:08X}"),
+    })
 }
 
 pub struct Program {
@@ -309,12 +336,21 @@ impl Program {
     fn launch(&mut self, run: RunCommand, env: BTreeMap<String, String>, cx: &mut Context<Self>) {
         let mut command = Command::new(&run.program);
         command.args(&run.args).current_dir(&run.cwd).envs(env).stdin(Stdio::piped());
-        // Its own process group, so Stop reaches what it starts.
-        dove_os::spawn::own_group(dove_os::spawn::quiet(&mut command));
+        // A tree of its own: Stop reaches what it starts, and it all ends
+        // when dove quits.
+        ProcessTree::prepare(&mut command);
         let spawned = output_pipe(&mut command).and_then(|output| Ok((command.spawn()?, output)));
         // The pipe's writing ends go with it: reading ends when the program does.
         drop(command);
-        let (mut child, output) = match spawned {
+        let spawned = spawned.and_then(|(mut child, output)| match ProcessTree::adopt(&child) {
+            Ok(tree) => Ok((child, tree, output)),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(err)
+            }
+        });
+        let (mut child, tree, output) = match spawned {
             Ok(spawned) => spawned,
             Err(err) => {
                 self.phase = Phase::Failed {
@@ -338,10 +374,13 @@ impl Program {
 
         let (lines, received) = smol::channel::unbounded::<String>();
         read_pipe(output, lines);
-        let (exit_sender, exited) = smol::channel::bounded::<Option<i32>>(1);
+        let (exit_sender, exited) = smol::channel::bounded::<Ended>(1);
+        tree.kill_at_exit();
         let _ = std::thread::Builder::new().name("dove-run-wait".into()).spawn(move || {
-            let code = child.wait().ok().and_then(|status| status.code());
-            let _ = exit_sender.send_blocking(code);
+            let ended = child.wait().map_or(Ended::Unknown, dove_os::process::ended);
+            // What it left running in its tree goes with it.
+            drop(tree);
+            let _ = exit_sender.send_blocking(ended);
         });
 
         // Output, in batches so a flood still lets frames through.
@@ -358,8 +397,8 @@ impl Program {
                 }
             }
             // Both pipes closed: the program (and what held them) ended.
-            let code = exited.recv().await.ok().flatten();
-            let _ = this.update(cx, |this, cx| this.ended(pid, code, started, cx));
+            let ended = exited.recv().await.unwrap_or(Ended::Unknown);
+            let _ = this.update(cx, |this, cx| this.ended(pid, ended, started, cx));
         });
         let sampler = Arc::new(Sampler::new(pid));
         let sampling = cx.spawn(async move |this, cx| {
@@ -409,7 +448,7 @@ impl Program {
         cx.notify();
     }
 
-    fn ended(&mut self, pid: u32, code: Option<i32>, started: Instant, cx: &mut Context<Self>) {
+    fn ended(&mut self, pid: u32, ended: Ended, started: Instant, cx: &mut Context<Self>) {
         if self.pid() != Some(pid) {
             return;
         }
@@ -417,7 +456,7 @@ impl Program {
         let panic = (!stopped).then(|| log::last_panic(self.raw_tail.iter().map(String::as_str))).flatten();
         self.phase = Phase::Ended {
             pid,
-            code,
+            ended,
             after: started.elapsed(),
             stopped,
             panic,
@@ -486,4 +525,54 @@ fn read_pipe(pipe: impl Read + Send + 'static, lines: smol::channel::Sender<Stri
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::prelude::rust_2024::test;
+
+    fn ended(ended: Ended, stopped: bool) -> Phase {
+        Phase::Ended {
+            pid: 1,
+            ended,
+            after: Duration::from_secs(3),
+            stopped,
+            panic: None,
+        }
+    }
+
+    #[test]
+    fn a_signal_or_a_crash_status_is_a_crash_unless_the_user_stopped_it() {
+        let abort = Ended::Signal { number: 6, name: Some("SIGABRT") };
+        assert!(ended(abort, false).crashed(), "abort() on Unix");
+        assert!(!ended(abort, true).crashed(), "Stop's own signal");
+        assert!(ended(Ended::Crash { status: 0xC000_0005, name: Some("access violation") }, false).crashed());
+        assert!(ended(Ended::Code(101), false).crashed());
+        assert!(!ended(Ended::Code(0), false).crashed());
+        assert!(!ended(Ended::Success, false).crashed());
+        assert!(!ended(Ended::Unknown, false).crashed());
+    }
+
+    #[test]
+    fn how_it_ended_reads_as_a_code_a_signal_or_a_status() {
+        assert_eq!(ended_words(Ended::Code(101)).as_deref(), Some("exit code 101"));
+        assert_eq!(ended_words(Ended::Signal { number: 11, name: Some("SIGSEGV") }).as_deref(), Some("signal SIGSEGV"));
+        assert_eq!(ended_words(Ended::Signal { number: 42, name: None }).as_deref(), Some("signal 42"));
+        assert_eq!(
+            ended_words(Ended::Crash { status: 0xC000_0005, name: Some("access violation") }).as_deref(),
+            Some("status 0xC0000005 (access violation)")
+        );
+        assert_eq!(ended_words(Ended::Success), None);
+    }
+
+    /// The real thing: a program that aborts ends with SIGABRT, a crash.
+    #[cfg(unix)]
+    #[test]
+    fn an_aborted_program_reads_as_a_crash() {
+        let status = Command::new("sh").args(["-c", "kill -ABRT $$"]).status().expect("sh runs");
+        let how = dove_os::process::ended(status);
+        assert!(matches!(how, Ended::Signal { name: Some("SIGABRT"), .. }), "{how:?}");
+        assert!(ended(how, false).crashed());
+    }
 }
