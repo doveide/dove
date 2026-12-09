@@ -111,6 +111,10 @@ pub fn parse(raw: &str, arrived: &str, stderr: bool) -> LogLine {
     if bracketed {
         let end = rest.find(']').unwrap_or(0);
         let mut words = rest[1..end].split_whitespace().peekable();
+        // `2024-01-01 14:02:07`: the date is skipped, the clock read.
+        if words.peek().is_some_and(|first| is_date(first)) {
+            words.next();
+        }
         if let Some(first) = words.peek().copied()
             && let Some(clock) = clock_of(first)
         {
@@ -123,12 +127,19 @@ pub fn parse(raw: &str, arrived: &str, stderr: bool) -> LogLine {
         target = words.next().map(|word| SharedString::from(word.to_owned()));
         rest = rest[end + 1..].trim_start();
     } else {
-        // A leading time or date-time.
+        // A leading time or date-time, or a date then a time.
         if let Some(first) = rest.split_whitespace().next()
             && let Some(clock) = clock_of(first)
         {
             time = Some(clock);
             rest = rest[first.len()..].trim_start();
+        } else if let Some(date) = rest.split_whitespace().next().filter(|first| is_date(first))
+            && let Some(second) = rest[date.len()..].split_whitespace().next()
+            && let Some(clock) = clock_of(second)
+        {
+            time = Some(clock);
+            rest = rest[date.len()..].trim_start();
+            rest = rest[second.len()..].trim_start();
         }
         if let Some(first) = rest.split_whitespace().next()
             && let Some(found) = Level::parse(first)
@@ -160,6 +171,12 @@ pub fn parse(raw: &str, arrived: &str, stderr: bool) -> LogLine {
         place,
         stderr,
     }
+}
+
+/// A date word, `2024-01-01`.
+fn is_date(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    bytes.len() == 10 && bytes.iter().enumerate().all(|(ix, byte)| if ix == 4 || ix == 7 { *byte == b'-' } else { byte.is_ascii_digit() })
 }
 
 /// "14:02:07.118" from a leading time word: `14:02:07.118`,
@@ -504,5 +521,13 @@ mod tests {
         assert_eq!(part("src/main.rs"), None);
         assert_eq!(part("/home/me/rustc/abc/library/x.rs"), None);
         assert_eq!(part("/rustc/abc/src/tools/x.rs"), None);
+    }
+
+    #[test]
+    fn a_date_then_a_time_reads_the_time_and_the_level() {
+        let line = parse("2024-01-01 14:02:07 ERROR db down", "09:00:00.000", false);
+        assert_eq!(line.time.as_ref(), "14:02:07.000");
+        assert_eq!(line.level, Some(Level::Error));
+        assert!(!line.message.contains("2024"), "{}", line.message);
     }
 }

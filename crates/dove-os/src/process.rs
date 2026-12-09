@@ -454,15 +454,15 @@ fn parse_ps(text: &str) -> Vec<Process> {
 }
 
 /// The process listening on `port` in `netstat -ano` output, IPv4 or IPv6.
+/// A listener is told by its foreign address (`0.0.0.0:0`, `[::]:0`), not
+/// by the state's word, which Windows translates (German says `ABHÖREN`).
 #[cfg(any(windows, test))]
 fn netstat_listener(text: &str, port: u16) -> Option<u32> {
     let suffix = format!(":{port}");
     text.lines().find_map(|line| {
         let fields: Vec<&str> = line.split_whitespace().collect();
         match fields.as_slice() {
-            [proto, local, _, state, pid]
-                if proto.eq_ignore_ascii_case("TCP") && local.ends_with(&suffix) && state.eq_ignore_ascii_case("LISTENING") =>
-            {
+            [proto, local, foreign, _, pid] if proto.eq_ignore_ascii_case("TCP") && local.ends_with(&suffix) && foreign.ends_with(":0") => {
                 pid.parse().ok()
             }
             _ => None,
@@ -570,6 +570,16 @@ Active Connections
         assert_eq!(netstat_listener(text, 5173), Some(4412));
         assert_eq!(netstat_listener(text, 135), Some(1112));
         assert_eq!(netstat_listener(text, 8080), None);
+    }
+
+    #[test]
+    fn netstat_names_the_listener_in_any_language() {
+        let text = "
+  Proto  Lokale Adresse         Remoteadresse          Status           PID
+  TCP    127.0.0.1:51730        127.0.0.1:5173         HERGESTELLT     900
+  TCP    0.0.0.0:5173           0.0.0.0:0              ABH\u{d6}REN         4412
+";
+        assert_eq!(netstat_listener(text, 5173), Some(4412));
     }
 
     #[test]
