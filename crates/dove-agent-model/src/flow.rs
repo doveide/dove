@@ -80,7 +80,9 @@ pub enum FlowEvent {
     Budget { run: RunId, total_usd: f64, limit_usd: f64, state: BudgetState },
     /// A Report to you destination was delivered (or previewed in a test run).
     Reported { run: RunId, destination: String, ok: bool, preview: bool, detail: String },
-    RunFinished { run: RunId, outcome: RunOutcome, cost_usd: f64, duration_ms: u64 },
+    /// `files`: what the run changed in the project, measured from where it
+    /// began, across resumes (the built-in flow's, in a repository).
+    RunFinished { run: RunId, outcome: RunOutcome, cost_usd: f64, duration_ms: u64, files: Option<usize> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

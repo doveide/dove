@@ -375,9 +375,12 @@ pub fn summarize(session: &Entity<AgentSession>, cx: &App) -> TaskSummary {
         request,
         cost: crate::spending::task_cost(s),
         failure,
-        // A task on a branch of its own came to what its branch changed.
+        // A task on a branch of its own came to what its branch changed;
+        // else to what its last run changed, across resumes and its
+        // workers' edits, or what its lead edited, whichever is more.
         outcome: {
-            let files = branch::of(session, cx).map(|branch| branch.files).filter(|files| *files > 0).unwrap_or(files);
+            let run = s.flow().and_then(|flow| flow.run.as_ref()).and_then(|run| run.finished.as_ref()).and_then(|finished| finished.files);
+            let files = outcome_files(files, run, branch::of(session, cx).map(|branch| branch.files));
             if was_stopped(s) && !undone(session, cx) {
                 Outcome::Stopped { files }
             } else {
@@ -1189,6 +1192,14 @@ fn pending_files(set: Option<usize>, files: usize, on_branch: Option<&crate::she
     set.unwrap_or(files) + on_branch.map_or(0, |branch| branch.files)
 }
 
+/// The files a task came to: its branch's (`branch`, once it changed any),
+/// else the more of its last run's measured change (`run`: the whole run,
+/// across resumes, workers' merged edits included) and its lead's own
+/// edits (`lead`: its transcript's, every turn; workers' aren't in it).
+fn outcome_files(lead: usize, run: Option<usize>, branch: Option<usize>) -> usize {
+    branch.filter(|files| *files > 0).unwrap_or_else(|| run.map_or(lead, |run| run.max(lead)))
+}
+
 /// A task that would be done while its branch isn't read yet (`unread`)
 /// stays in Working: it may have work there to review, and moving to Done
 /// first would keep its Ready to review from being announced.
@@ -1958,10 +1969,24 @@ mod tests {
     use super::{
         Answer, Column, Outcome, Pause, PlanRow, Role, aborted, age, belongs, column, failure, file_request, matches_words,
         model_note, option_for, pending_files, pending_lines, plan_rows, plan_steps, planned, provider_group, request_parts, spent,
-        stopped, until_read, works_alone, alone_line, first_in, shared_folder_note, WORKING_ALONE,
+        stopped, until_read, works_alone, alone_line, first_in, shared_folder_note, WORKING_ALONE, outcome_files,
     };
     use crate::changes::LineCounts;
     use crate::kit::StepState;
+
+    /// A resumed team build reads what its whole run changed (ten files,
+    /// most by workers and before the relaunch), not the one file its lead
+    /// edited; a branch's own count still wins, and with no measured run
+    /// the lead's edits are the count.
+    #[test]
+    fn a_resumed_runs_card_counts_its_whole_change() {
+        assert_eq!(outcome_files(1, Some(10), None), 10);
+        assert_eq!(Outcome::of(false, outcome_files(1, Some(10), None), false, false, false).label(), "Kept · 10 files");
+        assert_eq!(outcome_files(3, Some(2), None), 3, "earlier turns' edits the last run didn't make");
+        assert_eq!(outcome_files(1, None, None), 1);
+        assert_eq!(outcome_files(1, Some(10), Some(4)), 4);
+        assert_eq!(outcome_files(1, Some(10), Some(0)), 10);
+    }
 
     /// Since its last prompt, a lead that edited a file or ran a command
     /// works alone; reading and searching is not yet working.

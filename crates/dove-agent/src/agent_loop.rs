@@ -1367,19 +1367,23 @@ impl Agent {
         }
     }
 
-    /// Default team reviews a large or risky change (`subagent::policy`):
-    /// the lead's turn done and its reviewer not having run this run, the
-    /// reviewer starts on the change in the background. Its findings wake
-    /// the lead as any agent's result does, and its next turn takes them
-    /// up; the review runs once a run. Else the run notes why it didn't,
-    /// for the reviewer's node.
+    /// The lead's turn is done: the run's change so far is measured and
+    /// kept (what the run's end reports), and Default team reviews a large
+    /// or risky change (`subagent::policy`): its reviewer not having run
+    /// this run, the reviewer starts on the change in the background. Its
+    /// findings wake the lead as any agent's result does, and its next turn
+    /// takes them up; the review runs once a run. Else the run notes why it
+    /// didn't, for the reviewer's node.
     fn review_on_its_own(&mut self) {
         if self.child.is_some() {
             return;
         }
         let Some(run) = self.flow_run.clone() else { return };
-        let Some(agent) = run.unused_reviewer() else { return };
         let measured = run.measure();
+        if let Some(change) = measured.change() {
+            run.note_changed(change.files);
+        }
+        let Some(agent) = run.unused_reviewer() else { return };
         let spawner = self.spawner();
         let (Some(change), Some(spawner)) = (measured.change().filter(|change| policy::reviews_on_its_own(change, self.review_asked)), spawner)
         else {
@@ -1911,7 +1915,8 @@ impl Agent {
                     (self.emit)(Event::Flow(FlowEvent::Node { run: run.clone(), node, state, detail: None }));
                 }
                 if let Some(outcome) = saved.outcome.as_deref().and_then(crate::flow::run::saved_outcome) {
-                    (self.emit)(Event::Flow(FlowEvent::RunFinished { run, outcome, cost_usd: saved.cost_usd, duration_ms: saved.duration_ms }));
+                    let files = saved.files;
+                    (self.emit)(Event::Flow(FlowEvent::RunFinished { run, outcome, cost_usd: saved.cost_usd, duration_ms: saved.duration_ms, files }));
                 }
             },
             Ok(None) => {},
