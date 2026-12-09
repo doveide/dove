@@ -180,9 +180,10 @@ impl DeferredMenu {
     fn build_menu(&self, window: &mut Window) -> AnyElement {
         deferred(
             anchored().child(
+                // dove patch (ui zoom): the window's size in its own pixels.
                 div()
-                    .w(window.bounds().size.width)
-                    .h(window.bounds().size.height)
+                    .w(window.viewport_size().width)
+                    .h(window.viewport_size().height)
                     .on_scroll(|_, _, cx| {
                         cx.stop_propagation();
                     })

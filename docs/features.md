@@ -913,7 +913,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     version and system filled in), Suggest an idea, Contribute, Docs and the licenses of every
     dependency.
 - **Gear popover** (the gear in the top bar; it turns a little on hover) — theme, text size (also
-  Ctrl++ / Ctrl+− / Ctrl+0 anywhere: the whole window scales), Layout ›, model for new tasks ›
+  Ctrl++ / Ctrl+− / Ctrl+0 anywhere: every project window and file window scales), Layout ›, model for new tasks ›
   (search, starred, recent), what new tasks start in, this month's spend, All settings,
   Keyboard shortcuts, Tools and MCP servers, Check for updates, Docs, GitHub, Discord and Quit.
   - **Add a provider** lists every provider of the catalog's sign-in roster (ChatGPT, Claude,
