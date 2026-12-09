@@ -22,10 +22,11 @@ impl AgentsPage {
     pub(super) fn render_header(&self, total: usize, found: usize, loading: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let narrow = crate::narrow::Fit::of(window).board_tabs;
-        let project = self.deps.project.read(cx).name();
-        let (working, needs) = tasks::counts(cx);
+        let project = self.deps.project.read(cx);
+        let (working, needs) = tasks::counts_of(Some(project.root()), cx);
         // Tasks held by Tasks at once sit in Working but nothing works on them.
-        let waiting = tasks::waiting(cx);
+        let waiting = tasks::waiting_of(Some(project.root()), cx);
+        let project = project.name();
         let state = if loading {
             "loading tasks".to_string()
         } else if total == 0 {

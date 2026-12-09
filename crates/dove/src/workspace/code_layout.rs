@@ -917,14 +917,15 @@ impl Workspace {
         });
         let left = (view == ViewKind::Code && self.code.rail_sidebar.is_some())
             .then(|| narrow::left_rail(self.code.tab, over == Some(Over::Sidebar), &t).into_any_element());
+        let root = self.root(cx);
         let right = (!self.blank && matches!(view, ViewKind::Code | ViewKind::Agents) && fit.agents_rail && self.settings.code_layout.agents_panel && !self.code.pinned_agents)
-            .then(|| narrow::agents_rail(over == Some(Over::Agents), cx).into_any_element());
+            .then(|| narrow::agents_rail(&root, over == Some(Over::Agents), cx).into_any_element());
         // The agents panel hidden (its edge dragged shut, Settings › Layout,
         // the shortcut) keeps its rail on its side, as the hidden sidebar
         // keeps its strip: the bot brings it back. Never with the narrow
         // rail: that one shows only while the panel is shown.
         let hidden = (!self.blank && view == ViewKind::Code && !self.settings.code_layout.agents_panel)
-            .then(|| narrow::agents_rail(false, cx).into_any_element());
+            .then(|| narrow::agents_rail(&root, false, cx).into_any_element());
         let (left, right) = if self.settings.code_layout.agents_left { (left.or(hidden), right) } else { (left, right.or(hidden)) };
         let pane = match over {
             Some(Over::Sidebar) => self.code.rail_sidebar.as_ref().map(|panel| narrow::sidebar_over(panel.view(), &t)),

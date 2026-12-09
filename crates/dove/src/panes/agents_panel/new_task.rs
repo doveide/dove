@@ -17,10 +17,8 @@ use super::{
 use crate::{
     agents::AgentSession,
     kit::{Menu, MenuEvent, MenuItem, menu_overlay},
-    panes::{
-        PaneDeps,
-        agent::composer::{Composer, ComposerDeps, ComposerEvent, TaskLook},
-    },
+    panes::agent::composer::{Composer, ComposerDeps, ComposerEvent, TaskLook},
+    project::Project,
     tasks::{self, Permission},
 };
 
@@ -39,6 +37,9 @@ pub enum NewTaskEvent {
 }
 
 pub struct NewTask {
+    /// The project of the box's window: the flow it names, the first chat
+    /// it greets in (a window behind another names its own).
+    project: Entity<Project>,
     composer: Entity<Composer>,
     permission: Permission,
     /// Picked in the box; `None` runs the configured model.
@@ -68,12 +69,13 @@ impl Focusable for NewTask {
 }
 
 impl NewTask {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(project: Entity<Project>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         tasks::init(cx);
-        let cwd = cx.try_global::<PaneDeps>().map(|deps| deps.project.read(cx).root().to_path_buf()).unwrap_or_default();
+        let cwd = project.read(cx).root().to_path_buf();
         let composer = cx.new(|cx| Composer::for_task(ComposerDeps { cwd, agent_name: "AI".into() }, PLACEHOLDER, window, cx));
         let subscriptions = vec![cx.subscribe_in(&composer, window, Self::on_composer_event)];
         let mut this = Self {
+            project,
             composer,
             permission: tasks::default_permission(cx),
             model: None,
@@ -135,7 +137,7 @@ impl NewTask {
                 this.sync(cx);
             });
         });
-        let project = super::flow_pick::flow_name(None, &project_dir(cx), cx);
+        let project = super::flow_pick::flow_name(None, &self.project_dir(cx), cx);
         let mut items = super::flow_pick::flow_items(self.flow.as_ref().and_then(super::flow_pick::id_of).as_deref(), Some(project), pick, cx);
         items.push(MenuItem::separator());
         items.push(MenuItem::new("Edit flows").on_select(crate::pages::flows::open));
@@ -192,7 +194,7 @@ impl NewTask {
             let logo = crate::chrome::provider_logo::logo(&model, model.split_once('/').map(|(provider, _)| provider));
             (name, logo)
         });
-        let flow = self.flow_chip.then(|| super::flow_pick::flow_name(self.flow.as_ref(), &project_dir(cx), cx));
+        let flow = self.flow_chip.then(|| super::flow_pick::flow_name(self.flow.as_ref(), &self.project_dir(cx), cx));
         let look = TaskLook { permission: self.permission, model, model_fixed: false, reply: None, flow };
         self.composer.update(cx, |composer, cx| composer.set_task_look(look, cx));
     }
@@ -233,7 +235,7 @@ impl NewTask {
                     });
                 });
                 items.push(MenuItem::separator());
-                let project = super::flow_pick::flow_name(None, &project_dir(cx), cx);
+                let project = super::flow_pick::flow_name(None, &self.project_dir(cx), cx);
                 items.push(super::flow_pick::flow_row(self.flow.as_ref().and_then(super::flow_pick::id_of).as_deref(), Some(project), pick, cx));
                 let anchor = self.composer.read(cx).add_anchor();
                 let menu = cx.new(|cx| Menu::new(items, point(anchor.left() - px(87.), anchor.top() - px(8.)), Anchor::BottomLeft, window, cx));
@@ -278,7 +280,7 @@ impl Render for NewTask {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The panel's box (not the board's, which shows the flow chip)
         // while the first chat greets.
-        let greeting = !self.flow_chip && cx.try_global::<PaneDeps>().is_some_and(|deps| super::first_chat::shown_for(deps.project.read(cx).root(), cx));
+        let greeting = !self.flow_chip && super::first_chat::shown_for(self.project.read(cx).root(), cx);
         let placeholder = if greeting { FIRST_CHAT_PLACEHOLDER } else { PLACEHOLDER };
         if placeholder != self.placeholder {
             self.placeholder = placeholder;
@@ -292,8 +294,10 @@ impl Render for NewTask {
     }
 }
 
-/// The window's project folder: whose flow a task started from the box
-/// runs when none is picked.
-fn project_dir(cx: &App) -> std::path::PathBuf {
-    cx.try_global::<PaneDeps>().map(|deps| deps.project.read(cx).root().to_path_buf()).unwrap_or_default()
+impl NewTask {
+    /// The project's folder: whose flow a task started from the box runs
+    /// when none is picked.
+    pub(crate) fn project_dir(&self, cx: &App) -> std::path::PathBuf {
+        self.project.read(cx).root().to_path_buf()
+    }
 }

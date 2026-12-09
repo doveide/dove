@@ -296,11 +296,6 @@ pub fn waiting_of(root: Option<&std::path::Path>, cx: &App) -> usize {
     crate::ai::queue::waiting_count(cx, project_filter(root))
 }
 
-/// [`waiting_of`] the front project.
-pub fn waiting(cx: &App) -> usize {
-    waiting_of(front_root(cx).as_deref(), cx)
-}
-
 /// What the tasks of every project but the one at `root` ask of you, as
 /// [`counts_of`] counts it: the status bar's "1 needs you in another
 /// project", so a pause shows whichever project is in front.
@@ -1271,9 +1266,10 @@ pub struct StartOptions {
     pub model: Option<Arc<str>>,
 }
 
-/// Start a task in the project: a new session given `prompt`, on
-/// `options`' permission and model. `None` (with a notice saying why)
-/// when no agent can start yet.
+/// Start a task in the project `window` shows (a window behind another
+/// starts in its own, not in the front one's): a new session given
+/// `prompt`, on `options`' permission and model. `None` (with a notice
+/// saying why) when no agent can start yet.
 pub fn start(
     prompt: String,
     attachments: Vec<dove_agents::Attachment>,
@@ -1281,7 +1277,7 @@ pub fn start(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<Entity<AgentSession>> {
-    let root = cx.try_global::<crate::panes::PaneDeps>()?.project.read(cx).root().to_path_buf();
+    let root = window_root(window, cx)?;
     start_in(root, prompt, attachments, options, window, cx)
 }
 
@@ -1295,8 +1291,14 @@ pub fn start_on_flow(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<Entity<AgentSession>> {
-    let root = cx.try_global::<crate::panes::PaneDeps>()?.project.read(cx).root().to_path_buf();
+    let root = window_root(window, cx)?;
     start_with(root, prompt, attachments, options, flow, window, cx)
+}
+
+/// The folder of the project `window` shows; the front project's in a
+/// window that is no project window (a pop-out).
+fn window_root(window: &Window, cx: &App) -> Option<std::path::PathBuf> {
+    crate::projects::window_root(window, cx).or_else(|| front_root(cx))
 }
 
 /// [`start`] in the folder `root`: a worktree of the project on the

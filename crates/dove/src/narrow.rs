@@ -206,11 +206,11 @@ pub fn left_rail(tab: SidebarTab, open: bool, t: &Tokens) -> impl IntoElement {
 }
 
 /// The agents panel as a rail ("agents rail", 44px): the bot (the panel
-/// slides over), the count of tasks that need you, the shown task's
-/// agents by role, and Ask AI at the foot.
-pub fn agents_rail(open: bool, cx: &App) -> impl IntoElement {
+/// slides over), the count of the project's (at `root`) tasks that need
+/// you, the shown task's agents by role, and Ask AI at the foot.
+pub fn agents_rail(root: &std::path::Path, open: bool, cx: &App) -> impl IntoElement {
     let t = crate::theme::tokens(cx);
-    let (_, needs) = tasks::counts(cx);
+    let (_, needs) = tasks::counts_of(Some(root), cx);
     let roles: Vec<(Role, SharedString)> = crate::panes::agents_panel::shown_task(cx)
         .map(|task| task.agents.iter().map(|agent| (agent.role, SharedString::from(format!("{}: {}", agent.role.label(), agent.activity)))).collect())
         .unwrap_or_default();

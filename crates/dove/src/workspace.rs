@@ -3282,7 +3282,7 @@ impl Workspace {
             project: Some((name, letter, color)),
             view,
             needs_you,
-            changes: crate::pages::changes::tab_count(self.git_changes, cx),
+            changes: crate::pages::changes::tab_count(self.git_changes, project.root(), cx),
             branch,
             input,
             field_bounds: self.field_bounds.clone(),
@@ -3853,6 +3853,7 @@ impl Render for Workspace {
             // A task that needs you, while you are in another view (but not
             // the one the open agents panel shows, with its own Allow).
             .children(crate::pages::agents::needs_you_notice(
+                &self.root(cx),
                 self.views.current() != ViewKind::Agents
                     && !(self.views.current() == ViewKind::Code && self.agents_panel_in_sight() && crate::panes::agents_panel::lists_tasks(cx)),
                 (self.views.current() == ViewKind::Code && self.agents_panel_in_sight())
