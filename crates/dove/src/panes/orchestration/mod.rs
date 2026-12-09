@@ -107,6 +107,10 @@ pub struct Orchestration {
     last_refresh: Option<Instant>,
     /// What the user sent from the steer box, oldest first.
     steered: Vec<Steered>,
+    /// Restored workers whose saved transcripts were asked for, so their
+    /// cards count what they read and edited before dove reopened.
+    replayed: HashSet<Arc<str>>,
+    _load_steered: Option<Task<()>>,
     refreshing: Option<Task<()>>,
     _ticker: Task<()>,
     _subscription: Subscription,
@@ -117,6 +121,7 @@ impl Orchestration {
         let subscription = cx.subscribe(&session, |this, session, event: &AgentSessionEvent, cx| match event {
             AgentSessionEvent::FlockChanged | AgentSessionEvent::StatusChanged => {
                 this.mark_delivered(cx);
+                this.replay_restored(cx);
                 let subagents = session.read(cx).subagents();
                 let seen = (subagents.len(), subagents.iter().filter(|agent| finished(&agent.status)).count());
                 if seen != this.seen || matches!(event, AgentSessionEvent::StatusChanged) {
@@ -164,11 +169,15 @@ impl Orchestration {
             seen: (0, 0),
             last_refresh: None,
             steered: Vec::new(),
+            replayed: HashSet::new(),
+            _load_steered: None,
             refreshing: None,
             _ticker: ticker,
             _subscription: subscription,
         };
         this.refresh(cx);
+        this.replay_restored(cx);
+        this.load_steered(cx);
         this
     }
 
@@ -357,6 +366,7 @@ impl Orchestration {
             let revives = session.subagents().iter().any(|agent| *agent.name == *to && !is_running(&agent.status));
             let since = session.messages().len();
             self.steered.push(Steered { to, text: text.trim().to_string(), since, revives, delivered: false });
+            self.save_steered(cx);
             cx.notify();
         }
         self.session.update(cx, |session, cx| match worker {
@@ -377,11 +387,71 @@ impl Orchestration {
 
     /// Mark the steer messages that reached their worker since the last
     /// look (once delivered, they stay so).
-    fn mark_delivered(&mut self, cx: &App) {
+    fn mark_delivered(&mut self, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
+        let mut changed = false;
         for steered in self.steered.iter_mut().filter(|steered| !steered.delivered) {
             let running = session.subagents().iter().any(|agent| *agent.name == *steered.to && is_running(&agent.status));
             steered.delivered = model::delivered(steered, session.messages(), running);
+            changed |= steered.delivered;
+        }
+        if changed {
+            self.save_steered(cx);
+        }
+    }
+
+    /// Where this run's steer messages are kept, once its session is saved.
+    fn steered_path(&self, cx: &App) -> Option<PathBuf> {
+        let session_id = self.session.read(cx).session_id()?.clone();
+        Some(steered_path(&dove_agents::native::agent_dir()?, &session_id))
+    }
+
+    /// The steer messages a session sent before dove reopened, put before
+    /// any sent since.
+    fn load_steered(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.steered_path(cx) else { return };
+        let job = cx.background_executor().spawn(async move { load_steered(&path) });
+        self._load_steered = Some(cx.spawn(async move |this, cx| {
+            let saved = job.await;
+            let _ = this.update(cx, |this, cx| {
+                if !saved.is_empty() {
+                    this.steered.splice(0..0, saved);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// Keep the steer messages with the run, in the background.
+    fn save_steered(&self, cx: &mut Context<Self>) {
+        let Some(path) = self.steered_path(cx) else { return };
+        let steered = self.steered.clone();
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(err) = save_steered(&path, &steered) {
+                    log::warn!("could not keep the steer messages: {err:#}");
+                }
+            })
+            .detach();
+    }
+
+    /// Ask for the saved transcript of each worker a resumed session listed
+    /// again: its work before dove reopened (files read and edited) is
+    /// there, not in what arrives live.
+    fn replay_restored(&mut self, cx: &mut Context<Self>) {
+        let names: Vec<Arc<str>> = self
+            .session
+            .read(cx)
+            .subagents()
+            .iter()
+            .filter(|agent| agent.ran_ms.is_some() && !self.replayed.contains(agent.name.as_str()))
+            .map(|agent| Arc::from(agent.name.as_str()))
+            .collect();
+        for name in names {
+            self.session.update(cx, |session, cx| {
+                session.watch_worker(&name, cx);
+            });
+            self.replayed.insert(name);
         }
     }
 
@@ -394,6 +464,50 @@ impl Orchestration {
             session.command(Command::Answer { question: id, text, attachments }, cx);
         });
     }
+}
+
+/// A steer message as kept on disk.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedSteer {
+    to: String,
+    text: String,
+    delivered: bool,
+}
+
+/// `<agent dir>/steered/<session>.json`.
+fn steered_path(agent_dir: &Path, session_id: &str) -> PathBuf {
+    agent_dir.join("steered").join(format!("{session_id}.json"))
+}
+
+/// The steer messages kept at `path`; none when there are none (or they
+/// can't be read).
+fn load_steered(path: &Path) -> Vec<Steered> {
+    let saved: Vec<SavedSteer> = match std::fs::read_to_string(path) {
+        Ok(json) => serde_json::from_str(&json).unwrap_or_else(|err| {
+            log::warn!("{}: {err}", path.display());
+            Vec::new()
+        }),
+        Err(_) => Vec::new(),
+    };
+    saved
+        .into_iter()
+        // What arrived before dove reopened is not in this session's
+        // messages: one not delivered then is matched from the start.
+        .map(|saved| Steered { to: saved.to.into(), text: saved.text, since: 0, revives: false, delivered: saved.delivered })
+        .collect()
+}
+
+fn save_steered(path: &Path, steered: &[Steered]) -> std::io::Result<()> {
+    let saved: Vec<SavedSteer> = steered
+        .iter()
+        .map(|steered| SavedSteer { to: steered.to.to_string(), text: steered.text.clone(), delivered: steered.delivered })
+        .collect();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let part = path.with_extension("part");
+    std::fs::write(&part, serde_json::to_vec(&saved).map_err(std::io::Error::other)?)?;
+    std::fs::rename(&part, path)
 }
 
 /// What a refresh reads from disk.
@@ -592,6 +706,25 @@ pub(crate) fn finished(status: &Status) -> bool {
 #[cfg(test)]
 mod tests {
     use super::pick_run;
+
+    #[test]
+    fn steer_messages_are_kept_with_the_run_and_read_back() {
+        use super::{Steered, load_steered, save_steered, steered_path};
+        let dir = std::env::temp_dir().join(format!("dove-steered-{}", std::process::id()));
+        let path = steered_path(&dir, "session-1");
+        assert!(load_steered(&path).is_empty(), "none kept yet");
+        let sent = [
+            Steered { to: "Reviewer".into(), text: "focus on the parser".into(), since: 4, revives: false, delivered: true },
+            Steered { to: "#flock".into(), text: "wrap up".into(), since: 9, revives: true, delivered: false },
+        ];
+        save_steered(&path, &sent).unwrap();
+        let back = load_steered(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(back.len(), 2);
+        assert_eq!((&*back[0].to, back[0].text.as_str(), back[0].delivered), ("Reviewer", "focus on the parser", true));
+        // Not delivered before: matched against the reopened run's messages.
+        assert_eq!((&*back[1].to, back[1].since, back[1].revives, back[1].delivered), ("#flock", 0, false, false));
+    }
 
     #[test]
     fn the_run_is_the_current_projects_never_anothers() {
