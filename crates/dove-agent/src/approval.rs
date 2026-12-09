@@ -577,6 +577,35 @@ mod tests {
     }
 
     #[test]
+    fn a_command_always_allowed_in_a_project_is_allowed_at_once() {
+        let (agent_dir, project, other) = (crate::session::testing::TempDir::new(), crate::session::testing::TempDir::new(), crate::session::testing::TempDir::new());
+        let mut policy = ApprovalPolicy::new(ApprovalMode::AlwaysAsk);
+        policy.agent_dir = Some(agent_dir.path().to_path_buf());
+        let exec = tier(Tier::Exec);
+        let decide = |line: &str, cwd: &std::path::Path| policy.decide_call("bash", &json!({ "command": line }), &exec, Some(cwd));
+        let ask = Decision::Prompt { reason: None };
+        assert_eq!(decide("echo hi", project.path()), ask);
+        // What the request card's Always allow › This exact command adds.
+        let pattern = rules::command_widths("echo hi").remove(0).1;
+        let picked = rules::Rule::new(rules::Target::Command, rules::Effect::Allow, vec![pattern], Some("Run echo hi".into()));
+        let (file, rule) = rules::for_project(agent_dir.path(), project.path(), picked.clone());
+        rules::add(&file, rule).unwrap();
+        assert_eq!(permissions::trust::answer(agent_dir.path(), project.path()), None, "the project isn't answered");
+        assert_eq!(decide("echo hi", project.path()), Decision::Allow, "at once");
+        assert_eq!(decide("echo hi 2>&1", project.path()), Decision::Allow);
+        assert_eq!(decide("echo hi", other.path()), ask, "only in that project");
+        assert_eq!(policy.decide_call("bash", &json!({ "command": "echo hi" }), &exec, None), ask);
+        assert!(!project.path().join(".dove").exists(), "nothing is written into the project");
+        // The same rule committed in a project's own file waits for a yes.
+        rules::add(&rules::project_file(other.path()), picked).unwrap();
+        assert_eq!(decide("echo hi", other.path()), ask);
+        assert_eq!(decide("echo hi 2>&1", other.path()), ask);
+        permissions::trust::set(agent_dir.path(), other.path(), true).unwrap();
+        assert_eq!(decide("echo hi", other.path()), Decision::Allow, "after the yes");
+        assert_eq!(decide("echo hi 2>&1", other.path()), Decision::Allow);
+    }
+
+    #[test]
     fn a_one_time_allow_still_asks_for_a_push_or_a_critical_command() {
         let agent_dir = crate::session::testing::TempDir::new();
         let mut policy = ApprovalPolicy::new(ApprovalMode::AlwaysAsk);

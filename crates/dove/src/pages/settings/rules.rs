@@ -5,8 +5,10 @@
 //! always asks and what is never allowed, for this project and all
 //! projects, with what each rule let through; find, filter, add, edit and
 //! remove them. Rules live in the files `dove_agent::permissions::rules`
-//! reads before every call (this project's in `.dove/permissions.json`),
-//! the kinds of action in Settings › Agents' settings.
+//! reads before every call (the ones added here or with Always allow in
+//! the user's own, also for one project; a project's committed ones in its
+//! `.dove/permissions.json`), the kinds of action in Settings › Agents'
+//! settings.
 
 use std::{
     path::{Path, PathBuf},
@@ -228,6 +230,14 @@ impl RulesView {
                 });
             }
             for rule in rules::load(file).iter() {
+                // The user's own rules for another project aren't this one's.
+                if !rule.applies_in(self.root.as_deref()) {
+                    continue;
+                }
+                let scope = match (&rule.project, &project) {
+                    (Some(_), Some(name)) => name,
+                    _ => scope,
+                };
                 out.push(rule_row(file, rule, scope, &usage, now));
             }
         }
@@ -316,7 +326,10 @@ impl RulesView {
     fn open_form(&mut self, row: Option<Row>, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 6).placeholder("cargo test *"));
         let (target, effect, project, text) = match row.as_ref().map(|row| &row.source) {
-            Some(Source::Rule(file, rule)) => (rule.target, rule.effect, self.root.as_ref().is_some_and(|root| *file == rules::project_file(root)), rule.patterns.join("\n")),
+            Some(Source::Rule(file, rule)) => {
+                let here = rule.project.is_some() || self.root.as_ref().is_some_and(|root| *file == rules::project_file(root));
+                (rule.target, rule.effect, here, rule.patterns.join("\n"))
+            },
             Some(Source::Listed(scope, pattern)) => (Target::Command, Effect::Allow, matches!(scope, Scope::Project(_)), pattern.clone()),
             _ => (Target::Command, Effect::Allow, self.root.is_some(), String::new()),
         };
@@ -341,16 +354,22 @@ impl RulesView {
             cx.notify();
             return;
         }
-        let file = match (&self.root, form.project) {
-            (Some(root), true) => Some(rules::project_file(root)),
-            _ => dove_agents::native::agent_dir().map(|dir| rules::user_file(&dir)),
+        let Some(agent_dir) = dove_agents::native::agent_dir() else { return };
+        // A rule for this project is the user's own, for its folder; one
+        // committed with the project is edited where it is.
+        let (file, root) = match (&self.root, form.project, &form.editing) {
+            (Some(root), true, Some(Source::Rule(old_file, _))) if *old_file == rules::project_file(root) => (old_file.clone(), None),
+            (Some(root), true, _) => (rules::user_file(&agent_dir), Some(root)),
+            _ => (rules::user_file(&agent_dir), None),
         };
-        let Some(file) = file else { return };
         let old = match &form.editing {
             Some(Source::Rule(_, old)) => Some(old),
             _ => None,
         };
-        let rule = form_rule(form.target, form.effect, patterns, old);
+        let mut rule = form_rule(form.target, form.effect, patterns, old);
+        if let Some(root) = root {
+            rule = rules::for_project(&agent_dir, root, rule).1;
+        }
         let result = match form.editing.take() {
             Some(Source::Rule(old_file, old)) if old_file == file => rules::replace(&file, &old, rule),
             Some(source) => {
@@ -498,7 +517,7 @@ impl Render for RulesView {
             )
             .child(div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(t.text_muted).child(match &project {
                 Some(name) => format!(
-                    "What agents can do without asking you. Rules you add with Always allow land here. {name}'s rules are saved in .dove/permissions.json, so you can commit and share them."
+                    "What agents can do without asking you. Rules you add with Always allow land here, and stay yours: they aren't saved in the project. Rules committed in {name}'s .dove/permissions.json apply once you say yes for it in Settings › Projects."
                 ),
                 None => "What agents can do without asking you. Rules you add with Always allow land here.".to_owned(),
             }));
@@ -854,7 +873,7 @@ mod tests {
     use super::*;
 
     fn rule(effect: Effect, patterns: &[&str], from: Option<&str>, added: u64) -> Rule {
-        Rule { target: Target::Command, effect, patterns: patterns.iter().map(|p| (*p).to_owned()).collect(), from: from.map(Into::into), added, once: false }
+        Rule { target: Target::Command, effect, patterns: patterns.iter().map(|p| (*p).to_owned()).collect(), from: from.map(Into::into), added, once: false, project: None }
     }
 
     #[test]
