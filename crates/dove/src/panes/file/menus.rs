@@ -325,7 +325,7 @@ impl FilePanel {
             MenuItem::separator(),
             self.refactor_item(found, cx),
             MenuItem::new("Format Document")
-                .kbd("Shift Alt F")
+                .kbd(crate::palette::keys_for(&FormatDocument, cx).unwrap_or_default())
                 .disabled(!self.lsp.as_ref().is_some_and(|lsp| lsp.has_formatting(cx)))
                 .on_select(|window, cx| window.dispatch_action(Box::new(FormatDocument), cx)),
             MenuItem::separator(),
@@ -396,11 +396,11 @@ impl FilePanel {
         let rename = has(&|lsp| lsp.has_rename(cx));
         let mut items = vec![
             MenuItem::new("Go to Definition")
-                .kbd("F12")
+                .kbd(crate::palette::keys_in(&input::GoToDefinition, EDITOR, cx).unwrap_or_default())
                 .disabled(!capabilities.has_definition())
                 .on_select(|window, cx| window.dispatch_action(Box::new(input::GoToDefinition), cx)),
             MenuItem::new("Find All References")
-                .kbd("Shift F12")
+                .kbd(crate::palette::keys_for(&FindReferences, cx).unwrap_or_default())
                 .disabled(!references)
                 .on_select(|window, cx| window.dispatch_action(Box::new(FindReferences), cx)),
         ];
@@ -409,14 +409,14 @@ impl FilePanel {
         }
         items.push(
             MenuItem::new("Rename Symbol")
-                .kbd("F2")
+                .kbd(crate::palette::keys_for(&RenameSymbol, cx).unwrap_or_default())
                 .disabled(!rename)
                 .on_select(|window, cx| window.dispatch_action(Box::new(RenameSymbol), cx)),
         );
         if full {
             items.push(
                 MenuItem::new("Change All Occurrences")
-                    .kbd("Ctrl F2")
+                    .kbd(crate::palette::keys_in(&super::ChangeAllOccurrences, EDITOR, cx).unwrap_or_default())
                     .disabled(self.symbol_at_cursor(cx).is_none())
                     .on_select(self.on_pane(|this, _, cx| this.select_all_occurrences(cx), cx)),
             );
@@ -435,18 +435,18 @@ impl FilePanel {
         };
         vec![
             MenuItem::new("Peek Definition")
-                .kbd("Alt F12")
+                .kbd(crate::palette::keys_in(&super::PeekDefinition, EDITOR, cx).unwrap_or_default())
                 .disabled(!self.editor.read(cx).context_menu_capabilities().has_definition())
                 .on_select(self.on_pane(|this, window, cx| this.peek(super::peek::Peek::Definition, window, cx), cx)),
             MenuItem::new("Peek References")
-                .kbd("Shift Alt F12")
+                .kbd(crate::palette::keys_in(&super::PeekReferences, EDITOR, cx).unwrap_or_default())
                 .disabled(!has(None))
                 .on_select(self.on_pane(|this, window, cx| this.peek(super::peek::Peek::References, window, cx), cx)),
             MenuItem::new("Peek Type Definition")
                 .disabled(!has(Some(Goto::TypeDefinition)))
                 .on_select(self.on_pane(|this, window, cx| this.peek(super::peek::Peek::TypeDefinition, window, cx), cx)),
             MenuItem::new("Peek Implementations")
-                .kbd("Ctrl Shift F12")
+                .kbd(crate::palette::keys_in(&super::PeekImplementations, EDITOR, cx).unwrap_or_default())
                 .disabled(!has(Some(Goto::Implementation)))
                 .on_select(self.on_pane(|this, window, cx| this.peek(super::peek::Peek::Implementations, window, cx), cx)),
         ]
@@ -652,7 +652,7 @@ impl FilePanel {
         let file = hunk.file;
         let items = vec![
             MenuItem::role_header(hunk.role, format!("{role}'s change"), Some(detail.into())),
-            MenuItem::new("Keep").icon(IconName::Check).positive().kbd("Ctrl Y").on_select(self.on_pane(move |this, window, cx| this.keep_agent_hunk(ix, window, cx), cx)),
+            MenuItem::new("Keep").icon(IconName::Check).positive().kbd(crate::palette::keys_in(&crate::actions::KeepChanges, EDITOR, cx).unwrap_or_default()).on_select(self.on_pane(move |this, window, cx| this.keep_agent_hunk(ix, window, cx), cx)),
             // Lucide's history (a clock with a back arrow), as 12128 has it.
             MenuItem::new("Undo").icon(IconName::RotateCcwClock).on_select(self.on_pane(move |this, window, cx| this.undo_agent_hunk(ix, window, cx), cx)),
             MenuItem::new("Show before and after")
@@ -773,13 +773,13 @@ impl FilePanel {
                 }
             }),
             MenuItem::separator(),
-            MenuItem::new("Fold").kbd("Ctrl Shift [").on_select(self.on_pane(
+            MenuItem::new("Fold").kbd(crate::palette::keys_in(&super::FoldHere, EDITOR, cx).unwrap_or_default()).on_select(self.on_pane(
                 move |this, _, cx| {
                     this.editor.update(cx, |editor, cx| editor.toggle_fold_around(line, cx));
                 },
                 cx,
             )),
-            MenuItem::new("Go to line…").kbd("Ctrl G").on_select(|window, cx| window.dispatch_action(Box::new(crate::actions::GoToLine), cx)),
+            MenuItem::new("Go to line…").kbd(crate::palette::keys_for(&crate::actions::GoToLine, cx).unwrap_or_default()).on_select(|window, cx| window.dispatch_action(Box::new(crate::actions::GoToLine), cx)),
         ]);
         items
     }

@@ -594,7 +594,7 @@ fn render_hunk(ix: usize, hunk: &AgentHunk, panel: WeakEntity<FilePanel>, cx: &m
                 .child(Btn::new(("hunk-undo", ix), "Undo").small().on_click(move |_, window, cx| {
                     let _ = undo.update(cx, |this, cx| this.undo_agent_hunk(ix, window, cx));
                 }))
-                .child(Btn::new(("hunk-keep", ix), "Keep").small().primary().kbd("Ctrl Y").on_click(move |_, window, cx| {
+                .child(Btn::new(("hunk-keep", ix), "Keep").small().primary().kbd(crate::palette::keys_in(&crate::actions::KeepChanges, &[crate::actions::FILE_CONTEXT, "Input"], cx).unwrap_or_default()).on_click(move |_, window, cx| {
                     let _ = keep.update(cx, |this, cx| this.keep_agent_hunk(ix, window, cx));
                 })),
         )

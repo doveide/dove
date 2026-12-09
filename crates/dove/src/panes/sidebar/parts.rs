@@ -47,7 +47,7 @@ pub(crate) fn hint(keys: Option<&'static str>, text: impl Into<SharedString>, ta
 pub(crate) fn ask_footer(
     id: &'static str,
     label: impl Into<SharedString>,
-    keys: &'static str,
+    keys: SharedString,
     t: &Tokens,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
@@ -77,7 +77,7 @@ pub(crate) fn ask_footer(
                 .hover(|this| this.bg(with_alpha(t.purple, 0x14)))
                 .on_click(on_click)
                 .control(accesskit::Role::Button, label.clone(), t)
-                .aria_keyshortcuts(keys)
+                .aria_keyshortcuts(keys.clone())
                 .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple))
                 .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.purple).child(label))
                 .child(
