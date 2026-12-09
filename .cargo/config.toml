@@ -14,10 +14,12 @@ CMAKE_MSVC_RUNTIME_LIBRARY = "MultiThreaded"
 # link the C runtime and the C++ standard library statically, so it starts
 # on a Windows without the Visual C++ Redistributable (no VCRUNTIME140/
 # MSVCP140/api-ms-win-crt-* imports; the release workflow's smoke test fails
-# when one appears).
+# when one appears). On x64 and arm64 alike: whisper.cpp gets /MT from the
+# setting above everywhere, and Rust and `cc` left on the dynamic runtime
+# beside it make the linker warn about the mismatch (LNK4098).
 # `cc` and `cmake` build scripts read the target feature and compile their
 # C/C++ with /MT too (whisper.cpp is the C++ one).
-[target.x86_64-pc-windows-msvc]
+[target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = ["-C", "target-feature=+crt-static"]
 
 # `cargo run -p dove` on macOS starts dove from a dev app bundle, so system
