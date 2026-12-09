@@ -395,9 +395,9 @@ impl TerminalPanel {
         self.service.as_ref().map(ServiceFeed::pid)
     }
 
-    /// The agent command the pane shows, if it shows one.
-    pub(crate) fn command_item(&self) -> Option<&dove_agents::ItemId> {
-        self.command.as_ref().map(CommandFeed::item)
+    /// Whether the pane shows `feed`'s command.
+    pub(crate) fn shows_command(&self, feed: &CommandFeed) -> bool {
+        self.command.as_ref().is_some_and(|shown| shown.same_command(feed))
     }
 
     /// It shows an agent's service or command, not a shell.
