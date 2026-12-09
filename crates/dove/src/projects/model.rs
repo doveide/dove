@@ -219,6 +219,19 @@ pub fn touch_recent(recent: &mut Vec<RecentProject>, path: &Path, now: i64) {
     recent.truncate(MAX_RECENT);
 }
 
+/// The projects `open` were open until `now`: one closed (or left open at a
+/// quit) reads "closed" from then, not from when it was opened. Their place
+/// among the recent projects stays; one not listed yet comes first.
+pub fn mark_open(recent: &mut Vec<RecentProject>, open: &[PathBuf], now: i64) {
+    for root in open {
+        match recent.iter_mut().find(|project| same_path(&project.path, root)) {
+            Some(project) => project.opened = project.opened.max(now),
+            None => recent.insert(0, RecentProject { path: root.clone(), opened: now }),
+        }
+    }
+    recent.truncate(MAX_RECENT);
+}
+
 /// Spell every project folder of `stored` as `root_of` spells it (the
 /// folder a symlink leads to: `/tmp/x` and `/private/tmp/x` are one
 /// project), and keep a folder named twice that way once: the open
@@ -1032,6 +1045,21 @@ mod tests {
         assert!(!looks_like_path("rob"));
         assert!(!looks_like_path("https://github.com/o/r.git"));
         assert!(!looks_like_path("C:"));
+    }
+
+    /// A project left open at a quit reads "closed" from the quit, not from
+    /// when it was opened (K5: "closed 16m ago" for a project closed a
+    /// minute before).
+    #[test]
+    fn open_projects_are_open_until_now() {
+        let mut recent = Vec::new();
+        touch_recent(&mut recent, Path::new("/a"), 100);
+        touch_recent(&mut recent, Path::new("/b"), 200);
+        mark_open(&mut recent, &[PathBuf::from("/a"), PathBuf::from("/c")], 1_000);
+        let opened: Vec<(&Path, i64)> = recent.iter().map(|project| (project.path.as_path(), project.opened)).collect();
+        assert_eq!(opened, [(Path::new("/c"), 1_000), (Path::new("/b"), 200), (Path::new("/a"), 1_000)]);
+        mark_open(&mut recent, &[PathBuf::from("/a")], 500);
+        assert_eq!(recent[2].opened, 1_000, "never earlier than it was last seen");
     }
 
     #[test]
