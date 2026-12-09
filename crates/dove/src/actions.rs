@@ -316,6 +316,15 @@ pub const IMAGE_CONTEXT: &str = "DoveImage";
 pub const FLOW_CANVAS_CONTEXT: &str = "DoveFlowCanvas";
 /// Key context of a terminal (`dove_terminal::TerminalView`).
 const TERMINAL_CONTEXT: &str = "Terminal";
+/// Key context of a request's card (`approvals::card`): Alt A, D and W
+/// answer it.
+pub const REQUEST_CONTEXT: &str = "DoveRequest";
+/// Key context of the agents panel: Alt A, D and W answer the request of
+/// the task it shows.
+pub const AGENTS_PANEL_CONTEXT: &str = "DoveAgentsPanel";
+/// Key context of the needs-you list (Ctrl Shift N): Alt A allows the
+/// chosen request.
+pub const NEEDS_YOU_CONTEXT: &str = "DoveNeedsYou";
 
 /// `secondary!("shift-p")`: the keystroke with the platform's command
 /// modifier, Cmd on macOS (`"cmd-shift-p"`) and Ctrl elsewhere
@@ -389,9 +398,15 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("shift-f6", PreviousArea, None),
         KeyBinding::new(secondary!("shift-n"), JumpToNeedsYou, None),
         KeyBinding::new(secondary!("shift-f"), FindInFiles, None),
-        KeyBinding::new("alt-a", AllowRequest, None),
-        KeyBinding::new("alt-d", DenyRequest, None),
-        KeyBinding::new("alt-w", AlwaysAllowRequest, None),
+        // Only where a request shows: elsewhere the keys type (Option on
+        // macOS) or reach the shell.
+        KeyBinding::new("alt-a", AllowRequest, Some(AGENTS_PANEL_CONTEXT)),
+        KeyBinding::new("alt-d", DenyRequest, Some(AGENTS_PANEL_CONTEXT)),
+        KeyBinding::new("alt-w", AlwaysAllowRequest, Some(AGENTS_PANEL_CONTEXT)),
+        KeyBinding::new("alt-a", AllowRequest, Some(NEEDS_YOU_CONTEXT)),
+        KeyBinding::new("alt-a", AllowRequest, Some(REQUEST_CONTEXT)),
+        KeyBinding::new("alt-d", DenyRequest, Some(REQUEST_CONTEXT)),
+        KeyBinding::new("alt-w", AlwaysAllowRequest, Some(REQUEST_CONTEXT)),
         KeyBinding::new(secondary!("1"), ShowCodeView, None),
         KeyBinding::new(secondary!("2"), ShowAgentsView, None),
         KeyBinding::new(secondary!("3"), ShowChangesView, None),
@@ -1141,6 +1156,24 @@ mod tests {
         let action = |keys| keymap.bindings_for_input(&[Keystroke::parse(keys).unwrap()], &stack).0.first().map(|binding| binding.action().name());
         assert_eq!(action("ctrl-l"), None);
         assert_eq!(action(secondary!("shift-l")), Some(crate::panes::terminal::AddToChat.name()));
+    }
+
+    #[test]
+    fn request_keys_answer_only_where_a_request_shows() {
+        let editor = ["Root", "DoveWorkspace", FILE_CONTEXT, "Input"];
+        let terminal = ["Root", "DoveWorkspace", TERMINAL_CONTEXT];
+        let panel = ["Root", "DoveWorkspace", AGENTS_PANEL_CONTEXT, "Input"];
+        let card = ["Root", "DoveWorkspace", "AgentsPage", REQUEST_CONTEXT];
+        let needs_you = ["Root", "DoveWorkspace", NEEDS_YOU_CONTEXT];
+        for keys in ["alt-a", "alt-d", "alt-w"] {
+            assert_eq!(action_for(keys, &editor), None, "{keys} types in the editor");
+            assert_eq!(action_for(keys, &terminal), None, "{keys} reaches the shell");
+        }
+        assert_eq!(action_for("alt-a", &panel), Some(AllowRequest.name()));
+        assert_eq!(action_for("alt-d", &panel), Some(DenyRequest.name()));
+        assert_eq!(action_for("alt-w", &card), Some(AlwaysAllowRequest.name()));
+        assert_eq!(action_for("alt-a", &needs_you), Some(AllowRequest.name()));
+        assert_eq!(action_for("alt-d", &needs_you), None);
     }
 }
 

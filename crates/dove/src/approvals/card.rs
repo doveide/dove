@@ -400,7 +400,30 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, at: At, cx: &mu
             .child(div().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(name))
             .child(div().min_w_0().truncate().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(format!("in {task}")))
     });
-    Some(v_flex().id(SharedString::from(format!("request-{id}"))).w_full().gap(px(8.)).children(who).child(body).into_any_element())
+    // Alt A, Alt D and Alt W answer this card's request while the focus is
+    // in it (`actions::REQUEST_CONTEXT`); a key that answers nothing goes on.
+    let by_key = |answer: crate::tasks::Answer| {
+        let (session, approval) = (session.clone(), approval.id.clone());
+        move |cx: &mut App| {
+            if !crate::tasks::answer(&session, &approval, answer, cx) {
+                cx.propagate();
+            }
+        }
+    };
+    let (allow, deny, always) = (by_key(crate::tasks::Answer::Allow), by_key(crate::tasks::Answer::Deny), by_key(crate::tasks::Answer::AlwaysAllow));
+    Some(
+        v_flex()
+            .id(SharedString::from(format!("request-{id}")))
+            .key_context(crate::actions::REQUEST_CONTEXT)
+            .on_action(move |_: &crate::actions::AllowRequest, _, cx| allow(cx))
+            .on_action(move |_: &crate::actions::DenyRequest, _, cx| deny(cx))
+            .on_action(move |_: &crate::actions::AlwaysAllowRequest, _, cx| always(cx))
+            .w_full()
+            .gap(px(8.))
+            .children(who)
+            .child(body)
+            .into_any_element(),
+    )
 }
 
 /// How a card's answers show: Always allow's menu open, the keys that
