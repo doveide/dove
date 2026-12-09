@@ -3366,7 +3366,10 @@ impl Workspace {
                     self.refocus(window, cx);
                 }
             }
-            ViewTab::Agents => self.open_page_view(ViewKind::Agents, window, cx),
+            ViewTab::Agents => {
+                crate::pages::flows::entering(self.views.current() == ViewKind::Agents, cx);
+                self.open_page_view(ViewKind::Agents, window, cx);
+            }
             ViewTab::Changes => self.open_page_view(ViewKind::Changes, window, cx),
             ViewTab::Run => self.open_page_view(ViewKind::Run, window, cx),
         }

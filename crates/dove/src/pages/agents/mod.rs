@@ -1330,7 +1330,7 @@ impl Render for AgentsPage {
             self.drawn = true;
             self.read_past(cx);
         }
-        if crate::pages::flows::shown(cx) {
+        if crate::pages::flows::shown(self.deps.project.read(cx).root(), cx) {
             let deps = self.deps.clone();
             let flows = self.flows.get_or_insert_with(|| cx.new(|cx| crate::pages::flows::FlowsPage::new(deps, window, cx))).clone();
             return div().size_full().child(flows).into_any_element();
