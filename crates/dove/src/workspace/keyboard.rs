@@ -287,7 +287,10 @@ impl Workspace {
         let root = self.root(cx);
         // The railed sidebar too, which no dock holds.
         if let Some(sidebar) = self.pin_files(&root, window, cx) {
-            sidebar.update(cx, |sidebar, cx| sidebar.search_for(text, window, cx));
+            // After this update: the search reads this workspace (its open
+            // files' unsaved edits), and Ctrl K's row runs this inside one.
+            let text = text.to_owned();
+            window.defer(cx, move |window, cx| sidebar.update(cx, |sidebar, cx| sidebar.search_for(&text, window, cx)));
         }
     }
 
@@ -441,5 +444,55 @@ mod tests {
         );
         let ready = Seen { column: Column::ReadyToReview, done: 2 };
         assert_eq!(said(step, ready, ReadOut::Everything).as_deref(), Some("gutter debounce is ready to review."));
+    }
+
+    /// Ctrl K's "Search inside files for …" runs inside an update of the
+    /// workspace, and the search reads the workspace (its unsaved edits):
+    /// that read panicked and closed dove. The Search tab shows the text.
+    /// In a child process with `DOVE_HOME` of its own: a workspace reads
+    /// and writes dove's data.
+    #[test]
+    fn searching_inside_files_from_ctrl_k_opens_the_search_tab() {
+        const CHILD: &str = "DOVE_SEARCH_FOR_TEST_CHILD";
+        let Some(home) = std::env::var_os(CHILD) else {
+            let home = std::env::temp_dir().join(format!("dove-search-for-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "workspace::keyboard::tests::searching_inside_files_from_ctrl_k_opens_the_search_tab", "--nocapture"])
+                .env(CHILD, &home)
+                .env(dove_home::OVERRIDE, &home)
+                // A test instance's sign-ins: their key in a file under
+                // `home`, never the OS keyring (which can wait on a prompt).
+                .env("DOVE_AUTOMATION", "1")
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+            assert!(status.success(), "the child test failed");
+            return;
+        };
+        let root = PathBuf::from(home).join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("notes.txt"), "zzqqxx\n").unwrap();
+        let cx = gpui_test::TestAppContext::single();
+        let window = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::agents::AgentStore::init(cx);
+            crate::panes::register(cx);
+            cx.open_window(WindowOptions::default(), |window, cx| cx.new(|cx| Workspace::new(root, window, cx)))
+                .expect("the test platform opens windows")
+        });
+        cx.update(|cx| window.update(cx, |workspace, window, cx| workspace.search_files_for("zzqqxx", window, cx)).unwrap());
+        cx.run_until_parked();
+        let searching = cx.update(|cx| {
+            window
+                .update(cx, |workspace, _, cx| {
+                    let sidebar = workspace.panels_of::<SidebarPanel>(cx).into_iter().next().expect("the sidebar shows");
+                    sidebar.read(cx).searching_for(cx)
+                })
+                .unwrap()
+        });
+        assert_eq!(searching.as_deref(), Some("zzqqxx"));
     }
 }
