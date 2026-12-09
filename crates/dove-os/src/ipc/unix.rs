@@ -2,7 +2,10 @@
 
 use std::{
     io,
-    os::unix::net::{UnixListener, UnixStream},
+    os::{
+        fd::AsRawFd as _,
+        unix::net::{UnixListener, UnixStream},
+    },
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -13,22 +16,48 @@ pub const SUFFIX: &str = ".sock";
 /// A socket file outlives its process: listings check each one answers.
 pub const LISTING_IS_LIVE: bool = false;
 
-/// `XDG_RUNTIME_DIR` (private to the user) when set, else the temporary
-/// folder (per user on macOS).
+/// A folder only the user can open: `XDG_RUNTIME_DIR` or the temporary
+/// folder (per user on macOS), else a `dove-<uid>` folder in it
+/// ([`crate::paths::runtime_dir`]).
 pub fn dir() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|dir| dir.is_absolute())
-        .unwrap_or_else(std::env::temp_dir)
+    crate::paths::runtime_dir()
 }
 
 pub fn file_name(name: &str) -> String {
     format!("{name}{SUFFIX}")
 }
 
-/// A socket connects at once or not at all: `wait` is for pipes.
+/// A socket connects at once or not at all: `wait` is for pipes. Only a
+/// server running as this user is talked to.
 pub fn connect(path: &Path, _wait: Duration) -> io::Result<Stream> {
-    UnixStream::connect(path)
+    let stream = UnixStream::connect(path)?;
+    // SAFETY: `geteuid` only reads the process's credentials.
+    let ours = unsafe { libc::geteuid() };
+    if !super::same_user(peer_uid(&stream).ok(), Some(ours)) {
+        return Err(super::served_by_another_user(path));
+    }
+    Ok(stream)
+}
+
+/// The user the process at the other end of `stream` runs as.
+#[cfg(target_os = "linux")]
+fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `cred` and `len` outlive the call, and `len` is `cred`'s size.
+    let read = unsafe {
+        libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut cred).cast(), &raw mut len)
+    };
+    if read == 0 { Ok(cred.uid) } else { Err(io::Error::last_os_error()) }
+}
+
+/// The user the process at the other end of `stream` runs as.
+#[cfg(not(target_os = "linux"))]
+fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    let (mut uid, mut gid) = (0, 0);
+    // SAFETY: `uid` and `gid` outlive the call.
+    let read = unsafe { libc::getpeereid(stream.as_raw_fd(), &raw mut uid, &raw mut gid) };
+    if read == 0 { Ok(uid) } else { Err(io::Error::last_os_error()) }
 }
 
 pub fn drain(_stream: &Stream) -> io::Result<()> {
@@ -43,6 +72,9 @@ pub struct Listener {
 
 impl Listener {
     pub fn bind(path: &Path) -> io::Result<Self> {
+        if let Some(dir) = path.parent() {
+            crate::paths::private_dir(dir)?;
+        }
         if UnixStream::connect(path).is_ok() {
             return Err(io::Error::new(
                 io::ErrorKind::AddrInUse,
