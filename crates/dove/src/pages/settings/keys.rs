@@ -249,13 +249,14 @@ fn matches(shown: &Shown, query: &str) -> bool {
     words.iter().all(|word| text.contains(word))
 }
 
-/// Keys pressed while recording that another action has.
+/// Keys pressed while recording that another action has, or that type
+/// text while the action works everywhere.
 #[derive(Clone)]
 struct Pending {
     keystroke: Keystroke,
     keys: String,
-    other: &'static str,
-    other_label: SharedString,
+    /// The action that has them, with its name; `None`: they type text.
+    other: Option<(&'static str, SharedString)>,
 }
 
 /// The page's own state.
@@ -375,8 +376,13 @@ fn recorded(name: &'static str, keystroke: &Keystroke, cx: &mut App) {
         holder(&shown, name, &keys, context.as_deref()).map(|other| (other.entry.name(), other.entry.label.clone()))
     };
     match conflict {
-        Some((other, other_label)) => {
-            cx.default_global::<KeysUi>().pending = Some(Pending { keystroke: keystroke.clone(), keys, other, other_label });
+        Some(other) => {
+            cx.default_global::<KeysUi>().pending = Some(Pending { keystroke: keystroke.clone(), keys, other: Some(other) });
+            cx.refresh_windows();
+        }
+        // Bound everywhere, a key that types would stop typing it.
+        None if context.is_none() && types_text(keystroke) => {
+            cx.default_global::<KeysUi>().pending = Some(Pending { keystroke: keystroke.clone(), keys, other: None });
             cx.refresh_windows();
         }
         None => {
@@ -384,6 +390,18 @@ fn recorded(name: &'static str, keystroke: &Keystroke, cx: &mut App) {
             set_keys(name, Some(keys), cx);
         }
     }
+}
+
+/// F1 to F24.
+fn function_key(key: &str) -> bool {
+    key.len() > 1 && key.starts_with('f') && key[1..].chars().all(|ch| ch.is_ascii_digit())
+}
+
+/// Whether `keystroke` is one you type or move the caret with: no Ctrl,
+/// Alt or Cmd, and not a function key.
+fn types_text(keystroke: &Keystroke) -> bool {
+    let modifiers = keystroke.modifiers;
+    !(modifiers.control || modifiers.alt || modifiers.platform) && !function_key(&keystroke.key)
 }
 
 /// Whether a key pressed in the search looks for a shortcut rather than
@@ -394,7 +412,7 @@ fn is_shortcut(keystroke: &Keystroke) -> bool {
     if MODIFIER_KEYS.contains(&keystroke.key.as_str()) {
         return false;
     }
-    let function_key = keystroke.key.len() > 1 && keystroke.key.starts_with('f') && keystroke.key[1..].chars().all(|ch| ch.is_ascii_digit());
+    let function_key = function_key(&keystroke.key);
     let editing = (modifiers.control || modifiers.platform)
         && !modifiers.alt
         && !modifiers.shift
@@ -504,10 +522,17 @@ fn entry_row(shown: &Shown, all: &[Shown], recording: Option<&'static str>, pend
     if recording == Some(name) {
         let under: AnyElement = match pending {
             Some(pending) => {
-                let other_label = pending.other_label.clone();
                 let keys_words: String = Kbd::parts(&pending.keystroke).join(" ");
                 let use_label = format!("Use it for {label}");
                 let take = pending.clone();
+                let (warning, after, take_label) = match &pending.other {
+                    Some((_, other_label)) => (format!("{keys_words} is already {other_label}."), format!("{other_label} would then have no shortcut."), use_label),
+                    None => (
+                        format!("{keys_words} alone would run {label} everywhere, even while you type."),
+                        format!("Add Ctrl, Alt or {}, or pick a function key.", if cfg!(target_os = "macos") { "Cmd" } else { "Win" }),
+                        "Use it anyway".to_owned(),
+                    ),
+                };
                 div()
                     .flex()
                     .flex_col()
@@ -519,7 +544,7 @@ fn entry_row(shown: &Shown, all: &[Shown], recording: Option<&'static str>, pend
                             .items_center()
                             .gap(px(6.))
                             .child(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.yellow))
-                            .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.yellow).child(format!("{keys_words} is already {other_label}."))),
+                            .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.yellow).child(warning)),
                     )
                     .child(
                         div()
@@ -527,10 +552,12 @@ fn entry_row(shown: &Shown, all: &[Shown], recording: Option<&'static str>, pend
                             .items_center()
                             .h(px(23.))
                             .gap(px(6.))
-                            .child(kit::primary_button("keys-take", use_label, &t, move |_, cx| {
+                            .child(kit::primary_button("keys-take", take_label, &t, move |_, cx| {
                                 let mut overrides = keymap::overrides();
                                 overrides.insert(name.to_string(), Some(take.keys.clone()));
-                                overrides.insert(take.other.to_string(), None);
+                                if let Some((other, _)) = take.other.clone() {
+                                    overrides.insert(other.to_string(), None);
+                                }
                                 stop_recording(cx);
                                 save(overrides, cx);
                             }))
@@ -542,7 +569,7 @@ fn entry_row(shown: &Shown, all: &[Shown], recording: Option<&'static str>, pend
                                 cx.refresh_windows();
                             })),
                     )
-                    .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(format!("{other_label} would then have no shortcut.")))
+                    .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(after))
                     .into_any_element()
             }
             None => div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_muted).child("Esc cancels · Backspace removes the shortcut").into_any_element(),
@@ -777,5 +804,17 @@ mod tests {
         assert!(!matches(&task, "Ctrl K"));
         assert!(!matches(&palette, "Ctrl N"), "an n in its name and a Ctrl key aren't Ctrl N");
         assert!(matches(&palette, "ctrl k"));
+    }
+
+    #[test]
+    fn keys_that_type_need_a_second_thought_as_a_shortcut_everywhere() {
+        assert!(types_text(&keystroke(false, false, "e")));
+        assert!(types_text(&keystroke(false, false, "enter")));
+        assert!(types_text(&keystroke(false, false, "space")));
+        let shift_e = Keystroke { modifiers: Modifiers { shift: true, ..Default::default() }, key: "e".into(), key_char: None };
+        assert!(types_text(&shift_e), "Shift E types an E");
+        assert!(!types_text(&keystroke(true, false, "e")));
+        assert!(!types_text(&keystroke(false, true, "e")));
+        assert!(!types_text(&keystroke(false, false, "f5")));
     }
 }

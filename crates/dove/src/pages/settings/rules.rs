@@ -15,7 +15,7 @@ use std::{
 
 use dove_agent::permissions::rules::{self, Effect, Rule, Target, Usage};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -159,7 +159,7 @@ struct Form {
     target: Target,
     effect: Effect,
     project: bool,
-    input: Entity<InputState>,
+    input: Entity<TextareaState>,
     error: Option<String>,
 }
 
@@ -301,9 +301,9 @@ impl RulesView {
     }
 
     fn open_form(&mut self, row: Option<Row>, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("cargo test *"));
+        let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 6).placeholder("cargo test *"));
         let (target, effect, project, text) = match row.as_ref().map(|row| &row.source) {
-            Some(Source::Rule(file, rule)) => (rule.target, rule.effect, self.root.as_ref().is_some_and(|root| *file == rules::project_file(root)), rule.patterns.join(", ")),
+            Some(Source::Rule(file, rule)) => (rule.target, rule.effect, self.root.as_ref().is_some_and(|root| *file == rules::project_file(root)), rule.patterns.join("\n")),
             Some(Source::Listed(scope, pattern)) => (Target::Command, Effect::Allow, matches!(scope, Scope::Project(_)), pattern.clone()),
             _ => (Target::Command, Effect::Allow, self.root.is_some(), String::new()),
         };
@@ -319,7 +319,7 @@ impl RulesView {
     fn save(&mut self, cx: &mut Context<Self>) {
         let Some(form) = &mut self.form else { return };
         let text = form.input.read(cx).value().to_string();
-        let patterns: Vec<String> = text.split([',', '·']).map(str::trim).filter(|pattern| !pattern.is_empty()).map(str::to_owned).collect();
+        let patterns = form_patterns(&text);
         if patterns.is_empty() {
             form.error = Some(match form.target {
                 Target::Command => "Write a command, or a pattern with *.".to_owned(),
@@ -333,7 +333,11 @@ impl RulesView {
             _ => dove_agents::native::agent_dir().map(|dir| rules::user_file(&dir)),
         };
         let Some(file) = file else { return };
-        let rule = Rule::new(form.target, form.effect, patterns, None);
+        let old = match &form.editing {
+            Some(Source::Rule(_, old)) => Some(old),
+            _ => None,
+        };
+        let rule = form_rule(form.target, form.effect, patterns, old);
         let result = match form.editing.take() {
             Some(Source::Rule(old_file, old)) if old_file == file => rules::replace(&file, &old, rule),
             Some(source) => {
@@ -710,8 +714,8 @@ impl RulesView {
         scopes.push(("All projects", !form.project, Box::new(|form: &mut Form| form.project = false)));
         let scope = seg("rules-form-scope", scopes, cx);
         let hint = match form.target {
-            Target::Command => "Commands or patterns, separated by commas: cargo test *  ·  * stands for anything.",
-            Target::Site => "Websites, separated by commas: docs.rs covers its subdomains, * any website.",
+            Target::Command => "Commands or patterns, one per line: cargo test *  ·  * stands for anything.",
+            Target::Site => "Websites, one per line: docs.rs covers its subdomains, * any website.",
         };
         v_flex()
             .w_full()
@@ -722,8 +726,9 @@ impl RulesView {
             .child(
                 div()
                     .w_full()
-                    .h(px(32.))
+                    .min_h(px(32.))
                     .px(px(10.))
+                    .py(px(4.))
                     .flex()
                     .items_center()
                     .rounded(px(7.))
@@ -732,7 +737,7 @@ impl RulesView {
                     .border_color(t.veil(0x1a))
                     .font_family(t.mono_font.clone())
                     .text_size(px(12.))
-                    .child(Input::new(&form.input).appearance(false)),
+                    .child(Textarea::new(&form.input).appearance(false)),
             )
             .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(if form.error.is_some() { t.red } else { t.text_muted }).child(form.error.clone().unwrap_or_else(|| hint.to_owned())))
             .child(
@@ -813,6 +818,22 @@ fn this_week(usage: &Usage, root: Option<&Path>, now: u64) -> Vec<(String, Strin
     out
 }
 
+/// The form's patterns: one per line (a command may hold commas).
+fn form_patterns(text: &str) -> Vec<String> {
+    text.lines().map(str::trim).filter(|pattern| !pattern.is_empty()).map(str::to_owned).collect()
+}
+
+/// The rule the form saves; an edited rule keeps where it came from, when
+/// it was added and, still an Allow, that it allows once.
+fn form_rule(target: Target, effect: Effect, patterns: Vec<String>, old: Option<&Rule>) -> Rule {
+    let mut rule = Rule::new(target, effect, patterns, old.and_then(|old| old.from.clone()));
+    if let Some(old) = old {
+        rule.added = old.added;
+        rule.once = old.once && effect == Effect::Allow;
+    }
+    rule
+}
+
 #[cfg(test)]
 mod tests {
     use std::prelude::rust_2024::test;
@@ -864,5 +885,20 @@ mod tests {
         let usage = Usage { counts: Default::default(), ran: vec![ran(50, "cargo build", &tree.to_string_lossy()), ran(60, "ls", "/b")] };
         let week = this_week(&usage, Some(Path::new("/a")), 100);
         assert_eq!(week, [("cargo build".to_owned(), "command".to_owned(), 1, 50)]);
+    }
+
+    #[test]
+    fn an_edited_rule_keeps_its_commands_and_what_it_was() {
+        let text = rule(Effect::Allow, &["cargo test --features a,b", "cargo fmt"], None, 0).patterns.join("\n");
+        let patterns = form_patterns(&text);
+        assert_eq!(patterns, ["cargo test --features a,b", "cargo fmt"], "a comma stays in its command");
+        let mut old = rule(Effect::Allow, &["cargo test --features a,b"], Some("gutter debounce"), 1000);
+        old.once = true;
+        let saved = form_rule(Target::Command, Effect::Allow, patterns.clone(), Some(&old));
+        assert_eq!((saved.from.as_deref(), saved.added, saved.once), (Some("gutter debounce"), 1000, true));
+        assert_eq!(saved.patterns, patterns);
+        assert!(!form_rule(Target::Command, Effect::Deny, patterns.clone(), Some(&old)).once, "a Never isn't once");
+        let new = form_rule(Target::Command, Effect::Allow, patterns, None);
+        assert!(new.from.is_none() && !new.once);
     }
 }
