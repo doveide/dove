@@ -1541,7 +1541,8 @@ and keys that belong to the terminal or to Vim's Ctrl+W. The palette and the men
 | Alt+Shift+A | Agents manager |
 | Ctrl+Enter (commit box) | Commit staged changes |
 | Shift+Esc | Maximize / restore pane |
-| Ctrl+Shift+C / Ctrl+Shift+V, Shift+Insert (terminal) | Copy / paste |
+| Ctrl+Shift+C / Ctrl+Shift+V, Shift+Insert (terminal) | Copy / paste (on Windows also Ctrl+C with a selection / Ctrl+V; on Linux plain Ctrl+C and Ctrl+V stay the shell's) |
+| Ctrl+Shift+L (terminal) | Add the selection, or the latest output, to the agent chat. Ctrl+L, Ctrl+G, Ctrl+N, Ctrl+J, Ctrl+Q and Ctrl+/ stay the shell's |
 | Shift+PageUp / PageDown (terminal) | Scroll back |
 
 
