@@ -214,6 +214,19 @@ impl RulesView {
         let now = rules::now();
         let mut out = Vec::new();
         for (file, scope) in &files {
+            if let Some(error) = rules::unreadable(file) {
+                out.push(Row {
+                    group: Group::Asks,
+                    icon: IconName::TriangleAlert,
+                    code: Vec::new(),
+                    label: "Every action: these rules can't be read".to_owned(),
+                    meta: Some(format!("{} ({error}). Fix it in an editor; dove won't change it until then.", file.display())),
+                    fresh: false,
+                    scope: Some(scope.clone()),
+                    kind: Filter::All,
+                    source: Source::Fixed,
+                });
+            }
             for rule in rules::load(file).iter() {
                 out.push(rule_row(file, rule, scope, &usage, now));
             }
