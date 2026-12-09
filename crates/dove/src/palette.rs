@@ -515,6 +515,11 @@ pub struct Palette {
     /// key, package).
     package: Option<(PathBuf, String, String)>,
     package_task: Task<()>,
+    /// Whether the project at the path has tests some runner serves, as
+    /// last found (kept between openings, so a project without them never
+    /// offers Run tests even for a moment once it was looked at).
+    has_tests: Option<(PathBuf, bool)>,
+    tests_task: Task<()>,
     /// `:`'s file read from disk (not open in an editor), read once per
     /// opening.
     line_disk: std::cell::RefCell<Option<(PathBuf, gpui_kit::component::input::Rope)>>,
@@ -588,6 +593,8 @@ impl Palette {
             contents_task: Task::ready(()),
             package: None,
             package_task: Task::ready(()),
+            has_tests: None,
+            tests_task: Task::ready(()),
             line_disk: Default::default(),
             entries: Vec::new(),
             selectable: Vec::new(),
@@ -623,6 +630,7 @@ impl Palette {
         self.context = Some(context);
         self.line_disk.take();
         self.find_package(cx);
+        self.find_tests(cx);
         self.start = Start {
             project: None,
             new_branch: true,
@@ -1012,6 +1020,44 @@ impl Palette {
         self.contents_task = Task::ready(());
         self.contents.clear();
         self.contents_query.clear();
+    }
+
+    /// Find whether the project has tests some runner serves: without them,
+    /// Run tests and Rerun failed tests are offered nowhere (an empty
+    /// project has nothing to run).
+    fn find_tests(&mut self, cx: &mut Context<Self>) {
+        let Some(context) = self.context.as_ref().filter(|context| context.project) else { return };
+        let root = context.root.clone();
+        if let Some((known, false)) = &self.has_tests
+            && *known == root
+        {
+            actions::no_tests(&mut self.commands);
+        }
+        let custom = test_panes::store::custom_config(&root);
+        self.tests_task = cx.spawn(async move |this, cx| {
+            let found = {
+                let root = root.clone();
+                cx.background_executor().spawn(async move { !dove_tests::detect(&root, custom.as_ref()).is_empty() }).await
+            };
+            let _ = this.update(cx, |this, cx| {
+                let was = this.has_tests.replace((root.clone(), found));
+                if this.context.as_ref().is_none_or(|context| context.root != root) || was == Some((root, found)) {
+                    return;
+                }
+                if found {
+                    // Tests came since: back as they were.
+                    for command in &mut this.commands {
+                        if command.unavailable.as_deref() == Some(actions::NO_TESTS) {
+                            command.unavailable = None;
+                        }
+                    }
+                } else {
+                    actions::no_tests(&mut this.commands);
+                }
+                this.rebuild_keeping(cx);
+                cx.notify();
+            });
+        });
     }
 
     /// Find the package of the file in front (Run tests · dove-git) when the
@@ -2504,6 +2550,33 @@ mod tests {
         let used = ranked_often(&commands, &counts);
         assert_eq!(name(used[0]), actions::NewTerminal.name());
         assert_eq!(name(used[1]), actions::OpenSettings.name());
+    }
+
+    /// A project no test runner serves (a README and nothing else) offers
+    /// no Run tests: not among Often, not when its name is typed.
+    #[test]
+    fn an_empty_project_offers_no_run_tests() {
+        let dir = std::env::temp_dir().join(format!("dove-palette-no-tests-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("README.md"), "# empty\n").unwrap();
+        assert!(dove_tests::detect(&dir, None).is_empty(), "a README is no test project");
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"x\"\nversion = \"0.1.0\"\n").unwrap();
+        assert!(!dove_tests::detect(&dir, None).is_empty(), "a cargo package is");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut commands = actions::commands("in ~", ThemeId::Dark, true, true);
+        actions::no_tests(&mut commands);
+        let name = |ix: usize| commands[ix].action.name();
+        let fresh = ranked_often(&commands, &HashMap::new());
+        assert_eq!(fresh.iter().map(|ix| name(*ix)).collect::<Vec<_>>(), [actions::NewTask.name()]);
+        let keys: Vec<String> = commands.iter().map(|command| command.label.to_string()).collect();
+        let typed = listed_commands(&commands, &keys, "run tests");
+        assert!(typed.iter().all(|hit| commands[hit.ix].action.name() != actions::TestProject.name() || commands[hit.ix].unavailable.is_some()));
+        // Without a project it still says to open one first.
+        let mut closed = actions::commands("in ~", ThemeId::Dark, true, false);
+        actions::no_tests(&mut closed);
+        assert!(closed.iter().all(|command| command.unavailable.as_deref() != Some(actions::NO_TESTS)));
     }
 
     #[test]

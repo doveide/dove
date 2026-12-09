@@ -46,7 +46,8 @@ whether anything, a mouse over the window included, gave it a reason to; `frame_
 names what started each frame since the previous `stats`: the view that notified, or a
 refresh or animation frame, and the source line that asked), `active {active}` (tell the
 window it is the active window, or not, without taking the foreground, so a parked test
-window shows and blinks its caret), `wait {ms}`, `record {dir,fps?,seconds}` (the window
+window shows and blinks its caret), `wait {ms}`, `record {dir,fps?,seconds}` (Windows only: on
+macOS and Linux it answers with an error, as GPUI has no frame tap there; the window
 sampled `fps` times a second, 30 by default, into `dir` as PNGs, an unchanged frame written
 once, with `frames.json` saying when each sample was taken; it blocks its connection until
 `seconds` pass or `record_stop` arrives on another one; `tools/reel` turns the frames into the
