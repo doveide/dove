@@ -1,8 +1,8 @@
-# Throwaway measurement for #197, #198 and #199; this branch is never merged.
-# Each job builds the workspace's tests with no cache (the cold build), then touches every file
-# under crates/ and vendor/ and builds again. The second build is what a CI job with a full
-# cache rebuilds: dove's crates, the vendored GPUI crates and the links. Variants change only
-# the debug info level and the linker.
+# Throwaway measurement for #226; this branch is never merged.
+# Each job builds the workspace's tests once, then rebuilds four times after touching every file
+# under crates/ and vendor/ (what a CI job with a full cache rebuilds), alternating gpui-pre's
+# opt-level between 3 (today) and 0 on the same runner. After each rebuild it runs the dove
+# crate's tests, the ones that exercise GPUI. Everything else matches ci.yml.
 name: Link timings
 
 on:
@@ -16,25 +16,13 @@ env:
 
 jobs:
   time:
-    name: ${{ matrix.os }} / ${{ matrix.variant }}
+    name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-24.04, variant: limited }
-          - { os: ubuntu-24.04, variant: line-tables }
-          - { os: ubuntu-24.04-arm, variant: limited }
-          - { os: ubuntu-24.04-arm, variant: line-tables }
-          - { os: ubuntu-24.04-arm, variant: line-tables+lld }
-          - { os: ubuntu-24.04-arm, variant: line-tables+mold }
-          - { os: windows-2022, variant: limited }
-          - { os: windows-2022, variant: line-tables }
-          - { os: windows-2022, variant: line-tables+rust-lld }
-          - { os: windows-11-arm, variant: limited }
-          - { os: windows-11-arm, variant: line-tables }
-          - { os: windows-11-arm, variant: line-tables+rust-lld }
+        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-2022, windows-11-arm]
     steps:
       - uses: actions/checkout@v5
 
@@ -57,53 +45,35 @@ jobs:
             pkg-config cmake clang libclang-dev \
             libasound2-dev libfontconfig-dev libfreetype-dev \
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libvulkan-dev \
-            keyutils lld mold
+            keyutils
 
-      - name: Variant
+      - name: First build (not timed)
+        run: cargo test --workspace --locked --no-run
+
+      - name: Rebuilds and dove tests, opt-level 3 and 0 alternating
         shell: bash
         run: |
-          case "${{ matrix.variant }}" in
-            line-tables*) echo "CARGO_PROFILE_DEV_DEBUG=line-tables-only" >> "$GITHUB_ENV" ;;
-          esac
-          case "${{ matrix.variant }}" in
-            *+lld)  echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-Clink-arg=-fuse-ld=lld" >> "$GITHUB_ENV" ;;
-            *+mold) echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-Clink-arg=-fuse-ld=mold" >> "$GITHUB_ENV" ;;
-            *+rust-lld)
-              echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld" >> "$GITHUB_ENV"
-              echo "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER=rust-lld" >> "$GITHUB_ENV" ;;
-          esac
-          env | grep -E '^CARGO_(PROFILE|TARGET)_' || true
-
-      # lld-link needs the MSVC and Windows SDK library paths that link.exe finds by itself.
-      - uses: ilammy/msvc-dev-cmd@v1
-        if: endsWith(matrix.variant, '+rust-lld')
-        with:
-          arch: ${{ matrix.os == 'windows-11-arm' && 'arm64' || 'x64' }}
-
-      - name: Fetch
-        run: cargo fetch --locked
-
-      - name: Cold build
-        shell: bash
-        run: |
-          start=$SECONDS
-          cargo test --workspace --locked --no-run
-          echo "COLD=$((SECONDS - start))" >> "$GITHUB_ENV"
-
-      - name: Rebuild after touching crates/ and vendor/
-        shell: bash
-        run: |
-          find crates vendor -type f -print0 | xargs -0 touch
-          start=$SECONDS
-          cargo test --workspace --locked --no-run --timings
-          warm=$((SECONDS - start))
-          size=$(du -sm target | cut -f1)
-          echo "| ${{ matrix.os }} | ${{ matrix.variant }} | ${COLD}s | ${warm}s | ${size} MB |" | tee -a "$GITHUB_STEP_SUMMARY"
-          echo "RESULT ${{ matrix.os }} ${{ matrix.variant }} cold=${COLD} warm=${warm} target_mb=${size}"
+          echo "| Runner | Round | gpui-pre opt-level | Rebuild | dove tests |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          for round in 1 2; do
+            for opt in 3 0; do
+              cfg="profile.dev.package.gpui-pre.opt-level=$opt"
+              find crates vendor -type f -print0 | xargs -0 touch
+              start=$SECONDS
+              cargo test --workspace --locked --no-run --config "$cfg" --timings
+              build=$((SECONDS - start))
+              cp target/cargo-timings/cargo-timing.html "timing-r$round-opt$opt.html"
+              start=$SECONDS
+              cargo test -p dove --locked --config "$cfg"
+              tests=$((SECONDS - start))
+              echo "| ${{ matrix.os }} | $round | $opt | ${build}s | ${tests}s |" | tee -a "$GITHUB_STEP_SUMMARY"
+              echo "RESULT ${{ matrix.os }} round=$round opt=$opt rebuild=$build dove_tests=$tests"
+            done
+          done
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: timings-${{ matrix.os }}-${{ matrix.variant }}
-          path: target/cargo-timings/cargo-timing.html
+          name: timings-${{ matrix.os }}
+          path: timing-*.html
           if-no-files-found: ignore
