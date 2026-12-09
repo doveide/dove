@@ -143,9 +143,10 @@ pub fn off_in(path: &std::path::Path, language: &str, entries: &[String]) -> boo
 
 /// Whether a suggestion is wanted on 0-based `row` of `path`: suggestions
 /// on, not paused, no limit reached that pauses agents, not off in the
-/// file, and no agent changing the line.
+/// file, the file not in "Never send these files", and no agent changing
+/// the line.
 fn wanted(path: &std::path::Path, row: usize, cx: &mut App) -> bool {
-    if !crate::settings::store::get::<bool>("editor.ai_suggestions", None) || paused(cx) || crate::tasks::budget::pausing(cx) {
+    if !crate::settings::store::get::<bool>("editor.ai_suggestions", None) || paused(cx) || crate::tasks::budget::pausing(cx) || crate::ai::never_send(None, path) {
         return false;
     }
     let entries = crate::settings::store::get::<Vec<String>>(OFF_IN, None);

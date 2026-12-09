@@ -327,9 +327,13 @@ impl FilePanel {
         let role = change.role;
         let stop = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = smol::channel::unbounded::<(bool, String)>();
+        let never_send = crate::ai::never_send(Some(self.deps.project.read(cx).root()), &self.path);
         let work = {
             let stop = stop.clone();
             cx.background_executor().spawn(async move {
+                if never_send {
+                    anyhow::bail!(crate::ai::NEVER_SENT);
+                }
                 dove_agents::native::complete_streaming(role, SYSTEM, &question, |event| {
                     let _ = match event {
                         dove_agents::native::Streamed::Model(name) => sender.try_send((true, name.to_owned())),

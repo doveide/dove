@@ -751,7 +751,8 @@ impl ChangesPage {
     fn draft_reply(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Ok(pr)) = self.pull_view().and_then(|view| view.read.clone()) else { return };
         let Some(thread) = pr.threads.iter().find(|thread| thread.id == id) else { return };
-        let mut prompt = format!("Pull request: {}\nFile: {}\n\nThe code the comment is on:\n{}\n\nThe thread:\n", pr.title, thread.path, thread.hunk);
+        let hunk = if crate::ai::never_send(None, std::path::Path::new(&thread.path)) { crate::ai::LEFT_OUT } else { thread.hunk.as_str() };
+        let mut prompt = format!("Pull request: {}\nFile: {}\n\nThe code the comment is on:\n{}\n\nThe thread:\n", pr.title, thread.path, hunk);
         for comment in &thread.comments {
             prompt.push_str(&format!("{}: {}\n", comment.author, comment.body));
         }

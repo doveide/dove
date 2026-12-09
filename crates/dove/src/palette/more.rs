@@ -558,7 +558,8 @@ impl Palette {
         }
         let question = question.unwrap_or_else(|| query.clone());
         let project = self.context.as_ref().map(|context| context.project_name.to_string()).unwrap_or_default();
-        let found = if self.contents_query == query { self.contents.clone() } else { Vec::new() };
+        let root = self.context.as_ref().map(|context| context.root.clone()).unwrap_or_default();
+        let found: Vec<(String, String)> = if self.contents_query == query { self.contents.iter().filter(|(file, _)| !crate::ai::never_send(Some(&root), &root.join(file))).cloned().collect() } else { Vec::new() };
         let prompt = ask_prompt(&question, &project, &found);
         let (sender, receiver) = smol::channel::unbounded::<Result<(Option<String>, String), String>>();
         let work = cx.background_executor().spawn(async move {
