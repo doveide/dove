@@ -1382,7 +1382,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   closed; reopening reattaches them with their scrollback ("Back on studio · 4 blocks resumed
   with scrollback · offline 2.1 s"). Each build has its own daemon (the handshake checks the
   build): a new build starts its own for new blocks and reattaches older blocks through
-  their daemon, which exits once idle. A block whose daemon is gone comes back as a fresh
+  their daemon. A daemon exits after 10 minutes with no shell still running in it and no dove
+  connected; one whose shells still run stays. A block whose daemon is gone comes back as a fresh
   shell in the same folder; without any daemon a terminal runs a PTY of its own. The daemon
   always runs with your own rights: on Windows a dove running as administrator keeps its
   terminals itself, so they end when it closes, and a daemon that runs with other rights than

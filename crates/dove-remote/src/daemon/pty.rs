@@ -323,6 +323,11 @@ impl Session {
         }
     }
 
+    /// Whether the program in the session has exited (its exit is known).
+    pub(crate) fn exited(&self) -> bool {
+        lock(&self.state).exit_code.is_some()
+    }
+
     pub(crate) fn info(&self) -> SessionInfo {
         self.info_locked(&lock(&self.state))
     }
