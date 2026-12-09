@@ -1223,26 +1223,38 @@ fn pending(approval: &Approval, task: &TaskSummary, session: &AgentSession) -> P
 
 /// What a working task with no agents and no plan is doing: waiting for a
 /// free slot (Settings › Agents › Tasks at once holds it), planning (it
-/// reads and thinks before it splits the work) or answering (it writes an
+/// reads and thinks before it splits the work), working alone (its lead
+/// changes files or runs commands itself) or answering (it writes an
 /// answer).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phase {
     Queued,
     Planning,
+    Alone,
     Answering,
     Underway,
 }
 
 fn phase(task: &TaskSummary, items: &[Item]) -> Phase {
-    if task.queued {
+    let split = !task.agents.is_empty() || !task.steps.is_empty();
+    phase_of(task.queued, split, task.alone, task.column, items)
+}
+
+/// [`phase`] from what decides it: held for a slot (`queued`), its work
+/// handed to agents or planned in steps (`split`), its lead working alone.
+fn phase_of(queued: bool, split: bool, alone: bool, column: Column, items: &[Item]) -> Phase {
+    if queued {
         return Phase::Queued;
     }
-    if !task.agents.is_empty() || !task.steps.is_empty() || task.files > 0 {
+    if split {
         return Phase::Underway;
+    }
+    if alone {
+        return Phase::Alone;
     }
     // Since the last prompt: an answer being written, or not yet.
     let since = items.iter().rposition(|item| matches!(item, Item::User { .. })).map_or(items, |ix| &items[ix + 1..]);
-    if since.iter().any(|item| matches!(item, Item::Assistant { text, .. } if !text.trim().is_empty())) || task.column != Column::Working {
+    if since.iter().any(|item| matches!(item, Item::Assistant { text, .. } if !text.trim().is_empty())) || column != Column::Working {
         Phase::Answering
     } else {
         Phase::Planning
@@ -1412,4 +1424,46 @@ pub fn read_past(root: &std::path::Path) -> Vec<Past> {
 fn day_of_ms(ms: i64) -> chrono::NaiveDate {
     use chrono::TimeZone as _;
     chrono::Local.timestamp_millis_opt(ms).single().map_or_else(|| chrono::Local::now().date_naive(), |at| at.date_naive())
+}
+
+#[cfg(test)]
+mod tests {
+    use core::prelude::v1::test;
+
+    use dove_agents::ToolCall;
+
+    use super::*;
+
+    fn user(text: &str) -> Item {
+        Item::User { id: "u".into(), text: text.into(), attachments: Vec::new() }
+    }
+
+    fn call(kind: ToolKind) -> Item {
+        Item::Tool(ToolCall {
+            id: "t".into(),
+            kind,
+            title: String::new(),
+            status: ToolStatus::Done,
+            output: String::new(),
+            locations: Vec::new(),
+            diff: None,
+            duration: None,
+            card: None,
+            input: None,
+            exit: None,
+        })
+    }
+
+    /// A lead with no agents that edits files or runs commands works alone;
+    /// one that only reads and writes its answer is answering.
+    #[test]
+    fn a_lead_editing_without_agents_works_alone() {
+        let answering = [user("why?"), call(ToolKind::Read), Item::Assistant { id: "a".into(), text: "Because.".into() }];
+        assert_eq!(phase_of(false, false, false, Column::Working, &answering), Phase::Answering);
+        let building = [user("build it"), Item::Assistant { id: "a".into(), text: "On it.".into() }, call(ToolKind::Edit)];
+        assert_eq!(phase_of(false, false, true, Column::Working, &building), Phase::Alone);
+        assert_eq!(phase_of(false, true, true, Column::Working, &building), Phase::Underway, "handed out: its agents show");
+        assert_eq!(phase_of(true, false, true, Column::Working, &building), Phase::Queued);
+        assert_eq!(phase_of(false, false, false, Column::Working, &[user("go"), call(ToolKind::Search)]), Phase::Planning);
+    }
 }

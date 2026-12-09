@@ -141,7 +141,11 @@ impl TasksList {
             _ if tasks::budget::holds(&task.session, cx) => {
                 column = column.child(div().text_size(px(12.)).text_color(t.text_muted).child("Paused · budget reached"));
             }
-            _ if task.answer => {
+            // A request it waits on shows under the default arm.
+            _ if task.alone && task.column == Column::Working && task.request.is_none() => {
+                column = column.child(div().text_size(px(12.)).text_color(t.text_muted).child(tasks::WORKING_ALONE));
+            }
+            _ if task.answer && !task.alone => {
                 column = column.child(div().text_size(px(12.)).text_color(t.text_muted).child("Answering · no agents"));
             }
             _ => {

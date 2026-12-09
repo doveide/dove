@@ -187,6 +187,15 @@ impl AgentsPage {
                 };
                 body = body.child(div().text_size(px(12.)).text_color(t.text_muted).child(line));
             }
+            // Its lead edits files or runs commands itself; a user's flow
+            // says its flow and step instead.
+            Phase::Alone if working && flow_line.is_none() => {
+                let line = match &card.stall {
+                    Some((stall, _)) => format!("Paused · {}", stall.reason()),
+                    None => crate::tasks::WORKING_ALONE.to_string(),
+                };
+                body = body.child(div().text_size(px(12.)).text_color(t.text_muted).child(line));
+            }
             Phase::Planning if working => {
                 body = body.child(
                     div()

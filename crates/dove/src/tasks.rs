@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dove_agents::{Item, PlanStatus, Status, Subagent, TaskState};
+use dove_agents::{Item, PlanStatus, Status, Subagent, TaskState, ToolKind};
 use gpui_kit::*;
 
 use crate::{
@@ -120,6 +120,9 @@ pub struct TaskSummary {
     /// An answer with no agents and no edits ("why does cargo check run
     /// twice?").
     pub answer: bool,
+    /// No agents, and its lead changes files or runs commands itself: it
+    /// works alone ("Working alone"), it doesn't just answer.
+    pub alone: bool,
     pub steps: Vec<StepState>,
     /// How full the context is, 0..=1.
     pub context: f32,
@@ -319,12 +322,14 @@ pub fn summarize(session: &Entity<AgentSession>, cx: &App) -> TaskSummary {
     });
     // Held, it is no answer yet: nothing has read its prompt.
     let answer = waiting.is_none() && agents.is_empty() && files == 0;
+    let alone = waiting.is_none() && agents.is_empty() && (files > 0 || works_alone(s.items()));
     let queued = waiting.is_some();
     TaskSummary {
         session: session.clone(),
         title: waiting.map(|prompt| SharedString::from(first_line(&prompt))).unwrap_or_else(|| title(s)),
         column,
         answer,
+        alone,
         queued,
         steps: plan_steps(s.items(), s.subagents(), s.board(), column == Column::NeedsYou),
         context: s.usage().context_used.unwrap_or(0.),
@@ -339,6 +344,18 @@ pub fn summarize(session: &Entity<AgentSession>, cx: &App) -> TaskSummary {
         outcome: Outcome::of(answer, files, s.merged_held(), undone(session, cx)),
         agents,
     }
+}
+
+/// What a task's card and row say while its lead works alone.
+pub const WORKING_ALONE: &str = "Working alone · no other agents";
+
+/// Whether the lead, since the last prompt in `items`, changed files or ran
+/// a command itself, rather than only reading and answering.
+fn works_alone(items: &[Item]) -> bool {
+    let since = items.iter().rposition(|item| matches!(item, Item::User { .. })).map_or(items, |ix| &items[ix + 1..]);
+    since.iter().any(|item| {
+        matches!(item, Item::Tool(call) if matches!(call.kind, ToolKind::Edit | ToolKind::Delete | ToolKind::Move | ToolKind::Execute))
+    })
 }
 
 fn agent_line(agent: &Subagent, all: &[Subagent], to_keep: usize) -> AgentLine {
@@ -1720,14 +1737,41 @@ pub fn age(elapsed: Duration, coarse: bool) -> String {
 mod tests {
     use std::{sync::Arc, time::Duration};
 
-    use dove_agents::{BoardTask, Item, ItemId, PlanEntry, PlanStatus, Status, TaskState};
+    use dove_agents::{BoardTask, Item, ItemId, PlanEntry, PlanStatus, Status, TaskState, ToolCall, ToolKind, ToolStatus};
 
     use super::{
         Answer, Column, Outcome, Pause, PlanRow, Role, age, belongs, column, failure, file_request, matches_words,
         model_note, option_for, pending_lines, plan_rows, plan_steps, planned, provider_group, request_parts, spent,
+        works_alone,
     };
     use crate::changes::LineCounts;
     use crate::kit::StepState;
+
+    /// Since its last prompt, a lead that edited a file or ran a command
+    /// works alone; reading and searching is not yet working.
+    #[test]
+    fn a_lead_that_edits_or_runs_commands_works_alone() {
+        let call = |kind: ToolKind| {
+            Item::Tool(ToolCall {
+                id: ItemId::from("t"),
+                kind,
+                title: String::new(),
+                status: ToolStatus::Done,
+                output: String::new(),
+                locations: Vec::new(),
+                diff: None,
+                duration: None,
+                card: None,
+                input: None,
+                exit: None,
+            })
+        };
+        let user = || Item::User { id: ItemId::from("u"), text: "build it".into(), attachments: Vec::new() };
+        assert!(!works_alone(&[user(), call(ToolKind::Read), call(ToolKind::Search)]));
+        assert!(works_alone(&[user(), call(ToolKind::Read), call(ToolKind::Edit)]));
+        assert!(works_alone(&[user(), call(ToolKind::Execute)]));
+        assert!(!works_alone(&[call(ToolKind::Edit), user(), call(ToolKind::Read)]), "an earlier prompt's edits don't count");
+    }
 
     #[test]
     fn a_project_shows_its_own_tasks_and_not_another_projects() {
