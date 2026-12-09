@@ -12,7 +12,7 @@
 
 use std::path::PathBuf;
 
-use dove_agents::{Command, ItemId, ToolCall, ToolKind};
+use dove_agents::{Command, Exit, ItemId, ToolCall, ToolKind};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
@@ -68,7 +68,7 @@ impl Kind for Console {
             End::Failed(_) => {
                 step.verb = "Ran".into();
                 step.object = Object::Nothing;
-                step.end = End::Failed(failure(&call.output).map(SharedString::from));
+                step.end = End::Failed(ended(call.exit, &call.output).map(SharedString::from));
                 step.shows_body = true;
             }
             End::Took(_) => {
@@ -324,6 +324,18 @@ fn last_lines(output: &str, n: usize) -> Vec<String> {
     lines.split_off(from)
 }
 
+/// What failed, from how the call says the command ended
+/// ([`ToolCall::exit`]), else from the end of its result.
+fn ended(exit: Option<Exit>, output: &str) -> Option<String> {
+    match exit {
+        Some(Exit::Code(code)) if dove_os::process::crash(code).is_some() => Some("crashed".to_string()),
+        Some(Exit::Code(code)) => Some(format!("exit {code}")),
+        Some(Exit::Signal(_)) => Some("killed".to_string()),
+        Some(Exit::Timeout) => Some("timed out".to_string()),
+        Some(Exit::Aborted | Exit::Stopped) | None => failure(output),
+    }
+}
+
 /// What failed, from the end of the result: "exit 101", "timed out",
 /// "crashed", "killed"; `None` when it doesn't say.
 pub(super) fn failure(output: &str) -> Option<String> {
@@ -501,5 +513,16 @@ mod tests {
         output.push_str(&"\n".repeat(100));
         assert_eq!(live(&output, 5), last_lines(&output, 5));
         assert_eq!(live("a\n\nb", 9), vec!["a", "", "b"]);
+    }
+
+    /// The call's own exit wins over what its output says; without one,
+    /// the output tells.
+    #[test]
+    fn a_failed_command_says_how_the_call_ended() {
+        assert_eq!(ended(Some(Exit::Code(2)), "cut short").as_deref(), Some("exit 2"));
+        assert_eq!(ended(Some(Exit::Code(0xC000_0005_u32 as i32)), "").as_deref(), Some("crashed"));
+        assert_eq!(ended(Some(Exit::Signal(9)), "").as_deref(), Some("killed"));
+        assert_eq!(ended(Some(Exit::Timeout), "").as_deref(), Some("timed out"));
+        assert_eq!(ended(None, CARGO_FAILED).as_deref(), Some("exit 101"));
     }
 }
