@@ -87,7 +87,6 @@ impl Process {
 
 #[derive(Default)]
 pub struct Background {
-    root: Option<PathBuf>,
     processes: Vec<Process>,
     next_key: u64,
     _services: Option<Subscription>,
@@ -122,20 +121,16 @@ impl Background {
     /// The processes of the project in `root` (or its task worktrees):
     /// running ones first, then the ones that stopped because a port was
     /// taken.
-    pub fn listed(&self) -> impl Iterator<Item = &Process> {
-        let ours = self.root.as_deref().map(crate::tasks::in_project);
+    pub fn listed<'a>(&'a self, root: &'a Path) -> impl Iterator<Item = &'a Process> {
+        let ours = crate::tasks::in_project(root);
         self.processes
             .iter()
-            .filter(move |process| ours.as_ref().is_none_or(|ours| ours(&process.cwd)))
+            .filter(move |process| ours(&process.cwd))
             .filter(|process| process.is_running() || process.port_taken.is_some())
     }
 
     pub fn get(&self, key: u64) -> Option<&Process> {
         self.processes.iter().find(|process| process.key == key)
-    }
-
-    pub fn set_root(&mut self, root: &Path) {
-        self.root = Some(root.to_path_buf());
     }
 
     fn next_key(&mut self) -> u64 {
@@ -559,5 +554,30 @@ mod tests {
         assert_eq!(coarse(Duration::from_secs(3 * 3600 + 5)), "3 h");
         assert_eq!(coarse(Duration::from_secs(150)), "2 min");
         assert_eq!(coarse(Duration::from_secs(40)), "40 s");
+    }
+
+    #[test]
+    fn a_project_lists_only_its_own_processes() {
+        let process = |key, cwd: &str| Process {
+            key,
+            command: "npm run dev".into(),
+            cwd: cwd.into(),
+            origin: Origin::Own { stopped: Arc::default() },
+            pid: 1,
+            status: Status::Running,
+            port: None,
+            port_taken: None,
+            lines: VecDeque::new(),
+            open: false,
+            _task: None,
+        };
+        let background = Background {
+            processes: vec![process(1, "/p/a"), process(2, "/p/a/web"), process(3, "/p/a-kit"), process(4, "/p/b")],
+            next_key: 5,
+            _services: None,
+        };
+        let keys = |root: &str| background.listed(Path::new(root)).map(|process| process.key).collect::<Vec<_>>();
+        assert_eq!(keys("/p/a"), [1, 2]);
+        assert_eq!(keys("/p/b"), [4]);
     }
 }

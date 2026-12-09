@@ -786,6 +786,10 @@ impl Workspace {
             return;
         }
         build::load_targets(self.root(cx), cx);
+        // The app's debugger and test list follow the project shown.
+        if let Some(page) = self.run_page(cx) {
+            page.update(cx, |page, cx| page.project_shown(cx));
+        }
         self.git_changed(cx);
         if self.blocks.is_empty() {
             self.focus_handle.focus(window, cx);
@@ -2118,6 +2122,11 @@ impl Workspace {
             .into_iter()
             .filter_map(|panel| panel.view().downcast::<T>().ok())
             .collect()
+    }
+
+    /// This project's Run page, once the Run view was opened.
+    pub(crate) fn run_page(&self, cx: &App) -> Option<Entity<RunPage>> {
+        self.panels_of::<RunPage>(cx).into_iter().next()
     }
 
     fn focused_panel(&self, window: &Window, cx: &App) -> Option<Arc<dyn BasePanelView>> {
