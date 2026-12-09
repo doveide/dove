@@ -18,8 +18,8 @@ pub struct Item {
     label: SharedString,
     /// Quiet words after the label ("77ab0c3", "keeps the changes").
     note: Option<SharedString>,
-    /// Its keys, right-aligned in mono ("Ctrl Enter").
-    keys: Option<&'static str>,
+    /// Its keys, right-aligned in mono ("Ctrl Enter", "⌘ ⏎").
+    keys: Option<SharedString>,
     color: Option<fn(&Tokens) -> Hsla>,
     checked: bool,
     submenu: bool,
@@ -42,8 +42,8 @@ impl Item {
         self
     }
 
-    pub fn keys(mut self, keys: &'static str) -> Self {
-        self.keys = Some(keys);
+    pub fn keys(mut self, keys: impl Into<SharedString>) -> Self {
+        self.keys = Some(keys.into());
         self
     }
 
@@ -137,7 +137,7 @@ impl ChangesPage {
                         })
                         .child(div().flex_1())
                         .when(item.checked, |this| this.child(Icon::new(IconName::Check).size(px(14.)).text_color(t.blue)))
-                        .when_some(item.keys, |this, keys| {
+                        .when_some(item.keys.clone(), |this, keys| {
                             this.child(div().flex_none().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child(keys))
                         })
                         .when(item.submenu, |this| this.child(Icon::new(IconName::ChevronRight).size(px(12.)).text_color(t.text_muted)))

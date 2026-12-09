@@ -2273,7 +2273,7 @@ impl Render for SearchView {
             .child(div().flex_1().min_h_0().pt(px(2.)).pb(px(6.)).child(body))
             .when(replacing, |this| this.child(self.render_replace_footer(&t, cx)))
             .when(has_results && !replacing, |this| {
-                this.child(ask_footer("search-ask", "Ask AI about these results", "Ctrl I", &t, cx.listener(
+                this.child(ask_footer("search-ask", "Ask AI about these results", crate::palette::keys_for(&AskAboutResults, cx).unwrap_or_default(), &t, cx.listener(
                     |this, _, window, cx| this.ask_about_results(window, cx),
                 )))
             })

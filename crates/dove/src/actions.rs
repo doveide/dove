@@ -1228,6 +1228,21 @@ mod tests {
         }
         assert_eq!(binding_chips_in(&keymap, &input::Copy, &[TERMINAL_CONTEXT]).join(" "), keys_name("ctrl-shift-c").as_ref());
         assert!(binding_chips_in(&keymap, &input::Paste, &editor).is_empty(), "no binding, no hint");
+        // The Files block binds Ctrl X everywhere and, after it, Cmd X on
+        // macOS: its menu prints the one bound last (Cmd X on a Mac).
+        let files = Keymap::new(vec![
+            KeyBinding::new("ctrl-x", crate::panes::explorer::CutEntries, Some("DoveExplorer")),
+            KeyBinding::new(secondary!("x"), crate::panes::explorer::CutEntries, Some("DoveExplorer")),
+            KeyBinding::new("ctrl-f2", crate::panes::file::ChangeAllOccurrences, Some("DoveFile > Input")),
+            KeyBinding::new("shift-alt-f", FormatDocument, Some(FILE_CONTEXT)),
+        ]);
+        assert_eq!(binding_chips(&files, &crate::panes::explorer::CutEntries).join(" "), keys_name(secondary!("x")).as_ref());
+        assert_eq!(binding_chips_in(&files, &crate::panes::file::ChangeAllOccurrences, &editor).join(" "), keys_name("ctrl-f2").as_ref());
+        assert_eq!(binding_chips(&files, &FormatDocument).join(" "), keys_name("shift-alt-f").as_ref());
+        if cfg!(target_os = "macos") {
+            assert_eq!(keys_name("shift-alt-f").as_ref(), "⌥ ⇧ F", "glyphs, not Shift Alt F");
+            assert_eq!(keys_name("ctrl-f2").as_ref(), "⌃ F2");
+        }
     }
 }
 

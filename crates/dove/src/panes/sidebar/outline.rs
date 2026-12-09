@@ -1499,7 +1499,7 @@ impl Render for OutlineView {
                     Some(symbol) => format!("Explain {symbol}"),
                     None => format!("Explain {name}"),
                 };
-                this.child(ask_footer("outline-explain", label, "Ctrl I", &t, cx.listener(|this, _, window, cx| {
+                this.child(ask_footer("outline-explain", label, crate::palette::keys_for(&ExplainSymbol, cx).unwrap_or_default(), &t, cx.listener(|this, _, window, cx| {
                     this.explain(window, cx)
                 })))
             })

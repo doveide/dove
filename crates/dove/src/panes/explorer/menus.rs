@@ -20,6 +20,12 @@ use crate::{
     workspace::notify,
 };
 
+/// The keys the Files block binds to `action`, as menus print them (⌘ X
+/// on macOS); blank when it has none.
+fn keys(action: &dyn Action, cx: &App) -> SharedString {
+    crate::palette::keys_for(action, cx).unwrap_or_default()
+}
+
 /// A row that runs `run` on the tree.
 fn item(
     this: &WeakEntity<FileTree>,
@@ -61,7 +67,7 @@ impl FileTree {
         let folder = path.parent().map(Path::to_path_buf).unwrap_or_else(|| self.root(cx));
         let mut items = vec![{
             let path = path.clone();
-            item(this, "Open to the side", move |this, window, cx| this.open_to_side(path.clone(), window, cx)).kbd("Ctrl Enter")
+            item(this, "Open to the side", move |this, window, cx| this.open_to_side(path.clone(), window, cx)).kbd(keys(&super::OpenToSide, cx))
         }];
         if status.is_some() || self.file_marks.contains_key(&path) {
             let path = path.clone();
@@ -79,7 +85,7 @@ impl FileTree {
                 item(this, "Delete", move |this, window, cx| this.delete(vec![(delete.clone(), false)], window, cx)).kbd(crate::palette::keys_for(&super::DeleteEntry, cx).unwrap_or_default()),
             ]);
             items.push(MenuItem::separator());
-            items.extend(self.clip_items(this, vec![path.clone()]));
+            items.extend(self.clip_items(this, vec![path.clone()], cx));
             items.push(self.paste_item(this, folder.clone(), cx));
         }
         items.push(MenuItem::separator());
@@ -115,14 +121,14 @@ impl FileTree {
         if !read_only {
             let (file, folder) = (path.clone(), path.clone());
             items.extend([
-                item(this, "New file…", move |this, window, cx| this.start_new(file.clone(), false, window, cx)).kbd("Ctrl Alt N"),
+                item(this, "New file…", move |this, window, cx| this.start_new(file.clone(), false, window, cx)).kbd(keys(&super::NewFile, cx)),
                 item(this, "New folder…", move |this, window, cx| this.start_new(folder.clone(), true, window, cx)),
                 MenuItem::separator(),
             ]);
         }
         let search = path.clone();
         items.push(
-            item(this, "Find in folder…", move |_, _, cx| cx.emit(TreeEvent::SearchIn(search.clone()))).icon(IconName::Search).kbd("Shift Alt F"),
+            item(this, "Find in folder…", move |_, _, cx| cx.emit(TreeEvent::SearchIn(search.clone()))).icon(IconName::Search).kbd(keys(&super::SearchInFolder, cx)),
         );
         items.push(item(this, "Collapse all", |this, _, cx| this.collapse_all(cx)));
         if !read_only {
@@ -132,7 +138,7 @@ impl FileTree {
         items.push(MenuItem::separator());
         if !read_only {
             let (rename, delete) = (path.clone(), path.clone());
-            items.extend(self.clip_items(this, vec![path.clone()]));
+            items.extend(self.clip_items(this, vec![path.clone()], cx));
             items.push(self.paste_item(this, path.clone(), cx));
             items.extend([
                 item(this, "Rename", move |this, window, cx| this.start_rename(rename.clone(), true, window, cx)).kbd("F2"),
@@ -165,14 +171,14 @@ impl FileTree {
         if !self.read_only(cx) {
             let (file, folder) = (root.clone(), root.clone());
             items.extend([
-                item(this, "New file…", move |this, window, cx| this.start_new(file.clone(), false, window, cx)).kbd("Ctrl Alt N"),
+                item(this, "New file…", move |this, window, cx| this.start_new(file.clone(), false, window, cx)).kbd(keys(&super::NewFile, cx)),
                 item(this, "New folder…", move |this, window, cx| this.start_new(folder.clone(), true, window, cx)),
                 self.paste_item(this, root.clone(), cx),
                 MenuItem::separator(),
             ]);
         }
         let search = root.clone();
-        items.push(item(this, "Find in folder…", move |_, _, cx| cx.emit(TreeEvent::SearchIn(search.clone()))).icon(IconName::Search).kbd("Shift Alt F"));
+        items.push(item(this, "Find in folder…", move |_, _, cx| cx.emit(TreeEvent::SearchIn(search.clone()))).icon(IconName::Search).kbd(keys(&super::SearchInFolder, cx)));
         items.push(item(this, "Collapse all", |this, _, cx| this.collapse_all(cx)));
         let copy = root.clone();
         items.push(item(this, "Copy path", move |this, _, cx| this.copy_paths(std::slice::from_ref(&copy), false, cx)));
@@ -190,13 +196,13 @@ impl FileTree {
         let paths: Vec<PathBuf> = picked.iter().map(|(path, _)| path.clone()).collect();
         let mut items = vec![MenuItem::header(format!("{} items", picked.len()), None)];
         if !self.read_only(cx) {
-            items.extend(self.clip_items(this, paths.clone()));
+            items.extend(self.clip_items(this, paths.clone(), cx));
             items.push(item(this, "Delete", move |this, window, cx| this.delete(picked.clone(), window, cx)).kbd(crate::palette::keys_for(&super::DeleteEntry, cx).unwrap_or_default()));
             items.push(MenuItem::separator());
         }
         let (absolute, relative, chat) = (paths.clone(), paths.clone(), paths);
         items.extend([
-            item(this, "Copy paths", move |this, _, cx| this.copy_paths(&absolute, false, cx)).kbd("Shift Alt C"),
+            item(this, "Copy paths", move |this, _, cx| this.copy_paths(&absolute, false, cx)).kbd(keys(&super::CopyPath, cx)),
             item(this, "Copy relative paths", move |this, _, cx| this.copy_paths(&relative, true, cx)),
             MenuItem::separator(),
             MenuItem::new("Add to chat").icon(IconName::Plus).on_select(move |window, cx| {
@@ -209,18 +215,18 @@ impl FileTree {
     }
 
     /// Cut and Copy of `paths`, for Paste.
-    fn clip_items(&self, this: &WeakEntity<FileTree>, paths: Vec<PathBuf>) -> [MenuItem; 2] {
+    fn clip_items(&self, this: &WeakEntity<FileTree>, paths: Vec<PathBuf>, cx: &App) -> [MenuItem; 2] {
         let cut = paths.clone();
         [
-            item(this, "Cut", move |this, _, cx| this.clip(cut.clone(), true, cx)).kbd("Ctrl X"),
-            item(this, "Copy", move |this, _, cx| this.clip(paths.clone(), false, cx)).kbd("Ctrl C"),
+            item(this, "Cut", move |this, _, cx| this.clip(cut.clone(), true, cx)).kbd(keys(&super::CutEntries, cx)),
+            item(this, "Copy", move |this, _, cx| this.clip(paths.clone(), false, cx)).kbd(keys(&super::CopyEntries, cx)),
         ]
     }
 
     /// Paste into `folder` what was cut or copied (off until something was).
     fn paste_item(&self, this: &WeakEntity<FileTree>, folder: PathBuf, cx: &App) -> MenuItem {
         item(this, "Paste", move |this, window, cx| this.paste_into(folder.clone(), window, cx))
-            .kbd("Ctrl V")
+            .kbd(keys(&super::PasteEntries, cx))
             .disabled(!self.can_paste(cx))
     }
 
@@ -229,7 +235,7 @@ impl FileTree {
         let absolute = path.to_path_buf();
         let mut items = vec![
             item(this, "Copy path", move |this, _, cx| this.copy_paths(std::slice::from_ref(&absolute), false, cx))
-                .kbd(if folder { "" } else { "Shift Alt C" }),
+                .kbd(if folder { SharedString::default() } else { keys(&super::CopyPath, cx) }),
         ];
         if self.deps.project.read(cx).relative(path).is_some() {
             let relative = path.to_path_buf();

@@ -174,7 +174,7 @@ impl StartScreen {
         let copy = path.clone();
         let items = vec![
             MenuItem::new("Open").icon(IconName::FolderOpen).kbd("Enter").on_select(send(StartEvent::Open, path.clone())),
-            MenuItem::new("Open in a new window").icon(IconName::ExternalLink).kbd("Ctrl Enter").on_select(send(StartEvent::NewWindow, path.clone())),
+            MenuItem::new("Open in a new window").icon(IconName::ExternalLink).kbd(crate::actions::keys_name(crate::actions::secondary!("enter"))).on_select(send(StartEvent::NewWindow, path.clone())),
             MenuItem::new(if pinned { "Unpin" } else { "Pin to the top" }).icon(IconName::Star).on_select(send(StartEvent::TogglePin, path.clone())),
             MenuItem::separator(),
             MenuItem::new(if cfg!(windows) { "Show in File Explorer" } else if cfg!(target_os = "macos") { "Show in Finder" } else { "Show in Files" })

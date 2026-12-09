@@ -857,7 +857,7 @@ fn render_bar(change: &AiChange, panel: WeakEntity<FilePanel>, t: &Tokens) -> St
                 .child(Btn::new("ai-undo", undo).small().on_click(move |_, window, cx| {
                     let _ = one.update(cx, |this, cx| this.undo_ai_change(window, cx));
                 }))
-                .child(Btn::new("ai-keep", keep).small().primary().when(several && change.kept == 0, |btn| btn.kbd("Ctrl Y")).on_click(
+                .child(Btn::new("ai-keep", keep).small().primary().when(several && change.kept == 0, |btn| btn.kbd(crate::actions::keys_name("ctrl-y"))).on_click(
                     move |_, _, cx| {
                         let _ = two.update(cx, |this, cx| this.keep_ai_change(cx));
                     },
