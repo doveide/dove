@@ -662,7 +662,7 @@ impl Render for LeadPanel {
         }
         // Held for a free slot: its prompt and why it waits, as its chat.
         let body = match held {
-            Some(held) => v_flex().w_full().child(crate::panes::agents_panel::held_card(held, &t)),
+            Some(held) => v_flex().w_full().child(crate::panes::agents_panel::held_card(held, &session, &t)),
             None => self.render_body(session.read(cx), &t, window, cx),
         };
         let composer = self.composer.clone();

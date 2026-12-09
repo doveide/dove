@@ -136,7 +136,7 @@ impl TasksList {
                 );
             }
             _ if task.queued => {
-                column = column.child(div().text_size(px(12.)).text_color(t.text_muted).child(crate::ai::queue::waiting_label()));
+                column = column.child(div().text_size(px(12.)).text_color(t.text_muted).child(crate::ai::queue::label_of(&task.session, cx)));
             }
             _ if tasks::budget::holds(&task.session, cx) => {
                 column = column.child(div().text_size(px(12.)).text_color(t.text_muted).child("Paused · budget reached"));
@@ -469,7 +469,7 @@ impl TasksList {
         // Held before it began: by Tasks at once, or by the budget. Or cut
         // off when dove closed, waiting for Resume.
         let held = if task.queued {
-            Some(crate::ai::queue::waiting_label())
+            Some(crate::ai::queue::label_of(&task.session, cx))
         } else if let Some(cut) = task.session.read(cx).interruption() {
             Some(cut.line())
         } else {
