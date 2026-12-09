@@ -273,7 +273,9 @@ fn replace_in_flow(run: &runs::RunRecord, model: &str, next: &str, window: &mut 
     save_flow(
         run,
         move |flow| {
-            for node in &mut flow.graph.nodes {
+            // Teams' agents too.
+            let graphs = std::iter::once(&mut flow.graph).chain(flow.swarms.values_mut().map(|swarm| &mut swarm.graph));
+            for node in graphs.flat_map(|graph| graph.nodes.iter_mut()) {
                 if let dove_flow::NodeKind::Agent(agent) | dove_flow::NodeKind::TeamLead(agent) = &mut node.kind
                     && let Some(rest) = agent.model.strip_prefix(model.as_str())
                     && (rest.is_empty() || rest.starts_with(':'))
@@ -316,17 +318,28 @@ fn files_of(session: &Entity<AgentSession>, run: &runs::RunRecord, node: &str, c
     files.len()
 }
 
-/// Save `edit` to the flow run `run` belongs to.
-pub(super) fn save_flow(run: &runs::RunRecord, edit: impl FnOnce(&mut dove_flow::Flow), window: &mut Window, cx: &mut App) {
-    let Some(dir) = super::agent_dir() else { return };
+/// Save `edit` to the flow run `run` belongs to: one of yours, or the
+/// project's file that has its id. `false` when it couldn't be (a notice
+/// says why).
+pub(super) fn save_flow(run: &runs::RunRecord, edit: impl FnOnce(&mut dove_flow::Flow), window: &mut Window, cx: &mut App) -> bool {
+    let Some(dir) = super::agent_dir() else { return false };
     let store = dove_flow::FlowStore::open(&dir);
-    let saved = store.load(&run.head.flow).map_err(|error| error.to_string()).and_then(|mut flow| {
-        edit(&mut flow);
-        store.save(&mut flow).map_err(|error| error.to_string())
-    });
-    if let Err(error) = saved {
+    let root = cx.try_global::<crate::panes::PaneDeps>().map(|deps| deps.project.read(cx).root().to_path_buf());
+    let saved = match store.locate(root.as_deref(), &run.head.flow) {
+        dove_flow::store::Whereabouts::Project(path) => dove_flow::project::read(&path).map_err(|error| error.to_string()).and_then(|mut flow| {
+            edit(&mut flow);
+            flow.rev += 1;
+            dove_flow::project::save(&path, &flow).map_err(|error| error.to_string())
+        }),
+        _ => store.load(&run.head.flow).map_err(|error| error.to_string()).and_then(|mut flow| {
+            edit(&mut flow);
+            store.save(&mut flow).map_err(|error| error.to_string())
+        }),
+    };
+    if let Err(error) = &saved {
         crate::workspace::notify(window, cx, crate::project::NoticeLevel::Error, format!("Couldn't save the flow: {error}"));
     }
+    saved.is_ok()
 }
 
 /// The card of `approval` in the task's column; `None` for a pause this
