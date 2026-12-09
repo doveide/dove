@@ -55,6 +55,7 @@ pub const SETTINGS: &[Setting] = &[
         .words("money cost models flows projects tokens"),
     Setting::new(ids::DAILY, Page::Spending, LIMITS, "Daily limit", Def::Float(0.), Control::Custom(page::daily_stepper))
         .desc("Across all tasks and projects")
+        .below(page::daily_unpriced)
         .words("money cost budget limit day")
         .on_change(changed),
     Setting::new(ids::TASK, Page::Spending, LIMITS, "Per task", Def::Float(0.), Control::Custom(page::task_stepper))

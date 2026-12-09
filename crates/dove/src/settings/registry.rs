@@ -232,6 +232,9 @@ pub struct Setting {
     /// The project marker's text while the project sets no value of its
     /// own ("from .editorconfig"); None: no marker.
     pub marker: Option<fn(&RowCx) -> Option<String>>,
+    /// Drawn under the description while it gives something: what the
+    /// value doesn't cover (the daily limit's models without a price).
+    pub below: Option<fn(&RowCx, &mut App) -> Option<AnyElement>>,
     /// Draws the row in a project's scope instead of the kit's.
     pub project_row: Option<Render>,
     /// An icon before the label (the Agents page's permissions).
@@ -256,6 +259,7 @@ impl Setting {
             on_change: None,
             when: None,
             marker: None,
+            below: None,
             project_row: None,
             icon: None,
         }
@@ -299,6 +303,11 @@ impl Setting {
 
     pub const fn when(mut self, shown: fn(&App) -> bool) -> Self {
         self.when = Some(shown);
+        self
+    }
+
+    pub const fn below(mut self, below: fn(&RowCx, &mut App) -> Option<AnyElement>) -> Self {
+        self.below = Some(below);
         self
     }
 
