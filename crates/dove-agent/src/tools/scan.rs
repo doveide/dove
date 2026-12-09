@@ -198,7 +198,9 @@ impl Walk<'_> {
                 return true;
             }
             let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
-            if crate::privacy::blocked(&cwd, entry.path(), is_dir) {
+            // Only a link can lead elsewhere than its name says.
+            let blocked = if entry.path_is_symlink() { crate::privacy::blocked } else { crate::privacy::named_blocked };
+            if blocked(&cwd, entry.path(), is_dir) {
                 return false;
             }
             // Git's own store is never project content.

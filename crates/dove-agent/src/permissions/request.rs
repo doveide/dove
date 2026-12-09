@@ -421,11 +421,13 @@ pub fn changes_rules(tool: &str, args: &Value, cwd: &Path, agent_dir: Option<&Pa
 }
 
 /// Whether `path` (as the call names it) is outside `cwd`, compared the
-/// way the file system tells names apart.
+/// way the file system tells names apart: as spelled, or where the links
+/// on its way lead.
 pub fn is_outside(path: &str, cwd: &Path) -> bool {
-    let full = crate::tools::util::lexical_normalize(&crate::tools::util::resolve_path(cwd, path));
-    let root = crate::tools::util::lexical_normalize(cwd);
-    !dove_os::paths::within(&root, &full)
+    use crate::tools::util::{canonical_key, lexical_normalize, resolve_path};
+    let full = lexical_normalize(&resolve_path(cwd, path));
+    let root = lexical_normalize(cwd);
+    !dove_os::paths::within(&root, &full) || !dove_os::paths::within(&canonical_key(&root), &canonical_key(&full))
 }
 
 /// What an edit outside the project reaches.
@@ -728,5 +730,17 @@ mod tests {
         assert_eq!(is_outside("../Dove/x.rs", cwd), !dove_os::paths::CASE_INSENSITIVE);
         assert!(!is_outside("../dove/x.rs", cwd));
         assert!(is_outside("../dove2/x.rs", cwd), "a folder whose name starts the same");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_through_a_link_that_leads_out_of_the_project_is_outside() {
+        let (project, outside) = (crate::session::testing::TempDir::new(), crate::session::testing::TempDir::new());
+        std::os::unix::fs::symlink(outside.path(), project.path().join("shared")).unwrap();
+        project.write("src/a.rs", "x");
+        assert!(is_outside("shared/a.rs", project.path()));
+        assert!(is_outside("shared/new/b.rs", project.path()), "a file not there yet");
+        assert!(!is_outside("src/a.rs", project.path()));
+        assert!(!is_outside("src/new.rs", project.path()));
     }
 }
