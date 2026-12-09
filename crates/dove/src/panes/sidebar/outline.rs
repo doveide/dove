@@ -11,7 +11,6 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    hash::{Hash, Hasher},
     ops::Range,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -21,7 +20,7 @@ use dove_lsp::lsp_types::SymbolKind;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, Sizable as _,
-    input::{Input, InputEvent, InputState},
+    input::{Input, InputEvent, InputState, Rope},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -378,8 +377,9 @@ pub struct OutlineView {
     marks: HashMap<Vec<usize>, SymbolMark>,
     testing: HashSet<Vec<usize>>,
     scroll: UniformListScrollHandle,
-    /// The text the symbols are for, by hash, to ask again when it changes.
-    text_hash: u64,
+    /// The text the symbols are for (a copy of the editor's rope shares
+    /// its memory), to ask again when it changes.
+    text: Rope,
     last_cursor: Option<(u32, u32)>,
     fetch_task: Option<Task<()>>,
     menu: Option<(Entity<Menu>, Subscription)>,
@@ -445,7 +445,7 @@ impl OutlineView {
             marks: HashMap::new(),
             testing: HashSet::new(),
             scroll: UniformListScrollHandle::new(),
-            text_hash: 0,
+            text: Rope::new(),
             last_cursor: None,
             fetch_task: None,
             menu: None,
@@ -478,7 +478,7 @@ impl OutlineView {
             self.collapsed.clear();
             self.current = None;
             self.marks.clear();
-            self.text_hash = 0;
+            self.text = Rope::new();
             self.last_cursor = None;
             self.file = active.as_ref().map(Entity::downgrade);
             self._file_subscription = active.as_ref().map(|file| {
@@ -492,20 +492,17 @@ impl OutlineView {
             return;
         };
         self.path = file.read(cx).path().to_path_buf();
-        let hash = {
-            let text = file.read(cx).editor().read(cx).text().to_string();
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            text.hash(&mut hasher);
-            hasher.finish()
-        };
-        if hash != self.text_hash || self.status != Status::Ready {
-            self.text_hash = hash;
+        // Compared, not copied and hashed: this runs every 2 s and on every
+        // workspace notification.
+        let text = file.read(cx).editor().read(cx).text().clone();
+        if text != self.text || self.status != Status::Ready {
+            self.text = text;
             self.fetch(Duration::ZERO, cx);
         }
     }
 
     /// The editor in front changed: the cursor moved (follow it) or the text
-    /// changed (ask again soon).
+    /// changed (ask again soon); a caret blink changes neither.
     fn editor_changed(&mut self, cx: &mut Context<Self>) {
         let Some(file) = self.file.as_ref().and_then(WeakEntity::upgrade) else {
             return;
@@ -517,7 +514,7 @@ impl OutlineView {
                 self.follow_line(cursor.0.saturating_sub(1), cx);
             }
         }
-        if self.fetch_task.is_none() {
+        if self.fetch_task.is_none() && *file.read(cx).editor().read(cx).text() != self.text {
             self.fetch(REFETCH_AFTER, cx);
         }
     }
@@ -565,7 +562,8 @@ impl OutlineView {
             }
             let request = this.update(cx, |this, cx| {
                 let server = file.read(cx).language_server();
-                let text = file.read(cx).editor().read(cx).text().to_string();
+                this.text = file.read(cx).editor().read(cx).text().clone();
+                let text = this.text.to_string();
                 this.imports = imports(&text, file.read(cx).path());
                 let Some(server) = server else {
                     this.status = Status::NoServer;

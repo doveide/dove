@@ -143,31 +143,41 @@ pub fn is_mine(approval: &Approval) -> bool {
     ask::is_ask(&approval.id) || paused::is_pause(&approval.id) || trouble::is_budget(&approval.id)
 }
 
-/// Run records read once per change of their file (by id; a run's file
-/// grows while it goes, so a new length reads it again).
+/// Run records read once per change of their file (by id: its file, and
+/// its length; a run's file grows while it goes, so a new length reads it
+/// again).
 #[derive(Default)]
-struct Records(HashMap<String, (u64, Arc<RunRecord>)>);
+struct Records(HashMap<String, (std::path::PathBuf, u64, Arc<RunRecord>)>);
 
 impl Global for Records {}
 
 /// Run `id`'s record, cached while its file doesn't change.
 pub fn record(id: &str, cx: &mut App) -> Option<Arc<RunRecord>> {
-    let dir = agent_dir()?.join("flow-runs");
-    let file = format!("{id}.jsonl");
     let cached = cx.default_global::<Records>().0.get(id).cloned();
-    // The flow's folder isn't known here: look in each (a handful), and at
-    // the top, where runs of flows without an id were kept.
-    let path = std::iter::once(dir.join(&file))
-        .chain(std::fs::read_dir(&dir).ok()?.flatten().map(|entry| entry.path().join(&file)))
-        .find(|path| path.is_file())?;
-    let len = std::fs::metadata(&path).ok()?.len();
-    if let Some((seen, record)) = &cached
+    // Drawn every frame of a live run: a file found before is only looked
+    // at, not looked for.
+    let (path, len) = match cached.as_ref().and_then(|(path, ..)| Some((path.clone(), std::fs::metadata(path).ok()?.len()))) {
+        Some(found) => found,
+        None => {
+            let dir = agent_dir()?.join("flow-runs");
+            let file = format!("{id}.jsonl");
+            // The flow's folder isn't known here: look in each (a handful),
+            // and at the top, where runs of flows without an id were kept.
+            let path = std::iter::once(dir.join(&file))
+                .chain(std::fs::read_dir(&dir).ok()?.flatten().map(|entry| entry.path().join(&file)))
+                .find(|path| path.is_file())?;
+            let len = std::fs::metadata(&path).ok()?.len();
+            (path, len)
+        }
+    };
+    if let Some((seen_path, seen, record)) = &cached
+        && *seen_path == path
         && *seen == len
     {
         return Some(record.clone());
     }
     let record = Arc::new(RunRecord::parse(&std::fs::read_to_string(&path).ok()?)?);
-    cx.default_global::<Records>().0.insert(id.to_owned(), (len, record.clone()));
+    cx.default_global::<Records>().0.insert(id.to_owned(), (path, len, record.clone()));
     Some(record)
 }
 

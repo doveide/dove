@@ -70,6 +70,8 @@ pub struct RunsView {
     again: Option<Again>,
     replay: Option<Entity<Replay>>,
     focus: FocusHandle,
+    /// Drawn since the list was last read: the tab shows.
+    drawn: bool,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
 }
@@ -112,16 +114,26 @@ impl RunsView {
         })];
         let poll = cx.spawn(async move |this, cx| {
             loop {
-                let Ok(flow) = this.update(cx, |this, _| this.flow.clone()) else { return };
-                let runs = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let now = chrono::Utc::now().timestamp_millis();
-                        super::store().map(|store| store.list(&flow, now)).unwrap_or_default()
-                    })
-                    .await;
-                if this.update(cx, |this, cx| this.loaded_runs(runs, cx)).is_err() {
-                    return;
+                // Hidden since the last look (another tab shows, the flow
+                // closed): nothing is read until it is drawn again.
+                let Ok(flow) = this.update(cx, |this, _| (this.drawn || !this.loaded).then(|| this.flow.clone())) else { return };
+                if let Some(flow) = flow {
+                    let runs = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let now = chrono::Utc::now().timestamp_millis();
+                            super::store().map(|store| store.list(&flow, now)).unwrap_or_default()
+                        })
+                        .await;
+                    let loaded = this.update(cx, |this, cx| {
+                        this.drawn = false;
+                        this.loaded_runs(runs, cx);
+                        // Showing, it draws again, and the next look reads.
+                        cx.notify();
+                    });
+                    if loaded.is_err() {
+                        return;
+                    }
                 }
                 cx.background_executor().timer(POLL).await;
             }
@@ -141,6 +153,7 @@ impl RunsView {
             again: None,
             replay: None,
             focus: cx.focus_handle(),
+            drawn: false,
             _subscriptions: subscriptions,
             _poll: poll,
         }
@@ -959,6 +972,7 @@ impl RunsView {
 
 impl Render for RunsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drawn = true;
         let t = tokens(cx);
         let menu = self.menu.as_ref().map(|(menu, _)| menu_overlay(menu, cx).into_any_element());
         if let Some(replay) = &self.replay {
