@@ -201,7 +201,7 @@ impl AgentsPage {
                 body = body.children(flow_line);
             }
             _ => {
-                body = body.children(card.agents.iter().map(|(agent, lit)| self.render_agent(card, agent, *lit, &t, cx)));
+                body = body.children(card.agents.iter().enumerate().map(|(row, (agent, lit))| self.render_agent(card, row, agent, *lit, &t, cx)));
             }
         }
         if ready {
@@ -288,14 +288,16 @@ impl AgentsPage {
             .child(right)
     }
 
-    /// An agent's line: its role and what it does; hovered, what it did.
-    fn render_agent(&self, card: &Card, agent: &AgentLine, lit: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    /// An agent's line, the card's `row`th: its role and what it does;
+    /// hovered, what it did. Planned steps can share a name, so the row
+    /// tells them apart.
+    fn render_agent(&self, card: &Card, row: usize, agent: &AgentLine, lit: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let session = card.task.session.clone();
         let name = agent.name.clone();
-        let open = matches!(&self.popup, Some(Popup::Agent { session, agent: open, .. }) if session.entity_id() == card.id && *open == name);
+        let open = matches!(&self.popup, Some(Popup::Agent { session, row: open, .. }) if session.entity_id() == card.id && *open == row);
         let size = if agent.role == Role::Worker { 13. } else { 15. };
         div()
-            .id(SharedString::from(format!("agent-{}-{}", card.id.as_u64(), agent.name)))
+            .id(SharedString::from(format!("agent-{}-{row}", card.id.as_u64())))
             .control(gpui_kit::accesskit::Role::Button, format!("Agent {}", agent.name), t)
             .aria_expanded(open)
             .flex()
@@ -311,7 +313,7 @@ impl AgentsPage {
                         // Its steps come from its own transcript: load it.
                         session.watch_worker(&name, cx);
                     });
-                    this.popup = Some(Popup::Agent { session: session.clone(), agent: name.clone(), anchor: point(anchor.x, anchor.y + px(14.)) });
+                    this.popup = Some(Popup::Agent { session: session.clone(), agent: name.clone(), row, anchor: point(anchor.x, anchor.y + px(14.)) });
                     cx.notify();
                 } else if matches!(this.popup, Some(Popup::Agent { .. })) {
                     // Close unless the pointer went on into the popover.

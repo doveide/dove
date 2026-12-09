@@ -66,7 +66,7 @@ enum Popup {
     /// ⋯ on a task that ran before (its chat, not open).
     PastMenu { past: history::Past, anchor: Point<Pixels> },
     /// An agent's row hovered.
-    Agent { session: Entity<AgentSession>, agent: Arc<str>, anchor: Point<Pixels> },
+    Agent { session: Entity<AgentSession>, agent: Arc<str>, row: usize, anchor: Point<Pixels> },
     /// See files: what a request touches.
     Files { session: Entity<AgentSession>, request: Arc<str>, files: Vec<FileRow>, anchor: Point<Pixels> },
     /// Compact: what compacting keeps and frees.
