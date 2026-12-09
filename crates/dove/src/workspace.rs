@@ -280,6 +280,26 @@ fn load_layout(
     Ok(Some(state))
 }
 
+/// What the layout file keeps beside the dock area's own state: the share
+/// of the window each dock the user dragged was given. A dock not listed
+/// takes its default size for the window.
+#[derive(serde::Serialize)]
+struct LayoutFile<'a> {
+    #[serde(flatten)]
+    state: &'a DockAreaState,
+    dragged: &'a HashMap<DockPlacement, f32>,
+}
+
+/// The dragged docks a layout file keeps ([`LayoutFile`]); `None` for a
+/// file saved before it kept them.
+fn saved_drags(json: &str) -> Option<HashMap<DockPlacement, f32>> {
+    #[derive(serde::Deserialize)]
+    struct Drags {
+        dragged: HashMap<DockPlacement, f32>,
+    }
+    serde_json::from_str::<Drags>(json).ok().map(|drags| drags.dragged)
+}
+
 /// What a pane shows, for nest cards and the automation state.
 struct PanelSummary {
     kind: NestKind,
@@ -723,7 +743,7 @@ impl Workspace {
     /// `PaneDeps` first): catch up on settings, run targets and git that
     /// changed while it was in the background, and take the focus back.
     pub(crate) fn activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings = Settings::load();
+        self.follow_settings(cx);
         if self.blank {
             self.focus_handle.focus(window, cx);
             cx.notify();
@@ -792,16 +812,22 @@ impl Workspace {
         }
     }
 
-    /// Take a restored layout's dock sizes as the user's: a size the window
-    /// could have given the dock (from its minimum up to its design size)
-    /// follows the window from now on, one outside that range was dragged
-    /// there and is kept as that share of this window.
-    fn adopt_dock_sizes(&mut self, window: &Window, cx: &App) {
+    /// Take a restored layout's dock sizes as the user's: the docks the
+    /// file says were dragged keep their share of the window. A file from
+    /// before it said so: a size the window could have given the dock (from
+    /// its minimum up to its design size) follows the window from now on,
+    /// one outside that range was dragged there and is kept as that share
+    /// of this window.
+    fn adopt_dock_sizes(&mut self, saved: Option<HashMap<DockPlacement, f32>>, window: &Window, cx: &App) {
         let t = tokens(cx);
         let viewport = window.viewport_size();
         let area = self.views.code().dock.read(cx);
         self.dock_fit.dragged.clear();
         self.dock_fit.applied.clear();
+        if let Some(saved) = saved {
+            self.dock_fit.dragged = saved.into_iter().filter(|(placement, _)| area.has_dock(*placement)).collect();
+            return;
+        }
         for placement in DOCKS {
             let Some(size) = area.dock_size(placement).filter(|_| area.has_dock(placement)) else {
                 continue;
@@ -824,30 +850,11 @@ impl Workspace {
         if self.blank {
             return;
         }
+        self.note_dragged_docks(cx);
         let viewport = window.viewport_size();
         let dock = self.views.code().dock.clone();
         let sizes: Vec<(DockPlacement, Pixels)> = {
             let area = dock.read(cx);
-            // A dock away from the size the last fit gave it was dragged in
-            // that fit's window; one back at its default size there follows
-            // the window again.
-            if let Some(before) = self.dock_fit.window {
-                for placement in DOCKS {
-                    let (Some(applied), Some(size)) = (self.dock_fit.applied.get(&placement).copied(), area.dock_size(placement)) else {
-                        continue;
-                    };
-                    if (size - applied).abs() <= px(0.5) {
-                        continue;
-                    }
-                    let holds = skin::holds(area, placement, cx);
-                    let default = skin::default_dock_size(placement, area.arrangement(), holds, before, &tokens(cx));
-                    if (size - default).abs() <= px(0.5) {
-                        self.dock_fit.dragged.remove(&placement);
-                    } else {
-                        self.dock_fit.dragged.insert(placement, size / extent(placement, area.arrangement(), before));
-                    }
-                }
-            }
             DOCKS
                 .into_iter()
                 .filter(|placement| area.has_dock(*placement))
@@ -865,6 +872,31 @@ impl Workspace {
             }
         });
         self.dock_fit.window = Some(viewport);
+    }
+
+    /// Keep the share of a dock the user dragged since the last fit: one
+    /// away from the size that fit gave it was dragged in that fit's
+    /// window; one back at its default size there follows the window again.
+    fn note_dragged_docks(&mut self, cx: &App) {
+        let Some(before) = self.dock_fit.window else {
+            return;
+        };
+        let area = self.views.code().dock.read(cx);
+        for placement in DOCKS {
+            let (Some(applied), Some(size)) = (self.dock_fit.applied.get(&placement).copied(), area.dock_size(placement)) else {
+                continue;
+            };
+            if (size - applied).abs() <= px(0.5) {
+                continue;
+            }
+            let holds = skin::holds(area, placement, cx);
+            let default = skin::default_dock_size(placement, area.arrangement(), holds, before, &tokens(cx));
+            if (size - default).abs() <= px(0.5) {
+                self.dock_fit.dragged.remove(&placement);
+            } else {
+                self.dock_fit.dragged.insert(placement, size / extent(placement, area.arrangement(), before));
+            }
+        }
     }
 
     /// The shown view, for the automation harness's `state`.
@@ -1107,9 +1139,10 @@ impl Workspace {
     /// panes saved in it before views had them (their views build them).
     fn restore_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let path = settings::layout_path(&self.root(cx));
-        let loaded = std::fs::read_to_string(&path).ok().and_then(|json| {
+        let json = std::fs::read_to_string(&path).ok();
+        let loaded = json.as_deref().and_then(|json| {
             self.dock_area
-                .update(cx, |dock, cx| load_layout(dock, &json, window, cx))
+                .update(cx, |dock, cx| load_layout(dock, json, window, cx))
                 .map_err(|err| log::warn!("could not restore layout {}: {err:#}", path.display()))
                 .ok()
                 .flatten()
@@ -1117,7 +1150,7 @@ impl Workspace {
         match loaded {
             Some(state) => {
                 self.last_saved = Some(state);
-                self.adopt_dock_sizes(window, cx);
+                self.adopt_dock_sizes(json.as_deref().and_then(saved_drags), window, cx);
                 self.drop_tool_panes(window, cx);
                 self.dock_area.update(cx, |dock, cx| {
                     for placement in [DockPlacement::Left, DockPlacement::Right, DockPlacement::Bottom] {
@@ -1134,8 +1167,8 @@ impl Workspace {
     }
 
     /// Replace every pane of the code view with the default arrangement
-    /// (see `code_layout`), everything shown, its docks at their default
-    /// sizes for the window.
+    /// (see `code_layout`), shown as Settings › Layout says, its docks at
+    /// their default sizes for the window.
     pub fn reset_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.enter_code(window, cx);
         self.reset_code_layout(window, cx);
@@ -1207,8 +1240,10 @@ impl Workspace {
         if self.last_saved.as_ref() == Some(&state) {
             return;
         }
+        // A dock dragged since the last fit is saved as dragged.
+        self.note_dragged_docks(cx);
         let path = settings::layout_path(self.project.read(cx).root());
-        match settings::write_json(&path, &state) {
+        match settings::write_json(&path, &LayoutFile { state: &state, dragged: &self.dock_fit.dragged }) {
             Ok(()) => self.last_saved = Some(state),
             Err(err) => log::error!("could not save layout: {err:#}"),
         }
@@ -2293,26 +2328,17 @@ impl Workspace {
         }
     }
 
-    /// Show the sidebar's Files tab (docking the sidebar on the left if it
-    /// is not there yet), with `path` (a folder, or a file: a file pane's
-    /// Reveal in Files) selected in it.
-    pub(crate) fn pin_files(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        self.enter_code(window, cx);
-        let sidebar = match self.panels_of::<SidebarPanel>(cx).into_iter().next() {
-            Some(sidebar) => {
-                if sidebar.read(cx).is_collapsed() {
-                    window.dispatch_action(Box::new(crate::actions::ToggleSidebar), cx);
-                }
-                sidebar
-            }
-            None => {
-                let sidebar = cx.new(|cx| SidebarPanel::new(self.deps(), window, cx));
-                self.add_panel(panel_handle(sidebar.clone()), DockPlacement::Left, None, window, cx);
-                sidebar
-            }
-        };
-        sidebar.update(cx, |sidebar, cx| sidebar.show_tab(SidebarTab::Files, window, cx));
-        self.reveal_in_explorer(path, cx);
+    /// Show the sidebar's Files tab (the sidebar there is: docked, railed
+    /// or hidden, or a new one docked on the left when there is none), with
+    /// `path` (a folder, or a file: a file pane's Reveal in Files) selected
+    /// in it.
+    pub(crate) fn pin_files(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<SidebarPanel>> {
+        let sidebar = self.reveal_sidebar(SidebarTab::Files, window, cx)?;
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.show_tab(SidebarTab::Files, window, cx);
+            sidebar.reveal(path, cx);
+        });
+        Some(sidebar)
     }
 
     fn new_terminal_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> Entity<TerminalPanel> {
@@ -4090,5 +4116,37 @@ mod tests {
             assert!(panes.contains(&name), "{name} was found: {panes:?}");
         }
         assert!(panes.len() >= 27, "{panes:?}");
+    }
+
+    /// A dock dragged narrower than its default (the sidebar from 264 to
+    /// 220) is saved as dragged, and the layout still loads.
+    #[test]
+    fn a_layout_keeps_the_docks_dragged_in_it() {
+        let cx = gpui_test::TestAppContext::single();
+        let dragged = HashMap::from([(DockPlacement::Left, 220. / 1500.)]);
+        let (json, old) = cx.update(|cx| {
+            dock_window(cx)
+                .update(cx, |dock, window, cx| {
+                    let (_, view) = pane(false, cx);
+                    dock.add_panel_view(view, DockPlacement::Center, None, window, cx);
+                    let (_, view) = pane(false, cx);
+                    dock.add_panel_view(view, DockPlacement::Left, Some(px(220.)), window, cx);
+                    let state = dock.dump(cx);
+                    let json = serde_json::to_string(&LayoutFile { state: &state, dragged: &dragged }).expect("a layout serializes");
+                    (json, serde_json::to_string(&state).expect("a layout serializes"))
+                })
+                .unwrap()
+        });
+        assert_eq!(saved_drags(&json), Some(dragged));
+        assert_eq!(saved_drags(&old), None, "a file from before keeps no drags");
+        cx.update(|cx| {
+            dock_window(cx)
+                .update(cx, |dock, window, cx| {
+                    let state = load_layout(dock, &json, window, cx).expect("the dock loads it");
+                    assert!(state.is_some(), "this build's version");
+                    assert_eq!(docks(dock), [DockPlacement::Left]);
+                })
+                .unwrap();
+        });
     }
 }

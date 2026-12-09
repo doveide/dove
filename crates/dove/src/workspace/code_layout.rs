@@ -66,6 +66,9 @@ pub(super) struct State {
     fitted: bool,
     /// The rail's lit tab: the one the sidebar last showed from it.
     tab: SidebarTab,
+    /// Settings › Layout was read again (another project or window may
+    /// have changed it): the next fit brings the dock in line with it.
+    stale: bool,
 }
 
 /// Which hideable panel a pane is.
@@ -211,9 +214,10 @@ impl Workspace {
         )
     }
 
-    /// Replace every pane of the Code view with the default arrangement,
-    /// everything shown: the sidebar, the editor, the bottom panel below
-    /// it and the agents panel right.
+    /// Replace every pane of the Code view with the default arrangement:
+    /// the sidebar, the editor, the bottom panel below it and the agents
+    /// panel right, then shown, hidden and placed as Settings › Layout
+    /// says (which only Reset layout sets back to its defaults).
     pub(super) fn reset_code_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let deps = self.deps();
         let root = self.root(cx);
@@ -251,7 +255,7 @@ impl Workspace {
                 dock.set_dock_collapsible(placement, true, window, cx);
             }
         });
-        self.save_code_layout(CodeLayout::default(), cx);
+        self.apply_code_layout(window, cx);
     }
 
     /// Reset layout in the Code view: the default panes (the sidebar alone
@@ -410,8 +414,8 @@ impl Workspace {
     }
 
     /// Bring a restored Code layout in line with Settings › Layout: where
-    /// the bottom panel sits, and what is hidden. The sidebar and the agents
-    /// panel get their group to themselves.
+    /// the bottom panel and the agents panel sit, and what is hidden. The
+    /// sidebar and the agents panel get their group to themselves.
     pub(super) fn apply_code_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.separate_parts(window, cx);
         let layout = self.settings.code_layout;
@@ -426,12 +430,79 @@ impl Workspace {
                 dock.toggle_dock(DockPlacement::Bottom, window, cx);
             }
         });
+        self.move_agents_panel(window, cx);
         if !layout.sidebar {
             self.stash(Part::Sidebar, window, cx);
         }
         if !layout.agents_panel {
             self.stash(Part::Agents, window, cx);
         }
+    }
+
+    /// Read the settings again, as another project or window may have
+    /// changed Settings › Layout: the Code view follows on its next fit.
+    pub(crate) fn follow_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings = Settings::load();
+        self.code.stale = true;
+        cx.notify();
+    }
+
+    /// Bring the Code view in line with Settings › Layout as it is now:
+    /// a shown part docked (or on its rail), a hidden one put away, the
+    /// agents panel on its side, the bottom panel where it sits, shown or
+    /// hidden.
+    fn reconcile_code_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let layout = self.settings.code_layout;
+        self.dock_area.update(cx, |dock, cx| {
+            let mut arrangement = dock.arrangement();
+            if arrangement.bottom_beside != layout.bottom_right {
+                arrangement = DockArrangement { bottom_beside: layout.bottom_right, bottom_maximized: false, ..arrangement };
+                dock.set_arrangement(arrangement, cx);
+                let size = default_size(DockPlacement::Bottom, arrangement, Holds::default(), window, cx);
+                dock.set_dock_size(DockPlacement::Bottom, size, window, cx);
+            }
+            if dock.has_dock(DockPlacement::Bottom) && dock.is_dock_open(DockPlacement::Bottom) != layout.bottom_panel {
+                dock.toggle_dock(DockPlacement::Bottom, window, cx);
+                if !layout.bottom_panel {
+                    dock.set_arrangement(DockArrangement { bottom_maximized: false, ..arrangement }, cx);
+                }
+            }
+        });
+        for (part, shown) in [(Part::Sidebar, layout.sidebar), (Part::Agents, layout.agents_panel)] {
+            if shown {
+                let railed = match part {
+                    Part::Sidebar => self.code.rail_sidebar.is_some(),
+                    Part::Agents => self.code.rail_agents.is_some(),
+                };
+                if !railed && self.part_panel(part, cx).is_none() {
+                    self.unstash(part, window, cx);
+                }
+                continue;
+            }
+            // Hidden: off its rail too, kept as a hidden part is.
+            let railed = match part {
+                Part::Sidebar => self.code.rail_sidebar.take(),
+                Part::Agents => self.code.rail_agents.take(),
+            };
+            let Some(panel) = railed else {
+                self.stash(part, window, cx);
+                continue;
+            };
+            if self.code.over.is_some_and(|(over, _)| over == Self::over_of(part)) {
+                self.code.over = None;
+            }
+            match part {
+                Part::Sidebar => {
+                    if let Ok(sidebar) = panel.view().downcast::<SidebarPanel>() {
+                        sidebar.update(cx, |sidebar, cx| sidebar.set_collapsed(true, cx));
+                    }
+                    self.code.sidebar = Some(panel);
+                }
+                Part::Agents => self.code.agents = Some(panel),
+            }
+        }
+        self.move_agents_panel(window, cx);
+        self.layout_changed(window, cx);
     }
 
     /// Take `part` out of its dock and keep it.
@@ -584,12 +655,18 @@ impl Workspace {
         let sidebar_moves = sidebar != self.code.rail_sidebar.is_some() && (sidebar || in_code);
         let agents_moves = agents != self.code.rail_agents.is_some() && (agents || in_code);
         let first = !self.code.fitted && in_code;
-        if sidebar_moves || agents_moves || first {
+        let stale = self.code.stale && in_code;
+        if sidebar_moves || agents_moves || first || stale {
             cx.defer_in(window, move |this, window, cx| {
                 let in_code = this.dock_area == this.views.code().dock;
                 let first = !this.code.fitted && in_code;
                 if in_code {
                     this.code.fitted = true;
+                }
+                // Settings › Layout changed elsewhere: first in line with it.
+                if in_code && this.code.stale {
+                    this.code.stale = false;
+                    this.reconcile_code_layout(window, cx);
                 }
                 if sidebar || in_code {
                     this.rail(Part::Sidebar, sidebar, first, window, cx);
@@ -751,6 +828,30 @@ impl Workspace {
             let tab = self.code.tab;
             self.toggle_sidebar_over(tab, window, cx);
         }
+    }
+
+    /// The Code view's sidebar on `tab`, brought into sight: the railed one
+    /// opened over the editor, a hidden one shown again (as Ctrl B does), a
+    /// closed one made anew. Never a second sidebar beside the first.
+    pub(super) fn reveal_sidebar(&mut self, tab: SidebarTab, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<SidebarPanel>> {
+        self.enter_code(window, cx);
+        if self.code.rail_sidebar.is_none() {
+            if !self.settings.code_layout.sidebar {
+                self.toggle_sidebar(window, cx);
+            } else if self.part_panel(Part::Sidebar, cx).is_none() {
+                self.unstash(Part::Sidebar, window, cx);
+            }
+            // A narrow window: the sidebar slides over the editor from its rail.
+            if Fit::of(window).sidebar_rail && !self.code.pinned_sidebar {
+                self.rail(Part::Sidebar, true, false, window, cx);
+            }
+        }
+        let open = self.code.over.is_some_and(|(over, _)| over == Over::Sidebar);
+        if self.code.rail_sidebar.is_some() && !(open && self.code.tab == tab) {
+            self.toggle_sidebar_over(tab, window, cx);
+        }
+        let panel = self.code.rail_sidebar.clone().or_else(|| self.part_panel(Part::Sidebar, cx))?;
+        panel.view().downcast::<SidebarPanel>().ok()
     }
 
     /// The focus of the sidebar (`sidebar`) or of the agents panel, docked
@@ -921,21 +1022,32 @@ impl Workspace {
         }
         layout.agents_left = left;
         self.settings.code_layout = layout;
-        if let Some(panel) = self.part_panel(Part::Agents, cx) {
-            let id = panel.panel_id(cx);
-            let from = if left { DockPlacement::Right } else { DockPlacement::Left };
-            let shared = self.part_panel(Part::Sidebar, cx).is_some();
-            self.dock_area.update(cx, |dock, cx| {
-                dock.remove_panel_id(id, window, cx);
-                // The sidebar keeps its own width on the left.
-                if from == DockPlacement::Left && shared {
-                    let left = default_size(DockPlacement::Left, dock.arrangement(), SIDEBAR_ALONE, window, cx);
-                    dock.set_dock_size(DockPlacement::Left, left, window, cx);
-                }
-            });
-            self.place(Part::Agents, panel, window, cx);
-        }
+        self.move_agents_panel(window, cx);
         self.save_code_layout(layout, cx);
+    }
+
+    /// The docked agents panel to the side Settings › Layout gives it:
+    /// left beside the sidebar, or right of the editor.
+    fn move_agents_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let left = self.settings.code_layout.agents_left;
+        let Some(panel) = self.part_panel(Part::Agents, cx) else {
+            return;
+        };
+        let id = panel.panel_id(cx);
+        let from = if left { DockPlacement::Right } else { DockPlacement::Left };
+        if self.locate(id, cx).is_none_or(|(placement, _)| placement != from) {
+            return;
+        }
+        let shared = self.part_panel(Part::Sidebar, cx).is_some();
+        self.dock_area.update(cx, |dock, cx| {
+            dock.remove_panel_id(id, window, cx);
+            // The sidebar keeps its own width on the left.
+            if from == DockPlacement::Left && shared {
+                let left = default_size(DockPlacement::Left, dock.arrangement(), SIDEBAR_ALONE, window, cx);
+                dock.set_dock_size(DockPlacement::Left, left, window, cx);
+            }
+        });
+        self.place(Part::Agents, panel, window, cx);
     }
 
     /// The bottom panel takes the editor's height, or gives it back.
