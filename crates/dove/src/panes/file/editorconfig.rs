@@ -1,5 +1,6 @@
 //! `.editorconfig`: the indentation a project's EditorConfig files give a
-//! file (`indent_style`, `indent_size`, `tab_width`), read the way the
+//! file (`indent_style`, `indent_size`, `tab_width`) and what saving tidies
+//! (`trim_trailing_whitespace`, `insert_final_newline`), read the way the
 //! EditorConfig spec says: every `.editorconfig` from the file's folder up
 //! to the one that says `root = true`, nearer files and later sections
 //! winning.
@@ -22,9 +23,9 @@ impl EditorConfigIndent {
     }
 }
 
-/// What every `.editorconfig` above `file` says of its indentation, and
-/// the nearest file that says anything of it.
-pub(crate) fn indent_for(file: &Path) -> (EditorConfigIndent, Option<PathBuf>) {
+/// Every `.editorconfig` from `file`'s folder up to the root one, with its
+/// folder, the nearest first.
+fn configs_above(file: &Path) -> Vec<(PathBuf, String)> {
     let mut configs = Vec::new();
     let mut dir = file.parent();
     while let Some(folder) = dir {
@@ -38,6 +39,43 @@ pub(crate) fn indent_for(file: &Path) -> (EditorConfigIndent, Option<PathBuf>) {
         }
         dir = folder.parent();
     }
+    configs
+}
+
+/// What every `.editorconfig` above `file` says of tidying it on save:
+/// (`trim_trailing_whitespace`, `insert_final_newline`), `None` where
+/// nothing says.
+pub(crate) fn tidy_for(file: &Path) -> (Option<bool>, Option<bool>) {
+    let (mut trim, mut newline) = (None, None);
+    for (folder, text) in configs_above(file).iter().rev() {
+        let Ok(relative) = file.strip_prefix(folder) else { continue };
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        let mut matching = false;
+        for line in text.lines().map(str::trim) {
+            if let Some(section) = line.strip_prefix('[').and_then(|line| line.strip_suffix(']')) {
+                matching = section_matches(section, &relative);
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=').filter(|_| matching && !line.starts_with(['#', ';'])) else { continue };
+            let value = match value.trim().to_ascii_lowercase().as_str() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            };
+            match key.trim().to_ascii_lowercase().as_str() {
+                "trim_trailing_whitespace" => trim = value,
+                "insert_final_newline" => newline = value,
+                _ => {}
+            }
+        }
+    }
+    (trim, newline)
+}
+
+/// What every `.editorconfig` above `file` says of its indentation, and
+/// the nearest file that says anything of it.
+pub(crate) fn indent_for(file: &Path) -> (EditorConfigIndent, Option<PathBuf>) {
+    let configs = configs_above(file);
     let mut style: Option<bool> = None;
     let mut indent_size: Option<IndentSize> = None;
     let mut tab_width: Option<usize> = None;
@@ -307,6 +345,19 @@ mod tests {
         assert_eq!(source, Some(sub.join(".editorconfig")));
         let (indent, _) = indent_for(&dir.join("project").join("lib.rs"));
         assert_eq!(indent.size, Some(4), "the file above the root is not read");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_tidies_as_the_editorconfig_says() {
+        let dir = std::env::temp_dir().join(format!("dove-editorconfig-tidy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = "root = true\n[*]\ntrim_trailing_whitespace = true\ninsert_final_newline = true\n[*.md]\ntrim_trailing_whitespace = false\n";
+        std::fs::write(dir.join(".editorconfig"), config).unwrap();
+        assert_eq!(tidy_for(&dir.join("notes.md")), (Some(false), Some(true)));
+        assert_eq!(tidy_for(&dir.join("main.rs")), (Some(true), Some(true)));
+        std::fs::write(dir.join(".editorconfig"), "root = true\n[*.rs]\nindent_size = 4\n").unwrap();
+        assert_eq!(tidy_for(&dir.join("main.rs")), (None, None));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

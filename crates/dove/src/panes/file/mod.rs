@@ -234,6 +234,8 @@ pub struct FilePanel {
     /// Settings › General › Save automatically: the save after a pause in
     /// typing.
     auto_save: Task<()>,
+    /// The coming write is an auto-save: tidying leaves the caret's line.
+    auto_saving: bool,
     load_error: Option<SharedString>,
     /// A large file being read, with its progress.
     loading: Option<states::Loading>,
@@ -505,6 +507,7 @@ impl FilePanel {
             lsp_request: Task::ready(()),
             saving: Task::ready(()),
             auto_save: Task::ready(()),
+            auto_saving: false,
             lsp_status: None,
             lsp,
             lsp_missing: false,
@@ -992,6 +995,7 @@ impl FilePanel {
                 if this.disk.moved(&this.path) {
                     this.check_disk(window, cx);
                 } else {
+                    this.auto_saving = true;
                     this.save(window, cx);
                 }
             });
@@ -999,20 +1003,23 @@ impl FilePanel {
     }
 
     /// Settings › General's "Remove trailing spaces when saving" and "End
-    /// files with a new line", applied to the buffer before it is written:
-    /// one edit, so one undo takes it back.
-    fn tidy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// files with a new line", or what the file's `.editorconfig` says of
+    /// them, applied to the buffer before it is written: one edit, so one
+    /// undo takes it back. An auto-save leaves the caret's line as it is.
+    fn tidy(&mut self, auto: bool, window: &mut Window, cx: &mut Context<Self>) {
         use crate::{pages::settings::general, settings::store};
         use dove_lsp::lsp_types;
         let root = self.project_root(cx);
-        let trim: bool = store::get(general::TRIM_TRAILING, Some(&root));
-        let newline: bool = store::get(general::FINAL_NEWLINE, Some(&root));
+        let (trim, newline) = editorconfig::tidy_for(&self.path);
+        let trim = trim.unwrap_or_else(|| store::get(general::TRIM_TRAILING, Some(&root)));
+        let newline = newline.unwrap_or_else(|| store::get(general::FINAL_NEWLINE, Some(&root)));
         if !trim && !newline {
             return;
         }
         let editor = self.editor.read(cx);
         let rope = editor.text();
-        let Some((range, new_text)) = general::tidied(&rope.to_string(), trim, newline) else {
+        let keep = auto.then(|| editor.cursor());
+        let Some((range, new_text)) = general::tidied(&rope.to_string(), trim, newline, keep) else {
             return;
         };
         let caret = general::caret_after(editor.cursor(), &range, new_text.len());
@@ -1028,7 +1035,8 @@ impl FilePanel {
 
     /// Write the buffer to disk.
     fn write(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.tidy(window, cx);
+        let auto = std::mem::take(&mut self.auto_saving);
+        self.tidy(auto, window, cx);
         let text = self.editor.read(cx).text().to_string();
         let on_disk = match self.line_ending {
             LineEnding::Lf => text.clone(),

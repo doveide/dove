@@ -83,10 +83,12 @@ pub const SETTINGS: &[Setting] = &[
         .desc("Saved files are what agents and the terminal see.")
         .words("autosave delay")
         .project(),
-    Setting::new(TRIM_TRAILING, Page::General, "Files", "Remove trailing spaces when saving", Def::Bool(true), Control::Toggle)
+    Setting::new(TRIM_TRAILING, Page::General, "Files", "Remove trailing spaces when saving", Def::Bool(false), Control::Toggle)
+        .desc("A project's .editorconfig wins (trim_trailing_whitespace).")
         .words("whitespace trim")
         .project(),
-    Setting::new(FINAL_NEWLINE, Page::General, "Files", "End files with a new line", Def::Bool(true), Control::Toggle)
+    Setting::new(FINAL_NEWLINE, Page::General, "Files", "End files with a new line", Def::Bool(false), Control::Toggle)
+        .desc("A project's .editorconfig wins (insert_final_newline).")
         .words("newline eol final")
         .project(),
     Setting::new(HIDE, Page::General, "Files", "Hide these from Files", Def::Strs(&[".git", "target", "node_modules"]), Control::Chips { add: "Name or pattern" })
@@ -163,15 +165,20 @@ pub fn hidden(root: Option<&std::path::Path>) -> Option<globset::GlobSet> {
 
 /// `text` with trailing spaces and tabs removed from its lines (`trim`) and
 /// ending in a new line (`newline`), as the one replacement that makes it
-/// so (byte range of `text`, new text); `None` when nothing changes.
-pub fn tidied(text: &str, trim: bool, newline: bool) -> Option<(Range<usize>, String)> {
+/// so (byte range of `text`, new text); `None` when nothing changes. The
+/// line holding byte `caret` keeps its trailing spaces: saving while typing
+/// keeps the space just typed.
+pub fn tidied(text: &str, trim: bool, newline: bool, caret: Option<usize>) -> Option<(Range<usize>, String)> {
     let mut out = String::with_capacity(text.len() + 1);
     if trim {
+        let mut start = 0;
         for (ix, line) in text.split('\n').enumerate() {
             if ix > 0 {
                 out.push('\n');
             }
-            out.push_str(line.trim_end_matches([' ', '\t']));
+            let at_caret = caret.is_some_and(|caret| (start..=start + line.len()).contains(&caret));
+            out.push_str(if at_caret { line } else { line.trim_end_matches([' ', '\t']) });
+            start += line.len() + 1;
         }
     } else {
         out.push_str(text);
@@ -207,7 +214,7 @@ mod tests {
     use super::*;
 
     fn apply(text: &str, trim: bool, newline: bool) -> String {
-        match tidied(text, trim, newline) {
+        match tidied(text, trim, newline, None) {
             Some((range, new)) => format!("{}{new}{}", &text[..range.start], &text[range.end..]),
             None => text.to_string(),
         }
@@ -222,13 +229,13 @@ mod tests {
 
     #[test]
     fn a_tidy_file_and_an_empty_one_are_left_alone() {
-        assert_eq!(tidied("a\nb\n", true, true), None);
-        assert_eq!(tidied("", true, true), None);
+        assert_eq!(tidied("a\nb\n", true, true, None), None);
+        assert_eq!(tidied("", true, true, None), None);
     }
 
     #[test]
     fn the_replacement_covers_only_what_changed() {
-        let (range, new) = tidied("keep\nx   \nkeep\n", true, true).unwrap();
+        let (range, new) = tidied("keep\nx   \nkeep\n", true, true, None).unwrap();
         assert_eq!((range, new.as_str()), (6..9, ""));
     }
 
@@ -237,5 +244,13 @@ mod tests {
         assert_eq!(caret_after(2, &(5..8), 0), 2);
         assert_eq!(caret_after(10, &(5..8), 0), 7);
         assert_eq!(caret_after(7, &(5..8), 1), 6);
+    }
+
+    #[test]
+    fn saving_while_typing_keeps_the_caret_lines_spaces() {
+        let text = "a  \n  let x = \n";
+        let (range, new) = tidied(text, true, true, Some(13)).unwrap();
+        assert_eq!(format!("{}{new}{}", &text[..range.start], &text[range.end..]), "a\n  let x = \n");
+        assert_eq!(tidied("a\n    ", true, false, Some(6)), None);
     }
 }
