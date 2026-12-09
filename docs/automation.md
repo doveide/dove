@@ -20,7 +20,8 @@ Test builds (`cargo build -p dove --features dev-logins`, never a release) also 
 `DOVE_DEV_LOGINS=1` (with `DOVE_AUTOMATION=1` only), which makes Settings › Providers run scripted
 sign-ins: a browser login that never answers, the device code `WDJB-MJHT`, a key containing `bad`
 refused and any other accepted; nothing reaches a provider. A test instance's credential store
-keeps its master key in `auth.key` beside its `auth.db`, never in Credential Manager.
+(`DOVE_AUTOMATION=1`, or any dove started with `DOVE_HOME`) keeps its master key in `auth.key`
+beside its `auth.db`, never in Credential Manager or the Keychain.
 `dove-ctl` (`cargo build -p dove-ctl`) is the client:
 
 ```sh

@@ -51,9 +51,10 @@ fn runtime() -> anyhow::Result<Arc<Runtime>> {
     let agent_dir = agent_dir().context("no configuration directory")?;
     std::fs::create_dir_all(&agent_dir).with_context(|| format!("can't create {}", agent_dir.display()))?;
     let catalog = Arc::new(Catalog::load(&agent_dir).context("can't load the model catalog")?);
-    // A test instance (`DOVE_AUTOMATION=1`, its own profile) keeps its master
-    // key beside its store: it never touches the user's keyring.
-    let auth = if std::env::var_os("DOVE_AUTOMATION").is_some_and(|value| value == "1") {
+    // A test instance (`DOVE_AUTOMATION=1`) or a profile of its own
+    // (`DOVE_HOME`, as tests set) keeps its master key beside its store: it
+    // never reads or asks for the user's keyring.
+    let auth = if keeps_key_beside(std::env::var_os("DOVE_AUTOMATION").as_deref(), dove_home::overridden().is_some()) {
         AuthStore::open_isolated(&agent_dir)
     } else {
         AuthStore::open(&agent_dir)
@@ -72,6 +73,13 @@ fn runtime() -> anyhow::Result<Arc<Runtime>> {
     });
     *slot = Some(runtime.clone());
     Ok(runtime)
+}
+
+/// Whether the credential store's master key lives in a file beside it
+/// rather than in the OS keyring: for a test instance (`automation`, the
+/// value of `DOVE_AUTOMATION`) or a dove with a home folder of its own.
+fn keeps_key_beside(automation: Option<&std::ffi::OsStr>, own_home: bool) -> bool {
+    automation.is_some_and(|value| value == "1") || own_home
 }
 
 /// The shared credential store (the settings UI's sign-in page uses it).
@@ -744,5 +752,16 @@ mod tests {
         assert_eq!(reply_text(failed).unwrap_err().to_string(), "rate limited");
         let empty = answer(vec![dove_llm::Content::Text { text: " \n".into(), text_signature: None }], dove_llm::StopReason::Stop, None);
         assert_eq!(reply_text(empty).unwrap_err().to_string(), "The model's answer was empty.");
+    }
+
+    /// A scratch profile never reaches for the user's keyring, whose prompt
+    /// would stop a test run until someone answers it.
+    #[test]
+    fn a_profile_of_its_own_keeps_its_key_beside_it() {
+        use std::ffi::OsStr;
+        assert!(keeps_key_beside(Some(OsStr::new("1")), false));
+        assert!(keeps_key_beside(None, true));
+        assert!(!keeps_key_beside(None, false));
+        assert!(!keeps_key_beside(Some(OsStr::new("0")), false));
     }
 }
