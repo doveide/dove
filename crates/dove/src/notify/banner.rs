@@ -132,7 +132,16 @@ pub fn overlay(window: &Window, cx: &App) -> Option<AnyElement> {
                             .gap(px(2.))
                             .min_w_0()
                             .when(shared, |this| this.flex_1())
-                            .child(div().truncate().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(entry.notice.title.clone()))
+                            // A request's title takes two lines: the command
+                            // its Allow answers shows whole.
+                            .child(
+                                div()
+                                    .map(|this| if kind == super::Kind::NeedsYou { this.line_clamp(2) } else { this.truncate() })
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.text)
+                                    .child(entry.notice.title.clone()),
+                            )
                             .when(!sub.is_empty(), |this| {
                                 this.child(div().truncate().text_size(px(11.5)).text_color(t.text_muted).child(sub.clone()))
                             }),

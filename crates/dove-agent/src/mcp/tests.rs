@@ -495,13 +495,17 @@ fn a_project_server_waits_for_approval() {
     let scratch = Scratch::new("approve");
     let mut config = stdio("test", &scratch, "normal");
     config.needs_approval = true;
+    let line = super::command_line(&config.transport).unwrap();
     let hub = McpHub::start(vec![config], vec![], None);
     let changes = hub.subscribe();
     hub.wait_ready(Duration::from_secs(5));
     assert_eq!(status(&hub, "test"), McpStatus::NeedsApproval);
     assert_eq!(changes.try_recv().unwrap(), McpChange::Status { server: "test".into(), status: McpStatus::NeedsApproval });
     assert_eq!(scratch.spawns(), 0, "nothing ran");
-    hub.allow("test");
+    hub.allow("test", "another command");
+    hub.wait_ready(Duration::from_secs(5));
+    assert_eq!(status(&hub, "test"), McpStatus::NeedsApproval, "only the command you allowed starts");
+    hub.allow("test", &line);
     hub.wait_ready(Duration::from_secs(30));
     assert_eq!(status(&hub, "test"), McpStatus::Connected);
     hub.shutdown(Duration::from_secs(5));

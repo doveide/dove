@@ -5597,3 +5597,35 @@ fn a_rewind_sent_as_the_turn_stops_is_made_once_it_is_over() {
     h.until_status(Status::Done);
     assert_eq!(user_texts(&h.requests().pop().unwrap()), ["first", "third"]);
 }
+
+/// A request that offers no grant for the rest of the session (a
+/// dangerous command) allows only that call, whatever answer comes back.
+#[test]
+fn a_grant_the_request_did_not_offer_allows_the_call_once() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let tool_runs = runs.clone();
+    let mut setup = Setup::new(|ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        let commands = ["rm -rf /scratch-of-this-test", "make deploy"];
+        let done = results(ctx).len();
+        match commands.get(done) {
+            Some(command) => reply(sink, vec![call(&format!("c{done}"), "bash", json!({ "command": command }))], StopReason::ToolUse),
+            None => reply(sink, vec![text("done")], StopReason::Stop),
+        }
+    });
+    setup.config = Some(json!({ "approvals": { "mode": "write" } }));
+    setup.tools = Some(Box::new(move || vec![Arc::new(RunTool { runs: tool_runs.clone() }) as Arc<dyn Tool>]));
+    let mut h = Harness::start(setup);
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "go".into(), attachments: Vec::new() });
+    let Event::ApprovalRequested(critical) = h.until("a request", |e| matches!(e, Event::ApprovalRequested(_))) else { unreachable!() };
+    assert!(critical.options.iter().all(|option| option.kind != ApprovalKind::AllowAlways), "no grant offered");
+    h.send(Command::Respond { approval: critical.id.clone(), option: crate::approval::ALLOW_ALWAYS.into() });
+    let next = h.until("the next request", |e| matches!(e, Event::ApprovalRequested(_) | Event::Status(Status::Done)));
+    let Event::ApprovalRequested(deploy) = next else { panic!("the next command ran unasked") };
+    h.send(Command::Respond { approval: deploy.id.clone(), option: crate::approval::REJECT_ONCE.into() });
+    h.until_status(Status::Done);
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+}

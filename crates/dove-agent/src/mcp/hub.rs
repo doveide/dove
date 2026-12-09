@@ -363,13 +363,13 @@ impl McpHub {
     }
 
     /// The user allowed `server` (a project's local server waiting for
-    /// approval): start it.
-    pub fn allow(&self, server: &str) {
+    /// approval) running `line`: start it, if that is still its command.
+    pub fn allow(&self, server: &str, line: &str) {
         let index = {
             let mut state = self.inner.lock();
             let Some(index) = state.servers.iter().position(|entry| entry.config.name == server) else { return };
             let entry = &mut state.servers[index];
-            if entry.status != McpStatus::NeedsApproval {
+            if entry.status != McpStatus::NeedsApproval || super::config::command_line(&entry.config.transport).as_deref() != Some(line) {
                 return;
             }
             entry.config.needs_approval = false;

@@ -216,7 +216,7 @@ impl Rules {
             policy: self.policy(category, server, ask_edits),
             category: Some(category),
         };
-        if let Some(command) = args.get("command").and_then(Value::as_str) {
+        if let Some(command) = shell_command(tool, args) {
             return self.judge_command(command, ask_edits, project);
         }
         if tool.starts_with("mcp__") {
@@ -615,6 +615,13 @@ fn mcp_server<'a>(tool: &str, servers: impl Iterator<Item = &'a String>) -> Opti
         .map(String::as_str)
 }
 
+/// The command line a call of `tool` runs: the `command` of `bash`,
+/// `service` and `build`. An MCP tool's argument of that name is the
+/// server's own, judged by that server's rules.
+pub(crate) fn shell_command<'a>(tool: &str, args: &'a Value) -> Option<&'a str> {
+    matches!(tool, "bash" | "service" | "build").then(|| args.get("command").and_then(Value::as_str)).flatten()
+}
+
 /// The rules as `config.json` has them.
 pub fn load_rules(agent_dir: &Path) -> Rules {
     crate::runtime::Settings::load(agent_dir).0.approval.rules
@@ -811,5 +818,15 @@ mod tests {
         assert_eq!(policy("cargo test & make"), Policy::Prompt, "a lone `&` still separates");
         assert_eq!(policy("cargo test 2>&1 && make"), Policy::Prompt);
         assert_eq!(segments("a 2>&1 | b &>/dev/null & c"), ["a 2>&1", "b &>/dev/null", "c"]);
+    }
+
+    #[test]
+    fn an_mcp_tools_command_argument_follows_its_servers_rules() {
+        let rules = rules(json!({ "run": "allow", "allowedCommands": ["ls *"], "mcp": { "servers": { "ssh": { "change": "deny" } } } }));
+        let exec = json!({ "command": "ls /srv" });
+        assert_eq!(judge(&rules, "mcp__ssh_exec", exec.clone(), Tier::Write), Verdict { policy: Policy::Deny, category: Some(Category::McpChange) });
+        assert_eq!(judge(&rules, "bash", exec.clone(), Tier::Exec).policy, Policy::Allow);
+        assert_eq!(judge(&rules, "service", exec, Tier::Exec).category, Some(Category::Run));
+        assert_eq!(shell_command("mcp__ssh_exec", &json!({ "command": "ls" })), None);
     }
 }

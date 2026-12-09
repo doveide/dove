@@ -453,6 +453,8 @@ struct PendingApproval {
     id: Arc<str>,
     /// The call it is about (always the batch's `next`).
     index: usize,
+    /// Its dialog offered to allow the tool for the rest of the session.
+    grant: bool,
 }
 
 struct PendingAsk {
@@ -4167,7 +4169,7 @@ impl Agent {
                             own.tool = Some(call.item.id.clone());
                             (self.emit)(Event::ApprovalRequested(own));
                             desk.request(approval, self.tx.clone());
-                            self.approval = Some(PendingApproval { id, index: at });
+                            self.approval = Some(PendingApproval { id, index: at, grant: reason.is_none() });
                         },
                         _ => {
                             let id: Arc<str> = format!("approval-{}", self.approvals_requested).into();
@@ -4180,7 +4182,7 @@ impl Agent {
                                 Some(call.item.id.clone()),
                             );
                             approval.request = Some(request);
-                            self.approval = Some(PendingApproval { id, index: at });
+                            self.approval = Some(PendingApproval { id, index: at, grant: reason.is_none() });
                             (self.emit)(Event::ApprovalRequested(approval));
                         },
                     }
@@ -4474,7 +4476,9 @@ impl Agent {
                 match crate::approval::answer(&option) {
                     answer @ (crate::approval::Answer::Allow | crate::approval::Answer::AllowAlways | crate::approval::Answer::AllowWith(_)) => {
                         let (target, target_args) = self.effective_call(&name, &args);
-                        if answer == crate::approval::Answer::AllowAlways {
+                        // A grant the dialog didn't offer (a safety
+                        // override's) allows this call once.
+                        if answer == crate::approval::Answer::AllowAlways && pending.grant {
                             // Any website, for this task only: every way of
                             // reaching the internet, not the tool (a `bash`
                             // grant would let any command run unasked).
@@ -4485,13 +4489,23 @@ impl Agent {
                                 self.policy.grant(&target);
                             }
                         }
-                        // The user's own version of the command runs instead.
-                        if let crate::approval::Answer::AllowWith(command) = answer
-                            && let Some(old) = args.get("command").and_then(Json::as_str)
-                        {
+                        // The user's own version of the command runs
+                        // instead, wherever the call carries it (a `tool`
+                        // call passes it on); if it can't, nothing runs.
+                        if let crate::approval::Answer::AllowWith(command) = answer {
+                            let old = crate::permissions::shell_command(&target, &target_args).map(str::to_owned);
+                            let replaced = old.as_deref().map(|old| (old, with_command(&args, old, command))).filter(|(_, new)| {
+                                let (target, target_args) = self.effective_call(&name, new);
+                                crate::permissions::shell_command(&target, &target_args) == Some(command)
+                            });
                             let call = &mut batch.calls[at];
+                            let Some((old, new)) = replaced else {
+                                self.finish_call(call, error_output("Not run: it couldn't be run as the command the user chose.".to_owned()));
+                                batch.next = at + 1;
+                                continue;
+                            };
                             call.item.title = call.item.title.replace(old, command);
-                            call.args["command"] = Json::String(command.to_owned());
+                            call.args = new;
                         }
                         let args = batch.calls[at].args.clone();
                         match self.callable(&name) {
@@ -5759,6 +5773,29 @@ pub(crate) fn error_output(text: String) -> ToolOutput {
     ToolOutput { content: vec![Content::Text { text, text_signature: None }], is_error: true, details: Default::default() }
 }
 
+/// `args` with the command line `old` replaced by `new` wherever the call
+/// carries it: its own `command`, or one in the arguments it passes on.
+fn with_command(args: &Json, old: &str, new: &str) -> Json {
+    fn replace(value: &mut Json, old: &str, new: &str) {
+        match value {
+            Json::Object(map) => {
+                for (key, value) in map.iter_mut() {
+                    if key == "command" && value.as_str() == Some(old) {
+                        *value = Json::String(new.to_owned());
+                    } else {
+                        replace(value, old, new);
+                    }
+                }
+            },
+            Json::Array(items) => items.iter_mut().for_each(|item| replace(item, old, new)),
+            _ => {},
+        }
+    }
+    let mut args = args.clone();
+    replace(&mut args, old, new);
+    args
+}
+
 /// The approval dialog's detail: the command for shells, else the
 /// arguments (a multi-file write's files named first: one approval covers
 /// them all).
@@ -5931,5 +5968,17 @@ mod tests {
         assert_eq!((replaced.locations.clone(), replaced.diff.is_none()), (vec![dir.join("src/a.h")], true));
         let (yielded, at) = calls[4];
         assert_eq!((yielded.title.as_str(), yielded.output.as_str(), at), ("yield", "Wrote one and two.", 4_000));
+    }
+
+    #[test]
+    fn a_safer_command_replaces_the_one_a_tool_call_passes_on() {
+        use serde_json::json;
+
+        let direct = json!({ "command": "npm install" });
+        assert_eq!(with_command(&direct, "npm install", "npm install --ignore-scripts"), json!({ "command": "npm install --ignore-scripts" }));
+        let gateway = json!({ "name": "service", "args": { "op": "start", "command": "npm install && npm run dev" } });
+        let safer = with_command(&gateway, "npm install && npm run dev", "npm install --ignore-scripts && npm run dev");
+        assert_eq!(safer["args"]["command"], "npm install --ignore-scripts && npm run dev");
+        assert_eq!(with_command(&gateway, "something else", "x"), gateway, "only the command asked about");
     }
 }

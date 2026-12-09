@@ -117,7 +117,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   then the project's `mcp.json`/`.mcp.json`; the first definition of a name wins). dove's files
   take `${VAR}` / `${VAR:-default}` placeholders. `"type": "sse"` (or a URL that refuses streamable HTTP)
   uses the older HTTP+SSE transport. A local (stdio) server defined by a project file runs only
-  after you allow its command line for that project in Settings › Tools and MCP servers (remembered in
+  after you allow its command line for that project in Settings › Tools and MCP servers or on the
+  chat's card, both of which show the whole line; if the line changed since it was shown, nothing is
+  allowed and the new line shows to look at again (remembered in
   `mcp-trust.json` in dove's agent dir). Local servers run in a Job Object on Windows (their own
   process group elsewhere), so their child processes end with them. A server that drops is
   reconnected when a call needs it or Settings › Tools and MCP servers opens (no background timer; a random wait of
@@ -870,7 +872,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     do or change (the lines of an edit, the files a delete removes, what a push sends). Answers:
     Allow once; Deny, with an optional reason the agent gets; Always allow at the width you pick
     (this exact command, the command with anything after it, any command of the program, a
-    website in this project or all projects, or only for this task), with a toast naming the
+    website in this project or all projects, or for this task only, named by all it lets run: any command, any website, any change to files), with a toast naming the
     rule and Undo; Install without scripts for an install; See the changes for a push. A request
     you said no to shows in the chat as "You said no to …" with your reason, the agent's next
     step under it (not as a run that failed). Files an agent deletes go to the Recycle Bin (the Trash on macOS and Linux). A
@@ -878,7 +880,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     this once and Edit the rule. The status bar's "need
     you" counts every waiting request across tasks (and a task waiting on you without one, such
     as a guard's pause, once: its row says what the guard stopped, "Paused: same failing
-    command ×3", with Open) and opens them all, to answer without switching. The same card
+    command ×3", with Open) and opens them all, to answer without switching. A place that can't
+    show a command whole (one of several lines, or too long for a notice or a one-line row) offers
+    Deny and Open, not Allow: it is allowed in its task, where it shows whole. The same card
     answers a request on the Agents board's task cards; in the Agents panel, once you use the
     keyboard, its buttons show the keys that answer it (Alt D, Alt W, Alt A). A task at work
     shows what it is doing under your message from the start: its steps ("Reading
@@ -1575,7 +1579,7 @@ and keys that belong to the terminal or to Vim's Ctrl+W. The palette and the men
 - Typing in any menu filters its rows ("dup  2 of 8"); Backspace takes a letter back, Escape clears it. Settings › Appearance › Accessibility has Less motion (no sliding panels or moving wires), Stronger focus rings, Code text size (the same setting as Text's) and Read agents' progress.
 - Ctrl / shows the keys for where you are (and those that work everywhere); type to find one, Enter runs it. The editor's line comment moved to Ctrl K Ctrl C.
 - F6 / Shift F6 move between Files, the editor, the terminal, the agents panel and the top bar (F6 pauses while debugging); the area is ringed and named for a moment. Ctrl 1–4 show Code, Agents, Changes and Run.
-- Ctrl Shift N lists what needs you (Enter goes there, Alt A allows the chosen one); in the agents panel, or on a request's card, Alt A allows, Alt D denies, Alt W allows for the rest of the task the request on screen. Anywhere else the keys type (Option on macOS) or reach the shell, and a request out of sight is never answered by a key; the read-out says Ctrl Shift N for one. On the Agents board, A and D answer the chosen card.
+- Ctrl Shift N lists what needs you (Enter goes there, Alt A allows the chosen one); in the agents panel, or on a request's card, Alt A allows and Alt D denies the request on screen, and Alt W opens its Always allow menu. Anywhere else the keys type (Option on macOS) or reach the shell, and a request out of sight is never answered by a key; the read-out says Ctrl Shift N for one. On the Agents board, A and D answer the chosen card.
 - Every kit button, segmented control, rail button and status item is a Tab stop with a focus ring in the accent colour, and has a name and role for screen readers; so are the settings' links, lists, steppers and chips, Ctrl K's rows and the Start a task chips, and the context chips in the chat box (Enter on one takes it off). Screen readers hear the top bar's buttons by what they say ("Project: dove", "Branch: …", "Notifications, 1 need you"), the views as tabs, each status bar item with its value ("Problems: 1 errors, 0 warnings", "Language: Rust"), editor and panel tabs with whether they are unsaved or pinned, the board's cards ("Task: gutter debounce"), Tasks and Flows as tabs, a request's Deny, Always allow and Allow (with their keys), and the task box's Add context, context use, Ask / Always allow, flow, model, Dictate and Send; the window's minimize, maximize and close buttons are named too. The file tree is a tree that follows the row the keys are on; the editor is named after its file; the terminal is read by its title and its last lines. The Changes page (files, checkboxes, commit box, History / Branches / Pull requests, commits, pull requests and their threads), the sidebar's Search (options, results, Replace), its replace preview (Skip, each change, more changes) and AI's picks, Outline (symbols, Follow cursor), and the notification centre are Tab stops with names, roles and states too; so are the Run page (output filters, Follow new lines, Clear, places in the log and problems, Give to Worker, the test list's filters, groups and tests with how they stand, the debugger's sections, variables, watches, call stack, breakpoints and "Send this paused state to"), the agents panel's plan (each step and how it stands, Pause all, Edit plan, ⋯), rewind choices, Review, Latest, Send now and the back button, the notification banner (read out when it comes) and the tray menu, Settings › Notifications' checkboxes and Settings › Spending's switches, steppers, prices and Clear history. The sidebar, the agents panel and the bottom panel stay in what a screen reader sees between their updates. Agents' progress is read out through a live region. The "needs you" notice keeps clear of the agents panel (and its rail) on the right.
 
 ## Blame, history and pull request reviews

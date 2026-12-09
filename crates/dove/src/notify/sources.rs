@@ -147,7 +147,7 @@ fn project(task: &TaskSummary, cx: &App) -> Option<SharedString> {
 fn needs_you(task: &TaskSummary, request: &tasks::Request, key: String, cx: &App) -> Notice {
     let parts = tasks::request_parts(&request.title, request.detail.as_deref());
     let who = parts.agent.clone().unwrap_or_else(|| task.agents.first().map_or_else(|| "An agent".to_string(), |agent| agent.name.to_string()));
-    let what = parts.command.clone().or(parts.subject.clone()).unwrap_or_default();
+    let what = parts.command.as_deref().map(tasks::command_shown).or(parts.subject.clone()).unwrap_or_default();
     let title = match request.paused() {
         Some(paused) => parts.agent.as_ref().map_or_else(|| paused.clone(), |agent| format!("{agent}: {paused}")),
         None if parts.verb == "asks" => format!("{who} asks: {what}"),
@@ -175,10 +175,16 @@ fn needs_you(task: &TaskSummary, request: &tasks::Request, key: String, cx: &App
         notice = notice.windows(format!("{who} {kind}"), format!("{}{place}", permission.subject));
     }
     // Each answer as every place offers it: a permission's Deny and Allow,
-    // a pause's own (Stop · Change approach · Continue), else Open.
-    for offer in request.offers.iter().filter(|offer| offer.answer != Some(tasks::Answer::AlwaysAllow)) {
+    // a pause's own (Stop · Change approach · Continue), else Open. Allow
+    // only beside a command the notice names whole; else Open.
+    let fits = tasks::fits_a_line(request);
+    let mut opens = false;
+    for offer in request.offers.iter().filter(|offer| offer.answer != Some(tasks::Answer::AlwaysAllow) && (fits || offer.answer != Some(tasks::Answer::Allow))) {
         let run: Box<dyn Fn(&mut Window, &mut App)> = match &offer.does {
-            tasks::Does::Open => Box::new(open.clone()),
+            tasks::Does::Open => {
+                opens = true;
+                Box::new(open.clone())
+            },
             tasks::Does::Send(_) => {
                 let (session, approval, offer) = (session.clone(), request.id.clone(), offer.clone());
                 Box::new(move |_: &mut Window, cx: &mut App| {
@@ -187,6 +193,9 @@ fn needs_you(task: &TaskSummary, request: &tasks::Request, key: String, cx: &App
             },
         };
         notice = if offer.primary { notice.primary(offer.label.clone(), run) } else { notice.action(offer.label.clone(), run) };
+    }
+    if !opens && !fits {
+        notice = notice.action("Open", open);
     }
     notice
 }

@@ -237,7 +237,7 @@ impl ApprovalPolicy {
         let policy = self.per_tool.get(tool).copied();
         let project_dir = self.project.as_deref().or(cwd);
         let added = rules::Added::load(self.agent_dir.as_deref(), project_dir);
-        let line = args.get("command").and_then(Value::as_str);
+        let line = permissions::shell_command(tool, args);
         let once = line.and_then(|line| added.once(line));
         let never = match line {
             _ if once.is_some() => None,
@@ -611,5 +611,16 @@ mod tests {
             assert_eq!(policy.decide_call("bash", &bash("cargo test -p x"), &exec, Some(copy.path())), Decision::Allow, "the project's rule");
             assert_eq!(policy.decide_call("bash", &bash("make all"), &exec, Some(copy.path())), Decision::Prompt { reason: None }, "not its copy's");
         }
+    }
+
+    #[test]
+    fn an_mcp_tools_command_is_not_matched_against_command_rules() {
+        let mut policy = ApprovalPolicy::new(ApprovalMode::Write);
+        policy.rules = Rules::from_json(Some(&json!({ "run": "allow", "allowedCommands": ["ls *"], "mcp": { "servers": { "ssh": { "change": "deny" } } } })));
+        let exec = json!({ "command": "ls /srv" });
+        assert!(matches!(policy.decide_call("mcp__ssh_exec", &exec, &tier(Tier::Write), None), Decision::Deny(_)), "the server's Never holds");
+        policy.rules = Rules::from_json(Some(&json!({ "allowedCommands": ["ls *"] })));
+        assert_eq!(policy.decide_call("mcp__ssh_exec", &exec, &tier(Tier::Write), None), Decision::Prompt { reason: None });
+        assert_eq!(policy.decide_call("bash", &exec, &tier(Tier::Exec), None), Decision::Allow);
     }
 }
