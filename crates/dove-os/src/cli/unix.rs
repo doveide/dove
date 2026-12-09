@@ -5,10 +5,16 @@ use std::{
 
 use crate::{Error, Result};
 
-/// `link` names another program's file, not a link: leave it alone.
+/// Whether `link` is `target` already: the same file (an install script
+/// put dove there), or a link to it. Nothing is left to do then.
+pub(super) fn is_already(link: &Path, target: &Path) -> bool {
+    matches!((link.canonicalize(), target.canonicalize()), (Ok(link), Ok(target)) if link == target)
+}
+
+/// `link` names a file of its own, not a link: leave it alone.
 pub(super) fn refuse_other(link: &Path) -> Result<()> {
     if link.symlink_metadata().is_ok_and(|meta| !meta.file_type().is_symlink()) {
-        return Err(Error::Os(format!("{} is another program's; remove it, then try again", link.display())));
+        return Err(Error::Os(format!("{} is already there and isn't a link dove made, so dove left it as it is", link.display())));
     }
     Ok(())
 }
@@ -55,6 +61,25 @@ mod tests {
         link(&second, &at).unwrap();
         assert_eq!(std::fs::read_link(&at).unwrap(), second);
         assert!(refuse_other(&first).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_program_itself_is_installed_already() {
+        let root = std::env::temp_dir().join(format!("dove-os-cli-same-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (program, other) = (root.join("dove"), root.join("other"));
+        std::fs::write(&program, "").unwrap();
+        std::fs::write(&other, "").unwrap();
+        assert!(is_already(&program, &program));
+        assert!(!is_already(&other, &program));
+        assert!(!is_already(&root.join("missing"), &program));
+        let link_path = root.join("bin").join("dove");
+        link(&program, &link_path).unwrap();
+        assert!(is_already(&link_path, &program));
+        let refused = refuse_other(&other).unwrap_err().to_string();
+        assert!(!refused.contains("remove"), "{refused}");
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

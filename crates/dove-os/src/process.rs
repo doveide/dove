@@ -373,6 +373,53 @@ pub fn console_decode(bytes: &[u8]) -> Option<String> {
     imp::console_decode(bytes)
 }
 
+/// The variables the AppImage runtime sets for the program it starts.
+#[cfg(all(unix, not(target_os = "macos")))]
+const APPIMAGE_VARS: [&str; 4] = ["APPIMAGE", "APPDIR", "ARGV0", "OWD"];
+
+/// Take the AppImage runtime's variables (`APPIMAGE`, `APPDIR`, `ARGV0`,
+/// `OWD`) out of this process's environment, so terminals, tasks and agents
+/// don't inherit them: zsh, for one, names every command it runs after
+/// `ARGV0`. [`appimage`] still knows the image. Nothing to do off Linux.
+///
+/// Call it first thing in `main`, before any thread starts: it changes the
+/// process environment.
+pub fn leave_appimage_env() {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if std::env::var_os("APPIMAGE").is_some() {
+        // Before the variables go.
+        let _ = appimage();
+        for name in APPIMAGE_VARS {
+            // SAFETY: the caller runs this before any other thread starts,
+            // so nothing reads the environment while it changes.
+            unsafe { std::env::remove_var(name) };
+        }
+    }
+}
+
+/// The AppImage this program runs from: `$APPIMAGE`, when this program is
+/// inside the image's mount (`$APPDIR`). Variables another AppImage handed
+/// down (dove started from that app's terminal) don't count. Always `None`
+/// off Linux.
+pub fn appimage() -> Option<&'static std::path::Path> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    static IMAGE: std::sync::LazyLock<Option<std::path::PathBuf>> = std::sync::LazyLock::new(|| {
+        let exe = std::env::current_exe().ok()?;
+        appimage_of(std::env::var_os("APPIMAGE"), std::env::var_os("APPDIR"), &exe).filter(|image| image.is_file())
+    });
+    #[cfg(all(unix, not(target_os = "macos")))]
+    return IMAGE.as_deref();
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    None
+}
+
+/// `image` when `exe` is inside `appdir`, the image's mount.
+#[cfg(any(all(unix, not(target_os = "macos")), all(unix, test)))]
+fn appimage_of(image: Option<OsString>, appdir: Option<OsString>, exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let (image, appdir) = (std::path::PathBuf::from(image?), std::path::PathBuf::from(appdir?));
+    (image.is_absolute() && appdir.is_absolute() && exe.starts_with(&appdir)).then_some(image)
+}
+
 /// One command line from `args`, quoted the way the C runtime (and Rust's
 /// `std::env::args`) splits it back, as UTF-16 without a terminating NUL.
 #[cfg(any(windows, test))]
@@ -843,5 +890,18 @@ Active Connections
         }
         let _ = shell.kill();
         let _ = shell.wait();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn only_the_appimage_dove_runs_from_counts() {
+        let image = || Some(OsString::from("/home/me/Apps/dove.AppImage"));
+        let mount = || Some(OsString::from("/tmp/.mount_doveAb12"));
+        let inside = std::path::Path::new("/tmp/.mount_doveAb12/usr/bin/dove");
+        assert_eq!(appimage_of(image(), mount(), inside), Some("/home/me/Apps/dove.AppImage".into()));
+        // Another app's image, handed down to a dove installed elsewhere.
+        assert_eq!(appimage_of(image(), mount(), std::path::Path::new("/opt/dove/bin/dove")), None);
+        assert_eq!(appimage_of(image(), None, inside), None);
+        assert_eq!(appimage_of(None, mount(), inside), None);
     }
 }

@@ -96,10 +96,13 @@ impl Centre {
     }
 }
 
-/// The app id's name and icon, for the user.
+/// The app id's name and icon, for the user. The icon stays in dove's own
+/// folder under `%LOCALAPPDATA%`, where nothing cleans it away.
 fn register(app: &App) -> Result<()> {
-    let icon = std::env::temp_dir().join(format!("{}-notification-icon.png", app.name.to_lowercase()));
+    let folder = dove_home::data_local_dir().unwrap_or_else(std::env::temp_dir).join("dove");
+    let icon = folder.join(format!("{}-notification-icon.png", app.name.to_lowercase()));
     if std::fs::metadata(&icon).map(|meta| meta.len()).ok() != Some(app.icon_png.len() as u64) {
+        std::fs::create_dir_all(&folder)?;
         std::fs::write(&icon, app.icon_png)?;
     }
     let path = HSTRING::from(format!(r"Software\Classes\AppUserModelId\{}", app.id));

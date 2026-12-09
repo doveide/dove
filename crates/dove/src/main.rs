@@ -119,6 +119,10 @@ fn main() {
     // of putting Windows' "System Error" box on the screen. After the daemon
     // has branched off, which keeps Windows' own mode for the terminals.
     dove_os::process::silence_error_boxes();
+    // An AppImage's runtime variables are dove's alone: terminals, tasks
+    // and agents don't get them. Before the login shell runs, and before
+    // any thread starts.
+    dove_os::process::leave_appimage_env();
     // Opened from Finder or the Dock: the login shell's PATH and the rest,
     // before any thread starts.
     dove_os::shells::adopt_login_env();

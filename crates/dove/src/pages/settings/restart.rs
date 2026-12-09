@@ -20,7 +20,8 @@ pub fn restart(cx: &mut App) {
 }
 
 fn restart_now(cx: &mut App) {
-    let exe = match std::env::current_exe() {
+    // An AppImage starts again from the image: its mount goes with this dove.
+    let exe = match dove_os::process::appimage().map_or_else(std::env::current_exe, |image| Ok(image.to_path_buf())) {
         Ok(exe) => exe,
         Err(err) => {
             log::warn!("can't restart: no path to dove: {err}");
