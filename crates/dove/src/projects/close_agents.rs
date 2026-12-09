@@ -199,9 +199,10 @@ pub fn button(closing: Closing, projects: &[Working]) -> String {
 /// "2 tasks waiting for a slot will wait again when you open markov-gen",
 /// over several projects "5 tasks waiting for a slot will wait again when
 /// you open budget-web (1), markov-gen (2) and todo-api (2)": the tasks
-/// Settings › Agents › Tasks at once holds, by project. None when none
-/// waits.
-pub fn waiting_line(waiting: &[(String, usize)]) -> Option<String> {
+/// Settings › Agents › Tasks at once holds, by project. Without Resume
+/// interrupted tasks (`resumes`) they come back waiting for you: "…will
+/// wait in Needs you when you open …". None when none waits.
+pub fn waiting_line(waiting: &[(String, usize)], resumes: bool) -> Option<String> {
     let count: usize = waiting.iter().map(|(_, count)| count).sum();
     let tasks = if count == 1 { "1 task".to_string() } else { format!("{count} tasks") };
     let projects = match waiting {
@@ -212,7 +213,8 @@ pub fn waiting_line(waiting: &[(String, usize)]) -> Option<String> {
             format!("{} and {last} ({last_count})", first.join(", "))
         }
     };
-    Some(format!("{tasks} waiting for a slot will wait again when you open {projects}."))
+    let wait = if resumes { "wait again" } else { "wait in Needs you" };
+    Some(format!("{tasks} waiting for a slot will {wait} when you open {projects}."))
 }
 
 pub enum CloseAgentsEvent {
@@ -223,8 +225,10 @@ pub enum CloseAgentsEvent {
 pub struct CloseAgentsDialog {
     /// The projects the agents work in, with how many work where.
     projects: Vec<Working>,
-    /// A quit's: the tasks waiting for a free slot, by project.
+    /// A quit's: the tasks waiting for a free slot, by project, and whether
+    /// they start by themselves when back (Resume interrupted tasks).
     waiting: Vec<(String, usize)>,
+    resumes: bool,
     closing: Closing,
     /// Dove can stay in the tray (or the Dock) here.
     keep_possible: bool,
@@ -248,6 +252,7 @@ impl CloseAgentsDialog {
         Self {
             projects,
             waiting: Vec::new(),
+            resumes: false,
             closing,
             keep_possible,
             choice: if keep_possible { OnClose::Keep } else { OnClose::Pause },
@@ -257,9 +262,11 @@ impl CloseAgentsDialog {
         }
     }
 
-    /// Name the tasks waiting for a free slot (a quit's), by project.
-    pub fn with_waiting(mut self, waiting: Vec<(String, usize)>) -> Self {
+    /// Name the tasks waiting for a free slot (a quit's), by project;
+    /// `resumes`: they start by themselves when back.
+    pub fn with_waiting(mut self, waiting: Vec<(String, usize)>, resumes: bool) -> Self {
         self.waiting = waiting;
+        self.resumes = resumes;
         self
     }
 
@@ -317,7 +324,7 @@ impl CloseAgentsDialog {
         };
         let mut detail = vec![lead(self.closing, &self.projects)];
         detail.extend(rows(&self.projects));
-        detail.extend(waiting_line(&self.waiting));
+        detail.extend(waiting_line(&self.waiting, self.resumes));
         let choices: Vec<Value> = self
             .choices()
             .into_iter()
@@ -398,7 +405,7 @@ impl Render for CloseAgentsDialog {
                 ui::body()
                     .child(line(lead(self.closing, &self.projects)))
                     .when(!rows.is_empty(), |body| body.child(rows.into_iter().fold(div().flex().flex_col().pl(px(10.)), |list, row| list.child(line(format!("· {row}"))))))
-                    .when_some(waiting_line(&self.waiting), |body, waiting| body.child(line(waiting)))
+                    .when_some(waiting_line(&self.waiting, self.resumes), |body, waiting| body.child(line(waiting)))
                     .child(options),
             )
             .child(
@@ -501,7 +508,7 @@ mod tests {
 
     #[test]
     fn a_quit_says_the_tasks_waiting_for_a_slot_will_wait_again_by_project() {
-        let named = |waiting: &[(&str, usize)]| waiting_line(&waiting.iter().map(|(name, count)| (name.to_string(), *count)).collect::<Vec<_>>());
+        let named = |waiting: &[(&str, usize)]| waiting_line(&waiting.iter().map(|(name, count)| (name.to_string(), *count)).collect::<Vec<_>>(), true);
         assert_eq!(named(&[]), None);
         assert_eq!(named(&[("markov-gen", 1)]).as_deref(), Some("1 task waiting for a slot will wait again when you open markov-gen."));
         assert_eq!(named(&[("markov-gen", 2)]).as_deref(), Some("2 tasks waiting for a slot will wait again when you open markov-gen."));
@@ -510,6 +517,11 @@ mod tests {
             Some("5 tasks waiting for a slot will wait again when you open budget-web (1), markov-gen (2) and todo-api (2).")
         );
         assert_eq!(named(&[("budget-web", 1), ("todo-api", 1)]).as_deref(), Some("2 tasks waiting for a slot will wait again when you open budget-web (1) and todo-api (1)."));
+        // Resume interrupted tasks off: they come back waiting for you.
+        assert_eq!(
+            waiting_line(&[("markov-gen".to_string(), 2)], false).as_deref(),
+            Some("2 tasks waiting for a slot will wait in Needs you when you open markov-gen.")
+        );
     }
 }
 

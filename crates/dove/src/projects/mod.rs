@@ -1179,7 +1179,8 @@ impl ProjectShell {
         let projects = working(&at_work, cx);
         // A quit keeps the tasks waiting for a free slot: they wait again.
         let waiting = if closing == Closing::Quit { waiting_by_project(&open_roots(cx), cx) } else { Vec::new() };
-        let dialog = cx.new(|cx| CloseAgentsDialog::new(projects, closing, keep_possible, cx).with_waiting(waiting));
+        let resumes = crate::ai::resumes_interrupted();
+        let dialog = cx.new(|cx| CloseAgentsDialog::new(projects, closing, keep_possible, cx).with_waiting(waiting, resumes));
         let events = cx.subscribe_in(&dialog, window, move |this, _, event: &CloseAgentsEvent, window, cx| match event {
             CloseAgentsEvent::Cancel => {
                 this.close_modal(window, cx);

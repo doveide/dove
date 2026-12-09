@@ -332,9 +332,10 @@ pub fn summarize(session: &Entity<AgentSession>, cx: &App) -> TaskSummary {
     // A run that was stopped failed nothing, whatever its lead's last turn
     // said: it reads Stopped, with Resume, in its column.
     let failure = if was_stopped(s) { None } else { failure(s.status(), s.subagents()) };
-    // A task held by Settings › Agents › Tasks at once waits in Working.
+    // A task held by Settings › Agents › Tasks at once waits in Working;
+    // one kept from before dove closed, waiting for Start, needs you.
     let waiting = crate::ai::queue::waiting_prompt(session, cx);
-    let column = if failure.is_some() {
+    let column = if failure.is_some() || crate::ai::queue::parked(session, cx) {
         Column::NeedsYou
     } else if waiting.is_some() {
         Column::Working
