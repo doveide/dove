@@ -195,7 +195,7 @@ impl NewTask {
             let cwd = cx.try_global::<PaneDeps>().map(|deps| deps.project.read(cx).root().to_path_buf()).unwrap_or_default();
             super::flow_pick::flow_name(self.flow.as_ref(), &cwd, cx)
         });
-        let look = TaskLook { permission: self.permission, model, reply: None, flow };
+        let look = TaskLook { permission: self.permission, model, model_fixed: false, reply: None, flow };
         self.composer.update(cx, |composer, cx| composer.set_task_look(look, cx));
     }
 

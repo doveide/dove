@@ -81,6 +81,9 @@ pub struct TaskLook {
     pub permission: Permission,
     /// The model's name and its provider's logo ("Opus 5.5").
     pub model: Option<(SharedString, Option<&'static str>)>,
+    /// The model can't be picked here (an agent's own chat shows the one
+    /// the agent runs on): the pill opens nothing.
+    pub model_fixed: bool,
     /// The reply the next message answers, quoted above the box: a short
     /// preview, and the whole text sent with the message.
     pub reply: Option<(SharedString, String)>,
@@ -104,6 +107,24 @@ pub struct ComposerDeps {
 pub struct QueuedPrompt {
     pub text: String,
     pub attachments: Vec<Attachment>,
+}
+
+/// What the task box holds unsent: the text, the attachments, the lines
+/// picked to ask about and the reply it answers. Each task keeps its own
+/// ([`Composer::draft`], [`Composer::set_draft`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Draft {
+    pub text: String,
+    pub attachments: Vec<Attachment>,
+    pub quotes: Vec<Quote>,
+    pub reply: Option<(SharedString, String)>,
+}
+
+impl Draft {
+    /// Nothing typed, attached or quoted.
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty() && self.attachments.is_empty() && self.quotes.is_empty() && self.reply.is_none()
+    }
 }
 
 /// The context window as the ring shows it.
@@ -453,6 +474,29 @@ impl Composer {
         self.has_content()
     }
 
+    /// What the box holds unsent, to keep while it shows another task.
+    pub(crate) fn draft(&self, cx: &App) -> Draft {
+        Draft {
+            text: self.text(cx),
+            attachments: self.attachments.clone(),
+            quotes: self.quotes.clone(),
+            reply: self.task.as_ref().and_then(|look| look.reply.clone()),
+        }
+    }
+
+    /// Hold `draft` instead of what the box holds, without taking the keys.
+    pub(crate) fn set_draft(&mut self, draft: Draft, window: &mut Window, cx: &mut Context<Self>) {
+        let Draft { text, attachments, quotes, reply } = draft;
+        self.attachments = attachments;
+        self.quotes = quotes;
+        if let Some(look) = &mut self.task {
+            look.reply = reply;
+        }
+        self.rebuild_chips();
+        self.put_text(text, window, cx);
+        cx.notify();
+    }
+
     /// A turn is running: Stop shows, Enter queues, Ctrl+Enter steers.
     pub fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
         if self.busy != busy {
@@ -489,6 +533,12 @@ impl Composer {
 
     /// Replace the text (a rewound prompt coming back), caret at the end.
     pub fn set_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.put_text(text, window, cx);
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    fn put_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         let caret = text.len();
         self.empty = text.trim().is_empty();
         self.mention_matches = self.matches_for(&text);
@@ -498,8 +548,6 @@ impl Composer {
             input.set_value(text, window, cx);
             input.set_selected_range(caret..caret, cx);
         });
-        self.focus(window, cx);
-        cx.notify();
     }
 
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {

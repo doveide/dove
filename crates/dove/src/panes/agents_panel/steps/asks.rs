@@ -187,10 +187,10 @@ impl TaskView {
                 });
             })));
         }
-        let session = shown.clone();
-        buttons.push(Btn::new(SharedString::from(format!("chat-stopped-continue-{}", range.start)), "Continue").on_click(move |_, _, cx| {
-            session.update(cx, |session, cx| session.prompt("Go on where you left off.".into(), Vec::new(), cx));
-        }));
+        // In an agent's own chat the agent goes on, not the task.
+        buttons.push(
+            Btn::new(SharedString::from(format!("chat-stopped-continue-{}", range.start)), "Continue").on_click(cx.listener(|this, _, _, cx| this.go_on(cx))),
+        );
         Some(notice(t.text_secondary, IconName::CircleStop, 15., "Stopped by you".into(), line, buttons, t))
     }
 
@@ -211,11 +211,16 @@ impl TaskView {
             Some(retry) => format!("{} {wait} (attempt {} of {}).", trouble(&retry.error, provider), retry.attempt, retry.of),
             None => format!("{} {wait}.", trouble(text, provider)),
         };
+        // An agent's own chat: neither reaches the agent (it waits out its
+        // own retry, on the model it was given).
         let shown = self.shown().clone();
-        let buttons = vec![
-            Btn::new("chat-retry-now", "Retry now").on_click(move |_, _, cx| shown.update(cx, |session, cx| session.retry_now(cx))),
-            Btn::new("chat-switch-model", "Switch model").on_click(cx.listener(|this, _, window, cx| this.open_model_menu(window, cx))),
-        ];
+        let buttons = match self.agent {
+            Some(_) => Vec::new(),
+            None => vec![
+                Btn::new("chat-retry-now", "Retry now").on_click(move |_, _, cx| shown.update(cx, |session, cx| session.retry_now(cx))),
+                Btn::new("chat-switch-model", "Switch model").on_click(cx.listener(|this, _, window, cx| this.open_model_menu(window, cx))),
+            ],
+        };
         notice(t.yellow, IconName::TriangleAlert, 12., title, None, buttons, t)
     }
 
@@ -254,16 +259,15 @@ impl TaskView {
         let mut buttons = Vec::new();
         let shown = self.shown().clone();
         match paused {
-            Some(true) => buttons.push(Btn::new(SharedString::from(format!("chat-try-again-{item}")), "Try again").on_click(move |_, _, cx| shown.update(cx, |session, cx| session.retry_now(cx)))),
-            Some(false) => {}
+            Some(true) if self.agent.is_none() => buttons.push(Btn::new(SharedString::from(format!("chat-try-again-{item}")), "Try again").on_click(move |_, _, cx| shown.update(cx, |session, cx| session.retry_now(cx)))),
+            Some(_) => {}
             None if !turn_runs(session) && !items[item + 1..].iter().any(|later| matches!(later, Item::User { .. })) => {
-                buttons.push(Btn::new(SharedString::from(format!("chat-try-again-{item}")), "Try again").on_click(move |_, _, cx| {
-                    shown.update(cx, |session, cx| session.prompt("Go on where you left off.".into(), Vec::new(), cx));
-                }));
+                buttons.push(Btn::new(SharedString::from(format!("chat-try-again-{item}")), "Try again").on_click(cx.listener(|this, _, _, cx| this.go_on(cx))));
             }
             None => {}
         }
-        if !buttons.is_empty() {
+        // The model is the task's to switch, not an agent's.
+        if !buttons.is_empty() && self.agent.is_none() {
             buttons.push(Btn::new(SharedString::from(format!("chat-failed-switch-{item}")), "Switch model").on_click(cx.listener(|this, _, window, cx| this.open_model_menu(window, cx))));
         }
         let title = format!("Couldn't reach {provider} after {tries} tries");
