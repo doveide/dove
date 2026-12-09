@@ -7,7 +7,7 @@
 //! started it: the hello carries the build, and another build is refused.
 //! A newer build starts its own daemon for new sessions; sessions an older
 //! build's daemon still owns are reattached through that daemon, which
-//! exits once it has been idle (no sessions, no connections).
+//! exits once it has been idle (no running shells, no connections).
 //!
 //! The daemon listens on 127.0.0.1 and advertises itself through a state file
 //! (`daemon-v<protocol>.json`: port, auth token, pid, protocol version,
@@ -38,7 +38,8 @@ pub use client::{AttachEvent, AttachLink, Attachment, Client, DaemonInfo};
 pub use protocol::{PROTOCOL_VERSION, SessionInfo, SpawnSpec};
 pub use server::ServerHandle;
 
-/// The daemon exits after this long with no sessions and no connections.
+/// The daemon exits after this long with no running shells (sessions whose
+/// program exited don't count) and no connections.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Socket write timeout on both sides (a stalled peer is dropped after it),
 /// and the connect / hello timeout.
@@ -50,7 +51,7 @@ pub fn default_state_dir() -> PathBuf {
 }
 
 /// Runs the daemon for the build `state_dir` is for (see [`install`]) until
-/// it has been idle (no sessions, no connections) for 10 minutes. Returns at
+/// it has been idle (no running shells, no connections) for 10 minutes. Returns at
 /// once if that daemon already answers.
 pub fn run(state_dir: &Path) -> io::Result<()> {
     usable()?;
@@ -170,10 +171,29 @@ pub fn builds(root: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// Whether the daemon of `state_dir` looks alive (its state file names a
-/// running process).
+/// Whether the daemon of `state_dir` looks alive: a state file there, of
+/// whichever protocol version wrote it, names a running process. A daemon
+/// of an older protocol keeps its dir while it runs.
 pub fn daemon_alive(state_dir: &Path) -> bool {
-    read_state(state_dir).is_ok_and(|state| dove_os::process::alive(state.pid))
+    /// The one field every protocol version's state file has.
+    #[derive(Deserialize)]
+    struct Pid {
+        pid: u32,
+    }
+    let Ok(entries) = std::fs::read_dir(state_dir) else { return false };
+    entries.flatten().filter(|entry| is_state_file(&entry.file_name().to_string_lossy())).any(|entry| {
+        std::fs::read(entry.path())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Pid>(&bytes).ok())
+            .is_some_and(|state| dove_os::process::alive(state.pid))
+    })
+}
+
+/// `daemon-v<protocol>.json`, of any protocol version.
+fn is_state_file(name: &str) -> bool {
+    name.strip_prefix("daemon-v")
+        .and_then(|rest| rest.strip_suffix(".json"))
+        .is_some_and(|version| !version.is_empty() && version.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 #[derive(Debug, Serialize, Deserialize)]

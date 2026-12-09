@@ -172,12 +172,12 @@ impl Server {
         }
     }
 
-    /// Stops the daemon once it has had no sessions and no connections for
-    /// `timeout`.
+    /// Stops the daemon once it has had no running shell (sessions whose
+    /// program exited don't count) and no connections for `timeout`.
     fn idle_monitor(&self, stop: mpsc::Receiver<()>, timeout: Duration) {
         let mut idle_since: Option<Instant> = None;
         while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(IDLE_TICK) {
-            let idle = lock(&self.sessions).is_empty() && lock(&self.conns).is_empty();
+            let idle = lock(&self.sessions).values().all(|session| session.exited()) && lock(&self.conns).is_empty();
             if !idle {
                 idle_since = None;
                 continue;
