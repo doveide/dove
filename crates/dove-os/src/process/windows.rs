@@ -329,7 +329,8 @@ pub(super) fn handles(pid: u32) -> Option<u32> {
 }
 
 pub(super) fn listening_pid(port: u16) -> Option<u32> {
-    super::netstat_listener(&quiet_output("netstat", &["-ano", "-p", "TCP"]).ok()?, port)
+    // All protocols: `-p TCP` would leave out listeners on IPv6 only.
+    super::netstat_listener(&quiet_output("netstat", &["-ano"]).ok()?, port)
 }
 
 /// Windows has no signals.
