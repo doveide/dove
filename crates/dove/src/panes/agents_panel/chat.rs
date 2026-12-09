@@ -721,6 +721,14 @@ pub(super) fn split_quote(text: &str) -> (Option<String>, &str) {
     ((!quoted.is_empty()).then_some(quoted), rest.trim())
 }
 
+/// What Copy under your message puts on the clipboard: the words you wrote
+/// and their own code blocks, as the bubble shows them, without the reply's
+/// quote, the code sent along under them as chips or the selection.
+fn copied_text(text: &str) -> String {
+    let (said, _) = code_context::sent(split_quote(text).1);
+    without_selection(&said).to_string()
+}
+
 /// Up to `max` characters of `text`'s first line, with "…" when cut.
 pub(super) fn preview(text: &str, max: usize) -> String {
     let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
@@ -846,7 +854,7 @@ impl TaskView {
             column = column.child(self.render_unsent(item, &text, t, cx));
         } else if hovered && self.rewind.is_none() && self.editing.is_none() {
             let sent = self.shown().read(cx).times().get(item).copied();
-            column = column.child(self.user_actions(item, user, &text, sent, t, cx));
+            column = column.child(self.user_actions(item, user, &copied_text(&text), sent, t, cx));
         }
         if confirming {
             column = column.child(self.render_rewind_confirm(t, window, cx));
@@ -2322,5 +2330,22 @@ mod tests {
         assert!(rows.contains(&Row::Outcome { from: From::Shown, item: 2 }));
         assert!(!rows.iter().any(|row| matches!(row, Row::Log { range, .. } if range.contains(&2))), "{rows:?}");
         assert!(rows.iter().any(|row| matches!(row, Row::Log { range, .. } if range.contains(&4))), "{rows:?}");
+    }
+
+    /// Copy under your message copies the words you wrote and their own
+    /// code, not the reply's quote, the lines sent along as chips or the
+    /// selection.
+    #[test]
+    fn copying_your_message_leaves_out_what_was_sent_along() {
+        use crate::panes::agent::code_context::{Part, text};
+        let message = text(&[
+            Part::Text("> the agent's line\nwhy does this fail?\n".into()),
+            Part::lines("src/main.rs", 0, vec!["fn main() {}".to_owned()], "rust"),
+        ]);
+        assert!(message.contains("fn main() {}"), "{message}");
+        assert_eq!(super::copied_text(&message), "why does this fail?");
+        assert_eq!(super::copied_text("also this\n\n`src/main.rs:3`"), "also this");
+        let own = super::copied_text("rename it:\n\n```rust\nfn foo() {}\n```");
+        assert!(own.starts_with("rename it:") && own.contains("fn foo() {}"), "{own}");
     }
 }
