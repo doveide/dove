@@ -527,18 +527,25 @@ impl TasksList {
             .into_any_element()
     }
 
-    /// The roomy list's rows: requests, then tasks at work (those waiting
-    /// on you among them), ready to review, done today.
+    /// The roomy list's rows: what waits on you (requests, then tasks that
+    /// wait with nothing at work: cut off when dove closed, held for their
+    /// Start), then tasks at work (those asking among them), ready to
+    /// review, done today.
     fn roomy_rows(&self, all: &[TaskSummary], current: Option<&Entity<AgentSession>>, t: &Tokens, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut rows = Vec::new();
         let asking: Vec<(&TaskSummary, &tasks::Request)> = all.iter().filter_map(|task| Some((task, task.request.as_ref()?))).collect();
-        if !asking.is_empty() {
-            rows.push(roomy_section(format!("Needs you · {}", asking.len()), t.yellow));
+        let waiting: Vec<&TaskSummary> = all.iter().filter(|task| waits_idle(task)).collect();
+        if !asking.is_empty() || !waiting.is_empty() {
+            rows.push(roomy_section(format!("Needs you · {}", asking.len() + waiting.len()), t.yellow));
             for (task, request) in asking {
                 rows.push(self.render_ask(task, request, t, cx));
             }
+            for task in waiting {
+                rows.push(self.render_card(task, current == Some(&task.session), t, cx));
+            }
         }
-        let at_work: Vec<&TaskSummary> = all.iter().filter(|task| matches!(task.column, Column::NeedsYou | Column::Working)).collect();
+        let at_work: Vec<&TaskSummary> =
+            all.iter().filter(|task| matches!(task.column, Column::NeedsYou | Column::Working) && !waits_idle(task)).collect();
         if !at_work.is_empty() {
             rows.push(roomy_section(format!("Working · {}", at_work.len()), t.text_muted));
             for task in at_work {
@@ -587,6 +594,19 @@ fn roomy_section(label: String, color: Hsla) -> AnyElement {
         .pb(px(6.))
         .child(crate::kit::section_label(label, color))
         .into_any_element()
+}
+
+/// Whether `task` waits on you with nothing at work and no request: cut off
+/// when dove closed (Resume), held for its Start, failed. It is listed under
+/// Needs you, not Working, and the header doesn't count it as running.
+pub(super) fn waits_idle(task: &TaskSummary) -> bool {
+    waits_idle_as(task.column, task.request.is_some(), task.working_agents())
+}
+
+/// [`waits_idle`] for a task in `column` that `asks` (a request with a
+/// card) with `working` agents at work.
+fn waits_idle_as(column: Column, asks: bool, working: usize) -> bool {
+    column == Column::NeedsYou && !asks && working == 0
 }
 
 /// Whether `task` finished today (local time).
@@ -712,5 +732,18 @@ impl Render for TasksList {
                     .track_scroll(&self.scroll)
                     .child(v_flex().w_full().gap(px(2.)).when(roomy, |this| this.px(px(10.)).pb(px(6.))).when(!roomy, |this| this.px(px(8.)).pb(px(8.))).children(rows)),
             )
+    }
+}
+
+#[cfg(test)]
+mod waits_tests {
+    use super::{Column, waits_idle_as};
+
+    #[test]
+    fn a_task_cut_off_waits_under_needs_you_not_working() {
+        assert!(waits_idle_as(Column::NeedsYou, false, 0), "interrupted when dove closed: nothing at work");
+        assert!(!waits_idle_as(Column::NeedsYou, true, 1), "a request: its card asks, its task works");
+        assert!(!waits_idle_as(Column::NeedsYou, false, 2), "agents still at work while one waits");
+        assert!(!waits_idle_as(Column::Working, false, 0));
     }
 }

@@ -39,17 +39,18 @@ pub fn init(open: &[PathBuf], cx: &mut App) {
     let mut roots = super::open_roots(cx);
     roots.extend(open.iter().cloned());
     roots.extend(crate::settings::Settings::load().projects.recent.into_iter().map(|recent| recent.path));
-    let read = cx.background_spawn(async move { crate::pages::agents::cut_off_chats() });
+    let read = cx.background_spawn(async move {
+        let found = crate::pages::agents::cut_off_chats(&*dove_agents::native::sessions()?)?;
+        anyhow::Ok(by_project(&roots, found))
+    });
     cx.spawn(async move |cx| {
-        let found = match read.await {
-            Ok(found) => found,
+        let chats = match read.await {
+            Ok(chats) => chats,
             Err(error) => {
                 log::warn!("reading the interrupted tasks of the projects failed: {error:#}");
                 return;
             }
         };
-        let chats: Vec<(Arc<str>, PathBuf)> =
-            found.into_iter().filter_map(|(id, cwd)| Some((id, project_of(&roots, &cwd)?))).collect();
         if chats.is_empty() {
             return;
         }
@@ -59,6 +60,20 @@ pub fn init(open: &[PathBuf], cx: &mut App) {
         });
     })
     .detach();
+}
+
+/// `found` (cut-off chats, each with the folder it ran in) by the project
+/// each belongs to among `roots`, every one resolved as dove opens it: the
+/// settings keep a recent project as it was opened (through a link, say),
+/// and a project is shown and counted by its real folder. A chat's folder
+/// is taken as it kept it (a task worktree, under dove's own folder), else
+/// resolved too. A chat of no project dove lists is left out.
+fn by_project(roots: &[PathBuf], found: Vec<(Arc<str>, PathBuf)>) -> Vec<(Arc<str>, PathBuf)> {
+    let roots: Vec<PathBuf> = roots.iter().map(|root| super::project_root(root)).collect();
+    found
+        .into_iter()
+        .filter_map(|(id, cwd)| Some((id, project_of(&roots, &cwd).or_else(|| project_of(&roots, &super::project_root(&cwd)))?)))
+        .collect()
 }
 
 /// The project at `root` opened: its tasks are tasks again.
@@ -141,5 +156,56 @@ mod tests {
         assert_eq!(project_of(&roots, Path::new("/work/app/src")), Some(PathBuf::from("/work/app")));
         assert_eq!(project_of(&roots, Path::new("/work/notes")), Some(PathBuf::from("/work")));
         assert_eq!(project_of(&roots, Path::new("/elsewhere")), None, "a project dove doesn't list isn't counted");
+    }
+
+    /// After Quit › Pause the settings keep the recent projects as they were
+    /// opened (here through a link to the real folders), the session store
+    /// the real folder each chat ran in: the tasks dove's closing cut off in
+    /// projects not opened yet still count, as their projects' own.
+    #[cfg(unix)]
+    #[test]
+    fn a_recent_project_kept_through_a_link_counts_its_cut_off_tasks() {
+        use super::by_project;
+        use dove_agent::{
+            EntryBody, SessionStore,
+            session::context::{TURN_END, TURN_START},
+        };
+        use dove_llm::{Content, Message, UserMessage};
+        let dir = std::env::temp_dir().join(format!("dove-unopened-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let real = dir.join("Projects").join("test-doves");
+        for project in ["kv-store", "notes-web", "hex-dump"] {
+            std::fs::create_dir_all(real.join(project)).unwrap();
+        }
+        let link = dir.join("home").join("test-doves");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let folder = |project: &str| std::fs::canonicalize(real.join(project)).unwrap();
+
+        let store = SessionStore::open(&dir.join("agent")).unwrap();
+        let turn = |kind: &str| EntryBody::Custom { custom_type: kind.into(), data: serde_json::Value::Null };
+        let asked = |text: &str| EntryBody::Message {
+            message: Message::User(UserMessage { content: vec![Content::Text { text: text.into(), text_signature: None }], timestamp: 0 }),
+        };
+        let chat = |project: &str, entries: Vec<EntryBody>| {
+            let id = store.create(&folder(project)).unwrap().id;
+            for entry in entries {
+                store.append(&id, entry).unwrap();
+            }
+        };
+        chat("kv-store", vec![turn(TURN_START), asked("build the store"), turn(TURN_END)]);
+        chat("notes-web", vec![turn(TURN_START), asked("build the notes app")]);
+        chat("hex-dump", vec![turn(TURN_START), asked("build hexd")]);
+
+        let found = crate::pages::agents::cut_off_chats(&store).unwrap();
+        let roots: Vec<PathBuf> = ["kv-store", "notes-web", "hex-dump"].iter().map(|project| link.join(project)).collect();
+        let mut projects: Vec<PathBuf> = by_project(&roots, found).into_iter().map(|(_, project)| project).collect();
+        projects.sort();
+        assert_eq!(projects, [folder("hex-dump"), folder("notes-web")]);
+        // Relaunched on kv-store: both wait elsewhere.
+        let kv = folder("kv-store");
+        assert_eq!(split(projects.iter().map(PathBuf::as_path), std::slice::from_ref(&kv), Some(&kv)), (0, 2));
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

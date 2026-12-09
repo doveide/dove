@@ -659,8 +659,12 @@ impl AgentsPanel {
             let (running, project) = {
                 // Tasks with agents at work, those waiting on you among
                 // them (5001's "2 running" over WORKING · 2; 6110 leaves
-                // out the question answered with no agents).
-                let running = tasks::tasks_of(Some(self.deps.project.read(cx).root()), cx).iter().filter(|task| matches!(task.column, tasks::Column::Working | tasks::Column::NeedsYou) && !task.agents.is_empty()).count();
+                // out the question answered with no agents), not one that
+                // waits with nothing at work (cut off when dove closed).
+                let running = tasks::tasks_of(Some(self.deps.project.read(cx).root()), cx)
+                    .iter()
+                    .filter(|task| matches!(task.column, tasks::Column::Working | tasks::Column::NeedsYou) && !task.agents.is_empty() && !list::waits_idle(task))
+                    .count();
                 (running, self.deps.project.read(cx).name())
             };
             return header

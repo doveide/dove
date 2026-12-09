@@ -153,12 +153,12 @@ fn cut_off(store: &SessionStore, keep: impl Fn(&Path) -> bool) -> anyhow::Result
     Ok(found)
 }
 
-/// Every chat dove's closing cut off, any project's, with the folder it ran
-/// in (still there): what waits on you in projects not opened yet
-/// ([`crate::projects::unopened`]). Blocking (SQLite): call it off the UI
-/// thread.
-pub fn cut_off_chats() -> anyhow::Result<Vec<(Arc<str>, PathBuf)>> {
-    cut_off(&*dove_agents::native::sessions()?, Path::is_dir)
+/// Every chat in `store` dove's closing cut off, any project's, with the
+/// folder it ran in (still there): what waits on you in projects not opened
+/// yet ([`crate::projects::unopened`]). Blocking (SQLite): call it off the
+/// UI thread.
+pub fn cut_off_chats(store: &SessionStore) -> anyhow::Result<Vec<(Arc<str>, PathBuf)>> {
+    cut_off(store, Path::is_dir)
 }
 
 /// The project at `root` opens: the tasks dove's closing cut off in it go
