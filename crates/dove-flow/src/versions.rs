@@ -74,21 +74,26 @@ impl Me {
 /// The versions, newest first. `now` is the file now (`None`: deleted or
 /// unreadable), `commits` newest first, `saves` newest first. A save older
 /// than the newest commit is part of a commit and not listed; a version
-/// equal to the one after it isn't listed twice.
+/// equal to the one after it isn't listed twice. A save or commit of
+/// another flow (one deleted that had this file name, or one in another
+/// folder of the repository) isn't one of its versions.
 pub fn compose(now: Option<&Flow>, commits: &[Commit], saves: &[Save], me: &Me, model_name: &dyn Fn(&str) -> String) -> Vec<Version> {
+    let own = |flow: &Flow| uuid::Uuid::parse_str(flow.id.as_str()).is_ok();
+    let another = |flow: &Flow| now.is_some_and(|now| own(now) && own(flow) && flow.id != now.id);
+    let commits: Vec<&Commit> = commits.iter().filter(|commit| !commit.flow.as_ref().is_some_and(another)).collect();
     let newest_commit = commits.first().map(|commit| commit.at);
     let mut list: Vec<(Source, Option<i64>, String, Flow)> = Vec::new();
     if let Some(now) = now {
         list.push((Source::Now, None, "You".into(), now.clone()));
     }
-    for save in saves {
+    for save in saves.iter().filter(|save| !another(&save.flow)) {
         let at = i64::try_from(save.at_ms / 1000).unwrap_or(i64::MAX);
         if newest_commit.is_some_and(|commit| at <= commit) {
             continue;
         }
         list.push((Source::Save { note: save.note.clone() }, Some(at), "You".into(), save.flow.clone()));
     }
-    for commit in commits {
+    for commit in &commits {
         let Some(flow) = &commit.flow else { continue };
         let by = if me.is(&commit.author, &commit.email) { "You".to_owned() } else { commit.author.clone() };
         list.push((Source::Commit { hash: commit.hash.clone() }, Some(commit.at), by, flow.clone()));
@@ -192,5 +197,19 @@ mod tests {
         let versions = compose(Some(&base()), &commits, &[], &Me::default(), &diff::model_label);
         assert_eq!(versions.len(), 1);
         assert_eq!(versions[0].source, Source::Commit { hash: "a1".into() });
+    }
+
+    /// Saves and commits of another flow that had the file's name (deleted
+    /// since) aren't listed.
+    #[test]
+    fn another_flows_saves_and_commits_are_not_its_versions() {
+        let id = |n: u8| crate::model::FlowId::new(format!("00000000-0000-4000-8000-00000000000{n}"));
+        let old = Flow { id: id(1), ..with_model("anthropic/claude-haiku-5") };
+        let now = Flow { id: id(2), ..with_model("anthropic/claude-opus-5-5") };
+        let commits = [commit("a1", 1_000, "Me", old.clone())];
+        let saves = [Save { at_ms: 2_000_000, note: None, flow: old }, Save { at_ms: 3_000_000, note: None, flow: Flow { id: id(2), ..base() } }];
+        let versions = compose(Some(&now), &commits, &saves, &Me::default(), &diff::model_label);
+        assert_eq!(versions.len(), 2);
+        assert!(versions.iter().all(|version| version.flow.id == id(2)));
     }
 }

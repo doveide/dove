@@ -50,9 +50,14 @@ fn read(path: &Path, models: &Models) -> Result<Read, String> {
     // upstream there, and the other person is whoever wrote it.
     let state = dove_git::sync::merge_state(&root).ok().flatten();
     let (yours_stage, theirs_stage) = state.as_ref().map_or((":2", ":3"), dove_git::sync::MergeState::stages);
-    let (base, yours, theirs) = (side(":1")?, side(yours_stage)?, side(theirs_stage)?);
-    let (base, yours, theirs) = merge::parse_stages(&base, &yours, &theirs).ok_or("One side doesn't read as a flow.")?;
-    let merge = merge::merge(&base, &yours, &theirs, &|selector| models.name(selector));
+    // Both sides added the file: git has no base (`:1`) side.
+    let base = git::show(&root, ":1", &rel);
+    let (yours, theirs) = (side(yours_stage)?, side(theirs_stage)?);
+    let (base, yours, theirs) = merge::parse_stages(base.as_deref(), &yours, &theirs).ok_or("One side doesn't read as a flow.")?;
+    let merge = match &base {
+        Some(base) => merge::merge(base, &yours, &theirs, &|selector| models.name(selector)),
+        None => merge::merge_added(&yours, &theirs, &|selector| models.name(selector)),
+    };
     let author = match state {
         Some(state) => Some(state.author),
         None => git::their_author(&root),
