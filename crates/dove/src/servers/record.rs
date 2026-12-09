@@ -10,7 +10,10 @@
 //! Doves of one folder share the file: each writes its own servers and
 //! keeps the others' while their dove runs.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use dove_os::process::Identity;
 use serde::{Deserialize, Serialize};
@@ -90,9 +93,14 @@ pub fn save(path: &Path, me: &Member, ours: &[Server], identity: &dyn Fn(u32) ->
         std::fs::create_dir_all(dir)?;
     }
     let text = serde_json::to_string_pretty(&File { servers }).map_err(std::io::Error::other)?;
-    let partial = path.with_extension("json.partial");
+    // A partial file of this write alone: two writes (of this dove or of
+    // two doves of one folder) each rename their own over the record.
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let partial = path.with_extension(format!("json.{}-{}.partial", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
     std::fs::write(&partial, text)?;
-    std::fs::rename(&partial, path)
+    std::fs::rename(&partial, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&partial);
+    })
 }
 
 /// The servers in `recorded` left from a dove that is gone, with only
@@ -210,5 +218,27 @@ mod tests {
         save(&path, &me, &[], &identity).unwrap();
         assert!(load(&path).is_empty(), "a gone dove's entry goes once nothing of it runs");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Writes at the same time never take each other's partial file: each
+    /// one lands, and the record is one of them whole.
+    #[test]
+    fn writes_at_the_same_time_all_land() {
+        let path = scratch("same-time");
+        let me = Member::of(std::process::id(), &identity).unwrap();
+        let mine = server(me.clone(), vec![me.clone()]);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..50 {
+                        save(&path, &me, std::slice::from_ref(&mine), &identity).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(load(&path), [mine]);
+        let dir = path.parent().unwrap();
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1, "no partial file left");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

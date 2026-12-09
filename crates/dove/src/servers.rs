@@ -232,15 +232,16 @@ impl Ledger {
         self.changed(cx);
     }
 
-    /// The servers listed changed: write them down, and tell the bars.
+    /// The servers listed changed: tell the bars, and through them the
+    /// ledger itself, which writes them down ([`ServersChanged`]).
     fn changed(&mut self, cx: &mut Context<Self>) {
-        self.write(cx);
         cx.notify();
         self.background.update(cx, |_, cx| cx.emit(ServersChanged));
     }
 
     /// Write down this dove's agents' servers as they run now (each
-    /// process of each, as it is), and those left from before.
+    /// process of each, as it is), and those left from before, after the
+    /// write before it: the last one asked for is the one that stays.
     fn write(&mut self, cx: &mut Context<Self>) {
         let (Some(me), Some(left)) = (self.me.clone(), self.left.clone()) else { return };
         let running: Vec<(Server, dove_agent::tools::service::ServiceFeed)> = self
@@ -263,7 +264,9 @@ impl Ledger {
                 Origin::Own { .. } => None,
             })
             .collect();
+        let previous = std::mem::replace(&mut self.writing, Task::ready(()));
         self.writing = cx.background_executor().spawn(async move {
+            previous.await;
             let ours: Vec<Server> = running
                 .into_iter()
                 .map(|(server, feed)| Server {
