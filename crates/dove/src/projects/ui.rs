@@ -21,22 +21,6 @@ pub fn mark(path: &'static str, size: f32, color: Hsla) -> Svg {
     svg().path(path).flex_none().size(px(size)).text_color(color)
 }
 
-/// Dove's mark on its tile: the tile takes the theme's text colour, so the
-/// bird is the other theme's mark (ink on light in the dark theme, cream on
-/// dark in the light one), as the tray card's tile draws it.
-pub fn dove_logo(size: f32, radius: f32, mark_w: f32, mark_h: f32, t: &Tokens) -> Div {
-    let path = if t.dark { "brand/dove-mark-ink.png" } else { "brand/dove-mark-cream.png" };
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(size))
-        .rounded(px(radius))
-        .bg(t.text)
-        .child(img(path).w(px(mark_w)).h(px(mark_h)))
-}
-
 /// A square tile with an icon or mark in it ("Open a folder" 34px blue).
 pub fn tile(size: f32, radius: f32, bg: Hsla, child: impl IntoElement) -> Div {
     div().flex().flex_none().items_center().justify_center().size(px(size)).rounded(px(radius)).bg(bg).child(child)

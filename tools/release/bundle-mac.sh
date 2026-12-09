@@ -66,18 +66,8 @@ cp "$binary" "$app/Contents/MacOS/dove"
 sed "s/@VERSION@/$version/g" tools/release/macos/Info.plist >"$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 
-iconset="$out/dove.iconset"
-mkdir -p "$iconset"
-# The website's graphite icon (doveide/dove-frontend public/brand/icon-1024.png),
-# shrunk to macOS's 824 px icon body and padded to 1024 with transparency.
-icon_source="assets/brand/app-icon-macos-1024.png"
-for size in 16 32 128 256 512; do
-    double=$((size * 2))
-    sips -z "$size" "$size" "$icon_source" --out "$iconset/icon_${size}x${size}.png" >/dev/null
-    sips -z "$double" "$double" "$icon_source" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
-done
-iconutil -c icns "$iconset" -o "$app/Contents/Resources/dove.icns"
-rm -rf "$iconset"
+# The app icon, drawn by tools/brand.
+cp assets/brand/dove.icns "$app/Contents/Resources/dove.icns"
 
 entitlements="tools/release/macos/dove.entitlements"
 if [[ -n "$identity" ]]; then

@@ -52,15 +52,9 @@ install -Dm644 LICENSE "$bundle/share/licenses/dove/LICENSE"
 desktop-file-validate "$bundle/share/applications/dove.desktop"
 appstreamcli validate --no-net "$bundle/share/metainfo/io.github.doveide.dove.metainfo.xml"
 
-# Match the reference: the cream Dove mark on a flat graphite background.
-icon="assets/brand/dove-mark-cream.png"
-for size in 16 32 48 64 128 256; do
-    dir="$bundle/share/icons/hicolor/${size}x${size}/apps"
-    mkdir -p "$dir"
-    mark_size=$((size * 4 / 5))
-    convert "$icon" -channel RGB -fill '#f5efe5' -colorize 100 +channel \
-        -filter Triangle -resize "${mark_size}x${mark_size}" -background '#15181d' -gravity center \
-        -extent "${size}x${size}" -alpha remove -alpha off "$dir/dove.png"
+# The app icon in each size, drawn by tools/brand.
+for size in 16 24 32 48 64 128 256; do
+    install -Dm644 "assets/brand/app-icon-dark-$size.png" "$bundle/share/icons/hicolor/${size}x${size}/apps/dove.png"
 done
 
 tar -czf "$staging/$name.tar.gz" -C "$staging" "$name"

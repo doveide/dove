@@ -119,7 +119,7 @@ impl Render for WelcomePanel {
         }
         let root = home_relative(project.root());
         base.gap(px(20.))
-            .child(img(t.brand_logo).h(px(150.)).w(px(122.)))
+            .child(crate::kit::dove_mark(112., crate::kit::Ground::of(&t)))
             .child(
                 div()
                     .text_size(t.row_size)

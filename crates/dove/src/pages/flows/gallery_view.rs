@@ -492,7 +492,7 @@ impl FlowsPage {
                                             .size(px(14.))
                                             .rounded(px(3.))
                                             .bg(t.mark_bg)
-                                            .child(img("brand/dove-mark-ink.png").w(px(10.)).h(px(9.4))),
+                                            .child(crate::kit::dove_mark(9.35, crate::kit::Ground::Light)),
                                     )
                                     .child(div().text_size(px(12.)).text_color(t.text_muted).child("Comes with Dove")),
                             ),

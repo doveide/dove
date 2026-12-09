@@ -1,0 +1,14 @@
+# Draws dove's icons from the mark's SVGs in assets/brand: see src/main.rs.
+# Not a workspace member: run it with
+#   cargo run --release --manifest-path tools/brand/Cargo.toml
+[package]
+name = "dove-brand"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+# The SVG renderer GPUI draws with, so the icons match the app's marks.
+resvg = { version = "=0.45.1", default-features = false }

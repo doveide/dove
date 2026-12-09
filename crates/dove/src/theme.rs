@@ -432,9 +432,6 @@ pub struct Tokens {
     /// past it the column centres, so lines stay readable on a wide window.
     pub reading_width: Pixels,
 
-    // Brand images (asset paths) for this theme's background.
-    pub brand_mark: &'static str,
-    pub brand_logo: &'static str,
     /// Flock's logo (three doves in a V): cream doves on a clay tile, the
     /// same in every theme, like the brand mark.
     pub flock_tile: Hsla,
@@ -851,8 +848,6 @@ impl Tokens {
             right_dock_min_width: px(280.),
             bottom_dock_min_height: px(160.),
             reading_width: px(720.),
-            brand_mark: "brand/dove-mark-cream.png",
-            brand_logo: "brand/dove-logo-cream.png",
             flock_tile: hex(0xf2f2f2),
             flock_mark: chrome_bg,
             ui_font: UI_FONT.into(),
@@ -1061,8 +1056,6 @@ impl Tokens {
                 text,
             ],
             terminal_selection: hexa(0x409cff40),
-            brand_mark: "brand/dove-mark-ink.png",
-            brand_logo: "brand/dove-logo-ink.png",
             flock_tile: text,
             flock_mark: chrome_bg,
             chrome_bg,

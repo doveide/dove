@@ -126,11 +126,9 @@ impl TopBar {
     }
 }
 
-/// The mark is ink on a light tile (`t.mark_bg`) in both themes, as the
-/// light frames draw it too (169979).
-const TILE_MARK: &str = "brand/dove-mark-ink.png";
-
-/// The dove mark: a 20px tile, the button for dove's menu.
+/// The dove mark: a 20px tile, the button for dove's menu. The one-colour
+/// mark on a light tile (`t.mark_bg`) in both themes, as the light frames
+/// draw it too (169979).
 fn mark(t: &Tokens, window: &mut Window, cx: &mut App) -> impl IntoElement {
     // The menu takes focus on the press that opens it, so what had focus is
     // noted first for its items to act there, and forgotten when it closes.
@@ -162,7 +160,7 @@ fn mark(t: &Tokens, window: &mut Window, cx: &mut App) -> impl IntoElement {
                         .size(px(20.))
                         .rounded(px(6.))
                         .bg(t.mark_bg)
-                        .child(img(TILE_MARK).w(px(14.)).h(px(13.2))),
+                        .child(kit::dove_mark(13.36, kit::Ground::Light)),
                 )
                 .dropdown_menu(move |menu, window, cx| {
                     let focused = before.read(cx).clone();
