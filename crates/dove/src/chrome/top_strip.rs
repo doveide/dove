@@ -83,18 +83,10 @@ impl TopStrip {
     }
 }
 
-/// The mark is drawn ink-on-cream in Dusk and cream-on-ink in Ivory: the tile
-/// takes the text colour, so the bird uses the other theme's mark.
-fn tile_mark(t: &Tokens) -> &'static str {
-    if t.dark {
-        "brand/dove-mark-ink.png"
-    } else {
-        "brand/dove-mark-cream.png"
-    }
-}
-
-/// The dove mark, the button for dove's menu ([`app_menu::mark_menu`]). The
-/// tile stays where it was: the button grows into the gaps around it.
+/// The dove mark, the button for dove's menu ([`app_menu::mark_menu`]): the
+/// one-colour mark on a light tile (`t.mark_bg`) in both themes, as the top
+/// bar's. The tile stays where it was: the button grows into the gaps around
+/// it.
 fn mark(t: &Tokens, window: &mut Window, cx: &mut App) -> impl IntoElement {
     // The menu takes focus on the press that opens it, so what had focus is
     // noted first (capture runs before the trigger's own handler) for its
@@ -127,8 +119,8 @@ fn mark(t: &Tokens, window: &mut Window, cx: &mut App) -> impl IntoElement {
                         .justify_center()
                         .size(MARK_TILE)
                         .rounded(MARK_RADIUS)
-                        .bg(t.text)
-                        .child(img(tile_mark(t)).w(px(14.)).h(px(13.2))),
+                        .bg(t.mark_bg)
+                        .child(crate::kit::dove_mark(13.36, crate::kit::Ground::Light)),
                 )
                 .dropdown_menu(move |menu, window, cx| {
                     let focused = before.read(cx).clone();

@@ -345,7 +345,7 @@ impl FirstRun {
                     .flex_col()
                     .items_center()
                     .w(px(660.))
-                    .child(ui::dove_logo(72., 18., 40., 37., &t).shadow(vec![t.drop_shadow(10., 30., 0x80)]))
+                    .child(crate::kit::dove_tile(72., 18., 37.45, &t).shadow(vec![t.drop_shadow(10., 30., 0x80)]))
                     .child(div().h(px(22.)))
                     .child(div().text_size(px(28.)).line_height(px(34.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Welcome to Dove"))
                     .child(div().h(px(8.)))

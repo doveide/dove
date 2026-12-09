@@ -1164,7 +1164,7 @@ impl DockView {
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .child(img(t.brand_mark).w(px(22. * k)).h(px(20.8 * k)))
+            .child(crate::kit::dove_mark(22. * k, crate::kit::Ground::of(t)))
             .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
                 cx.stop_propagation();
                 if this.dragged {

@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/dove-logo-cream.png">
-    <img src="assets/brand/dove-logo-ink.png" alt="dove" width="150">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/dove-mark-on-dark.svg">
+    <img src="assets/brand/dove-mark-on-light.svg" alt="dove" width="150">
   </picture>
 </p>
 

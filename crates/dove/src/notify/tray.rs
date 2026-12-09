@@ -36,6 +36,11 @@ pub enum TrayCommand {
     Quit,
 }
 
+/// The tray's (menu bar's) icon on macOS and Linux: the app icon as it is at
+/// that size, with the one-colour mark. Windows shows the exe's own icon,
+/// whose 16 px image is the same.
+const ICON: &[u8] = include_bytes!("../../../../assets/brand/tray-icon.png");
+
 /// The menu's items, in order, where the OS draws the menu (macOS, Linux);
 /// Windows' card has the same.
 const ITEMS: [(&str, TrayCommand); 4] = [
@@ -144,7 +149,7 @@ fn show(cx: &mut App) {
         Some(icon) => icon.update(&tooltip, &menu),
         None => {
             let commands = tray.commands.clone();
-            OsTray::new(super::toast::ICON, &tooltip, &menu, move |event| {
+            OsTray::new(ICON, &tooltip, &menu, move |event| {
                 let command = match event {
                     Event::Open => Some(TrayCommand::Open),
                     Event::Menu { x, y, scale } => Some(TrayCommand::Menu { x, y, scale }),
@@ -311,17 +316,7 @@ impl Render for TrayMenu {
             .px(px(14.))
             .border_b_1()
             .border_color(rule)
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .size(px(16.))
-                    .rounded(px(4.))
-                    .bg(t.text)
-                    .child(img(if t.dark { "brand/dove-mark-ink.png" } else { "brand/dove-mark-cream.png" }).w(px(14.)).h(px(13.))),
-            )
+            .child(crate::kit::dove_tile(16., 4., 13.16, &t))
             .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Dove"))
             .child(div().flex_1())
             .child(div().text_size(px(11.)).text_color(t.text_muted).child("window closed"));

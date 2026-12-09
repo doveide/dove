@@ -7,7 +7,8 @@ use anyhow::Result;
 use gpui_kit::assets::AllAssets;
 use gpui_kit::*;
 
-/// dove's own assets: brand images (`brand/…`, drawn with `img()`; Flock's
+/// dove's own assets: brand images (`brand/…`: dove's mark, three one-colour
+/// layers `kit::dove_mark` tints and stacks, made by `tools/brand`; Flock's
 /// three-dove mark is an SVG drawn with `svg()` on its clay tile, with an
 /// optical-size cut for 18px and less), the Simple Icons file-type glyphs
 /// (`icons/filetypes/…`, drawn as `Icon`s) and the provider marks of the
@@ -16,20 +17,16 @@ use gpui_kit::*;
 /// their brand tiles or in the text colour; Gemini's star from Simple Icons).
 const BRAND: &[(&str, &[u8])] = &[
     (
-        "brand/dove-mark-cream.png",
-        include_bytes!("../../../assets/brand/dove-mark-cream.png"),
+        "brand/dove-mark-one-colour.svg",
+        include_bytes!("../../../assets/brand/dove-mark-one-colour.svg"),
     ),
     (
-        "brand/dove-logo-cream.png",
-        include_bytes!("../../../assets/brand/dove-logo-cream.png"),
+        "brand/dove-mark-folds.svg",
+        include_bytes!("../../../assets/brand/dove-mark-folds.svg"),
     ),
     (
-        "brand/dove-mark-ink.png",
-        include_bytes!("../../../assets/brand/dove-mark-ink.png"),
-    ),
-    (
-        "brand/dove-logo-ink.png",
-        include_bytes!("../../../assets/brand/dove-logo-ink.png"),
+        "brand/dove-mark-shade.svg",
+        include_bytes!("../../../assets/brand/dove-mark-shade.svg"),
     ),
     (
         "brand/flock-mark.svg",

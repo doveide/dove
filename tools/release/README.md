@@ -7,7 +7,7 @@ tools/release/bundle-mac.sh        # target/macos: dove.app, .dmg, .zip, .dSYM.z
 ```
 
 `bundle-mac.sh` builds the release binary, wraps it in `dove.app` (`macos/Info.plist`,
-`macos/dove.entitlements`, an icon made from `assets/brand/app-icon-macos-1024.png`), signs it and
+`macos/dove.entitlements`, the icon `assets/brand/dove.icns`), signs it and
 packs the downloads. Without `MACOS_SIGNING_IDENTITY` the signature is ad-hoc; with it the app is
 signed with the hardened runtime, notarized and stapled (see the script's header for the variables).
 To pack an existing build without rebuilding, pass `--binary path/to/dove`; its `dove.dSYM` must be
