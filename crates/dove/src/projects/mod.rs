@@ -709,6 +709,8 @@ impl ProjectShell {
         resume_paused(&root, cx);
         // What dove's closing cut off in it waits in Needs you again.
         crate::pages::agents::reopen_cut_off(root.clone(), cx);
+        // The tasks a quit left waiting for a free slot wait again.
+        crate::ai::queue::restore(&root, cx);
         let front = cx.try_global::<PaneDeps>().cloned();
         let workspace = cx.new(|cx| Workspace::new(root, window, cx));
         // The new workspace names itself in `PaneDeps` while its panes are
@@ -1175,7 +1177,9 @@ impl ProjectShell {
             return true;
         }
         let projects = working(&at_work, cx);
-        let dialog = cx.new(|cx| CloseAgentsDialog::new(projects, closing, keep_possible, cx));
+        // A quit keeps the tasks waiting for a free slot: they wait again.
+        let waiting = if closing == Closing::Quit { waiting_by_project(&open_roots(cx), cx) } else { Vec::new() };
+        let dialog = cx.new(|cx| CloseAgentsDialog::new(projects, closing, keep_possible, cx).with_waiting(waiting));
         let events = cx.subscribe_in(&dialog, window, move |this, _, event: &CloseAgentsEvent, window, cx| match event {
             CloseAgentsEvent::Cancel => {
                 this.close_modal(window, cx);
@@ -1902,6 +1906,17 @@ fn working(at_work: &[AtWork], cx: &App) -> Vec<Working> {
             working
         })
         .collect()
+}
+
+/// The tasks waiting for a free slot in each of `roots`, by project name,
+/// each counted once; projects with none are left out.
+fn waiting_by_project(roots: &[PathBuf], cx: &App) -> Vec<(String, usize)> {
+    let held = crate::ai::queue::held_sessions(cx);
+    let of = |root: &Path| {
+        let ours = tasks::in_project(root);
+        held.iter().filter(|session| ours(session.read(cx).cwd())).cloned().collect()
+    };
+    by_project(roots, of, Entity::entity_id).into_iter().map(|(root, sessions)| (start::name_of(&root), sessions.len())).collect()
 }
 
 /// Do with the agents `at_work` what the close was told.
