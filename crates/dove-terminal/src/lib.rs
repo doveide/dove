@@ -55,28 +55,40 @@ pub const KEY_CONTEXT: &str = "Terminal";
 /// Copy and Paste are the UI kit's actions, so the Edit menu reaches a
 /// focused terminal too. Every platform gets Ctrl+Shift+C / Ctrl+Shift+V and
 /// Shift+Insert; macOS adds Cmd+C / Cmd+V, bound last so its menu shows them.
-/// Elsewhere Ctrl+V pastes and Ctrl+C copies when something is selected
+/// On Windows Ctrl+V pastes and Ctrl+C copies when something is selected
 /// (as Windows Terminal and VS Code do; [`TerminalView`]'s key handler does
-/// that), else it is the shell's interrupt: the kit's app-wide Ctrl+C copy
-/// is switched off here.
+/// that), else it is the shell's interrupt; on Linux both stay the shell's
+/// (quoted insert, interrupt). The kit's app-wide Ctrl+C copy is switched
+/// off here.
 pub fn init(cx: &mut App) {
+    cx.bind_keys(bindings());
+}
+
+/// The terminal's copy and paste keys ([`init`]).
+fn bindings() -> Vec<KeyBinding> {
     let context = Some(KEY_CONTEXT);
-    cx.bind_keys([
+    let mut bindings = vec![
         KeyBinding::new("ctrl-shift-c", input::Copy, context),
         KeyBinding::new("ctrl-shift-v", input::Paste, context),
         KeyBinding::new("shift-insert", input::Paste, context),
-    ]);
+    ];
     if cfg!(target_os = "macos") {
-        cx.bind_keys([
+        bindings.extend([
             KeyBinding::new("cmd-c", input::Copy, context),
             KeyBinding::new("cmd-v", input::Paste, context),
         ]);
-    } else {
-        cx.bind_keys([
+    } else if cfg!(windows) {
+        bindings.extend([
             KeyBinding::new("ctrl-c", NoAction, context),
             KeyBinding::new("ctrl-v", input::Paste, context),
         ]);
+    } else {
+        bindings.extend([
+            KeyBinding::new("ctrl-c", NoAction, context),
+            KeyBinding::new("ctrl-v", NoAction, context),
+        ]);
     }
+    bindings
 }
 
 /// How long a new size must hold before the grid and the shell take it.
@@ -956,9 +968,10 @@ impl TerminalView {
             }
         }
 
-        // Plain Ctrl+C copies what is selected (and clears it); with nothing
-        // selected it goes on to the shell as ^C. macOS copies with Cmd+C.
-        if cfg!(not(target_os = "macos")) && is_plain_ctrl(keystroke, "c") && self.copy_and_clear(cx) {
+        // On Windows plain Ctrl+C copies what is selected (and clears it);
+        // with nothing selected it goes on to the shell as ^C. macOS copies
+        // with Cmd+C, Linux with Ctrl+Shift+C.
+        if cfg!(windows) && is_plain_ctrl(keystroke, "c") && self.copy_and_clear(cx) {
             window.prevent_default();
             cx.stop_propagation();
             return;
@@ -1549,5 +1562,18 @@ mod tests {
         assert!(!is_failure_line("running 12 tests"));
         // A word inside a line is not an error line.
         assert!(!is_failure_line("warning: unused variable `error`"));
+    }
+
+    #[test]
+    fn plain_ctrl_v_pastes_only_on_windows() {
+        use gpui::{Action as _, KeyContext, Keymap, Keystroke};
+        let keymap = Keymap::new(super::bindings());
+        let stack = [KeyContext::parse(super::KEY_CONTEXT).unwrap()];
+        let action = |keys| keymap.bindings_for_input(&[Keystroke::parse(keys).unwrap()], &stack).0.first().map(|binding| binding.action().name());
+        let paste = super::input::Paste.name();
+        assert_eq!(action("ctrl-v"), cfg!(windows).then_some(paste), "Linux's Ctrl+V is the shell's quoted insert");
+        assert_eq!(action("ctrl-c"), None, "Ctrl+C is the shell's interrupt");
+        assert_eq!(action("ctrl-shift-v"), Some(paste));
+        assert_eq!(action("shift-insert"), Some(paste));
     }
 }

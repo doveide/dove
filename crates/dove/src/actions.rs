@@ -493,6 +493,15 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         // its shown pane (a file asks to save first). With nothing left to
         // close, the window closes on macOS (`ProjectShell`).
         KeyBinding::new(secondary!("w"), ClosePanel, None),
+        // The shell's own control keys stay the shell's in a terminal:
+        // Ctrl+L clears, Ctrl+G cancels, Ctrl+N is the next command, Ctrl+J
+        // a newline, Ctrl+Q resumes output and Ctrl+/ undoes (readline).
+        KeyBinding::new("ctrl-l", NoAction, Some(TERMINAL_CONTEXT)),
+        KeyBinding::new("ctrl-g", NoAction, Some(TERMINAL_CONTEXT)),
+        KeyBinding::new("ctrl-n", NoAction, Some(TERMINAL_CONTEXT)),
+        KeyBinding::new("ctrl-j", NoAction, Some(TERMINAL_CONTEXT)),
+        KeyBinding::new("ctrl-q", NoAction, Some(TERMINAL_CONTEXT)),
+        KeyBinding::new("ctrl-/", NoAction, Some(TERMINAL_CONTEXT)),
     ];
     if cfg!(target_os = "macos") {
         bindings.push(KeyBinding::new("cmd-shift-w", CloseWindow, None));
@@ -1112,6 +1121,26 @@ mod tests {
         assert_eq!(action_for(secondary!("0"), &file), Some(ResetTextSize.name()));
         assert_eq!(action_for(secondary!("="), &image), Some(ZoomImageIn.name()));
         assert_eq!(action_for(secondary!("0"), &image), Some(FitImage.name()));
+    }
+
+    #[test]
+    fn the_shells_control_keys_reach_a_terminal() {
+        let terminal = ["Root", "DoveWorkspace", TERMINAL_CONTEXT];
+        let file = ["Root", "DoveWorkspace", FILE_CONTEXT];
+        for keys in ["ctrl-l", "ctrl-g", "ctrl-n", "ctrl-j", "ctrl-q", "ctrl-/"] {
+            assert_eq!(action_for(keys, &terminal), None, "{keys} is the shell's");
+        }
+        // Elsewhere they keep their actions.
+        assert_eq!(action_for("ctrl-g", &file), Some(GoToLine.name()));
+        assert_eq!(action_for(secondary!("l"), &file), Some(ToggleAgentsPanel.name()));
+        // Add to chat in a terminal is off Ctrl L.
+        let mut bindings = default_bindings();
+        bindings.extend(crate::panes::terminal::key_bindings());
+        let keymap = Keymap::new(bindings);
+        let stack: Vec<KeyContext> = terminal.iter().map(|context| KeyContext::parse(context).unwrap()).collect();
+        let action = |keys| keymap.bindings_for_input(&[Keystroke::parse(keys).unwrap()], &stack).0.first().map(|binding| binding.action().name());
+        assert_eq!(action("ctrl-l"), None);
+        assert_eq!(action(secondary!("shift-l")), Some(crate::panes::terminal::AddToChat.name()));
     }
 }
 
