@@ -213,9 +213,16 @@ impl ChangesPage {
         self.run_git(
             "Switching",
             move |root| {
-                match carry {
-                    Carry::Along => {}
-                    Carry::Aside => branchwork::stash_push(&root, &branchwork::stash_name(&files))?,
+                // Refused before anything is put aside or committed for it.
+                if let Some(problem) = branchwork::switch_problem(&root, &branch, remote) {
+                    anyhow::bail!(problem);
+                }
+                let carried = match carry {
+                    Carry::Along => branchwork::Carried::Along,
+                    Carry::Aside => {
+                        branchwork::stash_push(&root, &branchwork::stash_name(&files), &files)?;
+                        branchwork::Carried::Stashed
+                    }
                     Carry::Commit => {
                         dove_git::stage(&root, &files)?;
                         let message = if message.is_empty() {
@@ -224,10 +231,12 @@ impl ChangesPage {
                         } else {
                             message
                         };
+                        let (before, _) = dove_git::sync::head_now(&root);
                         dove_git::commit(&root, &message, false)?;
+                        branchwork::Carried::Committed(dove_git::sync::Made::now(&root, before, false)?)
                     }
-                }
-                dove_git::sync::switch(&root, &branch, remote)?;
+                };
+                branchwork::switch_carried(&root, &branch, remote, &carried)?;
                 // What to pull is asked against GitHub as it is now.
                 if then_pull {
                     dove_git::stack::fetch(&root)?;

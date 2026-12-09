@@ -70,9 +70,30 @@ pub fn stashes(root: &Path) -> Result<Vec<Stash>> {
     Ok(stashes)
 }
 
-/// Put every uncommitted change aside (untracked files too) as `name`.
-pub fn stash_push(root: &Path, name: &str) -> Result<()> {
-    cli::git(root, &["stash", "push", "--include-untracked", "-m", name]).map(drop)
+/// Put `paths` (relative, with `/`) aside as `name`, untracked ones too; a
+/// staged rename named by its new path takes its old path along. Every
+/// other change stays where it is (an agent's edits in the same checkout).
+pub fn stash_push(root: &Path, name: &str, paths: &[String]) -> Result<()> {
+    if paths.is_empty() {
+        anyhow::bail!("there is nothing to put aside");
+    }
+    let repo = crate::open(root)?;
+    let head = repo.head().and_then(|head| head.peel_to_tree()).ok();
+    let with_old = |paths: &[String]| -> Result<Vec<String>> {
+        let mut all = paths.to_vec();
+        if let Some(head) = &head {
+            all.extend(crate::renamed_from(&repo, head, paths)?);
+        }
+        Ok(all)
+    };
+    let named = with_old(paths)?;
+    let changed: Vec<String> = crate::file_statuses(&repo)?.into_iter().map(|file| file.path).collect();
+    // Everything but the changes not named: a path naming a staged deletion
+    // matches no file, and git refuses the whole stash for it.
+    let others: Vec<String> = with_old(&changed)?.into_iter().filter(|path| !named.contains(path)).map(|path| format!(":(exclude,literal){path}")).collect();
+    let mut args = vec!["stash", "push", "--include-untracked", "-m", name, "--", ":/"];
+    args.extend(others.iter().map(String::as_str));
+    cli::git(root, &args).map(drop)
 }
 
 /// Bring stash `index` back into the working tree, dropping it once it
@@ -197,6 +218,57 @@ pub fn diverged(root: &Path) -> Result<Option<Diverged>> {
     Ok(Some(Diverged { theirs, ours, clean }))
 }
 
+/// Why switching to `branch` (a remote branch "origin/x" when `remote`)
+/// can't work, in words, before anything is put aside or committed for it;
+/// `None` when it can. Git checks a branch out in one worktree only.
+pub fn switch_problem(root: &Path, branch: &str, remote: bool) -> Option<String> {
+    let local = if remote { branch.split_once('/').map_or(branch, |(_, name)| name) } else { branch };
+    let listed = cli::git(root, &["worktree", "list", "--porcelain"]).ok()?;
+    let here = cli::git(root, &["rev-parse", "--show-toplevel"]).ok()?;
+    let here = Path::new(here.trim());
+    let here = here.canonicalize().unwrap_or_else(|_| here.to_path_buf());
+    let wanted = format!("branch refs/heads/{local}");
+    let mut folder = None;
+    for line in listed.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            folder = Some(Path::new(path));
+        } else if line == wanted
+            && let Some(folder) = folder
+            && folder.canonicalize().unwrap_or_else(|_| folder.to_path_buf()) != here
+        {
+            return Some(format!("{local} is checked out in another folder ({}): open that folder to work on it.", folder.display()));
+        }
+    }
+    None
+}
+
+/// What was done with the uncommitted changes before switching branches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Carried {
+    /// They come along as they are.
+    Along,
+    /// Put aside with [`stash_push`]: the newest stash.
+    Stashed,
+    /// Committed as this.
+    Committed(crate::sync::Made),
+}
+
+/// Switch as [`crate::sync::switch`] does once the changes were `carried`.
+/// When git refuses, the changes come back as they were: the stash is
+/// brought back, the commit taken back (its changes staged).
+pub fn switch_carried(root: &Path, branch: &str, remote: bool, carried: &Carried) -> Result<()> {
+    let Err(error) = crate::sync::switch(root, branch, remote) else { return Ok(()) };
+    let restored = match carried {
+        Carried::Along => Ok(()),
+        Carried::Stashed => stash_apply(root, 0),
+        Carried::Committed(made) => crate::sync::undo_commit(root, made).map(drop),
+    };
+    match restored {
+        Ok(()) => Err(error),
+        Err(restoring) => Err(anyhow::anyhow!("{error:#}\nYour changes couldn't be put back: {restoring:#}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,11 +321,11 @@ mod tests {
         commit(&root, "a.txt", "1\n");
         fs::write(root.join("a.txt"), "2\n").unwrap();
         fs::write(root.join("new.txt"), "n\n").unwrap();
-        stash_push(&root, "a.txt and new.txt").unwrap();
+        stash_push(&root, "a.txt and new.txt", &["a.txt".into(), "new.txt".into()]).unwrap();
         assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "1\n");
         assert!(!root.join("new.txt").exists());
         fs::write(root.join("a.txt"), "3\n").unwrap();
-        stash_push(&root, "a.txt").unwrap();
+        stash_push(&root, "a.txt", &["a.txt".into()]).unwrap();
         let list = stashes(&root).unwrap();
         assert_eq!(list.iter().map(|s| (s.index, s.name.as_str(), s.files)).collect::<Vec<_>>(), [(0, "a.txt", 1), (1, "a.txt and new.txt", 2)]);
         assert_eq!(list[0].branch.as_deref(), Some("main"));
@@ -301,5 +373,74 @@ mod tests {
         assert_eq!(diverged(&clone).unwrap(), Some(Diverged { theirs: 1, ours: 2, clean: false }));
         let _ = fs::remove_dir_all(&origin);
         let _ = fs::remove_dir_all(&clone);
+    }
+
+    #[test]
+    fn putting_aside_takes_only_the_files_named() {
+        let root = scratch("stash-named");
+        commit(&root, "mine.txt", "1\n");
+        commit(&root, "agent.txt", "1\n");
+        commit(&root, "old.txt", "moved\n");
+        commit(&root, "gone.txt", "deleted\n");
+        fs::write(root.join("mine.txt"), "2\n").unwrap();
+        fs::write(root.join("agent.txt"), "2\n").unwrap();
+        fs::write(root.join("mine new.txt"), "n\n").unwrap();
+        fs::write(root.join("agent new.txt"), "n\n").unwrap();
+        cli::git(&root, &["mv", "old.txt", "new.txt"]).unwrap();
+        cli::git(&root, &["rm", "-q", "gone.txt"]).unwrap();
+        let named = ["mine.txt".into(), "mine new.txt".into(), "new.txt".into(), "gone.txt".into()];
+        stash_push(&root, "mine.txt, mine new.txt and 2 more", &named).unwrap();
+        assert_eq!(fs::read_to_string(root.join("mine.txt")).unwrap(), "1\n");
+        assert!(!root.join("mine new.txt").exists());
+        assert!(root.join("old.txt").exists() && !root.join("new.txt").exists(), "a rename goes aside whole");
+        assert!(root.join("gone.txt").exists(), "a staged deletion goes aside");
+        assert_eq!(fs::read_to_string(root.join("agent.txt")).unwrap(), "2\n", "an agent's edit stays");
+        assert!(root.join("agent new.txt").exists(), "an agent's new file stays");
+        stash_apply(&root, 0).unwrap();
+        assert_eq!(fs::read_to_string(root.join("mine.txt")).unwrap(), "2\n");
+        assert!(root.join("mine new.txt").exists() && root.join("new.txt").exists() && !root.join("old.txt").exists() && !root.join("gone.txt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_remote_branch_with_a_local_one_switches_to_it() {
+        let origin = scratch("remote-local-origin");
+        commit(&origin, "a.txt", "a\n");
+        let clone = std::env::temp_dir().join(format!("dove-branchwork-remote-local-clone-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&clone);
+        cli::git(&origin, &["clone", "-q", &origin.to_string_lossy(), &clone.to_string_lossy()]).unwrap();
+        cli::git(&clone, &["switch", "-q", "-c", "feat"]).unwrap();
+        crate::sync::switch(&clone, "origin/main", true).unwrap();
+        assert_eq!(crate::sync::head_now(&clone).1.as_deref(), Some("main"));
+        let _ = fs::remove_dir_all(&origin);
+        let _ = fs::remove_dir_all(&clone);
+    }
+
+    #[test]
+    fn a_switch_git_refuses_gives_the_changes_back() {
+        let root = scratch("switch-refused");
+        commit(&root, "a.txt", "1\n");
+        cli::git(&root, &["branch", "feat"]).unwrap();
+        let tree = std::env::temp_dir().join(format!("dove-branchwork-switch-refused-tree-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tree);
+        cli::git(&root, &["worktree", "add", "-q", &tree.to_string_lossy(), "feat"]).unwrap();
+        assert!(switch_problem(&root, "feat", false).is_some_and(|problem| problem.starts_with("feat is checked out in another folder")));
+        assert_eq!(switch_problem(&root, "main", false), None);
+        assert_eq!(switch_problem(&tree, "feat", false), None, "the folder it is checked out in");
+
+        fs::write(root.join("a.txt"), "2\n").unwrap();
+        stash_push(&root, "a.txt", &["a.txt".into()]).unwrap();
+        assert!(switch_carried(&root, "feat", false, &Carried::Stashed).is_err());
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "2\n", "the stash came back");
+        assert!(stashes(&root).unwrap().is_empty());
+
+        let (before, _) = crate::sync::head_now(&root);
+        cli::git(&root, &["commit", "-qam", "carried"]).unwrap();
+        let made = crate::sync::Made::now(&root, before.clone(), false).unwrap();
+        assert!(switch_carried(&root, "feat", false, &Carried::Committed(made)).is_err());
+        assert_eq!(crate::sync::head_now(&root).0, before, "no commit is left behind");
+        assert_eq!(cli::git(&root, &["diff", "--cached", "--name-only"]).unwrap().trim(), "a.txt", "its change is staged");
+        let _ = fs::remove_dir_all(&tree);
+        let _ = fs::remove_dir_all(&root);
     }
 }
