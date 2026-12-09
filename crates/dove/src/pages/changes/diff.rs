@@ -917,10 +917,11 @@ pub enum HunkAct {
 }
 
 /// The file at `path` as it is now, to bring back after some of its lines
-/// are thrown away.
+/// are thrown away; what they leave is read once they are gone.
 fn undone_file(root: Option<&Path>, path: &Path) -> Option<super::Undone> {
     let relative = path.strip_prefix(root?).ok()?.to_string_lossy().replace('\\', "/");
-    Some(super::Undone { path: relative, bytes: Some(std::fs::read(path).ok()?), at: std::time::Instant::now() })
+    let before = Some(std::fs::read(path).ok()?);
+    Some(super::Undone { path: relative, files: vec![crate::changes::Snapshot { path: path.to_path_buf(), before, after: None }], at: std::time::Instant::now() })
 }
 
 impl ChangesPage {
@@ -959,7 +960,10 @@ impl ChangesPage {
                 match result {
                     Err(error) => Self::fail(window, cx, error),
                     Ok(_) => {
-                        if let Some(undone) = undone {
+                        if let Some(mut undone) = undone {
+                            for file in &mut undone.files {
+                                file.after = std::fs::read(&file.path).ok();
+                            }
                             let (name, _) = model::name_and_folder(&undone.path);
                             crate::workspace::notify(window, cx, crate::project::NoticeLevel::Info, format!("Undid lines in {name}. Ctrl+Z or History \u{203a} Bring back puts them back."));
                             this.undone.push(undone);
@@ -1217,9 +1221,9 @@ mod tests {
         let file = root.join("src").join("lib.rs");
         std::fs::write(&file, "kept\nthrown away\n").unwrap();
         let undone = undone_file(Some(root.as_path()), &file).unwrap();
-        // Bring back writes it to the repository's root joined with this.
         assert_eq!(undone.path, "src/lib.rs");
-        assert_eq!(undone.bytes.as_deref(), Some(&b"kept\nthrown away\n"[..]), "the file as it was before its lines went");
+        assert_eq!(undone.files[0].path, file);
+        assert_eq!(undone.files[0].before.as_deref(), Some(&b"kept\nthrown away\n"[..]), "the file as it was before its lines went");
         assert!(undone_file(None, &file).is_none());
         assert!(undone_file(Some(root.join("elsewhere").as_path()), &file).is_none(), "a file outside the repository");
         let _ = std::fs::remove_dir_all(&root);

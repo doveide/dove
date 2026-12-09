@@ -1230,37 +1230,50 @@ impl ChangesPage {
         .detach();
     }
 
-    /// Put back what "Undo changes…", "Undo hunk" or "Undo line" threw away.
+    /// Put back what "Undo changes…", "Undo hunk" or "Undo line" threw away:
+    /// into each file as it is now, never over edits made since.
     pub(super) fn bring_back(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(root) = self.root.clone() else { return };
-        if ix >= self.undone.len() {
+        if self.root.is_none() || ix >= self.undone.len() {
             return;
         }
         let undone = self.undone.remove(ix);
+        let files = undone.files.clone();
         self.run_git(
             "Bringing it back",
-            move |_| {
-                let path = root.join(&undone.path);
-                match &undone.bytes {
-                    Some(bytes) => {
-                        if let Some(folder) = path.parent() {
-                            std::fs::create_dir_all(folder)?;
-                        }
-                        std::fs::write(&path, bytes)?;
-                    }
-                    None => {
-                        if path.exists() {
-                            std::fs::remove_file(&path)?;
-                        }
-                    }
+            move |_| Ok(bring_back_files(files)),
+            move |this, result, window, cx| match result {
+                Ok(None) => {}
+                // Still there to bring back once the file is sorted out.
+                Ok(Some((left, why))) => {
+                    this.undone.insert(ix.min(this.undone.len()), super::Undone { files: left, ..undone });
+                    Self::fail(window, cx, why);
                 }
-                Ok(())
+                Err(error) => Self::fail(window, cx, format!("{error:#}")),
             },
-            report,
             window,
             cx,
         );
     }
+}
+
+/// Put `files` back as an undo found them ([`crate::changes::put_back`]):
+/// whole while nothing touched them since, else the lines thrown away go
+/// into the file as it is now. A file whose lines around them changed is
+/// left alone: what is left to bring back then, and why.
+fn bring_back_files(files: Vec<crate::changes::Snapshot>) -> Option<(Vec<crate::changes::Snapshot>, String)> {
+    let mut files = files.into_iter();
+    while let Some(file) = files.next() {
+        let why = match crate::changes::put_back(&file) {
+            Ok(_) => continue,
+            Err(crate::changes::PutBackError::Changed) => {
+                let name = file.path.file_name().map_or_else(|| file.path.display().to_string(), |name| name.to_string_lossy().into_owned());
+                format!("{name} changed since, where its lines were undone, so they weren't brought back. Your edits are untouched.")
+            }
+            Err(crate::changes::PutBackError::Failed(message)) => message,
+        };
+        return Some((std::iter::once(file).chain(files).collect(), why));
+    }
+    None
 }
 
 /// Say what went wrong, if anything did.
@@ -1351,4 +1364,59 @@ fn small_icon(id: impl Into<ElementId>, icon: IconName, size: f32, tip: Option<&
             on_click(event, window, cx)
         })
         .child(Icon::new(icon).size(px(size)).text_color(t.text_secondary))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+    use crate::changes::Snapshot;
+
+    fn lines(numbers: impl IntoIterator<Item = usize>) -> String {
+        numbers.into_iter().map(|n| format!("line {n}\n")).collect()
+    }
+
+    #[test]
+    fn bringing_back_keeps_edits_made_since_the_undo() {
+        let dir = std::env::temp_dir().join(format!("dove-bring-back-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.rs");
+        let (before, after) = (lines(1..=12), lines((1..=12).filter(|n| *n != 4)));
+        let undone = || vec![Snapshot { path: path.clone(), before: Some(before.clone().into_bytes()), after: Some(after.clone().into_bytes()) }];
+
+        // Edited elsewhere since: the undone line comes back, the edit stays.
+        let edited = after.replace("line 10\n", "line ten\n");
+        std::fs::write(&path, &edited).unwrap();
+        assert_eq!(bring_back_files(undone()), None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before.replace("line 10\n", "line ten\n"));
+
+        // The lines around it edited since: nothing is written, and it can
+        // still be brought back later.
+        let edited = after.replace("line 3\n", "line three\n").replace("line 5\n", "line five\n");
+        std::fs::write(&path, &edited).unwrap();
+        let (left, why) = bring_back_files(undone()).unwrap();
+        assert_eq!(left, undone());
+        assert!(why.starts_with("a.rs changed since"), "{why}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bringing_back_an_undone_rename_moves_the_file_again() {
+        let dir = std::env::temp_dir().join(format!("dove-bring-back-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (old, new) = (dir.join("old_name.rs"), dir.join("new_name.rs"));
+        // What undoing the rename left: the old name back, the new one gone.
+        std::fs::write(&old, "committed\n").unwrap();
+        let undone = vec![
+            Snapshot { path: new.clone(), before: Some(b"committed\nedited\n".to_vec()), after: None },
+            Snapshot { path: old.clone(), before: None, after: Some(b"committed\n".to_vec()) },
+        ];
+        assert_eq!(bring_back_files(undone), None);
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "committed\nedited\n");
+        assert!(!old.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

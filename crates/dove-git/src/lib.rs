@@ -440,13 +440,16 @@ pub fn stage_all_except(root: &Path, excluded: &str) -> Result<()> {
 
 /// Put `paths` (relative) back as they are in `revision`, in the index and
 /// on disk. A path the revision does not have leaves the index and is
-/// deleted.
+/// deleted. A rename staged since `revision`, named by its new path, comes
+/// back under its old one.
 pub fn restore(root: &Path, revision: &str, paths: &[String]) -> Result<()> {
     let repo = open(root)?;
     let tree = repo
         .revparse_single(revision)
         .with_context(|| format!("resolving {revision}"))?
         .peel_to_tree()?;
+    let mut paths = paths.to_vec();
+    paths.extend(renamed_from(&repo, &tree, &paths)?);
     let (known, unknown): (Vec<&String>, Vec<&String>) =
         paths.iter().partition(|path| tree.get_path(Path::new(path.as_str())).is_ok());
     if !unknown.is_empty() {
@@ -493,6 +496,14 @@ pub fn unstage(root: &Path, paths: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The old paths of those of `paths` (relative) that are renames staged
+/// since HEAD.
+pub fn staged_renames_from(root: &Path, paths: &[String]) -> Result<Vec<String>> {
+    let repo = open(root)?;
+    let Ok(head) = repo.head().and_then(|head| head.peel_to_tree()) else { return Ok(Vec::new()) };
+    renamed_from(&repo, &head, paths)
 }
 
 /// The old paths of those of `paths` that are staged renames.
@@ -783,6 +794,28 @@ mod tests {
             ("src/new_name.rs", None, Some(ChangeKind::Untracked)),
             ("src/old_name.rs", None, Some(ChangeKind::Deleted)),
         ]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restoring_a_staged_rename_puts_the_file_back_under_its_old_name() {
+        let root = scratch_repo("restore-rename");
+        // Git for Windows turns autocrlf on, which would hand the file back with CRLF.
+        cli::git(&root, &["config", "core.autocrlf", "false"]).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        let body: String = (0..20).map(|n| format!("line {n}\n")).collect();
+        fs::write(root.join("src/old_name.rs"), &body).unwrap();
+        stage(&root, &["src/old_name.rs".into()]).unwrap();
+        commit(&root, "first", false).unwrap();
+        fs::rename(root.join("src/old_name.rs"), root.join("src/new_name.rs")).unwrap();
+        stage(&root, &["src/old_name.rs".into(), "src/new_name.rs".into()]).unwrap();
+        fs::write(root.join("src/new_name.rs"), format!("{body}one more\n")).unwrap();
+        assert_eq!(staged_renames_from(&root, &["src/new_name.rs".into()]).unwrap(), ["src/old_name.rs"]);
+
+        restore(&root, "HEAD", &["src/new_name.rs".into()]).unwrap();
+        assert_eq!(fs::read_to_string(root.join("src/old_name.rs")).unwrap(), body);
+        assert!(!root.join("src/new_name.rs").exists());
+        assert!(read_state(&root).unwrap().files.is_empty(), "nothing left changed");
         let _ = fs::remove_dir_all(&root);
     }
 }
