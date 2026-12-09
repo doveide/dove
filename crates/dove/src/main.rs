@@ -198,6 +198,8 @@ fn main() {
     };
     // The crash that ended dove last time, said once in the first window.
     let last_crash = crash::take_last();
+    // A settings.json dove can't read, said in the first window too.
+    let settings_error = crate::settings::user_file_error();
 
     let app = gpui_kit::application().with_assets(assets::DoveAssets);
     // macOS: a click on the Dock icon while no window is open opens one
@@ -311,6 +313,9 @@ fn main() {
                     // Once the window has its notification layer.
                     if let Some(log) = last_crash {
                         window.defer(cx, move |window, cx| crash::notice(log, window, cx));
+                    }
+                    if let Some(why) = settings_error {
+                        window.defer(cx, move |window, cx| pages::settings::json::unreadable_notice(why, window, cx));
                     }
                 },
             );

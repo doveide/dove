@@ -21,6 +21,7 @@ use std::{
     collections::BTreeMap,
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
 };
 
 use anyhow::{Context as _, Result};
@@ -306,10 +307,18 @@ fn settings_path() -> PathBuf {
 }
 
 impl Settings {
+    /// What settings.json holds. While it can't be read (a typo made in the
+    /// editor), what it held when last read; read first like that, the
+    /// defaults, with the first launch done: whoever has a settings file
+    /// has used dove.
     pub fn load() -> Self {
         match read_user_file() {
             Ok(Some(raw)) => Self::from_json(raw),
-            Ok(None) | Err(_) => Self::default(),
+            Ok(None) => Self::default(),
+            Err(_) => match last_good() {
+                Some(raw) => Self::from_json(raw),
+                None => Self { first_run_done: true, ..Self::default() },
+            },
         }
     }
 
@@ -335,22 +344,72 @@ impl Settings {
     }
 }
 
+/// What settings.json held when dove last read it, and why it can't be
+/// read now (`error`, while it can't).
+struct UserFile {
+    good: Option<serde_json::Value>,
+    error: Option<String>,
+}
+
+static USER_FILE: Mutex<UserFile> = Mutex::new(UserFile { good: None, error: None });
+
 /// settings.json's JSON: None when there is none yet (or it is blank), an
 /// error when it can't be read or isn't a JSON object.
 fn read_user_file() -> Result<Option<serde_json::Value>> {
     let path = settings_path();
-    let text = match std::fs::read_to_string(&path) {
+    let read = read_settings_file(&path);
+    let mut last = USER_FILE.lock().unwrap_or_else(PoisonError::into_inner);
+    match &read {
+        Ok(raw) => {
+            last.good = raw.clone();
+            last.error = None;
+        }
+        Err(why) => last.error = Some(why.clone()),
+    }
+    read.map_err(|why| anyhow::anyhow!("{} can't be read ({why}): fix it, then dove saves again", path.display()))
+}
+
+/// What settings.json held when it last could be read.
+fn last_good() -> Option<serde_json::Value> {
+    USER_FILE.lock().unwrap_or_else(PoisonError::into_inner).good.clone()
+}
+
+/// The keys settings.json holds; while it can't be read, the ones it held
+/// when it last could.
+fn user_values() -> serde_json::Map<String, serde_json::Value> {
+    let raw = match read_user_file() {
+        Ok(raw) => raw,
+        Err(_) => last_good(),
+    };
+    match raw {
+        Some(serde_json::Value::Object(values)) => values,
+        _ => serde_json::Map::new(),
+    }
+}
+
+/// Why settings.json can't be read, as of the last time it was (None: it
+/// can). Meanwhile dove keeps the settings it held and saves no change.
+pub fn user_file_error() -> Option<String> {
+    USER_FILE.lock().unwrap_or_else(PoisonError::into_inner).error.clone()
+}
+
+/// A settings file's JSON object (the user's, a project's): None when there
+/// is none (or it is blank), why not when it can't be read or isn't a JSON
+/// object. A byte order mark before it is fine.
+fn read_settings_file(path: &Path) -> std::result::Result<Option<serde_json::Value>, String> {
+    let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
+        Err(err) => return Err(err.to_string()),
     };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     if text.trim().is_empty() {
         return Ok(None);
     }
-    match serde_json::from_str::<serde_json::Value>(&text) {
+    match serde_json::from_str::<serde_json::Value>(text) {
         Ok(raw) if raw.is_object() => Ok(Some(raw)),
-        Ok(_) => anyhow::bail!("{} isn't a JSON object: fix it, then dove saves again", path.display()),
-        Err(err) => anyhow::bail!("{} isn't valid JSON ({err}): fix it, then dove saves again", path.display()),
+        Ok(_) => Err("it isn't a JSON object".to_owned()),
+        Err(err) => Err(err.to_string()),
     }
 }
 
@@ -419,5 +478,60 @@ mod tests {
         assert_eq!(broken.terminal_shell, None);
         let unset = serde_json::to_string(&Settings::default()).unwrap();
         assert!(!unset.contains("terminal_shell"), "no choice writes nothing");
+    }
+
+    /// The variable a test's child process finds its scratch `DOVE_HOME` in.
+    const SCRATCH_HOME: &str = "DOVE_SETTINGS_TEST_HOME";
+
+    #[test]
+    fn a_settings_file_that_doesnt_parse_keeps_what_it_held_and_is_never_written_over() {
+        const NAME: &str = "settings::tests::a_settings_file_that_doesnt_parse_keeps_what_it_held_and_is_never_written_over";
+        // dove's settings are read once per process: the test runs again in
+        // a process of its own, with a home folder of its own.
+        let Some(home) = std::env::var_os(SCRATCH_HOME).map(PathBuf::from) else {
+            let home = std::env::temp_dir().join(format!("dove-settings-unreadable-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(SCRATCH_HOME, &home)
+                .env(dove_home::OVERRIDE, &home)
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+            assert!(status.success());
+            return;
+        };
+        assert!(settings_path().starts_with(&home), "{} is not under {}", settings_path().display(), home.display());
+        std::fs::create_dir_all(config_dir()).unwrap();
+        // dove 0.1.2's settings, then a value of the Settings page.
+        let good = r#"{"theme": "Light", "last_folder": "/code/shop", "pace": "Calm", "first_run_done": true,
+            "projects": {"open": ["/code/shop"], "active": "/code/shop", "seeded": true}, "editor.tab_size": 2}"#;
+        std::fs::write(settings_path(), good).unwrap();
+        assert_eq!(Settings::load().pace, Pace::Calm);
+        assert_eq!(store::value("editor.tab_size", None), serde_json::json!(2));
+        assert_eq!(user_file_error(), None);
+
+        // A trailing comma typed in the editor and saved.
+        let broken = good.replace("\"editor.tab_size\": 2}", "\"editor.tab_size\": 2,}");
+        std::fs::write(settings_path(), &broken).unwrap();
+        store::forget_user();
+        let kept = Settings::load();
+        assert_eq!((kept.theme.as_deref(), kept.pace, kept.first_run_done), (Some("Light"), Pace::Calm, true));
+        assert_eq!(store::value("editor.tab_size", None), serde_json::json!(2), "the page keeps the value too");
+        assert!(user_file_error().is_some_and(|why| why.contains("trailing comma")), "{:?}", user_file_error());
+        assert!(kept.save().is_err());
+        assert_eq!(std::fs::read_to_string(settings_path()).unwrap(), broken, "never written over");
+
+        // dove starts with it broken: the defaults, but not the first launch.
+        *USER_FILE.lock().unwrap() = UserFile { good: None, error: None };
+        let started = Settings::load();
+        assert!(started.first_run_done && started.projects.open.is_empty());
+        assert!(user_file_error().is_some());
+
+        // Fixed (saved with a byte order mark, as PowerShell does): read again.
+        std::fs::write(settings_path(), format!("\u{feff}{good}")).unwrap();
+        assert_eq!(Settings::load().pace, Pace::Calm);
+        assert_eq!(user_file_error(), None);
     }
 }

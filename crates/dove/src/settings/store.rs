@@ -59,8 +59,11 @@ impl Global for Changed {}
 struct Cache {
     /// The whole user settings.json, once read.
     user: Option<Values>,
-    /// Each project's `.dove/settings.json` (empty when it has none).
+    /// Each project's `.dove/settings.json` (empty when it has none, or
+    /// when it can't be read).
     projects: HashMap<PathBuf, Values>,
+    /// Why a project's file can't be read, while it can't.
+    project_errors: HashMap<PathBuf, String>,
     /// What the user file and each project file held when dove first read
     /// them: a setting that needs a restart has taken effect only if its
     /// value is still that.
@@ -70,15 +73,13 @@ struct Cache {
 
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
 
-fn read_object(path: &Path) -> Values {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|json| serde_json::from_str::<Value>(&json).ok())
-        .and_then(|value| match value {
-            Value::Object(map) => Some(map),
-            _ => None,
-        })
-        .unwrap_or_default()
+/// A settings file's keys (none when there is no file); why not when it
+/// can't be read or isn't a JSON object.
+fn read_object(path: &Path) -> Result<Values, String> {
+    match super::read_settings_file(path)? {
+        Some(Value::Object(values)) => Ok(values),
+        _ => Ok(Values::new()),
+    }
 }
 
 /// A project's settings file.
@@ -94,7 +95,7 @@ pub fn user_file() -> PathBuf {
 fn with_user<R>(f: impl FnOnce(&Values, &Values) -> R) -> R {
     let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if cache.user.is_none() {
-        let read = read_object(&user_file());
+        let read = super::user_values();
         cache.launch_user.get_or_insert_with(|| read.clone());
         cache.user = Some(read);
     }
@@ -107,7 +108,13 @@ fn with_user<R>(f: impl FnOnce(&Values, &Values) -> R) -> R {
 fn with_project<R>(root: &Path, f: impl FnOnce(&Values, &Values) -> R) -> R {
     let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let cache = &mut *cache;
-    let values = cache.projects.entry(root.to_path_buf()).or_insert_with(|| read_object(&project_file(root)));
+    let errors = &mut cache.project_errors;
+    let values = cache.projects.entry(root.to_path_buf()).or_insert_with(|| {
+        read_object(&project_file(root)).unwrap_or_else(|why| {
+            errors.insert(root.to_path_buf(), why);
+            Values::new()
+        })
+    });
     let launch = cache.launch_projects.entry(root.to_path_buf()).or_insert_with(|| values.clone());
     f(values, launch)
 }
@@ -265,7 +272,7 @@ fn user_edit(setting: &Setting, user: &mut Values, value: Option<Value>) {
 }
 
 fn write_user(setting: &Setting, value: Option<Value>) -> Result<()> {
-    let mut user = read_object(&user_file());
+    let mut user = super::user_values();
     user_edit(setting, &mut user, value);
     with_user_values(Settings::load(), user).save()
 }
@@ -278,9 +285,12 @@ fn with_user_values(mut settings: Settings, user: Values) -> Settings {
     settings
 }
 
+/// Write `setting` in the project at `root`'s file. A file that can't be
+/// read (a typo, a comment) is left as it is: writing would drop the rest.
 fn write_project(setting: &Setting, root: &Path, value: Option<Value>) -> Result<()> {
     let path = project_file(root);
-    let mut values = read_object(&path);
+    let mut values = read_object(&path)
+        .map_err(|why| anyhow::anyhow!("{} can't be read ({why}): fix it, then dove changes it again", path.display()))?;
     match value {
         Some(value) => values.insert(setting.id.to_string(), value),
         None => values.remove(setting.id),
@@ -293,13 +303,22 @@ fn write_project(setting: &Setting, root: &Path, value: Option<Value>) -> Result
     } else {
         super::write_json(&path, &Value::Object(values.clone()))?;
     }
-    CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).projects.insert(root.to_path_buf(), values);
+    let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.projects.insert(root.to_path_buf(), values);
+    cache.project_errors.remove(root);
     Ok(())
 }
 
 /// Forget the user file's cached copy (it was written).
 pub(super) fn forget_user() {
     CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).user = None;
+}
+
+/// Why the project at `root`'s settings file can't be read (None: it can,
+/// or there is none). Until it's fixed, dove changes nothing in it.
+pub fn project_error(root: &Path) -> Option<String> {
+    with_project(root, |_, _| ());
+    CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).project_errors.get(root).cloned()
 }
 
 fn changed(cx: &mut App) {
@@ -314,6 +333,7 @@ pub fn reload(cx: &mut App) {
         let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         cache.user = None;
         cache.projects.clear();
+        cache.project_errors.clear();
     }
     changed(cx);
     for setting in registry::all() {
@@ -510,5 +530,36 @@ mod tests {
         let older: Settings = serde_json::from_value(saved).unwrap();
         assert_eq!((older.theme.as_deref(), older.pace, older.smooth_caret), (Some("Light"), crate::motion::Pace::Calm, false));
         assert_eq!(older.terminal_shell.map(|shell| shell.args), Some(vec!["-NoLogo".to_owned()]));
+    }
+
+    #[test]
+    fn a_project_file_that_doesnt_parse_is_never_written_over() {
+        let root = std::env::temp_dir().join(format!("dove-project-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".dove")).unwrap();
+        let file = project_file(&root);
+        let forget = |root: &Path| {
+            let mut cache = CACHE.lock().unwrap();
+            cache.projects.remove(root);
+            cache.project_errors.remove(root);
+        };
+        // A trailing comma, a comment: the file stays as it is, and why is said.
+        for broken in ["{\"editor.tab_size\": 2,}", "// ours\n{\"editor.tab_size\": 2}"] {
+            std::fs::write(&file, broken).unwrap();
+            forget(&root);
+            assert!(project_error(&root).is_some(), "{broken}");
+            assert!(write_project(&TAB, &root, Some(json!(8))).is_err(), "{broken}");
+            assert!(write_project(&TAB, &root, None).is_err(), "a reset doesn't delete it");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
+        }
+        // Saved with a byte order mark (PowerShell 5.1): read, and a change keeps the rest.
+        std::fs::write(&file, "\u{feff}{\"editor.tab_size\": 2, \"files.hide\": [\"dist\"]}").unwrap();
+        forget(&root);
+        assert_eq!(project_error(&root), None);
+        assert_eq!(with_project(&root, |values, _| values.clone()), obj(json!({"editor.tab_size": 2, "files.hide": ["dist"]})));
+        write_project(&TAB, &root, Some(json!(8))).unwrap();
+        let written: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(written, json!({"editor.tab_size": 8, "files.hide": ["dist"]}));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
