@@ -358,15 +358,27 @@ fn on_ui(jobs: &smol::channel::Sender<Job>, work: Work) -> Result<Value, String>
     result.recv().map_err(|_| gone())?
 }
 
+/// Why a capture may have come back all black, on this system.
+#[cfg(automation)]
+fn black_capture() -> &'static str {
+    if cfg!(windows) {
+        "the capture came back black: Windows didn't render dove's window to PrintWindow or the screen \
+         (desktop locked, or the window minimized or off screen)"
+    } else if cfg!(target_os = "macos") {
+        "the capture came back black: macOS gave no image of dove's window (Screen Recording not allowed for \
+         the app that started dove, or the window minimized or on another Space)"
+    } else {
+        "the capture came back black: the X server gave no image of dove's window (the window minimized or off screen)"
+    }
+}
+
 /// Save `target`'s window as a PNG at `path` once it has drawn.
 #[cfg(automation)]
 fn screenshot(path: &Path, target: Target, jobs: &smol::channel::Sender<Job>, capture: &CaptureTarget) -> Result<Value, String> {
     let settled = on_ui(jobs, Work::Settle(target))?;
     let (width, height, pixels) = capture.capture_rgba()?;
     if pixels.as_chunks::<4>().0.iter().all(|pixel| pixel[..3] == [0, 0, 0]) {
-        return Err("the capture came back black: Windows didn't render dove's window to PrintWindow or the screen \
-                    (desktop locked, or the window minimized or off screen)"
-            .into());
+        return Err(black_capture().into());
     }
     if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|error| format!("can't create {}: {error}", parent.display()))?;
@@ -747,5 +759,11 @@ mod tests {
         assert!(!reduces_motion(None, one), "not for a user's dove");
         assert!(!reduces_motion(one, None));
         assert!(!reduces_motion(one, Some(std::ffi::OsStr::new("0"))));
+    }
+
+    #[cfg(automation)]
+    #[test]
+    fn a_black_capture_names_this_system() {
+        assert_eq!(super::black_capture().contains("Windows"), cfg!(windows));
     }
 }

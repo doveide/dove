@@ -4,11 +4,12 @@
 //! edits, saves and the unsaved dot stay in step with the tab, which stays
 //! where it was.
 
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{dock::ClosePanel, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::{
+    actions::CloseWindow,
     chrome::top_strip::{caption_buttons, leading_inset},
     panes::{PaneDeps, file::FilePanel, file_icon},
     theme::{ThemeId, tokens},
@@ -44,7 +45,11 @@ impl Render for FileWindow {
             .child(div().flex_1())
             .children(caption_buttons(window, cx, &t));
         let bar = crate::chrome::top_strip::window_moves(bar, "dove-file-window-move", window, cx);
+        // Its one file is its one pane: closing either closes the window
+        // (the tab it came from keeps the file and its unsaved edits).
         v_flex()
+            .on_action(|_: &CloseWindow, window, _| window.remove_window())
+            .on_action(|_: &ClosePanel, window, _| window.remove_window())
             .size_full()
             .gap(px(1.))
             .bg(t.hairline)
