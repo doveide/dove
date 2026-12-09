@@ -126,8 +126,9 @@ pub struct Undone {
 enum Dialog {
     /// "Undo your changes to Cargo.toml?"
     UndoMine { path: String, added: usize, removed: usize, at: Point<Pixels> },
-    /// "Delete old-experiment?" for a branch whose work is merged nowhere.
-    DeleteBranch { name: String, at: Point<Pixels> },
+    /// "Delete old-experiment?" for a branch whose deleting loses
+    /// something, saying what ([`dove_git::sync::BranchLoss::question`]).
+    DeleteBranch { name: String, at: Point<Pixels>, note: String },
 }
 
 pub struct ChangesPage {

@@ -810,12 +810,89 @@ pub fn drop_new_branch(root: &Path, name: &str, before: &(Option<String>, Option
     Ok(())
 }
 
-/// Delete local branch `name` even when its commits are merged nowhere.
-/// Returns the id it pointed to, so it can be made again from there.
+/// Delete local branch `name` even when its commits are merged nowhere,
+/// with the worktree it is checked out in (another folder than `root`'s,
+/// a task's), uncommitted files and all: refused when that folder can't be
+/// removed. Returns the id it pointed to, so it can be made again from
+/// there.
 pub fn force_delete_branch(root: &Path, name: &str) -> Result<String> {
     let tip = cli::git(root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{name}")]).map_err(|_| anyhow!("There's no branch named {name}."))?;
+    if let Some(tree) = crate::worktree::of_branch(root, name) {
+        crate::worktree::remove(root, &tree);
+        if tree.exists() {
+            bail!("{name} is checked out in {}, which couldn't be removed: close what has files open there and try again.", tree.display());
+        }
+    }
     cli::git(root, &["branch", "-D", "--quiet", name])?;
     Ok(tip.trim().to_owned())
+}
+
+/// What deleting a branch takes with it: its commits no other branch has,
+/// and the worktree it is checked out in, with its uncommitted files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BranchLoss {
+    /// Its commits not in `trunk` (when there is one), else on no other
+    /// branch.
+    pub commits: usize,
+    pub trunk: Option<String>,
+    /// The other folder it is checked out in.
+    pub worktree: Option<PathBuf>,
+    /// The files changed and not committed there, untracked ones too.
+    pub uncommitted: Vec<String>,
+}
+
+impl BranchLoss {
+    /// Deleting loses nothing: no question to ask.
+    pub fn nothing(&self) -> bool {
+        self.commits == 0 && self.worktree.is_none() && self.uncommitted.is_empty()
+    }
+
+    /// The question Delete asks, from what goes: "Its 2 uncommitted files,
+    /// not in main, go with it: word_freq.py, test_word_freq.py. The folder
+    /// it is checked out in is removed too."
+    pub fn question(&self) -> String {
+        let count = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
+        let commits = (self.commits > 0).then(|| count(self.commits, "commit", "commits"));
+        let files = (!self.uncommitted.is_empty()).then(|| count(self.uncommitted.len(), "uncommitted file", "uncommitted files"));
+        let where_not = self.trunk.as_deref().map_or_else(|| "on no other branch".to_owned(), |trunk| format!("not in {trunk}"));
+        let mut said = match (commits, files) {
+            (Some(commits), Some(files)) => format!("Its {commits} and its {files}, {where_not}, go with it"),
+            (Some(what), None) | (None, Some(what)) => format!("Its {what}, {where_not}, go with it"),
+            (None, None) => String::new(),
+        };
+        if !self.uncommitted.is_empty() {
+            let names: Vec<&str> = self.uncommitted.iter().take(3).map(|path| path.rsplit('/').next().unwrap_or(path)).collect();
+            said.push_str(&format!(": {}", names.join(", ")));
+            if self.uncommitted.len() > 3 {
+                said.push_str(&format!(" and {} more", self.uncommitted.len() - 3));
+            }
+        }
+        if !said.is_empty() {
+            said.push_str(". ");
+        }
+        if self.worktree.is_some() {
+            said.push_str("The folder it is checked out in is removed too.");
+        } else if said.is_empty() {
+            said.push_str("Nothing in it is lost.");
+        }
+        said.trim_end().to_owned()
+    }
+}
+
+/// What deleting branch `name` would lose ([`BranchLoss`]).
+pub fn branch_loss(root: &Path, name: &str) -> Result<BranchLoss> {
+    let trunk = stack::trunk(root)?.filter(|trunk| trunk != name);
+    let branch = format!("refs/heads/{name}");
+    let commits = match &trunk {
+        Some(trunk) => cli::git(root, &["rev-list", "--count", &format!("{trunk}..{branch}")])?,
+        None => cli::git(root, &["rev-list", "--count", &branch, "--not", &format!("--exclude={branch}"), "--branches"])?,
+    };
+    let worktree = crate::worktree::of_branch(root, name);
+    let uncommitted = match &worktree {
+        Some(tree) => crate::worktree::uncommitted_paths(tree),
+        None => Vec::new(),
+    };
+    Ok(BranchLoss { commits: commits.trim().parse().unwrap_or(0), trunk, worktree, uncommitted })
 }
 
 /// Check out commit `id` (detached).
@@ -1797,6 +1874,57 @@ mod tests {
         assert_eq!(head_now(&root), before);
         assert!(cli::git(&root, &["rev-parse", "--verify", "--quiet", "refs/heads/feat"]).is_err());
         assert_eq!(cli::git(&root, &["diff", "--cached", "--name-only"]).unwrap().trim(), "a.txt", "still staged");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Delete's question says what goes: commits not in the trunk, the
+    /// files left uncommitted in the branch's worktree, and that folder.
+    #[test]
+    fn deleting_a_branch_asks_about_what_goes() {
+        let tree = Some(PathBuf::from("/data/task-trees/wf/task-word-freq"));
+        let files = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
+        let loss = |commits, worktree: Option<PathBuf>, uncommitted| BranchLoss { commits, trunk: Some("main".into()), worktree, uncommitted };
+        assert_eq!(
+            loss(0, tree.clone(), files(&["word_freq.py", "tests/test_word_freq.py"])).question(),
+            "Its 2 uncommitted files, not in main, go with it: word_freq.py, test_word_freq.py. The folder it is checked out in is removed too."
+        );
+        assert_eq!(loss(3, None, Vec::new()).question(), "Its 3 commits, not in main, go with it.");
+        assert_eq!(
+            loss(1, tree.clone(), files(&["a", "b", "c", "d", "e"])).question(),
+            "Its 1 commit and its 5 uncommitted files, not in main, go with it: a, b, c and 2 more. The folder it is checked out in is removed too."
+        );
+        assert_eq!(loss(0, tree, Vec::new()).question(), "The folder it is checked out in is removed too.");
+        let elsewhere = BranchLoss { commits: 2, trunk: None, worktree: None, uncommitted: Vec::new() };
+        assert_eq!(elsewhere.question(), "Its 2 commits, on no other branch, go with it.");
+        assert!(loss(0, None, Vec::new()).nothing() && !elsewhere.nothing());
+    }
+
+    /// A task branch with work only uncommitted in its worktree: Delete
+    /// counts those files, and deleting it removes the worktree too.
+    #[test]
+    fn deleting_a_task_branch_removes_its_worktree() {
+        let root = scratch("delete-task-tree");
+        commit(&root, "README.md", "readme\n");
+        let tree = root.with_file_name(format!("{}-tree", root.file_name().unwrap().to_string_lossy()));
+        let _ = fs::remove_dir_all(&tree);
+        crate::worktree::add_branch(&root, &tree, "task/word-freq", "HEAD").unwrap();
+        fs::write(tree.join("word_freq.py"), "print()\n").unwrap();
+        fs::create_dir_all(tree.join("tests")).unwrap();
+        fs::write(tree.join("tests/test_word_freq.py"), "def test(): pass\n").unwrap();
+
+        let loss = branch_loss(&root, "task/word-freq").unwrap();
+        assert_eq!(loss.commits, 0);
+        assert_eq!(loss.worktree.as_deref().map(|path| path.canonicalize().unwrap()), Some(tree.canonicalize().unwrap()));
+        let mut files = loss.uncommitted.clone();
+        files.sort();
+        assert_eq!(files, ["tests/test_word_freq.py", "word_freq.py"]);
+        assert!(!loss.nothing());
+        assert!(branch_loss(&root, "main").unwrap().worktree.is_none(), "the checkout's own branch has no other folder");
+
+        force_delete_branch(&root, "task/word-freq").unwrap();
+        assert!(!tree.exists(), "its worktree is removed");
+        assert!(cli::git(&root, &["rev-parse", "--verify", "--quiet", "refs/heads/task/word-freq"]).is_err());
+        assert_eq!(cli::git(&root, &["worktree", "list", "--porcelain"]).unwrap().matches("worktree ").count(), 1);
         let _ = fs::remove_dir_all(&root);
     }
 }

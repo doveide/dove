@@ -5,7 +5,7 @@
 use std::{
     collections::HashMap,
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
@@ -114,9 +114,44 @@ pub fn remove(root: &Path, copy: &Path) {
 }
 
 /// How many files are changed and not committed in the checkout at `dir`,
-/// untracked ones too (git's porcelain status lines).
+/// untracked ones too ([`uncommitted_paths`]).
 pub fn uncommitted(dir: &Path) -> usize {
-    git(dir, &["status", "--porcelain"]).map_or(0, |out| out.lines().filter(|line| !line.is_empty()).count())
+    uncommitted_paths(dir).len()
+}
+
+/// The files changed and not committed in the checkout at `dir`, each
+/// untracked one too (not only its folder), relative to its top.
+pub fn uncommitted_paths(dir: &Path) -> Vec<String> {
+    let Ok(out) = git(dir, &["status", "--porcelain", "--untracked-files=all", "-z"]) else { return Vec::new() };
+    let mut paths = Vec::new();
+    let mut entries = out.split('\0').filter(|entry| entry.len() > 3);
+    while let Some(entry) = entries.next() {
+        let (status, path) = entry.split_at(3);
+        paths.push(path.to_owned());
+        // A rename or copy is followed by the path it came from.
+        if status.starts_with(['R', 'C']) {
+            entries.next();
+        }
+    }
+    paths
+}
+
+/// The worktree of the repository at `root` that branch `name` is checked
+/// out in, when it is another folder than `root`'s own checkout.
+pub fn of_branch(root: &Path, name: &str) -> Option<PathBuf> {
+    let listed = git(root, &["worktree", "list", "--porcelain"]).ok()?;
+    let here = git(root, &["rev-parse", "--show-toplevel"]).ok()?;
+    let same = |a: &Path, b: &Path| a.canonicalize().unwrap_or_else(|_| a.to_path_buf()) == b.canonicalize().unwrap_or_else(|_| b.to_path_buf());
+    let wanted = format!("branch refs/heads/{name}");
+    let mut folder: Option<&Path> = None;
+    for line in listed.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            folder = Some(Path::new(path));
+        } else if line == wanted {
+            return folder.filter(|folder| !same(folder, Path::new(here.trim()))).map(Path::to_path_buf);
+        }
+    }
+    None
 }
 
 /// [`uncommitted`] of each branch checked out in a worktree of the

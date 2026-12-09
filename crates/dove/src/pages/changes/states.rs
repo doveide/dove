@@ -51,7 +51,7 @@ impl ChangesPage {
     pub(super) fn render_dialog(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = tokens(cx);
         type Confirm = std::rc::Rc<dyn Fn(&mut ChangesPage, &mut Window, &mut Context<ChangesPage>)>;
-        let (id, at, title, counts, note, label, confirm): (&str, Point<Pixels>, String, Option<Div>, &str, &str, Confirm) = match self.dialog.as_ref()? {
+        let (id, at, title, counts, note, label, confirm): (&str, Point<Pixels>, String, Option<Div>, SharedString, &str, Confirm) = match self.dialog.as_ref()? {
             Dialog::UndoMine { path, added, removed, at } => {
                 let (name, _) = super::model::name_and_folder(path);
                 let path = path.clone();
@@ -63,12 +63,12 @@ impl ChangesPage {
                     .child(div().text_color(t.red).child(format!("\u{2212}{removed}")))
                     .child(div().text_color(t.text_muted).child("· not committed"));
                 let confirm: Confirm = std::rc::Rc::new(move |this, window, cx| this.undo_mine(path.clone(), window, cx));
-                ("changes-undo", *at, format!("Undo your changes to {name}?"), Some(counts), "You can bring them back from History for 30 minutes.", "Undo changes", confirm)
+                ("changes-undo", *at, format!("Undo your changes to {name}?"), Some(counts), "You can bring them back from History for 30 minutes.".into(), "Undo changes", confirm)
             }
-            Dialog::DeleteBranch { name, at } => {
+            Dialog::DeleteBranch { name, at, note } => {
                 let branch = name.clone();
                 let confirm: Confirm = std::rc::Rc::new(move |this, window, cx| this.force_delete_branch(branch.clone(), window, cx));
-                ("changes-delete-branch", *at, format!("Delete {name}?"), None, "Its commits aren't merged into any other branch: they go with it.", "Delete branch", confirm)
+                ("changes-delete-branch", *at, format!("Delete {name}?"), None, note.clone().into(), "Delete branch", confirm)
             }
         };
         Some(
@@ -127,6 +127,30 @@ impl ChangesPage {
             .with_priority(2)
             .into_any_element(),
         )
+    }
+
+    /// Delete asked for branch `name` (at `at`): read what deleting it
+    /// loses, then delete it at once when nothing, or ask, naming what goes
+    /// (its commits not in the trunk, its worktree and the files left
+    /// uncommitted there).
+    pub(super) fn ask_delete_branch(&mut self, name: String, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        let job = cx.background_executor().spawn({
+            let name = name.clone();
+            async move { dove_git::sync::branch_loss(&root, &name) }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let loss = job.await;
+            let _ = this.update_in(cx, |this, window, cx| match loss {
+                Ok(loss) if loss.nothing() => this.run_git("Deleting the branch", move |root| dove_git::sync::delete_branch(&root, &name), report, window, cx),
+                Ok(loss) => {
+                    this.dialog = Some(Dialog::DeleteBranch { name, at, note: loss.question() });
+                    cx.notify();
+                }
+                Err(error) => Self::fail(window, cx, format!("{error:#}")),
+            });
+        })
+        .detach();
     }
 
     /// Delete the branch whose work is merged nowhere, as asked; the toast
