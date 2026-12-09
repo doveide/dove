@@ -89,7 +89,25 @@ pub enum DocEvent {
     ScopeChanged,
     /// What the title bar's saved state says changed.
     Saved,
+    /// The flow's file changed outside the editor.
+    Outside(Outside),
 }
+
+/// What the editor did when the flow's file changed outside it (a Restore,
+/// a pull, a run's "Save to the flow").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outside {
+    /// Nothing was unsaved: it shows the file's flow.
+    Reloaded,
+    /// Your unsaved edits went on top of the file's change.
+    Merged,
+    /// Both changed the same things (or the file is gone or doesn't read):
+    /// saving stopped so your edits don't overwrite it.
+    Stuck,
+}
+
+/// Why saving stopped after [`Outside::Stuck`].
+const STALE: &str = "the flow changed on disk too. Reopen it to see that version";
 
 /// A run of typing into one field, so it undoes as one step.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,12 +132,24 @@ pub struct FlowDoc {
     place: Option<Place>,
     /// Build with AI's change, until Keep or Undo.
     ai: Option<AiChange>,
+    /// Build with AI's change undone (Ctrl+Z or its Undo): back when Redo
+    /// brings its flow back.
+    shelved_ai: Option<AiChange>,
     /// The rev the last save wrote.
     saved_rev: u32,
     save: SaveState,
     save_task: Option<Task<()>>,
     /// Bumped on every change, so a slow save doesn't mark newer edits saved.
     version: u64,
+    /// The file's text as last read or written (`None`: no file yet), to
+    /// notice when something else changes it.
+    disk: Option<String>,
+    /// Bumped whenever `disk` changes, so a read started before a save isn't
+    /// taken for a change made outside.
+    disk_gen: u64,
+    /// The file changed outside under unsaved edits that clash with it:
+    /// nothing is saved until the flow is reopened.
+    stale: bool,
 }
 
 impl EventEmitter<DocEvent> for FlowDoc {}
@@ -129,6 +159,7 @@ impl FlowDoc {
     pub fn new(flow: Flow, place: Option<Place>) -> Self {
         let ids = Ids::for_flow(&flow);
         let saved_rev = flow.rev;
+        let disk = place.as_ref().and_then(|place| file_of(place, &flow.id)).and_then(|file| std::fs::read_to_string(file).ok());
         let mut doc = FlowDoc {
             flow,
             scope: Vec::new(),
@@ -140,10 +171,14 @@ impl FlowDoc {
             env_problems: Vec::new(),
             place,
             ai: None,
+            shelved_ai: None,
             saved_rev,
             save: SaveState::Saved,
             save_task: None,
             version: 0,
+            disk,
+            disk_gen: 0,
+            stale: false,
         };
         doc.revalidate();
         doc
@@ -258,6 +293,7 @@ impl FlowDoc {
     /// Apply `edit` as one undo step.
     pub fn apply(&mut self, edit: Edit, cx: &mut Context<Self>) {
         self.typing = None;
+        self.shelved_ai = None;
         edit.apply(&mut self.flow);
         self.history.push(edit);
         self.changed(cx);
@@ -279,6 +315,7 @@ impl FlowDoc {
             self.history.push(edit);
         }
         self.typing = Some((key, Instant::now()));
+        self.shelved_ai = None;
         self.changed(cx);
     }
 
@@ -353,6 +390,7 @@ impl FlowDoc {
         let edit = Edit::Move { scope: self.scope.clone(), moves };
         // Already where the edit puts them.
         self.typing = None;
+        self.shelved_ai = None;
         self.history.push(edit);
         self.changed(cx);
     }
@@ -360,8 +398,12 @@ impl FlowDoc {
     pub fn undo(&mut self, cx: &mut Context<Self>) {
         let Some(changes) = self.history.undo() else { return };
         self.typing = None;
+        let replaced = changes.iter().any(|change| matches!(change, Edit::Replace { .. }));
         for change in changes {
             change.inverse().apply(&mut self.flow);
+        }
+        if replaced {
+            self.track_ai();
         }
         self.after_history(cx);
     }
@@ -369,10 +411,24 @@ impl FlowDoc {
     pub fn redo(&mut self, cx: &mut Context<Self>) {
         let Some(changes) = self.history.redo() else { return };
         self.typing = None;
+        let replaced = changes.iter().any(|change| matches!(change, Edit::Replace { .. }));
         for change in changes {
             change.apply(&mut self.flow);
         }
+        if replaced {
+            self.track_ai();
+        }
         self.after_history(cx);
+    }
+
+    /// Undo or Redo went past Build with AI's change: undone, it's set aside
+    /// (nothing to keep, saving goes on); redone, it waits for Keep again.
+    fn track_ai(&mut self) {
+        if self.ai.as_ref().is_some_and(|ai| same_flow(&ai.before, &self.flow)) {
+            self.shelved_ai = self.ai.take();
+        } else if self.ai.is_none() && self.shelved_ai.as_ref().is_some_and(|ai| !same_flow(&ai.before, &self.flow)) {
+            self.ai = self.shelved_ai.take();
+        }
     }
 
     fn after_history(&mut self, cx: &mut Context<Self>) {
@@ -604,14 +660,16 @@ impl FlowDoc {
         id
     }
 
-    /// A new wire (its id is made here), as one undo step; `replacing` a
-    /// wire it lifts off (dragging from a wired input).
-    pub fn connect(&mut self, mut wire: Wire, replacing: Option<WireId>, cx: &mut Context<Self>) {
+    /// A new wire (its id is made here), as one undo step, `replacing` the
+    /// wires it takes the place of (one lifted off a wired input, the one on
+    /// a single input it's dropped on).
+    pub fn connect(&mut self, mut wire: Wire, replacing: impl IntoIterator<Item = WireId>, cx: &mut Context<Self>) {
         wire.id = self.ids.wire();
         let mut edits = Vec::new();
         let mut scratch = self.flow.clone();
-        if let Some(old) = replacing
-            && let Some(remove) = Edit::remove(&self.flow, &self.scope, &BTreeSet::new(), &BTreeSet::from([old]))
+        let replacing: BTreeSet<WireId> = replacing.into_iter().collect();
+        if !replacing.is_empty()
+            && let Some(remove) = Edit::remove(&self.flow, &self.scope, &BTreeSet::new(), &replacing)
         {
             remove.apply(&mut scratch);
             edits.push(remove);
@@ -684,6 +742,10 @@ impl FlowDoc {
     // Saving.
 
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        // Its file changed under clashing edits: nothing saves until reopened.
+        if self.stale {
+            return;
+        }
         // Build with AI's change waits for Keep; an unsaved flow for Save flow.
         let Some(place) = self.place.clone().filter(|_| self.ai.is_none()) else {
             self.save = SaveState::Pending;
@@ -695,31 +757,36 @@ impl FlowDoc {
         let version = self.version;
         self.save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_DEBOUNCE).await;
-            let Some(mut flow) = this
+            let Some((mut flow, seen)) = this
                 .update(cx, |this, cx| {
                     this.save = SaveState::Saving;
                     cx.emit(DocEvent::Saved);
                     let mut flow = this.flow.clone();
                     flow.rev = this.saved_rev;
-                    flow
+                    (flow, this.disk.clone())
                 })
                 .ok()
             else {
                 return;
             };
-            let result = cx.background_executor().spawn(async move { write(&place, &mut flow, None).map(|()| flow.rev) }).await;
+            let result = cx
+                .background_executor()
+                .spawn(async move { write_checked(&place, &mut flow, None, seen.as_deref()).map(|written| (flow.rev, written)) })
+                .await;
             let _ = this.update(cx, |this, cx| {
+                this.save_task = None;
                 match result {
-                    Ok(rev) => {
+                    Ok((rev, Written::Saved(text))) => {
                         this.saved_rev = rev;
                         this.flow.rev = rev;
+                        this.wrote(text);
                         if this.version == version {
                             this.save = SaveState::Saved;
                         }
                     }
+                    Ok((_, Written::Changed(text))) => this.outside_changed(text, cx),
                     Err(err) => this.save = SaveState::Failed(err.to_string()),
                 }
-                this.save_task = None;
                 cx.emit(DocEvent::Saved);
                 cx.notify();
             });
@@ -728,26 +795,35 @@ impl FlowDoc {
 
     /// Write now, not waiting for the debounce; `note` says why in the
     /// project's versions ("Built with AI, kept by you").
-    pub fn flush_noted(&mut self, note: Option<&str>) -> Option<std::io::Result<()>> {
+    pub fn flush_noted(&mut self, note: Option<&str>, cx: &mut Context<Self>) -> Option<std::io::Result<()>> {
         let place = self.place.clone()?;
-        if self.ai.is_some() || (self.save == SaveState::Saved && note.is_none()) {
+        if self.stale || self.ai.is_some() || (self.save == SaveState::Saved && note.is_none()) {
             return None;
         }
         self.save_task = None;
         let mut flow = self.flow.clone();
         flow.rev = self.saved_rev;
-        let result = write(&place, &mut flow, note);
-        if result.is_ok() {
-            self.saved_rev = flow.rev;
-            self.flow.rev = flow.rev;
-            self.save = SaveState::Saved;
+        match write_checked(&place, &mut flow, note, self.disk.as_deref()) {
+            Ok(Written::Saved(text)) => {
+                self.saved_rev = flow.rev;
+                self.flow.rev = flow.rev;
+                self.save = SaveState::Saved;
+                self.wrote(text);
+                Some(Ok(()))
+            }
+            // Changed on disk: the edits go on top of that change and are
+            // written then, or saving stops.
+            Ok(Written::Changed(text)) => {
+                self.outside_changed(text, cx);
+                if self.stale { Some(Err(std::io::Error::other(STALE))) } else { self.flush_noted(note, cx) }
+            }
+            Err(err) => Some(Err(err)),
         }
-        Some(result)
     }
 
     /// Write now (leaving the editor), not waiting for the debounce.
-    pub fn flush(&mut self) -> Option<std::io::Result<()>> {
-        self.flush_noted(None)
+    pub fn flush(&mut self, cx: &mut Context<Self>) -> Option<std::io::Result<()>> {
+        self.flush_noted(None, cx)
     }
 
     /// Where it saves; `None` until Save flow.
@@ -759,7 +835,8 @@ impl FlowDoc {
     pub fn set_place(&mut self, place: Place, cx: &mut Context<Self>) -> std::io::Result<()> {
         self.place = Some(place);
         self.save = SaveState::Pending;
-        let result = self.flush().unwrap_or(Ok(()));
+        self.wrote(None);
+        let result = self.flush(cx).unwrap_or(Ok(()));
         cx.emit(DocEvent::Saved);
         cx.notify();
         result
@@ -768,6 +845,97 @@ impl FlowDoc {
     /// The flow with its id replaced (a project file keeps its own).
     pub fn set_id(&mut self, id: dove_flow::model::FlowId) {
         self.flow.id = id;
+    }
+
+    /// A save wrote the file, which holds `text` now.
+    fn wrote(&mut self, text: Option<String>) {
+        self.disk = text;
+        self.disk_gen += 1;
+    }
+
+    /// The file to watch for changes made outside the editor, and which
+    /// read of it [`Self::disk_read`] compares against (`None`: nothing to
+    /// watch).
+    pub fn watch(&self) -> Option<(PathBuf, u64)> {
+        if self.stale || self.disk.is_none() {
+            return None;
+        }
+        Some((file_of(self.place.as_ref()?, &self.flow.id)?, self.disk_gen))
+    }
+
+    /// The watched file holds `text` now (`None`: it's gone), read when
+    /// [`Self::watch`] gave `generation`.
+    pub fn disk_read(&mut self, generation: u64, text: Option<String>, cx: &mut Context<Self>) {
+        // A save since the read (or one under way) wrote it itself.
+        if generation != self.disk_gen || self.save_task.is_some() || self.stale || text == self.disk {
+            return;
+        }
+        self.outside_changed(text, cx);
+    }
+
+    /// The file changed outside the editor (a Restore, a pull, a run's
+    /// "Save to the flow"): `text` is what it holds now (`None`: it's gone).
+    /// With nothing unsaved the flow becomes the file's; unsaved edits (Build
+    /// with AI's change too) go on top of the file's change when they don't
+    /// touch the same things; else saving stops, so they don't overwrite it.
+    fn outside_changed(&mut self, text: Option<String>, cx: &mut Context<Self>) {
+        let theirs = text.as_deref().and_then(|text| dove_flow::parse(text).ok()).map(|flow| Flow { id: self.flow.id.clone(), ..flow });
+        let base = self.disk.as_deref().and_then(|text| dove_flow::parse(text).ok());
+        let unsaved = self.ai.is_some() || self.save != SaveState::Saved;
+        let outcome = match theirs {
+            Some(theirs) if !unsaved => {
+                self.saved_rev = theirs.rev;
+                self.save = SaveState::Saved;
+                self.wrote(text);
+                self.set_flow(theirs, cx);
+                Outside::Reloaded
+            }
+            Some(theirs) => {
+                let onto = |yours: &Flow| base.as_ref().and_then(|base| dove_flow::merge::onto(base, yours, &theirs));
+                let before = self.ai.as_ref().map(|ai| onto(&ai.before));
+                match (onto(&self.flow), before) {
+                    (Some(merged), before @ (None | Some(Some(_)))) => {
+                        if let (Some(ai), Some(Some(before))) = (&mut self.ai, before) {
+                            ai.before = before;
+                        }
+                        self.saved_rev = theirs.rev;
+                        self.wrote(text);
+                        self.set_flow(Flow { rev: theirs.rev, ..merged }, cx);
+                        self.schedule_save(cx);
+                        Outside::Merged
+                    }
+                    _ => self.stop_saving(),
+                }
+            }
+            None => self.stop_saving(),
+        };
+        cx.emit(DocEvent::Outside(outcome));
+        cx.emit(DocEvent::Saved);
+        cx.notify();
+    }
+
+    fn stop_saving(&mut self) -> Outside {
+        self.stale = true;
+        self.save_task = None;
+        self.save = SaveState::Failed(STALE.to_owned());
+        Outside::Stuck
+    }
+
+    /// The whole flow replaced by one from outside: no undo across it.
+    fn set_flow(&mut self, flow: Flow, cx: &mut Context<Self>) {
+        self.flow = flow;
+        self.history.clear();
+        self.typing = None;
+        self.shelved_ai = None;
+        while !self.scope.is_empty() && edit::graph(&self.flow, &self.scope).is_none() {
+            self.scope.pop();
+            cx.emit(DocEvent::ScopeChanged);
+        }
+        self.ids.see(&self.flow);
+        self.version += 1;
+        self.revalidate();
+        self.prune_selection(cx);
+        cx.emit(DocEvent::Changed);
     }
 
     // Build with AI.
@@ -810,7 +978,8 @@ impl FlowDoc {
     /// Keep: AI's change is yours now, and saved.
     pub fn keep_ai(&mut self, cx: &mut Context<Self>) -> Option<std::io::Result<()>> {
         self.ai.take()?;
-        let saved = self.flush_noted(Some("Built with AI, kept by you"));
+        self.shelved_ai = None;
+        let saved = self.flush_noted(Some("Built with AI, kept by you"), cx);
         cx.emit(DocEvent::Changed);
         cx.notify();
         saved
@@ -819,13 +988,15 @@ impl FlowDoc {
     /// Undo: the flow as it was before Build with AI's change.
     pub fn undo_ai(&mut self, cx: &mut Context<Self>) {
         let Some(ai) = self.ai.take() else { return };
-        let edit = Edit::Replace { before: Box::new(self.flow.clone()), after: Box::new(ai.before) };
+        let edit = Edit::Replace { before: Box::new(self.flow.clone()), after: Box::new(ai.before.clone()) };
         if !self.scope.is_empty() {
             self.scope.clear();
             cx.emit(DocEvent::ScopeChanged);
         }
         self.apply(edit, cx);
         self.ids.see(&self.flow);
+        // Ctrl+Z brings it back to keep.
+        self.shelved_ai = Some(ai);
     }
 
     // Nodes, wires and comments as wholes.
@@ -938,6 +1109,42 @@ fn write(place: &Place, flow: &mut Flow, note: Option<&str>) -> std::io::Result<
             dove_flow::project::save_noted(path, flow, note)
         }
     }
+}
+
+/// What [`write_checked`] did.
+enum Written {
+    /// Saved: the file's text now.
+    Saved(Option<String>),
+    /// Not saved: the file no longer holds what was last read or written of
+    /// it. Its text now (`None`: it's gone).
+    Changed(Option<String>),
+}
+
+/// [`write`], unless the file doesn't hold `seen` any more (`None`: write
+/// whatever it holds): something else changed it (a Restore, a pull, a
+/// run's "Save to the flow") and writing would undo that.
+fn write_checked(place: &Place, flow: &mut Flow, note: Option<&str>, seen: Option<&str>) -> std::io::Result<Written> {
+    if let Some(seen) = seen {
+        let now = file_of(place, &flow.id).and_then(|file| std::fs::read_to_string(file).ok());
+        if now.as_deref() != Some(seen) {
+            return Ok(Written::Changed(now));
+        }
+    }
+    write(place, flow, note)?;
+    Ok(Written::Saved(file_of(place, &flow.id).and_then(|file| std::fs::read_to_string(file).ok())))
+}
+
+/// The file `place` keeps flow `id` in.
+fn file_of(place: &Place, id: &dove_flow::model::FlowId) -> Option<PathBuf> {
+    match place {
+        Place::User(store) => store.path(id),
+        Place::Project(path) => Some(path.clone()),
+    }
+}
+
+/// Whether `a` and `b` are the same flow, whatever rev each was saved at.
+pub fn same_flow(a: &Flow, b: &Flow) -> bool {
+    Flow { rev: b.rev, ..a.clone() } == *b
 }
 
 /// The scope path (Swarm node ids from the top) that shows `swarm`.

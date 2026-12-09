@@ -128,6 +128,24 @@ fn make_copy(root: &Path, dir: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// The repository `dir` is in: its top folder, and where `dir` is inside it
+/// (empty at the top, `crates/app/` in a subfolder).
+fn repo_of(dir: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let out = git(dir, &["rev-parse", "--show-toplevel", "--show-prefix"]).map_err(|err| err.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines = text.lines();
+    let top = lines.next().filter(|top| !top.is_empty()).ok_or("git didn't say where the repository is")?;
+    Ok((PathBuf::from(top), PathBuf::from(lines.next().unwrap_or_default())))
+}
+
+/// Whether `dir` is in a git repository, at its top or in a subfolder.
+fn in_repo(dir: &Path) -> bool {
+    dir.ancestors().any(|dir| dir.join(".git").exists())
+}
+
 /// What the copy changed, as a patch (`None`: nothing).
 fn copy_patch(copy: &Path) -> Result<Option<Vec<u8>>, String> {
     let add = git(copy, &["add", "-A"]).map_err(|err| err.to_string())?;
@@ -171,13 +189,27 @@ fn shown_state(session: &AgentSession, path: &str, state: NodeState) -> NodeStat
     }
 }
 
-/// Apply the copy's changes to the project.
+/// Apply the copy's changes to the project (`root`: its repository's top
+/// folder). Plainly when they apply, which takes a file with your unstaged
+/// edits beside the patch's; three-way when the files moved on since the
+/// copy was made.
 fn keep_copy(root: &Path, copy: &Path) -> Result<(), String> {
     let Some(patch) = copy_patch(copy)? else { return Ok(()) };
     let file = copy.with_extension("patch");
     std::fs::write(&file, &patch).map_err(|err| err.to_string())?;
-    let out = git(root, &["apply", "--3way", "--whitespace=nowarn", &file.to_string_lossy()]).map_err(|err| err.to_string())?;
+    let file_arg = file.to_string_lossy().into_owned();
+    let apply = |how: &[&str]| {
+        let mut args = vec!["apply", "--whitespace=nowarn"];
+        args.extend_from_slice(how);
+        args.push(&file_arg);
+        git(root, &args)
+    };
+    let out = match apply(&["--check"]) {
+        Ok(check) if check.status.success() => apply(&[]),
+        _ => apply(&["--3way"]),
+    };
     let _ = std::fs::remove_file(&file);
+    let out = out.map_err(|err| err.to_string())?;
     if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_owned()) }
 }
 
@@ -297,7 +329,7 @@ impl Trying {
             }
         };
         let choice = FlowChoice::TestRun { flow: flow.id.as_str().into(), post: false, file };
-        if let Some(Err(err)) = self.doc.update(cx, |doc, _| doc.flush()) {
+        if let Some(Err(err)) = self.doc.update(cx, |doc, cx| doc.flush(cx)) {
             cx.emit(TryingEvent::Notice(format!("The flow isn't saved: {err}").into()));
             return;
         }
@@ -308,18 +340,25 @@ impl Trying {
         self.times.clear();
         self.fed = None;
         let trigger = flow.graph.nodes.iter().find(|node| node.kind.is_trigger()).map(|node| (node.id.clone(), matches!(node.kind, NodeKind::OnPrompt)));
-        let git = root.join(".git").exists();
+        let git = in_repo(&root);
         // Beside the project's task worktrees: the try is one of its tasks
         // ([`crate::tasks`] lists those), on the board and in All tasks.
         let copies = crate::shell::branches::task_trees(&root);
         self.work = Some(cx.spawn(async move |this, cx| {
-            let copy = if git { Some(cx.background_executor().spawn({ let root = root.clone(); async move { make_copy(&root, &copies) } }).await) } else { None };
+            // A copy of the whole repository, run in the project's folder in
+            // it (a project opened at a subfolder of one).
+            let copy = if git {
+                let root = root.clone();
+                Some(cx.background_executor().spawn(async move { repo_of(&root).and_then(|(top, inside)| Ok((make_copy(&top, &copies)?, top, inside))) }).await)
+            } else {
+                None
+            };
             let _ = this.update(cx, |this, cx| {
                 this.work = None;
                 let run_in = match copy {
-                    Some(Ok(path)) => {
-                        this.copy = Some((path.clone(), root.clone()));
-                        path
+                    Some(Ok((path, top, inside))) => {
+                        this.copy = Some((path.clone(), top));
+                        path.join(inside)
                     }
                     Some(Err(err)) => {
                         this.starting = false;
@@ -481,25 +520,48 @@ impl Trying {
     }
 
     fn keep(&mut self, cx: &mut Context<Self>) {
-        let Some((copy, root)) = self.copy.take() else { return };
+        if self.work.is_some() {
+            return;
+        }
+        let Some(keep) = self.keep_task(cx) else { return };
         self.work = Some(cx.spawn(async move |this, cx| {
-            let kept = cx
-                .background_executor()
-                .spawn(async move {
-                    let kept = keep_copy(&root, &copy);
-                    dove_git::worktree::remove(&root, &copy);
-                    kept
-                })
-                .await;
+            let kept = keep.await;
             let _ = this.update(cx, |this, cx| {
                 this.work = None;
                 match kept {
-                    Ok(()) => this.changes = Changes::Kept,
+                    Ok(()) => this.kept(),
+                    // The copy stays, so Keep can be pressed again.
                     Err(err) => cx.emit(TryingEvent::Notice(format!("The changes couldn't be applied: {err}").into())),
                 }
                 cx.notify();
             });
         }));
+    }
+
+    /// Apply the copy's changes to the project, off the UI thread. The copy
+    /// goes once they're in, and stays when they can't be applied.
+    pub fn keep_task(&self, cx: &App) -> Option<Task<Result<(), String>>> {
+        let (copy, root) = self.copy.clone()?;
+        Some(cx.background_executor().spawn(async move {
+            keep_copy(&root, &copy)?;
+            dove_git::worktree::remove(&root, &copy);
+            Ok(())
+        }))
+    }
+
+    /// [`Self::keep_task`] put the changes in the project.
+    pub fn kept(&mut self) {
+        self.copy = None;
+        self.changes = Changes::Kept;
+    }
+
+    /// How many files the try changed in its copy, while they're neither
+    /// kept nor thrown away.
+    pub fn unkept(&self) -> Option<usize> {
+        match self.changes {
+            Changes::Some(files) if self.copy.is_some() => Some(files),
+            _ => None,
+        }
     }
 
     fn throw_away(&mut self, cx: &mut Context<Self>) {
@@ -764,7 +826,7 @@ impl Render for Trying {
             .child(div().text_size(px(12.5)).text_color(t.text).child(format!("{} so far", ui::money(spent))))
             .child(div().flex_1())
             .child(div().text_size(px(11.5)).text_color(t.text_muted).child(format!("about {}", ui::money(models::run_cost(flow)))));
-        let note = if self.cwd.as_ref().is_some_and(|root| root.join(".git").exists()) {
+        let note = if self.cwd.as_deref().is_some_and(in_repo) {
             "Runs on a copy of your files. Nothing changes until you keep it."
         } else {
             "Runs in your project's folder: it isn't a git repository, so there's no copy to run on."
@@ -915,5 +977,44 @@ mod tests {
         assert_eq!(carried_tokens(&task, "Notes").as_deref(), Some("about 2 tokens"));
         assert_eq!(carried_tokens(&task, "Coder"), None);
         assert_eq!(carried_tokens("no inputs here", "Analyst"), None);
+    }
+
+    /// A repository of its own under the temp folder, with `a.rs` committed.
+    fn repo(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("dove-try-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("app")).unwrap();
+        let lines: String = (1..=20).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(dir.join("a.rs"), lines).unwrap();
+        for args in [&["init", "-q"][..], &["add", "-A"], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "start"]] {
+            assert!(git(&dir, args).unwrap().status.success(), "git {args:?}");
+        }
+        dir
+    }
+
+    #[test]
+    fn a_project_in_a_subfolder_tries_on_a_copy_of_its_repository() {
+        let dir = repo("subfolder");
+        assert!(in_repo(&dir.join("app")));
+        let (top, inside) = repo_of(&dir.join("app")).unwrap();
+        assert_eq!(top.canonicalize().unwrap(), dir.canonicalize().unwrap());
+        assert_eq!(inside, PathBuf::from("app/"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keeping_a_try_takes_a_file_with_your_unstaged_edits() {
+        let dir = repo("keep");
+        let copy = make_copy(&dir, &dir.with_extension("copies")).unwrap();
+        let theirs = std::fs::read_to_string(copy.join("a.rs")).unwrap().replace("line 20", "line 20, by the try");
+        std::fs::write(copy.join("a.rs"), theirs).unwrap();
+        let yours = std::fs::read_to_string(dir.join("a.rs")).unwrap().replace("line 1\n", "line 1, yours\n");
+        std::fs::write(dir.join("a.rs"), yours).unwrap();
+        keep_copy(&dir, &copy).unwrap();
+        let kept = std::fs::read_to_string(dir.join("a.rs")).unwrap();
+        assert!(kept.contains("line 1, yours") && kept.contains("line 20, by the try"), "{kept}");
+        dove_git::worktree::remove(&dir, &copy);
+        let _ = std::fs::remove_dir_all(dir.with_extension("copies"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -53,7 +53,7 @@ use gpui_kit::*;
 use self::{
     ai::{AiEvent, AiPanel},
     canvas::{CanvasEvent, FlowCanvas},
-    doc::{DocEvent, FlowDoc, Place, SaveState, Selection},
+    doc::{DocEvent, FlowDoc, Outside, Place, SaveState, Selection},
     flow_tab::FlowTab,
     inspector::{Inspector, InspectorEvent},
     palette::{Existing, NodeSearch, Palette, PaletteEvent, Pick, SearchEvent},
@@ -116,6 +116,8 @@ struct Session {
     runs: Option<Entity<RunsView>>,
     versions: Option<Entity<VersionsView>>,
     _subscriptions: Vec<Subscription>,
+    /// Looks for changes made to the flow's file outside the editor.
+    _watch: Task<()>,
 }
 
 struct SearchOpen {
@@ -171,6 +173,8 @@ impl Focusable for FlowEditor {
 
 /// A notice shows this long.
 const NOTICE_FOR: std::time::Duration = std::time::Duration::from_secs(4);
+/// How often the flow's file is looked at for changes made outside the editor.
+const WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// "Starts from …": the trigger kinds, as the header and the Flow tab say them.
 pub(crate) const STARTS: [(&str, &str, &str); 7] = [
@@ -218,13 +222,17 @@ fn flow_ref(doc: &FlowDoc) -> Option<FlowRef> {
 impl FlowEditor {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let palette = cx.new(|cx| Palette::new(window, cx));
-        let subscriptions = vec![cx.subscribe_in(&palette, window, |this, _, event: &PaletteEvent, window, cx| match event {
+        let mut subscriptions = vec![cx.subscribe_in(&palette, window, |this, _, event: &PaletteEvent, window, cx| match event {
             PaletteEvent::Add(id) => this.add_at_center(id, window, cx),
             PaletteEvent::AddTeam(name) => {
                 let kind = NodeKind::Swarm { swarm: dove_flow::model::SwarmId::new(format!("saved:{name}")) };
                 this.add_kind_at_center(kind, window, cx);
             }
         })];
+        subscriptions.push(cx.on_app_quit(|this, cx| {
+            this.quitting(cx);
+            async {}
+        }));
         cx.set_global(Current(cx.entity().downgrade()));
         FlowEditor {
             open: false,
@@ -254,9 +262,24 @@ impl FlowEditor {
     }
 
     /// Open on `flow` saved at `place` (`None`: not saved yet, until Save
-    /// flow). A flow not saved yet gets its id now, so its Try it runs are
-    /// kept under it and still open it after Save flow.
+    /// flow), asking first about what the open flow has not kept
+    /// ([`Self::leave_then`]).
     pub fn open_at(
+        &mut self,
+        flow: Flow,
+        place: Option<Place>,
+        template: Option<String>,
+        cwd: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.leave_then(window, cx, move |this, window, cx| this.open_now(flow, place, template, cwd, window, cx));
+    }
+
+    /// [`Self::open_at`] without asking. A flow not saved yet gets its id
+    /// now, so its Try it runs are kept under it and still open it after
+    /// Save flow.
+    fn open_now(
         &mut self,
         mut flow: Flow,
         place: Option<Place>,
@@ -292,6 +315,9 @@ impl FlowEditor {
             }),
             cx.subscribe(&ai, |this, _, event: &AiEvent, cx| match event {
                 AiEvent::Notice(text) => this.show_notice(text.clone(), cx),
+                AiEvent::SaveFlow => {
+                    this.save_flow(cx);
+                }
             }),
             cx.subscribe(&doc, |this, doc, event: &DocEvent, cx| {
                 if matches!(event, DocEvent::Saved) && *doc.read(cx).save_state() == SaveState::Saved {
@@ -303,11 +329,40 @@ impl FlowEditor {
                 if matches!(event, DocEvent::Changed) {
                     this.check_environment(cx);
                 }
+                if let DocEvent::Outside(outside) = event {
+                    let text = match outside {
+                        Outside::Reloaded => "The flow changed on disk (a restore, a pull or a run's save). This is it now.",
+                        Outside::Merged => "The flow changed on disk. Your unsaved edits are kept on top of that change.",
+                        Outside::Stuck => "The flow changed on disk where you edited it too. Saving stopped so your edits don't overwrite it: reopen the flow to see that version.",
+                    };
+                    this.show_notice(text.into(), cx);
+                }
                 cx.notify();
             }),
         ];
         let focus = canvas.read(cx).focus_handle(cx);
-        self.session = Some(Session { doc, canvas, inspector, ai, flow_tab, trying: None, runs: None, versions: None, _subscriptions: subscriptions });
+        // The flow's file, every few seconds: a Restore, a pull or a run's
+        // "Save to the flow" shows here before an edit would write over it.
+        let watch = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(WATCH_EVERY).await;
+                if this.update(cx, |this, cx| this.check_disk(cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        self.session = Some(Session {
+            doc,
+            canvas,
+            inspector,
+            ai,
+            flow_tab,
+            trying: None,
+            runs: None,
+            versions: None,
+            _subscriptions: subscriptions,
+            _watch: watch,
+        });
         self.cwd = cwd;
         self.env_signature = None;
         self.check_environment(cx);
@@ -337,12 +392,14 @@ impl FlowEditor {
     /// flow was never saved, or was deleted since: `deleted` says whether
     /// from the project). Save flow keeps its id, so the run is its own.
     pub fn open_ran(&mut self, flow: Flow, deleted: Option<bool>, cwd: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        let name = flow.name.clone();
-        self.open_at(flow, None, None, cwd, window, cx);
-        self.deleted = deleted;
-        if deleted.is_some() {
-            self.show_notice(format!("“{name}” was deleted. This is the flow as the run ran it: Restore flow brings it back.").into(), cx);
-        }
+        self.leave_then(window, cx, move |this, window, cx| {
+            let name = flow.name.clone();
+            this.open_now(flow, None, None, cwd, window, cx);
+            this.deleted = deleted;
+            if deleted.is_some() {
+                this.show_notice(format!("“{name}” was deleted. This is the flow as the run ran it: Restore flow brings it back.").into(), cx);
+            }
+        });
     }
 
     /// When the editor is open on the flow `id`, not saved yet, show it as it
@@ -369,11 +426,107 @@ impl FlowEditor {
         flow.id = dove_flow::store::new_id();
         flow.name = prompt.split_whitespace().take(5).collect::<Vec<_>>().join(" ");
         flow.summary = prompt.clone();
-        self.open_at(flow, None, None, cwd, window, cx);
-        self.left = Left::Ai;
-        if let Some(session) = &self.session {
-            session.ai.update(cx, |ai, cx| ai.ask(prompt, cx));
+        self.leave_then(window, cx, move |this, window, cx| {
+            this.open_now(flow, None, None, cwd, window, cx);
+            this.left = Left::Ai;
+            if let Some(session) = &this.session {
+                session.ai.update(cx, |ai, cx| ai.ask(prompt, cx));
+            }
+        });
+    }
+
+    /// Leave the open flow, then `then`. What leaving would lose (Build with
+    /// AI's change not kept, a flow not saved yet, a try's changes still in
+    /// its copy) is asked about first: Keep keeps it, Discard drops it,
+    /// Cancel stays.
+    fn leave_then(&mut self, window: &mut Window, cx: &mut Context<Self>, then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static) {
+        let unkept = self.unkept(cx);
+        if unkept.is_empty() {
+            then(self, window, cx);
+            return;
         }
+        let answer = crate::chrome::confirm::Confirm::new("Keep your changes to this flow?")
+            .detail(unkept.join("\n"))
+            .choice("Keep")
+            .danger("Discard")
+            .cancel("Cancel")
+            .default_choice(0)
+            .ask(window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            match answer.await {
+                Some(0) => {
+                    // The try's changes first: applying them can fail, and
+                    // then nothing is left.
+                    let keep = this.update(cx, |this, cx| this.session.as_ref().and_then(|session| session.trying.clone()).and_then(|trying| trying.read(cx).keep_task(cx)));
+                    if let Ok(Some(keep)) = keep {
+                        let kept = keep.await;
+                        let _ = this.update(cx, |this, cx| match kept {
+                            Ok(()) => {
+                                if let Some(trying) = this.session.as_ref().and_then(|session| session.trying.clone()) {
+                                    trying.update(cx, |trying, _| trying.kept());
+                                }
+                            }
+                            Err(err) => this.show_notice(format!("The try's changes couldn't be applied: {err}").into(), cx),
+                        });
+                        if this.update(cx, |this, cx| this.session.as_ref().and_then(|session| session.trying.as_ref()).is_some_and(|trying| trying.read(cx).unkept().is_some())).unwrap_or(true) {
+                            return;
+                        }
+                    }
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        if this.keep_flow(cx) {
+                            then(this, window, cx);
+                        }
+                    });
+                }
+                Some(1) => {
+                    let _ = this.update_in(cx, |this, window, cx| then(this, window, cx));
+                }
+                _ => {}
+            }
+        })
+        .detach();
+    }
+
+    /// What leaving the open flow would lose, a line each.
+    fn unkept(&self, cx: &App) -> Vec<String> {
+        let Some(session) = self.session.as_ref().filter(|_| self.open) else { return Vec::new() };
+        let doc = session.doc.read(cx);
+        let mut lines = Vec::new();
+        if doc.ai().is_some() {
+            lines.push("Build with AI's change isn't kept yet.".to_owned());
+        }
+        if doc.place().is_none() && *doc.save_state() != SaveState::Saved {
+            lines.push("The flow isn't saved yet.".to_owned());
+        }
+        match session.trying.as_ref().and_then(|trying| trying.read(cx).unkept()) {
+            Some(1) => lines.push("Its try changed 1 file in its copy: Keep puts it in your project.".to_owned()),
+            Some(files) => lines.push(format!("Its try changed {files} files in its copy: Keep puts them in your project.")),
+            None => {}
+        }
+        lines
+    }
+
+    /// Keep Build with AI's change and save a flow not saved yet; `false`
+    /// when it couldn't be saved (a notice says why).
+    fn keep_flow(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(doc) = self.session.as_ref().map(|session| session.doc.clone()) else { return true };
+        if let Some(Err(err)) = doc.update(cx, |doc, cx| doc.keep_ai(cx)) {
+            self.show_notice(format!("The flow couldn't be saved: {err}").into(), cx);
+            return false;
+        }
+        let saved = doc.read(cx).place().is_some() || *doc.read(cx).save_state() == SaveState::Saved;
+        saved || self.save_flow(cx)
+    }
+
+    /// dove quits: nothing can be asked now, so what's pending is saved,
+    /// Build with AI's change kept with it.
+    fn quitting(&mut self, cx: &mut Context<Self>) {
+        let Some(doc) = self.session.as_ref().map(|session| session.doc.clone()) else { return };
+        let saved = doc.update(cx, |doc, cx| if doc.place().is_some() { doc.keep_ai(cx) } else { None });
+        if let Some(Err(err)) = saved {
+            log::warn!("saving the flow: {err}");
+        }
+        self.flush(cx);
     }
 
     /// Leave the editor: save what's pending, hand focus back.
@@ -400,7 +553,11 @@ impl FlowEditor {
     }
 
     /// ‹ Flows: back to the Flows page.
-    fn back_to_flows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn back_to_flows(&mut self, ask: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if ask {
+            self.leave_then(window, cx, |this, window, cx| this.back_to_flows(false, window, cx));
+            return;
+        }
         let templates = self.is_template_copy(cx);
         self.close(window, cx);
         if templates {
@@ -420,14 +577,14 @@ impl FlowEditor {
         let cwd = self.cwd.clone();
         match at {
             FlowRef::Project(path) => match dove_flow::project::read(&path) {
-                Ok(flow) => self.open_at(flow, Some(Place::Project(path)), None, cwd, window, cx),
+                Ok(flow) => self.open_now(flow, Some(Place::Project(path)), None, cwd, window, cx),
                 Err(err) => self.show_notice(format!("The flow can't open: {err}").into(), cx),
             },
             FlowRef::User(id) => {
                 let Some(dir) = dove_agents::native::agent_dir() else { return };
                 let store = Arc::new(FlowStore::open(&dir));
                 match store.load(&id) {
-                    Ok(flow) => self.open_at(flow, Some(Place::User(store)), None, cwd, window, cx),
+                    Ok(flow) => self.open_now(flow, Some(Place::User(store)), None, cwd, window, cx),
                     Err(err) => self.show_notice(format!("The flow can't open: {err}").into(), cx),
                 }
             }
@@ -456,9 +613,22 @@ impl FlowEditor {
 
     fn flush(&mut self, cx: &mut Context<Self>) {
         let Some(session) = &self.session else { return };
-        if let Some(Err(err)) = session.doc.update(cx, |doc, _| doc.flush()) {
+        if let Some(Err(err)) = session.doc.update(cx, |doc, cx| doc.flush(cx)) {
             log::warn!("saving the flow: {err}");
         }
+    }
+
+    /// Whether the flow's file changed outside the editor (a Restore, a
+    /// pull, a run's "Save to the flow"); the flow takes it in.
+    fn check_disk(&mut self, cx: &mut Context<Self>) {
+        let Some(doc) = self.session.as_ref().map(|session| session.doc.clone()) else { return };
+        let Some((file, generation)) = doc.read(cx).watch() else { return };
+        let read = cx.background_executor().spawn(async move { std::fs::read_to_string(file).ok() });
+        cx.spawn(async move |_, cx| {
+            let text = read.await;
+            doc.update(cx, |doc, cx| doc.disk_read(generation, text, cx));
+        })
+        .detach();
     }
 
     fn show_notice(&mut self, text: SharedString, cx: &mut Context<Self>) {
@@ -475,6 +645,10 @@ impl FlowEditor {
 
     fn set_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
         self.mode = mode;
+        // Back from Versions after a Restore: the flow shows it now.
+        if mode == Mode::Edit {
+            self.check_disk(cx);
+        }
         let Some(session) = &mut self.session else { return };
         let doc = session.doc.read(cx);
         let id = doc.flow().id.clone();
@@ -499,8 +673,8 @@ impl FlowEditor {
     /// Save flow: a flow that isn't saved yet goes to the project's
     /// `.dove/flows` (or your flows without a project) under the id it ran
     /// under, and saves from now on; a deleted one goes back where it was.
-    fn save_flow(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = &self.session else { return };
+    fn save_flow(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(session) = &self.session else { return false };
         let flow = session.doc.read(cx).flow().clone();
         let project = if self.deleted == Some(false) { None } else { self.cwd.clone() };
         let result = match project {
@@ -521,11 +695,13 @@ impl FlowEditor {
         if result.is_ok() {
             self.deleted = None;
         }
+        let saved = result.is_ok();
         match result {
             Ok(()) => FlowLibrary::refresh_global(cx),
             Err(err) => self.show_notice(format!("The flow couldn't be saved: {err}").into(), cx),
         }
         cx.notify();
+        saved
     }
 
     /// Starts from …: the top level's trigger becomes `ix`'s kind.
@@ -536,8 +712,10 @@ impl FlowEditor {
                 doc.leave_to(0, cx);
             }
             let kind = start_kind(ix);
-            match doc.graph().nodes.iter().find(|node| node.kind.is_trigger()).map(|node| node.id.clone()) {
-                Some(id) => doc.update_whole(&id, None, |node| node.kind = kind, cx),
+            match doc.graph().nodes.iter().find(|node| node.kind.is_trigger()).map(|node| (node.id.clone(), start_index(&node.kind))) {
+                // The start it has already keeps its pattern, schedule or branch.
+                Some((_, now)) if now == Some(ix) => {}
+                Some((id, _)) => doc.update_whole(&id, None, |node| node.kind = kind, cx),
                 None => {
                     let left = doc.graph().nodes.iter().map(|node| node.at[0]).fold(f32::MAX, f32::min);
                     let top = doc.graph().nodes.iter().map(|node| node.at[1]).fold(f32::MAX, f32::min);
@@ -987,6 +1165,19 @@ impl FlowEditor {
         let servers: Vec<String> = AgentStore::read_global(cx).mcp_servers().iter().map(|server| server.name.to_string()).collect();
         if !servers.is_empty() {
             items.push(MenuItem::section("MCP servers"));
+            // Every server, also the ones set up later: a server unticked
+            // below turns it into a list of today's servers.
+            let all = matches!(agent.tools.mcp, McpGrants::All);
+            let (doc, node) = (doc.clone(), node.clone());
+            items.push(MenuItem::new("All, and ones added later").checked(all).on_select(move |_, cx| {
+                doc.update(cx, |doc, cx| {
+                    doc.update_node(&node, None, |kind| {
+                        if let NodeKind::Agent(agent) | NodeKind::TeamLead(agent) = kind {
+                            agent.tools.mcp = if all { McpGrants::Some(Default::default()) } else { McpGrants::All };
+                        }
+                    }, cx)
+                })
+            }));
         }
         for server in servers.clone() {
             let on = match &agent.tools.mcp {
@@ -1183,7 +1374,7 @@ impl FlowEditor {
                         });
                     }
                 } else {
-                    this.back_to_flows(window, cx);
+                    this.back_to_flows(true, window, cx);
                 }
             }));
 
@@ -1309,7 +1500,7 @@ impl FlowEditor {
             None => h_flex()
                 .gap(px(10.))
                 .when(template, |row| {
-                    row.child(ui::outline("flow-discard", "Discard", None, t).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.back_to_flows(window, cx))))
+                    row.child(ui::outline("flow-discard", "Discard", None, t).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.back_to_flows(false, window, cx))))
                 })
                 .child(if self.deleted.is_some() {
                     ui::blue("flow-save", "Restore flow", t)
@@ -1318,7 +1509,9 @@ impl FlowEditor {
                 } else {
                     ui::outline("flow-save", "Save flow", Some(IconName::Save), t)
                 }
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_flow(cx))))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.save_flow(cx);
+                })))
                 .into_any_element(),
         };
 

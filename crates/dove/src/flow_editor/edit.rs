@@ -776,12 +776,9 @@ pub fn ungroup(
     let nodes: Vec<Node> = inner_nodes
         .iter()
         .map(|inner| Node {
-            name: String::new(),
-            color: None,
-            off: false,
             id: renamed(&inner.id),
             at: [(inner.at[0] + offset[0]).round(), (inner.at[1] + offset[1]).round()],
-            kind: inner.kind.clone(),
+            ..(*inner).clone()
         })
         .collect();
 
@@ -795,9 +792,7 @@ pub fn ungroup(
     for inner in def.graph.wires.iter().filter(|wire| !is_io(&wire.from.node) && !is_io(&wire.to.node)) {
         let id = fresh_wire(inner, ids);
         wires.push(Wire {
-            after_limit: Default::default(),
-            ask: None,
-            via: Vec::new(),
+            via: inner.via.iter().map(|at| [(at[0] + offset[0]).round(), (at[1] + offset[1]).round()]).collect(),
             id,
             from: PortRef { node: renamed(&inner.from.node), port: inner.from.port.clone() },
             to: PortRef { node: renamed(&inner.to.node), port: inner.to.port.clone() },
@@ -842,7 +837,7 @@ pub fn ungroup(
         };
         for (ix, (from, to)) in ends.into_iter().enumerate() {
             let id = if ix == 0 { outer_wire.id.clone() } else { fresh_wire(outer_wire, ids) };
-            wires.push(Wire { after_limit: Default::default(), ask: None, via: Vec::new(), id, from, to, ..outer_wire.clone() });
+            wires.push(Wire { via: Vec::new(), id, from, to, ..outer_wire.clone() });
         }
     }
 
@@ -956,7 +951,7 @@ impl Fragment {
             .map(|node| {
                 let id = ids.node();
                 rename.insert(node.id.clone(), id.clone());
-                Node { name: String::new(), color: None, off: false, id, at: [node.at[0] - min_x + at[0], node.at[1] - min_y + at[1]], kind: re_swarm(&node.kind) }
+                Node { id, at: [node.at[0] - min_x + at[0], node.at[1] - min_y + at[1]], kind: re_swarm(&node.kind), ..node.clone() }
             })
             .collect();
         let wires: Vec<Wire> = self
@@ -964,9 +959,7 @@ impl Fragment {
             .iter()
             .filter_map(|wire| {
                 Some(Wire {
-                    after_limit: Default::default(),
-                    ask: None,
-                    via: Vec::new(),
+                    via: wire.via.iter().map(|via| [via[0] - min_x + at[0], via[1] - min_y + at[1]]).collect(),
                     id: ids.wire(),
                     from: PortRef { node: rename.get(&wire.from.node)?.clone(), port: wire.from.port.clone() },
                     to: PortRef { node: rename.get(&wire.to.node)?.clone(), port: wire.to.port.clone() },

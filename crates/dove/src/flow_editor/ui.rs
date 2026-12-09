@@ -152,7 +152,8 @@ pub fn options(id: &'static str, labels: &[&'static str], picked: usize, t: &Tok
                 .cursor_pointer()
                 .when(selected, |opt| opt.bg(t.veil(0x24)).text_color(t.text).font_weight(FontWeight::MEDIUM))
                 .when(!selected, |opt| opt.text_color(t.text_secondary).hover(move |style| style.bg(hover)))
-                .on_click(move |_, window, cx| on(ix, window, cx))
+                // The one picked already changes nothing.
+                .when(!selected, |opt| opt.on_click(move |_, window, cx| on(ix, window, cx)))
                 .child(*label)
         }))
 }
