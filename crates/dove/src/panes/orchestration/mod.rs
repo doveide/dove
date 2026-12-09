@@ -53,7 +53,7 @@ use crate::{
     workspace::notify,
 };
 
-use model::{Held, Phase};
+use model::{Held, Phase, Steered};
 
 pub const LEAD_PANEL: &str = "dove.orchestration.lead";
 pub const WORKERS_PANEL: &str = "dove.orchestration.workers";
@@ -105,6 +105,8 @@ pub struct Orchestration {
     /// changes.
     seen: (usize, usize),
     last_refresh: Option<Instant>,
+    /// What the user sent from the steer box, oldest first.
+    steered: Vec<Steered>,
     refreshing: Option<Task<()>>,
     _ticker: Task<()>,
     _subscription: Subscription,
@@ -114,6 +116,7 @@ impl Orchestration {
     pub fn new(session: Entity<AgentSession>, cx: &mut Context<Self>) -> Self {
         let subscription = cx.subscribe(&session, |this, session, event: &AgentSessionEvent, cx| match event {
             AgentSessionEvent::FlockChanged | AgentSessionEvent::StatusChanged => {
+                this.mark_delivered(cx);
                 let subagents = session.read(cx).subagents();
                 let seen = (subagents.len(), subagents.iter().filter(|agent| finished(&agent.status)).count());
                 if seen != this.seen || matches!(event, AgentSessionEvent::StatusChanged) {
@@ -123,6 +126,7 @@ impl Orchestration {
                 cx.notify();
             }
             AgentSessionEvent::Activity | AgentSessionEvent::NeedsYouChanged | AgentSessionEvent::Message(_) => {
+                this.mark_delivered(cx);
                 cx.notify()
             }
             _ => {}
@@ -159,6 +163,7 @@ impl Orchestration {
             dirty: true,
             seen: (0, 0),
             last_refresh: None,
+            steered: Vec::new(),
             refreshing: None,
             _ticker: ticker,
             _subscription: subscription,
@@ -343,7 +348,17 @@ impl Orchestration {
         if text.trim().is_empty() && attachments.is_empty() {
             return;
         }
-        let workers_running = self.session.read(cx).subagents().iter().any(|agent| is_running(&agent.status));
+        let session = self.session.read(cx);
+        let workers_running = session.subagents().iter().any(|agent| is_running(&agent.status));
+        // A message on the bus is kept to show under the lead; one to the
+        // lead itself is its chat's.
+        let to = worker.clone().or_else(|| workers_running.then(|| Arc::from("#flock")));
+        if let Some(to) = to {
+            let revives = session.subagents().iter().any(|agent| *agent.name == *to && !is_running(&agent.status));
+            let since = session.messages().len();
+            self.steered.push(Steered { to, text: text.trim().to_string(), since, revives, delivered: false });
+            cx.notify();
+        }
         self.session.update(cx, |session, cx| match worker {
             Some(worker) => {
                 session.command(Command::Message { to: worker, text, attachments }, cx);
@@ -353,6 +368,21 @@ impl Orchestration {
             }
             None => session.steer(text, attachments, cx),
         });
+    }
+
+    /// What the user sent from the steer box, oldest first.
+    pub(crate) fn steered(&self) -> &[Steered] {
+        &self.steered
+    }
+
+    /// Mark the steer messages that reached their worker since the last
+    /// look (once delivered, they stay so).
+    fn mark_delivered(&mut self, cx: &App) {
+        let session = self.session.read(cx);
+        for steered in self.steered.iter_mut().filter(|steered| !steered.delivered) {
+            let running = session.subagents().iter().any(|agent| *agent.name == *steered.to && is_running(&agent.status));
+            steered.delivered = model::delivered(steered, session.messages(), running);
+        }
     }
 
     /// Answer question `id` (a worker's `ask_agent`) as the lead.
