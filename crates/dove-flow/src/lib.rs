@@ -35,8 +35,11 @@ pub use validate::{Problem, Severity, Target, validate};
 
 /// A flow file's `format`.
 pub const FORMAT: &str = "dove-flow";
-/// The format version this build writes; older ones are migrated, newer refused.
-pub const VERSION: u32 = 1;
+/// The newest format version this build writes; older ones are migrated,
+/// newer refused. Version 2 adds the nodes Open a pull request, On merge,
+/// On issue and On pull request; a flow without them is still written as 1,
+/// which dove 0.1.2 reads ([`version_of`]).
+pub const VERSION: u32 = 2;
 /// The built-in "Flock (default)"'s id.
 pub const BUILTIN_ID: &str = "flock";
 /// The file extension (`.dove-flow`).
@@ -92,16 +95,28 @@ pub fn parse(text: &str) -> Result<Flow, LoadError> {
     Ok(file.flow)
 }
 
-/// `flow` as a file's text (this build's format and version).
+/// `flow` as a file's text (this build's format, the version it needs).
 pub fn to_json(flow: &Flow) -> String {
-    let file = FlowFile { format: FORMAT.to_owned(), version: VERSION, flow: flow.clone() };
+    let file = FlowFile { format: FORMAT.to_owned(), version: version_of(flow), flow: flow.clone() };
     serde_json::to_string_pretty(&file).expect("a flow serializes")
 }
 
+/// The format version a file of `flow` needs: 2 when a node of it (a team's
+/// too) is of a kind version 1 doesn't have, so an older dove says the flow
+/// is newer rather than damaged; else 1.
+pub fn version_of(flow: &Flow) -> u32 {
+    let mut nodes = flow.graph.nodes.iter().chain(flow.swarms.values().flat_map(|swarm| swarm.graph.nodes.iter()));
+    let newer = nodes.any(|node| {
+        matches!(node.kind, NodeKind::OpenPullRequest { .. } | NodeKind::OnMerge { .. } | NodeKind::OnIssue { .. } | NodeKind::OnPullRequest { .. })
+    });
+    if newer { 2 } else { 1 }
+}
+
 /// Older formats up to [`VERSION`], one step at a time (`v1_to_v2`, …).
+/// Version 2 only adds node kinds: a version 1 file reads as it is.
 fn migrate(value: Json, version: u64) -> Result<Json, LoadError> {
     match version {
-        1 => Ok(value),
+        1 | 2 => Ok(value),
         _ => Err(LoadError::NotAFlow),
     }
 }

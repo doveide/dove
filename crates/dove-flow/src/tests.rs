@@ -65,11 +65,11 @@ fn fixtures_hold_what_the_slices_test_against() {
 
 #[test]
 fn newer_and_foreign_files_are_refused() {
-    let newer = DEFAULT.replacen("\"version\": 1", "\"version\": 2", 1);
-    assert_eq!(parse(&newer), Err(LoadError::Newer { version: 2 }));
+    let newer = DEFAULT.replacen("\"version\": 1", "\"version\": 3", 1);
+    assert_eq!(parse(&newer), Err(LoadError::Newer { version: 3 }));
     assert_eq!(
-        LoadError::Newer { version: 2 }.to_string(),
-        "This flow was made by a newer dove (format 2). Update dove to open it."
+        LoadError::Newer { version: 3 }.to_string(),
+        "This flow was made by a newer dove (format 3). Update dove to open it."
     );
     assert_eq!(parse(r#"{"format":"something","version":1}"#), Err(LoadError::NotAFlow));
     assert!(matches!(parse("not json"), Err(LoadError::Json(_))));
@@ -328,4 +328,21 @@ fn the_full_connect_matrix() {
     assert_eq!(ports::connect(&wired, &swarms, &at("k16", "then"), &at("k0", "start")), Ok(WireKind::RunsNext));
     assert_eq!(ports::connect(&wired, &swarms, &at("k9", "nope"), &at("k0", "start")), Err(Refusal::MissingPort { node: "k9".into(), port: "nope".into() }));
     assert_eq!(ports::connect(&wired, &swarms, &at("zz", "then"), &at("k0", "start")), Err(Refusal::MissingNode("zz".into())));
+}
+
+#[test]
+fn only_a_flow_with_a_newer_node_is_written_as_newer() {
+    let mut flow = parse(DEFAULT).unwrap();
+    assert_eq!(version_of(&flow), 1, "dove 0.1.2 still opens it");
+    assert!(to_json(&flow).contains("\"version\": 1,"));
+    flow.graph.nodes.push(Node::new(NodeId::new("merged"), [0., 0.], NodeKind::OnMerge { branch: None }));
+    let text = to_json(&flow);
+    assert!(text.contains("\"version\": 2,"), "dove 0.1.2 says it's newer, not damaged");
+    assert_eq!(parse(&text), Ok(flow));
+    // In a team's graph too.
+    let (_, mut research) = fixtures().into_iter().find(|(_, flow)| !flow.swarms.is_empty()).unwrap();
+    assert_eq!(version_of(&research), 1);
+    let team = research.swarms.values_mut().next().unwrap();
+    team.graph.nodes.push(Node::new(NodeId::new("pr"), [0., 0.], NodeKind::OpenPullRequest { title: String::new(), draft: false }));
+    assert_eq!(version_of(&research), 2);
 }
