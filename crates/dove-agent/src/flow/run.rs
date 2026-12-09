@@ -183,6 +183,9 @@ struct State {
     sent_back: HashSet<NodePath>,
     /// Nodes this run activated.
     reached: HashSet<NodePath>,
+    /// Why the built-in flow's reviewer didn't start on the lead's change,
+    /// as the lead's last turn ended ([`FlowRun::note_unreviewed`]).
+    unreviewed: Option<String>,
     /// Agent nodes the flow itself started (not delegated by a parent).
     flow_started: HashSet<NodePath>,
     /// Flow-started copies per node not yet continued: a copy that finds
@@ -1243,17 +1246,40 @@ impl FlowRun {
     }
 
     /// Why the built-in flow's agent node at `path` never ran: its lead
-    /// works alone by default and hands work out, a review included, only
-    /// when it pays (`subagent::policy`). `None` for any other node.
+    /// works alone by default and hands work out only when it pays; its
+    /// reviewer, what the lead's last turn found (`subagent::policy`).
+    /// `None` for any other node.
     fn not_handed_work(&self, path: &NodePath) -> Option<String> {
+        use crate::subagent::policy;
         if !self.compiled.is_builtin() {
             return None;
         }
         let node = self.compiled.flow.graph.nodes.iter().find(|node| node.id.as_str() == &**path)?;
-        match &node.kind {
-            NodeKind::Agent(agent) => Some(crate::subagent::policy::not_handed_work(&agent.role)),
-            _ => None,
+        let NodeKind::Agent(agent) = &node.kind else { return None };
+        let noted = policy::is_reviewer(&agent.role).then(|| self.lock().unreviewed.clone()).flatten();
+        Some(noted.unwrap_or_else(|| policy::not_handed_work(&agent.role)))
+    }
+
+    /// Why the reviewer didn't start on the lead's change, for its node as
+    /// the run ends (`subagent::policy::not_reviewed`).
+    pub(crate) fn note_unreviewed(&self, why: String) {
+        self.lock().unreviewed = Some(why);
+    }
+
+    /// The definition of the built-in flow's reviewer when it hasn't run in
+    /// this run (the lead didn't hand it work); `None` for another flow or
+    /// a reviewer that ran.
+    pub(crate) fn unused_reviewer(&self) -> Option<String> {
+        if !self.compiled.is_builtin() || self.mode() != RunMode::Entry {
+            return None;
         }
+        let (id, agent) = self.compiled.flow.graph.nodes.iter().find_map(|node| match &node.kind {
+            NodeKind::Agent(agent) if crate::subagent::policy::is_reviewer(&agent.role) => Some((node.id.as_str(), agent)),
+            _ => None,
+        })?;
+        let state = self.lock();
+        let ran = state.reached.contains(id) || state.nodes.contains_key(id) || state.copies.contains_key(id);
+        (!ran).then(|| agent.definition.clone().unwrap_or_else(|| agent.role.clone()))
     }
 
     /// The run is saved with session `id` from now on (`flow_runs`: its
