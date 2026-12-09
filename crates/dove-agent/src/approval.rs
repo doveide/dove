@@ -155,6 +155,10 @@ pub struct ApprovalPolicy {
     /// A push or publish goes by the mode like any command instead of
     /// always asking (`flock --allow-push`, for runs nobody answers).
     pub allow_publish: bool,
+    /// Where a worker in its own copy of the project reads the project's
+    /// rules: the lead's folder, so both follow the same rules. `None`:
+    /// the folder the call works in.
+    pub project: Option<std::path::PathBuf>,
     /// Tools allowed for the rest of the session.
     session_grants: Arc<Mutex<HashSet<String>>>,
     /// The mode the user picked for this session (its task's Ask or Always
@@ -171,6 +175,7 @@ impl ApprovalPolicy {
             rules: Rules::default(),
             agent_dir: None,
             allow_publish: false,
+            project: None,
             session_grants: Arc::default(),
             session_mode: Arc::default(),
         }
@@ -195,6 +200,12 @@ impl ApprovalPolicy {
     /// picked (one session's Ask or Always allow is not another's).
     pub fn for_session(&self) -> Self {
         Self { session_mode: Arc::default(), ..self.clone() }
+    }
+
+    /// The policy of a worker that works in its own copy of the project
+    /// whose folder is `project`: it reads the rules there, like its lead.
+    pub fn in_copy_of(&self, project: &std::path::Path) -> Self {
+        Self { project: Some(self.project.clone().unwrap_or_else(|| project.to_path_buf())), ..self.clone() }
     }
 
     /// Decide by `mode` for every agent of the session from now on;
@@ -224,7 +235,8 @@ impl ApprovalPolicy {
     /// recorded ([`permissions::rules::record`]).
     pub fn decide_call(&self, tool: &str, args: &Value, tier: &ToolTier, cwd: Option<&std::path::Path>) -> Decision {
         let policy = self.per_tool.get(tool).copied();
-        let added = rules::Added::load(self.agent_dir.as_deref(), cwd);
+        let project_dir = self.project.as_deref().or(cwd);
+        let added = rules::Added::load(self.agent_dir.as_deref(), project_dir);
         let line = args.get("command").and_then(Value::as_str);
         let once = line.and_then(|line| added.once(line));
         let never = match line {
@@ -249,8 +261,8 @@ impl ApprovalPolicy {
             return Decision::Prompt { reason: Some(RULES_REASON.to_owned()) };
         }
         let mode = self.effective_mode();
-        let project = cwd.map(permissions::project_rules).unwrap_or_default();
-        let trusted = cwd.is_some_and(|dir| permissions::trust::trusted(self.agent_dir.as_deref(), dir));
+        let project = project_dir.map(permissions::project_rules).unwrap_or_default();
+        let trusted = project_dir.is_some_and(|dir| permissions::trust::trusted(self.agent_dir.as_deref(), dir));
         let mut commands = if trusted { project.commands.clone() } else { Vec::new() };
         commands.extend(added.allowed_commands().cloned());
         let mut verdict = project.over(&self.rules).judge(tool, args, tier.tier, mode == ApprovalMode::AlwaysAsk, &commands);
@@ -580,5 +592,24 @@ mod tests {
         allow_once("rm -rf target");
         assert_eq!(policy.decide_call("bash", &bash("rm -rf target"), &tier(Tier::Exec), None), Decision::Allow, "past the Never rule, once");
         assert!(matches!(policy.decide_call("bash", &bash("rm -rf target"), &tier(Tier::Exec), None), Decision::Deny(_)), "used up");
+    }
+
+    #[test]
+    fn a_worker_in_its_own_copy_follows_the_projects_rules() {
+        let (agent_dir, project, copy) =
+            (crate::session::testing::TempDir::new(), crate::session::testing::TempDir::new(), crate::session::testing::TempDir::new());
+        let mut lead = ApprovalPolicy::new(ApprovalMode::Write);
+        lead.agent_dir = Some(agent_dir.path().to_path_buf());
+        permissions::trust::set(agent_dir.path(), project.path(), true).unwrap();
+        permissions::trust::set(agent_dir.path(), copy.path(), true).unwrap();
+        rules::add(&rules::project_file(project.path()), rules::Rule::new(rules::Target::Command, rules::Effect::Allow, vec!["cargo test *".into()], None)).unwrap();
+        rules::add(&rules::project_file(copy.path()), rules::Rule::new(rules::Target::Command, rules::Effect::Allow, vec!["make *".into()], None)).unwrap();
+        let worker = lead.in_copy_of(project.path());
+        let nested = worker.in_copy_of(copy.path());
+        let (exec, bash) = (tier(Tier::Exec), |line: &str| json!({ "command": line }));
+        for policy in [&worker, &nested] {
+            assert_eq!(policy.decide_call("bash", &bash("cargo test -p x"), &exec, Some(copy.path())), Decision::Allow, "the project's rule");
+            assert_eq!(policy.decide_call("bash", &bash("make all"), &exec, Some(copy.path())), Decision::Prompt { reason: None }, "not its copy's");
+        }
     }
 }
