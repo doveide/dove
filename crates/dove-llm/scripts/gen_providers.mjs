@@ -116,6 +116,10 @@ const NON_CHAT_KINDS = new Set(["image", "tts", "stt", "embedding", "video", "re
 const LEFT_OUT = new Set(["typesafe", "liquid", "nace"]);
 const leftOut = id => LEFT_OUT.has(id) || authById[id]?.login?.clientId?.value === app;
 
+// Venice lists claude-opus-4-5. The stale, unpriced spelling creates a
+// second Opus 4.5 row and can be picked instead of the advertised model.
+const RETIRED_MODELS = { venice: new Set(["claude-opus-45"]) };
+
 /** Wire and base URL of providers the upstream bundles no chat rows for (from
  * `provider-models/*.ts` and `cache-provider-id.ts`). */
 const ROUTES = {
@@ -415,7 +419,8 @@ for (const id of ids) {
 	const auth = authById[id];
 	if (!entry && !auth) continue;
 	const extra = (EXTRA_MODELS[id] ?? []).filter(row => !allModels[id]?.[row.id]);
-	const rows = [...Object.values(allModels[id] ?? {}), ...extra].filter(isChat);
+	const retired = RETIRED_MODELS[id];
+	const rows = [...Object.values(allModels[id] ?? {}), ...extra].filter(row => isChat(row) && !retired?.has(wireId(row)));
 	const providerRoute = route(id, rows);
 	const spec = { id, name: NAMES[id] ?? auth?.name ?? entry?.discovery?.label ?? id };
 	const position = roster.indexOf(id);
