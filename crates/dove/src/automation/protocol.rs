@@ -1,11 +1,14 @@
 //! The automation protocol: one JSON object per line in each direction.
 //!
 //! A request names its command in `cmd` and may carry an `id`, echoed in the
-//! response: `{"id":1,"cmd":"key","keys":"ctrl-p"}`, and a `window`: `"dock"`
-//! sends it to the desktop dock's window instead of the main one,
-//! `"heads_up"`, `"drive_bar"`, `"drive_outline"` and `"drive_steps"` to the
-//! windows shown while an agent drives input (`crate::driving`). A
-//! response is `{"id":1,"ok":true,…}` or `{"id":1,"ok":false,"error":"…"}`.
+//! response: `{"id":1,"cmd":"key","keys":"ctrl-p"}`, and a `window`. Without
+//! one (or with `"main"`) it goes to the project window in front, the one
+//! `state` describes and `screenshot` captures; a number picks a project
+//! window by its place in `state`'s `windows` (in the order they opened,
+//! from 0); `"dock"` sends it to the desktop dock's window, `"heads_up"`,
+//! `"drive_bar"`, `"drive_outline"` and `"drive_steps"` to the windows
+//! shown while an agent drives input (`crate::driving`). A response is
+//! `{"id":1,"ok":true,…}` or `{"id":1,"ok":false,"error":"…"}`.
 
 use std::path::PathBuf;
 
@@ -26,8 +29,11 @@ pub struct Request {
 /// The window a request drives.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Target {
+    /// The project window in front: the one the user last worked in.
     #[default]
     Main,
+    /// A project window by its place among them, in the order they opened.
+    Project(usize),
     /// The desktop dock's window, while it is open.
     Dock,
     /// The computer tool's heads-up, while it shows.
@@ -217,9 +223,13 @@ pub fn parse_request(line: &str) -> Result<Request, String> {
             "drive_bar" => Target::DriveBar,
             "drive_outline" => Target::DriveOutline,
             "drive_steps" => Target::DriveSteps,
-            _ => return Err(format!("unknown window \"{name}\": main, dock, heads_up, drive_bar, drive_outline or drive_steps")),
+            _ => return Err(format!("unknown window \"{name}\": main, dock, heads_up, drive_bar, drive_outline, drive_steps or a project window's number")),
         },
-        Some(other) => return Err(format!("unknown window {other}: a name such as \"main\" or \"dock\"")),
+        Some(Value::Number(number)) => match number.as_u64().and_then(|n| usize::try_from(n).ok()) {
+            Some(n) => Target::Project(n),
+            None => return Err(format!("unknown window {number}: a project window's number counts from 0")),
+        },
+        Some(other) => return Err(format!("unknown window {other}: a name such as \"main\" or \"dock\", or a project window's number")),
     };
     let command = serde_json::from_value(Value::Object(object)).map_err(|error| error.to_string())?;
     Ok(Request { id, window, command })
@@ -404,6 +414,8 @@ mod tests {
         assert_eq!(parse_request(r#"{"cmd":"state","window":"dock"}"#).unwrap().window, Target::Dock);
         assert_eq!(parse_request(r#"{"cmd":"state","window":"heads_up"}"#).unwrap().window, Target::HeadsUp);
         assert_eq!(parse_request(r#"{"cmd":"state","window":"drive_steps"}"#).unwrap().window, Target::DriveSteps);
+        assert_eq!(parse_request(r#"{"cmd":"screenshot","path":"a.png","window":1}"#).unwrap().window, Target::Project(1));
+        assert!(parse_request(r#"{"cmd":"state","window":-1}"#).is_err());
         assert!(parse_request(r#"{"cmd":"state","window":"side"}"#).is_err());
         assert!(parse_request("not json").unwrap_err().starts_with("invalid JSON"));
         assert!(parse_request("[1]").is_err());
