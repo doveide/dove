@@ -14,7 +14,9 @@
 //! agents' browser" ([`ShowBrowser`]) brings it back. It closes when the
 //! session ends; several sessions stack. Once its task's turn is over
 //! (Done, Idle, failed) it says Ended with the last page, without Pause,
-//! Stop or Take over, until the agent uses the browser again.
+//! Stop or Take over, and folds to its chip; folded or hidden then, it
+//! stays so (over project switches too) until the agent uses the browser
+//! again.
 //!
 //! Sessions come from `dove_agent::tools::browser::live` through
 //! [`watch`], which [`crate::tool_watch::watch`] hands to every Flock
@@ -164,6 +166,17 @@ fn turn_over(status: Option<&dove_agents::Status>, taken: bool) -> bool {
     !taken && status.is_none_or(|status| !crate::agents::is_running(status))
 }
 
+/// The turn just ended (`was_ended` → `ended`): the window folds to its chip.
+fn folds(was_ended: bool, ended: bool) -> bool {
+    ended && !was_ended
+}
+
+/// A window put away after its turn comes back when the agent uses the
+/// browser again (an op is queued or starts), not for frames or tallies.
+fn wakes(put_away: bool, event: &LiveEvent) -> bool {
+    put_away && matches!(event, LiveEvent::Queued { .. } | LiveEvent::Step(_))
+}
+
 /// The window's name: `minecraft-clone · Build the game · Flock’s browser`.
 fn heading(cwd: &Path, task: Option<&str>, who: &str) -> String {
     let project = crate::spending::project_name(&cwd.to_string_lossy());
@@ -279,7 +292,12 @@ pub struct LiveView {
     maximized: bool,
     /// Stop was pressed; the session is closing.
     stopping: bool,
-    /// Redraws when the task's status changes (its turn ends).
+    /// The task's turn was over when last looked at.
+    was_ended: bool,
+    /// Folded or hidden while (or because) the turn was over: the agent's
+    /// next op on this browser brings the window back.
+    put_away: bool,
+    /// Follows the task's status (its turn ends).
     _owner: Vec<Subscription>,
     /// Where the header was grabbed, from the window's corner.
     grab: Point<Pixels>,
@@ -309,7 +327,7 @@ impl LiveView {
         let place = Place { right: remembered.right + offset, top: remembered.top + offset, ..remembered };
         let owned = crate::agents::AgentStore::read_global(cx).sessions().iter().find(|session| session.entity_id() == owner.session).cloned();
         let _owner = owned
-            .map(|session| vec![cx.observe(&session, |_, _, cx| cx.notify()), cx.observe_release(&session, |_, _, cx| cx.notify())])
+            .map(|session| vec![cx.observe(&session, |view, _, cx| view.follow_turn(cx)), cx.observe_release(&session, |view, _, cx| view.follow_turn(cx))])
             .unwrap_or_default();
         cx.on_release(|view: &mut Self, cx| {
             view.control.set_shown(false);
@@ -331,6 +349,8 @@ impl LiveView {
             collapsed: false,
             maximized: false,
             stopping: false,
+            was_ended: false,
+            put_away: false,
             _owner,
             grab: Point::default(),
             hold: None,
@@ -355,6 +375,18 @@ impl LiveView {
         turn_over(status, self.model.taken_over || hold.want_taken)
     }
 
+    /// The task's status changed: once its turn is over the window folds
+    /// to its chip, out of the way of the board.
+    fn follow_turn(&mut self, cx: &mut Context<Self>) {
+        let ended = self.turn_ended(self.control.hold(), cx);
+        if folds(self.was_ended, ended) {
+            self.collapsed = true;
+            self.put_away = true;
+        }
+        self.was_ended = ended;
+        cx.notify();
+    }
+
     fn who(&self) -> &str {
         self.agent.as_deref().unwrap_or("Flock")
     }
@@ -365,6 +397,9 @@ impl LiveView {
         for event in batch {
             if let LiveEvent::Frame { jpeg, .. } = &event {
                 self.pending = Some(jpeg.clone());
+            }
+            if wakes(self.put_away, &event) {
+                self.show(cx);
             }
             changed |= self.model.apply(event, now);
         }
@@ -411,6 +446,7 @@ impl LiveView {
     fn show(&mut self, cx: &mut Context<Self>) {
         self.hidden = false;
         self.collapsed = false;
+        self.put_away = false;
         self.control.set_shown(true);
         self.decode(cx);
         cx.notify();
@@ -418,6 +454,7 @@ impl LiveView {
 
     fn hide(&mut self, cx: &mut Context<Self>) {
         self.hidden = true;
+        self.put_away |= self.turn_ended(self.control.hold(), cx);
         self.control.set_shown(false);
         cx.notify();
         cx.defer(|cx| cx.refresh_windows());
@@ -496,6 +533,7 @@ impl LiveView {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
                 view.collapsed = true;
+                view.put_away |= view.turn_ended(view.control.hold(), cx);
                 cx.notify();
             }))
             .child(div().size(px(6.)).rounded_full().bg(pill_color))
@@ -1052,6 +1090,26 @@ mod tests {
         assert!(turn_over(None, false), "the task is gone");
         assert_eq!(ended_line("http://localhost:5175/"), "Ended · localhost:5175");
         assert_eq!(ended_line(""), "Ended");
+    }
+
+    #[test]
+    fn ended_windows_stay_put_away_until_the_agent_browses_again() {
+        assert!(folds(false, true), "the turn ends: fold to the chip");
+        assert!(!folds(true, true), "still over (a redraw, a project switch): no change");
+        assert!(!folds(false, false) && !folds(true, false));
+        let step = LiveEvent::Step(dove_agent::tools::browser::live::LiveStep {
+            call_id: "c".into(),
+            op: "click".into(),
+            caption: "Clicking “Play”".into(),
+            action: true,
+            burst: 1,
+            index: 1,
+        });
+        assert!(wakes(true, &step), "the agent uses the browser again");
+        assert!(wakes(true, &LiveEvent::Queued { burst: 2, ops: 1 }));
+        assert!(!wakes(false, &step), "a window the user hid while live stays hidden");
+        assert!(!wakes(true, &LiveEvent::Url("http://localhost:5173/".into())));
+        assert!(!wakes(true, &LiveEvent::Frame { jpeg: Arc::from(&[][..]), viewport: (1., 1.) }));
     }
 
     #[test]
