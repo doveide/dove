@@ -3,7 +3,8 @@
 //! Ctrl+Enter steers the running turn, and while dictating Enter finishes
 //! and Esc cancels. Hold Ctrl+Space to talk; Ctrl+Shift+K (Cmd+Shift+K on
 //! macOS) compacts. A steer box has no queue: Enter, like Ctrl+Enter,
-//! steers a running turn.
+//! steers a running turn. In a task's box Esc closes the popover of the
+//! box that shows, and only with none showing stops the running task.
 //!
 //! The send button's tooltip names the key the keymap binds to the
 //! prompt's Enter now ([`send_key`]), not the one dove ships with.
@@ -59,6 +60,33 @@ pub(super) fn key_action(key: Key, state: KeyState) -> KeyAction {
             steer: state.busy && (key == Key::CtrlEnter || state.sends_now),
         },
         _ => KeyAction::Ignore,
+    }
+}
+
+/// What Esc does in a task's box when dictation didn't take it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TaskEscape {
+    /// Close the popover of the box that is open (what Ask and Always
+    /// allow do): Esc means that popover, never the task.
+    ClosePopover,
+    /// Stop the running task.
+    Stop,
+    /// Not the box's key here; let it through.
+    Ignore,
+}
+
+/// Esc in a task's box in `state`, with one of its popovers `open`: the
+/// popover closes first; only with nothing open, nothing typed and a turn
+/// running does Esc stop the task.
+pub(super) fn task_escape(state: KeyState, open: bool) -> TaskEscape {
+    if state.dictating {
+        TaskEscape::Ignore
+    } else if open {
+        TaskEscape::ClosePopover
+    } else if state.busy && !state.has_content {
+        TaskEscape::Stop
+    } else {
+        TaskEscape::Ignore
     }
 }
 
@@ -161,6 +189,19 @@ mod tests {
     fn escape_is_left_alone_without_dictation() {
         assert_eq!(key_action(Key::Escape, idle()), KeyAction::Ignore);
         assert_eq!(key_action(Key::Escape, busy()), KeyAction::Ignore);
+    }
+
+    #[test]
+    fn escape_closes_an_open_popover_and_never_stops_the_task_then() {
+        let working = KeyState { busy: true, ..KeyState::default() };
+        assert_eq!(task_escape(working, true), TaskEscape::ClosePopover);
+        // The popover closed, the next Esc stops.
+        assert_eq!(task_escape(working, false), TaskEscape::Stop);
+        // Idle there is nothing to stop; with text typed Esc keeps it.
+        assert_eq!(task_escape(KeyState::default(), false), TaskEscape::Ignore);
+        assert_eq!(task_escape(KeyState { has_content: true, ..working }, false), TaskEscape::Ignore);
+        assert_eq!(task_escape(KeyState { has_content: true, ..working }, true), TaskEscape::ClosePopover);
+        assert_eq!(task_escape(KeyState { dictating: true, ..working }, true), TaskEscape::Ignore);
     }
 
     #[test]

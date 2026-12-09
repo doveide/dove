@@ -1411,6 +1411,14 @@ impl Render for AgentsPage {
             .id("agents-page")
             .key_context("AgentsPage")
             .track_focus(&self.focus_handle)
+            // An open popover takes Esc before the open task's box would
+            // take it as Stop.
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() && this.popup.take().is_some() {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .on_key_down(cx.listener(Self::key_down))
             .on_action(cx.listener(Self::open_selected))
             .on_action(cx.listener(Self::allow_selected))
