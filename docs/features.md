@@ -819,8 +819,11 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   values, kept in `.dove/settings.json` and committed with it; a project value wins and the
   row says so. A change that needs a restart shows a banner with Restart now. **Edit
   settings.json** opens the file with a banner and every option described as you type; a file
-  that stops being valid JSON is never written over. **Import from VS Code or Cursor** brings
-  their settings, keys, theme and language servers across (backing up `settings.json` first).
+  that stops being valid JSON (the user's or a project's) is never written over: dove keeps
+  the settings it held, and the file's banner, a banner on the Settings page (with Open) and,
+  at launch, a notice say why. A byte order mark before the JSON is fine. **Import from VS Code
+  or Cursor** brings their settings, keys, theme and language servers across (backing up
+  `settings.json` first).
   - **General:** when Dove opens (reopen every project, the last one, or none), language
     (English), check for updates (only checks; About and the gear say when a new version is
     out), run Dove as administrator (Windows, off by default: the profiler then records without

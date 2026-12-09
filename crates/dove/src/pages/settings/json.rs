@@ -9,7 +9,12 @@
 use std::path::Path;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::Icon;
+use gpui_kit::component::{
+    Icon, Sizable as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    notification::{Notification, NotificationType},
+};
 use gpui_kit::*;
 use serde_json::{Map, Value, json};
 
@@ -142,11 +147,20 @@ pub fn banner(path: &Path, cx: &App) -> Option<AnyElement> {
     }
     let t = tokens(cx);
     let project = path.parent().and_then(Path::file_name).is_some_and(|dir| dir == ".dove");
-    let text = if project {
-        "This project's own settings, the same as the Settings screen's. Changes apply when you save."
+    // Saved with a mistake in it: the settings it held last stay.
+    let error = if project {
+        path.parent().and_then(Path::parent).and_then(store::project_error)
     } else {
-        "Same settings as the Settings screen. Changes apply when you save."
+        crate::settings::user_file_error()
     };
+    let text: SharedString = match (&error, project) {
+        (Some(why), _) => {
+            format!("dove can't read this file ({why}). Until it's fixed, dove keeps the settings it had and saves no change to it.").into()
+        }
+        (None, true) => "This project's own settings, the same as the Settings screen's. Changes apply when you save.".into(),
+        (None, false) => "Same settings as the Settings screen. Changes apply when you save.".into(),
+    };
+    let hue = if error.is_some() { t.warning } else { t.blue };
     Some(
         div()
             .flex()
@@ -156,12 +170,11 @@ pub fn banner(path: &Path, cx: &App) -> Option<AnyElement> {
             .w_full()
             .px(px(14.))
             .py(px(8.))
-            .bg(with_alpha(t.blue, 0x14))
+            .bg(with_alpha(hue, 0x14))
             .border_b_1()
             .border_color(t.veil(0x0f))
-            .child(Icon::new(IconName::Settings).size(px(19.)).text_color(t.blue))
-            .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child(text))
-            .child(div().flex_1())
+            .child(Icon::new(if error.is_some() { IconName::TriangleAlert } else { IconName::Settings }).size(px(19.)).text_color(hue))
+            .child(div().flex_1().min_w_0().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child(text))
             .child(
                 div()
                     .id("open-settings-screen")
@@ -175,6 +188,37 @@ pub fn banner(path: &Path, cx: &App) -> Option<AnyElement> {
             )
             .into_any_element(),
     )
+}
+
+/// dove started with a settings.json it can't read (`why`): it says so in
+/// the first window until dismissed, with Open settings.json.
+pub fn unreadable_notice(why: String, window: &mut Window, cx: &mut App) {
+    let notification = Notification::new()
+        .with_type(NotificationType::Warning)
+        .title("dove can't read settings.json")
+        .message(format!("{why}. Until it's fixed, dove starts with the default settings and saves no change to the file."))
+        .autohide(false)
+        .content(|_, _, cx| {
+            h_flex()
+                .mt(px(8.))
+                .child(
+                    Button::new("settings-unreadable-open")
+                        .primary()
+                        .small()
+                        .label("Open settings.json")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            if let Some(workspace) = cx.try_global::<crate::panes::PaneDeps>().map(|deps| deps.workspace.clone()) {
+                                let file = store::user_file();
+                                window.defer(cx, move |window, cx| {
+                                    let _ = workspace.update(cx, |workspace, cx| workspace.open_file(file, window, cx));
+                                });
+                            }
+                            this.dismiss(window, cx);
+                        })),
+                )
+                .into_any_element()
+        });
+    window.push_notification(notification, cx);
 }
 
 #[cfg(test)]
