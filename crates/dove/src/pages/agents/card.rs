@@ -544,6 +544,38 @@ impl AgentsPage {
                     .into_any_element(),
             );
         }
+        // Stopped before its end: what it left in the project, and Resume.
+        if let Outcome::Stopped { files } = task.outcome {
+            let (review, resume) = (session.clone(), session.clone());
+            let line = match files {
+                0 => "Stopped before it finished".to_string(),
+                files => format!("Stopped · {} changed in the project", board::files_label(files)),
+            };
+            return Some(
+                section(7., 9.)
+                    .child(
+                        div()
+                            .flex()
+                            .w_full()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(Icon::new(IconName::CircleStop).size(px(13.)).text_color(t.text_secondary))
+                            .child(div().flex_1().min_w_0().text_size(px(12.)).line_height(px(17.)).text_color(t.text).child(line)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().flex_1())
+                            .when(files > 0, |this| {
+                                this.child(Btn::new("stopped-review", "Review").on_click(cx.listener(move |this, _, window, cx| this.review(review.clone(), window, cx))))
+                            })
+                            .child(Btn::new("stopped-resume", "Resume").primary().on_click(cx.listener(move |this, _, _, cx| this.resume_stopped(&resume, cx)))),
+                    )
+                    .into_any_element(),
+            );
+        }
         if let Some(compacting) = &card.compacting {
             let what = match compacting.messages {
                 0 => format!("Compacting · {} earlier {}", compacting.turns, if compacting.turns == 1 { "turn" } else { "turns" }),
@@ -691,7 +723,10 @@ impl AgentsPage {
                 cx.notify();
             }))
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_task(session.clone(), window, cx)))
-            .child(Icon::new(IconName::Check).size(px(14.)).text_color(t.green))
+            .map(|this| match card.task.outcome {
+                Outcome::Stopped { .. } => this.child(Icon::new(IconName::CircleStop).size(px(14.)).text_color(t.text_secondary)),
+                _ => this.child(Icon::new(IconName::Check).size(px(14.)).text_color(t.green)),
+            })
             .child(
                 div()
                     .flex()
@@ -706,7 +741,24 @@ impl AgentsPage {
                             .items_center()
                             .gap(px(5.))
                             .children(roles.into_iter().map(|role| role_icon(role, if role == Role::Worker || role == Role::Ai { 13. } else { 15. }, &t)))
-                            .child(div().text_size(px(11.5)).text_color(t.text_muted).child(card.task.outcome.label())),
+                            .child(div().text_size(px(11.5)).text_color(t.text_muted).child(card.task.outcome.label()))
+                            .when(matches!(card.task.outcome, Outcome::Stopped { .. }), |this| {
+                                let resume = card.task.session.clone();
+                                this.child(
+                                    div()
+                                        .id(("done-card-resume", id.as_u64()))
+                                        .control(gpui_kit::accesskit::Role::Button, "Resume", &t)
+                                        .text_size(px(11.5))
+                                        .text_color(t.blue)
+                                        .cursor_pointer()
+                                        .hover(|this| this.underline())
+                                        .child("Resume")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.resume_stopped(&resume, cx);
+                                        })),
+                                )
+                            }),
                     ),
             )
             .child(if hovered {
@@ -821,6 +873,13 @@ impl AgentsPage {
                 session.prompt("That failed. Look at what went wrong and try again.".into(), Vec::new(), cx);
             }
         });
+        cx.notify();
+    }
+
+    /// Resume a stopped task: its lead goes on where it was stopped, and
+    /// sets its agents going again with what they had saved.
+    pub(super) fn resume_stopped(&mut self, session: &Entity<crate::agents::AgentSession>, cx: &mut Context<Self>) {
+        session.update(cx, |session, cx| session.prompt(crate::tasks::GO_ON.into(), Vec::new(), cx));
         cx.notify();
     }
 }

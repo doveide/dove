@@ -153,6 +153,9 @@ pub struct TaskView {
     menu: Option<(Entity<Menu>, Subscription)>,
     symbol_picker: Option<(Entity<SymbolPicker>, Subscription)>,
     context_card: bool,
+    /// The unfinished changes the stopped agents saved, read once for the
+    /// card under the log of each stop (by session and first item).
+    pub(super) saved: HashMap<(EntityId, usize), Vec<dove_agent::isolation::SavedChange>>,
     /// Text to send once the rewind it waits for has landed.
     queued: Option<(String, Vec<Attachment>)>,
     /// What you wrote to each agent, by task and agent: its chat shows it
@@ -231,6 +234,7 @@ impl TaskView {
             menu: None,
             symbol_picker: None,
             context_card: false,
+            saved: HashMap::new(),
             queued: None,
             said: HashMap::new(),
             redraw_due: Cell::new(None),
@@ -683,7 +687,7 @@ impl TaskView {
     /// "Continue", "Try again": the chat shown goes on where it stopped. In
     /// an agent's own chat that agent does: the lead writes to it.
     pub(super) fn go_on(&mut self, cx: &mut Context<Self>) {
-        let text = "Go on where you left off.".to_string();
+        let text = tasks::GO_ON.to_string();
         match self.agent.clone() {
             Some(agent) => self.message_agent_with(agent, text, Vec::new(), cx),
             None => self.session.update(cx, |session, cx| session.prompt(text, Vec::new(), cx)),

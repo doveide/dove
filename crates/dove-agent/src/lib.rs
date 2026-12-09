@@ -43,10 +43,12 @@ pub use session::{
 };
 pub use subagent::{AgentDef, SubagentSpawner, TaskResult, TaskSpec, bundled_definition, discover_agents, worker_transcript};
 /// Isolated agents' changes kept for the user (`merge: "review"`, or a
-/// conflict): list, merge or discard them.
+/// conflict): list, merge or discard them; and the unfinished changes of
+/// agents that stopped, saved as patches: list or apply them.
 pub mod isolation {
     pub use crate::subagent::isolation::{
-        HeldMerge, MergeMode, default_merge, discard_held, held_merges, merge_held, set_default_merge,
+        HeldMerge, MergeMode, SavedChange, apply_saved, default_merge, discard_held, held_merges, merge_held, saved_changes,
+        set_default_merge,
     };
 }
 pub use tools::{

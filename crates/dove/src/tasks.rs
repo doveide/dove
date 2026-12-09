@@ -21,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dove_agents::{Item, PlanStatus, Status, Subagent, TaskState, ToolKind};
+use dove_agents::{Item, PlanStatus, RunOutcome, Status, Subagent, TaskState, ToolKind};
 use gpui_kit::*;
 
 use crate::{
@@ -371,13 +371,14 @@ pub fn summarize(session: &Entity<AgentSession>, cx: &App) -> TaskSummary {
         cost: crate::spending::task_cost(s),
         failure,
         // A task on a branch of its own came to what its branch changed.
-        outcome: Outcome::of(
-            answer,
-            branch::of(session, cx).map(|branch| branch.files).filter(|files| *files > 0).unwrap_or(files),
-            s.merged_held() || branch::merged(session, cx),
-            undone(session, cx),
-            on_branch.is_some(),
-        ),
+        outcome: {
+            let files = branch::of(session, cx).map(|branch| branch.files).filter(|files| *files > 0).unwrap_or(files);
+            if was_stopped(s) && !undone(session, cx) {
+                Outcome::Stopped { files }
+            } else {
+                Outcome::of(answer, files, s.merged_held() || branch::merged(session, cx), undone(session, cx), on_branch.is_some())
+            }
+        },
         agents,
     }
 }
@@ -565,6 +566,11 @@ pub fn failure(status: &Status, agents: &[Subagent]) -> Option<Failure> {
 /// What the runtime says of an agent whose run was cut off: its task was
 /// stopped (Stop, "Stop, keep changes") while it ran.
 const ABORTED: &str = "Aborted.";
+
+/// Whether an agent with `status` was cut off by its task's stop.
+pub fn aborted(status: &Status) -> bool {
+    matches!(status, Status::Failed(error) if &**error == ABORTED)
+}
 
 /// A subagent's role, by the agent definition it runs.
 pub fn agent_role(agent: &Subagent) -> Role {
@@ -1114,7 +1120,7 @@ fn until_read(column: Column, unread: bool) -> Column {
 }
 
 /// What became of a finished task, as its row says: "Kept · 4 files",
-/// "Merged · 6 files", "On its branch · 2 files", "Answered".
+/// "Merged · 6 files", "On its branch · 2 files", "Answered", "Stopped".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// Its changes were kept.
@@ -1129,6 +1135,8 @@ pub enum Outcome {
     Answered,
     /// It ran to its end with nothing to keep.
     Done,
+    /// It was stopped before its end, with `files` changed: Resume goes on.
+    Stopped { files: usize },
 }
 
 impl Outcome {
@@ -1159,10 +1167,27 @@ impl Outcome {
             Outcome::OnBranch { files } => ("On its branch", files),
             Outcome::Answered => return "Answered".into(),
             Outcome::Done => return "Done".into(),
+            Outcome::Stopped { files: 0 } => return "Stopped".into(),
+            Outcome::Stopped { files } => ("Stopped", files),
         };
         if files == 1 { format!("{word} · 1 file") } else { format!("{word} · {files} files") }
     }
 }
+
+/// Whether a task whose lead is in `status` was stopped: its latest run
+/// ended `outcome` Stopped, and nothing of it runs or waits for Resume.
+pub fn stopped(status: &Status, outcome: Option<&RunOutcome>) -> bool {
+    !crate::agents::is_running(status) && *status != Status::Interrupted && outcome == Some(&RunOutcome::Stopped)
+}
+
+/// [`stopped`] for `session`'s task.
+pub fn was_stopped(session: &AgentSession) -> bool {
+    let outcome = session.flow().and_then(|flow| flow.run.as_ref()).and_then(|run| run.finished.as_ref()).map(|finished| &finished.outcome);
+    stopped(session.status(), outcome)
+}
+
+/// What Resume and Continue tell a stopped task.
+pub const GO_ON: &str = "Go on where you left off.";
 
 /// Whether `task` matches a search: every word of `query` in its title,
 /// its agents' lines, its chat or the names of the files it changed,
@@ -1839,12 +1864,12 @@ pub fn age(elapsed: Duration, coarse: bool) -> String {
 mod tests {
     use std::{sync::Arc, time::Duration};
 
-    use dove_agents::{BoardTask, Item, ItemId, PlanEntry, PlanStatus, Status, TaskState, ToolCall, ToolKind, ToolStatus};
+    use dove_agents::{BoardTask, Item, ItemId, PlanEntry, PlanStatus, RunOutcome, Status, TaskState, ToolCall, ToolKind, ToolStatus};
 
     use super::{
-        Answer, Column, Outcome, Pause, PlanRow, Role, age, belongs, column, failure, file_request, matches_words,
+        Answer, Column, Outcome, Pause, PlanRow, Role, aborted, age, belongs, column, failure, file_request, matches_words,
         model_note, option_for, pending_files, pending_lines, plan_rows, plan_steps, planned, provider_group, request_parts, spent,
-        until_read, works_alone,
+        stopped, until_read, works_alone,
     };
     use crate::changes::LineCounts;
     use crate::kit::StepState;
@@ -2162,6 +2187,23 @@ mod tests {
         assert_eq!(until_read(Column::Done, false), Column::Done);
         assert_eq!(until_read(Column::NeedsYou, true), Column::NeedsYou);
         assert_eq!(until_read(Column::ReadyToReview, true), Column::ReadyToReview);
+    }
+
+    #[test]
+    fn a_stopped_run_reads_as_stopped_not_done() {
+        let stopped_run = Some(&RunOutcome::Stopped);
+        // The run of F13: stopped, its lead idle, its agents aborted.
+        assert!(stopped(&Status::Idle, stopped_run));
+        assert!(stopped(&Status::Failed("Both workers are still running".into()), stopped_run));
+        // Going on again, or cut off by dove's closing (Resume shows), it isn't.
+        assert!(!stopped(&Status::Working, stopped_run));
+        assert!(!stopped(&Status::Interrupted, stopped_run));
+        assert!(!stopped(&Status::Idle, Some(&RunOutcome::Success)));
+        assert!(!stopped(&Status::Done, None));
+        assert_eq!(Outcome::Stopped { files: 0 }.label(), "Stopped");
+        assert_eq!(Outcome::Stopped { files: 8 }.label(), "Stopped · 8 files");
+        assert!(aborted(&Status::Failed("Aborted.".into())));
+        assert!(!aborted(&Status::Failed("tests fail".into())));
     }
 
     #[test]

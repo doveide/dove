@@ -15,7 +15,10 @@
 //! asked for conflict markers (`merge: "markers"`). With `merge: "review"`
 //! (or `isolation.merge: review` in `config.json`) nothing merges on its
 //! own: the change waits for the user ([`held_merges`], [`merge_held`],
-//! [`discard_held`]).
+//! [`discard_held`]). A worker that didn't finish (stopped, failed) merges
+//! nothing: its change stays as `<worker>.patch`, for the user to apply
+//! ([`saved_changes`], [`apply_saved`]) or for it to go on with when it is
+//! resumed.
 //!
 //! Elsewhere the copy is a plain directory copy (honouring `.gitignore`),
 //! and the diff is by file hashes: a file both sides changed conflicts.
@@ -787,6 +790,69 @@ pub fn discard_held(agent_dir: &Path, session: &str, worker: &str) -> Result<(),
     isolation.remove();
     let _ = fs::remove_file(&isolation.patch_path);
     Ok(())
+}
+
+/// An isolated agent that didn't finish (stopped, failed): its unfinished
+/// change saved as a patch, its copy of the project gone.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedChange {
+    /// The agent's name.
+    pub worker: String,
+    /// `<worker>.patch`.
+    pub patch: PathBuf,
+    /// The files it changes, relative to the repository's root, with `/`.
+    pub files: Vec<String>,
+}
+
+/// Every unfinished change of `session` saved as a patch, by agent name: a
+/// patch with no copy beside it (a kept copy is a [`HeldMerge`], one being
+/// worked in has its `.live` record). Blocking (file system).
+pub fn saved_changes(agent_dir: &Path, session: &str) -> Vec<SavedChange> {
+    let Ok(entries) = fs::read_dir(session_dir(agent_dir, session)) else { return Vec::new() };
+    let mut patches: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "patch"))
+        .filter(|patch| !patch.with_extension("").exists() && !patch.with_extension("json").exists() && !patch.with_extension("live").exists())
+        .collect();
+    patches.sort();
+    patches
+        .into_iter()
+        .filter_map(|patch| {
+            let worker = patch.file_stem()?.to_string_lossy().into_owned();
+            let text = fs::read_to_string(&patch).ok().filter(|text| !text.trim().is_empty())?;
+            Some(SavedChange { files: patch_files(&text), worker, patch })
+        })
+        .collect()
+}
+
+/// The files a patch changes, from its `diff --git a/<file> b/<file>`
+/// headers (`diff --flock` outside git).
+fn patch_files(text: &str) -> Vec<String> {
+    let mut files: Vec<String> = Vec::new();
+    let headers = text.lines().filter_map(|line| line.strip_prefix("diff --git ").or_else(|| line.strip_prefix("diff --flock ")));
+    for file in headers.filter_map(|header| header.split_once(" b/").map(|(_, file)| file)) {
+        if !files.iter().any(|seen| seen == file) {
+            files.push(file.to_owned());
+        }
+    }
+    files
+}
+
+/// Put `worker`'s saved change into the repository around `cwd` (three-way
+/// where the tree moved since), then remove the patch: the files it
+/// changed. A patch that doesn't apply stays, and the error says where it
+/// is. Blocking (git).
+pub fn apply_saved(agent_dir: &Path, session: &str, worker: &str, cwd: &Path) -> Result<Vec<String>, String> {
+    let patch = session_dir(agent_dir, session).join(format!("{worker}.patch"));
+    let text = fs::read_to_string(&patch).map_err(|_| format!("No saved change from {worker} in this session."))?;
+    let root = git(cwd, &["rev-parse", "--show-toplevel"])
+        .map(|top| PathBuf::from(top.trim()))
+        .map_err(|_| format!("{} is not in a git repository, so the patch {} can't be applied there.", cwd.display(), patch.display()))?;
+    git(&root, &["apply", "--3way", "--binary", "--whitespace=nowarn", &patch.to_string_lossy()])
+        .map_err(|error| format!("{worker}'s change doesn't apply to the tree ({}); it stays in {}.", error.trim(), patch.display()))?;
+    let _ = fs::remove_file(&patch);
+    Ok(patch_files(&text))
 }
 
 enum Resolution {
