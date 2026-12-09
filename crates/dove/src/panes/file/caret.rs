@@ -313,7 +313,7 @@ impl FilePanel {
                                 let (session, agent) = (chat_session.clone(), chat_agent.clone());
                                 let workspace = this.deps.workspace.clone();
                                 window.defer(cx, move |window, cx| {
-                                    let _ = workspace.update(cx, |workspace, cx| workspace.open_watch_on(session, Some(agent), window, cx));
+                                    let _ = workspace.update(cx, |workspace, cx| workspace.open_agent_chat(session, Some(agent), window, cx));
                                 });
                             })),
                     ),

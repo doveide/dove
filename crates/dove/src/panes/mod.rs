@@ -1,5 +1,5 @@
 //! The dockable panes ("blocks"): explorer, files (code and markdown),
-//! terminals, agents, the agent watch view, the git panel, the build log,
+//! terminals, agents, the git panel, the build log,
 //! problems, the test explorer and its result pane, and the welcome screen.
 //!
 //! Each pane implements gpui-component's `Panel` traits. Dove's dock chrome
@@ -31,7 +31,6 @@ pub mod skin;
 pub mod terminal;
 pub mod tests;
 pub(crate) mod tool_output;
-pub mod watch;
 pub mod welcome;
 
 use std::{
@@ -147,15 +146,12 @@ pub(crate) struct Tool {
 pub(crate) type Tools = Rc<[Tool]>;
 
 /// The tools of the pane `view`, if it is one that has any (the
-/// disassembly's reload, the Flow card's copy link, the watch view's page
-/// and pop out).
+/// disassembly's reload, the Flow card's copy link).
 pub(crate) fn tools_of(view: &AnyView, cx: &App) -> Option<Tools> {
     if let Ok(asm) = view.clone().downcast::<disasm::asm::AsmPanel>() {
         Some(asm.read(cx).tools().clone())
     } else if let Ok(card) = view.clone().downcast::<flow::FlowCardPanel>() {
         Some(card.read(cx).tools().clone())
-    } else if let Ok(watch) = view.clone().downcast::<watch::WatchPanel>() {
-        Some(watch.read(cx).tools().clone())
     } else {
         None
     }
@@ -256,13 +252,14 @@ pub fn register(cx: &mut App) {
         let deps = cx.global::<PaneDeps>().clone();
         panel_handle(cx.new(|cx| tests::detail::TestDetailPanel::new(deps, window, cx)))
     });
-    // Sessions don't outlive dove: a restored watch view removes itself.
-    register_panel(cx, watch::PANEL_NAME, |_, window, cx| {
-        let deps = cx.global::<PaneDeps>().clone();
-        panel_handle(cx.new(|cx| watch::WatchPanel::orphan(deps, window, cx)))
-    });
-    // Nor do their tool calls: a restored output pane removes itself.
+    // Tool calls don't outlive dove: a restored output pane removes itself.
     register_panel(cx, tool_output::PANEL_NAME, |_, window, cx| {
+        let deps = cx.global::<PaneDeps>().clone();
+        panel_handle(cx.new(|cx| tool_output::ToolOutputPanel::orphan(deps, window, cx)))
+    });
+    // A tab of the agent watch view dove no longer has, in a layout saved
+    // before it went, removes itself the same way.
+    register_panel(cx, "dove.watch", |_, window, cx| {
         let deps = cx.global::<PaneDeps>().clone();
         panel_handle(cx.new(|cx| tool_output::ToolOutputPanel::orphan(deps, window, cx)))
     });

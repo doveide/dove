@@ -1,4 +1,4 @@
-//! One review, several views: what the Changes pane and the watch view do
+//! One review, several views: what the Changes pane and the other view do
 //! to the same threads, and what becomes of a comment's answer when the
 //! view it was sent from is gone.
 
@@ -9,6 +9,7 @@ use dove_review::Side as ReviewSide;
 use gpui_test::TestAppContext;
 
 use super::*;
+use super::link::{revive_request, send_to_worker};
 use crate::{
     agents::tests::{end, feed, live_session},
     changes::{Who, edits::tests::edit},
@@ -85,7 +86,7 @@ fn sent(commands: &Commands) -> Vec<String> {
         .collect()
 }
 
-/// The watch view and the Changes pane each send a comment in the same
+/// The other view and the Changes pane each send a comment in the same
 /// turn; the agent answers both. Each view used to follow its own comment
 /// in its own copy of the review and hand the whole copy to the other, so
 /// one answer overwrote the other.
@@ -94,13 +95,13 @@ fn two_views_that_each_sent_a_comment_both_get_their_answers() {
     let cx = TestAppContext::single();
     let (session, _commands) = setup(&cx);
     let store = Store::in_memory();
-    let (watch, _watch_diff) = cx.update(|cx| view(&session, &store, cx));
+    let (other, _other_diff) = cx.update(|cx| view(&session, &store, cx));
     let (changes, _changes_diff) = cx.update(|cx| view(&session, &store, cx));
     cx.run_until_parked();
     cx.update(|cx| feed(&session, vec![Event::Status(Status::Working)], cx));
-    let first = cx.update(|cx| comment(&watch, "From the watch view.", cx));
+    let first = cx.update(|cx| comment(&other, "From the other view.", cx));
     cx.run_until_parked();
-    cx.update(|cx| send(&watch, first, cx));
+    cx.update(|cx| send(&other, first, cx));
     cx.run_until_parked();
     let second = cx.update(|cx| comment(&changes, "From Changes.", cx));
     assert_ne!(first, second, "the second view numbers its thread after the first's");
@@ -110,7 +111,7 @@ fn two_views_that_each_sent_a_comment_both_get_their_answers() {
     cx.update(|cx| answer(&session, format!("[{first}] Done.\n\n[{second}] Done too."), cx));
     cx.run_until_parked();
     cx.update(|cx| {
-        for view in [&watch, &changes] {
+        for view in [&other, &changes] {
             assert_eq!(state(view, first, cx), Some(ThreadState::ToCheck));
             assert_eq!(state(view, second, cx), Some(ThreadState::ToCheck));
             let review = view.read(cx).review();
@@ -127,14 +128,14 @@ fn comments_started_in_two_views_at_once_are_two_threads() {
     let cx = TestAppContext::single();
     let (session, _commands) = setup(&cx);
     let store = Store::in_memory();
-    let (watch, _watch_diff) = cx.update(|cx| view(&session, &store, cx));
+    let (other, _other_diff) = cx.update(|cx| view(&session, &store, cx));
     let (changes, _changes_diff) = cx.update(|cx| view(&session, &store, cx));
     cx.run_until_parked();
-    let (first, second) = cx.update(|cx| (comment(&watch, "One.", cx), comment(&changes, "Two.", cx)));
+    let (first, second) = cx.update(|cx| (comment(&other, "One.", cx), comment(&changes, "Two.", cx)));
     cx.run_until_parked();
     assert_ne!(first, second);
     cx.update(|cx| {
-        for view in [&watch, &changes] {
+        for view in [&other, &changes] {
             let bodies: Vec<&str> = view.read(cx).review().threads().iter().map(|thread| thread.comments[0].body.as_str()).collect();
             assert_eq!(bodies, ["One.", "Two."]);
         }
@@ -179,17 +180,17 @@ fn a_view_opened_later_follows_what_an_earlier_one_sent() {
     let cx = TestAppContext::single();
     let (session, _commands) = setup(&cx);
     let store = Store::in_memory();
-    let (watch, _watch_diff) = cx.update(|cx| view(&session, &store, cx));
+    let (other, _other_diff) = cx.update(|cx| view(&session, &store, cx));
     cx.run_until_parked();
     cx.update(|cx| feed(&session, vec![Event::Status(Status::Working)], cx));
-    let id = cx.update(|cx| comment(&watch, "Check the deadline.", cx));
-    cx.update(|cx| send(&watch, id, cx));
+    let id = cx.update(|cx| comment(&other, "Check the deadline.", cx));
+    cx.update(|cx| send(&other, id, cx));
     cx.run_until_parked();
     let (changes, _changes_diff) = cx.update(|cx| view(&session, &store, cx));
     cx.run_until_parked();
     cx.update(|cx| {
         assert!(changes.read(cx).doc().read(cx).flight_of(id).is_some());
-        assert_eq!(watch.read(cx).doc(), changes.read(cx).doc());
+        assert_eq!(other.read(cx).doc(), changes.read(cx).doc());
     });
     cx.update(|cx| answer(&session, format!("[{id}] It is now."), cx));
     cx.run_until_parked();
@@ -205,14 +206,14 @@ fn views_of_one_review_change_it_in_turn() {
     let cx = TestAppContext::single();
     let (session, _commands) = setup(&cx);
     let store = Store::in_memory();
-    let (watch, watch_diff) = cx.update(|cx| view(&session, &store, cx));
+    let (other, other_diff) = cx.update(|cx| view(&session, &store, cx));
     let (changes, changes_diff) = cx.update(|cx| view(&session, &store, cx));
     cx.run_until_parked();
-    let id = cx.update(|cx| comment(&watch, "Rename this.", cx));
+    let id = cx.update(|cx| comment(&other, "Rename this.", cx));
     // No pause between them: the second view acts on what the first did
     // before either has heard of the other's change.
     cx.update(|cx| {
-        watch.update(cx, |view, cx| {
+        other.update(cx, |view, cx| {
             view.edit(cx, |review| review.add_to_review(id)).unwrap();
             view.changed(None, cx);
         });
@@ -221,14 +222,14 @@ fn views_of_one_review_change_it_in_turn() {
             view.edit(cx, |review| review.remove_from_review(id)).unwrap();
             view.changed(None, cx);
         });
-        watch.update(cx, |view, cx| view.address_to(id, Agent::new("other", "Other"), cx));
-        for diff in [&watch_diff, &changes_diff] {
+        other.update(cx, |view, cx| view.address_to(id, Agent::new("other", "Other"), cx));
+        for diff in [&other_diff, &changes_diff] {
             diff.update(cx, |diff, cx| diff.host_changed(None, cx));
         }
     });
     cx.run_until_parked();
     cx.update(|cx| {
-        for view in [&watch, &changes] {
+        for view in [&other, &changes] {
             let thread = view.read(cx).review().thread(id).unwrap().clone();
             assert_eq!(thread.state, ThreadState::Draft);
             assert_eq!(thread.addressed_to.map(|agent| agent.name), Some("Other".to_string()));
@@ -244,11 +245,11 @@ fn any_view_stops_the_agent_working_on_a_thread() {
     let cx = TestAppContext::single();
     let (session, commands) = setup(&cx);
     let store = Store::in_memory();
-    let (watch, _watch_diff) = cx.update(|cx| view(&session, &store, cx));
+    let (other, _other_diff) = cx.update(|cx| view(&session, &store, cx));
     let (changes, _changes_diff) = cx.update(|cx| view(&session, &store, cx));
     cx.run_until_parked();
-    let id = cx.update(|cx| comment(&watch, "Check the deadline.", cx));
-    cx.update(|cx| send(&watch, id, cx));
+    let id = cx.update(|cx| comment(&other, "Check the deadline.", cx));
+    cx.update(|cx| send(&other, id, cx));
     cx.run_until_parked();
     // The agent takes the message up and starts on it.
     let text = sent(&commands).into_iter().find_map(|command| command.strip_prefix("prompt ").map(str::to_owned)).expect("the comment went out as a prompt");
@@ -263,7 +264,7 @@ fn any_view_stops_the_agent_working_on_a_thread() {
     cx.run_until_parked();
     assert_eq!(sent(&commands), ["cancel"]);
     cx.update(|cx| {
-        for view in [&watch, &changes] {
+        for view in [&other, &changes] {
             assert_eq!(state(view, id, cx), Some(ThreadState::Open));
             assert!(view.read(cx).doc().read(cx).flight_of(id).is_none());
         }
@@ -280,24 +281,24 @@ fn a_comment_being_written_moves_to_the_view_that_opens_it() {
     let (session, _commands) = setup(&cx);
     let store = Store::in_memory();
     let window = cx.update(|cx| cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty)).unwrap());
-    let (watch, _watch_diff) = cx.update(|cx| view(&session, &store, cx));
+    let (other, _other_diff) = cx.update(|cx| view(&session, &store, cx));
     let (changes, changes_diff) = cx.update(|cx| view(&session, &store, cx));
     cx.run_until_parked();
-    let id = cx.update(|cx| comment(&watch, "Half a thou", cx));
+    let id = cx.update(|cx| comment(&other, "Half a thou", cx));
     let open = |view: &Entity<ReviewThreads>, cx: &mut App| {
         let view = view.clone();
         window.update(cx, |_, window, cx| view.update(cx, |view, cx| view.open_composer(id, window, cx))).unwrap();
     };
-    cx.update(|cx| open(&watch, cx));
+    cx.update(|cx| open(&other, cx));
     cx.run_until_parked();
     cx.update(|cx| {
-        assert!(watch.read(cx).composer.is_some());
-        assert_eq!(watch.read(cx).doc().read(cx).writer(id), Some(watch.entity_id()));
+        assert!(other.read(cx).composer.is_some());
+        assert_eq!(other.read(cx).doc().read(cx).writer(id), Some(other.entity_id()));
     });
     cx.update(|cx| open(&changes, cx));
     cx.run_until_parked();
     cx.update(|cx| {
-        assert!(watch.read(cx).composer.is_none(), "the first view let go");
+        assert!(other.read(cx).composer.is_none(), "the first view let go");
         let composer = changes.read(cx).composer.as_ref().expect("the second view writes it");
         assert_eq!(composer.body.read(cx).value().as_ref(), "Half a thou");
         assert_eq!(changes.read(cx).doc().read(cx).writer(id), Some(changes.entity_id()));
@@ -311,7 +312,7 @@ fn a_comment_being_written_moves_to_the_view_that_opens_it() {
     cx.update(|_| {});
     cx.run_until_parked();
     cx.update(|cx| {
-        let thread = watch.read(cx).review().thread(id).unwrap().clone();
+        let thread = other.read(cx).review().thread(id).unwrap().clone();
         assert_eq!((thread.state, thread.kept), (ThreadState::Draft, true));
         assert_eq!(thread.comments[0].body, "Half a thou");
     });
@@ -324,10 +325,10 @@ fn the_review_is_written_once_for_all_its_views() {
     let cx = TestAppContext::single();
     let (session, _commands) = setup(&cx);
     let store = Store::in_memory();
-    let (watch, _watch_diff) = cx.update(|cx| view(&session, &store, cx));
+    let (other, _other_diff) = cx.update(|cx| view(&session, &store, cx));
     let (changes, _changes_diff) = cx.update(|cx| view(&session, &store, cx));
     cx.run_until_parked();
-    let first = cx.update(|cx| comment(&watch, "One.", cx));
+    let first = cx.update(|cx| comment(&other, "One.", cx));
     let second = cx.update(|cx| comment(&changes, "Two.", cx));
     cx.executor().advance_clock(SAVE_PAUSE * 2);
     cx.run_until_parked();
@@ -336,17 +337,17 @@ fn the_review_is_written_once_for_all_its_views() {
     cx.update(|cx| assert!(has_threads(&store, cx)));
 }
 
-/// A worker that is not running is written to through its lead: a prompt
-/// while the lead is idle, a steer while it works.
+/// A review for a worker that is not running is written to through its
+/// lead: a prompt while the lead is idle, a steer while it works.
 #[test]
-fn a_message_for_a_worker_that_finished_goes_through_its_lead() {
+fn a_review_for_a_worker_that_finished_goes_through_its_lead() {
     let cx = TestAppContext::single();
     let (session, commands) = setup(&cx);
     let worker: Arc<str> = "Server".into();
-    cx.update(|cx| send_to_worker(&session, &worker, "Why a clamp?".into(), Vec::new(), pass_on_request, cx));
+    cx.update(|cx| send_to_worker(&session, &worker, "Why a clamp?".into(), Vec::new(), cx));
     cx.update(|cx| feed(&session, vec![Event::Status(Status::Working)], cx));
-    cx.update(|cx| send_to_worker(&session, &worker, "And here?".into(), Vec::new(), pass_on_request, cx));
-    assert_eq!(sent(&commands), [format!("prompt {}", pass_on_request("Server", "Why a clamp?")), format!("steer {}", pass_on_request("Server", "And here?"))]);
+    cx.update(|cx| send_to_worker(&session, &worker, "And here?".into(), Vec::new(), cx));
+    assert_eq!(sent(&commands), [format!("prompt {}", revive_request("Server", "Why a clamp?")), format!("steer {}", revive_request("Server", "And here?"))]);
 }
 
 /// "Show full" on an earlier edit opens a view of that edit alone on the

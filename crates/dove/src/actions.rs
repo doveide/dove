@@ -155,10 +155,6 @@ actions!(
         /// The multi-agent orchestration view of the latest Flock run: the
         /// lead, its workers and what needs you.
         OrchestrationView,
-        /// In the agent watch view, the agent above or below the shown one
-        /// in its rail.
-        WatchPreviousAgent,
-        WatchNextAgent,
         /// Start a Live Share session on the project's repository: copies
         /// the link teammates join with.
         StartLiveShare,
@@ -493,9 +489,6 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("f8", NextProblem, None),
         KeyBinding::new("shift-f8", PreviousProblem, None),
         KeyBinding::new("ctrl-alt-d", ShowDisassembly, None),
-        // In the watch view, over its composer's keys too.
-        KeyBinding::new("alt-up", WatchPreviousAgent, Some(crate::panes::watch::WATCH_CONTEXT)),
-        KeyBinding::new("alt-down", WatchNextAgent, Some(crate::panes::watch::WATCH_CONTEXT)),
         // The focused block, whatever it is: each pane group takes Close for
         // its shown pane (a file asks to save first). With nothing left to
         // close, the window closes on macOS (`ProjectShell`).

@@ -79,7 +79,6 @@ pub(crate) use card::{SPLIT_CODE, Tone, UNIFIED_CODE, action, badge};
 use lanes::{LaneIndex, marker_line};
 pub(crate) use doc::{ReviewDoc, agent_store, has_threads};
 use doc::DocEvent;
-pub(crate) use link::{pass_on_request, send_to_worker};
 pub(crate) use store::Store;
 
 /// The review's keys: they work anywhere in the Changes pane.
@@ -170,8 +169,9 @@ const TYPED_KEYS: [&str; 2] = ["c", "r"];
 pub(crate) enum ReviewEvent {
     /// Something to tell the user in a sentence.
     Notice(SharedString),
-    /// Show this agent's session ("Watch Worker").
-    Watch(Entity<AgentSession>),
+    /// Show the agent's own chat ("Watch Worker"): a session's, or the
+    /// worker of that lead by name.
+    Watch(Entity<AgentSession>, Option<Arc<str>>),
 }
 
 /// The comment being written: its text, and the suggestion's.
@@ -197,8 +197,8 @@ pub(crate) enum ApplyCheck {
     Unavailable(SharedString),
 }
 
-/// The threads of the change a view shows (the Changes pane, or an agent's
-/// watch view), on that view's diff. The review is the [`ReviewDoc`]'s;
+/// The threads of the change a view shows (the Changes pane, or another
+/// view of the same change), on that view's diff. The review is the [`ReviewDoc`]'s;
 /// what is here is how this view draws it and what is being written in it.
 pub(crate) struct ReviewThreads {
     /// This entity, to tell it from the other views of its review.
@@ -1404,19 +1404,6 @@ impl ReviewThreads {
 
     pub fn close_composer_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_composer(window, cx);
-    }
-
-    /// `C`: comment on the selected lines, the line under the pointer, or
-    /// the change the keys are on.
-    pub fn comment_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(surface) = self.surface() else {
-            return;
-        };
-        let Some((file, side, lines)) = surface.read(cx).comment_target() else {
-            return;
-        };
-        surface.update(cx, |surface, cx| surface.set_selection(None, cx));
-        self.comment_on(file, side, lines, window, cx);
     }
 
     /// The review's keys on `host`, the element around the diff `this` is

@@ -65,9 +65,6 @@ pub enum Host {
     CodePanel,
     /// The Agents tab's open task.
     AgentsTab,
-    /// The watch view's transcript of one agent: the chat alone, the view
-    /// has its own chat box.
-    Transcript,
 }
 
 /// What the view tells its host.
@@ -1238,7 +1235,7 @@ impl TaskView {
     pub(super) fn plan_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let session = self.session.clone();
         match self.host {
-            Host::CodePanel | Host::Transcript => crate::pages::agents::open_task(session, window, cx),
+            Host::CodePanel => crate::pages::agents::open_task(session, window, cx),
             Host::AgentsTab => crate::pages::changes::review_task(session, None, window, cx),
         }
     }
@@ -1682,7 +1679,6 @@ impl Render for TaskView {
             self.placeholder = placeholder.clone();
             self.composer.update(cx, |composer, cx| composer.set_placeholder(placeholder, window, cx));
         }
-        let takes_drops = self.host != Host::Transcript;
         v_flex()
             .id("task-view")
             .relative()
@@ -1690,14 +1686,13 @@ impl Render for TaskView {
             .size_full()
             // Files dropped anywhere on the chat attach to its box. Its
             // popovers occlude, so a drop on them is refused on purpose.
-            .when(takes_drops, |view| {
-                view.group(DROP_GROUP).on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                    this.composer.update(cx, |composer, cx| {
-                        composer.add_paths(paths.paths().to_vec(), cx);
-                        composer.focus(window, cx);
-                    });
-                }))
-            })
+            .group(DROP_GROUP)
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.composer.update(cx, |composer, cx| {
+                    composer.add_paths(paths.paths().to_vec(), cx);
+                    composer.focus(window, cx);
+                });
+            }))
             .children(flow)
             .children(paused)
             .children(pinned)
@@ -1705,12 +1700,12 @@ impl Render for TaskView {
             .child(div().relative().flex_1().min_h_0().w_full().child(chat).child(watch).child(chat_scrollbar(&self.list, &t)).children(latest))
             .children(loose)
             .children(if self.agent.is_none() { super::queued::queued_rows(&self.session, &self.composer, &t, cx) } else { None })
-            .children((self.host != Host::Transcript).then(|| div().flex_none().w_full().px(px(10.)).pb(px(10.)).child(self.composer.clone())))
-            .children((self.host != Host::Transcript && busy).then(|| super::queued::hint(&t)))
+            .child(div().flex_none().w_full().px(px(10.)).pb(px(10.)).child(self.composer.clone()))
+            .children(busy.then(|| super::queued::hint(&t)))
             .children(self.menu.as_ref().map(|(menu, _)| menu_overlay(menu, cx)))
             .children(self.symbol_picker.as_ref().map(|(picker, _)| deferred(picker.clone()).with_priority(2)))
             .children(card)
-            .when(takes_drops, |view| view.child(drop_target(&t)))
+            .child(drop_target(&t))
     }
 }
 

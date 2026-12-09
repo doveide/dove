@@ -397,7 +397,7 @@ mod tests {
         let regions = fold_regions(&diff, &new);
         // It is behind the middle fold; revealing it there shows it.
         assert_eq!(fold_hiding(&regions, &[], Mode::Unified, found[0].row), Some(1));
-        let input = SheetInput { mode: Mode::Unified, rows: diff.row_count(), regions: &regions, open: &[], wrapped: None, hosts: &[], strips: &[] };
+        let input = SheetInput { mode: Mode::Unified, rows: diff.row_count(), regions: &regions, open: &[], wrapped: None, hosts: &[] };
         assert_eq!(Sheet::of_rows(&input).row_top(found[0].row, None), None);
         let mut open = vec![FoldOpen::default(); 3];
         open[1].reveal(found[0].row - regions[1].rows.start, regions[1].len());

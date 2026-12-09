@@ -1105,7 +1105,7 @@ impl Render for FlowCardPanel {
                         let session = session.clone();
                         let workspace = workspace.clone();
                         window.defer(cx, move |window, cx| {
-                            let _ = workspace.update(cx, |workspace, cx| workspace.open_watch(session, window, cx));
+                            let _ = workspace.update(cx, |workspace, cx| workspace.open_session(session, window, cx));
                         });
                     })
                     .into_any_element()

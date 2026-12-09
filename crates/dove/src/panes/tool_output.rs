@@ -1,6 +1,6 @@
 //! A tool call's whole output, read-only, in an editor: "Show full output →"
-//! under a command in the chat's work log, or a row of the watch view's
-//! Activity. It follows the call while it runs. Calls don't outlive dove,
+//! under a command in the chat's work log. It follows the call while it
+//! runs. Calls don't outlive dove,
 //! so a pane restored from a layout removes itself.
 
 use dove_agents::{Item, ItemId, ToolCall};

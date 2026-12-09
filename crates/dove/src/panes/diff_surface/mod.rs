@@ -19,7 +19,7 @@
 //!
 //! The surface knows nothing about where a change came from: it reads a
 //! [`ChangeSet`]. A host puts it in a pane: the Changes pane
-//! (`panes::changes_view`) and the watch view's Diff (`panes::watch`);
+//! (`panes::changes_view`);
 //! the Changes view's page draws its own diff and borrows only the
 //! syntax colours ([`compute`]). The work log's first rows of an edit
 //! (`panes::agent::worklog`) open here with Show full. A host may
@@ -73,9 +73,6 @@ pub(crate) use tree::{Shown, TreeFile, TreeRow, row_of, shown, tree_rows};
 pub(crate) const LANE: f32 = 26.;
 /// One line-number column.
 pub(crate) const NUMBER: f32 = 38.;
-/// The compact gutter's one line-number column (a narrow host's, the watch
-/// view's inspector): the new line's number, or a removed line's old one.
-const NUMBER_COMPACT: f32 = 32.;
 /// The column of the edge bar.
 pub(crate) const EDGE: f32 = 14.;
 /// Between the edge bar's column and the code.
@@ -134,9 +131,6 @@ pub enum SurfaceEvent {
     /// drag down it), or Comment was asked for on a change or on the
     /// selected lines.
     Comment { file: FileId, side: Side, lines: Range<usize> },
-    /// Ask the agent the host named ([`DiffSurface::set_asks`]) about these
-    /// lines: Ask was pressed on the selected lines.
-    Ask { file: FileId, side: Side, lines: Range<usize> },
 }
 
 /// What a host draws inside the surface. The surface makes the room and
@@ -312,8 +306,6 @@ pub(crate) struct Geometry {
     pub code: f32,
     /// The width of the line-number columns before the edge bar.
     pub numbers: f32,
-    /// One line-number column in unified (see [`DiffSurface::set_compact`]).
-    pub compact: bool,
     /// The advance of one column of the code font.
     pub advance: f32,
     /// Columns of code a cell has room for.
@@ -321,17 +313,15 @@ pub(crate) struct Geometry {
 }
 
 impl Geometry {
-    fn new(width: f32, height: f32, mode: Mode, advance: f32, compact: bool) -> Self {
+    fn new(width: f32, height: f32, mode: Mode, advance: f32) -> Self {
         let content = (width - RULER).max(0.);
-        let compact = compact && mode == Mode::Unified;
         let (cell, numbers) = match mode {
-            Mode::Unified if compact => (content, NUMBER_COMPACT),
             Mode::Unified => (content, 2. * NUMBER),
             Mode::Split => (((content - 1.) / 2.).floor().max(0.), NUMBER),
         };
         let code = LANE + numbers + EDGE + CODE_GAP;
         let columns = if advance > 0. { ((cell - code - CODE_PAD) / advance).floor().max(1.) as u32 } else { 80 };
-        Self { width, height, mode, cell, code, numbers, compact, advance, columns }
+        Self { width, height, mode, cell, code, numbers, advance, columns }
     }
 
     /// The left edge of the cell of `side` (in unified there is one cell).
@@ -492,8 +482,6 @@ pub struct DiffSurface {
     pub(crate) mode: Mode,
     pub(crate) wrap: bool,
     hide_whitespace: bool,
-    /// One line-number column (unified only), for a narrow host.
-    compact: bool,
     all_open: bool,
     pub(crate) geometry: Geometry,
     scroll: Scroll,
@@ -527,9 +515,6 @@ pub struct DiffSurface {
     /// Lines the host is commenting on: their lane and numbers are tinted
     /// as picked lines are.
     pub(crate) commenting: Option<(FileId, Side, Range<usize>)>,
-    /// Who a line selection's bar offers to ask about its lines ("Flock"):
-    /// the agent whose change the host shows.
-    pub(crate) asks: Option<SharedString>,
     /// A line to bring on screen once its file's rows are read, and the
     /// host's row under it that must show too.
     reveal: Option<(FileId, Side, usize, Option<u64>)>,
@@ -605,9 +590,8 @@ impl DiffSurface {
             mode: Mode::Unified,
             wrap: false,
             hide_whitespace: false,
-            compact: false,
             all_open: false,
-            geometry: Geometry::new(0., 0., Mode::Unified, 0., false),
+            geometry: Geometry::new(0., 0., Mode::Unified, 0.),
             scroll: Scroll::new(),
             scroll_x: 0.,
             wanted: VecDeque::new(),
@@ -632,7 +616,6 @@ impl DiffSurface {
             host: None,
             host_heights: HashMap::new(),
             commenting: None,
-            asks: None,
             reveal: None,
             show_host: None,
             empty_slot: None,
@@ -720,26 +703,6 @@ impl DiffSurface {
     /// does not know what else there is to compare, its host does.
     pub fn set_empty_slot(&mut self, slot: Option<Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>>) {
         self.empty_slot = slot;
-    }
-
-    /// Offer to ask the agent called `name` about selected lines (`None`:
-    /// no such offer). The host hears [`SurfaceEvent::Ask`].
-    pub fn set_asks(&mut self, name: Option<SharedString>, cx: &mut Context<Self>) {
-        if self.asks != name {
-            self.asks = name;
-            cx.notify();
-        }
-    }
-
-    /// Ask about the selected lines, when the host offers that.
-    pub(crate) fn ask_about_selection(&mut self, cx: &mut Context<Self>) {
-        if self.asks.is_none() {
-            return cx.propagate();
-        }
-        if let Some((file, side, lines)) = self.picked_lines() {
-            self.set_selection(None, cx);
-            cx.emit(SurfaceEvent::Ask { file, side, lines });
-        }
     }
 
     /// Put the host's rows and lane marks in the surface.
@@ -835,18 +798,12 @@ impl DiffSurface {
     }
 
     /// Bring `line` of `side` of file `id` on screen, a third of the way
-    /// down, with the host's row under it: a collapsed or viewed file opens
-    /// (and is read first when it was never read), and a fold that hides
-    /// the line opens from its nearer end just far enough to show the line
-    /// with [`REVEAL_CONTEXT`] lines beyond it. Whether the file is in the
-    /// change.
-    pub fn reveal_line(&mut self, id: FileId, side: Side, line: usize, cx: &mut Context<Self>) -> bool {
-        self.reveal_at(id, side, line, None, cx)
-    }
-
-    /// [`Self::reveal_line`], and the host's row `key` among those under
-    /// the line on screen as well: a row below others on the same line
-    /// scrolls up as far as it needs to, keeping its top in view.
+    /// down, with the host's row `key` among those under it: a collapsed or
+    /// viewed file opens (and is read first when it was never read), a fold
+    /// that hides the line opens from its nearer end just far enough to show
+    /// the line with [`REVEAL_CONTEXT`] lines beyond it, and a row below
+    /// others on the same line scrolls up as far as it needs to, keeping
+    /// its top in view. Whether the file is in the change.
     pub fn reveal_host_row(&mut self, id: FileId, side: Side, line: usize, key: u64, cx: &mut Context<Self>) -> bool {
         self.reveal_at(id, side, line, Some(key), cx)
     }
@@ -927,7 +884,7 @@ impl DiffSurface {
         let held = self.line_under_pointer();
         self.anchored(|this| {
             this.mode = mode;
-            this.geometry = Geometry::new(this.geometry.width, this.geometry.height, mode, this.geometry.advance, this.compact);
+            this.geometry = Geometry::new(this.geometry.width, this.geometry.height, mode, this.geometry.advance);
             this.shape_epoch += 1;
             (0..this.files.len()).for_each(|place| this.lay_out(place, cx));
         });
@@ -1098,7 +1055,6 @@ impl DiffSurface {
             return;
         };
         let hosts = self.host.as_ref().map(|host| (host.rows)(id, cx)).unwrap_or_default();
-        let strips = self.has_strips(cx);
         let edited = self.editing.as_ref().filter(|editing| editing.file == id).map(|editing| editing.lines);
         let state = &mut self.files[place];
         let body = match Self::body_of(state, file) {
@@ -1139,8 +1095,6 @@ impl DiffSurface {
                     })
                     .collect();
                 host_rows.sort_by_key(|host| host.after);
-                // Unified alone: a strip is only in a compact diff.
-                let strip_rows: Vec<usize> = if strips { data.diff.blocks().iter().map(|block| block.rows.start).collect() } else { Vec::new() };
                 Sheet::of_rows(&SheetInput {
                     mode,
                     rows: state.rows(mode),
@@ -1148,7 +1102,6 @@ impl DiffSurface {
                     open: &state.open,
                     wrapped: state.wrapped.as_deref(),
                     hosts: &host_rows,
-                    strips: &strip_rows,
                 })
             }
             (BodyKind::Image, _) => Sheet::with_body(Body::Image, state.picture_mode.height()),
@@ -1453,7 +1406,7 @@ impl DiffSurface {
                 state.colors = None;
             }
         }
-        let geometry = Geometry::new(f32::from(bounds.size.width), f32::from(bounds.size.height), self.mode, advance, self.compact);
+        let geometry = Geometry::new(f32::from(bounds.size.width), f32::from(bounds.size.height), self.mode, advance);
         if geometry != self.geometry {
             let rewrap = self.wrap && geometry.columns != self.geometry.columns;
             let reshape = geometry.columns != self.geometry.columns || geometry.advance != self.geometry.advance;
@@ -1617,23 +1570,6 @@ impl DiffSurface {
             (0..this.files.len()).for_each(|place| this.lay_out(place, cx));
         });
         cx.emit(SurfaceEvent::State);
-        cx.notify();
-    }
-
-    /// A narrow host's diff (the watch view's inspector), in unified: one
-    /// line-number column (the new line's number, or a removed line's old
-    /// one) so the code keeps the room the second took, and each change's
-    /// actions in a row above it rather than in a bar over its code.
-    pub fn set_compact(&mut self, compact: bool, cx: &mut Context<Self>) {
-        if self.compact == compact {
-            return;
-        }
-        self.anchored(|this| {
-            this.compact = compact;
-            this.geometry = Geometry::new(this.geometry.width, this.geometry.height, this.mode, this.geometry.advance, compact);
-            this.shape_epoch += 1;
-            (0..this.files.len()).for_each(|place| this.lay_out(place, cx));
-        });
         cx.notify();
     }
 
@@ -2008,7 +1944,6 @@ pub fn register(cx: &mut App) {
         KeyBinding::new(secondary!("y"), KeepEverything, context),
         KeyBinding::new("e", EditHere, context),
         KeyBinding::new("enter", EditHere, context),
-        KeyBinding::new(secondary!("i"), crate::actions::AskAgentAboutSelection, context),
         KeyBinding::new("escape", FinishEdit, Some(edit::EDIT_CONTEXT)),
         KeyBinding::new(secondary!("s"), SaveEdit, Some(edit::EDIT_CONTEXT)),
         // The editor's go to definition, as in a file pane.
@@ -2078,7 +2013,6 @@ impl Render for DiffSurface {
             .on_action(cx.listener(|this, _: &StageHere, _, cx| this.act_here(Act::Stage, cx)))
             .on_action(cx.listener(|this, _: &KeepEverything, _, cx| this.act_on_everything(Act::Keep, cx)))
             .on_action(cx.listener(|this, _: &EditHere, window, cx| this.edit_here(window, cx)))
-            .on_action(cx.listener(|this, _: &crate::actions::AskAgentAboutSelection, _, cx| this.ask_about_selection(cx)))
             .relative()
             .size_full()
             .overflow_hidden()

@@ -14,7 +14,7 @@
 //! moves a session to the front and emits [`AgentStoreEvent::Activity`].
 //! A Flock lead keeps each worker's own transcript as a session of its own,
 //! fed by the same reducer from `Event::Worker` (or from the saved session
-//! on first view), for the watch view's worker tabs. A session running a
+//! on first view), for each agent's own chat. A session running a
 //! Flock flow keeps its [`FlowView`] (the flow and its run) from the
 //! backend's `Event::Flow`s.
 
@@ -623,7 +623,7 @@ pub struct WorkerEdit {
 }
 
 /// A Flock worker's own transcript, kept as a session of its own (no
-/// backend) so the watch view draws it like the lead's: built from the
+/// backend) so its own chat draws it like the lead's: built from the
 /// lead's `Event::Worker`s, or from the saved session on first view.
 struct Worker {
     name: Arc<str>,
@@ -1195,20 +1195,6 @@ impl AgentSession {
     /// it did, derived from its tool calls as they arrive.
     pub fn work(&self) -> &SessionWork {
         &self.work
-    }
-
-    /// The diff of `file` to show: from before the agent's first edit to
-    /// after its latest when the edits chain, else the latest edit's. The
-    /// old text is `None` for a file the agent created.
-    pub fn file_diff(&self, file: &ChangedFile) -> Option<(Option<&str>, &str)> {
-        let diff = |edit: &FileEdit| tool_diff(&self.items, edit.item);
-        if file.chained {
-            let first = diff(file.edits.first()?)?;
-            let last = diff(file.edits.last()?)?;
-            return Some((first.old_text.as_deref(), last.new_text.as_str()));
-        }
-        let latest = file.edits.iter().rev().find_map(diff)?;
-        Some((latest.old_text.as_deref(), latest.new_text.as_str()))
     }
 
     pub fn last_activity(&self) -> Instant {
@@ -2246,19 +2232,13 @@ pub struct ChangedFile {
     /// summed over the edits.
     pub added: usize,
     pub removed: usize,
-    /// Changes whenever the counts or [`AgentSession::file_diff`] do.
+    /// Changes whenever the counts or the edits' diffs do.
     pub revision: u64,
     chained: bool,
     edits: Vec<FileEdit>,
 }
 
 impl ChangedFile {
-    /// 1-based line, in [`AgentSession::file_diff`]'s new text, where the
-    /// latest edit that has a diff ended.
-    pub fn line(&self) -> Option<u32> {
-        self.edits.iter().rev().find_map(|edit| edit.line)
-    }
-
     /// Re-derive the change, the chaining and the counts from the edits.
     fn aggregate(&mut self, items: &[Item]) {
         let diffs: Vec<Option<&Diff>> = self.edits.iter().map(|edit| tool_diff(items, edit.item)).collect();
@@ -2299,15 +2279,15 @@ pub struct ReadFile {
 #[derive(Clone, Debug, PartialEq)]
 pub struct EditLocation {
     pub path: PathBuf,
-    /// 1-based line in the file's [`AgentSession::file_diff`] new text, once
-    /// the edit carries a diff.
+    /// 1-based line in the file as the edit left it, once the edit carries
+    /// a diff.
     pub line: Option<u32>,
     /// The edit's index in [`AgentSession::items`].
     pub item: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ActivityKind {
+enum ActivityKind {
     Read,
     Edit,
     Delete,
@@ -2317,26 +2297,17 @@ pub enum ActivityKind {
     Fetch,
     Task,
     Tool,
-    /// A message to the agent (a prompt or a steer).
-    Message,
 }
 
 /// One row of a session's activity feed.
 #[derive(Clone, Debug)]
 pub struct Activity {
-    pub kind: ActivityKind,
     /// "Read src/main.rs", "Edit main.rs", the command; for a message, its text.
     pub title: SharedString,
-    /// "412 lines", "+24 −5 · flush at kMaxBatch", the command's last line.
-    pub detail: SharedString,
     /// The tool's status; `None` for a message.
     pub status: Option<ToolStatus>,
     /// When the item arrived.
     pub time: SystemTime,
-    /// The file the tool acted on.
-    pub path: Option<PathBuf>,
-    /// The tool call; `None` for a message.
-    pub call: Option<ItemId>,
 }
 
 /// What a session's tool calls did to files, where it is editing and its
@@ -2380,11 +2351,6 @@ impl SessionWork {
         self.totals
     }
 
-    /// Changes whenever anything here does.
-    pub fn revision(&self) -> u64 {
-        self.revision
-    }
-
     /// Forget everything but the revision, before deriving it again.
     fn clear(&mut self) {
         *self = Self {
@@ -2397,13 +2363,9 @@ impl SessionWork {
     fn observe(&mut self, ix: usize, items: &[Item], time: SystemTime, cwd: &Path) {
         let row = match &items[ix] {
             Item::User { text, .. } => Activity {
-                kind: ActivityKind::Message,
                 title: clip(text, MESSAGE_CHARS),
-                detail: SharedString::default(),
                 status: None,
                 time,
-                path: None,
-                call: None,
             },
             Item::Tool(call) => match self.observe_tool(ix, call, items, time, cwd) {
                 Some(row) => row,
@@ -2441,7 +2403,6 @@ impl SessionWork {
             .as_ref()
             .map(|diff| diff.path.clone())
             .or_else(|| call.locations.first().cloned());
-        let mut counts = None;
         match kind {
             ActivityKind::Read => {
                 for location in &call.locations {
@@ -2454,25 +2415,20 @@ impl SessionWork {
             }
             ActivityKind::Edit | ActivityKind::Delete => {
                 if let Some(path) = &path {
-                    counts = self.observe_edit(ix, call, path, items);
+                    self.observe_edit(ix, call, path, items);
                 }
             }
             _ => {}
         }
-        let (title, detail) = describe(kind, call, path.as_deref(), counts, cwd);
         Some(Activity {
-            kind,
-            title,
-            detail,
+            title: title_of(kind, call, path.as_deref(), cwd),
             status: Some(call.status),
             time,
-            path,
-            call: Some(call.id.clone()),
         })
     }
 
-    /// Record edit `ix` of `path`; returns its own counts when it has a diff.
-    fn observe_edit(&mut self, ix: usize, call: &ToolCall, path: &Path, items: &[Item]) -> Option<(usize, usize)> {
+    /// Record edit `ix` of `path`.
+    fn observe_edit(&mut self, ix: usize, call: &ToolCall, path: &Path, items: &[Item]) {
         let fingerprint = call.diff.as_ref().map(|diff| {
             let mut hasher = DefaultHasher::new();
             diff.old_text.hash(&mut hasher);
@@ -2533,10 +2489,7 @@ impl SessionWork {
                 .iter()
                 .fold((0, 0), |(added, removed), file| (added + file.added, removed + file.removed));
         }
-        let file = &self.files[file_ix];
-        let own = file.edits.iter().find(|edit| edit.item == ix);
-        let counts = call.diff.as_ref().and(own).map(|edit| (edit.added, edit.removed));
-        let line = own.and_then(|edit| edit.line);
+        let line = self.files[file_ix].edits.iter().find(|edit| edit.item == ix).and_then(|edit| edit.line);
 
         match call.status {
             ToolStatus::Running | ToolStatus::Done => {
@@ -2555,7 +2508,6 @@ impl SessionWork {
                 }
             }
         }
-        counts
     }
 
     /// The most recent running or finished edit, found by scanning.
@@ -2580,7 +2532,7 @@ impl SessionWork {
 
 /// A message's text kept for the feed, at most this many characters.
 const MESSAGE_CHARS: usize = 400;
-/// A tool's title or output line kept for the feed.
+/// A tool's title kept for the feed.
 const LINE_CHARS: usize = 120;
 
 /// What of a worker's saved transcript goes before the items that arrived
@@ -2613,16 +2565,6 @@ fn clip(text: &str, max: usize) -> SharedString {
     SharedString::from(text.to_string())
 }
 
-/// The last non-empty line of a tool's output, cut for the feed.
-fn last_line(output: &str) -> Option<SharedString> {
-    output
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(|line| clip(line, LINE_CHARS))
-}
-
 /// `path` relative to `cwd`, with `/` separators.
 fn display_path(path: &Path, cwd: &Path) -> String {
     path.strip_prefix(cwd)
@@ -2631,74 +2573,23 @@ fn display_path(path: &Path, cwd: &Path) -> String {
         .replace('\\', "/")
 }
 
-/// An activity row's title and detail line.
-fn describe(
-    kind: ActivityKind,
-    call: &ToolCall,
-    path: Option<&Path>,
-    counts: Option<(usize, usize)>,
-    cwd: &Path,
-) -> (SharedString, SharedString) {
-    let status = match call.status {
-        ToolStatus::Pending => "waiting",
-        ToolStatus::Running => "running",
-        ToolStatus::Done => "done",
-        ToolStatus::Failed => "failed",
-    };
-    let name = path
-        .and_then(Path::file_name)
-        .map(|name| name.to_string_lossy().into_owned());
+/// An activity row's title.
+fn title_of(kind: ActivityKind, call: &ToolCall, path: Option<&Path>, cwd: &Path) -> SharedString {
     let title = clip(dove_agents::first_line(&call.title), LINE_CHARS);
     match kind {
-        ActivityKind::Read => {
-            let title = match path {
-                Some(path) => format!("Read {}", display_path(path, cwd)).into(),
-                None => title,
-            };
-            let detail = match call.status {
-                ToolStatus::Done if !call.output.is_empty() => format!("{} lines", call.output.lines().count()).into(),
-                ToolStatus::Done => SharedString::default(),
-                _ => SharedString::new_static(status),
-            };
-            (title, detail)
-        }
+        ActivityKind::Read => match path {
+            Some(path) => format!("Read {}", display_path(path, cwd)).into(),
+            None => title,
+        },
         ActivityKind::Edit | ActivityKind::Delete => {
             let verb = if kind == ActivityKind::Edit { "Edit" } else { "Delete" };
-            let mut parts: Vec<String> = Vec::new();
-            if let Some((added, removed)) = counts {
-                parts.push(format!("+{added} \u{2212}{removed}"));
-            }
-            // The agent's own words for the edit, unless they only name the file.
-            if name.as_ref().is_none_or(|name| !title.contains(name.as_str())) && !title.is_empty() {
-                parts.push(title.to_string());
-            }
-            if call.status == ToolStatus::Failed {
-                parts.push(status.to_string());
-            }
-            let heading = match &name {
-                Some(name) => format!("{verb} {name}").into(),
+            match path.and_then(Path::file_name) {
+                Some(name) => format!("{verb} {}", name.to_string_lossy()).into(),
                 None => title,
-            };
-            (heading, parts.join(" · ").into())
+            }
         }
-        ActivityKind::Command => {
-            let command = title.strip_prefix("$ ").map_or_else(|| title.clone(), |command| command.to_string().into());
-            let detail = match (call.status, last_line(&call.output)) {
-                (ToolStatus::Done, Some(line)) => line,
-                (ToolStatus::Done, None) => SharedString::new_static(status),
-                (_, Some(line)) => format!("{status} · {line}").into(),
-                (_, None) => SharedString::new_static(status),
-            };
-            (command, detail)
-        }
-        _ => {
-            let detail = match (call.status, last_line(&call.output)) {
-                (ToolStatus::Failed, Some(line)) => format!("{status} · {line}").into(),
-                (ToolStatus::Done, Some(line)) => line,
-                _ => SharedString::new_static(status),
-            };
-            (title, detail)
-        }
+        ActivityKind::Command => title.strip_prefix("$ ").map_or_else(|| title.clone(), |command| command.to_string().into()),
+        _ => title,
     }
 }
 
@@ -2722,25 +2613,6 @@ pub(crate) mod tests {
             },
             PathBuf::from("."),
         )
-    }
-
-    /// Install a store that knows no agent and reads nothing from disk,
-    /// for what looks the global one up.
-    pub(crate) fn install_store(cx: &mut App) {
-        let store = cx.new(|_| AgentStore {
-            flock: None,
-            loading: false,
-            sessions: Vec::new(),
-            session_subscriptions: HashMap::new(),
-            mcp_servers: Vec::new(),
-            project: None,
-            mcp_task: None,
-            capture: CaptureTarget::new(),
-            panes: RefCell::new(Vec::new()),
-            _load: Task::ready(()),
-            _subscriptions: Vec::new(),
-        });
-        cx.set_global(GlobalAgentStore(store));
     }
 
     /// Apply `events` to the entity as the backend's batch: what it emits
@@ -3787,8 +3659,7 @@ pub(crate) mod tests {
             vec![Event::ItemUpdated(edit("e", ToolStatus::Done, Some("a\n"), "c\n"))],
         );
         assert_eq!(events[0], AgentSessionEvent::ItemChanged(2));
-        assert_eq!(worker.work().files().len(), 1, "its edits feed its own diff column");
-        assert_eq!(worker.file_diff(&worker.work().files()[0]), Some((Some("a\n"), "c\n")));
+        assert_eq!(worker.work().files().len(), 1, "its edits are its own work");
 
         let approval = Approval {
             id: "Csv-approval-1".into(),
@@ -3994,12 +3865,9 @@ pub(crate) mod tests {
         let [file] = work.files() else { panic!("one changed file") };
         assert_eq!((file.added, file.removed), (2, 1));
         assert_eq!(file.change, FileChange::Modified);
-        assert_eq!(file.line(), Some(4));
-        assert_eq!(session.file_diff(file), Some((Some("a\nb\nc\n"), "a\nB\nc\nd\n")));
         let current = work.current().expect("editing");
         assert_eq!((current.item, current.line), (1, Some(4)));
         assert_eq!(work.activity()[0].title.as_ref(), "Edit queue.rs");
-        assert_eq!(work.activity()[0].detail.as_ref(), "+1 \u{2212}1 · Flush at the batch limit");
 
         // A status change alone keeps the counts and the revision of the file.
         let revision = work.files()[0].revision;
@@ -4046,15 +3914,9 @@ pub(crate) mod tests {
         assert_eq!(work.files()[0].change, FileChange::Added);
         assert_eq!((work.files()[0].added, work.files()[0].removed), (2, 1));
         assert_eq!(work.totals(), (2, 1));
-        assert_eq!(session.file_diff(&work.files()[0]), Some((Some("y\n"), "z\n")));
         assert_eq!(work.reads().len(), 1);
-        let kinds: Vec<ActivityKind> = work.activity().iter().map(|row| row.kind).collect();
-        assert_eq!(
-            kinds,
-            [ActivityKind::Message, ActivityKind::Read, ActivityKind::Edit, ActivityKind::Edit]
-        );
-        assert_eq!(work.activity()[1].title.as_ref(), "Read src/lib.rs");
-        assert_eq!(work.activity()[1].detail.as_ref(), "2 lines");
+        let titles: Vec<&str> = work.activity().iter().map(|row| row.title.as_ref()).collect();
+        assert_eq!(titles, ["flush per frame", "Read src/lib.rs", "Edit queue.rs", "Edit queue.rs"]);
 
         // A rewind derives the work again from what is left.
         apply(&mut session, vec![Event::Rewound { user_index: 0, text: "flush per frame".into() }]);

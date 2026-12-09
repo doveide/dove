@@ -35,7 +35,6 @@ use crate::{
     actions::*,
     agents::{AgentSession, AgentStore, AgentStoreEvent},
     chrome::{
-        agent_stack::{activity_label, session_color},
         agents_manager::{AgentsManager, AgentsManagerEvent},
         nest::{NestCard, NestEvent, NestKind, NestView},
         top_strip,
@@ -59,7 +58,6 @@ use crate::{
         terminal::TerminalPanel,
         tool_output::{self, ToolOutputPanel},
         tests::{self as test_panes, detail::TestDetailPanel, explorer::TestsPanel, store::Request as TestRequest},
-        watch::{self, WatchPanel},
         welcome::WelcomePanel,
     },
     project::{NoticeLevel, Project, ProjectEvent},
@@ -410,15 +408,6 @@ fn summarize(panel: &Arc<dyn BasePanelView>, cx: &App) -> PanelSummary {
             ..simple(NestKind::Terminal, "")
         };
     }
-    if let Ok(watch) = view.clone().downcast::<WatchPanel>() {
-        let session = watch.read(cx).session().map(|session| session.read(cx));
-        let label = session.map_or_else(|| SharedString::new_static("Watching"), |session| session.title());
-        return PanelSummary {
-            kind: NestKind::Agent,
-            label,
-            dirty: false,
-        };
-    }
     // The orchestration view's chips, as frame 16520's flight bar names them.
     if view.clone().downcast::<crate::panes::orchestration::lead::LeadPanel>().is_ok() {
         return simple(NestKind::Welcome, "orchestrator");
@@ -509,12 +498,6 @@ pub struct Workspace {
     recent: VecDeque<PathBuf>,
     /// The nest was opened by holding Ctrl: releasing it opens the selection.
     nest_held: bool,
-    /// The session whose agent was just clicked where its click opened
-    /// something over it (the dock's stack, a popover row, a nest card): a
-    /// second click of a double-click opens its watch view.
-    watch_armed: Option<WeakEntity<AgentSession>>,
-    /// Watch views popped out into windows of their own.
-    watch_windows: Vec<(WeakEntity<AgentSession>, AnyWindowHandle, WeakEntity<WatchPanel>)>,
     /// Where the top bar's command field was laid out: the palette hangs
     /// under it.
     field_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -600,8 +583,6 @@ impl Workspace {
                 nest.update(cx, |nest, cx| nest.hide(cx));
                 if let NestEvent::Open(id) = event {
                     this.focus_panel(PanelId::from(*id), window, cx);
-                    let session = this.session_of_panel(PanelId::from(*id), cx);
-                    this.arm_watch(session);
                 }
             }),
             cx.subscribe_in(
@@ -609,7 +590,7 @@ impl Workspace {
                 window,
                 |this, _, event: &AgentsManagerEvent, window, cx| match event {
                     AgentsManagerEvent::OpenSession(session) => this.open_session(session.clone(), window, cx),
-                    AgentsManagerEvent::WatchSession(session) => this.open_watch(session.clone(), window, cx),
+                    AgentsManagerEvent::OpenAgent(session, agent) => this.open_agent_chat(session.clone(), agent.clone(), window, cx),
                     AgentsManagerEvent::NewAgent => this.new_agent(window, cx),
                     AgentsManagerEvent::Dismissed => cx.notify(),
                 },
@@ -690,8 +671,6 @@ impl Workspace {
             problems_closed_run: None,
             recent: VecDeque::with_capacity(MAX_RECENT),
             nest_held: false,
-            watch_armed: None,
-            watch_windows: Vec::new(),
             field_bounds: Rc::default(),
             active_file: None,
             active_terminal: None,
@@ -1053,10 +1032,6 @@ impl Workspace {
             ViewKind::Profiler => self.open_profiler(window, cx),
             ViewKind::Orchestration => self.open_latest_orchestration(window, cx),
             ViewKind::Settings => self.open_settings_page(crate::settings::registry::Page::General, window, cx),
-            // Opened from an agent (it has no shortcut of its own).
-            ViewKind::Watch => {
-                self.show_view(ViewKind::Watch, window, cx);
-            }
         }
     }
 
@@ -1088,12 +1063,6 @@ impl Workspace {
                 self.close_view(kind, window, cx);
                 if let Some(session) = session {
                     self.open_orchestration(session, window, cx);
-                }
-            }
-            ViewKind::Watch => {
-                self.close_view(kind, window, cx);
-                if let Some(session) = session {
-                    self.open_watch(session, window, cx);
                 }
             }
         }
@@ -1691,9 +1660,26 @@ impl Workspace {
         }
     }
 
+    /// Show `session`'s task in the Code view's agents panel on `agent`'s
+    /// own chat (a Flock worker by name), or on the task's chat for `None`:
+    /// what clicking an agent in the task's team card or plan shows.
+    pub(crate) fn open_agent_chat(
+        &mut self,
+        session: Entity<AgentSession>,
+        agent: Option<Arc<str>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(panel) = self.reveal_agents_panel(window, cx) {
+            panel.update(cx, |panel, cx| {
+                panel.open_agent(session, agent, window, cx);
+            });
+        }
+    }
+
     /// The whole output of tool call `call` of `session`, read-only, in the
-    /// centre: a command's Show full output in the chat, a row of the watch
-    /// view's Activity. Focuses the pane already showing it.
+    /// centre: a command's Show full output in the chat. Focuses the pane
+    /// already showing it.
     pub(crate) fn open_tool_output(
         &mut self,
         session: Entity<AgentSession>,
@@ -1742,146 +1728,6 @@ impl Workspace {
                     .update(cx, |dock, cx| dock.remove_panel(welcome, window, cx));
             }
         }
-    }
-
-    /// Remember `session` for the second click of a double-click: its first
-    /// click opened something over where it was clicked (the popover over
-    /// the stack, a block over a popover row or a nest card), so the second
-    /// lands elsewhere and [`Self::capture_double_click`] takes it.
-    fn arm_watch(&mut self, session: Option<Entity<AgentSession>>) {
-        self.watch_armed = session.map(|session| session.downgrade());
-    }
-
-    /// The second press of a double-click on an agent whose first click
-    /// armed it opens the agent's watch view; any other press disarms.
-    fn capture_double_click(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if event.button != MouseButton::Left {
-            return;
-        }
-        let armed = self.watch_armed.take().and_then(|session| session.upgrade());
-        if event.click_count >= 2
-            && let Some(session) = armed
-        {
-            cx.stop_propagation();
-            window.prevent_default();
-            self.open_watch(session, window, cx);
-        }
-    }
-
-    /// The session of the watch view `panel`.
-    fn session_of_panel(&self, panel: PanelId, cx: &App) -> Option<Entity<AgentSession>> {
-        let view = self.dock_area.read(cx).panel(panel)?.view();
-        view.downcast::<WatchPanel>().ok()?.read(cx).session().cloned()
-    }
-
-    /// Show what `session` is working on: the view watching it where it is
-    /// (a window of its own, or a tab it was minimized to), else its page.
-    pub fn open_watch(&mut self, session: Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_watch_on(session, None, window, cx);
-    }
-
-    /// [`Self::open_watch`] on `agent`'s tab: a Flock worker by name, or
-    /// the lead for `None`.
-    pub fn open_watch_on(
-        &mut self,
-        session: Entity<AgentSession>,
-        agent: Option<Arc<str>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.watch_armed = None;
-        self.close_transient(window, cx);
-        if self.nest.read(cx).is_visible() {
-            self.nest_held = false;
-            self.nest.update(cx, |nest, cx| nest.hide(cx));
-        }
-        let id = session.entity_id();
-        let mut popped = None;
-        self.watch_windows.retain(|(watched, handle, panel)| {
-            let alive = watched.upgrade().is_some() && handle.update(cx, |_, _, _| ()).is_ok();
-            if alive && watched.entity_id() == id {
-                popped = Some((*handle, panel.clone()));
-            }
-            alive
-        });
-        if let Some((handle, panel)) = popped {
-            let _ = handle.update(cx, |_, window, cx| {
-                window.activate_window();
-                let _ = panel.update(cx, |panel, cx| panel.select_agent(agent, window, cx));
-            });
-            return;
-        }
-        // Minimized to a tab of the code view: that tab.
-        let tab = self
-            .with_code(window, cx, |this, _, cx| this.panels_of::<WatchPanel>(cx))
-            .into_iter()
-            .find(|panel| panel.read(cx).session() == Some(&session));
-        if let Some(tab) = tab {
-            self.enter_code(window, cx);
-            tab.update(cx, |panel, cx| panel.select_agent(agent, window, cx));
-            self.focus_panel(PanelId::from(tab.entity_id()), window, cx);
-            return;
-        }
-        if let Some(page) = self.watch_page(&session, window, cx) {
-            self.show_view(ViewKind::Watch, window, cx);
-            page.update(cx, |panel, cx| panel.select_agent(agent, window, cx));
-            return;
-        }
-        let panel = cx.new(|cx| WatchPanel::new(self.deps(), session.clone(), agent, window, cx));
-        self.show_watch_page(&session, panel, window, cx);
-    }
-
-    /// The view on `session`'s watch page, when its page is open.
-    fn watch_page(&mut self, session: &Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<WatchPanel>> {
-        let open = self.views.get(ViewKind::Watch)?.session.as_ref()?.entity_id() == session.entity_id();
-        if !open {
-            return None;
-        }
-        self.with_view(ViewKind::Watch, window, cx, |this, _, cx| this.panels_of::<WatchPanel>(cx))?
-            .into_iter()
-            .next()
-    }
-
-    /// Show `panel` as `session`'s watch page: a page of its own over the
-    /// window, as the Git graph is. One run has a page at a time: another
-    /// run's gives way.
-    fn show_watch_page(&mut self, session: &Entity<AgentSession>, panel: Entity<WatchPanel>, window: &mut Window, cx: &mut Context<Self>) {
-        panel.update(cx, |panel, cx| panel.set_paged(true, cx));
-        let primary = PanelId::from(panel.entity_id());
-        let layout = DockLayout::h_split().child(DockLayout::tabs().panel_view(panel_handle(panel), cx), None);
-        self.build_view(ViewKind::Watch, layout, primary, Some(session.downgrade()), window, cx);
-        self.show_view(ViewKind::Watch, window, cx);
-    }
-
-    /// Minimize the watch page to a tab of the code view; the view goes on
-    /// there as it was.
-    pub(crate) fn minimize_watch(&mut self, panel: Entity<WatchPanel>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = panel.read(cx).session().cloned() else {
-            return;
-        };
-        let state = panel.read(cx).state();
-        let tab = cx.new(|cx| WatchPanel::restore(self.deps(), session, state, None, window, cx));
-        self.close_view(ViewKind::Watch, window, cx);
-        self.enter_code(window, cx);
-        self.add_to_center(panel_handle(tab), window, cx);
-    }
-
-    /// Open a watch tab as its run's page again, going on as it was.
-    pub(crate) fn page_watch(&mut self, panel: Entity<WatchPanel>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = panel.read(cx).session().cloned() else {
-            return;
-        };
-        let state = panel.read(cx).state();
-        let page = cx.new(|cx| WatchPanel::restore(self.deps(), session.clone(), state, None, window, cx));
-        self.remove_panel(panel, window, cx);
-        self.show_watch_page(&session, page, window, cx);
-    }
-
-    /// From the watch page back to the code layout, on `session`'s task in
-    /// the agents panel. The page stays open behind it.
-    pub(crate) fn leave_watch(&mut self, session: Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) {
-        self.enter_code(window, cx);
-        self.open_session(session, window, cx);
     }
 
     /// The multi-agent orchestration view of `session` (a Flock
@@ -1961,23 +1807,6 @@ impl Workspace {
                 self.show_view(ViewKind::Orchestration, window, cx);
             }
             None => notify(window, cx, NoticeLevel::Info, "No task with agents to orchestrate: start one first"),
-        }
-    }
-
-    /// Pop out: move `panel`'s view into a window of its own, titled
-    /// "Watching <agent>", and take it out of the dock.
-    pub(crate) fn pop_out_watch(&mut self, panel: Entity<WatchPanel>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = panel.read(cx).session().cloned() else {
-            return;
-        };
-        let state = panel.read(cx).state();
-        let home = window.window_handle();
-        match watch::open_window(self.deps(), session.clone(), state, home, cx) {
-            Ok((handle, watching)) => {
-                self.watch_windows.push((session.downgrade(), handle, watching));
-                self.remove_panel(panel, window, cx);
-            }
-            Err(err) => notify(window, cx, NoticeLevel::Error, format!("Could not open a window: {err:#}")),
         }
     }
 
@@ -2124,22 +1953,7 @@ impl Workspace {
                             },
                         )
                     }
-                    NestKind::Agent => {
-                        let session = self.session_of_panel(block.active, cx);
-                        match session {
-                            Some(session) => {
-                                let session = session.read(cx);
-                                (
-                                    home_relative(session.cwd()),
-                                    Some((
-                                        SharedString::new_static(activity_label(session)),
-                                        session_color(session, &t),
-                                    )),
-                                )
-                            }
-                            None => (home_relative(project.root()), None),
-                        }
-                    }
+                    NestKind::Agent => (home_relative(project.root()), None),
                 };
                 Some(NestCard {
                     id: panel.view().entity_id(),
@@ -2941,8 +2755,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         // Everyone's whole change is "what the session did": its lead's
-        // change until there are workers, with the review the watch view
-        // writes in.
+        // change until there are workers, with the review comments are
+        // written in.
         let whole = who == crate::changes::Who::Everyone && span == crate::changes::Span::Session;
         let mut pending = Some((session, who));
         let pane = self.show_pane(
@@ -3355,7 +3169,7 @@ impl Workspace {
         let color = t.avatars[crate::projects::model::hue(&name, t.avatars.len())];
         let view = match self.views.current() {
             ViewKind::Code => Some(ViewTab::Code),
-            ViewKind::Agents | ViewKind::Orchestration | ViewKind::Watch => Some(ViewTab::Agents),
+            ViewKind::Agents | ViewKind::Orchestration => Some(ViewTab::Agents),
             ViewKind::Changes => Some(ViewTab::Changes),
             ViewKind::Run => Some(ViewTab::Run),
             ViewKind::Flow | ViewKind::Profiler | ViewKind::Settings => None,
@@ -3653,7 +3467,6 @@ impl Render for Workspace {
             .font_family(t.ui_font.clone())
             // The designs use the font's own line height (~1.21 for Inter), not GPUI's 1.618.
             .line_height(relative(1.21))
-            .capture_any_mouse_down(cx.listener(Self::capture_double_click))
             // Bubbles here only when the focused pane had no use for it.
             .on_key_down(cx.listener(Self::escape_view))
             .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {

@@ -389,6 +389,17 @@ impl AgentsPanel {
         view
     }
 
+    /// Show `session`'s task on `agent`'s own chat (a Flock worker by name),
+    /// as clicking the agent in its team card or plan does, or on the
+    /// task's chat for `None`.
+    pub fn open_agent(&mut self, session: Entity<AgentSession>, agent: Option<Arc<str>>, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.open(session, window, cx);
+        if view.read(cx).agent() != agent.as_ref() {
+            view.update(cx, |view, cx| view.open_agent(agent, window, cx));
+            cx.notify();
+        }
+    }
+
     /// Back to the tasks list.
     pub fn show_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.task = None;

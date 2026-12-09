@@ -1,12 +1,10 @@
 //! How a task's agents read in a line: what one is doing in words, its
-//! model's short id and its colour, and a worker's result as its first
-//! readable line.
+//! model's short id, and a worker's result as its first readable line.
 
 use dove_agents::Subagent;
-use gpui_kit::*;
 
 use super::first_line;
-use crate::{agents::is_running, theme::Tokens};
+use crate::agents::is_running;
 
 /// Agents still at it.
 pub(crate) fn running_workers(subagents: &[Subagent]) -> usize {
@@ -49,13 +47,6 @@ pub fn humanize_activity(activity: &str) -> String {
         "fetch" | "web_fetch" | "web" => doing("fetching"),
         _ => activity.to_string(),
     }
-}
-
-/// The colour of agent `ix` (by its index among the subagents): clay, blue,
-/// teal, amber, coral, green, then round again.
-pub(crate) fn agent_color(ix: usize, t: &Tokens) -> Hsla {
-    let palette = [t.accent, t.link, t.syntax.type_, t.warning, t.syntax.keyword, t.status_done];
-    palette[ix % palette.len()]
 }
 
 /// The first readable line of `text`: a worker's result arrives wrapped in

@@ -22,7 +22,7 @@ use super::{
     interact::{Selection, Span},
     model::{HEADER_HEIGHT, LINE_HEIGHT, Mode},
     paint::Placed,
-    parts::{count_label, counts, key_hint},
+    parts::{count_label, key_hint},
 };
 use crate::{
     changes::{Act, Actions, ChangeFile, FileId, Part},
@@ -471,22 +471,15 @@ impl DiffSurface {
         self.report(task, cx);
     }
 
-    /// Whether a change's actions sit in a row of their own above it (a
-    /// compact diff, too narrow for a bar over the code) rather than in a
-    /// bar over its first row.
-    pub(crate) fn has_strips(&self, cx: &App) -> bool {
-        self.geometry.compact && (self.set.read(cx).actions() != Actions::None || self.host.is_some())
-    }
-
     /// The bars of this frame: on the change under the pointer and on the
     /// one the keys are at, and the Kept pills of the kept changes on
-    /// screen. A diff with strips has neither: they say it all.
+    /// screen.
     pub(crate) fn change_bars(&mut self, cx: &mut Context<Self>) -> Vec<Placed> {
         let t = tokens(cx);
         let mut placed = Vec::new();
         self.bar_rects.clear();
         let actions = self.set.read(cx).actions();
-        if actions == Actions::None || self.has_strips(cx) {
+        if actions == Actions::None {
             return placed;
         }
         let targets: Vec<(FileId, BlockId)> = self.hover_block.into_iter().chain(self.current.filter(|current| Some(*current) != self.hover_block)).collect();
@@ -577,31 +570,6 @@ impl DiffSurface {
         let (x, width) = self.bar_room();
         let element = h_flex().size_full().justify_end().pr(px(BAR_INSET)).child(bar).into_any_element();
         Some(Placed { element, x, y, width, height: BAR_HEIGHT, moving: false })
-    }
-
-    /// The row of actions above the change that starts at `row` of file
-    /// `place` (a compact diff's): what it adds and removes, and what the
-    /// source can do to it.
-    pub(crate) fn change_strip(&self, place: usize, row: usize, cx: &mut Context<Self>) -> AnyElement {
-        let t = tokens(cx);
-        let found = self.files[place].data.as_ref().and_then(|data| {
-            let index = (row < data.diff.row_count()).then(|| data.diff.row(row).block).flatten()?;
-            let block = &data.diff.blocks()[index];
-            Some((index, block.old.len(), block.new.len()))
-        });
-        let Some((index, removed, added)) = found else {
-            return div().into_any_element();
-        };
-        h_flex()
-            .size_full()
-            .block_mouse_except_scroll()
-            .pl(px(self.geometry.code))
-            .pr(px(BAR_INSET))
-            .gap(px(2.))
-            .bg(t.text.opacity(0.025))
-            .child(counts(added, removed, 11., &t).flex_1())
-            .children(self.change_buttons(place, index, &t, cx))
-            .into_any_element()
     }
 
     /// What the source can do to change `index` of file `place`: Keep (or

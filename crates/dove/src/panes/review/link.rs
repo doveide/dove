@@ -109,26 +109,17 @@ pub(crate) fn revive_request(worker: &str, review: &str) -> String {
     )
 }
 
-/// What the lead of a Flock run is asked when the worker a message is for
-/// has finished: revive it with the message.
-pub(crate) fn pass_on_request(worker: &str, message: &str) -> String {
-    format!(
-        "The user has a message for @{worker} about its change. Pass it on to @{worker}: call `task` with `resume: \"{worker}\"` and \
-         the message below, word for word, as its task. Don't answer it yourself.\n\n{message}"
-    )
-}
-
-/// Send `text` to Flock worker `worker` through its `lead`: posted to it on
-/// the bus as the lead while it runs (it reads it at its next step); once
-/// it has finished, the lead is asked to revive it (`revive` words that
-/// request from the worker's name and the text).
-pub(crate) fn send_to_worker(lead: &Entity<AgentSession>, worker: &Arc<str>, text: String, attachments: Vec<Attachment>, revive: fn(&str, &str) -> String, cx: &mut App) {
+/// Send review `text` to Flock worker `worker` through its `lead`: posted
+/// to it on the bus as the lead while it runs (it reads it at its next
+/// step); once it has finished, the lead is asked to revive it with the
+/// review ([`revive_request`]).
+pub(crate) fn send_to_worker(lead: &Entity<AgentSession>, worker: &Arc<str>, text: String, attachments: Vec<Attachment>, cx: &mut App) {
     let running = lead.read(cx).subagents().iter().any(|agent| *agent.name == **worker && is_running(&agent.status));
     lead.update(cx, |lead, cx| {
         if running {
             lead.command(Command::Message { to: worker.clone(), text, attachments }, cx);
         } else {
-            let ask = revive(worker, &text);
+            let ask = revive_request(worker, &text);
             if lead.is_working() {
                 lead.steer(ask, attachments, cx);
             } else {
@@ -296,7 +287,7 @@ impl ReviewDoc {
                 if !lead.read(cx).is_live() {
                     return Err(format!("The session {worker} ran in has ended.").into());
                 }
-                send_to_worker(&lead, &worker, text.clone(), attachments, revive_request, cx);
+                send_to_worker(&lead, &worker, text.clone(), attachments, cx);
                 let watch = lead.update(cx, |lead, cx| lead.watch_worker(&worker, cx));
                 (watch, Some((lead, worker)), None)
             }
@@ -682,13 +673,14 @@ impl ReviewThreads {
             .collect()
     }
 
-    /// Show the agent a thread went to, in its block.
+    /// Show the agent a thread went to: its own chat in the agents panel.
     pub(super) fn watch_agent(&mut self, agent: &Agent, cx: &mut Context<Self>) {
-        let session = match self.doc.read(cx).route(agent, cx) {
-            Some(Route::Session(session)) | Some(Route::Worker { lead: session, .. }) => session,
+        let (session, worker) = match self.doc.read(cx).route(agent, cx) {
+            Some(Route::Session(session)) => (session, None),
+            Some(Route::Worker { lead, name }) => (lead, Some(name)),
             _ => return,
         };
-        cx.emit(ReviewEvent::Watch(session));
+        cx.emit(ReviewEvent::Watch(session, worker));
     }
 }
 
@@ -726,13 +718,5 @@ mod tests {
         assert_eq!(author_of(&Who::Everyone, &[worker.clone(), other.clone(), lead.clone()], "Flock"), "Tester");
         assert_eq!(author_of(&Who::Everyone, std::slice::from_ref(&lead), "Flock"), "Flock");
         assert_eq!(author_of(&Who::Everyone, &[], "Flock"), "Flock");
-    }
-
-    #[test]
-    fn a_finished_worker_is_revived_with_a_message_word_for_word() {
-        let message = "Why a clamp?\n\nLines 3-4 of `src/lib.rs`:\n\n```rust\nlet x = 1;\nlet y = 2;\n```\n";
-        let ask = pass_on_request("Worker", message);
-        assert!(ask.contains("`task` with `resume: \"Worker\"`"), "{ask}");
-        assert!(ask.ends_with(&format!("\n\n{message}")), "{ask}");
     }
 }

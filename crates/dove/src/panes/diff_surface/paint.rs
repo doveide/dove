@@ -516,10 +516,6 @@ impl DiffSurface {
                             blocks.push(Placed { element, x: 0., y: screen(item_top), width, height: item.height as f32, moving: moving(item_top) });
                         }
                     }
-                    ItemKind::Strip(row) => {
-                        let element = self.change_strip(place, *row, cx);
-                        blocks.push(Placed { element, x: 0., y: screen(item_top), width, height: item.height as f32, moving: moving(item_top) });
-                    }
                 }
                 index += 1;
             }
@@ -1285,14 +1281,6 @@ fn paint_rows(plan: &Plan, bounds: Bounds<Pixels>, moving: bool, shift: f32, win
             };
             let x = geometry.cell_x(side);
             let digits = if cell.picked { &plan.digits_picked } else { &plan.digits };
-            if geometry.compact {
-                // One column: the new line's number, else the old one.
-                if let Some(number) = cell.numbers.iter().rev().flatten().next() {
-                    let right = x + LANE + geometry.numbers - NUMBER_PAD;
-                    digits.paint(*number as u32 + 1, at(right, y), line_height, window, cx);
-                }
-                continue;
-            }
             for (column, number) in cell.numbers.iter().enumerate() {
                 let Some(number) = number else {
                     continue;
