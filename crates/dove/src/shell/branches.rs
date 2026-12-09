@@ -213,7 +213,8 @@ pub fn create(root: &Path, name: &str) -> Result<()> {
 /// Start `name` at HEAD in a worktree of its own under `trees`, for a task
 /// to work in: the checkout at `root` and its changes stay as they are,
 /// and the branch menu lists it among the agents' branches. No hooks run.
-/// Its folder.
+/// The branch checked out at `root` is kept as the one it started from
+/// ([`task_branch`] reads it, Merge merges into it). Its folder.
 pub fn create_worktree(root: &Path, name: &str, trees: &Path) -> Result<PathBuf> {
     let name = name.trim();
     if !crate::panes::flow::git::is_valid_branch_name(name) {
@@ -221,8 +222,118 @@ pub fn create_worktree(root: &Path, name: &str, trees: &Path) -> Result<PathBuf>
     }
     std::fs::create_dir_all(trees)?;
     let tree = trees.join(name.replace('/', "-"));
+    let base = current_branch(root);
     dove_git::worktree::add_branch(root, &tree, name, "HEAD")?;
+    if let Some(base) = base {
+        // Not kept, [`task_branch`] takes the project checkout's branch.
+        let _ = git_checked(root, &["config", &base_key(name), &base]);
+    }
     Ok(tree)
+}
+
+/// The branch checked out at `root`; none when HEAD is detached.
+fn current_branch(root: &Path) -> Option<String> {
+    git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok().map(|name| name.trim().to_owned()).filter(|name| !name.is_empty())
+}
+
+/// The config key naming the branch a task's `branch` started from (git
+/// drops it with the branch).
+fn base_key(branch: &str) -> String {
+    format!("branch.{branch}.dove-base")
+}
+
+/// A task's branch against the branch it started from, as its worktree
+/// has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskBranch {
+    pub branch: String,
+    /// The branch it started from.
+    pub base: String,
+    /// Its commits not on `base` yet.
+    pub commits: usize,
+    /// What those changed since it started.
+    pub files: usize,
+    pub added: usize,
+    pub removed: usize,
+}
+
+impl TaskBranch {
+    /// Work on it that `base` doesn't have.
+    pub fn unmerged(&self) -> bool {
+        self.commits > 0 && self.files > 0
+    }
+}
+
+/// The branch of the task worktree at `tree` against the one it started
+/// from (kept when it was made; for an older one, the branch of the
+/// project's own checkout). None when the folder isn't on a branch, or on
+/// the branch it would merge into.
+pub fn task_branch(tree: &Path) -> Result<Option<TaskBranch>> {
+    let Some(branch) = current_branch(tree) else { return Ok(None) };
+    let base = match git(tree, &["config", "--get", &base_key(&branch)]).ok().map(|base| base.trim().to_owned()).filter(|base| !base.is_empty()) {
+        Some(base) => Some(base),
+        None => worktrees(tree)?.into_iter().next().and_then(|(_, branch)| branch),
+    };
+    let Some(base) = base.filter(|base| *base != branch && dove_git::branchwork::exists(tree, base)) else { return Ok(None) };
+    let comparison = dove_git::branchwork::compare(tree, &base, &branch)?;
+    let (added, removed) = (comparison.added(), comparison.removed());
+    Ok(Some(TaskBranch { branch, base, commits: comparison.ahead, files: comparison.files.len(), added, removed }))
+}
+
+/// Every worktree of the repository `dir` is in, the main one first.
+fn worktrees(dir: &Path) -> Result<Vec<(PathBuf, Option<String>)>> {
+    Ok(parse_worktrees(&git(dir, &["worktree", "list", "--porcelain"])?))
+}
+
+/// Merge the task worktree at `tree` into the branch it started from:
+/// what it left uncommitted is committed first (as `message`), the merge
+/// runs where that branch is checked out (else only a fast-forward is
+/// made), and then the worktree and its branch are removed. Nothing
+/// changes when the merge stops on a conflict. The branch merged into.
+pub fn merge_task_branch(tree: &Path, message: &str) -> Result<String> {
+    let tree = &top(tree)?;
+    let task = task_branch(tree)?.ok_or_else(|| anyhow!("The task isn't on a branch of its own"))?;
+    if !git(tree, &["status", "--porcelain"])?.trim().is_empty() {
+        git_checked(tree, &["add", "-A"])?;
+        git_checked(tree, &["commit", "-q", "-m", message])?;
+    }
+    let trees = worktrees(tree)?;
+    let (branch, base) = (&task.branch, &task.base);
+    match trees.iter().find(|(_, checked_out)| checked_out.as_deref() == Some(base.as_str())) {
+        Some((checkout, _)) => {
+            if let Err(err) = git_checked(checkout, &["merge", "--no-edit", branch]) {
+                let _ = git(checkout, &["merge", "--abort"]);
+                return Err(anyhow!("{branch} couldn't be merged into {base}, nothing changed: {err}"));
+            }
+        }
+        None => {
+            git_checked(tree, &["fetch", "-q", ".", &format!("{branch}:{base}")])
+                .map_err(|err| anyhow!("{base} moved on since the task started: check {base} out to merge {branch} into it ({err})"))?;
+        }
+    }
+    remove_task_tree(&trees, tree, branch)?;
+    Ok(task.base)
+}
+
+/// Throw the task worktree at `tree` away: its folder, and its branch with
+/// every commit not merged anywhere.
+pub fn discard_task_branch(tree: &Path) -> Result<()> {
+    let tree = &top(tree)?;
+    let branch = current_branch(tree).ok_or_else(|| anyhow!("The task isn't on a branch of its own"))?;
+    remove_task_tree(&worktrees(tree)?, tree, &branch)
+}
+
+/// The top folder of the worktree `dir` is in.
+fn top(dir: &Path) -> Result<PathBuf> {
+    Ok(PathBuf::from(git(dir, &["rev-parse", "--show-toplevel"])?.trim()))
+}
+
+/// Remove the worktree at `tree` and its `branch`, from the repository's
+/// main worktree (the first of `trees`).
+fn remove_task_tree(trees: &[(PathBuf, Option<String>)], tree: &Path, branch: &str) -> Result<()> {
+    let main = trees.first().map(|(path, _)| path.clone()).ok_or_else(|| anyhow!("No checkout of the repository was found"))?;
+    dove_git::worktree::remove(&main, tree);
+    git_checked(&main, &["branch", "-D", branch]).map(drop)
 }
 
 /// Whether `root` has a commit to start a branch at: not outside git, nor
@@ -254,11 +365,17 @@ pub fn task_trees(root: &Path) -> PathBuf {
     // FNV-1a: the same folder every launch.
     let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3));
     let name = root.file_name().map_or_else(|| "project".into(), |name| name.to_string_lossy().into_owned());
-    dove_home::data_local_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("dove")
-        .join("task-trees")
-        .join(format!("{name}-{:08x}", hash as u32))
+    all_task_trees().join(format!("{name}-{:08x}", hash as u32))
+}
+
+/// The folder of every project's [`task_trees`].
+fn all_task_trees() -> PathBuf {
+    dove_home::data_local_dir().unwrap_or_else(std::env::temp_dir).join("dove").join("task-trees")
+}
+
+/// Whether `dir` is in a task's worktree (any project's).
+pub fn is_task_tree(dir: &Path) -> bool {
+    dove_os::paths::within(&all_task_trees(), dir)
 }
 
 /// What the branch popup's buttons do.
@@ -504,5 +621,99 @@ mod tests {
             let _ = git(&repo, &["worktree", "remove", "--force", &tree.to_string_lossy()]);
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A repository on `main` with `a.txt` committed, in a fresh `name`
+    /// folder of the temp dir; and the commit helper its tests use.
+    fn task_repo(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("dove-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (repo, trees) = (base.join("repo"), base.join("trees"));
+        std::fs::create_dir_all(&repo).unwrap();
+        git_checked(&repo, &["init", "-q", "-b", "main"]).unwrap();
+        for (key, value) in [("user.name", "t"), ("user.email", "t@t"), ("core.autocrlf", "false"), ("maintenance.autoDetach", "false"), ("gc.autoDetach", "false")] {
+            git_checked(&repo, &["config", key, value]).unwrap();
+        }
+        commit(&repo, "a.txt", "a\n");
+        (base, repo, trees)
+    }
+
+    fn commit(dir: &Path, file: &str, text: &str) {
+        std::fs::write(dir.join(file), text).unwrap();
+        git_checked(dir, &["add", file]).unwrap();
+        git_checked(dir, &["commit", "-q", "-m", file]).unwrap();
+    }
+
+    fn branch_exists(repo: &Path, branch: &str) -> bool {
+        git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok()
+    }
+
+    /// A task's commits are on its branch only: read against the branch it
+    /// started from, and merged into it, with what it left uncommitted;
+    /// then its worktree and branch are gone.
+    #[test]
+    fn a_task_branch_is_read_against_its_start_and_merged_into_it() {
+        let (base, repo, trees) = task_repo("task-merge");
+        let tree = create_worktree(&repo, "task/tiny", &trees).unwrap();
+        assert_eq!(task_branch(&tree).unwrap().map(|branch| branch.unmerged()), Some(false), "nothing done yet");
+        commit(&tree, "lib.rs", "fn tiny() {}\n");
+        commit(&tree, "main.rs", "fn main() {}\n");
+        let read = task_branch(&tree).unwrap().unwrap();
+        assert_eq!(read, TaskBranch { branch: "task/tiny".into(), base: "main".into(), commits: 2, files: 2, added: 2, removed: 0 });
+        assert!(read.unmerged());
+        assert!(!repo.join("lib.rs").exists(), "the project folder doesn't have it yet");
+        std::fs::write(tree.join("notes.txt"), "left uncommitted\n").unwrap();
+
+        assert_eq!(merge_task_branch(&tree, "Implement tiny").unwrap(), "main");
+        for file in ["lib.rs", "main.rs", "notes.txt"] {
+            assert!(repo.join(file).exists(), "{file} reached main's checkout");
+        }
+        assert_eq!(git(&repo, &["symbolic-ref", "--short", "HEAD"]).unwrap().trim(), "main");
+        assert!(!tree.exists(), "its worktree is removed");
+        assert!(!branch_exists(&repo, "task/tiny"), "its branch is deleted");
+        assert_eq!(git(&repo, &["worktree", "list", "--porcelain"]).map(|out| parse_worktrees(&out).len()).unwrap(), 1);
+        assert!(git(&repo, &["config", "--get", &base_key("task/tiny")]).is_err(), "its start went with it");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Merging into a branch checked out nowhere only fast-forwards it.
+    #[test]
+    fn a_task_branch_merges_into_a_start_not_checked_out() {
+        let (base, repo, trees) = task_repo("task-merge-away");
+        let tree = create_worktree(&repo, "task/away", &trees).unwrap();
+        git_checked(&repo, &["switch", "-q", "-c", "other"]).unwrap();
+        commit(&tree, "b.txt", "b\n");
+        assert_eq!(merge_task_branch(&tree, "b").unwrap(), "main");
+        assert_eq!(git(&repo, &["show", "main:b.txt"]).unwrap().trim(), "b");
+        assert!(!tree.exists() && !branch_exists(&repo, "task/away"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A merge that stops on a conflict changes nothing; Discard throws
+    /// the branch and its worktree away and leaves the start as it was.
+    #[test]
+    fn a_conflicting_merge_changes_nothing_and_discard_removes_the_branch() {
+        let (base, repo, trees) = task_repo("task-conflict");
+        let tree = create_worktree(&repo, "task/clash", &trees).unwrap();
+        commit(&tree, "a.txt", "task\n");
+        commit(&repo, "a.txt", "main\n");
+        let head = git(&repo, &["rev-parse", "HEAD"]).unwrap();
+        let err = merge_task_branch(&tree, "clash").unwrap_err().to_string();
+        assert!(err.contains("couldn't be merged into main"), "{err}");
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"]).unwrap(), head);
+        assert!(git(&repo, &["status", "--porcelain"]).unwrap().trim().is_empty(), "the merge was aborted");
+        assert!(tree.exists() && branch_exists(&repo, "task/clash"));
+
+        discard_task_branch(&tree).unwrap();
+        assert!(!tree.exists() && !branch_exists(&repo, "task/clash"));
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"]).unwrap(), head);
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "main\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn task_worktrees_are_told_from_other_folders() {
+        assert!(is_task_tree(&task_trees(Path::new("/work/tiny-git")).join("task-implement-tiny")));
+        assert!(!is_task_tree(Path::new("/work/tiny-git")));
     }
 }

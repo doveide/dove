@@ -8,6 +8,7 @@
 //! a question), it is working, it is ready to review (finished, with
 //! changes nobody has kept or undone yet), or it is done.
 
+pub mod branch;
 pub mod budget;
 pub mod offers;
 
@@ -327,9 +328,8 @@ pub fn summarize(session: &Entity<AgentSession>, cx: &App) -> TaskSummary {
     let work = s.work();
     let files = work.files().len();
     let (added, removed) = work.totals();
-    // Files still to keep or undo: the task's change set's, once something
-    // made it; before that every changed file is.
-    let pending = set.as_ref().map_or(files, |set| set.read(cx).files().len());
+    let on_branch = branch::unmerged(session, cx);
+    let pending = pending_files(set.as_ref().map(|set| set.read(cx).files().len()), files, on_branch.as_ref());
     let failure = failure(s.status(), s.subagents());
     // A task held by Settings › Agents › Tasks at once waits in Working.
     let waiting = crate::ai::queue::waiting_prompt(session, cx);
@@ -348,8 +348,9 @@ pub fn summarize(session: &Entity<AgentSession>, cx: &App) -> TaskSummary {
         waits: Waits::of(approval),
         offers: offers::offers(approval),
     });
-    // Held, it is no answer yet: nothing has read its prompt.
-    let answer = waiting.is_none() && agents.is_empty() && files == 0;
+    // Held, it is no answer yet: nothing has read its prompt. Commits on a
+    // branch of its own are work, whatever made them.
+    let answer = waiting.is_none() && agents.is_empty() && files == 0 && on_branch.is_none();
     let alone = waiting.is_none() && agents.is_empty() && (files > 0 || works_alone(s.items()));
     let queued = waiting.is_some();
     TaskSummary {
@@ -369,7 +370,14 @@ pub fn summarize(session: &Entity<AgentSession>, cx: &App) -> TaskSummary {
         request,
         cost: crate::spending::task_cost(s),
         failure,
-        outcome: Outcome::of(answer, files, s.merged_held(), undone(session, cx)),
+        // A task on a branch of its own came to what its branch changed.
+        outcome: Outcome::of(
+            answer,
+            branch::of(session, cx).map(|branch| branch.files).filter(|files| *files > 0).unwrap_or(files),
+            s.merged_held() || branch::merged(session, cx),
+            undone(session, cx),
+            on_branch.is_some(),
+        ),
         agents,
     }
 }
@@ -820,6 +828,7 @@ pub fn reload_default_permission(cx: &mut App) {
 /// monthly budget holds them once reached ([`budget`]). Once.
 pub fn init(cx: &mut App) {
     budget::init(cx);
+    branch::init(cx);
     if cx.try_global::<Permissions>().is_some_and(|permissions| permissions.watching.is_some()) {
         return;
     }
@@ -1054,16 +1063,26 @@ pub fn spent(elapsed: Duration, cost: Option<f64>) -> String {
     }
 }
 
+/// Files a task leaves to review: those its change set still holds (`set`,
+/// once something made it; before that every one of its `files`), and
+/// those its commits on a branch of its own (`on_branch`, not merged yet)
+/// changed: that work is in no project folder until merged.
+fn pending_files(set: Option<usize>, files: usize, on_branch: Option<&crate::shell::branches::TaskBranch>) -> usize {
+    set.unwrap_or(files) + on_branch.map_or(0, |branch| branch.files)
+}
+
 /// What became of a finished task, as its row says: "Kept · 4 files",
-/// "Merged · 6 files", "Answered".
+/// "Merged · 6 files", "On its branch · 2 files", "Answered".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// Its changes were kept.
     Kept { files: usize },
-    /// Workers' held changes were merged into the project.
+    /// Workers' held changes, or its branch, were merged into the project.
     Merged { files: usize },
     /// Its changes were undone.
     Undone { files: usize },
+    /// Its work is still only on its own branch, merged nowhere.
+    OnBranch { files: usize },
     /// A question answered with no agents and no edits.
     Answered,
     /// It ran to its end with nothing to keep.
@@ -1072,14 +1091,17 @@ pub enum Outcome {
 
 impl Outcome {
     /// The outcome of a task that is an `answer`, changed `files`, had held
-    /// changes `merged`, and was `undone` as one step.
-    pub fn of(answer: bool, files: usize, merged: bool, undone: bool) -> Self {
+    /// changes or its branch `merged`, was `undone` as one step, and has
+    /// work left `on_branch` only.
+    pub fn of(answer: bool, files: usize, merged: bool, undone: bool, on_branch: bool) -> Self {
         if undone && files > 0 {
             Outcome::Undone { files }
         } else if answer {
             Outcome::Answered
         } else if merged && files > 0 {
             Outcome::Merged { files }
+        } else if on_branch && files > 0 {
+            Outcome::OnBranch { files }
         } else if files > 0 {
             Outcome::Kept { files }
         } else {
@@ -1092,6 +1114,7 @@ impl Outcome {
             Outcome::Kept { files } => ("Kept", files),
             Outcome::Merged { files } => ("Merged", files),
             Outcome::Undone { files } => ("Undone", files),
+            Outcome::OnBranch { files } => ("On its branch", files),
             Outcome::Answered => return "Answered".into(),
             Outcome::Done => return "Done".into(),
         };
@@ -1778,7 +1801,7 @@ mod tests {
 
     use super::{
         Answer, Column, Outcome, Pause, PlanRow, Role, age, belongs, column, failure, file_request, matches_words,
-        model_note, option_for, pending_lines, plan_rows, plan_steps, planned, provider_group, request_parts, spent,
+        model_note, option_for, pending_files, pending_lines, plan_rows, plan_steps, planned, provider_group, request_parts, spent,
         works_alone,
     };
     use crate::changes::LineCounts;
@@ -2055,12 +2078,27 @@ mod tests {
         assert_eq!(Outcome::Kept { files: 4 }.label(), "Kept · 4 files");
         assert_eq!(Outcome::Kept { files: 1 }.label(), "Kept · 1 file");
         assert_eq!(Outcome::Answered.label(), "Answered");
-        assert_eq!(Outcome::of(false, 6, true, false).label(), "Merged · 6 files");
-        assert_eq!(Outcome::of(false, 2, true, true).label(), "Undone · 2 files", "undoing wins over merging");
-        assert_eq!(Outcome::of(true, 0, false, false), Outcome::Answered);
+        assert_eq!(Outcome::of(false, 6, true, false, false).label(), "Merged · 6 files");
+        assert_eq!(Outcome::of(false, 2, true, true, false).label(), "Undone · 2 files", "undoing wins over merging");
+        assert_eq!(Outcome::of(true, 0, false, false, false), Outcome::Answered);
         // An answer that never changed a file can't be undone.
-        assert_eq!(Outcome::of(true, 0, false, true), Outcome::Answered);
-        assert_eq!(Outcome::of(false, 0, false, false), Outcome::Done);
+        assert_eq!(Outcome::of(true, 0, false, true, false), Outcome::Answered);
+        assert_eq!(Outcome::of(false, 0, false, false, false), Outcome::Done);
+        // Work only on its own branch isn't kept anywhere yet; merged, it is.
+        assert_eq!(Outcome::of(false, 12, false, false, true).label(), "On its branch · 12 files");
+        assert_eq!(Outcome::of(false, 12, true, false, false).label(), "Merged · 12 files");
+        assert_eq!(Outcome::of(false, 12, false, true, false).label(), "Undone · 12 files", "discarded");
+    }
+
+    /// A task whose work is all committed on its own branch (nothing left in
+    /// its change set) is ready to review until merged.
+    #[test]
+    fn work_only_on_a_tasks_branch_is_ready_to_review() {
+        let branch = crate::shell::branches::TaskBranch { branch: "task/tiny".into(), base: "main".into(), commits: 1, files: 12, added: 300, removed: 0 };
+        let pending = pending_files(Some(0), 12, Some(&branch));
+        assert_eq!(column(&Status::Done, false, false, pending, false), Column::ReadyToReview);
+        assert_eq!(column(&Status::Done, false, false, pending_files(Some(0), 12, None), false), Column::Done, "merged or on no branch");
+        assert_eq!(column(&Status::Done, false, false, pending, true), Column::Done, "reviewed");
     }
 
     #[test]
