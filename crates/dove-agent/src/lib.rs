@@ -42,6 +42,7 @@ pub use session::{
     ChatSummary, Entry, EntryBody, EntryId, SearchHit, SessionContext, SessionId, SessionInfo, SessionStore,
 };
 pub use subagent::{AgentDef, SubagentSpawner, TaskResult, TaskSpec, bundled_definition, discover_agents, worker_transcript};
+pub use subagent::policy::{CACHES as CACHE_DIRS, UNTRACKED_MAX};
 /// Isolated agents' changes kept for the user (`merge: "review"`, or a
 /// conflict): list, merge or discard them; and the unfinished changes of
 /// agents that stopped, saved as patches: list or apply them.

@@ -27,15 +27,15 @@ pub(crate) const REVIEW_MIN_FILES: usize = 8;
 /// Lines changed or added from which a change counts as large.
 pub(crate) const REVIEW_MIN_LINES: u64 = 400;
 /// Folders of caches and installed packages, never the work even where no
-/// `.gitignore` says so.
-const CACHES: [&str; 7] = ["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules", "target", ".venv"];
+/// `.gitignore` says so (dove's task branches leave them out too).
+pub const CACHES: [&str; 7] = ["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules", "target", ".venv"];
 /// An untracked file larger than this is data, not code: it isn't staged
 /// into the object store, but compared by size and time, and counts as a
 /// file without lines.
 const BIG_FILE_BYTES: u64 = 1 << 20;
 /// Untracked files from which a project isn't measured at all: staging
 /// them all would hold up every run's start.
-pub(crate) const UNTRACKED_MAX: usize = 5_000;
+pub const UNTRACKED_MAX: usize = 5_000;
 /// The changed paths a reviewer's brief names at most.
 const BRIEF_PATHS: usize = 40;
 
