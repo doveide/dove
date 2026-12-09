@@ -192,7 +192,54 @@ fn assert_golden(routing: &str, request: &Value, what: &str) {
         return;
     }
     let recorded: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    assert!(recorded == *request, "{what}: the first request differs from {} (DOVE_BLESS=1 records it again)", path.display());
+    if let Some((at, was, now)) = first_difference(&recorded, request, "") {
+        panic!(
+            "{what}: the first request differs from {} (DOVE_BLESS=1 records it again)\nfirst at {at}\nrecorded: {was}\nsent:     {now}",
+            path.display()
+        );
+    }
+}
+
+/// Where `recorded` and `sent` first differ: the JSON path and both values
+/// there, each cut to about 300 characters. In two strings, the values
+/// start a little before the first character that differs.
+fn first_difference(recorded: &Value, sent: &Value, at: &str) -> Option<(String, String, String)> {
+    fn boundary(text: &str, mut i: usize) -> usize {
+        i = i.min(text.len());
+        while !text.is_char_boundary(i) {
+            i -= 1;
+        }
+        i
+    }
+    let cut = |text: &str, from: usize| -> String {
+        let start = boundary(text, from.saturating_sub(60));
+        let end = boundary(text, start + 300);
+        format!("{}{:?}{}", if start > 0 { "…" } else { "" }, &text[start..end], if end < text.len() { "…" } else { "" })
+    };
+    match (recorded, sent) {
+        (Value::Object(a), Value::Object(b)) => {
+            let keys: std::collections::BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+            keys.into_iter().find_map(|key| {
+                let path = format!("{at}.{key}");
+                match (a.get(key), b.get(key)) {
+                    (Some(x), Some(y)) => first_difference(x, y, &path),
+                    (x, y) => Some((path, cut(&format!("{x:?}"), 0), cut(&format!("{y:?}"), 0))),
+                }
+            })
+        }
+        (Value::Array(a), Value::Array(b)) => a
+            .iter()
+            .zip(b)
+            .enumerate()
+            .find_map(|(i, (x, y))| first_difference(x, y, &format!("{at}[{i}]")))
+            .or_else(|| (a.len() != b.len()).then(|| (format!("{at}.length"), a.len().to_string(), b.len().to_string()))),
+        (Value::String(a), Value::String(b)) if a != b => {
+            let from = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+            Some((format!("{at} (from byte {from})"), cut(a, from), cut(b, from)))
+        }
+        (a, b) if a != b => Some((at.to_owned(), cut(&a.to_string(), 0), cut(&b.to_string(), 0))),
+        _ => None,
+    }
 }
 
 /// Today's engine (no flow chosen) sends the recorded request: the golden
