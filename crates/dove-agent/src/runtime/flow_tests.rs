@@ -886,7 +886,78 @@ fn a_run_resumed_twice_measures_its_change_from_where_it_first_began() {
         Event::ItemAdded(dove_agent_model::Item::Notice { text, .. }) if text.starts_with("Not reviewed") => Some(text.clone()),
         _ => None,
     }).collect();
-    assert_eq!(said, ["Not reviewed: 6 files, 51 lines is below the team's review bar."]);
+    // The first lead turn's note comes back with the chat; the run's end
+    // says its whole change.
+    assert_eq!(
+        said,
+        ["Not reviewed: 5 files, 50 lines is below the team's review bar.", "Not reviewed: 6 files, 51 lines is below the team's review bar."]
+    );
+}
+
+/// Default team's review notes are kept with the chat: reopened, it shows
+/// "Not reviewed" under the small change and "the reviewer checks it" under
+/// the large one, in their places.
+#[test]
+fn the_review_notes_come_back_when_the_chat_is_reopened() {
+    let dir = scratch();
+    allow_everything(&dir);
+    let project = dir.join("project");
+    assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&project).output().unwrap().status.success());
+    let script = |ctx: &Context| -> (Vec<Content>, StopReason) {
+        let last = user_texts(ctx).pop().unwrap_or_default();
+        let writes = results(ctx).iter().filter(|(tool, _, _)| tool == "write").count();
+        match me(ctx).as_str() {
+            name if name.starts_with("Reviewer") => tool("yield", json!({ "result": { "verdict": "approve", "summary": "fine", "issues": [] } })),
+            "Flock" if last.contains("small") && writes == 0 => tool("write", json!({ "path": "small.c", "content": "x = 1;\n".repeat(10) })),
+            "Flock" if last.contains("big") && writes == 1 => {
+                let files: Vec<Json> = (0..9).map(|n| json!({ "path": format!("part{n}.c"), "content": "x = 1;\n".repeat(61) })).collect();
+                tool("write", json!({ "files": files }))
+            },
+            _ => say("done"),
+        }
+    };
+    let notes = |seen: &[Event]| -> Vec<String> {
+        seen.iter()
+            .filter_map(|event| match event {
+                Event::ItemAdded(dove_agent_model::Item::Notice { text, .. }) if text.contains("review") => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut first = Harness::start(dir.clone(), None, None, script);
+    first.until_idle();
+    first.prompt("A small change.");
+    first.until("the small change", |event| matches!(event, Event::Status(Status::Done)));
+    first.prompt("A big change.");
+    first.until("the review", |event| matches!(event, Event::ItemAdded(dove_agent_model::Item::Notice { text, .. }) if text.starts_with("The lead changed")));
+    first.until("the lead read it", |event| matches!(event, Event::Status(Status::Done)));
+    let live = notes(&first.seen);
+    assert_eq!(
+        live,
+        [
+            "Not reviewed: 1 file, 10 lines is below the team's review bar.",
+            "The lead changed 9 files, 549 lines without a review: Default team's reviewer checks it, and the lead gets its findings.",
+        ]
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    let session = session_of(&first);
+    first.dir = std::env::temp_dir().join("dove-flow-nonexistent");
+    drop(first);
+
+    let mut reopened = Harness::start(dir, None, Some(session), script);
+    reopened.until("the reopened session", |event| matches!(event, Event::Status(status) if *status != Status::Starting));
+    assert_eq!(notes(&reopened.seen), live, "kept with the chat");
+    // In their places: each after the prompt it answered.
+    let order: Vec<&str> = reopened
+        .seen
+        .iter()
+        .filter_map(|event| match event {
+            Event::ItemAdded(dove_agent_model::Item::User { text, .. }) => Some(text.as_str()),
+            Event::ItemAdded(dove_agent_model::Item::Notice { text, .. }) if text.contains("review") => Some(&text[..12]),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(&order[..4], ["A small change.", "Not reviewed", "A big change.", "The lead cha"], "{order:?}");
 }
 
 // ===== what dove's closing cut off, in a user's flow =====
