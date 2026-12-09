@@ -1168,8 +1168,10 @@ impl Render for AgentsManager {
                                 Status::Failed(reason) => Some(SharedString::from(reason.to_string())),
                                 _ => None,
                             },
+                            // Its Resume waits for a free slot already: "Now" says so.
                             interrupted: session
                                 .interruption()
+                                .filter(|_| waiting.is_none())
                                 .map(|cut| (entity.clone(), "Interrupted when dove closed".into(), format!("{}.", cut.hint()).into())),
                             approval: session.approval().map(|approval| {
                                 (
@@ -1211,13 +1213,17 @@ impl Render for AgentsManager {
                                 _ => None,
                             },
                             // One action on its lead: never one per worker.
-                            interrupted: session.interruption().filter(|_| sub.status == Status::Interrupted).map(|cut| {
-                                (
-                                    entity.clone(),
-                                    "Interrupted when dove closed".into(),
-                                    format!("It resumes with {}: {}.", crate::tasks::title_of(entity, cx), lower_first(&cut.hint())).into(),
-                                )
-                            }),
+                            interrupted: session
+                                .interruption()
+                                .filter(|_| sub.status == Status::Interrupted && crate::ai::queue::waiting_prompt(entity, cx).is_none())
+                                .map(|cut| {
+                                    (
+                                        entity.clone(),
+                                        "Interrupted when dove closed".into(),
+                                        format!("It resumes with {}: {}.", crate::tasks::title_of(entity, cx), lower_first(&cut.hint()))
+                                            .into(),
+                                    )
+                                }),
                             approval: None,
                             context: sub.usage.context_used,
                         }

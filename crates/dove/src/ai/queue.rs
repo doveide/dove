@@ -257,8 +257,12 @@ pub fn send_or_wait(session: &Entity<AgentSession>, prompt: String, attachments:
 pub const RESUME_PROMPT: &str = "Go on from where dove's closing stopped it";
 
 /// Resume a task dove's closing cut off (also one whose chat is reopening):
-/// now when Tasks at once has room, else once a task finishes.
+/// now when Tasks at once has room, else once a task finishes. A task that
+/// waits already keeps its place.
 pub fn resume_or_wait(session: &Entity<AgentSession>, cx: &mut App) {
+    if waiting_prompt(session, cx).is_some() {
+        return;
+    }
     if room_for(session, cx) {
         session.update(cx, |session, cx| session.resume_once_reopened(cx));
         return;
@@ -599,6 +603,8 @@ mod tests {
             assert_eq!(waiting_prompt(&done, cx).as_deref(), Some("and run the tests"), "one waits already: the follow-up waits behind it");
             assert_eq!(waiting_prompt(&cut_off, cx).as_deref(), Some(RESUME_PROMPT));
             assert_eq!(waiting_count(cx, |_| true), 3);
+            resume_or_wait(&cut_off, cx);
+            assert_eq!(waiting_count(cx, |_| true), 3, "Resume pressed again keeps its place, once");
             let kept: Vec<EntityId> = held_sessions(cx).iter().map(Entity::entity_id).collect();
             assert_eq!(kept, [first.entity_id()]);
         });
