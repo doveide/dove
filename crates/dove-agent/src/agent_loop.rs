@@ -2752,6 +2752,8 @@ impl Agent {
                     return Ok(Some(reservation));
                 },
                 crate::flow::budget::Admit::Stop(error) => return Err(Box::new(self.fail(error))),
+                // The user stopped the run: cut off, as a Stop cuts a turn.
+                crate::flow::budget::Admit::Aborted => return Err(Box::new(Step::Aborted)),
                 crate::flow::budget::Admit::Wait => {
                     if !paused && run.budget().paused() {
                         paused = true;
@@ -2784,6 +2786,10 @@ impl Agent {
             self.set_status(Status::Working);
         }
         if let Err(error) = budget.wait(&self.abort) {
+            // Stopped by the user's Stop: cut off, not failed on a budget.
+            if budget.stopped_by_you() {
+                return Some(TurnEnd::Aborted);
+            }
             self.notice(NoticeLevel::Warning, error.clone());
             return Some(if self.abort.is_aborted() { TurnEnd::Aborted } else { TurnEnd::Failed(error) });
         }

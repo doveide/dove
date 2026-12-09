@@ -199,6 +199,7 @@ fn requests_are_admitted_against_what_is_spent_and_reserved() {
         Admit::Go(reservation) => reservation,
         Admit::Wait => panic!("held back"),
         Admit::Stop(error) => panic!("{error}"),
+        Admit::Aborted => panic!("stopped"),
     };
     let first = go(budget.try_reserve(1.0));
     let second = go(budget.try_reserve(1.0));
@@ -225,5 +226,29 @@ fn requests_are_admitted_against_what_is_spent_and_reserved() {
     assert!(matches!(budget.try_reserve(0.1), Admit::Wait));
     drop(last);
     budget.stop();
-    assert!(matches!(budget.try_reserve(0.1), Admit::Stop(_)));
+    assert!(matches!(budget.try_reserve(0.1), Admit::Aborted));
+}
+
+/// The user's Stop (no budget set, or one not reached) cuts the run's
+/// agents off: nothing of it reads as a budget, and nothing waits.
+#[test]
+fn a_stop_by_you_is_never_a_budget_stop() {
+    for limit in [None, Some(10.0)] {
+        let fx = fixture();
+        let budget = Arc::new(fx.budget(limit));
+        budget.charge(None, 0.12);
+        budget.stop();
+        assert!(budget.stopped() && budget.stopped_by_you());
+        assert!(matches!(budget.try_reserve(0.1), Admit::Aborted));
+        assert_eq!(budget.wait(&AbortSignal::default()).unwrap_err(), "Aborted.");
+    }
+
+    // Stopped at its budget, it says so; the flow's own stop asks nobody.
+    let fx = fixture();
+    let budget = Arc::new(fx.budget(Some(1.0)));
+    budget.stop_at_limit();
+    assert_eq!(budget.charge(None, 1.0), BudgetState::Paused);
+    assert!(budget.stopped() && !budget.stopped_by_you());
+    let Admit::Stop(why) = budget.try_reserve(0.1) else { panic!("stopped at its budget") };
+    assert_eq!(why, "Stopped: the run spent its $1 budget.");
 }
