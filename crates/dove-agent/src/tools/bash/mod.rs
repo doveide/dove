@@ -3,8 +3,10 @@
 //! The command runs in the detected shell ([`shell()`]) with a
 //! non-interactive environment, as one process tree that dies on timeout,
 //! abort, or (for whatever it left in the background) when the shell exits.
-//! Its output is cleaned up and shortened for the model; the raw stream is
-//! kept as an artifact whenever the inline view leaves something out.
+//! In a session, one that waits for someone, stalls or turns out a server
+//! runs on as a service instead ([`SessionBash`]). Its output is cleaned up
+//! and shortened for the model; the raw stream is kept as an artifact
+//! whenever the inline view leaves something out.
 
 mod cd;
 mod checks;
@@ -13,6 +15,7 @@ mod decode;
 mod env;
 mod render;
 mod run;
+mod serving;
 mod shell;
 mod sink;
 mod status;
@@ -46,7 +49,7 @@ use self::{
 use super::{
     Tier, Tool, ToolCx, ToolDetails, ToolOutput, ToolTier, numbered,
     read::artifact_path,
-    service::Services,
+    service::{Handover, Services},
     util,
     waiting::{self, Reach, WaitReason},
 };
@@ -132,11 +135,13 @@ impl Tool for BashTool {
 
 /// [`BashTool`] for an agent that has the `service` tool. A command that
 /// goes silent and idle, on a call that set no timeout, isn't held until
-/// the default one kills it: the call ends, saying so, and the command
-/// runs on among the session's services, where the agent can wait for it,
-/// read it or stop it. A caller without `service` (a flow's Run command
-/// node, an agent given `bash` alone) could do none of that, and gets
-/// [`BashTool`]: the command runs to its end or its timeout.
+/// the default one kills it, nor is a server that says it is up and then
+/// prints nothing, timeout or not: the call ends, saying so, and the
+/// command runs on among the session's services, where the agent can wait
+/// for it, read it or stop it, until the task's turn ends. A caller
+/// without `service` (a flow's Run command node, an agent given `bash`
+/// alone) could do none of that, and gets [`BashTool`]: the command runs
+/// to its end or its timeout.
 pub struct SessionBash {
     services: Arc<Services>,
 }
@@ -328,15 +333,19 @@ impl Call {
         let mut captured = sink.finish();
         // Left running: it goes on as a service. (Should that fail, letting
         // go of it here stops it.)
-        let kept = match (ran.live.take(), services, &ran.end) {
-            (Some(running), Some(services), End::Waiting(reason)) => {
-                services.adopt(&self.line, &self.dir, running, reason.clone(), printed(&captured), cx).ok()
-            }
+        let why = match &ran.end {
+            End::Waiting(reason) => Some(Handover::Waiting(reason.clone())),
+            End::Serving { port, .. } => Some(Handover::Serving { port: *port }),
             _ => None,
         };
-        // A silence is news about a command that runs on, not its failure.
-        let stalled_on = kept.is_some() && matches!(&ran.end, End::Waiting(WaitReason::Stalled { .. }));
-        let failed = !stalled_on && !matches!(&ran.end, End::Exited(status) if status.success());
+        let kept = match (ran.live.take(), services, why) {
+            (Some(running), Some(services), Some(why)) => services.adopt(&self.line, &self.dir, running, why, printed(&captured), cx).ok(),
+            _ => None,
+        };
+        // A silence, or a server up, is news about a command that runs on,
+        // not its failure.
+        let runs_on = kept.is_some() && matches!(&ran.end, End::Waiting(WaitReason::Stalled { .. }) | End::Serving { .. });
+        let failed = !runs_on && !matches!(&ran.end, End::Exited(status) if status.success());
         let check_footers = match (&instrumented, &status_file) {
             (Some((_, names)), Some(file)) => {
                 let status = std::fs::read_to_string(file).unwrap_or_default();
@@ -396,6 +405,10 @@ impl Call {
             End::Waiting(reason) => {
                 let reach = kept.as_deref().map_or(Reach::Stopped, Reach::Kept);
                 notices.push(format!("{}\n{}", reason.says("It"), reason.next(reach)));
+            }
+            End::Serving { said, port } => {
+                let quiet = services.map_or_else(|| waiting::Limits::default().served, |services| services.limits().served);
+                notices.push(serving_notice(said.as_deref(), *port, quiet, kept.as_deref()));
             }
             // A command that succeeded got whatever answer it needed.
             End::Exited(status) => {
@@ -457,8 +470,8 @@ fn exit_of(end: &End, kept: bool) -> Option<dove_agent_model::Exit> {
         End::Exited(status) => status::exit(*status),
         End::TimedOut { .. } => Some(Exit::Timeout),
         End::Aborted => Some(Exit::Aborted),
-        End::Waiting(_) if kept => None,
-        End::Waiting(_) => Some(Exit::Stopped),
+        End::Waiting(_) | End::Serving { .. } if kept => None,
+        End::Waiting(_) | End::Serving { .. } => Some(Exit::Stopped),
     }
 }
 
@@ -484,9 +497,9 @@ fn asked(captured: &Captured) -> Option<String> {
 }
 
 /// The result text: what happened first when the command didn't end by
-/// itself (a timeout, a stop for a person: `kept` names the service it
-/// then runs on as), then the output, notices and exit status, then
-/// footers.
+/// itself (a timeout, a stop for a person, a server up: `kept` names the
+/// service it then runs on as), then the output, notices and exit status,
+/// then footers.
 fn compose(ran: &Ran, kept: Option<&str>, timeout: Duration, body: &str, notices: &[String], footers: &[String]) -> String {
     let mut sections: Vec<String> = Vec::new();
     match &ran.end {
@@ -507,6 +520,14 @@ fn compose(ran: &Ran, kept: Option<&str>, timeout: Duration, body: &str, notices
             let head = match kept {
                 Some(name) => format!("{STILL_RUNNING}{after}, as service `{name}`: {why}]"),
                 None => format!("[Stopped after {after}: {why}]"),
+            };
+            sections.push(if body.is_empty() { format!("{head}\n(no output)") } else { format!("{head}\n{body}") });
+        }
+        End::Serving { .. } => {
+            let after = format_duration(ran.elapsed);
+            let head = match kept {
+                Some(name) => format!("{STILL_RUNNING}{after}, as service `{name}`: it is a server, up]"),
+                None => format!("[Stopped after {after}: it is a server, and could not be kept running]"),
             };
             sections.push(if body.is_empty() { format!("{head}\n(no output)") } else { format!("{head}\n{body}") });
         }
@@ -583,6 +604,30 @@ fn leftovers_notice(count: Option<usize>) -> String {
         None => "Stopped background processes that were still running when the command finished.".to_owned(),
     };
     format!("{what} Start servers, watchers and other lasting processes with the `service` tool.")
+}
+
+/// What the agent is told of a server `bash` stopped waiting for: what
+/// gave it away (its ready line `said`, else a listener on `port`), after
+/// `quiet` of silence, and the service `kept` it runs on as.
+fn serving_notice(said: Option<&str>, port: Option<u16>, quiet: Duration, kept: Option<&str>) -> String {
+    let sign = match (said, port) {
+        (Some(said), _) => format!("it printed `{}`", util::truncate_chars(said, 160).0),
+        (None, Some(port)) => format!("it listens on port {port}"),
+        (None, None) => "it looks like one".to_owned(),
+    };
+    let quiet = format_duration(quiet);
+    match kept {
+        Some(name) => format!(
+            "It is a server, up and waiting for requests: {sign}, then nothing for {quiet}. A server never ends by itself, so \
+             this call doesn't wait for it: it keeps running in the background as service `{name}`. `service logs` reads it, \
+             `service stop` ends it, and it is stopped when this task's turn ends. Start the next server with the `service` \
+             tool (`ready_port` or `ready_log`): it is then ready as soon as it is up."
+        ),
+        None => format!(
+            "It is a server, up and waiting for requests: {sign}, then nothing for {quiet}. It could not be kept running, so \
+             it was stopped: start servers with the `service` tool."
+        ),
+    }
 }
 
 fn timeout_notice(flowing: bool, quiet: Duration, any_output: bool) -> String {
@@ -675,11 +720,16 @@ fn format_duration(duration: Duration) -> String {
 }
 
 /// What [`SessionBash`] adds to the description: a command gone silent on
-/// a call that set no timeout is kept, not killed.
+/// a call that set no timeout, or a server up, is kept, not killed, until
+/// the task's turn ends. The times are [`waiting::Limits`]' defaults.
 const KEPT: &str = " A command that prints nothing and does no work for a minute, on a call that set no `timeout`, isn't \
                     held to the default one: the call ends saying so, and the command keeps running as a service to \
                     `wait` for, read or `stop`. Give a command that is meant to sit silent (a `sleep`, a wait on \
-                    another machine) a `timeout`: it is then waited for that long.";
+                    another machine) a `timeout`: it is then waited for that long, or until it has sat silent and idle \
+                    for 10 minutes. A server that says it is up (`Local: http://localhost:5173/`, `Listening on port \
+                    3000`) and then prints nothing for 20 seconds is kept the same way, `timeout` or not. A command kept \
+                    running is stopped when the task's turn ends; start a server that should outlive it with the \
+                    `service` tool.";
 /// And where a process can be seen stopped for the terminal (Unix).
 const STOPPED: &str = "; one found waiting on the terminal is stopped, its question quoted";
 

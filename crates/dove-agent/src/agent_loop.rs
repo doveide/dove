@@ -1416,8 +1416,19 @@ impl Agent {
             // The pings that announced that mail went by during the turn.
             let _ = self.tx.send(Inbox::Flock);
         } else {
+            self.stop_kept_commands();
             self.set_status(status);
             self.entry_settled();
+        }
+    }
+
+    /// The task's turn is over: a command `bash` kept running for it (a
+    /// server it started in the foreground, a command gone silent) ends
+    /// with it rather than hold a port and a share of the machine until
+    /// the session closes. A worker's turn ending leaves them to its lead.
+    fn stop_kept_commands(&self) {
+        if self.child.is_none() {
+            self.shared.services.stop_kept();
         }
     }
 
@@ -1761,6 +1772,7 @@ impl Agent {
 
     /// A run that this agent conducted finished: its report is the answer.
     fn conducted(&mut self, run: &Arc<FlowRun>) {
+        self.stop_kept_commands();
         let Some(report) = run.report() else {
             self.set_status(Status::Idle);
             return;
@@ -4715,6 +4727,7 @@ impl Agent {
             let status = self.held.clone().unwrap_or(Status::Done);
             self.set_held(None);
             self.kept_warm = self.kept_warm.take().map(KeptWarm::into_idle);
+            self.stop_kept_commands();
             self.set_status(status);
             self.entry_settled();
         }

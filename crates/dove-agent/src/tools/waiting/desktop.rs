@@ -552,7 +552,7 @@ mod tests {
     use crate::tools::waiting::Lookout;
 
     const LIMITS: Limits =
-        Limits { look: Duration::from_millis(250), prompt: Duration::from_secs(1), guess: Duration::from_secs(5), stalled: Duration::from_secs(60) };
+        Limits { look: Duration::from_millis(250), prompt: Duration::from_secs(1), guess: Duration::from_secs(5), stalled: Duration::from_secs(60), served: Duration::from_secs(20), quiet_cap: Duration::from_secs(600) };
 
     fn window(class: &str) -> TopWindow {
         TopWindow { id: 1, pid: 1, class: class.into(), title: "t".into(), shown: true, caption: true, ..TopWindow::default() }

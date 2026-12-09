@@ -295,7 +295,7 @@ mod tests {
         const PROMPT: u8 = 1;
         const STALLED: u8 = 2;
         let limits =
-            Limits { look: Duration::from_millis(250), prompt: Duration::from_secs(1), guess: Duration::from_secs(5), stalled: Duration::from_secs(60) };
+            Limits { look: Duration::from_millis(250), prompt: Duration::from_secs(1), guess: Duration::from_secs(5), stalled: Duration::from_secs(60), served: Duration::from_secs(20), quiet_cap: Duration::from_secs(600) };
         let open = "Continue? [y/N] ";
         let shaped = "Project name: ";
         let ended = "Which one?\n";
