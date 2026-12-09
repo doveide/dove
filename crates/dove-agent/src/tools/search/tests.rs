@@ -225,3 +225,17 @@ fn never_send_files_named_as_places_to_look_are_skipped() {
         assert!(!text.contains("TOKEN") && !text.contains("KEY"), "{paths}: {text}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_never_send_file_is_skipped() {
+    let h = Harness::new();
+    let outside = crate::session::testing::TempDir::new();
+    outside.write(".env", "TOKEN=needle\n");
+    h.write_file("a.txt", "needle\n");
+    std::os::unix::fs::symlink(outside.path().join(".env"), h.path("notes.txt")).unwrap();
+    let text = ok(&h, json!({ "query": "needle" }));
+    assert!(!text.contains("TOKEN"), "{text}");
+    let text = ok(&h, json!({ "query": "needle", "paths": ["notes.txt"] }));
+    assert!(!text.contains("TOKEN"), "{text}");
+}

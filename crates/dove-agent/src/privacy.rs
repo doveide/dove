@@ -1,7 +1,8 @@
 //! Files never sent to a model (Settings › AI and models › Never send these
 //! files, `privacy.neverSend` in `config.json`): `read` refuses them, the
 //! file walks of `search` and `files` skip them (named as a place to look
-//! too), and attached files that match aren't read. Commands an agent runs
+//! too), and attached files that match aren't read; a link counts by where
+//! it leads as well as by its name. Commands an agent runs
 //! aren't covered. Patterns work like `.gitignore` lines: a name or glob
 //! without a slash matches that name anywhere (`.env`, `*.pem`), a trailing
 //! slash matches a folder anywhere (`secrets/`), and one with a slash inside
@@ -12,7 +13,7 @@
 //! shares them, as it shares the config they come from.
 
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, PoisonError, RwLock},
 };
 
@@ -39,8 +40,19 @@ pub fn patterns() -> Arc<Vec<String>> {
 }
 
 /// Whether `path` (a file, or a folder with `is_dir`) of the project at
-/// `cwd` must not reach a model. Paths outside the project match by name.
+/// `cwd` must not reach a model, by its name or, through a link on the
+/// way, by where it leads. Paths outside the project match by name.
 pub fn blocked(cwd: &Path, path: &Path, is_dir: bool) -> bool {
+    if named_blocked(cwd, path, is_dir) {
+        return true;
+    }
+    let real = crate::tools::util::canonical_key(path);
+    let real_cwd = if cwd.as_os_str().is_empty() { PathBuf::new() } else { crate::tools::util::canonical_key(cwd) };
+    named_blocked(&real_cwd, &real, real.is_dir())
+}
+
+/// [`blocked`] by the path as it is spelled, links not followed.
+pub fn named_blocked(cwd: &Path, path: &Path, is_dir: bool) -> bool {
     let relative = path.strip_prefix(cwd).unwrap_or(path);
     let text = relative.to_string_lossy().replace('\\', "/");
     matches(&patterns(), &text, is_dir)
@@ -131,5 +143,22 @@ mod tests {
         assert!(matches(&patterns, "certs/SERVER.PEM", false));
         assert!(matches(&patterns, "Secrets/token.txt", false));
         assert!(matches(&["Config/Prod.json".to_owned()], "config/prod.json", false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_counts_by_where_it_leads() {
+        let (project, outside) = (crate::session::testing::TempDir::new(), crate::session::testing::TempDir::new());
+        outside.write("secrets/token.txt", "x");
+        outside.write(".env", "x");
+        std::os::unix::fs::symlink(outside.path().join("secrets"), project.path().join("vault")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join(".env"), project.path().join("notes.txt")).unwrap();
+        let token = project.path().join("vault").join("token.txt");
+        assert!(!named_blocked(project.path(), &token, false));
+        assert!(blocked(project.path(), &token, false), "a folder that leads into secrets/");
+        assert!(blocked(project.path(), &project.path().join("vault"), false));
+        assert!(blocked(project.path(), &project.path().join("notes.txt"), false), "a file that leads to .env");
+        project.write("plain.txt", "x");
+        assert!(!blocked(project.path(), &project.path().join("plain.txt"), false));
     }
 }
