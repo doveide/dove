@@ -1040,7 +1040,7 @@ impl ProjectShell {
         let at_work = if self.projects.len() == 1 { at_work(std::slice::from_ref(&root), cx) } else { Vec::new() };
         match close_ask(unsaved.len(), at_work.len()) {
             CloseAsk::Unsaved => self.ask_unsaved(unsaved, Then::Project(root), window, cx),
-            CloseAsk::Agents if !self.ask_close(Closing::Project, Some(root), at_work, window, cx) => {}
+            CloseAsk::Agents if !self.ask_close(Closing::Project, Some(root), at_work, Vec::new(), window, cx) => {}
             CloseAsk::Agents | CloseAsk::Nothing => self.close_now(ix, window, cx),
         }
     }
@@ -1074,7 +1074,7 @@ impl ProjectShell {
                 self.ask_unsaved(unsaved, if quitting { Then::Quit } else { Then::Window }, window, cx);
                 false
             }
-            CloseAsk::Agents => self.ask_close(Closing::Window, None, at_work, window, cx),
+            CloseAsk::Agents => self.ask_close(Closing::Window, None, at_work, Vec::new(), window, cx),
             CloseAsk::Nothing => true,
         }
     }
@@ -1162,9 +1162,11 @@ impl ProjectShell {
     }
 
     /// Agents work in what is `closing` (the project `root`, the window, or
-    /// Dove): the kept answer applies at once (`true`: close now), or the
-    /// dialog asks (`false`), closing once answered.
-    fn ask_close(&mut self, closing: Closing, root: Option<PathBuf>, at_work: Vec<AtWork>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// Dove; a quit names the tasks `waiting` for a free slot too): the kept
+    /// answer applies at once (`true`: close now), or the dialog asks
+    /// (`false`), closing once answered. It runs inside this shell's update:
+    /// what it says is read before, as nothing here may read the shells.
+    fn ask_close(&mut self, closing: Closing, root: Option<PathBuf>, at_work: Vec<AtWork>, waiting: Vec<(String, usize)>, window: &mut Window, cx: &mut Context<Self>) -> bool {
         // Closing a project leaves the window: agents may always go on.
         // Quitting leaves nothing for them to go on in.
         let keep_possible = match closing {
@@ -1177,8 +1179,6 @@ impl ProjectShell {
             return true;
         }
         let projects = working(&at_work, cx);
-        // A quit keeps the tasks waiting for a free slot: they wait again.
-        let waiting = if closing == Closing::Quit { waiting_by_project(&open_roots(cx), cx) } else { Vec::new() };
         let resumes = crate::ai::resumes_interrupted();
         let dialog = cx.new(|cx| CloseAgentsDialog::new(projects, closing, keep_possible, cx).with_waiting(waiting, resumes));
         let events = cx.subscribe_in(&dialog, window, move |this, _, event: &CloseAgentsEvent, window, cx| match event {
@@ -2042,13 +2042,16 @@ fn ask_quit_agents(shells: &[(AnyWindowHandle, Entity<ProjectShell>)], cx: &mut 
     if at_work.is_empty() {
         return false;
     }
+    // Read here, not in the shell's update below: reading the shells there
+    // would read the one being updated.
+    let waiting = waiting_by_project(&roots, cx);
     let front = front_window(cx);
     let Some((handle, shell)) = shells.iter().find(|(handle, _)| Some(*handle) == front).or(shells.first()).cloned() else {
         return false;
     };
     handle
         .update(cx, |_, window, cx| {
-            let asking = !shell.update(cx, |this, cx| this.ask_close(Closing::Quit, None, at_work, window, cx));
+            let asking = !shell.update(cx, |this, cx| this.ask_close(Closing::Quit, None, at_work, waiting, window, cx));
             if asking {
                 window.activate_window();
             }
@@ -2232,6 +2235,56 @@ impl Render for ProjectShell {
 #[cfg(test)]
 mod close_tests {
     use super::{CloseAsk, ask_windows, begin_quit, close_ask, finish_quit, unsaved_title};
+
+    /// The quit's agents question opens inside the shell's update (as
+    /// `ask_quit_agents` opens it): nothing it does may read the shells,
+    /// which would read the one being updated and panic.
+    #[test]
+    fn the_quit_question_opens_inside_the_shells_update() {
+        use gpui_kit::{px, size};
+        const CHILD: &str = "DOVE_QUIT_QUESTION_TEST_CHILD";
+        let Some(home) = std::env::var_os(CHILD) else {
+            let home = std::env::temp_dir().join(format!("dove-quit-question-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "projects::close_tests::the_quit_question_opens_inside_the_shells_update", "--nocapture"])
+                .env(CHILD, &home)
+                .env(dove_home::OVERRIDE, &home)
+                .env("DOVE_AUTOMATION", "1")
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+            assert!(status.success(), "the child test failed");
+            return;
+        };
+        let root = std::path::PathBuf::from(home).join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let cx = gpui_test::TestAppContext::single();
+        let handle = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::chrome::confirm::init(cx);
+            crate::agents::AgentStore::init(cx);
+            crate::panes::register(cx);
+            super::open_window(super::OpenSet::new(root), false, size(px(1200.), px(800.)), cx, |_, _| {}, |_, _, _| {}).expect("the test platform opens windows")
+        });
+        cx.run_until_parked();
+        let shell = cx
+            .update(|cx| cx.global::<super::Shells>().0.iter().find(|(known, _)| *known == handle).and_then(|(_, shell)| shell.upgrade()))
+            .expect("the window is a project window");
+        let asked = cx.update(|cx| {
+            handle
+                .update(cx, |_, window, cx| {
+                    let waiting = vec![("project".to_string(), 2)];
+                    !shell.update(cx, |this, cx| this.ask_close(super::Closing::Quit, None, Vec::new(), waiting, window, cx))
+                })
+                .expect("the window is open")
+        });
+        cx.run_until_parked();
+        assert!(asked, "the question opened");
+        assert!(cx.update(|cx| matches!(shell.read(cx).modal, Some((super::Modal::CloseAgents(_), _)))), "the shell shows it");
+    }
 
     #[test]
     fn unsaved_files_ask_before_agents() {
