@@ -781,7 +781,10 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   status bar (a lead waiting on its agents when one of them was cut off too). A project
   reopens every task dove's closing cut off in it as it opens, whether it was shown or not
   when dove closed and whether its board was ever opened; a card shown before that reopens
-  the chat with its Resume. The tasks are the project's own, each in the folder it ran in (a
+  the chat with its Resume. Before a project opens, what waits on you in it (tasks cut off,
+  tasks kept waiting for their Start) is counted as dove starts: the status bar's "7 need you
+  in other projects" and the project picker's "needs you" on its row say so right away. The
+  tasks are the project's own, each in the folder it ran in (a
   task on a new branch in its own worktree; one whose worktree was removed is not
   reopened). A task keeps its permission
   with its chat: however it is opened again (reopened at start, from the board or the chat

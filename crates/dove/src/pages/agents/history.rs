@@ -139,19 +139,26 @@ fn interruption(store: &SessionStore, id: &str, entries: &[Entry]) -> anyhow::Re
     Ok((agents > 0 || dove_agent::session::interrupted_turn(entries)).then_some(Interruption { agents }))
 }
 
-/// The chats in `store` of the project at `root` dove's closing cut off,
+/// The chats in `store` dove's closing cut off whose folder `keep` takes,
 /// with the folder each ran in. Blocking (SQLite): call it off the UI
 /// thread.
-fn cut_off(store: &SessionStore, root: &Path) -> anyhow::Result<Vec<(Arc<str>, PathBuf)>> {
-    let ours = crate::tasks::in_project(root);
+fn cut_off(store: &SessionStore, keep: impl Fn(&Path) -> bool) -> anyhow::Result<Vec<(Arc<str>, PathBuf)>> {
     let mut found = Vec::new();
     for summary in store.chats(CHAT_LIMIT)? {
         let session = summary.session;
-        if ours(&session.cwd) && interruption(store, &session.id, &store.branch(&session.id)?)?.is_some() {
+        if keep(&session.cwd) && interruption(store, &session.id, &store.branch(&session.id)?)?.is_some() {
             found.push((session.id, session.cwd));
         }
     }
     Ok(found)
+}
+
+/// Every chat dove's closing cut off, any project's, with the folder it ran
+/// in (still there): what waits on you in projects not opened yet
+/// ([`crate::projects::unopened`]). Blocking (SQLite): call it off the UI
+/// thread.
+pub fn cut_off_chats() -> anyhow::Result<Vec<(Arc<str>, PathBuf)>> {
+    cut_off(&*dove_agents::native::sessions()?, Path::is_dir)
 }
 
 /// The project at `root` opens: the tasks dove's closing cut off in it go
@@ -165,7 +172,7 @@ pub fn reopen_cut_off(root: PathBuf, cx: &mut App) {
     if root.as_os_str().is_empty() {
         return;
     }
-    let read = cx.background_spawn(async move { cut_off(&*dove_agents::native::sessions()?, &root) });
+    let read = cx.background_spawn(async move { cut_off(&*dove_agents::native::sessions()?, crate::tasks::in_project(&root)) });
     cx.spawn(async move |cx| {
         match read.await {
             Ok(found) if !found.is_empty() => cx.update(|cx| reopen_once_startable(found, cx)),
@@ -380,7 +387,7 @@ mod tests {
         let cut = chat(&project, vec![turn(TURN_START), asked("build it")]);
         chat(&project, vec![turn(TURN_START), asked("fix it"), turn(TURN_END)]);
         chat(&other, vec![turn(TURN_START), asked("elsewhere")]);
-        let found: Vec<_> = super::cut_off(&store, &project).unwrap().into_iter().map(|(id, _)| id).collect();
+        let found: Vec<_> = super::cut_off(&store, crate::tasks::in_project(&project)).unwrap().into_iter().map(|(id, _)| id).collect();
         assert_eq!(found, [cut]);
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

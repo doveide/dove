@@ -13,7 +13,7 @@ mod notice;
 mod popups;
 mod states;
 
-pub use history::reopen_cut_off;
+pub use history::{cut_off_chats, reopen_cut_off};
 
 use std::{
     collections::{HashMap, HashSet},

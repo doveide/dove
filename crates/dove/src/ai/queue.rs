@@ -134,11 +134,23 @@ fn write(path: &Path, tasks: &[Kept]) -> anyhow::Result<()> {
 }
 
 /// Read what an earlier dove kept, once.
-fn load(cx: &mut App) {
+pub fn load(cx: &mut App) {
     let waiting = cx.default_global::<Waiting>();
     if !std::mem::replace(&mut waiting.loaded, true) {
         waiting.saved = file().map(|path| read(&path)).unwrap_or_default();
     }
+}
+
+/// The projects of the held tasks an earlier dove kept that aren't back
+/// yet and will wait for you to start them (Resume interrupted tasks off),
+/// one per task: what needs you in projects not opened yet. Empty until
+/// [`load`] ran.
+pub fn parked_projects(cx: &App) -> Vec<&Path> {
+    let Some(waiting) = cx.try_global::<Waiting>() else { return Vec::new() };
+    if !parked_on_return(super::resumes_interrupted()) {
+        return Vec::new();
+    }
+    waiting.saved.iter().map(|kept| kept.project.as_path()).collect()
 }
 
 /// Every held task as it is kept: those not back yet, then those waiting
