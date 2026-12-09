@@ -4,7 +4,8 @@
 //! and Esc cancels. Hold Ctrl+Space to talk; Ctrl+Shift+K (Cmd+Shift+K on
 //! macOS) compacts. A steer box has no queue: Enter, like Ctrl+Enter,
 //! steers a running turn. In a task's box Esc closes the popover of the
-//! box that shows, and only with none showing stops the running task.
+//! box that shows, and only with none showing asks to stop the running
+//! task.
 //!
 //! The send button's tooltip names the key the keymap binds to the
 //! prompt's Enter now ([`send_key`]), not the one dove ships with.
@@ -69,7 +70,7 @@ pub(super) enum TaskEscape {
     /// Close the popover of the box that is open (what Ask and Always
     /// allow do): Esc means that popover, never the task.
     ClosePopover,
-    /// Stop the running task.
+    /// Ask to stop the running task.
     Stop,
     /// Not the box's key here; let it through.
     Ignore,
@@ -77,7 +78,7 @@ pub(super) enum TaskEscape {
 
 /// Esc in a task's box in `state`, with one of its popovers `open`: the
 /// popover closes first; only with nothing open, nothing typed and a turn
-/// running does Esc stop the task.
+/// running does Esc ask to stop the task.
 pub(super) fn task_escape(state: KeyState, open: bool) -> TaskEscape {
     if state.dictating {
         TaskEscape::Ignore

@@ -4,7 +4,7 @@
 //! "sends when this answer ends", Send now (it steers the running turn),
 //! Edit (back into the box) and Remove, so a waiting prompt is never out of
 //! sight or out of reach. Under the box while the turn runs: "Enter queues
-//! · Ctrl+Enter sends now".
+//! · Ctrl+Enter sends now · Esc asks to stop".
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, h_flex, v_flex};
@@ -100,7 +100,8 @@ pub(super) fn queued_rows(session: &Entity<AgentSession>, composer: &Entity<Comp
     Some(v_flex().id("queued-prompts").flex_none().w_full().px(px(10.)).pb(px(8.)).gap(px(8.)).children(rows).into_any_element())
 }
 
-/// "Enter queues · Ctrl+Enter sends now", under the box while a turn runs.
+/// "Enter queues · Ctrl+Enter sends now · Esc asks to stop", under the box
+/// while a turn runs.
 pub(super) fn hint(t: &Tokens) -> AnyElement {
     div()
         .flex_none()
@@ -111,6 +112,6 @@ pub(super) fn hint(t: &Tokens) -> AnyElement {
         .justify_center()
         .text_size(px(11.))
         .text_color(t.text_muted)
-        .child(concat!("Enter queues · ", crate::actions::secondary_name!(), "+Enter sends now"))
+        .child(concat!("Enter queues · ", crate::actions::secondary_name!(), "+Enter sends now · Esc asks to stop"))
         .into_any_element()
 }
