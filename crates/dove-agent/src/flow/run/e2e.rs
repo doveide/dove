@@ -1188,29 +1188,65 @@ fn a_running_run_keeps_what_it_spent() {
     assert_eq!(h.until_finished(1), RunOutcome::Success);
 }
 
-/// A built-in run whose lead does the work itself: its worker and reviewer
-/// read Skipped with why, the reviewer's saying nothing reviewed the work.
+/// A Default team lead that writes `files` (path, lines) itself and then
+/// answers; its reviewer approves with a finding the lead reads.
+fn builds_alone(files: Vec<(String, usize)>) -> impl Fn(&Context) -> (Vec<Content>, StopReason) + Send + Sync + 'static {
+    move |ctx: &Context| {
+        if has_tool(ctx, "yield") {
+            return tool("yield", json!({ "result": { "verdict": "changes", "summary": "REVIEWED: an off-by-one in part0.c", "issues": [] } }));
+        }
+        if has_tool(ctx, "write") && !results(ctx).iter().any(|(called, _)| called == "write") {
+            let files: Vec<Json> = files.iter().map(|(path, lines)| json!({ "path": path, "content": "x = 1;\n".repeat(*lines) })).collect();
+            return tool("write", json!({ "files": files }));
+        }
+        answer("Built it.")
+    }
+}
+
+/// The skipped node `id`'s reason in `h`'s run.
+fn skipped(h: &Harness, id: &str) -> Option<String> {
+    h.flow().into_iter().find_map(|event| match event {
+        FlowEvent::Node { node, state: NodeState::Skipped, detail, .. } if &*node == id => Some(detail.unwrap_or_default()),
+        _ => None,
+    })
+}
+
+/// A Default team lead that builds a project alone, 9 new files and 551
+/// lines, past the review bar: the reviewer starts on it once the lead is
+/// done, and the lead's next turn reads its findings.
 #[test]
-fn a_lead_working_alone_says_why_nothing_reviewed_it() {
-    let script = |ctx: &Context| match results(ctx).iter().any(|(called, _)| called == "bash") {
-        false if has_tool(ctx, "bash") => tool("bash", json!({ "command": "make" })),
-        _ => answer("Built it."),
-    };
-    let mut setup = Setup::new(FlowChoice::Builtin, script);
+fn a_large_change_the_lead_made_alone_is_reviewed() {
+    let mut files: Vec<(String, usize)> = (0..8).map(|n| (format!("src/part{n}.c"), 61)).collect();
+    files.push(("Makefile".into(), 63));
+    let mut setup = Setup::new(FlowChoice::Builtin, builds_alone(files));
+    setup.real_tools = Some(crate::tools::waiting::testing::FAST);
     setup.mcp = false;
     let mut h = Harness::start(setup);
-    h.prompt("Write an HTTP server with a Makefile.");
+    h.prompt("Write a small path tracer with a Makefile.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+    assert!(skipped(&h, "reviewer").is_none(), "the reviewer ran: {:#?}", h.flow());
+    assert!(h.notices().iter().any(|notice| notice.contains("9 file(s), 551 line(s)")), "{:?}", h.notices());
+    let reviewed = h.requests().into_iter().filter(|ctx| !has_tool(ctx, "yield") && has_tool(ctx, "write")).any(|ctx| user_texts(&ctx).iter().any(|text| text.contains("REVIEWED: an off-by-one")));
+    assert!(reviewed, "the lead got the reviewer's findings");
+    let reviewers = h.requests().into_iter().filter(|ctx| has_tool(ctx, "yield")).count();
+    assert_eq!(reviewers, 1, "one review a run");
+}
+
+/// A small change the lead made alone isn't reviewed, and the reviewer's
+/// node says why: below the bar, with the change's size.
+#[test]
+fn a_small_change_the_lead_made_alone_says_why_nothing_reviewed_it() {
+    let mut setup = Setup::new(FlowChoice::Builtin, builds_alone(vec![("src/main.c".into(), 10)]));
+    setup.real_tools = Some(crate::tools::waiting::testing::FAST);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.prompt("Write a hello world.");
     assert_eq!(h.until_finished(1), RunOutcome::Success);
-    let skipped = |id: &str| {
-        h.flow().into_iter().find_map(|event| match event {
-            FlowEvent::Node { node, state: NodeState::Skipped, detail, .. } if &*node == id => Some(detail.unwrap_or_default()),
-            _ => None,
-        })
-    };
-    let reviewer = skipped("reviewer").expect("the reviewer is skipped");
-    assert!(reviewer.starts_with("Nothing reviewed the lead's work") && reviewer.contains("Unless you ask for a review"), "{reviewer}");
-    let worker = skipped("worker").expect("the worker is skipped");
+    let reviewer = skipped(&h, "reviewer").expect("the reviewer is skipped");
+    assert!(reviewer.contains("(1 file(s), 10 line(s)) is below Default team's review bar") && reviewer.contains("Unless you ask for a review"), "{reviewer}");
+    let worker = skipped(&h, "worker").expect("the worker is skipped");
     assert!(worker.starts_with("The lead did the work itself"), "{worker}");
+    assert!(h.requests().iter().all(|ctx| !has_tool(ctx, "yield")), "no reviewer started");
 }
 
 /// A team asked at most twice a run: the Lead's third member doesn't start,
