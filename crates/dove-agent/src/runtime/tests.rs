@@ -12,8 +12,8 @@ use std::{
 };
 
 use dove_agent_model::{
-    ApprovalKind, Attachment, Command, CompactionEvent, Event, ImageSource, Item, NoticeLevel, Session, StartOptions,
-    Status, ToolStatus,
+    ApprovalKind, Attachment, Command, CompactionEvent, Event, FlowEvent, ImageSource, Item, NoticeLevel, Session, StartOptions,
+    RunOutcome, Status, ToolStatus,
 };
 use dove_llm::{
     AbortSignal, Api, AssistantMessage, AuthKind, Catalog, Compat, Content, Context, CredentialSource, ErrorClass,
@@ -582,6 +582,59 @@ fn resume_replays_the_branch() {
     assert!(seen.iter().any(|e| matches!(e, Event::ItemAdded(Item::Assistant { text, .. }) if text == "Hello again.")));
     assert!(seen.iter().any(|e| matches!(e, Event::Title(title) if title == "Reading a file")));
     assert!(seen.iter().any(|e| matches!(e, Event::Models { current: Some(current), .. } if &**current == "fake/m1")));
+}
+
+/// A chat whose last run was stopped says so when dove opens it again:
+/// its run's end comes back after its node states.
+#[test]
+fn resume_replays_how_the_last_run_ended() {
+    let respond = |ctx: &Context, _: &StreamOptions, sink: Sink| {
+        if !title_reply(ctx, sink) {
+            reply(sink, vec![text("Hello again.")], StopReason::Stop);
+        }
+    };
+    let dir;
+    {
+        let mut h = Harness::start(Setup::new(respond));
+        h.send(Command::Prompt { text: "hi".into(), attachments: Vec::new() });
+        h.until_status(Status::Done);
+        h.until("title", |event| matches!(event, Event::Title(_)));
+        dir = h.dir.clone();
+        h.dir = std::env::temp_dir().join("dove-agent-loop-nonexistent");
+    }
+    let _cleanup = Cleanup(dir.clone());
+    let store = Arc::new(SessionStore::open(&dir.join("agent")).unwrap());
+    let cwd = dir.join("project");
+    let id = store.list_recent(&cwd, 1).unwrap()[0].id.clone();
+    let saved = store.last_flow_run(&id).unwrap().expect("the prompt ran the session's flow");
+    // As a Stop leaves it.
+    store.flow_run_finished(&saved.run, 0, "stopped", 0.04).unwrap();
+    let provider = Arc::new(FakeProvider::new(Box::new(respond)));
+    let mut providers = Providers::default();
+    providers.register(provider);
+    let deps = RuntimeDeps {
+        providers: Arc::new(providers),
+        catalog: Arc::new(Catalog::from_models(vec![model()])),
+        creds: Arc::new(FakeCreds { failures: Mutex::new(Vec::new()) }),
+        sessions: store,
+        mcp: None,
+        agent_dir: dir.join("agent"),
+        overrides: Overrides::default(),
+    };
+    let session = start_with(deps, StartOptions { cwd, model: None, resume: Some(id), flow: None }, Hooks::default()).unwrap();
+    let events = session.events();
+    let mut seen = Vec::new();
+    while !matches!(seen.last(), Some(Event::Status(Status::Idle))) {
+        seen.push(smol::block_on(events.recv()).unwrap());
+    }
+    let ended: Vec<&RunOutcome> = seen
+        .iter()
+        .filter_map(|event| match event {
+            Event::Flow(FlowEvent::RunFinished { run, outcome, .. }) if **run == *saved.run => Some(outcome),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ended, [&RunOutcome::Stopped], "{seen:#?}");
 }
 
 #[test]
