@@ -276,6 +276,12 @@ pub(super) trait Kind: Sync {
         None
     }
 
+    /// Whether it has [`Self::after_log`] lines: only its calls are copied
+    /// for them, on each frame of a log at work.
+    fn has_after_log(&self) -> bool {
+        false
+    }
+
     /// Whether `call` (one with a [`ToolCard`]) shows as a card of its own
     /// between the logs rather than a step of one.
     fn is_card(&self, call: &ToolCall) -> bool {

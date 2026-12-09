@@ -293,8 +293,22 @@ fn printed(output: &str) -> usize {
 
 /// The last `n` lines of what a command printed as a terminal shows them:
 /// colours gone, a line redrawn (`\r`) as its last drawing, trailing blank
-/// lines dropped.
+/// lines dropped. Only the end of `output` is read when it has them: a
+/// running command is drawn ten times a second and can print megabytes.
 pub(super) fn live(output: &str, n: usize) -> Vec<String> {
+    let mut take = n.saturating_add(8);
+    loop {
+        let from = output.rmatch_indices('\n').nth(take).map_or(0, |(at, _)| at + 1);
+        let lines = last_lines(&output[from..], n);
+        if from == 0 || lines.len() >= n {
+            return lines;
+        }
+        take = take.saturating_mul(4);
+    }
+}
+
+/// [`live`] over the whole of `output`.
+fn last_lines(output: &str, n: usize) -> Vec<String> {
     let text = dove_build::ansi::strip(output);
     let mut lines: Vec<String> = text
         .split('\n')
@@ -471,5 +485,21 @@ mod tests {
         assert_eq!(ran_in(&call), None);
         // Blank lines and dove's notes are not what it printed.
         assert_eq!(printed("one\n\ntwo\nRan for 14 s.\nExit code 1."), 2);
+    }
+
+    #[test]
+    fn the_live_lines_of_a_long_output_are_read_from_its_end() {
+        let mut output = String::new();
+        for ix in 0..200_000 {
+            output.push_str(&format!("\u{1b}[2mline {ix}\u{1b}[0m\n"));
+        }
+        output.push_str("\n\n\n");
+        for n in [1, 5, 13] {
+            assert_eq!(live(&output, n), last_lines(&output, n), "the last {n}");
+        }
+        // Blank lines at the end take more of it; short outputs are read whole.
+        output.push_str(&"\n".repeat(100));
+        assert_eq!(live(&output, 5), last_lines(&output, 5));
+        assert_eq!(live("a\n\nb", 9), vec!["a", "", "b"]);
     }
 }
