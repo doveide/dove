@@ -296,6 +296,23 @@ pub fn waiting(cx: &App) -> usize {
     waiting_of(front_root(cx).as_deref(), cx)
 }
 
+/// What the tasks of every project but the one at `root` ask of you, as
+/// [`counts_of`] counts it: the status bar's "1 needs you in another
+/// project", so a pause shows whichever project is in front.
+pub fn needs_elsewhere(root: &std::path::Path, cx: &App) -> usize {
+    needs_outside(root, AgentStore::read_global(cx).sessions(), cx)
+}
+
+/// [`needs_elsewhere`] over `sessions`.
+fn needs_outside(root: &std::path::Path, sessions: &[Entity<AgentSession>], cx: &App) -> usize {
+    let ours = project_filter(Some(root));
+    sessions
+        .iter()
+        .filter(|session| !ours(session.read(cx)))
+        .map(|session| crate::approvals::cards_or_one(session.read(cx), summarize(session, cx).column))
+        .sum()
+}
+
 /// `session`'s task.
 pub fn summarize(session: &Entity<AgentSession>, cx: &App) -> TaskSummary {
     let s = session.read(cx);
@@ -2136,6 +2153,32 @@ mod tests {
             assert!(super::paused(&session, cx).all);
             session.update(cx, |session, cx| session.cancel(cx));
             assert!(super::paused(&session, cx).is_empty(), "the pause doesn't outlive Stop");
+        });
+    }
+
+    /// #290: a guard paused a task of another project; the front project's
+    /// status bar counts it as needing you elsewhere, not as its own.
+    #[test]
+    fn a_pause_in_another_project_needs_you_elsewhere() {
+        use gpui_kit::AppContext as _;
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            let ours = cx.new(|_| crate::agents::tests::session_in("/work/app"));
+            let mut paused = crate::agents::tests::session_in("/work/other");
+            let approval = dove_agents::Approval {
+                id: "guard-1".into(),
+                request: None,
+                title: "Guard · Spend spiking: 120000 output tokens ($1.80) in one step, 9× the average".into(),
+                detail: None,
+                tool: None,
+                options: Vec::new(),
+            };
+            crate::agents::tests::apply(&mut paused, vec![dove_agents::Event::ApprovalRequested(approval)]);
+            let paused = cx.new(|_| paused);
+            let sessions = [ours, paused];
+            let app = std::path::Path::new("/work/app");
+            assert_eq!(super::needs_outside(app, &sessions, cx), 1, "the other project's pause");
+            assert_eq!(super::needs_outside(std::path::Path::new("/work/other"), &sessions, cx), 0, "its own isn't elsewhere");
         });
     }
 
