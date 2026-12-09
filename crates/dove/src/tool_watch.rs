@@ -27,21 +27,27 @@ const SCOPE_WAIT: Duration = Duration::from_secs(2);
 
 /// Emits [`ServiceStarted`] for the workspaces and the Run view's
 /// background processes, and finds a service by its process (its card in
-/// the chat stops it and opens its terminal).
+/// the chat stops it and opens its terminal), and the task that started it.
 #[derive(Default)]
 pub struct ServiceTabs {
-    feeds: Vec<dove_agent::tools::service::WeakServiceFeed>,
+    /// Each service, with the task (its session) that started it.
+    feeds: Vec<(dove_agent::tools::service::WeakServiceFeed, EntityId)>,
 }
 
 impl ServiceTabs {
     /// The service of process `pid`, while anything still holds it.
     pub fn find(&self, pid: u32) -> Option<ServiceFeed> {
-        self.feeds.iter().rev().filter_map(|feed| feed.upgrade()).find(|feed| feed.pid() == pid)
+        self.feeds.iter().rev().filter_map(|(feed, _)| feed.upgrade()).find(|feed| feed.pid() == pid)
+    }
+
+    /// The task (its session) whose agent started the service of `pid`.
+    pub fn task_of(&self, pid: u32) -> Option<EntityId> {
+        self.feeds.iter().rev().find(|(feed, _)| feed.upgrade().is_some_and(|feed| feed.pid() == pid)).map(|(_, task)| *task)
     }
 }
 
-/// An agent started (or restarted) a service.
-pub struct ServiceStarted(pub ServiceFeed);
+/// An agent of task `.1` (its session) started (or restarted) a service.
+pub struct ServiceStarted(pub ServiceFeed, pub EntityId);
 
 impl EventEmitter<ServiceStarted> for ServiceTabs {}
 
@@ -52,7 +58,7 @@ enum BuildRequest {
 
 struct ToolWatchGlobal {
     tabs: Entity<ServiceTabs>,
-    services: smol::channel::Sender<ServiceFeed>,
+    services: smol::channel::Sender<(ServiceFeed, EntityId)>,
     builds: smol::channel::Sender<BuildRequest>,
 }
 
@@ -61,15 +67,15 @@ impl Global for ToolWatchGlobal {}
 fn global(cx: &mut App) -> &ToolWatchGlobal {
     if !cx.has_global::<ToolWatchGlobal>() {
         let tabs = cx.new(|_| ServiceTabs::default());
-        let (services, started) = smol::channel::unbounded::<ServiceFeed>();
+        let (services, started) = smol::channel::unbounded::<(ServiceFeed, EntityId)>();
         let (builds, requests) = smol::channel::unbounded::<BuildRequest>();
         let emitter = tabs.clone();
         cx.spawn(async move |cx| {
-            while let Ok(feed) = started.recv().await {
+            while let Ok((feed, task)) = started.recv().await {
                 emitter.update(cx, |tabs, cx| {
-                    tabs.feeds.retain(|feed| feed.upgrade().is_some());
-                    tabs.feeds.push(feed.downgrade());
-                    cx.emit(ServiceStarted(feed));
+                    tabs.feeds.retain(|(feed, _)| feed.upgrade().is_some());
+                    tabs.feeds.push((feed.downgrade(), task));
+                    cx.emit(ServiceStarted(feed, task));
                 });
             }
         })
@@ -92,6 +98,11 @@ fn global(cx: &mut App) -> &ToolWatchGlobal {
     cx.global::<ToolWatchGlobal>()
 }
 
+/// The service tabs, once anything asked for them (a workspace does).
+pub fn existing_tabs(cx: &App) -> Option<Entity<ServiceTabs>> {
+    cx.try_global::<ToolWatchGlobal>().map(|global| global.tabs.clone())
+}
+
 /// The emitter the workspaces subscribe to.
 pub fn service_tabs(cx: &mut App) -> Entity<ServiceTabs> {
     global(cx).tabs.clone()
@@ -100,20 +111,22 @@ pub fn service_tabs(cx: &mut App) -> Entity<ServiceTabs> {
 /// What a Flock session (the task `owner`) started now gives the app to
 /// watch.
 pub fn watch(owner: crate::browser_live::Owner, cx: &mut App) -> Watch {
+    let task = owner.session;
     let browser = crate::browser_live::watch(owner, cx);
     let global = global(cx);
     Watch {
-        services: Some(Arc::new(Services(global.services.clone()))),
+        services: Some(Arc::new(Services(global.services.clone(), task))),
         builds: Some(Arc::new(Builds(global.builds.clone()))),
         browser: Some(browser),
     }
 }
 
-struct Services(smol::channel::Sender<ServiceFeed>);
+/// Where a task's services are reported, with the task (its session).
+struct Services(smol::channel::Sender<(ServiceFeed, EntityId)>, EntityId);
 
 impl ServiceWatch for Services {
     fn started(&self, service: ServiceFeed) {
-        let _ = self.0.send_blocking(service);
+        let _ = self.0.send_blocking((service, self.1));
     }
 }
 

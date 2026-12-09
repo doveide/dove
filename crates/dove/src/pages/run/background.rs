@@ -57,6 +57,9 @@ pub struct Process {
     pub command: SharedString,
     pub cwd: PathBuf,
     pub origin: Origin,
+    /// The task (its session) whose agent started it; `None` for the Run
+    /// view's own.
+    pub task: Option<EntityId>,
     pub pid: u32,
     pub status: Status,
     /// The port it serves: as started, else as its output says.
@@ -91,8 +94,18 @@ impl Process {
 pub struct Background {
     processes: Vec<Process>,
     next_key: u64,
+    /// The agents' servers running when [`ServersChanged`] last went out,
+    /// with their ports.
+    servers_told: Vec<(u64, Option<u16>)>,
     _services: Option<Subscription>,
 }
+
+/// The servers agents left running changed: one started or ended, or
+/// said its port. (Output alone isn't news: the bars and the board,
+/// which show only these, redraw on this.)
+pub struct ServersChanged;
+
+impl EventEmitter<ServersChanged> for Background {}
 
 struct BackgroundGlobal(Entity<Background>);
 
@@ -107,7 +120,7 @@ pub fn background(cx: &mut App) -> Entity<Background> {
     let tabs = crate::tool_watch::service_tabs(cx);
     let background = cx.new(|cx| {
         let subscription = cx.subscribe(&tabs, |this: &mut Background, _, started: &crate::tool_watch::ServiceStarted, cx| {
-            this.add_service(started.0.clone(), cx);
+            this.add_service(started.0.clone(), started.1, cx);
         });
         Background {
             next_key: 1,
@@ -117,6 +130,12 @@ pub fn background(cx: &mut App) -> Entity<Background> {
     });
     cx.set_global(BackgroundGlobal(background.clone()));
     background
+}
+
+/// The app's background processes, once [`background`] made them (the
+/// first workspace does).
+pub fn existing(cx: &App) -> Option<Entity<Background>> {
+    cx.try_global::<BackgroundGlobal>().map(|global| global.0.clone())
 }
 
 impl Background {
@@ -135,13 +154,25 @@ impl Background {
         self.processes.iter().find(|process| process.key == key)
     }
 
+    /// What agents started that still runs, in every project: the servers
+    /// they left running.
+    pub fn agents_running(&self) -> impl Iterator<Item = &Process> {
+        self.processes.iter().filter(|process| process.by_agent() && process.is_running())
+    }
+
+    /// What the agents of task `task` (its session) started that still
+    /// runs.
+    pub fn of_task(&self, task: EntityId) -> impl Iterator<Item = &Process> {
+        self.agents_running().filter(move |process| process.task == Some(task))
+    }
+
     fn next_key(&mut self) -> u64 {
         let key = self.next_key;
         self.next_key += 1;
         key
     }
 
-    fn add_service(&mut self, feed: ServiceFeed, cx: &mut Context<Self>) {
+    fn add_service(&mut self, feed: ServiceFeed, task: EntityId, cx: &mut Context<Self>) {
         // A restarted service replaces its old row.
         self.processes.retain(|process| !matches!(&process.origin, Origin::Agent(old) if old.name() == feed.name() && old.cwd() == feed.cwd()));
         let key = self.next_key();
@@ -171,6 +202,7 @@ impl Background {
             port: feed.port(),
             port_announced: feed.port().is_some(),
             origin: Origin::Agent(feed),
+            task: Some(task),
             status,
             port_taken: None,
             lines: VecDeque::new(),
@@ -181,6 +213,7 @@ impl Background {
         process._task = Some(cx.spawn(async move |this, cx| follow(this, key, received, cx).await));
         self.processes.push(process);
         cx.notify();
+        self.tell_servers(cx);
     }
 
     /// Run `command` in `cwd` in the background (through the system's
@@ -224,6 +257,7 @@ impl Background {
             command: command.into(),
             cwd,
             origin: Origin::Own { stopped },
+            task: None,
             pid,
             status: Status::Running,
             port: None,
@@ -337,6 +371,17 @@ impl Background {
             }
         }
         cx.notify();
+        self.tell_servers(cx);
+    }
+
+    /// Emit [`ServersChanged`] when the running agents' servers differ
+    /// from those last told.
+    fn tell_servers(&mut self, cx: &mut Context<Self>) {
+        let now: Vec<(u64, Option<u16>)> = self.agents_running().map(|process| (process.key, process.port)).collect();
+        if now != self.servers_told {
+            self.servers_told = now;
+            cx.emit(ServersChanged);
+        }
     }
 }
 
@@ -597,6 +642,7 @@ mod tests {
             command: "npm run dev".into(),
             cwd: cwd.into(),
             origin: Origin::Own { stopped: Arc::default() },
+            task: None,
             pid: 1,
             status: Status::Running,
             port: None,
@@ -609,6 +655,7 @@ mod tests {
         let background = Background {
             processes: vec![process(1, "/p/a"), process(2, "/p/a/web"), process(3, "/p/a-kit"), process(4, "/p/b")],
             next_key: 5,
+            servers_told: Vec::new(),
             _services: None,
         };
         let keys = |root: &str| background.listed(Path::new(root)).map(|process| process.key).collect::<Vec<_>>();

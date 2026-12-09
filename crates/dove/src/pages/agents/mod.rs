@@ -167,6 +167,7 @@ impl AgentsPage {
             new_task
         });
         let store = AgentStore::global(cx);
+        let background = crate::pages::run::background::background(cx);
         let subscriptions = vec![
             cx.subscribe(&search, |this, input, event: &InputEvent, cx| match event {
                 InputEvent::Change => {
@@ -200,6 +201,8 @@ impl AgentsPage {
                 }
                 cx.notify();
             }),
+            // A finished card's "1 server still running" follows its servers.
+            cx.subscribe(&background, |_, _, _: &crate::pages::run::background::ServersChanged, cx| cx.notify()),
         ];
         let ticker = cx.spawn(async move |this, cx| {
             loop {

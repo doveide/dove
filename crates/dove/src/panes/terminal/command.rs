@@ -58,6 +58,12 @@ impl CommandFeed {
         &self.lead
     }
 
+    /// The agent that runs it: a Flock worker's name; `None`: the task's
+    /// own (its lead).
+    pub(crate) fn agent(&self) -> Option<&str> {
+        self.agent.as_deref()
+    }
+
     pub(crate) fn cwd(&self) -> &Path {
         &self.cwd
     }
