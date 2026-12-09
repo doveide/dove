@@ -431,7 +431,7 @@ impl FlowCanvas {
                 DocEvent::ScopeChanged => this.scope_changed(cx),
                 DocEvent::Changed => this.note_new_nodes(cx),
                 DocEvent::SelectionChanged => this.focus_pin = None,
-                DocEvent::Saved => return,
+                DocEvent::Saved | DocEvent::Outside(_) => return,
             }
             cx.notify();
         })];
@@ -1043,8 +1043,10 @@ impl FlowCanvas {
         cx.notify();
     }
 
-    /// The wire a drag from `from` to `to` makes, or why it can't.
-    fn candidate(&self, from: &DragEnd, to: &Hit, replacing: Option<&WireId>, cx: &App) -> Result<(Wire, Option<WireId>), [String; 2]> {
+    /// The wire a drag from `from` to `to` makes and the wires it takes the
+    /// place of (the lifted one, and the one on a single input), or why it
+    /// can't.
+    fn candidate(&self, from: &DragEnd, to: &Hit, replacing: Option<&WireId>, cx: &App) -> Result<(Wire, BTreeSet<WireId>), [String; 2]> {
         let doc = self.doc.read(cx);
         let flow = doc.flow();
         let mut graph = doc.graph().clone();
@@ -1105,7 +1107,7 @@ impl FlowCanvas {
         if kind == WireKind::RunsNext && reaches(&graph, &into.port.node, &out.port.node) {
             wire.retry = Some(2);
         }
-        Ok((wire, replaces.or_else(|| replacing.cloned())))
+        Ok((wire, replaces.into_iter().chain(replacing.cloned()).collect()))
     }
 
     fn drag_target(&self, from: &DragEnd, world: Pos, replacing: Option<&WireId>, cx: &App) -> Option<Target> {
@@ -1417,10 +1419,28 @@ impl FlowCanvas {
         match key {
             "escape" => {
                 if !matches!(self.gesture, Gesture::Idle) {
-                    // Cancel the drag: moved cards go back.
-                    if let Gesture::Moving { starts, .. } = &self.gesture {
-                        let starts = starts.clone();
-                        self.doc.update(cx, |doc, cx| doc.preview_moves(&starts, cx));
+                    // Cancel the drag: what it moved goes back.
+                    match &self.gesture {
+                        Gesture::Moving { starts, .. } => {
+                            let starts = starts.clone();
+                            self.doc.update(cx, |doc, cx| doc.preview_moves(&starts, cx));
+                        }
+                        Gesture::Dot { before, .. } => {
+                            let before = before.clone();
+                            self.doc.update(cx, |doc, cx| doc.preview_wire(&before, cx));
+                        }
+                        Gesture::CommentMove { before, nodes, .. } => {
+                            let (before, nodes) = (before.clone(), nodes.clone());
+                            self.doc.update(cx, |doc, cx| {
+                                doc.preview_comments(before, cx);
+                                doc.preview_moves(&nodes, cx);
+                            });
+                        }
+                        Gesture::CommentSize { before, .. } => {
+                            let before = before.clone();
+                            self.doc.update(cx, |doc, cx| doc.preview_comments(before, cx));
+                        }
+                        _ => {}
                     }
                     self.gesture = Gesture::Idle;
                     cx.notify();

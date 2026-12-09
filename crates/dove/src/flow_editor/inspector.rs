@@ -655,11 +655,7 @@ impl Inspector {
                         let _ = doc.update(cx, |doc, cx| {
                             doc.update_node(&id, None, |kind| {
                                 if let NodeKind::OnSchedule { schedule } = kind {
-                                    *schedule = match ix {
-                                        0 => Schedule::Daily { at: "09:00".to_owned() },
-                                        1 => Schedule::Weekdays { at: "09:00".to_owned() },
-                                        _ => Schedule::EveryMinutes { minutes: 60 },
-                                    };
+                                    *schedule = reschedule(schedule, ix);
                                 }
                             }, cx)
                         });
@@ -686,21 +682,33 @@ impl Inspector {
                     PrCommentFilter::Any => 1,
                     PrCommentFilter::Label { .. } => 2,
                 };
-                let doc = doc.clone();
-                let id = id.clone();
-                section = section.child(ui::options("flow-pr-filter", &["Mentions you", "Any comment", "With a label"], picked, &t, move |ix, _, cx| {
-                    let _ = doc.update(cx, |doc, cx| {
-                        doc.update_node(&id, None, |kind| {
-                            if let NodeKind::OnPrComment { filter } = kind {
-                                *filter = match ix {
-                                    0 => PrCommentFilter::Mentions,
-                                    1 => PrCommentFilter::Any,
-                                    _ => PrCommentFilter::Label { label: "dove".to_owned() },
-                                };
-                            }
-                        }, cx)
+                {
+                    let doc = doc.clone();
+                    let id = id.clone();
+                    section = section.child(ui::options("flow-pr-filter", &["Mentions you", "Any comment", "With a label"], picked, &t, move |ix, _, cx| {
+                        let _ = doc.update(cx, |doc, cx| {
+                            doc.update_node(&id, None, |kind| {
+                                if let NodeKind::OnPrComment { filter } = kind {
+                                    *filter = match ix {
+                                        0 => PrCommentFilter::Mentions,
+                                        1 => PrCommentFilter::Any,
+                                        _ => PrCommentFilter::Label { label: "dove".to_owned() },
+                                    };
+                                }
+                            }, cx)
+                        });
+                    }));
+                }
+                // Which label: "dove" until it's changed.
+                if let PrCommentFilter::Label { label } = filter {
+                    let write = self.kind_writer(&id, "pr-label", |kind, text| {
+                        if let NodeKind::OnPrComment { filter: PrCommentFilter::Label { label } } = kind {
+                            *label = text;
+                        }
                     });
-                }));
+                    let state = self.line(owner, "pr-label", label, "dove", write, window, cx);
+                    section = section.child(ui::field_box(&t).h(px(28.)).child(Input::new(&state).appearance(false).px_0().py_0().text_size(px(12.5))));
+                }
             }
             NodeKind::OnMerge { branch } | NodeKind::OnPullRequest { branch } => {
                 let write = self.kind_writer(&id, "branch", |kind, text| {
@@ -1010,7 +1018,22 @@ fn step_count(now: Option<u16>, up: bool) -> Option<u16> {
         (None, false) => None,
         (Some(1), false) => None,
         (Some(n), true) => Some(n.saturating_add(1)),
-        (Some(n), false) => Some(n - 1),
+        (Some(n), false) => Some(n.saturating_sub(1)),
+    }
+}
+
+/// `schedule` as the schedule kind `ix` (every day, weekdays, every N
+/// minutes), keeping its time of day or its minutes.
+fn reschedule(schedule: &Schedule, ix: usize) -> Schedule {
+    let at = match schedule {
+        Schedule::Daily { at } | Schedule::Weekdays { at } => at.clone(),
+        Schedule::EveryMinutes { .. } => "09:00".to_owned(),
+    };
+    match (ix, schedule) {
+        (0, _) => Schedule::Daily { at },
+        (1, _) => Schedule::Weekdays { at },
+        (_, Schedule::EveryMinutes { minutes }) => Schedule::EveryMinutes { minutes: *minutes },
+        _ => Schedule::EveryMinutes { minutes: 60 },
     }
 }
 
@@ -1092,5 +1115,18 @@ mod tests {
         assert_eq!(step_money(Some(0.05), false), None);
         assert_eq!(step_money(Some(0.30), true), Some(0.35));
         assert_eq!(step_money(Some(0.33), false), Some(0.25));
+    }
+
+    #[test]
+    fn changing_a_schedule_keeps_its_time() {
+        let daily = Schedule::Daily { at: "14:30".to_owned() };
+        assert_eq!(reschedule(&daily, 1), Schedule::Weekdays { at: "14:30".to_owned() });
+        assert_eq!(reschedule(&daily, 0), daily);
+        let hourly = Schedule::EveryMinutes { minutes: 15 };
+        assert_eq!(reschedule(&hourly, 2), hourly);
+        assert_eq!(reschedule(&hourly, 0), Schedule::Daily { at: "09:00".to_owned() });
+        assert_eq!(reschedule(&daily, 2), Schedule::EveryMinutes { minutes: 60 });
+        // A count of 0 stays 0 on −.
+        assert_eq!(step_count(Some(0), false), Some(0));
     }
 }
