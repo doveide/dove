@@ -1829,15 +1829,19 @@ impl Agent {
     }
 
     /// `FlowEvent::Loaded` for the flow the session runs, and a resumed
-    /// chat's last run as it ended.
+    /// chat's last run as it ended: its nodes' states, then its
+    /// `RunFinished` when it had finished (a run stopped reads stopped).
     fn flow_loaded(&mut self) {
         (self.emit)(Event::Flow(self.shared.flow_loaded()));
         let Some(id) = self.log.session() else { return };
         match self.shared.sessions.last_flow_run(id) {
-            Ok(Some((run, nodes))) => {
-                let run: dove_agent_model::RunId = run.into();
-                for (node, state) in crate::flow::run::saved_nodes(&nodes) {
+            Ok(Some(saved)) => {
+                let run: dove_agent_model::RunId = saved.run.into();
+                for (node, state) in crate::flow::run::saved_nodes(&saved.nodes) {
                     (self.emit)(Event::Flow(FlowEvent::Node { run: run.clone(), node, state, detail: None }));
+                }
+                if let Some(outcome) = saved.outcome.as_deref().and_then(crate::flow::run::saved_outcome) {
+                    (self.emit)(Event::Flow(FlowEvent::RunFinished { run, outcome, cost_usd: saved.cost_usd, duration_ms: saved.duration_ms }));
                 }
             },
             Ok(None) => {},

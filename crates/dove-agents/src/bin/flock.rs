@@ -724,8 +724,9 @@ fn drive(
                 session.send(Command::Respond { approval: approval.id.clone(), option })?;
             },
             Event::Flow(FlowEvent::RunStarted { .. }) => runs += 1,
-            Event::Flow(FlowEvent::RunFinished { outcome, .. }) => {
-                runs = runs.saturating_sub(1);
+            // One with no `RunStarted` is a resumed chat's last run, as it ended.
+            Event::Flow(FlowEvent::RunFinished { outcome, .. }) if runs > 0 => {
+                runs -= 1;
                 ended = Some(outcome.clone());
             },
             Event::Exited { .. } => return Ok(None),
@@ -1725,8 +1726,9 @@ mod tests {
         assert_eq!(outcome, Ok(Some(Ok(()))));
         // The run was saved with the chat: the Orchestrator done, the report reached.
         let session = sessions.list_recent(&cwd, 1).unwrap().remove(0);
-        let (_, nodes) = sessions.last_flow_run(&session.id).unwrap().expect("the run was saved");
-        let nodes: Value = serde_json::from_str(&nodes).unwrap();
+        let saved = sessions.last_flow_run(&session.id).unwrap().expect("the run was saved");
+        assert_eq!(saved.outcome.as_deref(), Some("success"));
+        let nodes: Value = serde_json::from_str(&saved.nodes).unwrap();
         assert_eq!(nodes["n2"], "Done", "{nodes}");
         assert_eq!(nodes["n7"], "Done", "{nodes}");
     }

@@ -162,6 +162,19 @@ pub struct UsageRecord {
     pub cost: f64,
 }
 
+/// A session's saved run ([`SessionStore::last_flow_run`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedRun {
+    pub run: String,
+    /// Its nodes' last states, a JSON object by node path.
+    pub nodes: String,
+    /// How it ended (`success`, `failure: …`, `stopped`), and how long it
+    /// ran (ms) and cost; no outcome while it never finished.
+    pub outcome: Option<String>,
+    pub duration_ms: u64,
+    pub cost_usd: f64,
+}
+
 /// The session database. `Send + Sync`: one store is shared by the UI,
 /// every session and its subagents.
 pub struct SessionStore {
@@ -657,14 +670,23 @@ impl SessionStore {
         Ok(())
     }
 
-    /// `session`'s newest run: its id and its nodes' last states.
-    pub fn last_flow_run(&self, session: &str) -> anyhow::Result<Option<(String, String)>> {
+    /// `session`'s newest run: its id, its nodes' last states and how it ended.
+    pub fn last_flow_run(&self, session: &str) -> anyhow::Result<Option<SavedRun>> {
         Ok(self
             .db()
             .query_row(
-                "SELECT run_id, nodes FROM flow_runs WHERE session_id = ?1 ORDER BY started_at DESC, run_id DESC LIMIT 1",
+                "SELECT run_id, nodes, outcome, COALESCE(finished_at - started_at, 0), cost_usd FROM flow_runs
+                 WHERE session_id = ?1 ORDER BY started_at DESC, run_id DESC LIMIT 1",
                 [session],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| {
+                    Ok(SavedRun {
+                        run: row.get(0)?,
+                        nodes: row.get(1)?,
+                        outcome: row.get(2)?,
+                        duration_ms: u64::try_from(row.get::<_, i64>(3)?).unwrap_or_default(),
+                        cost_usd: row.get(4)?,
+                    })
+                },
             )
             .optional()?)
     }
@@ -959,7 +981,7 @@ mod tests {
     use dove_llm::Effort;
     use serde_json::json;
 
-    use super::{SCHEMA, SessionStore};
+    use super::{SCHEMA, SavedRun, SessionStore};
     use crate::session::testing::{TempDir, assistant, assistant_with, message, text_of, tool_call, tool_result, user};
     use crate::session::EntryBody;
 
@@ -1426,8 +1448,19 @@ mod tests {
         store.flow_run_nodes("run-1", r#"{"lead":"Done"}"#).unwrap();
         store.flow_run_finished("run-1", 20, "success", 0.25).unwrap();
         store.flow_run_started(&s, "run-2", "prompt", 30).unwrap();
-        assert_eq!(store.last_flow_run(&s).unwrap(), Some(("run-2".to_owned(), "{}".to_owned())));
+        let saved = |run: &str, nodes: &str, outcome: Option<&str>, duration_ms: u64, cost_usd: f64| SavedRun {
+            run: run.to_owned(),
+            nodes: nodes.to_owned(),
+            outcome: outcome.map(str::to_owned),
+            duration_ms,
+            cost_usd,
+        };
+        assert_eq!(store.last_flow_run(&s).unwrap(), Some(saved("run-2", "{}", None, 0, 0.)));
         assert_eq!(store.last_flow_run(&fork).unwrap(), None);
+        // A stopped run reads back stopped, with how long it ran.
+        store.flow_run_nodes("run-2", r#"{"lead":{"Failed":"Aborted."}}"#).unwrap();
+        store.flow_run_finished("run-2", 75, "stopped", 0.04).unwrap();
+        assert_eq!(store.last_flow_run(&s).unwrap(), Some(saved("run-2", r#"{"lead":{"Failed":"Aborted."}}"#, Some("stopped"), 45, 0.04)));
 
         store.delete(&s).unwrap();
         let db = store.db();

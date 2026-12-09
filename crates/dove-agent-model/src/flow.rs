@@ -55,7 +55,9 @@ pub struct TriggerPayload {
 
 /// Runtime → UI: a flow run's live state (`Event::Flow`). A run's events come
 /// between its `RunStarted` and `RunFinished`; a copy's `Copy` comes before
-/// that copy's `Event::Worker` traffic.
+/// that copy's `Event::Worker` traffic. A resumed chat's last run comes back
+/// without a `RunStarted`: its `Node` states, then its `RunFinished` when it
+/// had finished.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub enum FlowEvent {
     /// The flow the session runs: at start, after `SetFlow`, on resume. `file`
