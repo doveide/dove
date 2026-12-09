@@ -856,7 +856,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     interrupted tasks, Guards, Flock flows and the desktop dock.
     **All permission rules ›** opens Permission rules: everything agents may do without asking,
     what always asks and what is never allowed, for this project (saved in
-    `.dove/permissions.json`, to commit and share) and all projects, with where each rule came
+    `.dove/permissions.json`, to commit and share; until you say yes for the project, only its
+    Never rules apply) and all projects, with where each rule came
     from and how often it let a call through; find, filter (Commands, Internet, Files, Git), add,
     edit and remove rules (one command or website per line; an edited rule keeps where it came
     from and whether it allows once), and see what agents ran without asking this week. Built in: pushing
@@ -905,7 +906,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     and a key that types (no Ctrl, Alt or Cmd, not a function key) asks first for an action that
     works everywhere.
   - **Projects:** your projects with Open and Add a project, and what each project changes, with
-    Reset and Open `.dove/settings.json`.
+    Reset and Open `.dove/settings.json`; Use ‹project›'s own flows and rules turns on or off
+    whether its `.dove` flows may start on their own and its rules may let agents work without
+    asking.
   - **About Dove:** version and Check now, GitHub and Discord, Report a bug (an issue with the
     version and system filled in), Suggest an idea, Contribute, Docs and the licenses of every
     dependency.
@@ -1608,7 +1611,8 @@ and keys that belong to the terminal or to Vim's Ctrl+W. The palette and the men
 - Versions: the saves on this computer plus, for a project flow, its git commits, each with what changed in one line ("Enough? uses Haiku 5 instead of Sonnet 5"). It opens on what changed since the last commit; pick two to compare: the graph shows what was added (green), changed (yellow) and removed (red), nodes and wires alike (a wire that differs says so on it, like "added: can ask for more"), the rest faded, with What changed in words (an agent's or a check's new model says both, "Enough? uses Haiku 5 · was Sonnet 5"; a result goes by the name its agent returns it under, "Coder gets the explanation"); Restore a version, or Copy B as a new flow.
 - When git leaves both sides of a merge in a flow file, its card and the code editor's banner offer Solve the merge: both sides as graphs, pick a side for each change (changes only one of you made are already in), then Save the merge and commit it.
 - Opening a `.dove/flows` file in the code editor shows "This is a Dove flow." with Open as a graph.
-- Triggers of every flow in an open project's `.dove/flows` are armed; besides On schedule and On PR comment, On merge, On issue and On PR fire (read through `gh` every two minutes, filtered by the node's branch or label), one run per item, with `{pr}` or `{issue}` in the prompt. Turned-off nodes don't fire.
+- Triggers of every flow in an open project's `.dove/flows` are armed once you said yes for the project; besides On schedule and On PR comment, On merge, On issue and On PR fire (read through `gh` every two minutes, filtered by the node's branch or label), one run per item, with `{pr}` or `{issue}` in the prompt. Turned-off nodes don't fire.
+- A project whose `.dove` folder has flows that start on their own, or rules that let agents run commands, reach sites or take a kind of action without asking (`.dove/permissions.json`, `agents.allowed_commands` and `agents.allow.*` in `.dove/settings.json`), asks once: "Use ‹project›'s own flows and rules?", listing them. Until you pick Use them, they stay off and only its Never rules apply; Keep them off is remembered too, and Settings › Projects changes the answer. The answer is kept on this computer, never in the project. Choosing Always allow for the project while they are off asks the same question. Allow this once, after a Never rule stopped a command, lets that exact command through once in any project; a push or a command that always asks still asks.
 - A flow someone else made (added from a link, a file, a paste, or pulled into the project) asks once before its first run, task or trigger: where it came from and what it will do (models and what a run costs, tools, commands, files). Run it remembers the answer; Cancel drops that run.
 - When a git pull changes a project flow someone else edited, the bell says who changed which flow and what (from which commit), with See what changed, which opens the flow on its Versions tab. An open Versions tab picks up a pull, a save or a restore by itself, and so does the flow open in the editor: with nothing unsaved it shows the new version, unsaved edits go on top of it, and when both changed the same thing saving stops (the header says so) instead of writing over it.
 - Add a flow shows what needs you: nodes without a key or with a missing tool are outlined in yellow in its preview, which follows the models you pick. A dialog taller than the window scrolls.

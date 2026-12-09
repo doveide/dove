@@ -403,13 +403,14 @@ pub fn reaches_outside(tool: &str, args: &Value, cwd: &Path) -> bool {
 }
 
 /// Whether an `edit` or `write` call changes what agents may do: the
-/// project's or the user's permission rules, or the project's settings.
+/// project's or the user's permission rules, the project's settings, or
+/// which projects' own rules count.
 pub fn changes_rules(tool: &str, args: &Value, cwd: &Path, agent_dir: Option<&Path>) -> bool {
     if !matches!(tool, "edit" | "write") {
         return false;
     }
     let key = |path: &Path| crate::tools::util::lexical_normalize(path).to_string_lossy().replace('\\', "/").to_lowercase();
-    let guarded: Vec<String> = [Some(rules::project_file(cwd)), Some(cwd.join(".dove").join("settings.json")), agent_dir.map(rules::user_file), agent_dir.map(|dir| dir.join("config.json"))]
+    let guarded: Vec<String> = [Some(rules::project_file(cwd)), Some(cwd.join(".dove").join("settings.json")), agent_dir.map(rules::user_file), agent_dir.map(|dir| dir.join("config.json")), agent_dir.map(super::trust::file)]
         .into_iter()
         .flatten()
         .map(|path| key(&path))

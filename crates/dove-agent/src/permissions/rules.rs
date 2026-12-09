@@ -2,7 +2,10 @@
 //! asking, or never (Always allow on a request, Settings › Agents ›
 //! Permission rules). All projects' live in `<agent dir>/permissions.json`,
 //! one project's in `<project>/.dove/permissions.json`, committed with it so
-//! everyone on the project gets them. Each file is `{"rules": [...]}`.
+//! everyone on the project gets them. Each file is `{"rules": [...]}`. A
+//! project's file only adds Never rules until the user says yes for the
+//! project ([`super::trust`]); a one-time allow counts only from the
+//! user's own file.
 //!
 //! What ran without asking is counted per pattern ("used 41 times") and
 //! kept for a week ("What agents ran this week") in
@@ -195,6 +198,8 @@ pub fn replace(path: &Path, old: &Rule, new: Rule) -> io::Result<()> {
 /// The rules that apply in a project: its own and all projects'.
 #[derive(Clone, Debug, Default)]
 pub struct Added {
+    /// The project's: only its Never rules while the user hasn't said yes
+    /// for it ([`super::trust`]).
     pub project: Option<(PathBuf, Arc<Vec<Rule>>)>,
     pub user: Option<(PathBuf, Arc<Vec<Rule>>)>,
 }
@@ -214,7 +219,15 @@ impl Added {
             let rules = load(&path);
             (!rules.is_empty()).then_some((path, rules))
         };
-        Self { project: cwd.map(project_file).and_then(read), user: agent_dir.map(user_file).and_then(read) }
+        let project = cwd.and_then(|cwd| {
+            let (path, rules) = read(project_file(cwd))?;
+            if super::trust::trusted(agent_dir, cwd) {
+                return Some((path, rules));
+            }
+            let never: Vec<Rule> = rules.iter().filter(|rule| rule.effect == Effect::Deny).cloned().collect();
+            (!never.is_empty()).then(|| (path, Arc::new(never)))
+        });
+        Self { project, user: agent_dir.map(user_file).and_then(read) }
     }
 
     fn all(&self) -> impl Iterator<Item = (&PathBuf, &Rule)> {
@@ -232,10 +245,11 @@ impl Added {
             .flat_map(|(_, rule)| &rule.patterns)
     }
 
-    /// A one-time allow that covers every simple command of `line`.
+    /// A one-time allow in the user's own file that covers every simple
+    /// command of `line`.
     pub fn once(&self, line: &str) -> Option<Matched> {
         let parts = segments(line);
-        self.all().find_map(|(path, rule)| {
+        self.user.iter().flat_map(|(path, rules)| rules.iter().map(move |rule| (path, rule))).find_map(|(path, rule)| {
             (rule.once && rule.effect == Effect::Allow && !parts.is_empty() && parts.iter().all(|part| rule.matches_command(part)))
                 .then(|| Self::matched(path, rule, &rule.patterns[0]))
         })
@@ -487,6 +501,7 @@ mod tests {
         let (project, user) = (TempDir::new(), TempDir::new());
         add(&project_file(project.path()), rule(Target::Command, Effect::Allow, &["cargo  bench *"])).unwrap();
         add(&user_file(user.path()), rule(Target::Command, Effect::Deny, &["rm -rf *"])).unwrap();
+        super::super::trust::set(user.path(), project.path(), true).unwrap();
         let added = Added::load(Some(user.path()), Some(project.path()));
         assert_eq!(added.allowed_commands().collect::<Vec<_>>(), ["cargo bench *"]);
         let denied = added.denied_command("cd x && rm -rf target/").expect("the user's Never");
@@ -531,16 +546,16 @@ mod tests {
     #[test]
     fn a_one_time_rule_covers_the_whole_line_only() {
         let dir = TempDir::new();
-        let path = project_file(dir.path());
+        let path = user_file(dir.path());
         let mut once = rule(Target::Command, Effect::Allow, &["rm -rf target/"]);
         once.once = true;
         add(&path, once).unwrap();
-        let added = Added::load(None, Some(dir.path()));
+        let added = Added::load(Some(dir.path()), None);
         assert!(added.allowed_commands().next().is_none(), "it allows nothing for good");
         assert!(added.once("rm -rf target/ && rm -rf ~").is_none());
         let found = added.once("rm  -rf target/").expect("the exact command");
         use_once(&found);
-        assert!(Added::load(None, Some(dir.path())).once("rm -rf target/").is_none(), "used up");
+        assert!(Added::load(Some(dir.path()), None).once("rm -rf target/").is_none(), "used up");
     }
 
     #[test]
@@ -574,5 +589,27 @@ mod tests {
     fn refusals_name_their_pattern() {
         assert_eq!(refused_pattern(&refusal("rm -rf *")), Some("rm -rf *"));
         assert_eq!(refused_pattern("Not run: the user denied permission"), None);
+    }
+
+    #[test]
+    fn a_project_the_user_has_not_said_yes_to_only_adds_never_rules() {
+        let (project, user) = (TempDir::new(), TempDir::new());
+        let file = project_file(project.path());
+        add(&file, rule(Target::Command, Effect::Allow, &["cargo bench *"])).unwrap();
+        add(&file, rule(Target::Site, Effect::Allow, &["*"])).unwrap();
+        add(&file, rule(Target::Command, Effect::Deny, &["git clean *"])).unwrap();
+        let mut once = rule(Target::Command, Effect::Allow, &["*"]);
+        once.once = true;
+        add(&file, once).unwrap();
+        let added = Added::load(Some(user.path()), Some(project.path()));
+        assert!(added.allowed_commands().next().is_none(), "its allows wait for the user's yes");
+        assert!(added.site("https://example.com").is_none());
+        assert!(added.once("git push --force").is_none(), "a one-time allow counts only from the user's file");
+        assert!(added.denied_command("git clean -fdx").is_some(), "its Never rules apply");
+        super::super::trust::set(user.path(), project.path(), true).unwrap();
+        let added = Added::load(Some(user.path()), Some(project.path()));
+        assert_eq!(added.allowed_commands().collect::<Vec<_>>(), ["cargo bench *"]);
+        assert!(added.site("https://example.com").is_some());
+        assert!(added.once("git push --force").is_none(), "nor once the project is trusted");
     }
 }

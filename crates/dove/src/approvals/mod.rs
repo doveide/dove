@@ -326,12 +326,19 @@ pub fn always(session: &Entity<AgentSession>, approval: &Approval, choice: &Choi
             }
             allow(session, approval, cx);
             rule_added(file.clone(), rule.clone(), scope.clone(), window, cx);
+            let (root, _) = project(session, cx);
+            if *file == rules::project_file(&root) {
+                crate::pages::flows::project_trust::check(&root, window, cx);
+            }
         },
         ChoiceAction::Policy { id, scope, what } => {
             store::set(id, scope, Some(json!("allow")), cx);
             allow(session, approval, cx);
             let notice = format!("{what}: allowed without asking. Settings › Agents changes it.");
             crate::workspace::notify(window, cx, crate::project::NoticeLevel::Success, notice);
+            if let Scope::Project(root) = scope {
+                crate::pages::flows::project_trust::check(root, window, cx);
+            }
         },
     }
 }

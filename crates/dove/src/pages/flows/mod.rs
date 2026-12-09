@@ -12,6 +12,7 @@ pub mod conflict;
 mod dialog;
 pub mod data;
 pub mod first_run;
+pub mod project_trust;
 mod git;
 pub mod pulled;
 mod gallery_view;
