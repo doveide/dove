@@ -1963,17 +1963,23 @@ impl Palette {
                     });
                     return;
                 }
-                let _ = this.update(cx, |palette, cx| {
-                    palette.chip = if palette.chip == Some(chip) { None } else { Some(chip) };
-                    palette.chip_at = None;
-                    cx.notify();
-                });
+                let _ = this.update(cx, |palette, cx| palette.toggle_chip(chip, window, cx));
             })
             .when(chip == Chip::Model, |this| this.child(crate::ai::picker::anchor(MODEL_CHIP)))
             .child(div().text_size(px(11.)).text_color(t.text_muted).child(label))
             .child(div().text_size(px(11.5)).text_color(t.text).child(value))
             .child(Icon::new(IconName::ChevronDown).size(px(14.)).text_color(t.text_muted))
             .into_any_element()
+    }
+
+    /// Open (or close) `chip`'s menu. A click on the chip focuses the chip
+    /// itself, out of the field's keys: focus goes back to the field, where
+    /// ↑/↓, Enter and Esc work the menu.
+    fn toggle_chip(&mut self, chip: Chip, window: &mut Window, cx: &mut Context<Self>) {
+        self.chip = if self.chip == Some(chip) { None } else { Some(chip) };
+        self.chip_at = None;
+        self.input.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
     }
 
     /// The open chip's choices, under the start block: scrolled when long,
@@ -2021,12 +2027,13 @@ impl Palette {
                             .cursor_pointer()
                             .when(at == Some(ix), |this| this.bg(t.veil(0x17)))
                             .hover(|this| this.bg(t.veil(0x17)))
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |_, window, cx| {
                                 cx.stop_propagation();
                                 let apply = apply.clone();
                                 let _ = this.update(cx, |palette, cx| {
                                     apply(&mut palette.start);
                                     palette.close_chip(cx);
+                                    palette.input.read(cx).focus_handle(cx).focus(window, cx);
                                 });
                             })
                             .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).child(label))
@@ -2916,6 +2923,80 @@ mod tests {
         };
         cx.update(|window, cx| palette.update(cx, |palette, cx| palette.open(PaletteMode::All, context, window, cx)));
         assert_eq!(cx.update(|_, cx| palette.read(cx).input.read(cx).value().to_string()), "add a PNG export button", "Ctrl K opens on the prompt again");
+    }
+
+    /// The field and the palette, as the top bar shows them.
+    struct PaletteHost {
+        palette: Entity<Palette>,
+    }
+
+    impl Render for PaletteHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().flex().flex_col().child(self.palette.read(cx).input_element(cx)).child(self.palette.clone())
+        }
+    }
+
+    /// A click on "in <project>" (or "on", "mode") focuses the chip itself:
+    /// the keys still work the menu it opened, through the field.
+    #[test]
+    fn the_keys_work_a_menu_opened_with_a_click() {
+        let cx = gpui_test::TestAppContext::single();
+        let mut host = None;
+        let window = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(ThemeId::ALL[0], cx);
+            crate::agents::AgentStore::init(cx);
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let palette = cx.new(|cx| Palette::new(WeakEntity::new_invalid(), window, cx));
+                let view = cx.new(|_| PaletteHost { palette });
+                host = Some(view.clone());
+                view
+            })
+            .expect("the test platform opens windows")
+        });
+        let host = host.expect("the window was built");
+        let mut cx = gpui_test::VisualTestContext::from_window(window.into(), &cx);
+        let palette = cx.update(|_, cx| host.read(cx).palette.clone());
+        cx.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                palette.open = true;
+                palette.input.update(cx, |input, cx| input.set_value("add a PNG export button", window, cx));
+            });
+        });
+        cx.run_until_parked();
+        // What a click on a chip leaves: the chip focused, not the field.
+        let elsewhere = cx.update(|_, cx| cx.focus_handle());
+        let click = |cx: &mut gpui_test::VisualTestContext, chip: Chip| {
+            cx.update(|window, cx| {
+                elsewhere.focus(window, cx);
+                palette.update(cx, |palette, cx| palette.toggle_chip(chip, window, cx));
+                window.draw(cx).clear(cx);
+            });
+            cx.run_until_parked();
+        };
+        let field_focused = |cx: &mut gpui_test::VisualTestContext| cx.update(|window, cx| palette.read(cx).input.read(cx).focus_handle(cx).is_focused(window));
+        // "in <project>": the keys are in the field again; Esc closes the
+        // list, not the palette.
+        click(&mut cx, Chip::Project);
+        assert_eq!(cx.update(|_, cx| palette.read(cx).chip), Some(Chip::Project));
+        assert!(field_focused(&mut cx), "the keys go to the field after the click");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| palette.read(cx).chip), None, "Esc closed the list");
+        assert!(cx.update(|_, cx| palette.read(cx).is_open()), "and only the list");
+        // "on <branch>": ↓ and Enter pick, after a click too.
+        click(&mut cx, Chip::Branch);
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| palette.read(cx).chip_at), Some(1), "↓ moved in the menu");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let palette = palette.read(cx);
+            assert!(!palette.start.new_branch, "Enter picked the lit row");
+            assert_eq!(palette.chip, None);
+            assert!(palette.is_open());
+        });
     }
 
     #[test]
