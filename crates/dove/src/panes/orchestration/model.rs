@@ -596,6 +596,7 @@ mod tests {
             agent: Some("worker".into()),
             node: None,
             isolated: false,
+            ran_ms: None,
         }
     }
 

@@ -1112,7 +1112,8 @@ impl Agent {
             if self.elsewhere {
                 self.notice(NoticeLevel::Warning, resuming::notice_elsewhere());
             }
-            self.registry.restore(saved);
+            let flock = self.flock.clone();
+            self.registry.restore(saved, |name| flock.as_ref().map(|flock| flock.spent(name)).unwrap_or_default());
             let flow = self.shared.flow();
             match found {
                 // A flow without a lead keeps no run to go on from: its
@@ -1645,6 +1646,9 @@ impl Agent {
         files.extend(input.attachments.iter().map(|attachment| attachment.path.to_string_lossy().replace('\\', "/")));
         let payload = Payload { from: None, text, data, files, ok: None };
         let run = FlowRun::new(compiled, trigger, payload, self.run_cx());
+        if resumed.is_some() {
+            self.carry_spend(&run);
+        }
         self.flow_run = Some(run.clone());
         if let Some(flock) = &self.flock {
             flock.set_flow_run(Some(run.id.clone()));
@@ -1896,6 +1900,19 @@ impl Agent {
                 }
             },
             Ok(None) => {},
+            Err(error) => log::warn!("can't read session {id}'s last flow run: {error:#}"),
+        }
+    }
+
+    /// A run that takes up the one dove's closing cut off starts from what
+    /// that one spent: its spend (and its budget) goes on, not from $0.
+    fn carry_spend(&self, run: &FlowRun) {
+        let Some(id) = self.log.session() else { return };
+        match self.shared.sessions.last_flow_run(id) {
+            Ok(Some(cut)) if cut.outcome.is_none() && cut.cost_usd > 0. => {
+                run.charge(None, cut.cost_usd);
+            },
+            Ok(_) => {},
             Err(error) => log::warn!("can't read session {id}'s last flow run: {error:#}"),
         }
     }

@@ -180,8 +180,9 @@ impl Registry {
 
     /// A resumed session's earlier agents, as the bus saved them, listed
     /// again (finished, failed, stopped, or interrupted by dove's closing)
-    /// and published once.
-    pub fn restore(&self, saved: Vec<SavedAgent>) {
+    /// with what each spent and how long it ran (`spent`), and published
+    /// once.
+    pub fn restore(&self, saved: Vec<SavedAgent>, spent: impl Fn(&str) -> (UiUsage, Option<u64>)) {
         if saved.is_empty() {
             return;
         }
@@ -190,7 +191,8 @@ impl Registry {
             if list.iter().any(|known| *known.id == *agent.name) {
                 continue;
             }
-            list.push(restored(agent));
+            let (usage, ran_ms) = spent(&agent.name);
+            list.push(Subagent { usage, ran_ms, ..restored(agent) });
         }
         (self.emit)(Event::Subagents(list.clone()));
     }
@@ -234,6 +236,7 @@ impl Registry {
             agent: Some(agent.into()),
             node: node.cloned(),
             isolated: false,
+            ran_ms: None,
         });
         (self.emit)(Event::Subagents(list.clone()));
         id
@@ -324,6 +327,7 @@ fn restored(agent: SavedAgent) -> Subagent {
         agent: Some(agent.agent.into()),
         node: None,
         isolated: agent.spec.as_deref().and_then(|spec| serde_json::from_str::<StartedAs>(spec).ok()).is_some_and(|how| how.isolated),
+        ran_ms: None,
     }
 }
 
