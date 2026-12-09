@@ -791,7 +791,8 @@ impl AgentsPage {
     }
 
     /// A task that ran before (its chat in `dove.db`, no open task showing
-    /// it): drawn as a done card; a click, or ⋯, reopens it first.
+    /// it): drawn as a done card, or (one dove's closing cut off, in Needs
+    /// you) with its line and Resume; a click, or ⋯, reopens it first.
     pub(super) fn render_past(&self, past: &Past, day: Day, grouped: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = crate::theme::tokens(cx);
         let id = past.id.clone();
@@ -801,6 +802,7 @@ impl AgentsPage {
         let open = past.clone();
         let menu = past.clone();
         let hover = id.clone();
+        let resume = past.interrupted.is_some().then(|| past.clone());
         div()
             .id(SharedString::from(format!("past-{id}")))
             .role(gpui_kit::accesskit::Role::Button)
@@ -846,7 +848,23 @@ impl AgentsPage {
                             .items_center()
                             .gap(px(5.))
                             .children(past.roles.iter().map(|role| role_icon(*role, if matches!(role, Role::Worker | Role::Ai) { 13. } else { 15. }, &t)))
-                            .child(div().text_size(px(11.5)).text_color(t.text_muted).child(past.label())),
+                            .child(div().text_size(px(11.5)).text_color(t.text_muted).child(past.label()))
+                            .when_some(resume, |this, resume| {
+                                this.child(
+                                    div()
+                                        .id(SharedString::from(format!("past-resume-{id}")))
+                                        .control(gpui_kit::accesskit::Role::Button, "Resume", &t)
+                                        .text_size(px(11.5))
+                                        .text_color(t.blue)
+                                        .cursor_pointer()
+                                        .hover(|this| this.underline())
+                                        .child("Resume")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.resume_past(&resume, window, cx);
+                                        })),
+                                )
+                            }),
                     ),
             )
             .child(if hovered {

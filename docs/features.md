@@ -777,9 +777,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   instead and says why, until a turn of it ends. A chat on a flow that runs without a lead
   can't go on from where it stopped; it says so, and the prompt runs it again. On the Agents
   board an interrupted task sits in **Needs you**, with the line and Resume on its card (and
-  the line on its row in the Agents panel); one dove hasn't reopened yet shows the line among
-  the earlier tasks, named by its first prompt, rather than what it kept, and opening it puts
-  it in Needs you. The tasks the Agents panel reopens when dove starts
+  the line on its row in the Agents panel), whether or not dove has reopened its chat yet (a
+  lead waiting on its agents when one of them was cut off too); Resume on a chat not open yet
+  reopens it and goes on. The tasks the Agents panel reopens when dove starts
   are the project's own, each in the folder it ran in (a task on a new branch in its own
   worktree; one whose worktree was removed is not reopened). A task keeps its permission
   with its chat: however it is opened again (reopened at start, from the board or the chat

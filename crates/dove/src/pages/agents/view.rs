@@ -374,20 +374,26 @@ impl AgentsPage {
     ) -> AnyElement {
         let searching = !self.query.trim().is_empty();
         let open = self.open.is_some();
+        // A task dove's closing cut off waits for your Resume, open or not.
+        let (cut, past) = self.split_past(past);
         let mut row = div().flex().flex_1().min_h_0().w_full().gap(px(12.)).pt(px(14.)).px(px(16.)).pb(px(16.));
         for (ix, column) in Column::ALL.into_iter().enumerate() {
             let shown: Vec<&Card> = columns[ix].iter().map(|ix| &cards[*ix]).collect();
             let done = column == Column::Done;
-            let count = shown.len() + if done { past.len() } else { 0 };
+            let waiting: &[(usize, Day)] = if column == Column::NeedsYou { &cut } else { &[] };
+            let count = shown.len() + waiting.len() + if done { past.len() } else { 0 };
             let body = if done {
-                self.render_done_column(&shown, past, earlier, searching, cx)
+                self.render_done_column(&shown, &past, earlier, searching, cx)
             } else {
                 let mut body = div().flex().flex_col().gap(px(8.));
-                if shown.is_empty() && searching {
+                if shown.is_empty() && waiting.is_empty() && searching {
                     body = body.child(no_matches(cx));
                 }
                 for card in shown.iter() {
                     body = body.child(self.render_card(card, cx));
+                }
+                for (ix, day) in waiting {
+                    body = body.child(self.render_past(&self.past[*ix], *day, false, cx));
                 }
                 body
             };
@@ -461,7 +467,9 @@ impl AgentsPage {
     ) -> AnyElement {
         let t = tokens(cx);
         let searching = !self.query.trim().is_empty();
-        let picked = self.narrow_column(columns);
+        // A task dove's closing cut off waits for your Resume, open or not.
+        let (cut, past) = self.split_past(past);
+        let picked = self.narrow_column(columns, !cut.is_empty());
         let picked_ix = Column::ALL.iter().position(|column| *column == picked).unwrap_or(0);
         let switch = div()
             .id("board-columns")
@@ -476,7 +484,12 @@ impl AgentsPage {
             .aria_label("Columns")
             .children(Column::ALL.into_iter().enumerate().map(|(ix, column)| {
                 let on = column == picked;
-                let count = columns[ix].len() + if column == Column::Done { past.len() } else { 0 };
+                let count = columns[ix].len()
+                    + match column {
+                        Column::Done => past.len(),
+                        Column::NeedsYou => cut.len(),
+                        _ => 0,
+                    };
                 let mark = match column {
                     Column::NeedsYou => div().size(px(8.)).rounded_full().bg(t.yellow).into_any_element(),
                     Column::Working if count > 0 => crate::kit::spinner(13., if on { t.text } else { t.text_secondary }).into_any_element(),
@@ -523,21 +536,22 @@ impl AgentsPage {
                     )
             }));
         let shown: Vec<&Card> = columns[picked_ix].iter().map(|ix| &cards[*ix]).collect();
+        let waiting: &[(usize, Day)] = if picked == Column::NeedsYou { &cut } else { &[] };
         let body = if picked == Column::Done {
-            self.render_done_column(&shown, past, earlier, searching, cx).into_any_element()
-        } else if shown.is_empty() && searching {
+            self.render_done_column(&shown, &past, earlier, searching, cx).into_any_element()
+        } else if shown.is_empty() && waiting.is_empty() && searching {
             no_matches(cx).into_any_element()
         } else {
+            let mut tiles: Vec<AnyElement> = shown.iter().map(|card| self.render_card(card, cx)).collect();
+            tiles.extend(waiting.iter().map(|(ix, day)| self.render_past(&self.past[*ix], *day, false, cx)));
             let mut grid = div().flex().flex_col().gap(px(10.));
-            for pair in shown.chunks(2) {
-                let mut row = div().flex().w_full().gap(px(10.));
-                for card in pair {
-                    row = row.child(div().flex_1().min_w_0().child(self.render_card(card, cx)));
-                }
-                if pair.len() == 1 {
-                    row = row.child(div().flex_1().min_w_0());
-                }
-                grid = grid.child(row);
+            let mut tiles = tiles.into_iter();
+            while let Some(first) = tiles.next() {
+                // Two to a row; an odd last one keeps its half.
+                let second = tiles.next();
+                grid = grid.child(
+                    div().flex().w_full().gap(px(10.)).child(div().flex_1().min_w_0().child(first)).child(div().flex_1().min_w_0().children(second)),
+                );
             }
             grid.into_any_element()
         };
