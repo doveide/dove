@@ -261,11 +261,12 @@ pub fn explain_warnings(run: &RunSnapshot) -> String {
     format!("{}\nExplain these warnings: what causes each, and whether it matters.", run.describe())
 }
 
-/// "Explain the crash".
-pub fn explain_crash(program: &str, code: Option<i32>, panic: Option<(&str, &str)>, output: &[String]) -> String {
+/// "Explain the crash"; `how` it ended in words ("exit code 101",
+/// "signal SIGSEGV"), when known.
+pub fn explain_crash(program: &str, how: Option<&str>, panic: Option<(&str, &str)>, output: &[String]) -> String {
     let mut prompt = format!("The program `{program}` crashed");
-    if let Some(code) = code {
-        let _ = write!(prompt, " with exit code {code}");
+    if let Some(how) = how {
+        let _ = write!(prompt, " with {how}");
     }
     prompt.push_str(".\n");
     if let Some((place, message)) = panic {
@@ -362,7 +363,7 @@ mod tests {
     fn a_crash_prompt_carries_the_panic_and_output() {
         let prompt = explain_crash(
             "dove",
-            Some(101),
+            Some("exit code 101"),
             Some(("crates/dove-git/src/gutter.rs:88", "attempt to subtract with overflow")),
             &["thread 'main' panicked".into()],
         );

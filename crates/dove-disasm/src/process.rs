@@ -67,6 +67,8 @@ pub fn hidden(program: impl AsRef<std::ffi::OsStr>) -> Command {
 /// Run `command` to completion with `stdin` (if any) as its input, unless
 /// `cancel` stops it first.
 pub fn run(command: &mut Command, stdin: Option<Vec<u8>>, cancel: &Cancel) -> Result<Output, RunError> {
+    // A group of its own, so cancelling reaches what it starts.
+    dove_os::spawn::own_group(command);
     let program = command.get_program().to_string_lossy().into_owned();
     let mut child = command
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })

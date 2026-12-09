@@ -338,7 +338,8 @@ fn run_installer(program: &Path, args: &[&str], progress: &dyn Fn(Progress), can
     )));
     let mut command = Command::new(program);
     command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    dove_os::spawn::quiet(&mut command);
+    // A group of its own, so cancelling reaches what it starts.
+    dove_os::spawn::own_group(dove_os::spawn::quiet(&mut command));
     let mut child = command.spawn().map_err(|err| format!("Running {}: {err}", program.display()))?;
     let (sender, lines) = std::sync::mpsc::channel();
     let readers = [
