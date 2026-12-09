@@ -24,7 +24,7 @@ use std::{
 };
 
 use dove_agent_model::{Approval, ApprovalKind, ApprovalOption, Event, NodePath, NoticeLevel, Status, parse_ask_reply};
-use dove_llm::{ErrorClass, Model};
+use dove_llm::{ErrorClass, FailureKind, Model, failure_kind};
 
 use super::Agent;
 
@@ -398,8 +398,14 @@ impl Agent {
             Trouble::Key => (format!("{provider} says the key is no longer valid."), format!("{provider} key not valid")),
             Trouble::Down => {
                 let whose = step.as_ref().map_or_else(|| format!("{} goes", model.name), |step| format!("{step}'s model, {}, goes", model.name));
+                // What every try ran into: "can't reach" only when no
+                // connection opened, else "the answer from Venice broke off".
+                let failed = failure_kind(error);
                 card.push(("status", status_page(&model.provider).unwrap_or_default().to_owned()));
-                (format!("{whose} through {provider}, which isn't answering."), format!("can't reach {provider}"))
+                card.push(("what", failed.gave_up(&provider, self.shared.hooks.max_retries.max(1))));
+                card.push(("cause", failed.to_string()));
+                let how = if failed == FailureKind::Connect { "which isn't answering" } else { "which keeps failing" };
+                (format!("{whose} through {provider}, {how}."), failed.phrase(&provider))
             },
             Trouble::Offline if look => ("You're offline. It goes on by itself when you're back.".to_owned(), "offline".to_owned()),
             Trouble::Offline => ("You're offline.".to_owned(), "offline".to_owned()),

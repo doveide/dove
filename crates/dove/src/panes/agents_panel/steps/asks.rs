@@ -98,10 +98,15 @@ pub(super) fn retry_of(text: &str) -> Option<Retry> {
     Some(Retry { error: error.trim().to_string(), attempt: attempt.trim().parse().ok()?, of: of.trim().parse().ok()? })
 }
 
-/// The provider an outage's pause names: "Fake" of "Paused: can't reach
-/// Fake. Its work so far is kept."
-pub(super) fn unreachable(text: &str) -> Option<&str> {
-    Some(text.strip_prefix("Paused: can't reach ")?.split_once(". Its work so far is kept")?.0)
+/// The title of a pause the retries gave up into, from its notice and the
+/// last retry before it: "Couldn't reach Fake after 10 tries" of "Paused:
+/// can't reach Fake. Its work so far is kept.", "The answer from Venice
+/// broke off 10 times" of "Paused: the answer from Venice broke off. …".
+/// `None` for another pause (a key, offline).
+pub(super) fn gave_up(text: &str, retry: &Retry) -> Option<String> {
+    let kind = dove_llm::failure_kind(&retry.error);
+    let reason = text.strip_prefix("Paused: ")?.split_once(". Its work so far is kept")?.0;
+    kind.provider_in(reason).map(|provider| kind.gave_up(provider, retry.of))
 }
 
 /// Whether pause notice `ix` is over before its turn is: it paused again
@@ -218,10 +223,11 @@ impl TaskView {
         notice(t.yellow, IconName::TriangleAlert, 12., title, None, buttons, t)
     }
 
-    /// The notice that the retries gave up: "Couldn't reach Anthropic
-    /// after 5 tries", that nothing was lost, and Try again and Switch
-    /// model while they still help: on the pause an outage left it in
-    /// (the request goes again at once, or on the model you pick), or on
+    /// The notice that the retries gave up, saying what every try ran into
+    /// ("Couldn't reach Anthropic after 5 tries", "The answer from Venice
+    /// broke off 10 times"), that nothing was lost, and Try again and
+    /// Switch model while they still help: on the pause it left the agent
+    /// in (the request goes again at once, or on the model you pick), or on
     /// the error that ended the turn while it is the chat's last word.
     /// `None`: a notice no retries came before.
     pub(in crate::panes::agents_panel) fn failed_card(&self, item: usize, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -231,22 +237,21 @@ impl TaskView {
             Some(Item::Notice { level, text, .. }) => (level, text.as_str()),
             _ => return None,
         };
-        let earlier = || items[..item].iter().rev().take_while(|earlier| !matches!(earlier, Item::User { .. }));
-        let (provider, tries, paused) = match (level, unreachable(text)) {
-            (NoticeLevel::Warning, Some(provider)) => {
-                let tries = earlier().find_map(|earlier| match earlier {
-                    Item::Notice { level: NoticeLevel::Warning, text: retried, .. } => retry_of(retried).map(|retry| retry.of),
-                    _ => None,
-                })?;
-                let paused = session.approvals().any(|approval| crate::flow_runs::paused::is_pause(&approval.id));
-                (provider.to_string(), tries, Some(paused))
+        // This turn's retries, the latest first.
+        let retries = || {
+            items[..item].iter().rev().take_while(|earlier| !matches!(earlier, Item::User { .. })).filter_map(|earlier| match earlier {
+                Item::Notice { level: NoticeLevel::Warning, text: retried, .. } => retry_of(retried),
+                _ => None,
+            })
+        };
+        let (title, paused) = match level {
+            NoticeLevel::Warning => {
+                let title = gave_up(text, &retries().next()?)?;
+                (title, Some(session.approvals().any(|approval| crate::flow_runs::paused::is_pause(&approval.id))))
             }
-            (NoticeLevel::Error, _) => {
-                let tries = earlier().find_map(|earlier| match earlier {
-                    Item::Notice { level: NoticeLevel::Warning, text: retried, .. } => retry_of(retried).filter(|retry| retry.error == text.trim()).map(|retry| retry.of),
-                    _ => None,
-                })?;
-                (provider_of(session.models().0.as_deref()).0.to_string(), tries, None)
+            NoticeLevel::Error => {
+                let tries = retries().find(|retry| retry.error == text.trim())?.of;
+                (dove_llm::failure_kind(text).gave_up(provider_of(session.models().0.as_deref()).0, tries), None)
             }
             _ => return None,
         };
@@ -264,7 +269,6 @@ impl TaskView {
         if !buttons.is_empty() && self.agent.is_none() {
             buttons.push(Btn::new(SharedString::from(format!("chat-failed-switch-{item}")), "Switch model").on_click(cx.listener(|this, _, window, cx| this.open_model_menu(window, cx))));
         }
-        let title = format!("Couldn't reach {provider} after {tries} tries");
         Some(notice(t.red, IconName::CircleX, 15., title, Some("Your work is saved. Nothing was lost.".into()), buttons, t))
     }
 }
@@ -310,11 +314,24 @@ mod tests {
     }
 
     #[test]
+    fn a_pause_the_retries_gave_up_into_says_what_every_try_ran_into() {
+        let retry = |error: &str| Retry { error: error.into(), attempt: 10, of: 10 };
+        let kept = |reason: &str| format!("Paused: {reason}. Its work so far is kept.");
+        let cut = retry("OpenAI-compatible stream error: server_error: stream failed: the response ended before it completed; retry the request");
+        assert_eq!(gave_up(&kept("can't reach Fake"), &retry("network error: host not found")).as_deref(), Some("Couldn't reach Fake after 10 tries"));
+        assert_eq!(gave_up(&kept("the answer from Venice broke off"), &cut).as_deref(), Some("The answer from Venice broke off 10 times"));
+        assert_eq!(gave_up(&kept("rate limited by Venice"), &retry("HTTP 429: rate_limit_error: Slow down")).as_deref(), Some("Rate limited by Venice, 10 tries"));
+        assert_eq!(gave_up(&kept("Venice answered HTTP 503"), &retry("HTTP 503: service unavailable")).as_deref(), Some("Venice answered HTTP 503, 10 tries"));
+        // Another pause, or one whose reason isn't what the retries ran into.
+        assert_eq!(gave_up(&kept("offline"), &retry("network error: host not found")), None);
+        assert_eq!(gave_up(&kept("Venice key not valid"), &cut), None);
+        assert_eq!(gave_up(&kept("can't reach Venice"), &cut), None);
+    }
+
+    #[test]
     fn only_the_latest_word_of_a_pause_shows() {
         let notice = |id: &str, level, text: &str| Item::Notice { id: id.into(), level, text: text.into() };
         let paused = "Paused: can't reach Fake. Its work so far is kept.";
-        assert_eq!(unreachable(paused), Some("Fake"));
-        assert_eq!(unreachable("Paused: offline. Its work so far is kept."), None);
         let retry = "HTTP 500: Internal server error. Retrying in 1 s (attempt 10 of 10).";
         let items = vec![
             notice("r1", NoticeLevel::Warning, retry),

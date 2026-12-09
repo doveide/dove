@@ -348,23 +348,57 @@ pub enum FailureKind {
 }
 
 impl FailureKind {
-    /// The title the board's banner and the chat give it: "Can't reach
-    /// Venice", "Venice timed out after 300 s", "The answer from Venice
-    /// broke off".
-    pub fn headline(self, provider: &str) -> String {
-        let line = match self {
-            Self::Connect => format!("Can't reach {provider}"),
+    /// What it ran into in a sentence, its provider named: "can't reach
+    /// Venice", "Venice timed out after 300 s", "the answer from Venice
+    /// broke off". A pause gives it as its reason ("Paused: …").
+    pub fn phrase(self, provider: &str) -> String {
+        match self {
+            Self::Connect => format!("can't reach {provider}"),
             Self::TimedOut(_) => format!("{provider} {self}"),
-            Self::RateLimited => format!("Rate limited by {provider}"),
+            Self::RateLimited => format!("rate limited by {provider}"),
             Self::Busy => format!("{provider} is busy"),
             Self::Http(status) => format!("{provider} answered HTTP {status}"),
-            Self::Cut => format!("The answer from {provider} broke off"),
-            Self::Loop => "The model repeated itself".to_owned(),
+            Self::Cut => format!("the answer from {provider} broke off"),
+            Self::Loop => "the model repeated itself".to_owned(),
             Self::Other => format!("{provider} didn't answer"),
-        };
-        let mut chars = line.chars();
-        chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
+        }
     }
+
+    /// The title the board's banner and the chat give it while it is
+    /// retried: "Can't reach Venice", "Venice timed out after 300 s", "The
+    /// answer from Venice broke off".
+    pub fn headline(self, provider: &str) -> String {
+        capitalized(&self.phrase(provider))
+    }
+
+    /// The title once all `tries` failed: "Couldn't reach Venice after 10
+    /// tries", "The answer from Venice broke off 10 times", "Venice timed
+    /// out after 300 s, 10 tries", "Rate limited by Venice, 10 tries".
+    pub fn gave_up(self, provider: &str, tries: u32) -> String {
+        let (times, tried) = if tries == 1 { ("once".to_owned(), "1 try".to_owned()) } else { (format!("{tries} times"), format!("{tries} tries")) };
+        capitalized(&match self {
+            Self::Connect => format!("couldn't reach {provider} after {tried}"),
+            Self::Cut | Self::Loop => format!("{} {times}", self.phrase(provider)),
+            Self::Other => format!("{provider} didn't answer after {tried}"),
+            Self::TimedOut(_) | Self::RateLimited | Self::Busy | Self::Http(_) => format!("{}, {tried}", self.phrase(provider)),
+        })
+    }
+
+    /// The provider `phrase` names when it is this kind's [`Self::phrase`]
+    /// ("Venice" of "the answer from Venice broke off"); `None` when it
+    /// says something else.
+    pub fn provider_in(self, phrase: &str) -> Option<&str> {
+        const SLOT: &str = "\u{1}";
+        let template = self.phrase(SLOT);
+        let (before, after) = template.split_once(SLOT)?;
+        phrase.strip_prefix(before)?.strip_suffix(after).filter(|provider| !provider.is_empty())
+    }
+}
+
+/// "Venice" of "venice", "The answer" of "the answer".
+fn capitalized(line: &str) -> String {
+    let mut chars = line.chars();
+    chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
 /// "can't connect", "timed out after 300 s", "rate limited", "HTTP 503",
@@ -664,6 +698,31 @@ mod tests {
         assert_eq!(TimedOut(Some(Duration::from_secs(300))).headline("Venice"), "Venice timed out after 300 s");
         assert_eq!(RateLimited.headline("Venice"), "Rate limited by Venice");
         assert_eq!(Busy.headline("the AI provider"), "The AI provider is busy");
+    }
+
+    #[test]
+    fn once_every_try_failed_the_title_says_what_and_how_often() {
+        use FailureKind::*;
+        let after = TimedOut(Some(Duration::from_secs(300)));
+        assert_eq!(Connect.gave_up("Venice", 10), "Couldn't reach Venice after 10 tries");
+        assert_eq!(Cut.gave_up("Venice", 10), "The answer from Venice broke off 10 times");
+        assert_eq!(after.gave_up("Venice", 10), "Venice timed out after 300 s, 10 tries");
+        assert_eq!(TimedOut(None).gave_up("Venice", 10), "Venice timed out, 10 tries");
+        assert_eq!(RateLimited.gave_up("Venice", 10), "Rate limited by Venice, 10 tries");
+        assert_eq!(Busy.gave_up("Venice", 10), "Venice is busy, 10 tries");
+        assert_eq!(Http(503).gave_up("Venice", 10), "Venice answered HTTP 503, 10 tries");
+        assert_eq!(Loop.gave_up("Venice", 10), "The model repeated itself 10 times");
+        assert_eq!(Other.gave_up("the model's provider", 10), "The model's provider didn't answer after 10 tries");
+        assert_eq!(Cut.gave_up("Venice", 1), "The answer from Venice broke off once");
+        assert_eq!(Connect.gave_up("Venice", 1), "Couldn't reach Venice after 1 try");
+        // A pause's reason names its provider where the kind puts it.
+        assert_eq!(Cut.phrase("Venice"), "the answer from Venice broke off");
+        assert_eq!(Cut.provider_in("the answer from Venice broke off"), Some("Venice"));
+        assert_eq!(after.provider_in("Venice timed out after 300 s"), Some("Venice"));
+        assert_eq!(Connect.provider_in("can't reach Fake"), Some("Fake"));
+        assert_eq!(Connect.provider_in("the answer from Venice broke off"), None);
+        assert_eq!(Cut.provider_in("Venice key not valid"), None);
+        assert_eq!(Loop.provider_in("the model repeated itself"), None);
     }
 
     #[test]
