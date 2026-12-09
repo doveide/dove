@@ -1174,7 +1174,10 @@ impl RunPage {
                                     Err(message) => crate::workspace::notify(window, cx, crate::project::NoticeLevel::Error, message),
                                 }
                             },
-                        ))),
+                        )))
+                        .child(Btn::new(("bg-dismiss", key as usize), "Dismiss").on_click(listen(self.weak.clone(), move |this, _, _, cx| {
+                            this.background.update(cx, |background, cx| background.stop(key, cx))
+                        }))),
                 )
                 .into_any_element();
         }

@@ -7,7 +7,6 @@
 
 use std::{
     collections::VecDeque,
-    io::{BufRead as _, BufReader, Read},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -144,7 +143,7 @@ impl Background {
         self.processes.retain(|process| !matches!(&process.origin, Origin::Agent(old) if old.name() == feed.name() && old.cwd() == feed.cwd()));
         let key = self.next_key();
         let (replay, events) = feed.subscribe();
-        let (sender, received) = smol::channel::unbounded::<Event>();
+        let (sender, received) = smol::channel::bounded::<Event>(super::program::BACKLOG);
         let _ = std::thread::Builder::new().name("dove-run-service".into()).spawn(move || {
             for event in events {
                 let event = match event {
@@ -184,7 +183,7 @@ impl Background {
     /// shell), with `env` set on top of dove's.
     pub fn start(&mut self, command: String, cwd: PathBuf, env: Vec<(String, String)>, cx: &mut Context<Self>) -> Result<u64, String> {
         let mut shell = dove_os::spawn::shell_line(&command);
-        shell.current_dir(&cwd).envs(env).stdin(Stdio::null());
+        shell.current_dir(&cwd).env("PYTHONUNBUFFERED", "1").envs(env).stdin(Stdio::null());
         // A tree of its own: Stop reaches what it starts, and it all ends
         // when dove quits.
         ProcessTree::prepare(&mut shell);
@@ -202,14 +201,17 @@ impl Background {
         let (mut child, tree, output) = spawned.map_err(|err| format!("Could not start {command}: {err}"))?;
         let key = self.next_key();
         let pid = child.id();
-        let (sender, received) = smol::channel::unbounded::<Event>();
-        let reader = read_pipe(output, sender.clone());
+        let (sender, received) = smol::channel::bounded::<Event>(super::program::BACKLOG);
+        let output_sender = sender.clone();
+        let reader = super::program::read_chunks(output, move |text| output_sender.send_blocking(Event::Output(text)).is_ok()).ok();
         tree.kill_at_exit();
         let _ = std::thread::Builder::new().name("dove-run-bg-wait".into()).spawn(move || {
             let ended = child.wait().map_or(Ended::Unknown, dove_os::process::ended);
             // What it left running in its tree goes with it.
             drop(tree);
-            let _ = reader.join();
+            if let Some(reader) = reader {
+                let _ = reader.join();
+            }
             let _ = sender.send_blocking(Event::Exited(ended));
         });
         let stopped = Arc::new(AtomicBool::new(false));
@@ -232,9 +234,16 @@ impl Background {
         Ok(key)
     }
 
-    /// Stop process `key` (and what it started).
+    /// Stop process `key` (and what it started); a row of one that ended
+    /// (its port was taken) goes.
     pub fn stop(&mut self, key: u64, cx: &mut Context<Self>) {
         let Some(process) = self.processes.iter_mut().find(|process| process.key == key) else { return };
+        // Its pid may be another program's by now.
+        if !process.is_running() {
+            self.processes.retain(|process| process.key != key);
+            cx.notify();
+            return;
+        }
         match &process.origin {
             Origin::Agent(feed) => {
                 let feed = feed.clone();
@@ -247,21 +256,16 @@ impl Background {
                 cx.background_executor().spawn(async move { dove_os::process::kill_tree(pid) }).detach();
             }
         }
-        // A row that only said its port was taken goes.
-        if !process.is_running() {
-            self.processes.retain(|process| process.key != key);
-        }
         cx.notify();
     }
 
     /// Stop process `key` and run its command again from the Run view,
-    /// on `port` when given (the busy-port offer's "Use port 5174").
+    /// on `port` when given (the busy-port offer's "Use port 5174"): asked
+    /// for with `--port` where the command is known to read it, and in
+    /// `PORT` always.
     pub fn restart(&mut self, key: u64, port: Option<u16>, cx: &mut Context<Self>) -> Result<u64, String> {
         let process = self.get(key).ok_or("It already ended")?;
-        let command = match port {
-            Some(port) => with_port(&process.command, port),
-            None => process.command.to_string(),
-        };
+        let command = port.and_then(|port| with_port(&process.command, port)).unwrap_or_else(|| process.command.to_string());
         let cwd = process.cwd.clone();
         let running = process.is_running();
         if running {
@@ -273,15 +277,26 @@ impl Background {
     }
 
     /// Stop the program that holds the port process `key` wanted, and start
-    /// the process again.
+    /// the process again. Who holds the port is read again first: when
+    /// that changed (the program ended, another took its pid), the row
+    /// says so instead and nothing is stopped.
     pub fn free_port(&mut self, key: u64, cx: &mut Context<Self>) {
-        let Some(owner) = self.get(key).and_then(|process| process.port_taken.clone()).and_then(|(_, owner)| owner) else {
+        let Some((port, Some(owner))) = self.get(key).and_then(|process| process.port_taken.clone()) else {
             return;
         };
         let task = cx.spawn(async move |this, cx| {
-            cx.background_executor().spawn(async move { dove_os::process::kill_tree(owner.pid) }).await;
+            let now = cx.background_executor().spawn(async move { port_owner(port) }).await;
+            let same = now.as_ref().is_some_and(|now| now.pid == owner.pid && now.name == owner.name);
+            if same {
+                cx.background_executor().spawn(async move { dove_os::process::kill_tree(owner.pid) }).await;
+            }
             let _ = this.update(cx, |this, cx| {
-                let _ = this.restart(key, None, cx);
+                if same || now.is_none() {
+                    let _ = this.restart(key, None, cx);
+                } else if let Some(process) = this.processes.iter_mut().find(|process| process.key == key) {
+                    process.port_taken = Some((port, now));
+                    cx.notify();
+                }
             });
         });
         task.detach();
@@ -353,7 +368,8 @@ fn append(lines: &mut VecDeque<SharedString>, open: bool, text: &str, mut each: 
         if open {
             lines.pop_back();
         }
-        open = !ended && !line.is_empty();
+        // A line that never ends (megabytes without a newline) is cut.
+        open = !ended && !line.is_empty() && line.len() < super::program::MAX_LINE;
         if line.is_empty() {
             continue;
         }
@@ -377,35 +393,23 @@ fn feed_ended(code: Option<i32>) -> Ended {
 }
 
 async fn follow(this: WeakEntity<Background>, key: u64, received: smol::channel::Receiver<Event>, cx: &mut AsyncApp) {
+    use super::program::{BATCH, BATCH_PAUSE};
     while let Ok(first) = received.recv().await {
         let mut batch = vec![first];
-        while batch.len() < 256
+        while batch.len() < BATCH
             && let Ok(next) = received.try_recv()
         {
             batch.push(next);
         }
+        let more = batch.len() == BATCH;
         if this.update(cx, |this, cx| this.apply(key, batch, cx)).is_err() {
             return;
         }
-    }
-}
-
-fn read_pipe(pipe: impl Read + Send + 'static, sender: smol::channel::Sender<Event>) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        let mut reader = BufReader::new(pipe);
-        let mut buffer = Vec::new();
-        loop {
-            buffer.clear();
-            match reader.read_until(b'\n', &mut buffer) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    if sender.send_blocking(Event::Output(String::from_utf8_lossy(&buffer).into_owned())).is_err() {
-                        break;
-                    }
-                }
-            }
+        // More waits: a frame (and a click on Stop) before the next batch.
+        if more {
+            cx.background_executor().timer(BATCH_PAUSE).await;
         }
-    })
+    }
 }
 
 /// The port a server's output says it listens on: `http://localhost:5173/`,
@@ -461,16 +465,22 @@ pub fn taken_port<'a>(lines: impl Iterator<Item = &'a str>, known: Option<u16>) 
     None
 }
 
-/// `command` asked to serve on `port`: `npm run dev -- --port 5174` for a
-/// package script, else the command with `--port 5174` after it.
-pub fn with_port(command: &str, port: u16) -> String {
+/// `command` asked to serve on `port`, where it is known to take
+/// `--port`: `npm run dev -- --port 5174` for a package script, `vite
+/// --port 5174`; `None` for another command (`cargo run` would refuse it).
+pub fn with_port(command: &str, port: u16) -> Option<String> {
     let command = command.trim();
     let script = ["npm run ", "pnpm run ", "yarn run ", "npm start", "bun run "].iter().any(|prefix| command.starts_with(prefix));
-    if script && !command.contains(" -- ") {
-        format!("{command} -- --port {port}")
-    } else {
-        format!("{command} --port {port}")
+    if script {
+        return Some(if command.contains(" -- ") { format!("{command} --port {port}") } else { format!("{command} -- --port {port}") });
     }
+    let mut words = command.split_whitespace();
+    let tool = match words.next()? {
+        "npx" | "bunx" | "pnpx" => words.next()?,
+        word => word,
+    };
+    let takes_port = ["vite", "next", "astro", "nuxt", "nuxi", "ng", "flask", "uvicorn", "hugo"];
+    takes_port.contains(&tool).then(|| format!("{command} --port {port}"))
 }
 
 /// Who listens on TCP `port` on this machine. Blocking.
@@ -544,9 +554,11 @@ mod tests {
 
     #[test]
     fn another_port_goes_where_the_tool_reads_it() {
-        assert_eq!(with_port("npm run dev", 5174), "npm run dev -- --port 5174");
-        assert_eq!(with_port("vite", 5174), "vite --port 5174");
-        assert_eq!(with_port("npm run dev -- --host", 5174), "npm run dev -- --host --port 5174");
+        assert_eq!(with_port("npm run dev", 5174).as_deref(), Some("npm run dev -- --port 5174"));
+        assert_eq!(with_port("vite", 5174).as_deref(), Some("vite --port 5174"));
+        assert_eq!(with_port("npm run dev -- --host", 5174).as_deref(), Some("npm run dev -- --host --port 5174"));
+        assert_eq!(with_port("npx next dev", 3001).as_deref(), Some("npx next dev --port 3001"));
+        assert_eq!(with_port("cargo run", 5174), None, "a command not known to take --port gets PORT alone");
     }
 
     #[test]
