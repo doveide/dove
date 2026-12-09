@@ -492,6 +492,9 @@ pub struct Subagent {
     /// It works in a copy of the project of its own (isolation), not in
     /// the lead's tree.
     pub isolated: bool,
+    /// How long it had run, in ms, when a resumed session listed it again
+    /// from its saved run; `None` for one this session started.
+    pub ran_ms: Option<u64>,
 }
 
 /// What a Flock agent-to-agent message is.

@@ -1408,6 +1408,7 @@ mod tests {
             agent: Some("runner".into()),
             node: None,
             isolated: false,
+            ran_ms: None,
         };
         out.subagents(std::slice::from_ref(&agent));
         let working = Subagent { status: Status::Working, activity: Some("grep parse".into()), ..agent.clone() };
@@ -1578,6 +1579,7 @@ mod tests {
             agent: Some("worker".into()),
             node: None,
             isolated: false,
+            ran_ms: None,
         };
         // The lead's turn ended but a background worker still runs.
         assert_eq!(settled(Some(&Status::Done), true, &[worker(Status::Working)]), None);

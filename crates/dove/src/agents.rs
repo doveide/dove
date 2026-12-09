@@ -2013,7 +2013,10 @@ impl AgentSession {
                 if self.subagents != subagents {
                     let now = Instant::now();
                     for agent in &subagents {
-                        let span = self.subagent_spans.entry(agent.id.clone()).or_insert((now, None));
+                        // One a resumed session lists again ran before.
+                        let ran = Duration::from_millis(agent.ran_ms.unwrap_or_default());
+                        let started = now.checked_sub(ran).unwrap_or(now);
+                        let span = self.subagent_spans.entry(agent.id.clone()).or_insert((started, None));
                         if is_running(&agent.status) {
                             span.1 = None;
                         } else if span.1.is_none() {
@@ -3178,6 +3181,7 @@ pub(crate) mod tests {
             agent: None,
             node: None,
             isolated: false,
+            ran_ms: None,
         }
     }
 
@@ -3962,6 +3966,7 @@ pub(crate) mod tests {
             agent: None,
             node: None,
             isolated: false,
+            ran_ms: None,
         };
         apply(&mut lead, vec![Event::Subagents(vec![agent(Status::Working)])]);
         let (start, end) = lead.subagent_span("Csv").expect("known");
@@ -3973,6 +3978,12 @@ pub(crate) mod tests {
         apply(&mut lead, vec![Event::Subagents(vec![agent(Status::Working)])]);
         assert_eq!(lead.subagent_span("Csv").unwrap().1, None, "working again");
         assert_eq!(lead.subagent_span("Nobody"), None);
+
+        // One a resumed session lists again keeps how long it had run.
+        let restored = Subagent { id: "Parser".into(), name: "Parser".into(), ran_ms: Some(120_000), ..agent(Status::Done) };
+        apply(&mut lead, vec![Event::Subagents(vec![agent(Status::Working), restored])]);
+        let (start, end) = lead.subagent_span("Parser").expect("known");
+        assert_eq!(end.expect("finished").duration_since(start), Duration::from_secs(120));
 
         // The lead exiting stops the workers still running.
         apply(&mut lead, vec![Event::Exited { code: None, error: None }]);

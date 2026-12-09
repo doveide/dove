@@ -300,6 +300,7 @@ mod tests {
             parent: parent.map(Arc::from),
             node: None,
             isolated: false,
+            ran_ms: None,
         }
     }
 
