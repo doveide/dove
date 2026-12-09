@@ -46,6 +46,8 @@ pub mod ids {
     pub const TRAY: &str = "notify.tray";
     pub const TASKBAR_COUNT: &str = "notify.taskbar_count";
     pub const MUTED: &str = "notify.muted";
+    /// Each muted source's name, by key, for Settings' list.
+    pub const MUTED_NAMES: &str = "notify.muted_names";
     /// An older dove's "Telling you" was carried over ([`super::carry`]).
     pub const CARRIED: &str = "notify.carried_over";
 }
@@ -285,6 +287,9 @@ pub struct Entry {
     pub notice: Notice,
     pub at: DateTime<Local>,
     pub read: bool,
+    /// Kept by a pause or quiet hours for a kind told only outside the
+    /// list: listed anyway, since a pause collects everything.
+    pub collected: bool,
 }
 
 impl Entry {
@@ -350,8 +355,13 @@ pub fn post(notice: Notice, cx: &mut App) {
     centre.next_id += 1;
     let id = centre.next_id;
     if route.list {
-        centre.entries.insert(0, Entry { id, notice: notice.clone(), at: now, read: false });
+        let collected = !channels.dove;
+        centre.entries.insert(0, Entry { id, notice: notice.clone(), at: now, read: false, collected });
         trim(&mut centre.entries);
+    } else if route.toast || route.banner {
+        // Not kept, but Windows still needs its words and the banner its
+        // entry: kept unlisted until shown ([`forget`]).
+        centre.entries.push(Entry { id, notice: notice.clone(), at: now, read: true, collected: false });
     }
     if route.toast {
         centre.pending.push(id);
@@ -361,11 +371,6 @@ pub fn post(notice: Notice, cx: &mut App) {
                 cx.update(flush_toasts);
             });
             cx.global_mut::<Centre>().flush = Some(flush);
-        }
-        if !route.list {
-            // Not kept, but Windows still needs its words: kept unlisted
-            // until it is shown.
-            cx.global_mut::<Centre>().entries.push(Entry { id, notice: notice.clone(), at: now, read: true });
         }
     }
     if route.banner {
@@ -389,7 +394,7 @@ pub fn keep(notice: Notice, cx: &mut App) {
     centre.entries.retain(|entry| entry.notice.key != notice.key);
     centre.next_id += 1;
     let id = centre.next_id;
-    centre.entries.insert(0, Entry { id, notice, at: Local::now(), read: false });
+    centre.entries.insert(0, Entry { id, notice, at: Local::now(), read: false, collected: false });
     changed(cx);
 }
 
@@ -427,7 +432,17 @@ pub fn unread_count(cx: &App) -> usize {
 
 /// Whether an entry shows in the list (one kept only for Windows doesn't).
 fn listed(entry: &Entry) -> bool {
-    entry.notice.kind.channels().dove || entry.needs_you()
+    entry.notice.kind.channels().dove || entry.needs_you() || entry.collected
+}
+
+/// Drop notification `id` if it was kept only to be shown (by Windows or
+/// as a banner) and nothing is left to show it.
+pub(crate) fn forget(id: u64, cx: &mut App) {
+    let Some(centre) = cx.try_global::<Centre>() else { return };
+    if centre.pending.contains(&id) {
+        return;
+    }
+    cx.global_mut::<Centre>().entries.retain(|entry| entry.id != id || listed(entry));
 }
 
 pub fn mark_read(id: u64, cx: &mut App) {
@@ -456,15 +471,44 @@ pub fn clear(cx: &mut App) {
 }
 
 /// Mute one source ("Mute nightly-docs · this flow only"): its later
-/// notifications are dropped, and those kept now go.
-pub fn mute_source(key: SharedString, cx: &mut App) {
+/// notifications are dropped, and those kept now go. Settings lists it by
+/// `name` to unmute.
+pub fn mute_source(key: SharedString, name: SharedString, cx: &mut App) {
     let mut muted: Vec<String> = store::get(ids::MUTED, None);
     if !muted.iter().any(|muted| muted == key.as_ref()) {
         muted.push(key.to_string());
         store::set(ids::MUTED, &Scope::User, Some(json!(muted)), cx);
     }
+    let mut names: serde_json::Map<String, serde_json::Value> = store::get(ids::MUTED_NAMES, None);
+    names.insert(key.to_string(), json!(name.as_ref()));
+    store::set(ids::MUTED_NAMES, &Scope::User, Some(serde_json::Value::Object(names)), cx);
     cx.default_global::<Centre>().entries.retain(|entry| entry.notice.source.as_ref().is_none_or(|(source, _)| *source != key));
     changed(cx);
+}
+
+/// Undo [`mute_source`]: `key`'s notifications are told again.
+pub fn unmute_source(key: &str, cx: &mut App) {
+    let mut muted: Vec<String> = store::get(ids::MUTED, None);
+    muted.retain(|muted| muted != key);
+    store::set(ids::MUTED, &Scope::User, if muted.is_empty() { None } else { Some(json!(muted)) }, cx);
+    let mut names: serde_json::Map<String, serde_json::Value> = store::get(ids::MUTED_NAMES, None);
+    if names.remove(key).is_some() {
+        store::set(ids::MUTED_NAMES, &Scope::User, if names.is_empty() { None } else { Some(serde_json::Value::Object(names)) }, cx);
+    }
+}
+
+/// What Settings calls muted source `key`: the name it was muted by, else
+/// what the key says (a source muted before names were kept).
+pub fn muted_name(key: &str, names: &serde_json::Map<String, serde_json::Value>) -> String {
+    if let Some(name) = names.get(key).and_then(|name| name.as_str()) {
+        return name.to_string();
+    }
+    match key.split_once(':') {
+        Some(("flow", flow)) => format!("Flow {flow}"),
+        Some(("pr", rest)) => rest.rsplit_once(':').map_or_else(|| key.to_string(), |(_, number)| format!("PR #{number}")),
+        Some(("task", _)) => "A task".to_string(),
+        _ => key.to_string(),
+    }
 }
 
 /// Mute a whole kind: off in Dove, Windows and sound.
@@ -497,13 +541,14 @@ pub struct Route {
 
 /// Where a notification of a kind told on `channels` goes, with Dove in
 /// front or not, Windows only while you're away (`only_away`), and paused
-/// or quiet now. A pause keeps it in the list and says nothing; while Dove
-/// is in front, its banner stands in for Windows'.
+/// or quiet now. A pause keeps in the list whatever would have been told
+/// and says nothing; while Dove is in front, its banner stands in for
+/// Windows'.
 pub fn route(channels: Channels, in_front: bool, only_away: bool, hushed: bool) -> Route {
-    let list = channels.dove;
     if hushed {
-        return Route { list, ..Route::default() };
+        return Route { list: channels.dove || channels.windows, ..Route::default() };
     }
+    let list = channels.dove;
     let toast = channels.windows && !(in_front && only_away);
     let banner = in_front && !toast && (channels.windows || channels.dove);
     Route { list, toast, banner, sound: channels.sound }
@@ -692,6 +737,7 @@ fn flush_toasts(cx: &mut App) {
     // Still away? Dove may have come to the front meanwhile: the banner then.
     let away = !in_front(cx);
     let only_away: bool = store::get(ids::ONLY_AWAY, None);
+    let mut shown_as_banner = Vec::new();
     for batch in batch(&kinds) {
         if !away && only_away {
             let first = match &batch {
@@ -700,14 +746,16 @@ fn flush_toasts(cx: &mut App) {
             };
             if let Some(id) = first {
                 banner::show(id, cx);
+                shown_as_banner.push(id);
             }
             continue;
         }
         toast::show(&batch, cx);
     }
-    // What was kept only for Windows goes now.
+    // What was kept only for Windows goes now; a banner's entry stays
+    // until the banner goes ([`forget`]).
     let centre = cx.global_mut::<Centre>();
-    centre.entries.retain(|entry| !(entry.read && !listed(entry) && pending.contains(&entry.id)));
+    centre.entries.retain(|entry| !(entry.read && !listed(entry) && pending.contains(&entry.id) && !shown_as_banner.contains(&entry.id)));
 }
 
 /// A notification by id.
@@ -813,5 +861,24 @@ mod tests {
                 assert_eq!(crate::settings::registry::find(&kind.setting(channel)).is_some(), offered, "{}", kind.setting(channel));
             }
         }
+    }
+
+    #[test]
+    fn a_kind_told_only_outside_dove_reaches_a_banner_or_the_paused_list() {
+        let system_only = Channels { dove: false, windows: true, sound: false };
+        let front = route(system_only, true, true, false);
+        assert!(front.banner && !front.list && !front.toast, "in front: a banner, its entry kept unlisted");
+        assert_eq!(route(system_only, false, true, true), Route { list: true, ..Route::default() }, "paused: collected too");
+        let nowhere = Channels { dove: false, windows: false, sound: false };
+        assert_eq!(route(nowhere, false, true, true), Route::default(), "a kind told nowhere stays untold while paused");
+    }
+
+    #[test]
+    fn muted_sources_are_named_for_settings() {
+        let names: serde_json::Map<String, serde_json::Value> = serde_json::from_value(json!({ "task:abc": "Fix the parser" })).unwrap();
+        assert_eq!(muted_name("task:abc", &names), "Fix the parser");
+        assert_eq!(muted_name("pr:/home/me/dove:42", &names), "PR #42", "muted before names were kept");
+        assert_eq!(muted_name("flow:nightly", &names), "Flow nightly");
+        assert_eq!(muted_name("task:old", &names), "A task");
     }
 }

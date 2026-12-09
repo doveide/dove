@@ -33,16 +33,22 @@ pub fn show(id: u64, cx: &mut App) {
         cx.update(|cx| hide(id, cx));
     });
     let banner = cx.default_global::<Banner>();
+    let replaced = banner.shown.map(|(shown, _)| shown).filter(|shown| *shown != id);
     banner.shown = Some((id, Instant::now()));
     banner._hide = Some(hide);
+    if let Some(replaced) = replaced {
+        super::forget(replaced, cx);
+    }
     cx.refresh_windows();
 }
 
-/// Take notification `id`'s banner away, if it is the one shown.
+/// Take notification `id`'s banner away, if it is the one shown, and with
+/// it an entry kept only for the banner.
 pub fn hide(id: u64, cx: &mut App) {
     let banner = cx.default_global::<Banner>();
     if banner.shown.is_some_and(|(shown, _)| shown == id) {
         banner.shown = None;
+        super::forget(id, cx);
         cx.refresh_windows();
     }
 }
@@ -98,8 +104,10 @@ pub fn overlay(window: &Window, cx: &App) -> Option<AnyElement> {
                     .shadow(vec![t.drop_shadow(10., 28., 0x90)])
                     .cursor_pointer()
                     .on_click(move |_, window, cx| {
-                        hide(id, cx);
+                        // Open first: hiding drops an entry kept only for
+                        // the banner.
                         super::open(id, window, cx);
+                        hide(id, cx);
                     })
                     .child(if spending {
                         Icon::new(icon).size(px(15.)).text_color(hue).into_any_element()
@@ -131,8 +139,8 @@ pub fn overlay(window: &Window, cx: &App) -> Option<AnyElement> {
                     )
                     .when_some(label.zip(action), |this, ((label, primary), ix)| {
                         let button = Btn::new("notify-banner-act", label).on_click(move |_, window, cx| {
-                            hide(id, cx);
                             super::act(id, ix, window, cx);
+                            hide(id, cx);
                         });
                         this.child(if primary { button.primary() } else { button })
                     })

@@ -130,6 +130,10 @@ pub const SETTINGS: &[Setting] = &[
         .desc("22:00 to 08:00")
         .words("night do not disturb sleep"),
     Setting::new("notify.quiet.note", Page::Notifications, QUIET, "", Def::Null, Control::Note("While quiet, agents that need you simply wait.")),
+    Setting::new("notify.muted.list", Page::Notifications, QUIET, "Muted", Def::Null, Control::Custom(muted_list))
+        .desc("Each one's notifications are dropped until you unmute it")
+        .words("mute unmute muted task flow pull request source")
+        .when(any_muted),
     Setting::new(ids::TRAY, Page::Notifications, CLOSED, "Keep agents working", Def::Bool(true), Control::Toggle)
         .desc(if dove_os::tray::lives_in_dock() { "Dove stays in the Dock, its menu in the menu bar" } else { "Dove stays in the tray" })
         .words("tray dock menu bar background close quit")
@@ -148,6 +152,7 @@ pub const SETTINGS: &[Setting] = &[
     .on_change(notify::tray::update),
     Setting::new(ids::PAUSED_UNTIL, Page::Notifications, QUIET, "", Def::Int(0), Control::Note("")).when(never_shown),
     Setting::new(ids::MUTED, Page::Notifications, QUIET, "", Def::Strs(&[]), Control::Note("")).when(never_shown),
+    Setting::new(ids::MUTED_NAMES, Page::Notifications, QUIET, "", Def::Null, Control::Note("")).when(never_shown),
     Setting::new(ids::CARRIED, Page::Notifications, QUIET, "", Def::Bool(false), Control::Note("")).when(never_shown),
 ];
 
@@ -176,6 +181,32 @@ fn pause_select(row: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
             _ => notify::resume(cx),
         }),
     )
+}
+
+/// Some source is muted ("Mute <task>" in the bell).
+fn any_muted(_: &App) -> bool {
+    !store::get::<Vec<String>>(ids::MUTED, None).is_empty()
+}
+
+/// "Muted": each muted source with Unmute.
+fn muted_list(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
+    let t = tokens(cx);
+    let muted: Vec<String> = store::get(ids::MUTED, None);
+    let names: serde_json::Map<String, serde_json::Value> = store::get(ids::MUTED_NAMES, None);
+    div()
+        .flex()
+        .flex_col()
+        .items_end()
+        .gap(px(6.))
+        .children(muted.into_iter().enumerate().map(|(ix, key)| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child(notify::muted_name(&key, &names)))
+                .child(kit::link(("notify-unmute", ix), "Unmute", 12.5, &t, move |_, cx| notify::unmute_source(&key, cx)))
+        }))
+        .into_any_element()
 }
 
 /// The three columns' width.
