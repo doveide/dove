@@ -197,6 +197,12 @@ impl SidebarPanel {
         }
     }
 
+    /// The Search tab's query while the Search tab shows.
+    #[cfg(test)]
+    pub(crate) fn searching_for(&self, cx: &App) -> Option<String> {
+        (self.tab == SidebarTab::Search).then(|| self.search.read(cx).query_text(cx))
+    }
+
     /// The tab, the tree, the search and the outline, for the automation's
     /// `state`.
     #[cfg(automation)]
