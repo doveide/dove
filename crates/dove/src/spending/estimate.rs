@@ -200,7 +200,7 @@ pub fn ask_first(
     cx: &mut App,
 ) -> bool {
     let Some(usual) = super::task_limit(cx) else { return false };
-    if !crate::tasks::budget::paid(session.read(cx)) || cx.try_global::<Asking>().is_some_and(|asking| asking.0.is_some()) {
+    if !crate::tasks::budget::paid(session.read(cx), cx) || cx.try_global::<Asking>().is_some_and(|asking| asking.0.is_some()) {
         return false;
     }
     let Some(estimate) = estimate(prompt, &task_costs(super::uses(cx))) else { return false };
@@ -226,7 +226,7 @@ pub fn ask_first(
 fn start(limit: Option<f64>, cx: &mut App) {
     let Some(pending) = cx.default_global::<Asking>().0.take() else { return };
     if let Some(limit) = limit {
-        super::set_limit_of(pending.session.entity_id(), limit, cx);
+        super::set_limit_of(&pending.session, limit, cx);
     }
     crate::ai::queue::prompt_or_wait(&pending.session, pending.prompt, pending.attachments, cx);
     cx.refresh_windows();

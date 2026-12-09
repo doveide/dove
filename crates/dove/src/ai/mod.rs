@@ -342,15 +342,18 @@ pub fn count_tool_servers(root: Option<Arc<Path>>, cx: &mut App) {
 
 /// Whether `provider` runs on this computer (a local engine: Ollama, LM
 /// Studio, llama.cpp, vLLM: its API is on this machine, or it needs no
-/// credential at all), so it costs nothing. A gateway proxy on this machine
-/// (LiteLLM) still bills its upstream, so it is not local.
+/// credential and no server at all, like Apple's on-device model), so it
+/// costs nothing. A gateway proxy on this machine (LiteLLM) still bills its
+/// upstream, so it is not local; nor is a cloud API that signs in without
+/// a key of its own (Amazon Bedrock Mantle).
 pub fn is_local_provider(provider: &str) -> bool {
     if matches!(provider, "ollama" | "lmstudio" | "lm-studio" | "llamacpp" | "llama.cpp" | "vllm" | "local") {
         return true;
     }
     !ui::is_gateway(provider)
-        && dove_llm::catalog::spec::providers().get(provider).is_some_and(|spec| {
-            spec.allows_missing_api_key || spec.base_url.as_deref().is_some_and(|url| matches!(&*providers::host_of(url), "localhost" | "127.0.0.1"))
+        && dove_llm::catalog::spec::providers().get(provider).is_some_and(|spec| match spec.base_url.as_deref() {
+            Some(url) => matches!(&*providers::host_of(url), "localhost" | "127.0.0.1"),
+            None => spec.allows_missing_api_key,
         })
 }
 
@@ -401,5 +404,12 @@ mod tests {
             carry_old_ask(&mut config);
             assert_eq!(config, kept);
         }
+    }
+
+    /// A cloud API that needs no key of its own is billed, not local.
+    #[test]
+    fn a_keyless_cloud_api_is_not_local() {
+        assert!(!is_local_provider("bedrock-mantle"), "Bedrock Mantle runs on AWS");
+        assert!(is_local_provider("apple"), "Apple's on-device model");
     }
 }

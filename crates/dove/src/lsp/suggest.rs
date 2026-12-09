@@ -15,7 +15,8 @@ pub(super) fn debounce() -> Duration {
     Duration::from_millis(crate::settings::store::get::<u64>("editor.suggest_delay", None).min(5_000))
 }
 /// The model asked: the one Settings › AI and models gives suggestions, else
-/// the one the app's one-shot AI actions use.
+/// the one picked for the app's one-shot AI actions; never the lead's
+/// (`native::suggest`).
 const ROLE: &str = "suggestions,runner";
 /// Lines of code before and after the cursor the model sees.
 const LINES_BEFORE: usize = 60;
@@ -141,9 +142,10 @@ pub fn off_in(path: &std::path::Path, language: &str, entries: &[String]) -> boo
 }
 
 /// Whether a suggestion is wanted on 0-based `row` of `path`: suggestions
-/// on, not paused, not off in the file, and no agent changing the line.
+/// on, not paused, no limit reached that pauses agents, not off in the
+/// file, and no agent changing the line.
 fn wanted(path: &std::path::Path, row: usize, cx: &mut App) -> bool {
-    if !crate::settings::store::get::<bool>("editor.ai_suggestions", None) || paused(cx) {
+    if !crate::settings::store::get::<bool>("editor.ai_suggestions", None) || paused(cx) || crate::tasks::budget::pausing(cx) {
         return false;
     }
     let entries = crate::settings::store::get::<Vec<String>>(OFF_IN, None);
@@ -190,7 +192,7 @@ fn refresh_label(cx: &mut App) {
 
 /// The model [`suggest`] asks, by name. Blocking.
 fn model_label() -> Option<String> {
-    let model = dove_agents::native::model_for(ROLE).ok()?;
+    let model = dove_agents::native::assigned_model_for(ROLE).ok()?;
     let local = ["ollama", "lmstudio", "lm-studio", "llama"].iter().any(|local| model.provider.to_ascii_lowercase().contains(local));
     Some(if local { format!("{} on this computer", model.name) } else { model.name.to_string() })
 }
@@ -198,6 +200,8 @@ fn model_label() -> Option<String> {
 /// Ask the model for the suggestion at `offset` of `text` (`path`'s). An
 /// answer that fails (no model set up, offline) shows nothing; so does a
 /// file suggestions are off in, a pause, and lines an agent is changing.
+/// The editor drops the task on the next keystroke, which stops the
+/// request.
 pub(super) fn suggest(text: &Rope, offset: usize, language: &'static str, path: &std::path::Path, cx: &mut App) -> Task<anyhow::Result<lsp::InlineCompletionResponse>> {
     let none = || lsp::InlineCompletionResponse::Array(Vec::new());
     if !wanted(path, text.offset_to_point(offset.min(text.len())).row, cx) {
@@ -209,8 +213,13 @@ pub(super) fn suggest(text: &Rope, offset: usize, language: &'static str, path: 
     };
     let row = text.offset_to_point(offset.min(text.len())).row;
     let after = text.slice(offset.min(text.len())..text.line_end_offset(row)).to_string();
+    let abort = dove_llm::AbortSignal::default();
+    let asked = abort.clone();
+    let answer = cx.background_executor().spawn(async move { dove_agents::native::suggest(ROLE, SYSTEM, &question, asked) });
+    let stop = StopOnDrop(abort);
     cx.background_executor().spawn(async move {
-        let answer = match dove_agents::native::complete(ROLE, SYSTEM, &question) {
+        let _stop = stop;
+        let answer = match answer.await {
             Ok(answer) => answer,
             Err(err) => {
                 log::debug!("AI suggestion: {err:#}");
@@ -230,9 +239,19 @@ pub(super) fn suggest(text: &Rope, offset: usize, language: &'static str, path: 
     })
 }
 
+/// Stops a suggestion's request once the task waiting for it is dropped:
+/// the blocking request runs on, on a thread of its own, until told.
+struct StopOnDrop(dove_llm::AbortSignal);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{clean, off_in, prompt};
+    use super::{StopOnDrop, clean, off_in, prompt};
     use std::path::Path;
 
     #[test]
@@ -280,5 +299,16 @@ mod tests {
         let asked = prompt(&text, at, "rust").unwrap();
         assert!(asked.contains("l40\n") && !asked.contains("l39\n"), "{asked}");
         assert!(asked.contains("l120") && !asked.contains("l121"), "{asked}");
+    }
+
+    /// The editor drops a suggestion's task on the next keystroke: its
+    /// request is told to stop.
+    #[test]
+    fn a_dropped_suggestion_stops_its_request() {
+        let abort = dove_llm::AbortSignal::default();
+        let stop = StopOnDrop(abort.clone());
+        assert!(!abort.is_aborted());
+        drop(stop);
+        assert!(abort.is_aborted());
     }
 }
