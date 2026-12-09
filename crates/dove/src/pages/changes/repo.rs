@@ -56,12 +56,14 @@ pub fn read(root: &Path, partly: &[String], file: Option<(&str, Option<u32>)>) -
         _ => log.commits,
     };
     let ids: Vec<String> = commits.iter().map(|commit| commit.id.clone()).collect();
+    let remote = sync::remotes(root).is_ok_and(|remotes| !remotes.is_empty());
     Ok(Snapshot {
-        push: sync::push_count(root).unwrap_or(0),
+        // With no remote there is nowhere to push to.
+        push: if remote { sync::push_count(root).unwrap_or(0) } else { 0 },
         upstream: sync::upstream(root),
         merge: sync::merge_state(root)?,
         fetched: sync::last_fetch(root),
-        remote: sync::remotes(root).is_ok_and(|remotes| !remotes.is_empty()),
+        remote,
         lock: sync::index_lock(root).map(|(_, made)| made),
         assisted: sync::assisted(root, &ids).unwrap_or_default(),
         log: commits,
@@ -87,4 +89,30 @@ fn staged_blocks(root: &Path, path: &str) -> Option<(usize, usize)> {
     let disk = std::fs::read_to_string(root.join(path)).ok()?;
     let blocks = |old: &str, new: &str| Diff::new(old, new, &DiffOptions::default()).blocks().len();
     Some((blocks(&head, &index), blocks(&head, &disk)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    fn git(root: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git").current_dir(root).args(args).output().unwrap();
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    #[test]
+    fn nothing_to_push_without_a_remote() {
+        let root = std::env::temp_dir().join(format!("dove-changes-no-remote-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        git(&root, &["add", "a.txt"]);
+        git(&root, &["-c", "user.name=Dove Test", "-c", "user.email=dove@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "one"]);
+        let snapshot = read(&root, &[], None).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!snapshot.remote);
+        assert_eq!(snapshot.push, 0);
+    }
 }
