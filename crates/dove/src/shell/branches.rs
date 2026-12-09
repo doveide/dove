@@ -251,16 +251,20 @@ pub struct TaskBranch {
     pub base: String,
     /// Its commits not on `base` yet.
     pub commits: usize,
-    /// What those changed since it started.
+    /// Files changed in its worktree and not committed (untracked ones
+    /// too).
+    pub uncommitted: usize,
+    /// What its commits and its worktree changed since it started.
     pub files: usize,
     pub added: usize,
     pub removed: usize,
 }
 
 impl TaskBranch {
-    /// Work on it that `base` doesn't have.
+    /// Work on it or in its worktree that `base` doesn't have: committed
+    /// or not, it is in no project folder until merged.
     pub fn unmerged(&self) -> bool {
-        self.commits > 0 && self.files > 0
+        (self.commits > 0 || self.uncommitted > 0) && self.files > 0
     }
 }
 
@@ -269,15 +273,49 @@ impl TaskBranch {
 /// project's own checkout). None when the folder isn't on a branch, or on
 /// the branch it would merge into.
 pub fn task_branch(tree: &Path) -> Result<Option<TaskBranch>> {
+    let Some((branch, base, comparison)) = task_comparison(tree)? else { return Ok(None) };
+    let uncommitted = git(tree, &["status", "--porcelain"])?.lines().filter(|line| !line.is_empty()).count();
+    let (added, removed) = (comparison.added(), comparison.removed());
+    Ok(Some(TaskBranch { branch, base, commits: comparison.ahead, uncommitted, files: comparison.files.len(), added, removed }))
+}
+
+/// What the task worktree at `tree` changed since it started: its
+/// commits and its files as they are now, committed or not, untracked ones
+/// too (what Merge brings in), against the branch it started from.
+pub fn task_changes(tree: &Path) -> Result<dove_git::branchwork::Comparison> {
+    task_comparison(tree)?.map(|(_, _, comparison)| comparison).ok_or_else(|| anyhow!("The task isn't on a branch of its own"))
+}
+
+/// The task worktree's branch, the branch it started from, and
+/// [`task_changes`].
+fn task_comparison(tree: &Path) -> Result<Option<(String, String, dove_git::branchwork::Comparison)>> {
+    use dove_git::branchwork::{Comparison, FileDiff};
     let Some(branch) = current_branch(tree) else { return Ok(None) };
     let base = match git(tree, &["config", "--get", &base_key(&branch)]).ok().map(|base| base.trim().to_owned()).filter(|base| !base.is_empty()) {
         Some(base) => Some(base),
         None => worktrees(tree)?.into_iter().next().and_then(|(_, branch)| branch),
     };
     let Some(base) = base.filter(|base| *base != branch && dove_git::branchwork::exists(tree, base)) else { return Ok(None) };
-    let comparison = dove_git::branchwork::compare(tree, &base, &branch)?;
-    let (added, removed) = (comparison.added(), comparison.removed());
-    Ok(Some(TaskBranch { branch, base, commits: comparison.ahead, files: comparison.files.len(), added, removed }))
+    let counts = git(tree, &["rev-list", "--left-right", "--count", &format!("{base}...{branch}")])?;
+    let mut counts = counts.split_whitespace().map(|count| count.parse::<usize>().unwrap_or(0));
+    let (behind, ahead) = (counts.next().unwrap_or(0), counts.next().unwrap_or(0));
+    let start = git(tree, &["merge-base", &base, &branch])?.trim().to_owned();
+    let top = top(tree)?;
+    // The worktree's tracked files, committed or not, against the start.
+    let mut files: Vec<FileDiff> = git(&top, &["diff", "--numstat", "--no-renames", &start])?
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, '\t');
+            let (added, removed, path) = (fields.next()?, fields.next()?, fields.next()?);
+            Some(FileDiff { path: path.to_owned(), added: added.parse().unwrap_or(0), removed: removed.parse().unwrap_or(0) })
+        })
+        .collect();
+    // Untracked files are all new lines (none for a binary one).
+    for path in git(&top, &["ls-files", "--others", "--exclude-standard", "-z"])?.split('\0').filter(|path| !path.is_empty()) {
+        let added = std::fs::read(top.join(path)).ok().filter(|bytes| !bytes.contains(&0)).map_or(0, |bytes| String::from_utf8_lossy(&bytes).lines().count());
+        files.push(FileDiff { path: path.to_owned(), added, removed: 0 });
+    }
+    Ok(Some((branch, base, Comparison { ahead, behind, files })))
 }
 
 /// Every worktree of the repository `dir` is in, the main one first.
@@ -659,7 +697,7 @@ mod tests {
         commit(&tree, "lib.rs", "fn tiny() {}\n");
         commit(&tree, "main.rs", "fn main() {}\n");
         let read = task_branch(&tree).unwrap().unwrap();
-        assert_eq!(read, TaskBranch { branch: "task/tiny".into(), base: "main".into(), commits: 2, files: 2, added: 2, removed: 0 });
+        assert_eq!(read, TaskBranch { branch: "task/tiny".into(), base: "main".into(), commits: 2, uncommitted: 0, files: 2, added: 2, removed: 0 });
         assert!(read.unmerged());
         assert!(!repo.join("lib.rs").exists(), "the project folder doesn't have it yet");
         std::fs::write(tree.join("notes.txt"), "left uncommitted\n").unwrap();
@@ -673,6 +711,32 @@ mod tests {
         assert!(!branch_exists(&repo, "task/tiny"), "its branch is deleted");
         assert_eq!(git(&repo, &["worktree", "list", "--porcelain"]).map(|out| parse_worktrees(&out).len()).unwrap(), 1);
         assert!(git(&repo, &["config", "--get", &base_key("task/tiny")]).is_err(), "its start went with it");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A task that left its work uncommitted (no commit on its branch) has
+    /// work to merge all the same: its changed and untracked files, which
+    /// its changes list and Merge brings in.
+    #[test]
+    fn a_task_worktree_with_only_uncommitted_work_is_unmerged_and_merges() {
+        let (base, repo, trees) = task_repo("task-uncommitted");
+        let tree = create_worktree(&repo, "task/bf", &trees).unwrap();
+        std::fs::write(tree.join("a.txt"), "a\nmore\n").unwrap();
+        std::fs::create_dir_all(tree.join("testdata")).unwrap();
+        std::fs::write(tree.join("testdata/hello.bf"), "+++.\n").unwrap();
+        std::fs::write(tree.join("main.go"), "package main\n\nfunc main() {}\n").unwrap();
+        let read = task_branch(&tree).unwrap().unwrap();
+        assert_eq!((read.commits, read.uncommitted, read.files, read.added, read.removed), (0, 3, 3, 5, 0));
+        assert!(read.unmerged(), "uncommitted work is not in main either");
+        let mut changed: Vec<(String, usize)> = task_changes(&tree).unwrap().files.into_iter().map(|file| (file.path, file.added)).collect();
+        changed.sort();
+        assert_eq!(changed, [("a.txt".to_owned(), 1), ("main.go".to_owned(), 3), ("testdata/hello.bf".to_owned(), 1)]);
+
+        assert_eq!(merge_task_branch(&tree, "Build bf").unwrap(), "main");
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "a\nmore\n");
+        assert!(repo.join("main.go").exists() && repo.join("testdata/hello.bf").exists());
+        assert!(git(&repo, &["status", "--porcelain"]).unwrap().trim().is_empty(), "committed on main");
+        assert!(!tree.exists() && !branch_exists(&repo, "task/bf"));
         let _ = std::fs::remove_dir_all(&base);
     }
 
