@@ -764,15 +764,21 @@ pub fn entry(id: u64, cx: &App) -> Option<Entry> {
 }
 
 /// Run `run` in a dove window, brought to the front (a Windows
-/// notification's click, the tray's Open Dove).
+/// notification's click, the tray's Open Dove). With none open (Dove in the
+/// tray) one opens, and `run` runs there once it is built.
 pub fn in_window(run: impl FnOnce(&mut Window, &mut App) + 'static, cx: &mut App) {
-    let Some(handle) = crate::projects::project_windows(cx).into_iter().next() else {
+    let reopened = crate::projects::project_windows(cx).is_empty();
+    if reopened {
         tray::reopen(cx);
-        return;
-    };
+    }
+    let Some(handle) = crate::projects::project_windows(cx).into_iter().next() else { return };
     let _ = handle.update(cx, |_, window, cx| {
         window.activate_window();
-        run(window, cx);
+        if reopened {
+            window.defer(cx, run);
+        } else {
+            run(window, cx);
+        }
     });
 }
 

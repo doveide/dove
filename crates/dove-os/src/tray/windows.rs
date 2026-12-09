@@ -1,6 +1,8 @@
 //! A notification-area icon talking to a hidden `DoveTray` window on the UI
 //! thread. Automation can open the menu the way the shell does: post
-//! `WM_APP + 0x646f` with `lParam` `WM_RBUTTONUP` to that window.
+//! `WM_APP + 0x646f` with `lParam` `WM_RBUTTONUP` to that window. When
+//! Explorer starts again (after a crash), it says so with `TaskbarCreated`
+//! and the icon is put back.
 
 use std::{
     cell::{Cell, RefCell},
@@ -15,8 +17,9 @@ use windows::{
             HiDpi::GetDpiForWindow,
             Shell::{ExtractIconExW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW},
             WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, DestroyIcon, GetCursorPos, HICON, RegisterClassW, SetForegroundWindow, WINDOW_EX_STYLE, WM_APP,
-                WM_CONTEXTMENU, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+                ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyIcon, GetCursorPos, HICON, MSGFLT_ALLOW, RegisterClassW,
+                RegisterWindowMessageW, SetForegroundWindow, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+                WS_OVERLAPPED,
             },
         },
     },
@@ -33,6 +36,10 @@ thread_local! {
     static WINDOW: Cell<Option<HWND>> = const { Cell::new(None) };
     static ADDED: Cell<bool> = const { Cell::new(false) };
     static EVENTS: RefCell<Option<Arc<dyn Fn(Event) + Send + Sync>>> = const { RefCell::new(None) };
+    /// The tooltip shown, for putting the icon back.
+    static TIP: RefCell<String> = const { RefCell::new(String::new()) };
+    /// The message Explorer broadcasts when it starts (0 until registered).
+    static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
 }
 
 pub fn supported() -> bool {
@@ -55,36 +62,42 @@ impl Tray {
     /// Windows' menu is the app's own ([`Event::Menu`]): only the tooltip.
     pub fn update(&mut self, tooltip: &str, _: &Menu) -> Result<()> {
         let hwnd = window().ok_or_else(|| Error::Os(format!("the tray's window: {}", std::io::Error::last_os_error())))?;
-        let mut icon = HICON::default();
-        if let Ok(exe) = std::env::current_exe() {
-            // SAFETY: reads the exe's first icon into `icon`.
-            unsafe {
-                ExtractIconExW(&HSTRING::from(exe.as_os_str()), 0, None, Some(&mut icon), 1);
-            }
-        }
-        let mut data = NOTIFYICONDATAW {
-            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
-            uID: ICON_ID,
-            uFlags: NIF_ICON | NIF_TIP | NIF_MESSAGE,
-            uCallbackMessage: CALLBACK,
-            hIcon: icon,
-            ..Default::default()
-        };
-        copy_wide(&mut data.szTip, tooltip);
-        let message = if ADDED.get() { NIM_MODIFY } else { NIM_ADD };
-        // SAFETY: `data` names this thread's hidden window.
-        let added = unsafe { Shell_NotifyIconW(message, &data) }.as_bool();
-        if !icon.is_invalid() {
-            // SAFETY: the shell copied the icon.
-            let _ = unsafe { DestroyIcon(icon) };
-        }
-        if !added {
-            return Err(Error::Os("adding the icon to the tray failed".into()));
-        }
-        ADDED.set(true);
-        Ok(())
+        TIP.with(|tip| tooltip.clone_into(&mut tip.borrow_mut()));
+        add(hwnd, tooltip)
     }
+}
+
+/// Put the icon in the tray with `tooltip`, or give the one there `tooltip`.
+fn add(hwnd: HWND, tooltip: &str) -> Result<()> {
+    let mut icon = HICON::default();
+    if let Ok(exe) = std::env::current_exe() {
+        // SAFETY: reads the exe's first icon into `icon`.
+        unsafe {
+            ExtractIconExW(&HSTRING::from(exe.as_os_str()), 0, None, Some(&mut icon), 1);
+        }
+    }
+    let mut data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: ICON_ID,
+        uFlags: NIF_ICON | NIF_TIP | NIF_MESSAGE,
+        uCallbackMessage: CALLBACK,
+        hIcon: icon,
+        ..Default::default()
+    };
+    copy_wide(&mut data.szTip, tooltip);
+    let message = if ADDED.get() { NIM_MODIFY } else { NIM_ADD };
+    // SAFETY: `data` names this thread's hidden window.
+    let added = unsafe { Shell_NotifyIconW(message, &data) }.as_bool();
+    if !icon.is_invalid() {
+        // SAFETY: the shell copied the icon.
+        let _ = unsafe { DestroyIcon(icon) };
+    }
+    if !added {
+        return Err(Error::Os("adding the icon to the tray failed".into()));
+    }
+    ADDED.set(true);
+    Ok(())
 }
 
 impl Drop for Tray {
@@ -119,11 +132,32 @@ fn window() -> Option<HWND> {
         RegisterClassW(&class);
         CreateWindowExW(WINDOW_EX_STYLE(0), w!("DoveTray"), w!("Dove"), WS_OVERLAPPED, 0, 0, 0, 0, None, None, None, None).ok()?
     };
+    // SAFETY: plain calls about the window just made. A dove run as
+    // administrator hears Explorer's start only when it lets the message in.
+    unsafe {
+        let created = RegisterWindowMessageW(w!("TaskbarCreated"));
+        if created != 0 {
+            let _ = ChangeWindowMessageFilterEx(hwnd, created, MSGFLT_ALLOW, None);
+            TASKBAR_CREATED.set(created);
+        }
+    }
     WINDOW.set(Some(hwnd));
     Some(hwnd)
 }
 
 unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // Explorer started again with an empty tray: put the icon back while
+    // there is one.
+    if message != 0 && message == TASKBAR_CREATED.get() {
+        if ADDED.get() {
+            ADDED.set(false);
+            let tooltip = TIP.with(|tip| tip.borrow().clone());
+            if let Err(error) = add(hwnd, &tooltip) {
+                log::warn!("putting the tray icon back: {error}");
+            }
+        }
+        return LRESULT(0);
+    }
     if message == CALLBACK {
         match (lparam.0 & 0xffff) as u32 {
             WM_LBUTTONUP => send(Event::Open),

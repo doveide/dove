@@ -461,6 +461,9 @@ pub fn open_window(
         window.defer(cx, move |window, cx| focus.focus(window, cx));
         shell
     })?;
+    // Whatever opened it (a later launch, the Dock, the tray), Dove is out
+    // of the tray: the next last-window close decides afresh.
+    crate::notify::tray::hide(cx);
     Ok(handle)
 }
 
