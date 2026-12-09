@@ -414,8 +414,8 @@ fn agents_section(s: &mut String, p: &PromptInputs) {
             "Pick the agent for the job: `runner` reads the code and answers questions about it (read-only, quick); \
              `worker` makes changes; `reviewer` reads a change and returns a verdict with concrete issues.\n\
              Start a review agent (a `reviewer`, or any agent sent to review, probe or audit the work) only when the \
-             user asked for a review, or when the change is large and risky: it changes existing code in \
-             {REVIEW_MIN_FILES} or more files across modules, or security-sensitive code (authentication, \
+             user asked for a review, or when the change is large and risky: it changes or adds \
+             {REVIEW_MIN_FILES} or more files, or security-sensitive code (authentication, \
              permissions, cryptography, secrets, payments). Below that bar your own check is the review: run the \
              tests once; the edit results already showed you the diff. dove declines a review agent there.\n"
         );
