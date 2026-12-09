@@ -364,6 +364,9 @@ impl ChangesPage {
         }
         open.writing = true;
         let (base, head) = (open.base.clone(), open.head.clone());
+        // What the boxes held: text typed while AI writes stays.
+        let (title_was, body_was) = (open.title.read(cx).value().to_string(), open.body.read(cx).value().to_string());
+        let asked = (base.clone(), head.clone());
         let job = cx.background_executor().spawn(async move {
             // Against the base as GitHub has it, when it is known here.
             let remote_base = format!("origin/{base}");
@@ -381,11 +384,19 @@ impl ChangesPage {
             let written = job.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let Some(Ask::Open(open)) = &mut this.side.work.ask else { return };
+                // The dialog was closed and opened for other branches since.
+                if (&open.base, &open.head) != (&asked.0, &asked.1) {
+                    return;
+                }
                 open.writing = false;
                 match written {
                     Ok(((title, body), commits)) => {
-                        open.title.update(cx, |input, cx| input.set_value(title, window, cx));
-                        open.body.update(cx, |input, cx| input.set_value(body, window, cx));
+                        if open.title.read(cx).value() == title_was.as_str() {
+                            open.title.update(cx, |input, cx| input.set_value(title, window, cx));
+                        }
+                        if open.body.read(cx).value() == body_was.as_str() {
+                            open.body.update(cx, |input, cx| input.set_value(body, window, cx));
+                        }
                         open.written_from = Some(commits);
                     }
                     Err(error) => Self::fail(window, cx, error),
