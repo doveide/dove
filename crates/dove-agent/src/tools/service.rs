@@ -167,6 +167,12 @@ impl ServiceFeed {
         self.0.spec.port
     }
 
+    /// The agent that started it: a Flock worker's name, `None` for the
+    /// session's own agent (its lead).
+    pub fn agent(&self) -> Option<&str> {
+        self.0.spec.agent.as_deref()
+    }
+
     pub fn status(&self) -> FeedStatus {
         let state = self.0.lock();
         let after = state.ended_after.unwrap_or_default();
@@ -239,6 +245,9 @@ struct Spec {
     env: Vec<(String, String)>,
     /// The session's scratch folder, its temp folder.
     scratch: Option<Arc<Scratch>>,
+    /// The agent that started it: a Flock worker's name, `None` for the
+    /// session's own agent.
+    agent: Option<String>,
 }
 
 /// A started service (running or ended).
@@ -928,6 +937,7 @@ impl Services {
             ready_log: None,
             env: cx.env.to_vec(),
             scratch: cx.scratch.cloned(),
+            agent: cx.agent.map(str::to_owned),
         };
         let mut map = self.map();
         // Its program is the first word that sets no variable (`CI=1 npm test`).
@@ -1321,6 +1331,7 @@ impl ServiceTool {
             ready_log: ready_log.map(str::to_owned),
             env: cx.env.to_vec(),
             scratch: cx.scratch.cloned(),
+            agent: cx.agent.map(str::to_owned),
         };
         self.launch(name, spec, "Started", args, cx)
     }
@@ -2180,6 +2191,13 @@ mod tests {
         assert!(!out.is_error, "{}", h.text(&out));
         let feed = watched.lock().unwrap()[0].clone();
         assert_eq!(feed.name(), "w");
+        assert_eq!(feed.agent(), None, "the session's own agent (its lead) started it");
+        // A worker's service says whose it is: its terminal is named so.
+        let mut cx = h.cx();
+        cx.agent = Some("worker-2");
+        let by_worker = tool.run(json!({"op": "start", "name": "x", "command": "echo up; sleep 30", "ready_log": "up"}), &cx);
+        assert!(!by_worker.is_error, "{}", h.text(&by_worker));
+        assert_eq!(watched.lock().unwrap()[1].agent(), Some("worker-2"));
         let (replay, events) = feed.subscribe();
         assert!(String::from_utf8_lossy(&replay).contains("one"));
         feed.write(b"go\n").unwrap();

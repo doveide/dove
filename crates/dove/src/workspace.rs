@@ -613,10 +613,12 @@ impl Workspace {
         // Run › Background lists agents' services from the start, also those
         // started before Run first shows (Settings › Terminal › Show agents'
         // terminals: Only under Run).
-        crate::pages::run::background::background(cx);
+        let background = crate::pages::run::background::background(cx);
 
         let subscriptions = vec![
             cx.observe(&project, |_, _, cx| cx.notify()),
+            // The status bar's "2 servers running" follows them.
+            cx.subscribe(&background, |_, _, _: &crate::pages::run::background::ServersChanged, cx| cx.notify()),
             cx.subscribe(&project, |this, _, event: &ProjectEvent, cx| match event {
                 ProjectEvent::GitChanged => this.git_changed(cx),
                 ProjectEvent::RootChanged => {

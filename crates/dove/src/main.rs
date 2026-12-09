@@ -52,6 +52,7 @@ mod pr_flock;
 mod project;
 mod projects;
 mod remote;
+mod servers;
 mod settings;
 mod shell;
 mod spending;

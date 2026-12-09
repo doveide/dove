@@ -96,6 +96,7 @@ fn popup_name(popup: Popup) -> &'static str {
         Popup::Language => "Language",
         Popup::Suggestions => "Suggestions as you type",
         Popup::Spend => "Spent today",
+        Popup::Servers => "Servers running",
         _ => "Status",
     }
 }
@@ -314,6 +315,15 @@ impl RenderOnce for StatusBar {
             .when(!fit.compact_bar, |this| this.children(problems))
             .children(agents)
             .children(elsewhere)
+            // Servers agents left running, in any project: each with Stop.
+            .when_some(crate::servers::status_text(cx).filter(|_| !fit.icon_tabs), |this, text| {
+                this.child(
+                    item("status-servers", Popup::Servers, info, &anchors.servers, &t)
+                        .aria_label(text.clone())
+                        .child(Icon::new(IconName::Server).size(px(13.)).text_color(t.text_secondary))
+                        .child(div().text_color(t.text_secondary).child(text)),
+                )
+            })
             .children(extras)
             .child(div().flex_1())
             .when_some(cursor, |this, cursor| {

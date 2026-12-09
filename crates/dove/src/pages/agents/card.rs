@@ -240,6 +240,11 @@ impl AgentsPage {
                 body = body.children(card.agents.iter().enumerate().map(|(row, (agent, lit))| self.render_agent(card, row, agent, *lit, &t, cx)));
             }
         }
+        // Servers its agents left running, for the user to open: they run
+        // on until its chat closes, so a finished task says so, with Stop.
+        if !working {
+            body = body.children(crate::servers::card_line(session.entity_id(), cx));
+        }
         if ready {
             body = body.child(self.render_ready(card, &t, cx));
         } else {
