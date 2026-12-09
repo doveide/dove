@@ -156,12 +156,22 @@ impl AgentStore {
         });
         // The workspace installs `PaneDeps` (and replaces it per window), so
         // follow it to know which project's MCP servers to read.
-        let subscriptions = vec![cx.observe_global::<PaneDeps>(|this, cx| {
-            if !this.loading {
-                this.watch_project(cx);
-                this.rescan_mcp(cx);
-            }
-        })];
+        let subscriptions = vec![
+            cx.observe_global::<PaneDeps>(|this, cx| {
+                if !this.loading {
+                    this.watch_project(cx);
+                    this.rescan_mcp(cx);
+                }
+            }),
+            // A rewind not made final goes with dove: the files it put back
+            // hold what the agents left in them again, as their context says.
+            cx.on_app_quit(|this, cx| {
+                for session in &this.sessions {
+                    session.update(cx, |session, _| session.undo_pending_rewind());
+                }
+                async {}
+            }),
+        ];
         Self {
             flock: None,
             loading: true,
@@ -637,6 +647,36 @@ struct Worker {
     _load: Option<Task<()>>,
 }
 
+/// A rewind done in the chat and not yet made final: the items from `item`
+/// on hide and the files it put back wait for Undo, until the next message
+/// makes it final. Kept on the session, so leaving the task doesn't lose it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingRewind {
+    /// The message rewound to, by item.
+    pub item: usize,
+    /// Its place among the transcript's user items ([`AgentSession::rewind`]).
+    pub user: usize,
+    /// Files put back, with what they held before (for Undo).
+    pub restored: Vec<(PathBuf, Option<String>)>,
+    /// Every file the dropped work changed is as it was before it.
+    pub files_undone: bool,
+}
+
+/// Put the files a rewind restored back as the agents left them (`None`:
+/// there was no file). What couldn't be, with why.
+pub fn put_back(restored: &[(PathBuf, Option<String>)]) -> Vec<String> {
+    restored
+        .iter()
+        .filter_map(|(path, text)| {
+            let result = match text {
+                Some(text) => std::fs::write(path, text),
+                None => std::fs::remove_file(path),
+            };
+            result.err().map(|err| format!("Couldn't put back {}: {err}", path.display()))
+        })
+        .collect()
+}
+
 pub struct AgentSession {
     info: AgentInfo,
     cwd: PathBuf,
@@ -709,6 +749,8 @@ pub struct AgentSession {
     ran_from: HashMap<ItemId, SystemTime>,
     /// A rewound message's text, for the composer to take.
     pending_composer_text: Option<String>,
+    /// A rewind done in the chat and not yet made final.
+    pending_rewind: Option<PendingRewind>,
     /// What the tool calls did to files, and the activity feed, kept in
     /// step with [`Self::items`].
     work: SessionWork,
@@ -860,6 +902,7 @@ impl AgentSession {
             thought_ends: HashMap::new(),
             ran_from: HashMap::new(),
             pending_composer_text: None,
+            pending_rewind: None,
             work: SessionWork::default(),
             flow: None,
             guards: Vec::new(),
@@ -1414,6 +1457,29 @@ impl AgentSession {
         self.pending_composer_text.take()
     }
 
+    /// The rewind done in the chat and not yet made final.
+    pub fn pending_rewind(&self) -> Option<&PendingRewind> {
+        self.pending_rewind.as_ref()
+    }
+
+    /// Hold `rewind` until the next message makes it final or it is undone;
+    /// returns the one it replaces.
+    pub fn set_pending_rewind(&mut self, rewind: Option<PendingRewind>, cx: &mut Context<Self>) -> Option<PendingRewind> {
+        let before = std::mem::replace(&mut self.pending_rewind, rewind);
+        cx.notify();
+        before
+    }
+
+    /// The session goes away with a rewind not made final (closed, or dove
+    /// quitting): undo it, so the files are as the agent's context says.
+    fn undo_pending_rewind(&mut self) {
+        if let Some(rewind) = self.pending_rewind.take() {
+            for error in put_back(&rewind.restored) {
+                log::error!("undoing a rewind not made final: {error}");
+            }
+        }
+    }
+
     /// What dove's closing cut off, while the session waits to be resumed;
     /// `None` once it goes on.
     pub fn interruption(&self) -> Option<Interruption> {
@@ -1493,8 +1559,10 @@ impl AgentSession {
         }
     }
 
-    /// Close the backend and stop listening to it.
+    /// Close the backend and stop listening to it; a rewind not made final
+    /// is undone.
     fn shut_down(&mut self, cx: &mut Context<Self>) {
+        self.undo_pending_rewind();
         self.events_task = None;
         self.close_core();
         self.flush(cx);
@@ -2644,6 +2712,25 @@ pub(crate) mod tests {
             },
             PathBuf::from("."),
         )
+    }
+
+    /// Install a store that knows no agent and reads nothing from disk,
+    /// for what looks the global one up.
+    pub(crate) fn install_store(cx: &mut App) {
+        let store = cx.new(|_| AgentStore {
+            flock: None,
+            loading: false,
+            sessions: Vec::new(),
+            session_subscriptions: HashMap::new(),
+            mcp_servers: Vec::new(),
+            project: None,
+            mcp_task: None,
+            capture: CaptureTarget::new(),
+            panes: RefCell::new(Vec::new()),
+            _load: Task::ready(()),
+            _subscriptions: Vec::new(),
+        });
+        cx.set_global(GlobalAgentStore(store));
     }
 
     /// Apply `events` to the entity as the backend's batch: what it emits
@@ -3982,5 +4069,37 @@ pub(crate) mod tests {
             feed(&session, vec![Event::Title("Fix the flaky watcher".into())], cx);
             assert_eq!(session.read(cx).title().as_ref(), "gutter debounce", "the agent's title doesn't replace yours");
         });
+    }
+
+    #[test]
+    fn a_rewind_not_made_final_stays_with_the_task_and_is_undone_when_it_closes() {
+        let dir = std::env::temp_dir().join(format!("dove-pending-rewind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Rewound with "Undo them too": the agent's edit was taken back, and
+        // the file it deleted was written again.
+        let (edited, deleted) = (dir.join("gutter.rs"), dir.join("old.rs"));
+        std::fs::write(&edited, "fn before() {}").unwrap();
+        std::fs::write(&deleted, "fn old() {}").unwrap();
+        let rewind = PendingRewind {
+            item: 2,
+            user: 1,
+            restored: vec![(edited.clone(), Some("fn after() {}".into())), (deleted.clone(), None)],
+            files_undone: true,
+        };
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            install_store(cx);
+            let task = cx.new(|_| session());
+            task.update(cx, |task, cx| task.set_pending_rewind(Some(rewind.clone()), cx));
+            // The session holds it, whatever view shows the task (or none).
+            assert_eq!(task.read(cx).pending_rewind(), Some(&rewind));
+            AgentStore::global(cx).update(cx, |store, cx| store.close(&task, cx));
+            assert_eq!(task.read(cx).pending_rewind(), None);
+        });
+        // The files are as the agent's context says again.
+        assert_eq!(std::fs::read_to_string(&edited).unwrap(), "fn after() {}");
+        assert!(!deleted.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

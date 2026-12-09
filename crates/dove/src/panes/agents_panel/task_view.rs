@@ -12,7 +12,9 @@
 //! the box. The files the dropped work changed go back too unless you keep
 //! them. Until you send again the rewind can be undone; your next message
 //! makes it final (the agent's context is cut there, then it gets the
-//! message).
+//! message). The session holds it, so leaving the task keeps it; closing
+//! the task or quitting dove undoes it. What the box holds unsent stays
+//! with its task while another shows.
 
 use std::{
     cell::Cell,
@@ -42,7 +44,7 @@ use super::{
     symbol_picker::{SymbolPicker, SymbolPickerEvent},
 };
 use crate::{
-    agents::{AgentSession, AgentSessionEvent},
+    agents::{AgentSession, AgentSessionEvent, PendingRewind, put_back},
     changes::edits::{FileChanges, UndoPlan, apply_undo, turn_changes, undo_plan},
     chrome::confirm::Confirm,
     kit::{Btn, Control as _, Menu, MenuEvent, MenuItem, menu_overlay, ring},
@@ -50,7 +52,7 @@ use crate::{
         PaneDeps,
         agent::{
             code_context::{Excerpt, Quote, Source},
-            composer::{Composer, ComposerDeps, ComposerEvent, ContextView, TaskLook},
+            composer::{Composer, ComposerDeps, ComposerEvent, ContextView, Draft, TaskLook, quote_block},
         },
     },
     project::NoticeLevel as Level,
@@ -99,16 +101,6 @@ pub(super) struct RewindDraft {
     pub files: Vec<FileChanges>,
 }
 
-/// A rewind done here and not yet made final.
-pub(super) struct PendingRewind {
-    pub item: usize,
-    pub user: usize,
-    /// Files put back, with what they held before (for Undo).
-    pub restored: Vec<(PathBuf, Option<String>)>,
-    /// Every file the dropped work changed is as it was before it.
-    pub files_undone: bool,
-}
-
 pub struct TaskView {
     pub(super) host: Host,
     pub(super) session: Entity<AgentSession>,
@@ -138,7 +130,6 @@ pub struct TaskView {
     pub(super) hovered: Option<usize>,
     pub(super) editing: Option<Editing>,
     pub(super) rewind: Option<RewindDraft>,
-    pub(super) pending_rewind: Option<PendingRewind>,
     /// A message that never left (its item).
     pub(super) unsent: Option<usize>,
     pub(super) feedback: HashMap<usize, bool>,
@@ -225,7 +216,6 @@ impl TaskView {
             hovered: None,
             editing: None,
             rewind: None,
-            pending_rewind: None,
             unsent: None,
             feedback: HashMap::new(),
             more_bounds: Rc::default(),
@@ -249,6 +239,8 @@ impl TaskView {
             observed_file: None,
             _subscriptions: subscriptions,
         };
+        // What is typed and not sent stays with the task when the view goes.
+        this._subscriptions.push(cx.on_release(|this, cx| this.keep_draft(cx)));
         this.attach(session, window, cx);
         this
     }
@@ -261,12 +253,24 @@ impl TaskView {
     /// Show another task.
     pub fn set_session(&mut self, session: Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) {
         if self.session != session {
+            self.keep_draft(cx);
             self.agent = None;
             self.agent_session = None;
-            self.pending_rewind = None;
             self.rewind = None;
             self.editing = None;
             self.attach(session, window, cx);
+        }
+    }
+
+    /// Keep what the box holds unsent with the task shown, for when it
+    /// shows again.
+    fn keep_draft(&self, cx: &mut App) {
+        let draft = self.composer.read(cx).draft(cx);
+        let drafts = &mut cx.default_global::<Drafts>().0;
+        if draft.is_empty() {
+            drafts.remove(&self.session.entity_id());
+        } else {
+            drafts.insert(self.session.entity_id(), draft);
         }
     }
 
@@ -288,7 +292,11 @@ impl TaskView {
         self.session = session.clone();
         self.session_subscriptions = vec![
             cx.subscribe_in(&session, window, Self::on_session_event),
-            cx.observe(&session, |this, _, cx| {
+            cx.observe(&session, |this, session, cx| {
+                // A rewind done or undone in another view of the task.
+                if this.agent.is_none() && session.read(cx).pending_rewind().is_some() != this.rows.contains(&Row::Rewound) {
+                    this.rebuild(cx);
+                }
                 this.sync_composer(cx);
                 cx.notify();
             }),
@@ -305,8 +313,12 @@ impl TaskView {
         self.replies.clear();
         self.forget_logs();
         self.diagram_source.clear();
+        self.feedback.clear();
         self.rebuild(cx);
         self.list.scroll_to(ListOffset { item_ix: self.rows.len(), offset_in_item: px(0.) });
+        // The box holds what this task's held when it last showed.
+        let draft = cx.default_global::<Drafts>().0.remove(&session.entity_id()).unwrap_or_default();
+        self.composer.update(cx, |composer, cx| composer.set_draft(draft, window, cx));
         self.sync_composer(cx);
         // The workspace may be opening this chat right now (New agent) and
         // can't be read until it is done: look at its editor after that.
@@ -336,6 +348,7 @@ impl TaskView {
         self.replies.clear();
         self.forget_logs();
         self.diagram_source.clear();
+        self.feedback.clear();
         self.hovered = None;
         self.rebuild(cx);
         self.sync_composer(cx);
@@ -380,7 +393,7 @@ impl TaskView {
                 self.rebuild(cx);
             }
             AgentSessionEvent::ItemsRemoved(range) => {
-                self.replies.retain(|item, _| *item < range.start);
+                self.forget_from(range.start);
                 self.rebuild(cx);
                 // A rewind landed: what waited for it goes.
                 if let Some((text, attachments)) = self.queued.take() {
@@ -468,7 +481,7 @@ impl TaskView {
                 task,
                 agents,
                 context: session.usage().context_used.unwrap_or(0.),
-                rewound_from: self.pending_rewind.as_ref().filter(|_| task).map(|rewind| rewind.item),
+                rewound_from: session.pending_rewind().filter(|_| task).map(|rewind| rewind.item),
                 brief,
                 said,
                 now: SystemTime::now(),
@@ -532,7 +545,7 @@ impl TaskView {
         };
         let usage = session.usage();
         // Rewound, not yet final: the share the rewind keeps (15832 state 5).
-        let rewound = self.pending_rewind.as_ref().filter(|_| self.agent.is_none()).map(|rewind| rewind.item);
+        let rewound = session.pending_rewind().filter(|_| self.agent.is_none()).map(|rewind| rewind.item);
         let context = usage.context_used.or_else(|| Some(usage.context_tokens? as f32 / usage.context_window?.max(1) as f32)).map(|used| {
             let shown = rewound.map_or(used, |from| context_after(session.items(), from, used));
             ContextView {
@@ -543,7 +556,9 @@ impl TaskView {
                 compact_at: usage.compact_at,
             }
         });
-        // An agent's own chat shows the model it runs on, not the lead's.
+        // An agent's own chat shows the model it runs on, not the lead's;
+        // nothing picks an agent's model, so there the pill only says it.
+        let model_fixed = self.agent.is_some();
         let agent = self.agent.as_deref().and_then(|agent| tasks::find_agent(session.subagents(), agent));
         let agent_model = agent.and_then(|agent| {
             agent.model.clone().or_else(|| session.worker_session(&agent.name).and_then(|worker| worker.read(cx).models().0.clone()))
@@ -553,7 +568,7 @@ impl TaskView {
         let compacting = session.compacting().is_some();
         self.composer.update(cx, |composer, cx| {
             let reply = composer.task_look().and_then(|look| look.reply.clone());
-            composer.set_task_look(TaskLook { permission, model, reply, flow: None }, cx);
+            composer.set_task_look(TaskLook { permission, model, model_fixed, reply, flow: None }, cx);
             composer.set_busy(busy, cx);
             composer.set_compacting(compacting, cx);
             composer.set_context(context, cx);
@@ -616,7 +631,7 @@ impl TaskView {
 
     /// Send `text` to the task, making a pending rewind final first.
     pub fn send(&mut self, text: String, attachments: Vec<Attachment>, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(rewind) = self.pending_rewind.take() {
+        if let Some(rewind) = self.session.update(cx, |session, cx| session.set_pending_rewind(None, cx)) {
             self.queued = Some((text, attachments));
             self.session.update(cx, |session, cx| session.rewind(rewind.user, rewind.files_undone, cx));
             self.rebuild(cx);
@@ -639,6 +654,16 @@ impl TaskView {
         self.session.update(cx, |session, cx| {
             session.command(dove_agents::Command::Message { to: name, text, attachments }, cx);
         });
+    }
+
+    /// "Continue", "Try again": the chat shown goes on where it stopped. In
+    /// an agent's own chat that agent does: the lead writes to it.
+    pub(super) fn go_on(&mut self, cx: &mut Context<Self>) {
+        let text = "Go on where you left off.".to_string();
+        match self.agent.clone() {
+            Some(agent) => self.message_agent_with(agent, text, Vec::new(), cx),
+            None => self.session.update(cx, |session, cx| session.prompt(text, Vec::new(), cx)),
+        }
     }
 
     /// Put `code` in the chat box.
@@ -671,6 +696,24 @@ impl TaskView {
         self.thought_texts.clear();
     }
 
+    /// The items from `start` on went (a rewind, a retry): what was opened
+    /// or marked on them goes too, or it would land on what takes their
+    /// place. In an agent's chat they aren't the items shown.
+    fn forget_from(&mut self, start: usize) {
+        self.replies.retain(|item, _| *item < start);
+        if self.agent.is_some() {
+            return;
+        }
+        let kept = |from: &From, item: usize| *from != From::Shown || item < start;
+        self.logs_toggled.retain(|(from, item), _| kept(from, *item));
+        self.open_steps.retain(|(from, item)| kept(from, *item));
+        self.open_groups.retain(|(from, item, _)| kept(from, *item));
+        self.all_steps.retain(|(from, item)| kept(from, *item));
+        self.thought_texts.retain(|(from, item), _| kept(from, *item));
+        self.diagram_source.retain(|(item, _)| *item < start);
+        self.feedback.retain(|item, _| *item < start);
+    }
+
     /// Show a mermaid block's source, or its diagram again.
     pub(super) fn toggle_diagram_source(&mut self, row: usize, key: (usize, usize), cx: &mut Context<Self>) {
         if !self.diagram_source.remove(&key) {
@@ -700,7 +743,7 @@ impl TaskView {
 
     /// Edit message `item` in place.
     pub(super) fn start_editing(&mut self, item: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(text) = self.shown().read(cx).items().get(item).and_then(chat::item_text).map(|text| chat::split_quote(text).1.to_string()) else {
+        let Some(text) = self.shown().read(cx).items().get(item).and_then(draft_of).map(|message| message.text) else {
             return;
         };
         let Some(row) = self.rows.iter().position(|row| matches!(row, Row::User { item: at, .. } if *at == item)) else { return };
@@ -736,9 +779,13 @@ impl TaskView {
             cx.notify();
             return;
         }
-        self.pending_rewind = None;
+        // It goes as it went: after the passage it replied to, with what
+        // was attached to it.
+        let sent = self.session.read(cx).items().get(editing.item).and_then(draft_of).unwrap_or_default();
+        let text = replying(sent.reply.as_ref().map(|(_, passage)| passage.as_str()), text);
+        self.session.update(cx, |session, cx| session.set_pending_rewind(None, cx));
         self.cancel_if_working(cx);
-        self.queued = Some((text, Vec::new()));
+        self.queued = Some((text, sent.attachments));
         self.session.update(cx, |session, cx| session.rewind(editing.user, false, cx));
         self.focus_composer(window, cx);
         cx.notify();
@@ -928,9 +975,13 @@ impl TaskView {
     fn rewound(&mut self, restored: Vec<(PathBuf, Option<String>)>, files_undone: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(draft) = self.rewind.take() else { return };
         self.cancel_if_working(cx);
-        let text = self.session.read(cx).items().get(draft.item).and_then(chat::item_text).map(|text| chat::split_quote(text).1.to_string()).unwrap_or_default();
-        self.pending_rewind = Some(PendingRewind { item: draft.item, user: draft.user, restored, files_undone });
-        self.composer.update(cx, |composer, cx| composer.set_text(text, window, cx));
+        let message = self.session.read(cx).items().get(draft.item).and_then(draft_of).unwrap_or_default();
+        let rewind = PendingRewind { item: draft.item, user: draft.user, restored, files_undone };
+        self.session.update(cx, |session, cx| session.set_pending_rewind(Some(rewind), cx));
+        self.composer.update(cx, |composer, cx| {
+            composer.set_draft(message, window, cx);
+            composer.focus(window, cx);
+        });
         self.rebuild(cx);
         self.sync_composer(cx);
         self.list.remeasure();
@@ -940,36 +991,38 @@ impl TaskView {
     /// Undo a rewind not yet made final: the files as the agents left them,
     /// the chat whole again.
     pub(super) fn undo_rewind(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(rewind) = self.pending_rewind.take() else { return };
-        for (path, text) in rewind.restored {
-            let result = match text {
-                Some(text) => std::fs::write(&path, text),
-                None => std::fs::remove_file(&path),
-            };
-            if let Err(err) = result {
-                notify(window, cx, Level::Error, format!("Couldn't put back {}: {err}", path.display()));
-            }
+        let Some(rewind) = self.session.update(cx, |session, cx| session.set_pending_rewind(None, cx)) else { return };
+        for error in put_back(&rewind.restored) {
+            notify(window, cx, Level::Error, error);
         }
-        self.composer.update(cx, |composer, cx| composer.set_text(String::new(), window, cx));
+        self.composer.update(cx, |composer, cx| {
+            composer.set_draft(Draft::default(), window, cx);
+            composer.focus(window, cx);
+        });
         self.rebuild(cx);
         self.sync_composer(cx);
         self.list.remeasure();
         cx.notify();
     }
 
-    /// Retry a message that never left: rewind to it, send it again.
-    pub(super) fn resend(&mut self, item: usize, text: String, _: &mut Window, cx: &mut Context<Self>) {
+    /// Retry a message that never left: rewind to it, send it again as it
+    /// went, with its attachments and the passage it replied to.
+    pub(super) fn resend(&mut self, item: usize, _: &mut Window, cx: &mut Context<Self>) {
         let Some(user) = self.user_index(item) else { return };
-        self.queued = Some((chat::split_quote(&text).1.to_string(), Vec::new()));
+        let Some(Item::User { text, attachments, .. }) = self.session.read(cx).items().get(item).cloned() else { return };
+        self.queued = Some((text, attachments));
         self.session.update(cx, |session, cx| session.rewind(user, false, cx));
     }
 
-    /// Edit a message that never left: rewind to it, its text back in the box.
-    pub(super) fn take_back(&mut self, item: usize, text: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// Edit a message that never left: rewind to it, it back in the box.
+    pub(super) fn take_back(&mut self, item: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(user) = self.user_index(item) else { return };
+        let Some(message) = self.session.read(cx).items().get(item).and_then(draft_of) else { return };
         self.session.update(cx, |session, cx| session.rewind(user, false, cx));
-        let text = chat::split_quote(&text).1.to_string();
-        self.composer.update(cx, |composer, cx| composer.set_text(text, window, cx));
+        self.composer.update(cx, |composer, cx| {
+            composer.set_draft(message, window, cx);
+            composer.focus(window, cx);
+        });
     }
 
     fn user_index(&self, item: usize) -> Option<usize> {
@@ -1008,7 +1061,7 @@ impl TaskView {
             _ => None,
         });
         let Some((at, user)) = before else { return };
-        let Some(text) = self.session.read(cx).items().get(at).and_then(chat::item_text).map(str::to_string) else { return };
+        let Some(Item::User { text, attachments, .. }) = self.session.read(cx).items().get(at).cloned() else { return };
         let files = {
             let session = self.session.read(cx);
             turn_changes(session.items(), at..session.items().len(), session.worker_edits(), session.cwd())
@@ -1017,7 +1070,7 @@ impl TaskView {
         undo_files(&files, window, cx, move |_, files_undone, _, cx| {
             let _ = view.update(cx, |this, cx| {
                 this.cancel_if_working(cx);
-                this.queued = Some((text, Vec::new()));
+                this.queued = Some((text, attachments));
                 this.session.update(cx, |session, cx| session.rewind(user, files_undone, cx));
             });
         });
@@ -1026,7 +1079,7 @@ impl TaskView {
     /// The reply's ⋯: Copy as Markdown, Quote in reply, Branch into a new
     /// task, Good answer, Report a problem.
     pub(super) fn open_reply_menu(&mut self, item: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.session.read(cx).items().get(item).and_then(chat::item_text).unwrap_or_default().to_string();
+        let text = self.shown().read(cx).items().get(item).and_then(chat::item_text).unwrap_or_default().to_string();
         let weak = cx.weak_entity();
         let (copy, quote, branch) = (text.clone(), text.clone(), weak.clone());
         let (good, bad) = (weak.clone(), weak.clone());
@@ -1054,11 +1107,12 @@ impl TaskView {
         self.reply_menu = Some(item);
     }
 
-    /// A new task that goes on from here: it gets this chat up to reply
-    /// `item`; this one stays as it is.
+    /// A new task that goes on from here: it gets the chat shown up to
+    /// reply `item`; this one stays as it is.
     fn branch(&mut self, item: usize, window: &mut Window, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
-        let transcript: Vec<String> = session.items()[..=item.min(session.items().len().saturating_sub(1))]
+        let items = self.shown().read(cx).items();
+        let transcript: Vec<String> = items[..=item.min(items.len().saturating_sub(1))]
             .iter()
             .filter_map(|entry| match entry {
                 Item::User { text, .. } if !crate::panes::agent::turns::is_injected(text) => Some(format!("**You:** {text}")),
@@ -1081,13 +1135,14 @@ impl TaskView {
     /// files (`feedback.jsonl`), so the answers can be looked at later.
     fn give_feedback(&mut self, item: usize, good: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.feedback.insert(item, good);
-        let session = self.session.read(cx);
+        // The reply is the chat shown's (an agent's own); the chat is the task.
+        let (session, shown) = (self.session.read(cx), self.shown().read(cx));
         let entry = serde_json::json!({
             "chat": session.session_id().map(|id| id.to_string()),
-            "item": session.items().get(item).map(|item| item.id().to_string()),
+            "item": shown.items().get(item).map(|item| item.id().to_string()),
             "verdict": if good { "good" } else { "problem" },
-            "text": session.items().get(item).and_then(chat::item_text),
-            "model": session.models().0.as_deref(),
+            "text": shown.items().get(item).and_then(chat::item_text),
+            "model": shown.models().0.as_deref().or(session.models().0.as_deref()),
         });
         let saved = dove_agents::native::agent_dir().map(|dir| {
             use std::io::Write as _;
@@ -1404,6 +1459,30 @@ fn edited_since(plan: &UndoPlan) -> Option<String> {
         .collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     Some(format!("{} changed since; putting the files back drops those changes too.", join_and(&names)))
+}
+
+/// Each task's unsent box while another shows (or none), by session.
+#[derive(Default)]
+struct Drafts(HashMap<EntityId, Draft>);
+
+impl Global for Drafts {}
+
+/// Message `item` back in the box: what you wrote, what was attached, and
+/// the passage it replied to (its leading "> " lines) quoted above the box
+/// again. `None`: it isn't a message.
+pub(super) fn draft_of(item: &Item) -> Option<Draft> {
+    let Item::User { text, attachments, .. } = item else { return None };
+    let (passage, said) = chat::split_passage(text);
+    let reply = passage.map(|passage| (SharedString::from(chat::preview(&passage, 27)), passage));
+    Some(Draft { text: said.to_string(), attachments: attachments.clone(), quotes: Vec::new(), reply })
+}
+
+/// `said` as the box sends it: after the passage it replies to, if any.
+fn replying(passage: Option<&str>, said: String) -> String {
+    match passage {
+        Some(passage) => format!("{}\n\n{said}", quote_block(passage)),
+        None => said,
+    }
 }
 
 /// The "Rewind" button: yellow, dark text, named for screen readers.
@@ -1807,9 +1886,9 @@ fn chat_scrollbar(list: &ListState, t: &Tokens) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
-    use dove_agents::Item;
+    use dove_agents::{Attachment, Item};
 
-    use super::{context_after, edited_since, join_and, pretty_model};
+    use super::{context_after, draft_of, edited_since, join_and, pretty_model, replying};
 
     #[test]
     fn models_read_by_their_names() {
@@ -1837,5 +1916,23 @@ mod tests {
         assert_eq!(edited_since(&plan), None, "nothing of yours would go");
         plan.edited_since = vec!["/repo/src/foo.rs".into(), "/repo/bar.rs".into()];
         assert_eq!(edited_since(&plan).as_deref(), Some("foo.rs and bar.rs changed since; putting the files back drops those changes too."));
+    }
+
+    #[test]
+    fn a_message_comes_back_with_its_attachments_and_the_passage_it_replied_to() {
+        let screenshot = Attachment::from_path(std::path::Path::new("/tmp/shot.png"));
+        let text = replying(Some("I split it into 4 steps\n\nand ran them"), "why 4?".into());
+        assert_eq!(text, "> I split it into 4 steps\n>\n> and ran them\n\nwhy 4?");
+        let message = Item::User { id: "u".into(), text: text.clone(), attachments: vec![screenshot.clone()] };
+        let draft = draft_of(&message).unwrap();
+        assert_eq!(draft.text, "why 4?");
+        assert_eq!(draft.attachments, vec![screenshot]);
+        assert_eq!(draft.reply, Some(("I split it into 4 steps".into(), "I split it into 4 steps\n\nand ran them".to_string())));
+        // Sent again, it is the message it was.
+        assert_eq!(replying(draft.reply.as_ref().map(|(_, passage)| passage.as_str()), draft.text), text);
+        // Without a passage it is what you wrote.
+        let plain = draft_of(&Item::User { id: "p".into(), text: "fix this layout".into(), attachments: Vec::new() }).unwrap();
+        assert_eq!((plain.text.as_str(), plain.reply), ("fix this layout", None));
+        assert_eq!(draft_of(&Item::Assistant { id: "a".into(), text: "done".into() }), None);
     }
 }

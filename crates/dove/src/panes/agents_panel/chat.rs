@@ -69,8 +69,8 @@ pub(super) enum From {
 pub(super) enum Row {
     /// "Today 10:42": a conversation picks up again.
     Day(SharedString),
-    /// Your message; `user` counts the session's user messages (rewinds
-    /// name it).
+    /// Your message; `user` is its place among the transcript's user
+    /// messages, the runtime's included (rewinds name it by that).
     User { item: usize, user: usize },
     /// What you wrote to an agent, where it read it: a line of the briefing
     /// the runtime handed it over in.
@@ -133,7 +133,10 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
     // Each row with the time it belongs at, so agents' work can go between.
     let mut rows: Vec<(SystemTime, Row)> = Vec::new();
     let time = |ix: usize| inputs.times.get(ix).copied().unwrap_or(inputs.now);
-    let mut user = 0;
+    // The user messages before the one at hand, and the item they are
+    // counted up to: every `Item::User`, the runtime's too (a briefing, a
+    // reminder), as a rewind counts them.
+    let (mut user, mut counted) = (0, 0);
     let mut plan_shown = false;
     let mut last_time: Option<SystemTime> = None;
     let turn_count = parts.len();
@@ -146,10 +149,11 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
         for part in &logs_of(&turn.parts, &shapes, items) {
             match part {
                 Part::User(ix) => {
+                    user += items[counted..*ix].iter().filter(|item| matches!(item, Item::User { .. })).count();
+                    counted = *ix;
                     // An agent's first message is its assignment, which the
                     // brief over its chat shows.
                     if user == 0 && inputs.brief.is_some() {
-                        user += 1;
                         continue;
                     }
                     if let Some(label) = last_time.and_then(|before| day_line(before, time(*ix), inputs.now)) {
@@ -161,11 +165,9 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
                         && let Some(said) = text.strip_prefix(dove_agent::subagent::registry::USER_WROTE)
                     {
                         rows.push((time(*ix), Row::Said(SharedString::from(said.trim().to_string()))));
-                        user += 1;
                         continue;
                     }
                     rows.push((time(*ix), Row::User { item: *ix, user }));
-                    user += 1;
                 }
                 Part::Work(range) => {
                     let calls: Vec<&ToolCall> = items[range.clone()]
@@ -729,6 +731,20 @@ fn copied_text(text: &str) -> String {
     without_selection(&said).to_string()
 }
 
+/// A message's text apart as the box sent it: the passage a reply quotes
+/// (its leading ">" lines, unquoted, line by line) and what you wrote.
+pub(super) fn split_passage(text: &str) -> (Option<String>, &str) {
+    let mut lines = Vec::new();
+    let mut rest = text;
+    while let Some(line) = rest.lines().next().filter(|line| line.starts_with('>')) {
+        let quoted = &line[1..];
+        lines.push(quoted.strip_prefix(' ').unwrap_or(quoted));
+        rest = rest[line.len()..].trim_start_matches(['\r', '\n']);
+    }
+    let passage = lines.join("\n").trim().to_string();
+    ((!passage.is_empty()).then_some(passage), rest.trim())
+}
+
 /// Up to `max` characters of `text`'s first line, with "…" when cut.
 pub(super) fn preview(text: &str, max: usize) -> String {
     let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
@@ -851,7 +867,7 @@ impl TaskView {
             .children(images);
         let mut column = v_flex().w_full().items_end().gap(px(12.)).child(bubble);
         if failed {
-            column = column.child(self.render_unsent(item, &text, t, cx));
+            column = column.child(self.render_unsent(item, t, cx));
         } else if hovered && self.rewind.is_none() && self.editing.is_none() {
             let sent = self.shown().read(cx).times().get(item).copied();
             column = column.child(self.user_actions(item, user, &copied_text(&text), sent, t, cx));
@@ -923,45 +939,52 @@ impl TaskView {
             .child(action("chat-copy", IconName::Copy, "Copy", false, t).on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
             }))
-            .child(action("chat-edit", IconName::Pencil, "Edit", false, t).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.start_editing(item, window, cx);
-            })))
-            .child(action("chat-rewind", IconName::Undo2, "Rewind", true, t).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.ask_rewind(item, user, window, cx);
-            })))
+            // An agent's own chat: these would rewind the task, by the
+            // agent's messages.
+            .when(self.agent.is_none(), |this| {
+                this.child(action("chat-edit", IconName::Pencil, "Edit", false, t).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.start_editing(item, window, cx);
+                })))
+                .child(action("chat-rewind", IconName::Undo2, "Rewind", true, t).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.ask_rewind(item, user, window, cx);
+                })))
+            })
             .child(canvas(move |bounds, _, _| bar_height.set(bounds.size.height), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
             .into_any_element()
     }
 
     /// "⚠ Not sent · no connection  Retry  Edit" under a message that never
     /// left.
-    fn render_unsent(&self, item: usize, text: &str, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
-        let (retry_text, edit_text) = (text.to_string(), text.to_string());
+    fn render_unsent(&self, item: usize, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        // An agent's own chat: Retry and Edit would rewind the task.
+        let task = self.agent.is_none();
         h_flex()
             .gap(px(8.))
             .mt(px(-6.))
             .child(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.red))
             .child(div().text_size(px(11.5)).text_color(t.red).child(SharedString::from(format!("Not sent · {}", self.unsent_reason(cx)))))
-            .child(
-                div()
-                    .id("chat-unsent-retry")
-                    .control(accesskit::Role::Button, "Retry", t)
-                    .text_size(px(12.))
-                    .text_color(t.blue)
-                    .cursor_pointer()
-                    .child("Retry")
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.resend(item, retry_text.clone(), window, cx))),
-            )
-            .child(
-                div()
-                    .id("chat-unsent-edit")
-                    .control(accesskit::Role::Button, "Edit", t)
-                    .text_size(px(12.))
-                    .text_color(t.text_secondary)
-                    .cursor_pointer()
-                    .child("Edit")
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.take_back(item, edit_text.clone(), window, cx))),
-            )
+            .when(task, |this| {
+                this.child(
+                    div()
+                        .id("chat-unsent-retry")
+                        .control(accesskit::Role::Button, "Retry", t)
+                        .text_size(px(12.))
+                        .text_color(t.blue)
+                        .cursor_pointer()
+                        .child("Retry")
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.resend(item, window, cx))),
+                )
+                .child(
+                    div()
+                        .id("chat-unsent-edit")
+                        .control(accesskit::Role::Button, "Edit", t)
+                        .text_size(px(12.))
+                        .text_color(t.text_secondary)
+                        .cursor_pointer()
+                        .child("Edit")
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.take_back(item, window, cx))),
+                )
+            })
             .into_any_element()
     }
 
@@ -1128,12 +1151,16 @@ impl TaskView {
             .child(action("reply-reply", IconName::Reply, "Reply", false, t).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.reply_to(&quote, window, cx);
             })))
-            .child(action("reply-rewind", IconName::Undo2, "Rewind to here", false, t).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.rewind_after(item, window, cx);
-            })))
-            .child(action("reply-retry", IconName::RotateCcw, "Retry", false, t).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.retry(item, window, cx);
-            })))
+            // An agent's own chat: these would rewind the task, by the
+            // agent's replies.
+            .when(self.agent.is_none(), |this| {
+                this.child(action("reply-rewind", IconName::Undo2, "Rewind to here", false, t).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.rewind_after(item, window, cx);
+                })))
+                .child(action("reply-retry", IconName::RotateCcw, "Retry", false, t).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.retry(item, window, cx);
+                })))
+            })
             .child(
                 div()
                     .id("reply-more")
@@ -1290,7 +1317,7 @@ impl TaskView {
 
     /// "↶ Rewound · 6 files restored  Undo" between two rules.
     fn render_rewound(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
-        let restored = self.pending_rewind.as_ref().map_or(0, |rewind| rewind.restored.len());
+        let restored = self.session.read(cx).pending_rewind().map_or(0, |rewind| rewind.restored.len());
         let label = match restored {
             0 => "Rewound".to_string(),
             1 => "Rewound · 1 file restored".to_string(),
@@ -2347,5 +2374,37 @@ mod tests {
         assert_eq!(super::copied_text("also this\n\n`src/main.rs:3`"), "also this");
         let own = super::copied_text("rename it:\n\n```rust\nfn foo() {}\n```");
         assert!(own.starts_with("rename it:") && own.contains("fn foo() {}"), "{own}");
+    }
+
+    #[test]
+    fn a_message_after_one_the_runtime_inserted_is_named_by_every_user_item() {
+        let user = |id: &str, text: &str| Item::User { id: id.into(), text: text.into(), attachments: Vec::new() };
+        let say = |text: &str| Item::Assistant { id: text.into(), text: text.into() };
+        // Turn 1 takes in a briefing from another agent and a reminder;
+        // turn 2's message is the 4th user item.
+        let items = [
+            user("u1", "fix the gutter"),
+            say("looking"),
+            user("b", "<flock-briefing>Parser: done</flock-briefing>"),
+            user("r", "<system-reminder>an MCP server connected</system-reminder>"),
+            say("fixed"),
+            user("u2", "now the tests"),
+            say("added"),
+        ];
+        let times: Vec<SystemTime> = (0..items.len() as u64).map(at).collect();
+        let rows = build(&Inputs {
+            items: &items,
+            times: &times,
+            working: false,
+            task: true,
+            agents: Vec::new(),
+            context: 0.1,
+            rewound_from: None,
+            brief: None,
+            said: &[],
+            now: at(20),
+        });
+        let users: Vec<&Row> = rows.iter().filter(|row| matches!(row, Row::User { .. })).collect();
+        assert_eq!(users, [&Row::User { item: 0, user: 0 }, &Row::User { item: 5, user: 3 }]);
     }
 }
