@@ -60,7 +60,7 @@ impl TaskView {
         let key = (from, range.start);
         let toggled = self.logs_toggled.get(&key).copied();
         let all = self.all_steps.contains(&key);
-        let (model, open, stopped, waiting) = {
+        let (model, open, stopped, run_stopped, waiting) = {
             let session = source.read(cx);
             let items = session.items();
             let waiting: Vec<ItemId> = session.approvals().filter_map(|approval| approval.tool.clone()).collect();
@@ -70,9 +70,11 @@ impl TaskView {
             let mut steps = guard::with_guards(steps(range.clone(), &facts), items, session.guards());
             agents::name_agents(&mut steps, self.session.read(cx).subagents());
             // A log waiting on you, or one you stopped, stays open on where
-            // it is.
+            // it is; so does the last one of a run you stopped, whatever
+            // its own calls say (the lead stopped waiting on its agents).
             let waiting = steps.iter().any(super::waits_on_you);
-            let stopped = !live && !waiting && super::turn_stopped(&steps, items);
+            let run_stopped = !live && !waiting && from == From::Shown && self.agent.is_none() && crate::tasks::was_stopped(session) && last_of_turn(items, range.end);
+            let stopped = run_stopped || (!live && !waiting && super::turn_stopped(&steps, items));
             let open = toggled.unwrap_or(live || stopped || waiting);
             let took = span(items, session.times(), range.clone(), live, SystemTime::now());
             let (title, rest) = header(&steps, items, live, open, took);
@@ -103,9 +105,9 @@ impl TaskView {
             };
             let shown = |step: &Step| step.shows_body || (step.opens && self.open_steps.contains(&(from, step.item)));
             let bodies = steps.iter().filter(|step| shown(step)).filter_map(|step| Some((step.item, items.get(step.item)?.clone()))).collect();
-            (Model { steps, title, rest, groups: folded, chips, bodies }, open, stopped, waiting)
+            (Model { steps, title, rest, groups: folded, chips, bodies }, open, stopped, run_stopped, waiting)
         };
-        let stop_card = if stopped { self.stopped_card(from, range.clone(), t, cx) } else { None };
+        let stop_card = if stopped { self.stopped_card(from, range.clone(), run_stopped, t, cx) } else { None };
         if live {
             self.redraw_in(Duration::from_secs(1), cx);
         }
@@ -342,6 +344,17 @@ impl TaskView {
             workspace.update(cx, |workspace, cx| workspace.open_file_at(path, line, 0, window, cx)).ok();
         });
     }
+}
+
+/// Whether nothing of the work comes after item `end`: no step, no prompt.
+/// The log ending there is the turn's last.
+fn last_of_turn(items: &[Item], end: usize) -> bool {
+    items.get(end..).unwrap_or_default().iter().all(|item| match item {
+        Item::User { .. } => false,
+        Item::Tool(call) => !super::is_work(call),
+        Item::Thinking { text, .. } => text.trim().is_empty(),
+        _ => true,
+    })
 }
 
 /// The chips of a folded log: the files it `changed` with their lines and
