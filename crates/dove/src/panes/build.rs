@@ -494,12 +494,10 @@ pub struct Builds {
     ticker: Option<Task<()>>,
     /// The last job and what it was limited to, for Rerun and Build on save.
     last: Option<(Job, Scope)>,
-    /// How long each job's last finished run took, for the Run view's
-    /// task list ("cargo build  12s").
-    durations: std::collections::HashMap<Job, Duration>,
-    /// The same for the project's other tasks ([`start_task`]), by their
-    /// command ("cargo clippy").
-    task_durations: std::collections::HashMap<SharedString, Duration>,
+    /// How long each job's and task's last finished run took, by the folder
+    /// it ran in, for the Run view's task list ("cargo build  12s"): the
+    /// runner is the app's, and a project lists its own runs' times.
+    durations: std::collections::HashMap<PathBuf, Durations>,
     /// How many runs started, for [`Run::id`].
     runs: u64,
     build_on_save: bool,
@@ -510,6 +508,16 @@ pub struct Builds {
     targets_task: Option<Task<()>>,
     /// Bumped whenever the targets, their labels or the selection change.
     run_generation: u64,
+}
+
+/// How long the last finished runs in one folder took.
+#[derive(Default)]
+struct Durations {
+    /// By job: Build, Check, Test.
+    jobs: std::collections::HashMap<Job, Duration>,
+    /// The project's other tasks ([`start_task`]), by their command ("cargo
+    /// clippy").
+    tasks: std::collections::HashMap<SharedString, Duration>,
 }
 
 struct BuildsGlobal(Entity<Builds>);
@@ -771,14 +779,21 @@ impl Builds {
         cx.notify();
     }
 
-    /// How long `job`'s last finished run took.
-    pub fn last_duration(&self, job: Job) -> Option<Duration> {
-        self.durations.get(&job).copied()
+    /// How long `job`'s last finished run in `root` took.
+    pub fn last_duration(&self, root: &Path, job: Job) -> Option<Duration> {
+        self.durations.get(root)?.jobs.get(&job).copied()
     }
 
-    /// How long the last finished run of the task `command` took.
-    pub fn last_task_duration(&self, command: &str) -> Option<Duration> {
-        self.task_durations.get(command).copied()
+    /// How long the last finished run of the task `command` in `root` took.
+    pub fn last_task_duration(&self, root: &Path, command: &str) -> Option<Duration> {
+        self.durations.get(root)?.tasks.get(command).copied()
+    }
+
+    /// The current (or last) run when it is the project's at `root`: it ran
+    /// there or in one of the project's task worktrees.
+    pub fn run_in(&self, root: &Path) -> Option<&Run> {
+        use dove_os::paths::within;
+        self.run().filter(|run| within(root, &run.root) || within(&crate::shell::branches::task_trees(root), &run.root))
     }
 
     /// See [`start_task`].
@@ -935,9 +950,10 @@ impl Builds {
         run.diagnostics += diagnostics.len();
         run.reported.extend(diagnostics.iter().cloned());
         if let Some(finish) = run.finished.filter(|_| finished.is_some() && !run.stopped) {
+            let durations = self.durations.entry(run.root.clone()).or_default();
             match &run.task {
-                Some(task) => self.task_durations.insert(task.clone(), finish.duration),
-                None => self.durations.insert(run.job, finish.duration),
+                Some(task) => durations.tasks.insert(task.clone(), finish.duration),
+                None => durations.jobs.insert(run.job, finish.duration),
             };
         }
         let event =
@@ -1508,5 +1524,34 @@ mod tests {
         assert!(replaced_by(Some((5, false)), 4).is_some(), "a task, Build on save or an agent's build took over");
         assert!(replaced_by(Some((4, true)), 4).is_some(), "stopped from elsewhere");
         assert!(replaced_by(None, 4).is_some());
+    }
+
+    /// The runner is the app's: a project's Run view lists its own runs'
+    /// times and shows its own run, not those of the project it switched
+    /// from.
+    #[test]
+    fn a_project_lists_its_own_runs_times_and_output() {
+        let (a, b) = if dove_os::paths::DRIVES { (PathBuf::from(r"C:\a"), PathBuf::from(r"C:\b")) } else { ("/a".into(), "/b".into()) };
+        let finished = |secs| vec![BuildEvent::Finished { success: true, duration: Duration::from_secs(secs) }];
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            let builds = cx.new(|_| Builds::default());
+            builds.update(cx, |builds, cx| {
+                builds.run = Some(Run::new(1, Job::Build, a.clone()));
+                builds.apply(&mut finished(3), cx);
+                builds.run = Some(Run { task: Some("npm run build".into()), ..Run::new(2, Job::Build, a.clone()) });
+                builds.apply(&mut finished(1), cx);
+            });
+            let read = builds.read(cx);
+            assert_eq!(read.last_duration(&a, Job::Build), Some(Duration::from_secs(3)));
+            assert_eq!(read.last_task_duration(&a, "npm run build"), Some(Duration::from_secs(1)));
+            assert_eq!(read.last_duration(&b, Job::Build), None, "B never built");
+            assert_eq!(read.last_task_duration(&b, "npm run build"), None, "B never ran its build script");
+            assert!(read.run_in(&a).is_some());
+            assert!(read.run_in(&b).is_none(), "B's Output doesn't show A's run");
+            let tree = crate::shell::branches::task_trees(&a).join("fix-gutter");
+            builds.update(cx, |builds, _| builds.run = Some(Run::new(3, Job::Build, tree)));
+            assert!(builds.read(cx).run_in(&a).is_some(), "a run in one of A's task worktrees is A's");
+        });
     }
 }
