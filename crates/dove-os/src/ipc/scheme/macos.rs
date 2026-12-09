@@ -31,7 +31,13 @@ pub fn deliver(url: &str) -> bool {
 
 /// Inside `dove.app`: only a bundle's `Info.plist` can declare the scheme.
 fn in_bundle() -> bool {
-    std::env::current_exe().is_ok_and(|exe| {
+    std::env::current_exe().is_ok_and(|exe| bundled(&exe))
+}
+
+/// Whether `exe`, links resolved, is a bundle's program: `dove --foreground`
+/// runs through a link on the PATH (`/usr/local/bin/dove`, Homebrew's).
+fn bundled(exe: &std::path::Path) -> bool {
+    exe.canonicalize().is_ok_and(|exe| {
         exe.parent().is_some_and(|dir| dir.ends_with("Contents/MacOS"))
             && exe.ancestors().any(|dir| dir.extension().is_some_and(|ext| ext == "app"))
     })
@@ -78,5 +84,23 @@ mod tests {
         assert_eq!(receiver.take(), None);
         drop(receiver);
         assert!(!deliver("zcode://cb?code=3"));
+    }
+
+    #[test]
+    fn a_link_to_the_bundles_program_is_in_the_bundle() {
+        let root = std::env::temp_dir().join(format!("dove-scheme-bundle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let macos = root.join("dove.app/Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        let exe = macos.join("dove");
+        std::fs::write(&exe, b"").unwrap();
+        let link = root.join("dove");
+        std::os::unix::fs::symlink(&exe, &link).unwrap();
+        let loose = root.join("loose");
+        std::fs::write(&loose, b"").unwrap();
+        assert!(bundled(&exe));
+        assert!(bundled(&link));
+        assert!(!bundled(&loose));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -158,6 +158,16 @@ impl Centre {
     pub fn supports_actions(&self) -> bool {
         self.0.supports_actions()
     }
+
+    /// Whether the OS shows the app's notifications: false once macOS has
+    /// them turned off for it (the first prompt refused, or System
+    /// Settings). Elsewhere the OS has no such switch for the app to read.
+    pub fn allowed(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.0.allowed();
+        #[cfg(not(target_os = "macos"))]
+        true
+    }
 }
 
 /// `text` with the five XML specials escaped (Windows' toast XML, a Linux

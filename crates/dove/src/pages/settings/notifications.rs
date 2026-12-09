@@ -35,9 +35,24 @@ fn never_shown(_: &App) -> bool {
     false
 }
 
-/// The OS doesn't show Dove's notifications here ([`notify::toast::available`]).
+/// The OS can't show Dove's notifications here ([`notify::toast::available`]),
+/// other than by having them turned off ([`system_turned_off`]).
 fn system_unavailable(_: &App) -> bool {
-    !notify::toast::available()
+    !notify::toast::available() && !notify::toast::turned_off()
+}
+
+/// The OS has Dove's notifications turned off ([`notify::toast::turned_off`]).
+fn system_turned_off(_: &App) -> bool {
+    notify::toast::turned_off()
+}
+
+/// Where macOS turns an app's notifications on.
+const NOTIFICATION_SETTINGS: &str = "x-apple.systempreferences:com.apple.Notifications-Settings.extension";
+
+/// The link to the OS's notification settings.
+fn open_system_settings(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
+    let t = tokens(cx);
+    kit::link("notify-open-system-settings", "Open System Settings", 12.5, &t, |_, cx| cx.open_url(NOTIFICATION_SETTINGS)).into_any_element()
 }
 
 /// Why, and where they go instead.
@@ -104,6 +119,10 @@ pub const SETTINGS: &[Setting] = &[
     Setting::new(ids::BUTTONS, Page::Notifications, SYSTEM, "Buttons on them", Def::Bool(true), Control::Toggle)
         .desc("Allow once, Open")
         .words("toast actions allow"),
+    Setting::new("notify.system.off", Page::Notifications, SYSTEM, "Turned off in System Settings", Def::Null, Control::Custom(open_system_settings))
+        .desc("macOS has Dove's notifications turned off, so they show in Dove's corner and the bell.")
+        .words("denied permission allow system settings")
+        .when(system_turned_off),
     Setting::new("notify.windows.unavailable", Page::Notifications, SYSTEM, "", Def::Null, Control::Note(SYSTEM_UNAVAILABLE)).when(system_unavailable),
     Setting::new(ids::PAUSE, Page::Notifications, QUIET, "Pause notifications", Def::Null, Control::Custom(pause_select))
         .words("pause mute snooze do not disturb"),
