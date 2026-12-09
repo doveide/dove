@@ -23,6 +23,8 @@ pub mod sound;
 pub mod ipc;
 pub mod window;
 pub mod desktop;
+#[cfg(all(unix, any(target_os = "linux", test)))]
+mod icon_file;
 
 /// Why an OS primitive didn't happen.
 #[derive(Debug)]
