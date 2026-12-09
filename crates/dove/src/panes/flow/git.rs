@@ -211,12 +211,19 @@ pub fn load(root: &Path, github_default: Option<&str>) -> Result<LocalRepo> {
             .ok()
             .and_then(|out| parse_left_right(&out))
             .unwrap_or_default();
+        let worktree = worktrees
+            .iter()
+            .find(|(_, branch)| branch.as_deref() == Some(row.name.as_str()))
+            .map(|(path, _)| path.clone());
+        // Work left uncommitted in the worktree it is checked out in (a
+        // task's) is merged nowhere.
         let merged = ahead == 0
             && merged.contains(&row.name)
             && row.tip != default_tip
             && (row.gone
                 || git(root, &["reflog", "show", "--format=%gs", &format!("refs/heads/{}", row.name)])
-                    .is_ok_and(|out| reflog_has_work(&out)));
+                    .is_ok_and(|out| reflog_has_work(&out)))
+            && worktree.as_deref().is_none_or(|tree| dove_git::worktree::uncommitted(tree) == 0);
         let files = if ahead > 0 {
             git(root, &["diff", "--name-only", &range])
                 .map(|out| out.lines().take(200).map(str::to_string).collect())
@@ -224,10 +231,6 @@ pub fn load(root: &Path, github_default: Option<&str>) -> Result<LocalRepo> {
         } else {
             Vec::new()
         };
-        let worktree = worktrees
-            .iter()
-            .find(|(_, branch)| branch.as_deref() == Some(row.name.as_str()))
-            .map(|(path, _)| path.clone());
         branches.push(LocalBranch {
             name: row.name,
             tip: row.tip,

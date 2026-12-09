@@ -621,8 +621,12 @@ pub struct LocalBranch {
     pub upstream: Option<String>,
     pub ahead: usize,
     pub behind: usize,
-    /// Its commits are all in the trunk (and it is not the trunk).
+    /// Its commits are all in the trunk (and it is not the trunk), and the
+    /// worktree it is checked out in holds nothing uncommitted.
     pub merged: bool,
+    /// Files changed and not committed in the worktree it is checked out
+    /// in (a task's, on a branch of its own): work merged nowhere.
+    pub uncommitted: usize,
     /// When its last commit was made (Unix seconds).
     pub time: i64,
 }
@@ -662,11 +666,12 @@ pub fn branches(root: &Path) -> Result<Branches> {
             .unwrap_or_default(),
         None => Vec::new(),
     };
-    Ok(parse_branches(&text, trunk.as_deref(), &merged))
+    Ok(parse_branches(&text, trunk.as_deref(), &merged, &crate::worktree::uncommitted_by_branch(root)))
 }
 
-/// `for-each-ref` lines (see [`branches`]) as branches.
-fn parse_branches(text: &str, trunk: Option<&str>, merged: &[String]) -> Branches {
+/// `for-each-ref` lines (see [`branches`]) as branches, with the files
+/// left `uncommitted` in the worktree each is checked out in.
+fn parse_branches(text: &str, trunk: Option<&str>, merged: &[String], uncommitted: &std::collections::HashMap<String, usize>) -> Branches {
     let mut out = Branches::default();
     for line in text.lines() {
         let fields: Vec<&str> = line.split('\0').collect();
@@ -676,13 +681,15 @@ fn parse_branches(text: &str, trunk: Option<&str>, merged: &[String]) -> Branche
         let time = time.parse().unwrap_or(0);
         if let Some(name) = refname.strip_prefix("refs/heads/") {
             let (ahead, behind) = track_counts(track);
+            let uncommitted = uncommitted.get(name).copied().unwrap_or(0);
             out.local.push(LocalBranch {
                 name: name.to_owned(),
                 current: head == "*",
                 upstream: (!upstream.is_empty()).then(|| upstream.to_owned()),
                 ahead,
                 behind,
-                merged: Some(name) != trunk && merged.iter().any(|merged| merged == name),
+                merged: Some(name) != trunk && merged.iter().any(|merged| merged == name) && uncommitted == 0,
+                uncommitted,
                 time,
             });
         } else if let Some(name) = refname.strip_prefix("refs/remotes/") {
@@ -1424,9 +1431,13 @@ mod tests {
                     refs/heads/fix/ci\0 \0\0\x00100\0you\n\
                     refs/remotes/origin/HEAD\0 \0\0\x00200\0Ana\n\
                     refs/remotes/origin/ana/blog\0 \0\0\x00250\0Ana\n";
-        let branches = parse_branches(text, Some("main"), &["main".into(), "fix/ci".into()]);
+        let branches = parse_branches(text, Some("main"), &["main".into(), "fix/ci".into()], &std::collections::HashMap::new());
         let local: Vec<_> = branches.local.iter().map(|b| (b.name.as_str(), b.current, b.ahead, b.behind, b.merged)).collect();
         assert_eq!(local, [("feat", true, 2, 0, false), ("main", false, 0, 4, false), ("fix/ci", false, 0, 0, true)]);
+        // Its commits merged, its worktree still holds work: not merged.
+        let held = std::collections::HashMap::from([("fix/ci".to_owned(), 10)]);
+        let fix = parse_branches(text, Some("main"), &["main".into(), "fix/ci".into()], &held).local.into_iter().find(|b| b.name == "fix/ci").unwrap();
+        assert_eq!((fix.merged, fix.uncommitted), (false, 10));
         assert_eq!(branches.remote, [RemoteBranch { name: "origin/ana/blog".into(), author: "Ana".into(), time: 250 }]);
         assert_eq!(track_counts("[ahead 1, behind 3]"), (1, 3));
         assert_eq!(track_counts("[gone]"), (0, 0));
