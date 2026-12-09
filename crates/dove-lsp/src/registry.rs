@@ -36,6 +36,12 @@ pub fn platform() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
+/// The platform whose builds `platform` runs under emulation, for a server
+/// with no build of its own there: Windows 11 on Arm runs x64 programs.
+pub fn emulated(platform: &str) -> Option<&'static str> {
+    (platform == "windows-aarch64").then_some("windows-x86_64")
+}
+
 /// A language some server covers.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -462,7 +468,7 @@ mod tests {
         let python: Vec<&str> = registry.servers_of(registry.language("python").unwrap()).map(|server| server.command.as_str()).collect();
         assert_eq!(python, ["pyright-langserver", "pylsp"]);
         // Every server can be installed somewhere, and every download is
-        // there for Windows on x86-64.
+        // there for Windows on x86-64 (and so on Arm, under emulation).
         for server in &registry.servers {
             let install = server.install.as_ref().unwrap_or_else(|| panic!("{} has no install", server.id));
             if let Install::Download { download, .. } = install {

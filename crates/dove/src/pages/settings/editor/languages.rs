@@ -279,6 +279,8 @@ impl LanguageServersPage {
                     server.id.clone(),
                     if plan.installs_node() {
                         "not installed · needs Node.js, installed with it".to_owned()
+                    } else if plan.emulated() {
+                        format!("not installed · {}", dove_lsp::install::EMULATED)
                     } else {
                         "not installed".to_owned()
                     },
