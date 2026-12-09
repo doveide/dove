@@ -353,7 +353,7 @@ impl RunPage {
                 line: Some(message.clone()),
                 actions: Vec::new(),
             },
-            ProgramPhase::Ended { code, after, stopped, panic, .. } => {
+            ProgramPhase::Ended { ended, after, stopped, panic, .. } => {
                 let crashed = program.phase().crashed();
                 let (state, tone, fill) = if crashed {
                     ("crashed", t.red, with_alpha(t.red, 0x0d))
@@ -362,10 +362,13 @@ impl RunPage {
                 } else {
                     ("exited", t.text_muted, t.veil(0x00))
                 };
-                let line = match code {
-                    Some(code) => format!("Exited with code {code} after {}", long_age(*after)),
-                    None if *stopped => format!("Stopped after {}", long_age(*after)),
-                    None => format!("Ended after {}", long_age(*after)),
+                let line = match *ended {
+                    _ if *stopped => format!("Stopped after {}", long_age(*after)),
+                    dove_os::process::Ended::Code(code) => format!("Exited with code {code} after {}", long_age(*after)),
+                    ended => match program::ended_words(ended) {
+                        Some(words) => format!("Ended after {} ({words})", long_age(*after)),
+                        None => format!("Ended after {}", long_age(*after)),
+                    },
                 };
                 let mut actions = vec![restart()];
                 if crashed || panic.is_some() {

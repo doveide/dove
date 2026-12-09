@@ -587,7 +587,8 @@ fn check_integrity(dest: &Path, package: &str, integrity: &str) -> Result<()> {
 pub fn probe(program: &Path, args: &[String], timeout: Duration) -> Option<String> {
     let mut command = Command::new(program);
     command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    dove_os::spawn::quiet(&mut command);
+    // A group of its own, so cancelling reaches what it starts.
+    dove_os::spawn::own_group(dove_os::spawn::quiet(&mut command));
     let mut child = command.spawn().ok()?;
     let (lines, received) = mpsc::channel();
     let readers = [
@@ -624,7 +625,8 @@ pub fn probe(program: &Path, args: &[String], timeout: Duration) -> Option<Strin
 /// it (and what it started) when cancelled.
 fn run(mut command: Command, on_progress: &mut dyn FnMut(Progress), cancel: &AtomicBool) -> Result<()> {
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    dove_os::spawn::quiet(&mut command);
+    // A group of its own, so cancelling reaches what it starts.
+    dove_os::spawn::own_group(dove_os::spawn::quiet(&mut command));
     let display = format!(
         "{} {}",
         Path::new(command.get_program()).file_stem().unwrap_or_default().to_string_lossy(),

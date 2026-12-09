@@ -938,12 +938,12 @@ impl RunPage {
     /// the crash, Open gutter.rs:88 and Run in debugger.
     fn render_crash(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let program = self.program.read(cx);
-        let ProgramPhase::Ended { code, after, panic, .. } = program.phase().clone() else {
+        let ProgramPhase::Ended { ended, after, panic, .. } = program.phase().clone() else {
             return div().into_any_element();
         };
         let name = program_name(program);
-        let title = match code {
-            Some(code) => format!("{name} crashed after {} (exit code {code})", super::sidebar::long_age(after)),
+        let title = match super::program::ended_words(ended) {
+            Some(words) => format!("{name} crashed after {} ({words})", super::sidebar::long_age(after)),
             None => format!("{name} crashed after {}", super::sidebar::long_age(after)),
         };
         let says = panic.as_ref().map(|panic| {
@@ -986,11 +986,11 @@ impl RunPage {
                             .gap(px(6.))
                             .child(ai_button("crash-explain", "Explain the crash", t).on_click(cx.listener(|this, _, window, cx| {
                                 let program = this.program.read(cx);
-                                let ProgramPhase::Ended { code, panic, .. } = program.phase().clone() else { return };
+                                let ProgramPhase::Ended { ended, panic, .. } = program.phase().clone() else { return };
                                 let place = panic.as_ref().map(|panic| format!("{}:{}", panic.place.path.display(), panic.place.line));
                                 let message = panic.as_ref().map(|panic| panic.message.to_string()).unwrap_or_default();
                                 let output: Vec<String> = program.lines().iter().rev().take(40).rev().map(|line| line.message.to_string()).collect();
-                                let prompt = give::explain_crash(&program_name(program), code, place.as_deref().map(|place| (place, message.as_str())), &output);
+                                let prompt = give::explain_crash(&program_name(program), super::program::ended_words(ended).as_deref(), place.as_deref().map(|place| (place, message.as_str())), &output);
                                 this.explain(ExplainFor::Crash, "Explain the crash".into(), prompt, cx);
                                 this.show_output(OutputSource::Program, window, cx);
                             })))
@@ -1234,8 +1234,10 @@ impl RunPage {
         let state = match process.status {
             super::background::Status::Running => "running".to_owned(),
             super::background::Status::Stopped => "stopped".to_owned(),
-            super::background::Status::Exited(Some(code)) => format!("exited with code {code}"),
-            super::background::Status::Exited(None) => "exited".to_owned(),
+            super::background::Status::Exited(ended) => match super::program::ended_words(ended) {
+                Some(words) => format!("exited with {words}"),
+                None => "exited".to_owned(),
+            },
         };
         let who = if process.by_agent() { " · started by an agent" } else { "" };
         v_flex()

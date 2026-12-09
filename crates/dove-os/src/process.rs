@@ -147,8 +147,9 @@ impl Census {
 }
 
 /// Kill process `pid` and every process it started: on Windows the tree of
-/// its children (`taskkill /T /F`), on Unix the process group it leads
-/// (SIGTERM), or `pid` alone when it leads none.
+/// its children (`taskkill /T /F`), on Unix the process group it leads, or
+/// `pid` alone when it leads none: SIGTERM, then SIGKILL when it hasn't
+/// ended a few seconds later (from a thread of its own: this returns at once).
 pub fn kill_tree(pid: u32) {
     imp::kill_tree(pid);
 }
@@ -663,5 +664,28 @@ Active Connections
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         assert_eq!(listening_pid(port), Some(std::process::id()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_tree_ends_a_program_that_ignores_sigterm() {
+        use std::{os::unix::process::ExitStatusExt as _, process::Stdio};
+        let mut command = Command::new("sh");
+        // `trap '' TERM` ignores SIGTERM in the shell and in the sleeps it starts.
+        command.args(["-c", "trap '' TERM; echo ready; while :; do sleep 0.1; done"]).stdin(Stdio::null()).stdout(Stdio::piped());
+        crate::spawn::own_group(&mut command);
+        let mut child = command.spawn().unwrap();
+        let mut ready = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(child.stdout.take().unwrap()), &mut ready).unwrap();
+        kill_tree(child.id());
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(std::time::Instant::now() < deadline, "still running after SIGTERM and the grace");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
     }
 }

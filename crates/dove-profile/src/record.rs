@@ -552,7 +552,8 @@ pub fn start(target: &Target, backend: Backend, tool: Option<&Path>, out_dir: &P
     for (key, value) in &invocation.env {
         command.env(key, value);
     }
-    dove_os::spawn::quiet(&mut command);
+    // A group of its own, so cancelling reaches what it starts.
+    dove_os::spawn::own_group(dove_os::spawn::quiet(&mut command));
     let mut child = command.spawn().map_err(|err| Failure::Spawn(err.to_string()))?;
     *control.pid.lock().unwrap_or_else(|err| err.into_inner()) = Some(child.id());
     let _ = sender.send(Event::Line(display_command(&invocation)));

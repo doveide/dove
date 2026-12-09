@@ -18,6 +18,7 @@ use std::{
 };
 
 use dove_agent::tools::service::{FeedEvent, FeedStatus, ServiceFeed};
+use dove_os::process::{Ended, ProcessTree};
 use gpui_kit::*;
 
 /// Output lines kept per process.
@@ -36,8 +37,8 @@ pub enum Origin {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Running,
-    /// It ended on its own, with its exit code when it had one.
-    Exited(Option<i32>),
+    /// It ended on its own, as `Ended` says.
+    Exited(Ended),
     Stopped,
 }
 
@@ -153,7 +154,7 @@ impl Background {
             for event in events {
                 let event = match event {
                     FeedEvent::Output(bytes) => Event::Output(String::from_utf8_lossy(&bytes).into_owned()),
-                    FeedEvent::Exited(code) => Event::Exited(code),
+                    FeedEvent::Exited(code) => Event::Exited(feed_ended(code)),
                 };
                 if sender.send_blocking(event).is_err() {
                     break;
@@ -162,7 +163,7 @@ impl Background {
         });
         let status = match feed.status() {
             FeedStatus::Running { .. } => Status::Running,
-            FeedStatus::Exited { code, .. } => Status::Exited(code),
+            FeedStatus::Exited { code, .. } => Status::Exited(feed_ended(code)),
             FeedStatus::Stopped { .. } => Status::Stopped,
         };
         let mut process = Process {
@@ -189,20 +190,32 @@ impl Background {
     pub fn start(&mut self, command: String, cwd: PathBuf, env: Vec<(String, String)>, cx: &mut Context<Self>) -> Result<u64, String> {
         let mut shell = dove_os::spawn::shell_line(&command);
         shell.current_dir(&cwd).envs(env).stdin(Stdio::null());
-        // Its own process group, so Stop reaches what it starts.
-        dove_os::spawn::own_group(dove_os::spawn::quiet(&mut shell));
+        // A tree of its own: Stop reaches what it starts, and it all ends
+        // when dove quits.
+        ProcessTree::prepare(&mut shell);
         // stdout and stderr down one pipe, in the order they were written.
         let spawned = super::program::output_pipe(&mut shell).and_then(|output| Ok((shell.spawn()?, output)));
         drop(shell);
-        let (mut child, output) = spawned.map_err(|err| format!("Could not start {command}: {err}"))?;
+        let spawned = spawned.and_then(|(mut child, output)| match ProcessTree::adopt(&child) {
+            Ok(tree) => Ok((child, tree, output)),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(err)
+            }
+        });
+        let (mut child, tree, output) = spawned.map_err(|err| format!("Could not start {command}: {err}"))?;
         let key = self.next_key();
         let pid = child.id();
         let (sender, received) = smol::channel::unbounded::<Event>();
         let reader = read_pipe(output, sender.clone());
+        tree.kill_at_exit();
         let _ = std::thread::Builder::new().name("dove-run-bg-wait".into()).spawn(move || {
-            let code = child.wait().ok().and_then(|status| status.code());
+            let ended = child.wait().map_or(Ended::Unknown, dove_os::process::ended);
+            // What it left running in its tree goes with it.
+            drop(tree);
             let _ = reader.join();
-            let _ = sender.send_blocking(Event::Exited(code));
+            let _ = sender.send_blocking(Event::Exited(ended));
         });
         let stopped = Arc::new(AtomicBool::new(false));
         let mut process = Process {
@@ -360,7 +373,12 @@ fn append(lines: &mut VecDeque<SharedString>, open: bool, text: &str, mut each: 
 
 enum Event {
     Output(String),
-    Exited(Option<i32>),
+    Exited(Ended),
+}
+
+/// How an agent's service ended, from the exit code its feed carries.
+fn feed_ended(code: Option<i32>) -> Ended {
+    code.map_or(Ended::Unknown, |code| dove_os::process::ended(dove_os::process::exit_status(code)))
 }
 
 async fn follow(this: WeakEntity<Background>, key: u64, received: smol::channel::Receiver<Event>, cx: &mut AsyncApp) {
