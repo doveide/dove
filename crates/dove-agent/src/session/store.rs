@@ -366,20 +366,20 @@ impl SessionStore {
     }
 
     /// `auto`: a generated title, which never replaces one the user set.
-    /// An empty title from the user clears it.
-    pub fn set_title(&self, session: &str, title: &str, auto: bool) -> anyhow::Result<()> {
+    /// An empty title from the user clears it. Whether the title was kept.
+    pub fn set_title(&self, session: &str, title: &str, auto: bool) -> anyhow::Result<bool> {
         let db = self.db();
         let info = session_info(&db, session)?;
         let title = title.trim();
         if auto && (title.is_empty() || (info.title.is_some() && !info.title_auto)) {
-            return Ok(());
+            return Ok(false);
         }
         let title = (!title.is_empty()).then_some(title);
         db.execute(
             "UPDATE sessions SET title = ?2, title_auto = ?3 WHERE id = ?1",
             params![session, title, auto || title.is_none()],
         )?;
-        Ok(())
+        Ok(true)
     }
 
     /// Keep `mode` (`approvals.mode`: `yolo`, `write`, `ask`) as the one
@@ -1401,7 +1401,7 @@ mod tests {
         store.set_title(&older, "Generated title", true).unwrap();
         assert_eq!(store.open_session(&older).unwrap().title.as_deref(), Some("Generated title"));
         store.set_title(&older, "My title", false).unwrap();
-        store.set_title(&older, "Another generated title", true).unwrap();
+        assert!(!store.set_title(&older, "Another generated title", true).unwrap(), "yours stays");
         let info = store.open_session(&older).unwrap();
         assert_eq!((info.title.as_deref(), info.title_auto), (Some("My title"), false));
         store.set_title(&older, "", false).unwrap();
