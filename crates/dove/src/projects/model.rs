@@ -219,6 +219,36 @@ pub fn touch_recent(recent: &mut Vec<RecentProject>, path: &Path, now: i64) {
     recent.truncate(MAX_RECENT);
 }
 
+/// Spell every project folder of `stored` as `root_of` spells it (the
+/// folder a symlink leads to: `/tmp/x` and `/private/tmp/x` are one
+/// project), and keep a folder named twice that way once: the open
+/// projects in pill order, the recent ones newest first, the pins in pin
+/// order.
+pub fn canonicalize(stored: &mut ProjectsSettings, root_of: impl Fn(&Path) -> PathBuf) {
+    stored.open = unique(stored.open.iter().map(|root| root_of(root)));
+    stored.active = stored.active.as_deref().map(&root_of);
+    stored.pinned = unique(stored.pinned.iter().map(|pin| root_of(pin)));
+    let mut recent: Vec<RecentProject> =
+        stored.recent.drain(..).map(|project| RecentProject { path: root_of(&project.path), ..project }).collect();
+    recent.sort_by_key(|project| std::cmp::Reverse(project.opened));
+    for project in recent {
+        if !stored.recent.iter().any(|kept| same_path(&kept.path, &project.path)) {
+            stored.recent.push(project);
+        }
+    }
+}
+
+/// `paths` without repeats, in order.
+fn unique(paths: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for path in paths {
+        if !out.iter().any(|kept| same_path(kept, &path)) {
+            out.push(path);
+        }
+    }
+    out
+}
+
 /// Settings written before projects existed: the last folder is the one
 /// open project and the first recent one. Once, the recent projects are
 /// also seeded with every folder dove kept a layout for (`seed`, see
@@ -1020,6 +1050,38 @@ mod tests {
         }
         assert_eq!(recent.len(), MAX_RECENT);
         assert_eq!(recent[0].path, p(&format!("/p{}", MAX_RECENT + 4)));
+    }
+
+    #[test]
+    fn a_folder_named_through_a_symlink_is_one_project() {
+        // macOS: /tmp leads to /private/tmp.
+        let root_of = |path: &Path| match path.strip_prefix("/tmp") {
+            Ok(rest) => Path::new("/private/tmp").join(rest),
+            Err(_) => path.to_path_buf(),
+        };
+        let mut stored = ProjectsSettings {
+            open: vec![p("/tmp/alpha"), p("/code/beta"), p("/private/tmp/alpha")],
+            active: Some(p("/tmp/alpha")),
+            recent: vec![
+                RecentProject { path: p("/private/tmp/alpha"), opened: 5 },
+                RecentProject { path: p("/code/beta"), opened: 7 },
+                RecentProject { path: p("/tmp/alpha"), opened: 9 },
+            ],
+            pinned: vec![p("/tmp/alpha"), p("/private/tmp/alpha")],
+            ..ProjectsSettings::default()
+        };
+        canonicalize(&mut stored, root_of);
+        assert_eq!(stored.open, vec![p("/private/tmp/alpha"), p("/code/beta")]);
+        assert_eq!(stored.active, Some(p("/private/tmp/alpha")));
+        assert_eq!(
+            stored.recent,
+            vec![RecentProject { path: p("/private/tmp/alpha"), opened: 9 }, RecentProject { path: p("/code/beta"), opened: 7 }],
+            "kept once, as last opened under either name"
+        );
+        assert_eq!(stored.pinned, vec![p("/private/tmp/alpha")]);
+        // Open, it is no recent project besides.
+        let rows = candidates(&stored.open, &stored.recent);
+        assert_eq!(rows.iter().map(|(root, open, _)| (root.clone(), *open)).collect::<Vec<_>>(), vec![(p("/private/tmp/alpha"), Some(0)), (p("/code/beta"), Some(1))]);
     }
 
     #[cfg(windows)]
