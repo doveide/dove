@@ -231,7 +231,7 @@ impl AgentsPage {
         }
         let follow = past.clone();
         rows.push(Row::Item(Item::new(IconName::Reply, "Start a follow-up task", move |this, _, window, cx| this.follow_up_past(&follow, window, cx))));
-        let summary = format!("{}\n{}\n", past.title, past.outcome.label());
+        let summary = format!("{}\n{}\n", past.title, past.label());
         rows.push(Row::Item(Item::new(IconName::Copy, "Copy summary", move |this, _, _, cx| {
             this.popup = None;
             cx.write_to_clipboard(ClipboardItem::new_string(summary.clone()));
