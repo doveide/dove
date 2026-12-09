@@ -350,6 +350,12 @@ impl SearchView {
         });
     }
 
+    /// The query as typed.
+    #[cfg(test)]
+    pub(super) fn query_text(&self, cx: &App) -> String {
+        self.query.read(cx).value().to_string()
+    }
+
     /// Search for `text` as typed (exact text), the query focused.
     pub fn search_for(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.mode = Mode::Exact;
