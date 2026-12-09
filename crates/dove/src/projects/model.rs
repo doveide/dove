@@ -62,6 +62,19 @@ pub struct ProjectsSettings {
     pub none_open: bool,
     /// Projects pinned to the top of the start screen's list, in pin order.
     pub pinned: Vec<PathBuf>,
+    /// The other windows open at the last save (the main window's projects
+    /// are `open`), in the order they opened: a launch opens each again.
+    pub windows: Vec<WindowProjects>,
+}
+
+/// Another window's projects, as settings keep them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowProjects {
+    /// In pill order.
+    pub open: Vec<PathBuf>,
+    /// The one shown.
+    pub active: Option<PathBuf>,
 }
 
 /// The projects open in a window, in pill order, and the one shown. Empty
@@ -125,6 +138,28 @@ impl OpenSet {
             set.active = ix;
         }
         set
+    }
+
+    /// Another window's set, as `kept`: its projects still there (`keep`)
+    /// and not open in a window before it (`taken`), its shown one shown.
+    /// Empty when none is left.
+    pub fn of_window(kept: &WindowProjects, taken: &[PathBuf], keep: impl Fn(&Path) -> bool) -> Self {
+        let mut roots: Vec<PathBuf> = Vec::with_capacity(kept.open.len());
+        for root in &kept.open {
+            if keep(root) && !taken.iter().chain(&roots).any(|open| same_path(open, root)) {
+                roots.push(root.clone());
+            }
+        }
+        let mut set = Self { roots, active: 0 };
+        if let Some(ix) = kept.active.as_deref().and_then(|active| set.position(active)) {
+            set.active = ix;
+        }
+        set
+    }
+
+    /// The set as another window's projects are kept.
+    pub fn window(&self) -> WindowProjects {
+        WindowProjects { open: self.roots.clone(), active: self.active_root().map(Path::to_path_buf) }
     }
 
     pub fn roots(&self) -> &[PathBuf] {
@@ -241,6 +276,10 @@ pub fn canonicalize(stored: &mut ProjectsSettings, root_of: impl Fn(&Path) -> Pa
     stored.open = unique(stored.open.iter().map(|root| root_of(root)));
     stored.active = stored.active.as_deref().map(&root_of);
     stored.pinned = unique(stored.pinned.iter().map(|pin| root_of(pin)));
+    for window in &mut stored.windows {
+        window.open = unique(window.open.iter().map(|root| root_of(root)));
+        window.active = window.active.as_deref().map(&root_of);
+    }
     let mut recent: Vec<RecentProject> =
         stored.recent.drain(..).map(|project| RecentProject { path: root_of(&project.path), ..project }).collect();
     recent.sort_by_key(|project| std::cmp::Reverse(project.opened));
@@ -1045,6 +1084,24 @@ mod tests {
         assert!(!looks_like_path("rob"));
         assert!(!looks_like_path("https://github.com/o/r.git"));
         assert!(!looks_like_path("C:"));
+    }
+
+    /// The windows open at a quit come back on their projects (K5: three
+    /// windows came back as one): those still there, none open twice.
+    #[test]
+    fn another_windows_projects_come_back_once_each() {
+        let kept = WindowProjects {
+            open: vec![PathBuf::from("/a"), PathBuf::from("/b"), PathBuf::from("/gone"), PathBuf::from("/c")],
+            active: Some(PathBuf::from("/c")),
+        };
+        let set = OpenSet::of_window(&kept, &[PathBuf::from("/a")], |root| root != Path::new("/gone"));
+        assert_eq!(set.roots(), [PathBuf::from("/b"), PathBuf::from("/c")], "not /a, open in the main window; not one gone");
+        assert_eq!(set.active_root(), Some(Path::new("/c")));
+        assert_eq!(set.window(), WindowProjects { open: vec![PathBuf::from("/b"), PathBuf::from("/c")], active: Some(PathBuf::from("/c")) });
+        let all = [PathBuf::from("/a"), PathBuf::from("/b"), PathBuf::from("/c")];
+        assert!(OpenSet::of_window(&kept, &all, |root| root != Path::new("/gone")).is_empty(), "nothing left to open");
+        let old: ProjectsSettings = serde_json::from_str(r#"{"open":["/a"],"active":"/a"}"#).unwrap();
+        assert!(old.windows.is_empty(), "settings from before windows were kept");
     }
 
     /// A project left open at a quit reads "closed" from the quit, not from
