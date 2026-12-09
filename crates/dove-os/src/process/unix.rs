@@ -168,6 +168,17 @@ pub(super) fn listening_pid(port: u16) -> Option<u32> {
     os::listening_pid(port)
 }
 
+pub(super) fn identity(pid: u32) -> Option<super::Identity> {
+    let output = Command::new("ps")
+        .args(["-ww", "-o", "lstart=", "-o", "command=", "-p", &pid.to_string()])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    super::parse_identity(&String::from_utf8_lossy(&output.stdout))
+}
+
 pub(super) fn foreground(pid: u32) -> Option<super::Foreground> {
     os::foreground(pid)
 }

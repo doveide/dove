@@ -162,6 +162,13 @@ impl ServiceFeed {
         self.0.pid
     }
 
+    /// The processes it runs now: its shell and what that started (a
+    /// server the shell forked, which may outlive it). Only its own pid
+    /// where they can't be listed.
+    pub fn pids(&self) -> Vec<u32> {
+        self.0.tree.census().map_or_else(|| vec![self.0.pid], |census| census.pids)
+    }
+
     /// The port it was started to serve on, when the start named one.
     pub fn port(&self) -> Option<u16> {
         self.0.spec.port
@@ -2191,6 +2198,7 @@ mod tests {
         assert!(!out.is_error, "{}", h.text(&out));
         let feed = watched.lock().unwrap()[0].clone();
         assert_eq!(feed.name(), "w");
+        assert!(feed.pids().contains(&feed.pid()), "its processes, its shell among them: {:?}", feed.pids());
         assert_eq!(feed.agent(), None, "the session's own agent (its lead) started it");
         // A worker's service says whose it is: its terminal is named so.
         let mut cx = h.cx();

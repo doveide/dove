@@ -1469,7 +1469,7 @@ fn held(session: &Entity<AgentSession>, cx: &App) -> bool {
 
 /// Every window's open projects: name, folder, and the folder of its task
 /// worktrees.
-fn open_projects(cx: &App) -> Vec<(SharedString, PathBuf, PathBuf)> {
+pub(crate) fn open_projects(cx: &App) -> Vec<(SharedString, PathBuf, PathBuf)> {
     crate::projects::open_roots(cx)
         .into_iter()
         .map(|root| (crate::pages::settings::kit::project_name(&root), crate::shell::branches::task_trees(&root), root))
@@ -1478,7 +1478,7 @@ fn open_projects(cx: &App) -> Vec<(SharedString, PathBuf, PathBuf)> {
 
 /// The name of the project work in `cwd` is on: in its folder or one of its
 /// task worktrees, the innermost project when they nest.
-fn project_of(cwd: &Path, projects: &[(SharedString, PathBuf, PathBuf)]) -> Option<SharedString> {
+pub(crate) fn project_of(cwd: &Path, projects: &[(SharedString, PathBuf, PathBuf)]) -> Option<SharedString> {
     projects
         .iter()
         .filter(|(_, trees, root)| crate::tasks::belongs(Some(root), Some(trees), cwd))

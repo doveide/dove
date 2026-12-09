@@ -20,6 +20,8 @@ use dove_agent::tools::service::{FeedEvent, FeedStatus, ServiceFeed};
 use dove_os::process::{Ended, ProcessTree};
 use gpui_kit::*;
 
+use crate::agents::AgentStore;
+
 /// Output lines kept per process.
 const MAX_LINES: usize = 5000;
 
@@ -60,6 +62,10 @@ pub struct Process {
     /// The task (its session) whose agent started it; `None` for the Run
     /// view's own.
     pub task: Option<EntityId>,
+    /// The project it belongs to, by name: its task's (a task worktree is
+    /// its project's), not the folder it runs in (an agent's scratch
+    /// folder, say).
+    pub project: SharedString,
     pub pid: u32,
     pub status: Status,
     /// The port it serves: as started, else as its output says.
@@ -189,6 +195,8 @@ impl Background {
                 }
             }
         });
+        let task_cwd = AgentStore::read_global(cx).sessions().iter().find(|session| session.entity_id() == task).map(|session| session.read(cx).cwd().to_path_buf());
+        let project = crate::servers::project_label(task_cwd.as_deref().unwrap_or(feed.cwd()), cx);
         let status = match feed.status() {
             FeedStatus::Running { .. } => Status::Running,
             FeedStatus::Exited { code, .. } => Status::Exited(feed_ended(code)),
@@ -203,6 +211,7 @@ impl Background {
             port_announced: feed.port().is_some(),
             origin: Origin::Agent(feed),
             task: Some(task),
+            project,
             status,
             port_taken: None,
             lines: VecDeque::new(),
@@ -252,12 +261,14 @@ impl Background {
             let _ = sender.send_blocking(Event::Exited(ended));
         });
         let stopped = Arc::new(AtomicBool::new(false));
+        let project = crate::servers::project_label(&cwd, cx);
         let mut process = Process {
             key,
             command: command.into(),
             cwd,
             origin: Origin::Own { stopped },
             task: None,
+            project,
             pid,
             status: Status::Running,
             port: None,
@@ -643,6 +654,7 @@ mod tests {
             cwd: cwd.into(),
             origin: Origin::Own { stopped: Arc::default() },
             task: None,
+            project: "a".into(),
             pid: 1,
             status: Status::Running,
             port: None,
