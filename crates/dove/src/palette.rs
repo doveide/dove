@@ -530,6 +530,14 @@ pub struct Palette {
     scroll: ScrollHandle,
     start: Start,
     chip: Option<Chip>,
+    /// The open chip menu's row the keys are on; `None`: its chosen one.
+    chip_at: Option<usize>,
+    /// Where the open chip menu was drawn: it hangs below the palette, and
+    /// a press on it is no press outside.
+    chip_menu_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    /// What was typed when a press outside closed the palette: Ctrl K opens
+    /// on it again.
+    draft: Option<String>,
     restore_focus: Option<FocusHandle>,
     /// The first character that narrows the list, shown as a chip before
     /// the box's text (which leaves it out).
@@ -602,6 +610,9 @@ impl Palette {
             scroll: ScrollHandle::new(),
             start: Start { project: None, new_branch: true, permission: Permission::Ask, model: None },
             chip: None,
+            chip_at: None,
+            chip_menu_bounds: Rc::default(),
+            draft: None,
             restore_focus: None,
             prefix: None,
             asking: false,
@@ -651,8 +662,10 @@ impl Palette {
         self.lists = None;
         self.past_task = Task::ready(());
         self.reading_task = None;
+        // A press outside closed it on a prompt: Ctrl K brings it back.
+        let draft = if mode == PaletteMode::All { self.draft.take() } else { None };
         self.input.update(cx, |input, cx| {
-            input.set_value("", window, cx);
+            input.set_value(draft.unwrap_or_default(), window, cx);
             input.set_placeholder("", window, cx);
         });
         if !self.open {
@@ -662,6 +675,13 @@ impl Palette {
         self.query_changed(cx);
         self.input.read(cx).focus_handle(cx).focus(window, cx);
         cx.notify();
+    }
+
+    /// A press outside closed it: what was typed waits for the next Ctrl K.
+    fn close_outside(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.input.read(cx).value().to_string();
+        self.draft = (self.prefix.is_none() && !typed.trim().is_empty()).then_some(typed);
+        self.close(window, cx);
     }
 
     pub fn is_open(&self) -> bool {
@@ -709,13 +729,21 @@ impl Palette {
             .gap(px(8.))
             .flex_1()
             .min_w_0()
-            .capture_action(move |_: &MoveUp, _, cx| {
+            .capture_action(move |_: &MoveUp, window, cx| {
                 cx.stop_propagation();
-                let _ = up.update(cx, |palette, cx| palette.select_by(-1, cx));
+                let _ = up.update(cx, |palette, cx| {
+                    if !palette.move_in_chip(-1, window, cx) {
+                        palette.select_by(-1, cx);
+                    }
+                });
             })
-            .capture_action(move |_: &MoveDown, _, cx| {
+            .capture_action(move |_: &MoveDown, window, cx| {
                 cx.stop_propagation();
-                let _ = down.update(cx, |palette, cx| palette.select_by(1, cx));
+                let _ = down.update(cx, |palette, cx| {
+                    if !palette.move_in_chip(1, window, cx) {
+                        palette.select_by(1, cx);
+                    }
+                });
             })
             .capture_action(move |_: &IndentInline, window, cx| {
                 cx.stop_propagation();
@@ -1523,6 +1551,10 @@ impl Palette {
     }
 
     fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // A chip's menu is open: Enter picks in it.
+        if self.pick_in_chip(window, cx) {
+            return;
+        }
         // An answer in the box: Enter continues in the chat.
         if self.answer_shown(&self.query(cx)) {
             self.run(Run::Ask, false, window, cx);
@@ -1933,6 +1965,7 @@ impl Palette {
                 }
                 let _ = this.update(cx, |palette, cx| {
                     palette.chip = if palette.chip == Some(chip) { None } else { Some(chip) };
+                    palette.chip_at = None;
                     cx.notify();
                 });
             })
@@ -1943,52 +1976,98 @@ impl Palette {
             .into_any_element()
     }
 
-    /// The open chip's choices, under the start block.
+    /// The open chip's choices, under the start block: scrolled when long,
+    /// the keys' row lit, and where it lies kept, so a press on it (below
+    /// the palette) is no press outside.
     fn chip_menu(&self, chip: Chip, window: &Window, cx: &App) -> AnyElement {
         let t = tokens(cx);
         let this = self.this.clone();
+        let choices = self.chip_choices(chip, window, cx);
+        let at = self.chip_at.or_else(|| choices.iter().position(|(_, chosen, _)| *chosen));
+        let bounds = self.chip_menu_bounds.clone();
         div()
-            .flex()
-            .flex_col()
+            .relative()
             .w(px(220.))
-            .max_h(px(240.))
-            .p(px(5.))
-            .gap(px(1.))
             .bg(t.raised_bg)
             .border_1()
             .border_color(t.veil(0x1f))
             .rounded(px(10.))
             .shadow(vec![Tokens::drop_shadow(&t, 14., 36., 0xb0)])
             .occlude()
-            .children(self.chip_choices(chip, window, cx).into_iter().enumerate().map(|(ix, (label, chosen, apply))| {
-                let this = this.clone();
-                let apply = Rc::new(apply);
+            .child(canvas(move |area, _, _| bounds.set(Some(area)), |_, _, _, _| {}).absolute().size_full())
+            .child(
                 div()
-                    .id(("ctrl-k-chip-choice", ix))
-                    .control(accesskit::Role::MenuItem, label.clone(), &t)
-                    .aria_selected(chosen)
+                    .id("ctrl-k-chip-choices")
                     .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(9.))
-                    .h(px(26.))
-                    .px(px(9.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .hover(|this| this.bg(t.veil(0x17)))
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        let apply = apply.clone();
-                        let _ = this.update(cx, |palette, cx| {
-                            apply(&mut palette.start);
-                            palette.chip = None;
-                            cx.notify();
-                        });
-                    })
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).child(label))
-                    .when(chosen, |this| this.child(kit::keys("✓", None, &t)))
-            }))
+                    .flex_col()
+                    .max_h(px(240.))
+                    .overflow_y_scroll()
+                    .p(px(5.))
+                    .gap(px(1.))
+                    .children(choices.into_iter().enumerate().map(|(ix, (label, chosen, apply))| {
+                        let this = this.clone();
+                        let apply = Rc::new(apply);
+                        div()
+                            .id(("ctrl-k-chip-choice", ix))
+                            .control(accesskit::Role::MenuItem, label.clone(), &t)
+                            .aria_selected(chosen)
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(9.))
+                            .h(px(26.))
+                            .px(px(9.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .when(at == Some(ix), |this| this.bg(t.veil(0x17)))
+                            .hover(|this| this.bg(t.veil(0x17)))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                let apply = apply.clone();
+                                let _ = this.update(cx, |palette, cx| {
+                                    apply(&mut palette.start);
+                                    palette.close_chip(cx);
+                                });
+                            })
+                            .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).child(label))
+                            .when(chosen, |this| this.child(kit::keys("✓", None, &t)))
+                    })),
+            )
             .into_any_element()
+    }
+
+    fn close_chip(&mut self, cx: &mut Context<Self>) {
+        self.chip = None;
+        self.chip_at = None;
+        self.chip_menu_bounds.set(None);
+        cx.notify();
+    }
+
+    /// ↑/↓ while a chip's menu is open move through it; false when none is.
+    fn move_in_chip(&mut self, delta: isize, window: &Window, cx: &mut Context<Self>) -> bool {
+        let Some(chip) = self.chip.filter(|chip| *chip != Chip::Model) else { return false };
+        let choices = self.chip_choices(chip, window, cx);
+        if choices.is_empty() {
+            return true;
+        }
+        let count = choices.len() as isize;
+        let from = self.chip_at.or_else(|| choices.iter().position(|(_, chosen, _)| *chosen)).unwrap_or(0) as isize;
+        self.chip_at = Some((from + delta).rem_euclid(count) as usize);
+        cx.notify();
+        true
+    }
+
+    /// Enter while a chip's menu is open picks its lit row; false when none
+    /// is open.
+    fn pick_in_chip(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let Some(chip) = self.chip.filter(|chip| *chip != Chip::Model) else { return false };
+        let choices = self.chip_choices(chip, window, cx);
+        let at = self.chip_at.or_else(|| choices.iter().position(|(_, chosen, _)| *chosen));
+        if let Some((_, _, apply)) = at.and_then(|at| choices.into_iter().nth(at)) {
+            apply(&mut self.start);
+        }
+        self.close_chip(cx);
+        true
     }
 
     fn chip_choices(&self, chip: Chip, window: &Window, cx: &App) -> Vec<(SharedString, bool, Box<dyn Fn(&mut Start)>)> {
@@ -2136,7 +2215,9 @@ impl Render for Palette {
                 Chip::Branch => 119.,
                 Chip::Mode | Chip::Model => 239.,
             };
-            div().absolute().top(px(6. + 57. + 2.)).left(px(left)).child(self.chip_menu(chip, window, cx))
+            // Over everything and kept in the window: it hangs below the
+            // palette, and its rows take clicks wherever they are drawn.
+            div().absolute().top(px(6. + 57. + 2.)).left(px(left)).child(deferred(anchored().child(self.chip_menu(chip, window, cx))).with_priority(1))
         });
         div()
             .id("dove-ctrl-k")
@@ -2158,8 +2239,16 @@ impl Render for Palette {
                     .upgrade()
                     .and_then(|workspace| workspace.read(cx).command_field_bounds())
                     .is_some_and(|bounds| bounds.contains(&event.position));
-                if !in_field && !crate::ai::picker::holds(event.position, cx) {
-                    this.close(window, cx);
+                // A chip's menu hangs below the palette: a press on it picks.
+                let in_menu = this.chip.is_some() && this.chip_menu_bounds.get().is_some_and(|bounds| bounds.contains(&event.position));
+                if in_field || in_menu || crate::ai::picker::holds(event.position, cx) {
+                    return;
+                }
+                if this.chip.is_some() {
+                    // Outside an open menu: the menu closes, not the palette.
+                    this.close_chip(cx);
+                } else {
+                    this.close_outside(window, cx);
                 }
             }))
             .child(
@@ -2765,6 +2854,68 @@ mod tests {
             assert!(!cx.update(|_, cx| host.read(cx).palette.read(cx).is_open()), "{keys} closed the field");
         }
         assert_eq!(ran.borrow().len(), 4, "each chord ran once");
+    }
+
+    /// "in <project> ▾" and its siblings: ↑/↓ move through the open menu,
+    /// Enter picks there and the palette stays; a press outside keeps the
+    /// prompt for the next Ctrl K.
+    #[test]
+    fn a_chip_menu_is_picked_with_the_keys_and_a_press_outside_keeps_the_prompt() {
+        let cx = gpui_test::TestAppContext::single();
+        let mut host = None;
+        let window = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(ThemeId::ALL[0], cx);
+            crate::agents::AgentStore::init(cx);
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let palette = cx.new(|cx| Palette::new(WeakEntity::new_invalid(), window, cx));
+                let view = cx.new(|cx| ChordHost { palette, focus: cx.focus_handle(), ran: Rc::default() });
+                host = Some(view.clone());
+                view
+            })
+            .expect("the test platform opens windows")
+        });
+        let host = host.expect("the window was built");
+        let mut cx = gpui_test::VisualTestContext::from_window(window.into(), &cx);
+        let palette = cx.update(|_, cx| host.read(cx).palette.clone());
+        cx.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                palette.open = true;
+                palette.input.update(cx, |input, cx| input.set_value("add a PNG export button", window, cx));
+                palette.input.read(cx).focus_handle(cx).focus(window, cx);
+                // "on <branch> ▾" open, "new branch" chosen.
+                palette.chip = Some(Chip::Branch);
+            });
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| palette.read(cx).chip_at), Some(1), "↓ moves in the menu, not the list");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let palette = palette.read(cx);
+            assert!(!palette.start.new_branch, "Enter picked the lit row");
+            assert_eq!(palette.chip, None, "and closed the menu");
+            assert!(palette.is_open(), "the palette stays, the prompt with it");
+            assert_eq!(palette.input.read(cx).value().as_ref(), "add a PNG export button");
+        });
+        cx.update(|window, cx| palette.update(cx, |palette, cx| palette.close_outside(window, cx)));
+        let context = PaletteContext {
+            shell: String::new(),
+            nest: false,
+            project: false,
+            project_name: SharedString::default(),
+            symbol_doc: None,
+            files: Arc::default(),
+            root: PathBuf::new(),
+            recent: Vec::new(),
+            new_files: HashSet::new(),
+            branch: None,
+            active: None,
+        };
+        cx.update(|window, cx| palette.update(cx, |palette, cx| palette.open(PaletteMode::All, context, window, cx)));
+        assert_eq!(cx.update(|_, cx| palette.read(cx).input.read(cx).value().to_string()), "add a PNG export button", "Ctrl K opens on the prompt again");
     }
 
     #[test]
