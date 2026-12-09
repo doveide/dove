@@ -17,12 +17,14 @@
 //!
 //! Sessions come from `dove_agent::tools::browser::live` through
 //! [`watch`], which [`crate::tool_watch::watch`] hands to every Flock
-//! session; [`overlay`] is drawn by the shown workspace.
+//! session; [`overlay`] is drawn by the shown workspace, over its own
+//! project's tasks only, each window naming its project and task.
 
 mod model;
 
 use std::{
     cell::Cell,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -103,7 +105,7 @@ impl Place {
 }
 
 struct LiveGlobal {
-    feeds: smol::channel::Sender<LiveFeed>,
+    feeds: smol::channel::Sender<(LiveFeed, Owner)>,
     views: Vec<Entity<LiveView>>,
     /// The area over the panes, as last painted.
     area: Rc<Cell<Bounds<Pixels>>>,
@@ -113,10 +115,10 @@ impl Global for LiveGlobal {}
 
 fn global(cx: &mut App) -> &mut LiveGlobal {
     if !cx.has_global::<LiveGlobal>() {
-        let (feeds, started) = smol::channel::unbounded::<LiveFeed>();
+        let (feeds, started) = smol::channel::unbounded::<(LiveFeed, Owner)>();
         cx.spawn(async move |cx| {
-            while let Ok(feed) = started.recv().await {
-                cx.update(|cx| add(feed, cx));
+            while let Ok((feed, owner)) = started.recv().await {
+                cx.update(|cx| add(feed, owner, cx));
             }
         })
         .detach();
@@ -125,23 +127,48 @@ fn global(cx: &mut App) -> &mut LiveGlobal {
     cx.global_mut::<LiveGlobal>()
 }
 
-/// What a Flock session reports its browser sessions to.
-pub fn watch(cx: &mut App) -> Arc<dyn BrowserWatch> {
-    Arc::new(Watcher(global(cx).feeds.clone()))
+/// The task whose browser sessions a [`watch`] reports: the window of the
+/// project it works in shows them, under its name.
+#[derive(Clone, Debug)]
+pub struct Owner {
+    /// The task's session (its title is read when drawn).
+    pub session: EntityId,
+    /// The folder the task works in.
+    pub cwd: PathBuf,
 }
 
-struct Watcher(smol::channel::Sender<LiveFeed>);
+/// What a Flock session (the task `owner`) reports its browser sessions to.
+pub fn watch(owner: Owner, cx: &mut App) -> Arc<dyn BrowserWatch> {
+    Arc::new(Watcher(global(cx).feeds.clone(), owner))
+}
+
+struct Watcher(smol::channel::Sender<(LiveFeed, Owner)>, Owner);
 
 impl BrowserWatch for Watcher {
     fn started(&self, feed: LiveFeed) {
-        let _ = self.0.send_blocking(feed);
+        let _ = self.0.send_blocking((feed, self.1.clone()));
     }
 }
 
-fn add(feed: LiveFeed, cx: &mut App) {
+/// Whether the window of the project at `root` shows a browser of the task
+/// working in `cwd`: its own project's tasks (in it or its task worktrees).
+fn shown_in(root: &Path, cwd: &Path) -> bool {
+    crate::tasks::in_project(root)(cwd)
+}
+
+/// The window's name: `minecraft-clone · Build the game · Flock’s browser`.
+fn heading(cwd: &Path, task: Option<&str>, who: &str) -> String {
+    let project = crate::spending::project_name(&cwd.to_string_lossy());
+    match task {
+        Some(task) => format!("{project} · {task} · {who}’s browser"),
+        None => format!("{project} · {who}’s browser"),
+    }
+}
+
+fn add(feed: LiveFeed, owner: Owner, cx: &mut App) {
     let views = global(cx).views.clone();
-    let stacked = views.iter().filter(|view| !view.read(cx).hidden).count();
-    let view = cx.new(|cx| LiveView::new(feed, stacked, cx));
+    let stacked = views.iter().filter(|view| !view.read(cx).hidden && view.read(cx).owner.cwd == owner.cwd).count();
+    let view = cx.new(|cx| LiveView::new(feed, owner, stacked, cx));
     global(cx).views.push(view);
     cx.refresh_windows();
 }
@@ -151,10 +178,14 @@ fn remove(id: u64, cx: &mut App) {
     cx.refresh_windows();
 }
 
-/// Bring back every live window hidden with × (Ctrl K "Show the agents'
-/// browser"); a notice when no agent is using a browser.
-pub fn show_all(window: &mut Window, cx: &mut App) {
-    let views = cx.try_global::<LiveGlobal>().map(|global| global.views.clone()).unwrap_or_default();
+/// Bring back every live window of the project at `root` hidden with ×
+/// (Ctrl K "Show the agents' browser"); a notice when none of its agents
+/// is using a browser.
+pub fn show_all(root: &Path, window: &mut Window, cx: &mut App) {
+    let views: Vec<Entity<LiveView>> = cx
+        .try_global::<LiveGlobal>()
+        .map(|global| global.views.iter().filter(|view| shown_in(root, &view.read(cx).owner.cwd)).cloned().collect())
+        .unwrap_or_default();
     if views.is_empty() {
         crate::workspace::notify(window, cx, crate::project::NoticeLevel::Info, "No agent is using a browser right now.");
         return;
@@ -165,11 +196,19 @@ pub fn show_all(window: &mut Window, cx: &mut App) {
     cx.refresh_windows();
 }
 
-/// The live windows over the shown workspace: the area between `top` and
-/// `bottom` (window px) they move in.
-pub fn overlay(top: Pixels, bottom: Pixels, cx: &App) -> Option<AnyElement> {
+/// The live windows over the shown workspace, of its project at `root`'s
+/// tasks: the area between `top` and `bottom` (window px) they move in.
+pub fn overlay(root: &Path, top: Pixels, bottom: Pixels, cx: &App) -> Option<AnyElement> {
     let global = cx.try_global::<LiveGlobal>()?;
-    let shown: Vec<Entity<LiveView>> = global.views.iter().filter(|view| !view.read(cx).hidden).cloned().collect();
+    let shown: Vec<Entity<LiveView>> = global
+        .views
+        .iter()
+        .filter(|view| {
+            let view = view.read(cx);
+            !view.hidden && shown_in(root, &view.owner.cwd)
+        })
+        .cloned()
+        .collect();
     if shown.is_empty() {
         return None;
     }
@@ -219,6 +258,7 @@ impl Render for NoGhost {
 /// One session's window.
 pub struct LiveView {
     agent: Option<String>,
+    owner: Owner,
     control: Arc<LiveControl>,
     model: LiveModel,
     /// The page as last decoded, and the frame waiting to be.
@@ -239,7 +279,7 @@ pub struct LiveView {
 }
 
 impl LiveView {
-    fn new(feed: LiveFeed, stacked: usize, cx: &mut Context<Self>) -> Self {
+    fn new(feed: LiveFeed, owner: Owner, stacked: usize, cx: &mut Context<Self>) -> Self {
         let LiveFeed { agent, events, control, .. } = feed;
         control.set_shown(true);
         let feed = cx.spawn(async move |this, cx| {
@@ -266,6 +306,7 @@ impl LiveView {
         .detach();
         Self {
             agent,
+            owner,
             control,
             model: LiveModel::default(),
             frame: None,
@@ -282,9 +323,15 @@ impl LiveView {
         }
     }
 
-    /// `Flock's browser`, `Server's browser`.
-    fn title(&self) -> String {
-        format!("{}’s browser", self.who())
+    /// `minecraft-clone · Build the game · Flock’s browser`: whose project,
+    /// task and agent (Take over, Pause and Stop act on this one).
+    fn title(&self, cx: &App) -> String {
+        let task = crate::agents::AgentStore::read_global(cx)
+            .sessions()
+            .iter()
+            .find(|session| session.entity_id() == self.owner.session)
+            .map(|session| session.read(cx).title());
+        heading(&self.owner.cwd, task.as_deref(), self.who())
     }
 
     fn who(&self) -> &str {
@@ -529,11 +576,14 @@ impl LiveView {
             .child(pill)
             .child(
                 div()
-                    .flex_none()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .text_size(px(13.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(t.text)
-                    .child(self.title()),
+                    .child(self.title(cx)),
             )
             .child(address)
             .child(take)
@@ -838,7 +888,7 @@ impl LiveView {
                 cx.notify();
             }))
             .child(div().flex_none().size(px(6.)).rounded_full().bg(t.accent))
-            .child(div().flex_none().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(self.title()))
+            .child(div().flex_none().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(self.title(cx)))
             .child(
                 div()
                     .min_w_0()
@@ -928,6 +978,21 @@ mod tests {
     use core::prelude::v1::test;
 
     use super::*;
+
+    #[test]
+    fn windows_show_over_their_own_project_named() {
+        let root = Path::new("/work/tiny-git");
+        assert!(shown_in(root, root));
+        assert!(shown_in(root, &root.join("src")));
+        assert!(shown_in(root, &crate::shell::branches::task_trees(root).join("flock-1")), "a task on a new branch");
+        assert!(!shown_in(root, Path::new("/work/minecraft-clone")), "another project's browser");
+        assert!(!shown_in(root, Path::new("/work/tiny-git-2")));
+        assert_eq!(
+            heading(Path::new("/work/minecraft-clone"), Some("Build the voxel game"), "Flock"),
+            "minecraft-clone · Build the voxel game · Flock’s browser"
+        );
+        assert_eq!(heading(Path::new("/work/minecraft-clone/.dove/worktrees/a"), None, "Web"), "minecraft-clone · Web’s browser");
+    }
 
     #[test]
     fn places_stay_usable_in_their_area() {

@@ -817,7 +817,8 @@ impl AgentSession {
         if dove_os::window::supported(dove_os::window::Op::Capture) {
             tools.insert(0, capture::screenshot_tool(capture));
         }
-        let watch = crate::tool_watch::watch(cx);
+        let owner = crate::browser_live::Owner { session: cx.entity_id(), cwd: this.cwd.clone() };
+        let watch = crate::tool_watch::watch(owner, cx);
         let started = dove_agents::native::start_watched(options, tools, watch);
         match started {
             Ok(session) => {

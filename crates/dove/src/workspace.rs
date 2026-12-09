@@ -3693,7 +3693,10 @@ impl Render for Workspace {
                 this.open_markdown_preview(window, cx)
             }))
             .on_action(|_: &crate::remote::SwitchHost, window, cx| crate::remote::toggle_switcher(window, cx))
-            .on_action(|_: &crate::browser_live::ShowBrowser, window, cx| crate::browser_live::show_all(window, cx))
+            .on_action(cx.listener(|this, _: &crate::browser_live::ShowBrowser, window, cx| {
+                let root = this.root(cx);
+                crate::browser_live::show_all(&root, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &ResetLayout, window, cx| this.reset_view(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleBottomPanel, window, cx| this.toggle_bottom_panel(window, cx)))
@@ -3837,6 +3840,7 @@ impl Render for Workspace {
             .children((self.views.current() == ViewKind::Agents).then(|| self.flow_editor.clone()))
             // Agents' live browsers float over the panes, under the sheets.
             .children(crate::browser_live::overlay(
+                &self.root(cx),
                 crate::shell::top_bar::HEIGHT + px(1.),
                 crate::shell::status_bar::HEIGHT + px(1.),
                 cx,
