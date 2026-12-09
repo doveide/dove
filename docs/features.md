@@ -693,13 +693,16 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     since that derivation changed, Anthropic sees each install as a new device once, as after
     reinstalling Claude Code.
 - **`flock` CLI** — `cargo run -p dove-agents --bin flock -- "prompt" [--cwd DIR] [--model SEL]
-  [--role-map role=sel,...] [--flow FLOW] [--routing inherit|mixed] [--approve yolo|write|ask] [--json]
+  [--role-map role=sel,...] [--flow FLOW] [--routing inherit|mixed] [--approve yolo|write|ask] [--allow-push] [--json]
   [--resume ID] [--max-turns N] [--compact-at TOKENS] [--keep-recent TOKENS] [--then SECONDS
   "prompt"]... [--stats]` runs one prompt through the same session the IDE starts and
   streams the transcript: assistant text, tool calls with status and duration, subagent spawns
   with role and model, their progress and results, agent messages, per-agent and total usage
   and cost, and the session id. `--json` prints one event per line; exit code 0 when the turn
-  finishes, 1 when it fails. In `ask`/`write` mode approvals are asked on stdin. `--then 400
+  finishes, 1 when it fails. In `ask`/`write` mode approvals are asked on stdin. A push or
+  publish (`git push`, `gh pr create`, `npm publish`) always asks, and a run without input
+  refuses it, unless `--allow-push` lets it go by `--approve` like any command (so `yolo` runs
+  it). A provider that asks Flock to slow down is waited out without asking. `--then 400
   "next"` keeps the session open once the run has settled, waits that long and sends the next
   prompt in it (repeatable), so a conversation with pauses can be run and measured. With
   `DOVE_LLM_DUMP_DIR` set, every request body is also written to that folder (no headers), to

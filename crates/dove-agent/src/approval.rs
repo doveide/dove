@@ -152,6 +152,9 @@ pub struct ApprovalPolicy {
     /// The agent's folder: all projects' added rules
     /// ([`permissions::rules`]) and the record of what ran without asking.
     pub agent_dir: Option<std::path::PathBuf>,
+    /// A push or publish goes by the mode like any command instead of
+    /// always asking (`flock --allow-push`, for runs nobody answers).
+    pub allow_publish: bool,
     /// Tools allowed for the rest of the session.
     session_grants: Arc<Mutex<HashSet<String>>>,
     /// The mode the user picked for this session (its task's Ask or Always
@@ -167,6 +170,7 @@ impl ApprovalPolicy {
             per_tool: HashMap::new(),
             rules: Rules::default(),
             agent_dir: None,
+            allow_publish: false,
             session_grants: Arc::default(),
             session_mode: Arc::default(),
         }
@@ -246,7 +250,7 @@ impl ApprovalPolicy {
         let mut commands = project.commands.clone();
         commands.extend(added.allowed_commands().cloned());
         let mut verdict = project.over(&self.rules).judge(tool, args, tier.tier, mode == ApprovalMode::AlwaysAsk, &commands);
-        if verdict.category == Some(permissions::Category::Publish) {
+        if verdict.category == Some(permissions::Category::Publish) && !self.allow_publish {
             return Decision::Prompt { reason: Some(permissions::PUBLISH_REASON.to_owned()) };
         }
         if let (Policy::Deny, Some(category)) = (verdict.policy, verdict.category) {
@@ -503,5 +507,17 @@ mod tests {
         assert_eq!(forced.detail.as_deref(), Some("Deletes /"), "the override's reason is the detail");
         let both = approval_request("a3", "bash", "$ rm -rf /", Some("rm -rf /".into()), Some("Deletes /"), None);
         assert_eq!(both.detail.as_deref(), Some("Deletes /\n\nrm -rf /"));
+    }
+
+    #[test]
+    fn a_push_allowed_for_the_run_goes_by_the_mode() {
+        let mut policy = ApprovalPolicy::new(ApprovalMode::Yolo);
+        let (push, exec) = (json!({ "command": "git push origin main" }), tier(Tier::Exec));
+        assert!(matches!(policy.decide_call("bash", &push, &exec, None), Decision::Prompt { reason: Some(_) }), "not allowed: it asks");
+        policy.allow_publish = true;
+        assert_eq!(policy.decide_call("bash", &push, &exec, None), Decision::Allow, "yolo runs it");
+        assert_eq!(policy.decide_call("bash", &json!({ "command": "gh pr create" }), &exec, None), Decision::Allow);
+        policy.mode = ApprovalMode::Write;
+        assert_eq!(policy.decide_call("bash", &push, &exec, None), Decision::Prompt { reason: None }, "write asks as for any command");
     }
 }
