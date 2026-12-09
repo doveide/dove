@@ -486,17 +486,19 @@ impl SessionStore {
             .collect())
     }
 
-    /// How many of the agents `session` had started dove's closing cut off
-    /// (the Flock bus keeps them as `interrupted` until they go on): with
-    /// [`super::interrupted_turn`] of its branch, whether it waits for a
-    /// Resume rather than having ended.
+    /// How many of the agents `session` had started dove's closing cut off:
+    /// `interrupted`, or still `running` when dove went away before it could
+    /// say how they ended (the bus turns those into `interrupted` once the
+    /// session reopens). With [`super::interrupted_turn`] of its branch,
+    /// whether a chat no dove has open waits for a Resume rather than having
+    /// ended.
     pub fn interrupted_agents(&self, session: &str) -> anyhow::Result<usize> {
         let db = self.db();
         if !table_exists(&db, "flock_agents")? {
             return Ok(0);
         }
         let count: i64 = db.query_row(
-            "SELECT COUNT(*) FROM flock_agents WHERE session_id = ?1 AND status = 'interrupted'",
+            "SELECT COUNT(*) FROM flock_agents WHERE session_id = ?1 AND status IN ('interrupted', 'running')",
             [session],
             |row| row.get(0),
         )?;
@@ -1097,12 +1099,12 @@ mod tests {
         assert_eq!(store.interrupted_agents(&s).unwrap(), 0, "no Flock run here");
         let db = store.connection();
         db.execute_batch("CREATE TABLE flock_agents (session_id TEXT NOT NULL, name TEXT NOT NULL, status TEXT NOT NULL)").unwrap();
-        for (name, status) in [("Search", "interrupted"), ("Table", "interrupted"), ("Review", "done")] {
+        for (name, status) in [("Search", "interrupted"), ("Table", "interrupted"), ("Reviewer", "running"), ("Review", "done"), ("Old", "stopped")] {
             db.execute("INSERT INTO flock_agents (session_id, name, status) VALUES (?1, ?2, ?3)", [&*s, name, status]).unwrap();
         }
         db.execute("INSERT INTO flock_agents (session_id, name, status) VALUES ('other', 'Search', 'interrupted')", []).unwrap();
         drop(db);
-        assert_eq!(store.interrupted_agents(&s).unwrap(), 2);
+        assert_eq!(store.interrupted_agents(&s).unwrap(), 3, "a reviewer still running when dove went away is cut off too");
     }
 
     #[test]

@@ -779,6 +779,10 @@ pub struct AgentSession {
     /// [`Status::Interrupted`], it is resumed (once), unless the last time
     /// it went on by itself was cut off too ([`Self::reopened`]).
     resumes_itself: bool,
+    /// The user pressed Resume on the chat before it was open (a cut-off
+    /// task on the board): once it reports [`Status::Interrupted`], it goes
+    /// on ([`Self::resume_once_reopened`]).
+    resume_asked: bool,
     /// Where sessions dove resumed by itself are marked; `None` without an
     /// agent directory.
     auto_resume: Option<AutoResumed>,
@@ -924,6 +928,7 @@ impl AgentSession {
             flow: None,
             guards: Vec::new(),
             resumes_itself: false,
+            resume_asked: false,
             auto_resume: None,
             auto_resumed: false,
             events_task: None,
@@ -1527,6 +1532,22 @@ impl AgentSession {
         self.flush(cx);
     }
 
+    /// Resume, for a chat being reopened: at once when it already waits for
+    /// it, else as soon as it reports that dove's closing cut it off (a
+    /// chat that turns out not to have been cut off just opens).
+    pub fn resume_once_reopened(&mut self, cx: &mut Context<Self>) {
+        self.resume_once_reopened_core();
+        self.flush(cx);
+    }
+
+    fn resume_once_reopened_core(&mut self) {
+        if self.status == Status::Starting {
+            self.resume_asked = true;
+        } else {
+            self.resume_core();
+        }
+    }
+
     fn resume_core(&mut self) {
         if self.interruption().is_some() && self.send_core(Command::Resume) {
             // Until the backend answers, as after a prompt.
@@ -1543,6 +1564,7 @@ impl AgentSession {
     /// crash doesn't repeat on every start.
     fn reopened(&mut self) {
         let resumes_itself = std::mem::take(&mut self.resumes_itself);
+        let resume_asked = std::mem::take(&mut self.resume_asked);
         if self.status != Status::Interrupted {
             return;
         }
@@ -1551,6 +1573,11 @@ impl AgentSession {
             (Some(marks), Some(id)) => marks.marked(id),
             _ => false,
         };
+        // The user asked for it: no mark to hold it back.
+        if resume_asked {
+            self.resume_core();
+            return;
+        }
         if !resumes_itself {
             return;
         }
@@ -3181,6 +3208,28 @@ pub(crate) mod tests {
         assert!(sent_texts(&sent).is_empty());
         assert_eq!(Interruption { agents: 0 }.line(), "Interrupted when dove closed");
         assert_eq!(Interruption { agents: 1 }.hint(), "Go on from where it stopped, with its agent");
+    }
+
+    #[test]
+    fn resume_pressed_before_the_chat_reopened_goes_on_once_it_is_cut_off() {
+        let (mut session, sent) = live_session();
+        session.resume_once_reopened_core();
+        assert!(sent_texts(&sent).is_empty(), "nothing to resume before it says it was cut off");
+        deliver(&mut session, vec![Event::Status(Status::Interrupted)]);
+        assert_eq!(sent_texts(&sent), ["Resume"], "without the user pressing again");
+
+        // A chat that wasn't cut off just opens.
+        let (mut idle, sent) = live_session();
+        idle.resume_once_reopened_core();
+        deliver(&mut idle, vec![Event::Status(Status::Idle)]);
+        deliver(&mut idle, vec![Event::Status(Status::Interrupted)]);
+        assert!(sent_texts(&sent).is_empty());
+
+        // Open and waiting already: at once.
+        let (mut open, sent) = live_session();
+        deliver(&mut open, vec![Event::Status(Status::Interrupted)]);
+        open.resume_once_reopened_core();
+        assert_eq!(sent_texts(&sent), ["Resume"]);
     }
 
     #[test]
