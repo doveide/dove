@@ -665,6 +665,9 @@ impl AgentsPage {
         let branch = crate::tasks::branch::unmerged(&session, cx);
         let (files, added, removed) = branch.as_ref().map_or((task.files, task.added, task.removed), |branch| (branch.files, branch.added, branch.removed));
         let merge = session.clone();
+        // Untracked files of the project too many or too large to copy in
+        // when it started: say so where Merge is offered.
+        let left_out = branch.as_ref().and_then(|branch| branch.left_out);
         div()
             .flex()
             .flex_col()
@@ -690,6 +693,7 @@ impl AgentsPage {
                         )
                     }),
             )
+            .when_some(left_out, |this, left_out| this.child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(left_out.to_string())))
             .when_some(card.tests, |this, (passed, failed)| {
                 let (icon, color, line) = if failed > 0 {
                     (IconName::CircleX, t.red, format!("{failed} {} fail", if failed == 1 { "test" } else { "tests" }))

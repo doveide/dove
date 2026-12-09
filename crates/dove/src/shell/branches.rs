@@ -219,9 +219,8 @@ pub fn create(root: &Path, name: &str) -> Result<()> {
 /// The task starts from the project's files as they are: what `root`
 /// holds uncommitted is copied in, and that starting state is kept
 /// ([`task_start`]). The branch checked out at `root` is kept as the one
-/// it started from ([`task_branch`] reads it, Merge merges into it). Its
-/// folder.
-pub fn create_worktree(root: &Path, name: &str, trees: &Path) -> Result<PathBuf> {
+/// it started from ([`task_branch`] reads it, Merge merges into it).
+pub fn create_worktree(root: &Path, name: &str, trees: &Path) -> Result<TaskTree> {
     let name = name.trim();
     if !crate::panes::flow::git::is_valid_branch_name(name) {
         return Err(anyhow!("“{name}” isn't a name git takes for a branch"));
@@ -234,12 +233,42 @@ pub fn create_worktree(root: &Path, name: &str, trees: &Path) -> Result<PathBuf>
         // Not kept, [`task_branch`] takes the project checkout's branch.
         let _ = git_checked(root, &["config", &base_key(name), &base]);
     }
-    if let Err(err) = task_start::copy_uncommitted(root, &tree).and_then(|()| task_start::record(&tree, name)) {
-        dove_git::worktree::remove(root, &tree);
-        let _ = git(root, &["branch", "-D", name]);
-        return Err(err.context("The project's uncommitted files couldn't be copied for the task"));
+    let copied = task_start::copy_uncommitted(root, &tree).and_then(|left_out| {
+        if let Some(left_out) = left_out {
+            git_checked(root, &["config", &left_out_key(name), &format!("{} {}", left_out.files, left_out.bytes)])?;
+        }
+        task_start::record(&tree, name)?;
+        Ok(left_out)
+    });
+    match copied {
+        Ok(left_out) => Ok(TaskTree { path: tree, left_out }),
+        Err(err) => {
+            dove_git::worktree::remove(root, &tree);
+            let _ = git(root, &["branch", "-D", name]);
+            Err(err.context("The project's uncommitted files couldn't be copied for the task"))
+        }
     }
-    Ok(tree)
+}
+
+/// A task's worktree, made: its folder, and the untracked files of the
+/// project left out of it (too many or too large to copy).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskTree {
+    pub path: PathBuf,
+    pub left_out: Option<task_start::LeftOut>,
+}
+
+/// The config key keeping the untracked files left out of task `branch`'s
+/// worktree ("files bytes"; git drops it with the branch).
+fn left_out_key(branch: &str) -> String {
+    format!("branch.{branch}.dove-left-out")
+}
+
+/// The untracked files left out of task `branch`'s worktree, as kept.
+fn left_out_of(dir: &Path, branch: &str) -> Option<task_start::LeftOut> {
+    let kept = git(dir, &["config", "--get", &left_out_key(branch)]).ok()?;
+    let (files, bytes) = kept.trim().split_once(' ')?;
+    Some(task_start::LeftOut { files: files.parse().ok()?, bytes: bytes.parse().ok()? })
 }
 
 /// The branch checked out at `root`; none when HEAD is detached.
@@ -269,6 +298,9 @@ pub struct TaskBranch {
     pub files: usize,
     pub added: usize,
     pub removed: usize,
+    /// The project's untracked files left out of its worktree when it
+    /// started.
+    pub left_out: Option<task_start::LeftOut>,
 }
 
 impl TaskBranch {
@@ -287,7 +319,8 @@ pub fn task_branch(tree: &Path) -> Result<Option<TaskBranch>> {
     let Some((branch, base, comparison)) = task_comparison(tree)? else { return Ok(None) };
     let uncommitted = git(tree, &["status", "--porcelain"])?.lines().filter(|line| !line.is_empty()).count();
     let (added, removed) = (comparison.added(), comparison.removed());
-    Ok(Some(TaskBranch { branch, base, commits: comparison.ahead, uncommitted, files: comparison.files.len(), added, removed }))
+    let left_out = left_out_of(tree, &branch);
+    Ok(Some(TaskBranch { branch, base, commits: comparison.ahead, uncommitted, files: comparison.files.len(), added, removed, left_out }))
 }
 
 /// What the task worktree at `tree` changed since it started: its
@@ -644,7 +677,7 @@ mod tests {
         // An uncommitted change stays in the checkout, and the task starts
         // from it too.
         std::fs::write(repo.join("a.txt"), "changed\n").unwrap();
-        let tree = create_worktree(&repo, "task/tabs-scroll", &trees).unwrap();
+        let tree = create_worktree(&repo, "task/tabs-scroll", &trees).unwrap().path;
         assert_eq!(tree, trees.join("task-tabs-scroll"));
         assert_eq!(std::fs::read_to_string(tree.join("a.txt")).unwrap().trim(), "changed");
         assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap().trim(), "changed");
@@ -704,10 +737,10 @@ mod tests {
         run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "a"]);
         assert!(has_commit(&repo));
         assert_eq!(unused_branch(&repo, "task/login-bug", &trees), "task/login-bug");
-        let first = create_worktree(&repo, "task/login-bug", &trees).unwrap();
+        let first = create_worktree(&repo, "task/login-bug", &trees).unwrap().path;
         let next = unused_branch(&repo, "task/login-bug", &trees);
         assert_eq!(next, "task/login-bug-2");
-        let second = create_worktree(&repo, &next, &trees).unwrap();
+        let second = create_worktree(&repo, &next, &trees).unwrap().path;
         assert_eq!(unused_branch(&repo, "task/login-bug", &trees), "task/login-bug-3");
         for tree in [first, second] {
             let _ = git(&repo, &["worktree", "remove", "--force", &tree.to_string_lossy()]);
@@ -746,12 +779,12 @@ mod tests {
     #[test]
     fn a_task_branch_is_read_against_its_start_and_merged_into_it() {
         let (base, repo, trees) = task_repo("task-merge");
-        let tree = create_worktree(&repo, "task/tiny", &trees).unwrap();
+        let tree = create_worktree(&repo, "task/tiny", &trees).unwrap().path;
         assert_eq!(task_branch(&tree).unwrap().map(|branch| branch.unmerged()), Some(false), "nothing done yet");
         commit(&tree, "lib.rs", "fn tiny() {}\n");
         commit(&tree, "main.rs", "fn main() {}\n");
         let read = task_branch(&tree).unwrap().unwrap();
-        assert_eq!(read, TaskBranch { branch: "task/tiny".into(), base: "main".into(), commits: 2, uncommitted: 0, files: 2, added: 2, removed: 0 });
+        assert_eq!(read, TaskBranch { branch: "task/tiny".into(), base: "main".into(), commits: 2, uncommitted: 0, files: 2, added: 2, removed: 0, left_out: None });
         assert!(read.unmerged());
         assert!(!repo.join("lib.rs").exists(), "the project folder doesn't have it yet");
         std::fs::write(tree.join("notes.txt"), "left uncommitted\n").unwrap();
@@ -774,7 +807,7 @@ mod tests {
     #[test]
     fn a_task_worktree_with_only_uncommitted_work_is_unmerged_and_merges() {
         let (base, repo, trees) = task_repo("task-uncommitted");
-        let tree = create_worktree(&repo, "task/bf", &trees).unwrap();
+        let tree = create_worktree(&repo, "task/bf", &trees).unwrap().path;
         std::fs::write(tree.join("a.txt"), "a\nmore\n").unwrap();
         std::fs::create_dir_all(tree.join("testdata")).unwrap();
         std::fs::write(tree.join("testdata/hello.bf"), "+++.\n").unwrap();
@@ -798,7 +831,7 @@ mod tests {
     #[test]
     fn a_task_branch_merges_into_a_start_not_checked_out() {
         let (base, repo, trees) = task_repo("task-merge-away");
-        let tree = create_worktree(&repo, "task/away", &trees).unwrap();
+        let tree = create_worktree(&repo, "task/away", &trees).unwrap().path;
         git_checked(&repo, &["switch", "-q", "-c", "other"]).unwrap();
         commit(&tree, "b.txt", "b\n");
         assert_eq!(merge_task_branch(&tree, "b", false).unwrap().base, "main");
@@ -812,7 +845,7 @@ mod tests {
     #[test]
     fn a_conflicting_merge_changes_nothing_and_discard_removes_the_branch() {
         let (base, repo, trees) = task_repo("task-conflict");
-        let tree = create_worktree(&repo, "task/clash", &trees).unwrap();
+        let tree = create_worktree(&repo, "task/clash", &trees).unwrap().path;
         commit(&tree, "a.txt", "task\n");
         commit(&repo, "a.txt", "main\n");
         let head = git(&repo, &["rev-parse", "HEAD"]).unwrap();
@@ -843,7 +876,7 @@ mod tests {
         commit(&repo, "README.md", "readme\n");
         std::fs::write(repo.join("README.md"), "readme\nmore\n").unwrap();
         std::fs::write(repo.join("word_freq.py"), "one\ntwo\n").unwrap();
-        let tree = create_worktree(&repo, "task/min-length", &trees).unwrap();
+        let tree = create_worktree(&repo, "task/min-length", &trees).unwrap().path;
         assert_eq!(std::fs::read_to_string(tree.join("word_freq.py")).unwrap(), "one\ntwo\n", "the task starts from the project's files");
         assert_eq!(std::fs::read_to_string(tree.join("README.md")).unwrap(), "readme\nmore\n");
         assert!(!task_branch(&tree).unwrap().unwrap().unmerged(), "nothing of its own yet");
@@ -928,6 +961,52 @@ mod tests {
         assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "readme\nmore\n");
         assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "main\n");
         assert!(git(&repo, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).is_err(), "no merge left half done");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Untracked files are left out past 5,000 of them or 200 MB in all,
+    /// and the task says how many and how large.
+    #[test]
+    fn too_many_or_too_large_untracked_files_are_left_out() {
+        use task_start::{LeftOut, UNTRACKED_BYTES_MAX, UNTRACKED_FILES_MAX};
+        assert_eq!(LeftOut::of(std::iter::repeat_n(10, UNTRACKED_FILES_MAX)), None);
+        assert_eq!(LeftOut::of(std::iter::repeat_n(10, UNTRACKED_FILES_MAX + 1)), Some(LeftOut { files: 5_001, bytes: 50_010 }));
+        assert_eq!(LeftOut::of([UNTRACKED_BYTES_MAX]), None);
+        assert_eq!(LeftOut::of([UNTRACKED_BYTES_MAX, 1]), Some(LeftOut { files: 2, bytes: UNTRACKED_BYTES_MAX + 1 }));
+        assert_eq!(
+            LeftOut { files: 5_001, bytes: 3 * 1024 * 1024 + 1 }.to_string(),
+            "Untracked files weren't copied into the task's branch: 5001 files, 4 MB — add them to .gitignore or commit them"
+        );
+
+        let (base, repo, trees) = task_repo("task-left-out");
+        std::fs::write(repo.join("a.txt"), "changed\n").unwrap();
+        let many = repo.join("data");
+        std::fs::create_dir_all(&many).unwrap();
+        for n in 0..=UNTRACKED_FILES_MAX {
+            std::fs::write(many.join(format!("{n}.txt")), "x").unwrap();
+        }
+        let made = create_worktree(&repo, "task/big", &trees).unwrap();
+        assert_eq!(made.left_out, Some(LeftOut { files: 5_001, bytes: 5_001 }));
+        assert!(!made.path.join("data").exists(), "the untracked files stay out");
+        assert_eq!(std::fs::read_to_string(made.path.join("a.txt")).unwrap(), "changed\n", "tracked changes still come along");
+        assert_eq!(task_branch(&made.path).unwrap().unwrap().left_out, made.left_out, "the card says so too");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A symbolic link of the project's comes into the task's worktree as a
+    /// link, not as what it points to.
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_link_is_copied_as_a_link() {
+        let (base, repo, trees) = task_repo("task-links");
+        std::os::unix::fs::symlink("a.txt", repo.join("alias.txt")).unwrap();
+        std::os::unix::fs::symlink("/nonexistent/elsewhere", repo.join("dangling")).unwrap();
+        let tree = create_worktree(&repo, "task/links", &trees).unwrap().path;
+        for (link, points_to) in [("alias.txt", "a.txt"), ("dangling", "/nonexistent/elsewhere")] {
+            let meta = std::fs::symlink_metadata(tree.join(link)).unwrap();
+            assert!(meta.file_type().is_symlink(), "{link} is a link");
+            assert_eq!(std::fs::read_link(tree.join(link)).unwrap(), Path::new(points_to));
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -2314,7 +2314,12 @@ fn start_task(prompt: String, start: Start, open: bool, window: &mut Window, cx:
             .spawn(cx, async move |cx| {
                 let made = made.await;
                 let _ = cx.update(|window, cx| match made {
-                    Ok(Some(tree)) => start_in(tree, prompt, options, open, window, cx),
+                    Ok(Some(tree)) => {
+                        if let Some(left_out) = tree.left_out {
+                            crate::workspace::notify(window, cx, crate::project::NoticeLevel::Info, left_out.to_string());
+                        }
+                        start_in(tree.path, prompt, options, open, window, cx);
+                    }
                     Ok(None) => {
                         let said = "Nothing is committed here yet, so the task works in the project folder, not on a branch of its own";
                         crate::workspace::notify(window, cx, crate::project::NoticeLevel::Info, said);
