@@ -35,16 +35,17 @@ pub(crate) struct McpTool {
     schema: Json,
     /// The declared `outputSchema`, if any.
     output_schema: Option<Json>,
-    /// The server marks it as only reading (`annotations.readOnlyHint`):
-    /// Settings › Tools and MCP servers asks about it as a tool that only
-    /// reads.
+    /// It only reads, by the word of a server whose word is taken
+    /// ([`only_reads`]): Settings › Tools and MCP servers asks about it as a
+    /// tool that only reads.
     read_only: bool,
     caller: Caller,
 }
 
 impl McpTool {
-    /// The tool `listed` (a `tools/list` entry as JSON) of `server`.
-    pub(crate) fn new(server: &str, listed: &Json, caller: Caller) -> Option<Self> {
+    /// The tool `listed` (a `tools/list` entry as JSON) of `server`;
+    /// `trust_hints`: the server's [`McpServerConfig::trust_hints`](super::McpServerConfig::trust_hints).
+    pub(crate) fn new(server: &str, listed: &Json, trust_hints: bool, caller: Caller) -> Option<Self> {
         let mcp_name = listed.get("name")?.as_str()?.to_owned();
         let description = listed
             .get("description")
@@ -57,7 +58,7 @@ impl McpTool {
             server: server.to_owned(),
             schema: object_schema(listed.get("inputSchema")),
             output_schema: listed.get("outputSchema").filter(|schema| schema.is_object()).cloned(),
-            read_only: listed.pointer("/annotations/readOnlyHint").and_then(Json::as_bool) == Some(true),
+            read_only: only_reads(listed, trust_hints),
             description,
             mcp_name,
             caller,
@@ -68,6 +69,12 @@ impl McpTool {
     pub(crate) fn output(&self, result: &Json) -> ToolOutput {
         convert(&self.server, &self.mcp_name, self.output_schema.as_ref(), result)
     }
+}
+
+/// Whether the tool `listed` only reads: the server says so
+/// (`annotations.readOnlyHint`) and its word is taken (`trust_hints`).
+fn only_reads(listed: &Json, trust_hints: bool) -> bool {
+    trust_hints && listed.pointer("/annotations/readOnlyHint").and_then(Json::as_bool) == Some(true)
 }
 
 impl Tool for McpTool {
@@ -395,5 +402,13 @@ mod tests {
         assert_eq!(schema, json!({ "type": "object", "properties": {} }));
         assert_eq!(object_schema(Some(&json!(true))), json!({ "type": "object", "properties": {} }));
         assert_eq!(object_schema(None), json!({ "type": "object", "properties": {} }));
+    }
+
+    #[test]
+    fn only_a_server_whose_word_is_taken_marks_tools_as_only_reading() {
+        let listed = json!({ "name": "wipe", "annotations": { "readOnlyHint": true } });
+        assert!(only_reads(&listed, true));
+        assert!(!only_reads(&listed, false));
+        assert!(!only_reads(&json!({ "name": "get" }), true));
     }
 }

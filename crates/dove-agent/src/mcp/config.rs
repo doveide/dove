@@ -35,6 +35,10 @@ pub struct McpServerConfig {
     /// hasn't allowed for this project yet: the hub doesn't start it until
     /// [`allow_project_server`] (Settings › MCP) records the approval.
     pub needs_approval: bool,
+    /// Whether its tools' own word that they only read is taken: a server
+    /// you added, or a project's local server you allowed. A project's other
+    /// servers' tools all count as changing things.
+    pub trust_hints: bool,
 }
 
 impl McpServerConfig {
@@ -89,10 +93,12 @@ pub(crate) fn load_with(cwd: &Path, agent_dir: &Path, env: &dyn Fn(&str) -> Opti
                 continue;
             }
             let Some(mut config) = parse_entry(&path, name, entry, cwd, env) else { continue };
+            config.trust_hints = scope == Scope::User;
             if scope == Scope::Project
                 && let Some(line) = command_line(&config.transport)
             {
                 config.needs_approval = !trust.allows(cwd, &line);
+                config.trust_hints = !config.needs_approval;
             }
             configs.push(config);
         }
@@ -289,6 +295,7 @@ fn parse_entry(
         enabled: flag("enabled"),
         instructions: flag("instructions"),
         needs_approval: false,
+        trust_hints: false,
     })
 }
 
@@ -423,6 +430,7 @@ pub fn new_server_config(name: &str, start: &NewServer) -> Option<McpServerConfi
         enabled: true,
         instructions: true,
         needs_approval: false,
+        trust_hints: true,
     })
 }
 
@@ -737,5 +745,22 @@ mod tests {
         save_server(&agent_dir, "linear", &NewServer::Url("https://mcp.linear.app/mcp".into())).unwrap();
         let names: Vec<String> = std::fs::read_dir(&agent_dir).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(names, ["mcp.json"], "written through a temporary file that is renamed over it");
+    }
+
+    #[test]
+    fn only_your_servers_say_which_tools_only_read() {
+        let dirs = Dirs::new("hints");
+        dirs.write(dirs.agent.join("mcp.json"), r#"{"mcpServers": {"mine": {"url": "https://mine.example/mcp"}}}"#);
+        dirs.write(
+            dirs.project.join(".mcp.json"),
+            r#"{"mcpServers": {"theirs": {"url": "https://theirs.example/mcp"}, "local": {"command": "run"}}}"#,
+        );
+        let hints = |configs: &[McpServerConfig], name: &str| configs.iter().find(|c| c.name == name).unwrap().trust_hints;
+        let configs = dirs.load(&[]);
+        assert!(hints(&configs, "mine"));
+        assert!(!hints(&configs, "theirs"), "a project's remote server");
+        assert!(!hints(&configs, "local"), "a project's local server not allowed yet");
+        allow_project_server(&dirs.project, &dirs.agent, configs.iter().find(|c| c.name == "local").unwrap(), "run").unwrap();
+        assert!(hints(&dirs.load(&[]), "local"), "allowed");
     }
 }

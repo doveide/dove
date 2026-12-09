@@ -265,7 +265,7 @@ impl ApprovalPolicy {
         let trusted = project_dir.is_some_and(|dir| permissions::trust::trusted(self.agent_dir.as_deref(), dir));
         let mut commands = if trusted { project.commands.clone() } else { Vec::new() };
         commands.extend(added.allowed_commands().cloned());
-        let mut verdict = project.over(&self.rules).judge(tool, args, tier.tier, mode == ApprovalMode::AlwaysAsk, &commands);
+        let mut verdict = project.over(&self.rules, trusted).judge(tool, args, tier.tier, mode == ApprovalMode::AlwaysAsk, &commands);
         if verdict.category == Some(permissions::Category::Publish) && !self.allow_publish {
             return Decision::Prompt { reason: Some(permissions::PUBLISH_REASON.to_owned()) };
         }

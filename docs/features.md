@@ -852,7 +852,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   - **Agents:** what new tasks start in (Ask or Always allow), what agents may do without asking
     (edit files, run commands, delete files, use the internet: Allow, Ask or Never; deleting asks
     to confirm; pushing or publishing always asks; dove 0.1.2's "Ask", which asked before edits
-    too, becomes Edit files: Ask), allowed commands (`cargo test *`), the team's
+    too, becomes Edit files: Ask), allowed commands (`cargo test *`, the command as written: one
+    with `$(…)` or backticks in it asks), the team's
     model per role and roles of your own, context warning level, tasks at once (more wait for a
     free slot), telling you (a notice and/or a sound when a task needs you or is ready), resume
     interrupted tasks, Guards, Flock flows and the desktop dock.
