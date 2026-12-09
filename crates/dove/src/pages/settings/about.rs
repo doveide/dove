@@ -384,4 +384,13 @@ mod tests {
         assert!(body.contains(crate::crash::VERSION));
         assert!(body.contains(std::env::consts::OS));
     }
+
+    /// A build with cargo's packages at hand (every test run) carries the
+    /// list; build.rs fails a release build that doesn't.
+    #[test]
+    fn the_licenses_list_is_built_in() {
+        assert!(licenses::PACKAGES.len() > 100, "{} packages", licenses::PACKAGES.len());
+        assert!(licenses::PACKAGES.iter().any(|(name, _, license)| *name == "serde" && license.contains("Apache-2.0")));
+        assert!(licenses::PACKAGES.iter().all(|(name, version, _)| !name.is_empty() && !version.is_empty() && *name != "dove"));
+    }
 }
