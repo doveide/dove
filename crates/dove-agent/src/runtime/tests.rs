@@ -5544,3 +5544,55 @@ fn a_permission_change_reaches_the_running_session() {
     assert_eq!(runs.load(Ordering::SeqCst), 1, "the new Never refused it");
     assert!(!h.seen.iter().any(|e| matches!(e, Event::ApprovalRequested(_))), "nothing asked");
 }
+
+/// A `read`-named tool that takes `0.5 s` and doesn't hear a stop: a
+/// command still ending after the turn was stopped.
+struct DeafTool;
+
+impl Tool for DeafTool {
+    fn spec(&self) -> dove_llm::ToolSpec {
+        ReadTool { gate: None }.spec()
+    }
+
+    fn tier(&self, _args: &Json) -> ToolTier {
+        ToolTier { tier: Tier::Read, override_reason: None }
+    }
+
+    fn run(&self, _args: Json, cx: &ToolCx) -> ToolOutput {
+        (cx.progress)("reading…");
+        std::thread::sleep(Duration::from_millis(500));
+        text_output("read".into(), false)
+    }
+}
+
+/// Retry or Save and resend while a tool runs stop the turn and rewind at
+/// once: the rewind is made when the turn is over, not refused.
+#[test]
+fn a_rewind_sent_as_the_turn_stops_is_made_once_it_is_over() {
+    let mut setup = Setup::new(|ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        let users = user_texts(ctx);
+        if users.len() == 2 && !matches!(ctx.messages.last(), Some(Message::ToolResult(_))) {
+            reply(sink, vec![call("r1", "read", json!({ "path": "slow.txt" }))], StopReason::ToolUse);
+        } else {
+            reply(sink, vec![text(&format!("re: {}", users.last().unwrap()))], StopReason::Stop);
+        }
+    });
+    setup.tools = Some(Box::new(|| vec![Arc::new(DeafTool) as Arc<dyn Tool>]));
+    let mut h = Harness::start(setup);
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "first".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+    h.send(Command::Prompt { text: "second".into(), attachments: Vec::new() });
+    h.until("the tool to start", |e| matches!(e, Event::ItemUpdated(Item::Tool(call)) if call.status == ToolStatus::Running));
+    h.send(Command::Cancel);
+    h.send(Command::Rewind { user_index: 1, files_undone: true });
+    let rewound = h.until("rewound", |event| matches!(event, Event::Rewound { .. }));
+    assert!(matches!(rewound, Event::Rewound { user_index: 1, text } if text == "second"));
+    assert!(h.notices(NoticeLevel::Warning).iter().all(|text| !text.starts_with("Can't rewind")), "{:?}", h.notices(NoticeLevel::Warning));
+    h.send(Command::Prompt { text: "third".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+    assert_eq!(user_texts(&h.requests().pop().unwrap()), ["first", "third"]);
+}
