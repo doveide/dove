@@ -1267,7 +1267,7 @@ impl Render for AgentsManager {
                             format_cost(usage.cost_usd.unwrap_or(0.)),
                             format_tokens(total_tokens(usage))
                         );
-                        let now_line = if waiting.is_some() { SharedString::from(crate::ai::queue::waiting_label()) } else { activity_line(session) };
+                        let now_line = if waiting.is_some() { SharedString::from(crate::ai::queue::label_of(entity, cx)) } else { activity_line(session) };
                         Detail {
                             logo: agent_logo(info, px(28.), &t),
                             name: crate::tasks::title_of(entity, cx),

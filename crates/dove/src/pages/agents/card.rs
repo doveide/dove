@@ -188,7 +188,17 @@ impl AgentsPage {
             .child(self.render_top(card, hovered, &t, cx));
         match card.phase {
             Phase::Queued => {
-                body = body.child(div().text_size(px(12.)).text_color(t.text_muted).child(crate::ai::queue::waiting_label()));
+                body = body.child(div().text_size(px(12.)).text_color(t.text_muted).child(crate::ai::queue::label_of(&session, cx)));
+                // Kept from before dove closed: it waits for you.
+                if crate::ai::queue::parked(&session, cx) {
+                    let start = session.clone();
+                    body = body.child(
+                        Btn::new(SharedString::from(format!("start-kept-{}", session.entity_id())), "Start")
+                            .small()
+                            .primary()
+                            .on_click(move |_, _, cx| crate::ai::queue::start_now(&start, cx)),
+                    );
+                }
             }
             Phase::Planning if working && card.stall.is_some() => {
                 let line = card.stall.as_ref().map(|(stall, _)| format!("Paused · {}", stall.reason())).unwrap_or_default();

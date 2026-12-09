@@ -1830,7 +1830,7 @@ impl Render for TaskView {
         let ready = self.render_ready(&t, cx);
         // Held by Settings › Agents › Tasks at once: nothing has read its
         // prompt yet, so the chat shows it and why it waits.
-        let held = if self.agent.is_none() { crate::ai::queue::held(&self.session, cx).map(|held| held_card(held, &t)) } else { None };
+        let held = if self.agent.is_none() { crate::ai::queue::held(&self.session, cx).map(|held| held_card(held, &self.session, &t)) } else { None };
         let branch = self.render_branch(&t, cx);
         let keyboard = window.last_input_was_keyboard();
         let loose = match self.agent.clone() {
@@ -1925,13 +1925,20 @@ impl Render for TaskView {
 }
 
 /// A task Tasks at once holds: the prompt it starts with, as your bubble,
-/// and why it waits ("5 tasks at once; 5 are working").
-pub(crate) fn held_card(held: crate::ai::queue::Held, t: &Tokens) -> AnyElement {
+/// and why it waits ("5 tasks at once; 5 are working"). Kept from before
+/// dove closed, it waits for you: Start sends its prompt as soon as a slot
+/// is free.
+pub(crate) fn held_card(held: crate::ai::queue::Held, session: &Entity<AgentSession>, t: &Tokens) -> AnyElement {
+    let (head, foot) = if held.parked { ("Waiting for you to start it", "Start sends its prompt once a slot is free.") } else { ("Waiting for a free slot", "It starts when one of them finishes.") };
     let note = v_flex()
         .min_w_0()
         .gap(px(2.))
-        .child(div().text_size(px(12.5)).text_color(t.text).child("Waiting for a free slot"))
-        .child(div().text_size(px(12.)).text_color(t.text_muted).child(format!("{}. It starts when one of them finishes.", held.reason)));
+        .child(div().text_size(px(12.5)).text_color(t.text).child(head))
+        .child(div().text_size(px(12.)).text_color(t.text_muted).child(format!("{}. {foot}", held.reason)));
+    let start = held.parked.then(|| {
+        let session = session.clone();
+        Btn::new("held-task-start", "Start").small().primary().on_click(move |_, _, cx| crate::ai::queue::start_now(&session, cx))
+    });
     v_flex()
         .id("held-task")
         .flex_none()
@@ -1940,7 +1947,15 @@ pub(crate) fn held_card(held: crate::ai::queue::Held, t: &Tokens) -> AnyElement 
         .pt(px(12.))
         .gap(px(10.))
         .child(super::chat::said_bubble(held.prompt.into(), t))
-        .child(h_flex().w_full().items_start().gap(px(7.)).child(Icon::new(IconName::Clock).flex_none().mt(px(2.)).size(px(13.)).text_color(t.text_muted)).child(note))
+        .child(
+            h_flex()
+                .w_full()
+                .items_start()
+                .gap(px(7.))
+                .child(Icon::new(IconName::Clock).flex_none().mt(px(2.)).size(px(13.)).text_color(t.text_muted))
+                .child(note)
+                .children(start.map(|start| div().flex_none().ml_auto().child(start))),
+        )
         .into_any_element()
 }
 

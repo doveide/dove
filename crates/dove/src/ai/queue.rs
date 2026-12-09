@@ -31,6 +31,9 @@ struct Queued {
     /// What brings it back after a quit; `None` for a flow's Test run,
     /// which isn't kept.
     kept: Option<Kept>,
+    /// Kept from before dove closed, with Resume interrupted tasks off: it
+    /// waits for you to start it (Start), not for a free slot.
+    parked: bool,
 }
 
 #[derive(Default)]
@@ -200,56 +203,82 @@ fn may_start(working: usize, limit: usize, waiting: usize) -> bool {
 
 /// Give `session` its first prompt now, or hold it until a task finishes.
 pub fn prompt_or_wait(session: &Entity<AgentSession>, prompt: String, attachments: Vec<Attachment>, cx: &mut App) {
-    let waiting = cx.try_global::<Waiting>().map_or(0, |waiting| waiting.list.len());
+    // A task waiting for you to start it is no task before this one.
+    let waiting = cx.try_global::<Waiting>().map_or(0, |waiting| waiting.list.iter().filter(|queued| !queued.parked).count());
     if may_start(working(cx), limit(), waiting) {
         // Past the budget, it waits before its first request.
         crate::tasks::budget::hold_new(session, cx);
         session.update(cx, |session, cx| session.prompt(prompt, attachments, cx));
         return;
     }
-    hold(session, prompt, attachments, None, cx);
+    hold(session, prompt, attachments, None, false, cx);
 }
 
-/// Hold `session` with `prompt` at the end of the wait.
-fn hold(session: &Entity<AgentSession>, prompt: String, attachments: Vec<Attachment>, project: Option<PathBuf>, cx: &mut App) {
+/// Hold `session` with `prompt` at the end of the wait; `parked`, until
+/// you start it.
+fn hold(session: &Entity<AgentSession>, prompt: String, attachments: Vec<Attachment>, project: Option<PathBuf>, parked: bool, cx: &mut App) {
     let kept = kept_of(session, &prompt, &attachments, project, cx);
-    let queue = cx.default_global::<Waiting>();
-    queue.list.push(Queued { session: session.downgrade(), prompt, attachments, kept });
-    if queue.poll.is_none() {
-        let poll = cx.spawn(async move |cx| {
-            loop {
-                cx.background_executor().timer(POLL).await;
-                let done = cx.update(drain);
-                if done {
-                    break;
-                }
-            }
-        });
-        cx.default_global::<Waiting>().poll = Some(poll);
+    cx.default_global::<Waiting>().list.push(Queued { session: session.downgrade(), prompt, attachments, kept, parked });
+    if !parked {
+        poll(cx);
     }
     save(cx);
     cx.refresh_windows();
 }
 
-/// Start waiting tasks while there is room; `true` once none waits.
+/// Look for a free place every [`POLL`] until no task waits for one.
+fn poll(cx: &mut App) {
+    if cx.default_global::<Waiting>().poll.is_some() {
+        return;
+    }
+    let poll = cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(POLL).await;
+            let done = cx.update(drain);
+            if done {
+                break;
+            }
+        }
+    });
+    cx.default_global::<Waiting>().poll = Some(poll);
+}
+
+/// Which of the held tasks (`parked` each) starts next: the first that
+/// waits for a slot, not for you.
+fn next(parked: impl IntoIterator<Item = bool>) -> Option<usize> {
+    parked.into_iter().position(|parked| !parked)
+}
+
+/// Start waiting tasks while there is room; `true` once none waits for a
+/// slot.
 fn drain(cx: &mut App) -> bool {
     loop {
         let Some(waiting) = cx.try_global::<Waiting>() else { return true };
-        if waiting.list.is_empty() {
+        let Some(at) = next(waiting.list.iter().map(|queued| queued.parked)) else {
             cx.default_global::<Waiting>().poll = None;
             return true;
-        }
+        };
         if working(cx) >= limit() {
             return false;
         }
-        let next = cx.default_global::<Waiting>().list.remove(0);
+        let queued = cx.default_global::<Waiting>().list.remove(at);
         save(cx);
-        if let Some(session) = next.session.upgrade() {
+        if let Some(session) = queued.session.upgrade() {
             crate::tasks::budget::hold_new(&session, cx);
-            session.update(cx, |session, cx| session.prompt(next.prompt, next.attachments, cx));
+            session.update(cx, |session, cx| session.prompt(queued.prompt, queued.attachments, cx));
             cx.refresh_windows();
         }
     }
+}
+
+/// Start: the task kept from before dove closed waits for a free slot now,
+/// in its place, and starts as soon as there is one.
+pub fn start_now(session: &Entity<AgentSession>, cx: &mut App) {
+    let id = session.entity_id();
+    let Some(queued) = cx.default_global::<Waiting>().list.iter_mut().find(|queued| queued.session.entity_id() == id && queued.parked) else { return };
+    queued.parked = false;
+    poll(cx);
+    cx.refresh_windows();
 }
 
 /// The project at `root` opened: the tasks an earlier dove kept waiting
@@ -280,24 +309,32 @@ fn split_wanted(saved: Vec<Kept>, wanted: &[PathBuf]) -> (Vec<Kept>, Vec<Kept>) 
     saved.into_iter().partition(|kept| wanted.iter().any(|root| dove_os::paths::same_path(root, &kept.project)))
 }
 
+/// Whether a task back from a quit waits for you (Start) rather than for a
+/// free slot: as tasks dove's closing cut off, it goes on by itself only
+/// with Resume interrupted tasks on (`resumes`).
+fn parked_on_return(resumes: bool) -> bool {
+    !resumes
+}
+
 /// Start again the saved tasks of the projects that opened, each held:
 /// `false` while agents can't start yet.
 fn bring_back(cx: &mut App) -> bool {
     let Some(info) = AgentStore::read_global(cx).startable().cloned() else { return false };
+    let parked = parked_on_return(super::resumes_interrupted());
     let waiting = cx.default_global::<Waiting>();
     let wanted = std::mem::take(&mut waiting.wanted);
     let (now, later) = split_wanted(std::mem::take(&mut waiting.saved), &wanted);
     waiting.saved = later;
     waiting.restoring = None;
     for kept in now {
-        start_kept(&info, kept, cx);
+        start_kept(&info, kept, parked, cx);
     }
     true
 }
 
-/// Start `kept`'s task as it was, holding its prompt. Its worktree gone, it
-/// works in its project's folder.
-fn start_kept(info: &AgentInfo, kept: Kept, cx: &mut App) {
+/// Start `kept`'s task as it was, holding its prompt (`parked`: until you
+/// start it). Its worktree gone, it works in its project's folder.
+fn start_kept(info: &AgentInfo, kept: Kept, parked: bool, cx: &mut App) {
     let cwd = if kept.cwd.is_dir() { kept.cwd } else { kept.project.clone() };
     let flow = kept.flow.as_ref().map(KeptFlow::choice);
     let session = AgentStore::global(cx).update(cx, |store, cx| match flow {
@@ -309,7 +346,7 @@ fn start_kept(info: &AgentInfo, kept: Kept, cx: &mut App) {
         session.update(cx, |session, cx| session.set_model(model.into(), cx));
     }
     let attachments = kept.attachments.into_iter().map(Attachment::from_path).collect();
-    hold(&session, kept.prompt, attachments, Some(kept.project), cx);
+    hold(&session, kept.prompt, attachments, Some(kept.project), parked, cx);
 }
 
 /// The tasks waiting for a free slot, in their order.
@@ -344,19 +381,40 @@ pub fn waiting_label() -> String {
     }
 }
 
+/// What `session`'s card and row say while it is held: [`waiting_label`],
+/// or, kept from before dove closed, that it waits for you.
+pub fn label_of(session: &Entity<AgentSession>, cx: &App) -> String {
+    if parked(session, cx) { PARKED.to_string() } else { waiting_label() }
+}
+
+/// A task kept from before dove closed, waiting for Start.
+const PARKED: &str = "Kept from before dove closed · Start sends its prompt";
+
+/// Whether `session` waits for you to start it.
+pub fn parked(session: &Entity<AgentSession>, cx: &App) -> bool {
+    let id = session.entity_id();
+    cx.try_global::<Waiting>().is_some_and(|waiting| waiting.list.iter().any(|queued| queued.session.entity_id() == id && queued.parked))
+}
+
 /// A task held by Tasks at once, as its chat shows it until it starts.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Held {
     /// The prompt it starts with.
     pub prompt: String,
-    /// Why it waits: "5 tasks at once; 5 are working".
+    /// Why it waits: "5 tasks at once; 5 are working", or for a task kept
+    /// from before dove closed, that it waits for you.
     pub reason: String,
+    /// It waits for you to start it.
+    pub parked: bool,
 }
 
-/// `session`'s wait, while it waits for a free slot.
+/// `session`'s wait, while it waits for a free slot or for you.
 pub fn held(session: &Entity<AgentSession>, cx: &App) -> Option<Held> {
     let prompt = waiting_prompt(session, cx)?;
-    Some(Held { prompt, reason: reason(limit(), working(cx)) })
+    if parked(session, cx) {
+        return Some(Held { prompt, reason: "It was waiting for a free slot when dove closed. It waits for you now".into(), parked: true });
+    }
+    Some(Held { prompt, reason: reason(limit(), working(cx)), parked: false })
 }
 
 /// "5 tasks at once; 5 are working", "1 task at once; 1 is working".
@@ -366,10 +424,11 @@ fn reason(limit: usize, working: usize) -> String {
     format!("{at_once}; {working} {are} working")
 }
 
-/// How many of the tasks `keep` picks wait for a free slot.
+/// How many of the tasks `keep` picks wait for a free slot (not those
+/// waiting for you to start them: they need you).
 pub fn waiting_count(cx: &App, keep: impl Fn(&AgentSession) -> bool) -> usize {
     let Some(waiting) = cx.try_global::<Waiting>() else { return 0 };
-    waiting.list.iter().filter_map(|queued| queued.session.upgrade()).filter(|session| keep(session.read(cx))).count()
+    waiting.list.iter().filter(|queued| !queued.parked).filter_map(|queued| queued.session.upgrade()).filter(|session| keep(session.read(cx))).count()
 }
 
 #[cfg(test)]
@@ -390,7 +449,7 @@ mod tests {
         let cx = gpui_test::TestAppContext::single();
         cx.update(|cx| {
             let session = cx.new(|_| crate::agents::tests::session());
-            let queued = Queued { session: session.downgrade(), prompt: "fix the gutter".into(), attachments: Vec::new(), kept: None };
+            let queued = Queued { session: session.downgrade(), prompt: "fix the gutter".into(), attachments: Vec::new(), kept: None, parked: false };
             cx.default_global::<Waiting>().list.push(queued);
             assert_eq!(waiting_prompt(&session, cx).as_deref(), Some("fix the gutter"));
             session.update(cx, |session, cx| session.cancel(cx));
@@ -407,7 +466,7 @@ mod tests {
             crate::agents::tests::install_store(cx);
             let (held_one, other) = (cx.new(|_| crate::agents::tests::session()), cx.new(|_| crate::agents::tests::session()));
             assert_eq!(held(&held_one, cx), None, "a task that started waits for nothing");
-            let queued = Queued { session: held_one.downgrade(), prompt: "fix the gutter\nin the diff".into(), attachments: Vec::new(), kept: None };
+            let queued = Queued { session: held_one.downgrade(), prompt: "fix the gutter\nin the diff".into(), attachments: Vec::new(), kept: None, parked: false };
             cx.default_global::<Waiting>().list.push(queued);
             let shown = held(&held_one, cx).expect("it waits");
             assert_eq!(shown.prompt, "fix the gutter\nin the diff");
@@ -472,11 +531,34 @@ mod tests {
             let waiting = cx.default_global::<Waiting>();
             waiting.loaded = true;
             waiting.saved.push(older.clone());
-            hold(&session, "fix the gutter".into(), vec![Attachment::from_path("/shots/gutter.png")], Some("/p/a".into()), cx);
+            hold(&session, "fix the gutter".into(), vec![Attachment::from_path("/shots/gutter.png")], Some("/p/a".into()), false, cx);
             let held = Kept { attachments: vec!["/shots/gutter.png".into()], ..kept("/p/a", "/p/a", "fix the gutter", None) };
             assert_eq!(super::kept(cx), [older.clone(), held]);
             forget(session.entity_id(), cx);
             assert_eq!(super::kept(cx), [older], "stopped while it waits, it is not kept");
+        });
+    }
+
+    #[test]
+    fn a_task_back_from_a_quit_waits_for_you_unless_interrupted_tasks_resume() {
+        assert!(parked_on_return(false), "Resume interrupted tasks off: it waits for Start");
+        assert!(!parked_on_return(true), "on: it waits for a free slot and starts by itself");
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            crate::agents::tests::install_store(cx);
+            let (kept_one, new_one) = (cx.new(|_| crate::agents::tests::session()), cx.new(|_| crate::agents::tests::session()));
+            hold(&kept_one, "from before the quit".into(), Vec::new(), None, parked_on_return(false), cx);
+            hold(&new_one, "sent since".into(), Vec::new(), None, parked_on_return(true), cx);
+            let parked_flags = |cx: &App| cx.global::<Waiting>().list.iter().map(|queued| queued.parked).collect::<Vec<_>>();
+            assert_eq!(next(parked_flags(cx)), Some(1), "the one waiting for you never takes a free slot");
+            let shown = held(&kept_one, cx).expect("it is held");
+            assert!(shown.parked);
+            assert_eq!(label_of(&kept_one, cx), PARKED);
+            assert_eq!(label_of(&new_one, cx), waiting_label());
+            assert_eq!(waiting_count(cx, |_| true), 1, "it needs you: not counted as waiting for a slot");
+            start_now(&kept_one, cx);
+            assert!(!parked(&kept_one, cx));
+            assert_eq!(next(parked_flags(cx)), Some(0), "started, it goes first, in its place");
         });
     }
 }
