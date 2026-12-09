@@ -3309,7 +3309,10 @@ impl Workspace {
             .git()
             .map(|git| (SharedString::from(git.branch.name.clone()), git.branch.ahead, git.branch.behind));
         let (working, needs_you) = tasks::counts_of(Some(project.root()), cx);
-        let file = self.active_file.as_ref().and_then(WeakEntity::upgrade);
+        // The file's items show in the views with an editor (the Code and
+        // Changes views, as the design has it), not over Settings or Flows.
+        let editor_shown = matches!(self.views.current(), ViewKind::Code | ViewKind::Changes);
+        let file = self.active_file.as_ref().and_then(WeakEntity::upgrade).filter(|_| editor_shown);
         let (cursor, indent, encoding, language) = match file {
             Some(file) => {
                 let indent = crate::shell::indent::indent_of(file.read(cx), cx);
@@ -3330,8 +3333,7 @@ impl Workspace {
             problems: Some(problems::counts(cx)),
             working,
             needs_you,
-            // The caret shows in the Code and Changes views, as the design has it.
-            cursor: cursor.filter(|_| matches!(self.views.current(), ViewKind::Code | ViewKind::Changes)),
+            cursor,
             indent,
             encoding,
             language,
