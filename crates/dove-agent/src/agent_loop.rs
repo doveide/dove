@@ -1630,9 +1630,6 @@ impl Agent {
             self.kept_warm = None;
             self.open_turn();
             self.add_user_input(input.clone());
-            // A run takes long: its chat is titled from the prompt now,
-            // not once the run is over.
-            self.request_title();
         }
         files.extend(input.attachments.iter().map(|attachment| attachment.path.to_string_lossy().replace('\\', "/")));
         let payload = Payload { from: None, text, data, files, ok: None };
@@ -2360,10 +2357,11 @@ impl Agent {
         }
     }
 
-    /// Title the session after its first turn, or as the first run it
-    /// conducts starts (the `@titles` role's model,
-    /// else `@runner`'s, else the current one), on a thread of its own. The input is the
-    /// first prompt with text, without its attachment markers.
+    /// Title the session from its first prompt as soon as it is saved, or,
+    /// when that prompt had no text, after a later turn (the `@titles`
+    /// role's model, else `@runner`'s, else the current one), on a thread
+    /// of its own. The input is the first prompt with text, without its
+    /// attachment markers.
     fn request_title(&mut self) {
         if !self.title_wanted || self.log.session().is_none() {
             return;
@@ -2421,11 +2419,14 @@ impl Agent {
         }
     }
 
+    /// A generated title, unless you named the session: yours stays.
     fn set_title(&mut self, title: String) {
-        if let Log::Store { store, session: Some(id), .. } = &self.log
-            && let Err(error) = store.set_title(id, &title, true)
-        {
-            log::warn!("can't save the session title: {error:#}");
+        if let Log::Store { store, session: Some(id), .. } = &self.log {
+            match store.set_title(id, &title, true) {
+                Ok(true) => {},
+                Ok(false) => return,
+                Err(error) => log::warn!("can't save the session title: {error:#}"),
+            }
         }
         (self.emit)(Event::Title(title));
     }
@@ -4955,6 +4956,8 @@ impl Agent {
         self.persist(EntryBody::Message { message: Message::User(message) });
         let id = self.item_id("u");
         (self.emit)(Event::ItemAdded(Item::User { id: id.clone(), text: input.text.clone(), attachments: input.attachments }));
+        // A lead's first turn can last the whole task: the title comes now.
+        self.request_title();
         self.review_asked |= policy::asks_for_review(&input.text);
         // A helper's assignment is its lead's text, not the user asking.
         if self.child.is_none()
