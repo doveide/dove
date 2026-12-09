@@ -1274,6 +1274,14 @@ impl AgentSession {
         self.ran_from.get(id).copied()
     }
 
+    /// How long call `id` has run: since it started running after it
+    /// waited, else since it was first seen; `None` for a call not seen
+    /// running.
+    pub fn running_for(&self, id: &ItemId) -> Option<Duration> {
+        let ran = self.ran_from.get(id).and_then(|from| from.elapsed().ok());
+        ran.or_else(|| self.tool_started.get(id).map(Instant::elapsed))
+    }
+
     /// The files the agent changed and read, where it is editing and what
     /// it did, derived from its tool calls as they arrive.
     pub fn work(&self) -> &SessionWork {

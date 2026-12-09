@@ -143,7 +143,8 @@ impl TasksList {
             }
             // A request it waits on shows under the default arm.
             _ if task.alone && task.column == Column::Working && task.request.is_none() => {
-                column = column.child(div().text_size(px(12.)).text_color(t.text_muted).child(tasks::alone_line(task.session.read(cx).items())));
+                let s = task.session.read(cx);
+                column = column.child(div().text_size(px(12.)).text_color(t.text_muted).child(tasks::alone_line(s.items(), |id| s.running_for(id))));
             }
             _ if task.answer && !task.alone => {
                 column = column.child(div().text_size(px(12.)).text_color(t.text_muted).child("Answering · no agents"));

@@ -414,9 +414,15 @@ pub fn shares_folder_line(other: &str) -> String {
 /// What a task's card and row say while its lead works alone.
 pub const WORKING_ALONE: &str = "Working alone · no other agents";
 
+/// A command the lead has run this long shows on its card as itself and
+/// its minutes: a server it started in the foreground, or a command
+/// stuck, is plain to see.
+const LONG_COMMAND: Duration = Duration::from_secs(120);
+
 /// [`WORKING_ALONE`], or what the lead is at right now: a command running
-/// (a `sleep 45` is no planning), or files being changed.
-pub(crate) fn alone_line(items: &[Item]) -> &'static str {
+/// (a `sleep 45` is no planning; one running for minutes names itself),
+/// or files being changed. `running_for`: how long a call has run.
+pub(crate) fn alone_line(items: &[Item], running_for: impl Fn(&dove_agents::ItemId) -> Option<Duration>) -> String {
     let since = items.iter().rposition(|item| matches!(item, Item::User { .. })).map_or(items, |ix| &items[ix + 1..]);
     let running = since.iter().rev().find_map(|item| match item {
         Item::Tool(call) => Some(call),
@@ -424,12 +430,34 @@ pub(crate) fn alone_line(items: &[Item]) -> &'static str {
     });
     match running {
         Some(call) if matches!(call.status, ToolStatus::Pending | ToolStatus::Running) => match call.kind {
-            ToolKind::Execute => "Running a command · no other agents",
-            ToolKind::Edit | ToolKind::Delete | ToolKind::Move => "Editing files · no other agents",
-            _ => WORKING_ALONE,
+            ToolKind::Execute => match running_for(&call.id).filter(|ran| *ran >= LONG_COMMAND) {
+                Some(ran) => {
+                    let command = call.input.as_ref().and_then(|input| input.get("command")).and_then(|command| command.as_str());
+                    format!("Running `{}` for {} min", short_command(command.unwrap_or(&call.title)), ran.as_secs() / 60)
+                }
+                None => "Running a command · no other agents".to_owned(),
+            },
+            ToolKind::Edit | ToolKind::Delete | ToolKind::Move => "Editing files · no other agents".to_owned(),
+            _ => WORKING_ALONE.to_owned(),
         },
-        _ => WORKING_ALONE,
+        _ => WORKING_ALONE.to_owned(),
     }
+}
+
+/// A command line as a card names it: its program and the words before
+/// the first option, past a leading `cd <dir> &&` (`cd web && npx vite
+/// preview --port 4173` → `npx vite preview`), three words and 40
+/// characters at most.
+fn short_command(line: &str) -> String {
+    const MAX: usize = 40;
+    let line = line.lines().next().unwrap_or_default().trim();
+    let line = match line.split_once("&&") {
+        Some((first, rest)) if first.trim_start().starts_with("cd ") => rest.trim(),
+        _ => line,
+    };
+    let words: Vec<&str> = line.split_whitespace().take_while(|word| !word.starts_with('-')).take(3).collect();
+    let short = if words.is_empty() { line.split_whitespace().next().unwrap_or_default().to_owned() } else { words.join(" ") };
+    if short.chars().count() > MAX { format!("{}…", short.chars().take(MAX - 1).collect::<String>()) } else { short }
 }
 
 /// Whether the lead, since the last prompt in `items`, changed files or ran
@@ -1962,10 +1990,30 @@ mod tests {
         };
         // A lead running `sleep 45` says so, not "Planning".
         assert!(works_alone(&[user(), running(ToolKind::Execute)]));
-        assert_eq!(alone_line(&[user(), running(ToolKind::Execute)]), "Running a command · no other agents");
-        assert_eq!(alone_line(&[user(), call(ToolKind::Execute), running(ToolKind::Edit)]), "Editing files · no other agents");
-        assert_eq!(alone_line(&[user(), call(ToolKind::Execute)]), WORKING_ALONE, "between steps");
-        assert_eq!(alone_line(&[user(), call(ToolKind::Edit), running(ToolKind::Read)]), WORKING_ALONE);
+        assert_eq!(alone_line(&[user(), running(ToolKind::Execute)], |_| None), "Running a command · no other agents");
+        assert_eq!(alone_line(&[user(), call(ToolKind::Execute), running(ToolKind::Edit)], |_| None), "Editing files · no other agents");
+        assert_eq!(alone_line(&[user(), call(ToolKind::Execute)], |_| None), WORKING_ALONE, "between steps");
+        assert_eq!(alone_line(&[user(), call(ToolKind::Edit), running(ToolKind::Read)], |_| None), WORKING_ALONE);
+        // One running for minutes names itself and its minutes: a server
+        // started in the foreground, a stall, is plain to see.
+        let serving = Item::Tool(ToolCall {
+            status: ToolStatus::Running,
+            input: Some(serde_json::json!({ "command": "cd web && npx vite preview --port 4173 --strictPort", "timeout": 900 })),
+            ..match call(ToolKind::Execute) {
+                Item::Tool(call) => call,
+                _ => unreachable!(),
+            }
+        });
+        let minutes = |m: u64| move |_: &ItemId| Some(Duration::from_secs(m * 60 + 5));
+        assert_eq!(alone_line(&[user(), serving.clone()], minutes(3)), "Running `npx vite preview` for 3 min");
+        assert_eq!(alone_line(&[user(), serving.clone()], |_| Some(Duration::from_secs(119))), "Running a command · no other agents");
+        let titled = |title: &str| match call(ToolKind::Execute) {
+            Item::Tool(call) => Item::Tool(ToolCall { status: ToolStatus::Running, title: title.into(), ..call }),
+            item => item,
+        };
+        assert_eq!(alone_line(&[user(), titled("sleep 600")], minutes(10)), "Running `sleep 600` for 10 min");
+        let long = format!("python3 {}", "x".repeat(60));
+        assert_eq!(alone_line(&[user(), titled(&long)], minutes(2)), format!("Running `python3 {}…` for 2 min", "x".repeat(31)));
     }
 
     /// A task at work in the same folder shares its working tree; one on a
