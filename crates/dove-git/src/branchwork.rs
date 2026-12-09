@@ -11,8 +11,11 @@ use crate::cli;
 /// Changes put aside.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stash {
-    /// Its place in the list: `stash@{index}`.
+    /// Its place in the list when it was read: `stash@{index}`.
     pub index: usize,
+    /// Its commit's id: what Apply and Drop look for, as the list's
+    /// places move when stashes are added or dropped.
+    pub id: String,
     /// What it holds, as named when it was put aside.
     pub name: String,
     /// The branch it was put aside on.
@@ -25,6 +28,16 @@ pub struct Stash {
 impl Stash {
     fn reference(index: usize) -> String {
         format!("stash@{{{index}}}")
+    }
+
+    /// Where this stash is in the list now: it moves when a stash is put
+    /// aside or dropped after the list was read.
+    fn now(&self, root: &Path) -> Result<String> {
+        let ids = cli::git(root, &["stash", "list", "--format=%H"])?;
+        match ids.lines().position(|id| id.trim() == self.id) {
+            Some(index) => Ok(Self::reference(index)),
+            None => anyhow::bail!("“{}” is no longer among the changes put aside.", self.name),
+        }
     }
 }
 
@@ -55,17 +68,18 @@ pub fn parse_subject(subject: &str) -> (Option<String>, String) {
 
 /// Every stash, newest first.
 pub fn stashes(root: &Path) -> Result<Vec<Stash>> {
-    let text = cli::git(root, &["stash", "list", "--format=%gs%x00%ct"])?;
+    let text = cli::git(root, &["stash", "list", "--format=%gs%x00%ct%x00%H"])?;
     let mut stashes = Vec::new();
     for (index, line) in text.lines().enumerate() {
-        let Some((subject, time)) = line.split_once('\0') else { continue };
+        let mut fields = line.split('\0');
+        let (Some(subject), Some(time), Some(id)) = (fields.next(), fields.next(), fields.next()) else { continue };
         let (branch, name) = parse_subject(subject);
         let reference = Stash::reference(index);
         let files = cli::git(root, &["stash", "show", "--include-untracked", "--name-only", &reference])
             .or_else(|_| cli::git(root, &["stash", "show", "--name-only", &reference]))
             .map(|names| names.lines().filter(|name| !name.trim().is_empty()).count())
             .unwrap_or(0);
-        stashes.push(Stash { index, name, branch, time: time.trim().parse().unwrap_or_default(), files });
+        stashes.push(Stash { index, id: id.trim().to_owned(), name, branch, time: time.trim().parse().unwrap_or_default(), files });
     }
     Ok(stashes)
 }
@@ -96,15 +110,15 @@ pub fn stash_push(root: &Path, name: &str, paths: &[String]) -> Result<()> {
     cli::git(root, &args).map(drop)
 }
 
-/// Bring stash `index` back into the working tree, dropping it once it
-/// applied cleanly.
-pub fn stash_apply(root: &Path, index: usize) -> Result<()> {
-    cli::git(root, &["stash", "pop", "--quiet", &Stash::reference(index)]).map(drop)
+/// Bring `stash` back into the working tree, dropping it once it applied
+/// cleanly.
+pub fn stash_apply(root: &Path, stash: &Stash) -> Result<()> {
+    cli::git(root, &["stash", "pop", "--quiet", &stash.now(root)?]).map(drop)
 }
 
-/// Throw stash `index` away.
-pub fn stash_drop(root: &Path, index: usize) -> Result<()> {
-    cli::git(root, &["stash", "drop", "--quiet", &Stash::reference(index)]).map(drop)
+/// Throw `stash` away.
+pub fn stash_drop(root: &Path, stash: &Stash) -> Result<()> {
+    cli::git(root, &["stash", "drop", "--quiet", &stash.now(root)?]).map(drop)
 }
 
 /// One file that differs between two branches.
@@ -260,7 +274,8 @@ pub fn switch_carried(root: &Path, branch: &str, remote: bool, carried: &Carried
     let Err(error) = crate::sync::switch(root, branch, remote) else { return Ok(()) };
     let restored = match carried {
         Carried::Along => Ok(()),
-        Carried::Stashed => stash_apply(root, 0),
+        // Put aside just now: the newest stash.
+        Carried::Stashed => cli::git(root, &["stash", "pop", "--quiet", "stash@{0}"]).map(drop),
         Carried::Committed(made) => crate::sync::undo_commit(root, made).map(drop),
     };
     match restored {
@@ -329,8 +344,8 @@ mod tests {
         let list = stashes(&root).unwrap();
         assert_eq!(list.iter().map(|s| (s.index, s.name.as_str(), s.files)).collect::<Vec<_>>(), [(0, "a.txt", 1), (1, "a.txt and new.txt", 2)]);
         assert_eq!(list[0].branch.as_deref(), Some("main"));
-        stash_drop(&root, 0).unwrap();
-        stash_apply(&root, 0).unwrap();
+        stash_drop(&root, &list[0]).unwrap();
+        stash_apply(&root, &list[1]).unwrap();
         assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "2\n");
         assert!(root.join("new.txt").exists());
         assert!(stashes(&root).unwrap().is_empty());
@@ -396,7 +411,7 @@ mod tests {
         assert!(root.join("gone.txt").exists(), "a staged deletion goes aside");
         assert_eq!(fs::read_to_string(root.join("agent.txt")).unwrap(), "2\n", "an agent's edit stays");
         assert!(root.join("agent new.txt").exists(), "an agent's new file stays");
-        stash_apply(&root, 0).unwrap();
+        stash_apply(&root, &stashes(&root).unwrap()[0]).unwrap();
         assert_eq!(fs::read_to_string(root.join("mine.txt")).unwrap(), "2\n");
         assert!(root.join("mine new.txt").exists() && root.join("new.txt").exists() && !root.join("old.txt").exists() && !root.join("gone.txt").exists());
         let _ = fs::remove_dir_all(&root);
@@ -441,6 +456,28 @@ mod tests {
         assert_eq!(crate::sync::head_now(&root).0, before, "no commit is left behind");
         assert_eq!(cli::git(&root, &["diff", "--cached", "--name-only"]).unwrap().trim(), "a.txt", "its change is staged");
         let _ = fs::remove_dir_all(&tree);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_and_drop_act_on_the_stash_shown_after_another_was_put_aside() {
+        let root = scratch("stash-moved");
+        commit(&root, "a.txt", "1\n");
+        commit(&root, "b.txt", "1\n");
+        fs::write(root.join("a.txt"), "2\n").unwrap();
+        stash_push(&root, "a.txt", &["a.txt".into()]).unwrap();
+        let shown = stashes(&root).unwrap();
+        // Put aside elsewhere (a terminal, an agent) before the list is read again.
+        fs::write(root.join("b.txt"), "2\n").unwrap();
+        cli::git(&root, &["stash", "push", "-q", "-m", "b.txt"]).unwrap();
+        stash_drop(&root, &shown[0]).unwrap();
+        let left = stashes(&root).unwrap();
+        assert_eq!(left.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["b.txt"], "the newer stash stays");
+        let error = stash_apply(&root, &shown[0]).unwrap_err().to_string();
+        assert!(error.contains("no longer"), "{error}");
+        stash_apply(&root, &left[0]).unwrap();
+        assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "2\n");
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "1\n");
         let _ = fs::remove_dir_all(&root);
     }
 }

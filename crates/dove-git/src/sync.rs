@@ -174,13 +174,27 @@ fn am_stopped(git_dir: &Path) -> bool {
     git_dir.join("rebase-apply").join("applying").exists()
 }
 
-/// The git command that goes on with, or cancels, what stopped: `am` or
-/// `rebase`; none for a merge.
+/// The revert or cherry-pick that stopped, if one did: the git command
+/// that goes on with it or cancels it.
+fn picking(git_dir: &Path) -> Option<&'static str> {
+    if git_dir.join("REVERT_HEAD").exists() {
+        Some("revert")
+    } else if git_dir.join("CHERRY_PICK_HEAD").exists() {
+        Some("cherry-pick")
+    } else {
+        None
+    }
+}
+
+/// The git command that goes on with, or cancels, what stopped: `am`,
+/// `rebase`, `revert` or `cherry-pick`; none for a merge.
 fn stopped_command(git_dir: &Path) -> Option<&'static str> {
     if am_stopped(git_dir) {
         Some("am")
+    } else if rebase_dir(git_dir).is_some() {
+        Some("rebase")
     } else {
-        rebase_dir(git_dir).map(|_| "rebase")
+        picking(git_dir)
     }
 }
 
@@ -204,6 +218,10 @@ pub struct MergeState {
     /// patch, cancelling puts the branch back. Your branch is git's "ours",
     /// as in a merge.
     pub am: bool,
+    /// A `git revert` or `git cherry-pick` stopped ("revert",
+    /// "cherry-pick"): finishing commits it, cancelling puts the branch
+    /// back. Your branch is git's "ours", as in a merge.
+    pub picking: Option<&'static str>,
     /// It brings the remote's commits in (a pull, or a merge of a remote
     /// branch), not one local branch into another.
     pub pull: bool,
@@ -239,6 +257,11 @@ pub fn merge_state(root: &Path) -> Result<Option<MergeState>> {
         if am_stopped(&git_dir) {
             return am_state(root, &git_dir);
         }
+        if rebase_dir(&git_dir).is_none()
+            && let Some(command) = picking(&git_dir)
+        {
+            return pick_state(root, &git_dir, command);
+        }
         return rebase_state(root, &git_dir);
     };
     let head = head.lines().next().unwrap_or_default().trim().to_owned();
@@ -252,7 +275,7 @@ pub fn merge_state(root: &Path) -> Result<Option<MergeState>> {
     let remotes = remote_urls(root);
     let conflicted = conflicted_in(&message);
     let deleted = deleted_in(root, false)?;
-    Ok(Some(MergeState { conflicts, conflicted, merged, theirs: merged_name(&message, &remotes), rebase: false, am: false, pull: pulls(&message), author, time, deleted }))
+    Ok(Some(MergeState { conflicts, conflicted, merged, theirs: merged_name(&message, &remotes), rebase: false, am: false, picking: None, pull: pulls(&message), author, time, deleted }))
 }
 
 /// Whether git's merge `message` is a pull's ("Merge branch 'main' of
@@ -335,7 +358,7 @@ fn rebase_state(root: &Path, git_dir: &Path) -> Result<Option<MergeState>> {
     let author = fields.next().unwrap_or_default().to_owned();
     let time = fields.next().and_then(|time| time.parse().ok()).unwrap_or(0);
     let deleted = deleted_in(root, true)?;
-    Ok(Some(MergeState { conflicted: conflicts.clone(), conflicts, merged, theirs, rebase: true, am: false, pull, author, time, deleted }))
+    Ok(Some(MergeState { conflicted: conflicts.clone(), conflicts, merged, theirs, rebase: true, am: false, picking: None, pull, author, time, deleted }))
 }
 
 /// A `git am` that stopped on a patch, as a [`MergeState`]: "theirs" is the
@@ -353,7 +376,26 @@ fn am_state(root: &Path, git_dir: &Path) -> Result<Option<MergeState>> {
     let since = cli::git(root, &["rev-parse", &format!("--since={}", field("GIT_AUTHOR_DATE"))]).unwrap_or_default();
     let time = since.trim().strip_prefix("--max-age=").and_then(|time| time.parse().ok()).unwrap_or(0);
     let deleted = deleted_in(root, false)?;
-    Ok(Some(MergeState { conflicted: conflicts.clone(), conflicts, merged, theirs: "the patch".into(), rebase: false, am: true, pull: false, author: field("GIT_AUTHOR_NAME"), time, deleted }))
+    Ok(Some(MergeState { conflicted: conflicts.clone(), conflicts, merged, theirs: "the patch".into(), rebase: false, am: true, picking: None, pull: false, author: field("GIT_AUTHOR_NAME"), time, deleted }))
+}
+
+/// A revert or cherry-pick (`command`) that stopped, as a [`MergeState`]:
+/// "theirs" is the commit it undoes or brings over, by its author.
+fn pick_state(root: &Path, git_dir: &Path, command: &'static str) -> Result<Option<MergeState>> {
+    let head = if command == "revert" { "REVERT_HEAD" } else { "CHERRY_PICK_HEAD" };
+    let id = fs::read_to_string(git_dir.join(head)).unwrap_or_default().trim().to_owned();
+    let conflicts = unmerged(root)?;
+    let merged = merged_cleanly(root, &conflicts);
+    let message = fs::read_to_string(git_dir.join("MERGE_MSG")).unwrap_or_default();
+    let conflicted = conflicted_in(&message);
+    let about = cli::git(root, &["log", "-1", "--format=%an%x00%at%x00%h", &id]).unwrap_or_default();
+    let mut fields = about.trim_end().split('\0');
+    let author = fields.next().unwrap_or_default().to_owned();
+    let time = fields.next().and_then(|time| time.parse().ok()).unwrap_or(0);
+    let short = fields.next().unwrap_or_default();
+    let theirs = if command == "revert" { format!("the revert of {short}") } else { short.to_owned() };
+    let deleted = deleted_in(root, false)?;
+    Ok(Some(MergeState { conflicts, conflicted, merged, theirs, rebase: false, am: false, picking: Some(command), pull: false, author, time, deleted }))
 }
 
 /// The files under "# Conflicts:" in git's merge message.
@@ -423,8 +465,9 @@ fn remote_urls(root: &Path) -> Vec<(String, String)> {
 }
 
 /// Finish the stopped merge with git's own message, once nothing is left
-/// to resolve; a stopped rebase (or `git am`) goes on with its next commit.
-/// Returns the new commit's short id.
+/// to resolve; a stopped rebase (or `git am`) goes on with its next commit,
+/// a stopped revert or cherry-pick commits. Returns the new commit's short
+/// id.
 pub fn finish_merge(root: &Path) -> Result<String> {
     if let Some(command) = stopped_command(&git_dir(root)?) {
         if let Err(error) = cli::git(root, &[command, "--continue"]) {
@@ -440,8 +483,8 @@ pub fn finish_merge(root: &Path) -> Result<String> {
     Ok(cli::git(root, &["rev-parse", "--short", "HEAD"])?.trim().to_owned())
 }
 
-/// Cancel the stopped merge, rebase or `git am`: everything goes back to
-/// before the pull.
+/// Cancel the stopped merge, rebase, `git am`, revert or cherry-pick:
+/// everything goes back to before it.
 pub fn abort_merge(root: &Path) -> Result<()> {
     if let Some(command) = stopped_command(&git_dir(root)?) {
         return cli::git(root, &[command, "--abort"]).map(drop);
@@ -737,9 +780,15 @@ pub fn check_out_commit(root: &Path, id: &str) -> Result<()> {
     cli::git(root, &["switch", "--quiet", "--detach", id]).map(drop)
 }
 
-/// Add a commit that undoes commit `id`.
+/// Add a commit that undoes commit `id`. When it conflicts, the revert
+/// stops for its conflicts to be resolved (see [`merge_state`]).
 pub fn revert(root: &Path, id: &str) -> Result<String> {
-    cli::git(root, &["revert", "--no-edit", id])?;
+    if let Err(error) = cli::git(root, &["revert", "--no-edit", id]) {
+        if git_dir(root).is_ok_and(|dir| picking(&dir) == Some("revert")) {
+            bail!("Undoing this commit conflicts with changes made since: pick what to keep, then commit the revert, or cancel it.");
+        }
+        return Err(error);
+    }
     Ok(cli::git(root, &["rev-parse", "--short", "HEAD"])?.trim().to_owned())
 }
 
@@ -1616,6 +1665,49 @@ mod tests {
         fs::create_dir_all(root.join("c")).unwrap();
         commit(&root, "c/d.txt", "1");
         assert_eq!(tracked_files(&root), 3);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_revert_that_conflicts_stops_and_can_be_finished_or_cancelled() {
+        let root = scratch("revert");
+        commit(&root, "f.txt", "a\nold\nz\n");
+        commit(&root, "f.txt", "a\nnew\nz\n");
+        let undone = cli::git(&root, &["rev-parse", "HEAD"]).unwrap().trim().to_owned();
+        commit(&root, "f.txt", "a\nnewer\nz\n");
+
+        let error = revert(&root, &undone).unwrap_err().to_string();
+        assert!(error.contains("pick what to keep"), "{error}");
+        let state = merge_state(&root).unwrap().unwrap();
+        assert_eq!(state.picking, Some("revert"));
+        assert!(!state.rebase && !state.am && !state.pull);
+        assert_eq!(state.conflicts, ["f.txt"]);
+        assert_eq!(state.author, "Dove Test");
+        assert!(state.theirs.starts_with("the revert of "), "{}", state.theirs);
+        // Your branch is the first section, as in a merge.
+        let text = fs::read_to_string(root.join("f.txt")).unwrap();
+        let Some(Region::Conflict { ours, theirs, .. }) = conflict_regions(&text).into_iter().find(|region| matches!(region, Region::Conflict { .. })) else { panic!("{text}") };
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[state.sides(ours, theirs).0], ["newer"]);
+        abort_merge(&root).unwrap();
+        assert_eq!(merge_state(&root).unwrap(), None);
+        assert_eq!(fs::read_to_string(root.join("f.txt")).unwrap(), "a\nnewer\nz\n");
+
+        assert!(revert(&root, &undone).is_err());
+        fs::write(root.join("f.txt"), "a\nold\nz\n").unwrap();
+        mark_resolved(&root, "f.txt").unwrap();
+        finish_merge(&root).unwrap();
+        assert_eq!(merge_state(&root).unwrap(), None);
+        assert_eq!(cli::git(&root, &["rev-list", "--count", "HEAD"]).unwrap().trim(), "4", "the revert is a commit");
+        assert!(cli::git(&root, &["log", "-1", "--format=%s"]).unwrap().starts_with("Revert "));
+
+        // A cherry-pick stopped outside dove is finished the same way.
+        cli::git(&root, &["switch", "-q", "-c", "other", &undone]).unwrap();
+        assert!(cli::git(&root, &["cherry-pick", "main"]).is_err());
+        let state = merge_state(&root).unwrap().unwrap();
+        assert_eq!((state.picking, state.conflicts.as_slice()), (Some("cherry-pick"), &["f.txt".to_owned()][..]));
+        abort_merge(&root).unwrap();
+        assert_eq!(merge_state(&root).unwrap(), None);
         let _ = fs::remove_dir_all(&root);
     }
 }

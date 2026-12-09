@@ -490,10 +490,25 @@ impl ChangesPage {
         .detach();
     }
 
-    fn apply_stash(&mut self, index: usize, drop: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// Drop asks first: what was put aside is gone with it.
+    fn ask_drop_stash(&mut self, stash: Stash, window: &mut Window, cx: &mut Context<Self>) {
+        let asked = crate::chrome::confirm::Confirm::new(format!("Drop “{}”?", stash.name))
+            .detail("The changes put aside are thrown away.")
+            .danger("Drop")
+            .cancel("Keep")
+            .ask(window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if asked.await == Some(0) {
+                let _ = this.update_in(cx, |this, window, cx| this.apply_stash(stash, true, window, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn apply_stash(&mut self, stash: Stash, drop: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.run_git(
             if drop { "Dropping" } else { "Applying" },
-            move |root| if drop { branchwork::stash_drop(&root, index) } else { branchwork::stash_apply(&root, index) },
+            move |root| if drop { branchwork::stash_drop(&root, &stash) } else { branchwork::stash_apply(&root, &stash) },
             |this, result, window, cx| {
                 this.read_stashes(cx);
                 report(this, result, window, cx);
@@ -540,7 +555,7 @@ impl ChangesPage {
             div().flex().flex_none().items_center().pt(px(12.)).pb(px(4.)).px(px(14.)).child(crate::kit::section_label(format!("Put aside \u{b7} {}", self.side.work.stashes.len()), t.text_muted)),
         );
         for stash in &self.side.work.stashes {
-            let index = stash.index;
+            let (index, apply, dropped) = (stash.index, stash.clone(), stash.clone());
             let name = match &stash.branch {
                 Some(branch) if Some(branch) != current.as_ref() => format!("{}, from {branch}", stash.name),
                 _ => stash.name.clone(),
@@ -566,7 +581,7 @@ impl ChangesPage {
                             .child(div().line_clamp(2).text_size(px(12.5)).line_height(px(17.)).text_color(t.text).child(name))
                             .child(div().text_size(px(11.5)).text_color(t.text_muted).child(format!("{} \u{b7} {files}", stash_age(now - stash.time)))),
                     )
-                    .child(Btn::new(("changes-stash-apply", index), "Apply").on_click(cx.listener(move |this, _, window, cx| this.apply_stash(index, false, window, cx))))
+                    .child(Btn::new(("changes-stash-apply", index), "Apply").on_click(cx.listener(move |this, _, window, cx| this.apply_stash(apply.clone(), false, window, cx))))
                     .child(
                         div()
                             .id(("changes-stash-drop", index))
@@ -575,7 +590,7 @@ impl ChangesPage {
                             .text_color(t.text_muted)
                             .cursor_pointer()
                             .hover(|this| this.text_color(t.text))
-                            .on_click(cx.listener(move |this, _, window, cx| this.apply_stash(index, true, window, cx)))
+                            .on_click(cx.listener(move |this, _, window, cx| this.ask_drop_stash(dropped.clone(), window, cx)))
                             .child("Drop"),
                     ),
             );

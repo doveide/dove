@@ -212,7 +212,8 @@ pub fn create(root: &Path, name: &str) -> Result<()> {
 
 /// Start `name` at HEAD in a worktree of its own under `trees`, for a task
 /// to work in: the checkout at `root` and its changes stay as they are,
-/// and the branch menu lists it among the agents' branches. Its folder.
+/// and the branch menu lists it among the agents' branches. No hooks run.
+/// Its folder.
 pub fn create_worktree(root: &Path, name: &str, trees: &Path) -> Result<PathBuf> {
     let name = name.trim();
     if !crate::panes::flow::git::is_valid_branch_name(name) {
@@ -220,7 +221,7 @@ pub fn create_worktree(root: &Path, name: &str, trees: &Path) -> Result<PathBuf>
     }
     std::fs::create_dir_all(trees)?;
     let tree = trees.join(name.replace('/', "-"));
-    git_checked(root, &["worktree", "add", "-q", "-b", name, &tree.to_string_lossy(), "HEAD"])?;
+    dove_git::worktree::add_branch(root, &tree, name, "HEAD")?;
     Ok(tree)
 }
 

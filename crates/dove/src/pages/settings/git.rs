@@ -87,7 +87,7 @@ pub const SETTINGS: &[Setting] = &[
         .words("commit message write it ai style conventional")
         .project(),
     Setting::new("git.sign_commits", Page::Git, "Committing", "Sign commits", Def::Null, Control::Block(sign_row))
-        .desc("Uses your SSH key.")
+        .desc("Uses the GPG key git already signs with, or else your SSH key.")
         .words("gpg ssh signature verified signing"),
     Setting::new("git.default_branch", Page::Git, "Committing", "Default branch for new projects", Def::Null, Control::Block(branch_row))
         .words("init main master trunk defaultBranch"),
