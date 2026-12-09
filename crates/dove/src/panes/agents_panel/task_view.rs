@@ -607,14 +607,18 @@ impl TaskView {
                     self.send(text, attachments, window, cx);
                 }
             }
-            ComposerEvent::Stop => match self.agent.clone() {
+            ComposerEvent::Stop { ask } => match self.agent.clone() {
                 Some(agent) => {
                     let name = tasks::find_agent(self.session.read(cx).subagents(), &agent).map_or(agent, |found| Arc::from(found.name.as_str()));
-                    self.session.update(cx, |session, cx| {
-                        session.command(dove_agents::Command::StopWorker { name, reason: "The user pressed Stop in this agent's chat.".into() }, cx);
+                    let question = ask.then(|| (format!("Stop {name}?"), "It stops where it is. What it changed is kept."));
+                    let session = self.session.clone();
+                    confirm_stop(question, window, cx, move |cx| {
+                        session.update(cx, |session, cx| {
+                            session.command(dove_agents::Command::StopWorker { name, reason: "The user pressed Stop in this agent's chat.".into() }, cx);
+                        });
                     });
                 }
-                None => self.stop_task(window, cx),
+                None => self.stop_task(*ask, window, cx),
             },
             // The runtime lets a call waiting on the task run once Always
             // allow allows it; a guard's pause or a question still waits.
@@ -633,28 +637,14 @@ impl TaskView {
         }
     }
 
-    /// Stop the task: its turn and every agent under it. With agents at
-    /// work it asks first, so a key meant for something else never stops
-    /// a team.
-    fn stop_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Stop the task: its turn and every agent under it. It asks first when
+    /// agents are at work or Esc asked for it (`ask`), so a key meant for
+    /// something else never ends work; Stop clicked on a task working alone
+    /// stops at once.
+    fn stop_task(&mut self, ask: bool, window: &mut Window, cx: &mut Context<Self>) {
         let working = self.session.read(cx).subagents().iter().filter(|agent| crate::agents::is_running(&agent.status)).count();
         let session = self.session.clone();
-        let Some(question) = stop_question(working) else {
-            session.update(cx, |session, cx| session.cancel(cx));
-            return;
-        };
-        let answer = Confirm::new(question)
-            .detail("They stop where they are. What they changed is kept, and Resume goes on from there.")
-            .danger("Stop")
-            .cancel("Keep working")
-            .ask(window, cx);
-        window
-            .spawn(cx, async move |cx| {
-                if let Some(0) = answer.await {
-                    let _ = cx.update(|_, cx| session.update(cx, |session, cx| session.cancel(cx)));
-                }
-            })
-            .detach();
+        confirm_stop(stop_question(working, ask), window, cx, move |cx| session.update(cx, |session, cx| session.cancel(cx)));
     }
 
     /// Send `text` to the task, making a pending rewind final first.
@@ -1954,14 +1944,31 @@ pub(crate) fn held_card(held: crate::ai::queue::Held, t: &Tokens) -> AnyElement 
         .into_any_element()
 }
 
-/// What Stop asks before it stops a task with `working` agents at work;
-/// `None`: nothing to ask, it stops.
-fn stop_question(working: usize) -> Option<String> {
+/// What Stop asks before it stops a task with `working` agents at work, or
+/// one Esc asked to stop (`ask`): the question and the line under it.
+/// `None`: nothing to ask, it stops (Stop clicked on a task working alone).
+fn stop_question(working: usize, ask: bool) -> Option<(String, &'static str)> {
+    const TEAM: &str = "They stop where they are. What they changed is kept, and Resume goes on from there.";
     match working {
+        0 if ask => Some(("Stop this task?".into(), "It stops where it is. What it changed is kept, and Resume goes on from there.")),
         0 => None,
-        1 => Some("Stop this task and its agent?".into()),
-        count => Some(format!("Stop this task and its {count} agents?")),
+        1 => Some(("Stop this task and its agent?".into(), TEAM)),
+        count => Some((format!("Stop this task and its {count} agents?"), TEAM)),
     }
+}
+
+/// Ask `question` (Stop / Keep working; Enter stops, Esc keeps it working),
+/// then `stop`; without a question, `stop` at once.
+fn confirm_stop(question: Option<(String, &'static str)>, window: &mut Window, cx: &mut App, stop: impl FnOnce(&mut App) + 'static) {
+    let Some((title, detail)) = question else { return stop(cx) };
+    let answer = Confirm::new(title).detail(detail).danger("Stop").cancel("Keep working").default_choice(0).ask(window, cx);
+    window
+        .spawn(cx, async move |cx| {
+            if let Some(0) = answer.await {
+                let _ = cx.update(|_, cx| stop(cx));
+            }
+        })
+        .detach();
 }
 
 /// The group the chat's drop highlight follows.
@@ -2014,10 +2021,14 @@ mod tests {
     use super::{context_after, draft_of, edited_since, join_and, pretty_model, replying, stop_question};
 
     #[test]
-    fn stopping_a_team_at_work_asks_first() {
-        assert_eq!(stop_question(0), None);
-        assert_eq!(stop_question(1).as_deref(), Some("Stop this task and its agent?"));
-        assert_eq!(stop_question(2).as_deref(), Some("Stop this task and its 2 agents?"));
+    fn stopping_a_team_at_work_or_by_escape_asks_first() {
+        let title = |working, ask| stop_question(working, ask).map(|(title, _)| title);
+        // Stop clicked on a task working alone stops at once.
+        assert_eq!(title(0, false), None);
+        // Esc never stops work without asking, a task working alone too.
+        assert_eq!(title(0, true).as_deref(), Some("Stop this task?"));
+        assert_eq!(title(1, false).as_deref(), Some("Stop this task and its agent?"));
+        assert_eq!(title(2, true).as_deref(), Some("Stop this task and its 2 agents?"));
     }
 
     #[test]

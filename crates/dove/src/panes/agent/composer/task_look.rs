@@ -4,8 +4,8 @@
 //! context chips ("gutter.rs 46–48", "+ Context") with the context ring and
 //! its percentage at the right, the prompt, and the bar: Ask / Always
 //! allow, the model ("Opus 5.5"), the mic and send. While the task works
-//! send is Stop (Esc; with what Ask / Always allow do showing, Esc only
-//! closes that). Hovering Ask / Always allow shows what each does
+//! send is Stop, and Esc asks to stop it (with what Ask / Always allow do
+//! showing, Esc only closes that). Hovering Ask / Always allow shows what each does
 //! (33355 "Hover Ask / Always allow").
 
 use gpui_kit::assets::IconName;
@@ -341,13 +341,14 @@ impl Composer {
             // Above the button, its right edge on the button's (the panel's
             // edge is right there).
             .managed_tooltip_aligned(gpui_kit::component::Placement::Top, gpui_kit::base::Align::End, move |window, cx| {
-                let (label, key) = if stops { ("Stop", "escape") } else { ("Send", "enter") };
-                Tooltip::new(label).key_binding(Keystroke::parse(key).ok().map(Kbd::new)).build(window, cx)
+                // Esc asks to stop; the button stops.
+                let tooltip = if stops { Tooltip::new("Stop") } else { Tooltip::new("Send").key_binding(Keystroke::parse("enter").ok().map(Kbd::new)) };
+                tooltip.build(window, cx)
             })
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 cx.stop_propagation();
                 if stops {
-                    cx.emit(ComposerEvent::Stop);
+                    cx.emit(ComposerEvent::Stop { ask: false });
                 } else if this.dictation.is_some() {
                     this.finish_dictation(true, cx);
                 } else {
@@ -368,7 +369,8 @@ impl Composer {
     }
 
     /// Esc in the task's box: it closes what Ask and Always allow do when
-    /// that shows; else, while the task works and nothing is typed, Stop.
+    /// that shows; else, while the task works and nothing is typed, it
+    /// asks to stop it (never stops at once: a stray Esc ends no work).
     pub(super) fn task_escape(&mut self, cx: &mut Context<Self>) -> bool {
         if self.task.is_none() {
             return false;
@@ -379,7 +381,7 @@ impl Composer {
                 self.permission_tip = [false; 2];
                 cx.notify();
             }
-            TaskEscape::Stop => cx.emit(ComposerEvent::Stop),
+            TaskEscape::Stop => cx.emit(ComposerEvent::Stop { ask: true }),
             TaskEscape::Ignore => return false,
         }
         true

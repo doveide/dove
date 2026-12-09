@@ -153,7 +153,9 @@ pub enum ComposerEvent {
     /// runs) delivers it into the running turn; otherwise it starts a turn,
     /// or queues behind the running one.
     Submit { text: String, attachments: Vec<Attachment>, steer: bool },
-    Stop,
+    /// Stop the task (or the agent whose chat it is). `ask`: Esc asked for
+    /// it, so the task asks first; Stop clicked stops at once.
+    Stop { ask: bool },
     /// Open the model picker at [`Composer::model_anchor`].
     ModelPicker,
     /// Open the flow picker at [`Composer::flow_anchor`].
