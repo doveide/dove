@@ -78,7 +78,7 @@ impl AgentsPage {
                 (anchor, 240., self.done_menu(card, &t, cx))
             }
             Popup::PastMenu { past, anchor } => (anchor, 240., self.past_menu(&past, &t, cx)),
-            Popup::Agent { session, agent, anchor } => (anchor, 310., self.agent_popover(&session, &agent, &t, cx)?),
+            Popup::Agent { session, agent, anchor, .. } => (anchor, 310., self.agent_popover(&session, &agent, &t, cx)?),
             Popup::Files { session, request, files, anchor } => {
                 let card = card_of(&session)?;
                 (anchor, 330., self.files_popover(card, &request, &files, &t, cx)?)
