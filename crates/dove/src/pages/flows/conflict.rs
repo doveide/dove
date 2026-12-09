@@ -46,10 +46,18 @@ fn read(path: &Path, models: &Models) -> Result<Read, String> {
     let root = git::toplevel(path).ok_or("The flow isn't in a git repository.")?;
     let rel = git::relative(&root, path);
     let side = |stage: &str| git::show(&root, stage, &rel).ok_or_else(|| format!("git has no {stage} side of {rel}"));
-    let (base, yours, theirs) = (side(":1")?, side(":2")?, side(":3")?);
+    // A rebase replays your commit onto the upstream: git's "ours" is the
+    // upstream there, and the other person is whoever wrote it.
+    let state = dove_git::sync::merge_state(&root).ok().flatten();
+    let (yours_stage, theirs_stage) = state.as_ref().map_or((":2", ":3"), dove_git::sync::MergeState::stages);
+    let (base, yours, theirs) = (side(":1")?, side(yours_stage)?, side(theirs_stage)?);
     let (base, yours, theirs) = merge::parse_stages(&base, &yours, &theirs).ok_or("One side doesn't read as a flow.")?;
     let merge = merge::merge(&base, &yours, &theirs, &|selector| models.name(selector));
-    let name = git::their_author(&root).map(|name| name.split_whitespace().next().unwrap_or_default().to_owned()).filter(|name| !name.is_empty());
+    let author = match state {
+        Some(state) => Some(state.author),
+        None => git::their_author(&root),
+    };
+    let name = author.map(|name| name.split_whitespace().next().unwrap_or_default().to_owned()).filter(|name| !name.is_empty());
     Ok(Read { root, rel, merge, theirs: name.unwrap_or_else(|| "Theirs".into()), yours_flow: yours, theirs_flow: theirs })
 }
 
