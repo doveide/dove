@@ -85,7 +85,11 @@ impl FilePanel {
         let place = self.deps.project.read(cx).relative(&self.path).unwrap_or_else(|| self.path.to_string_lossy().into_owned());
         let prompt = super::inline_edit::change_prompt(&text, &lines, &question, &place, crate::panes::language_for(&self.path));
         let (sender, receiver) = smol::channel::unbounded::<(bool, String)>();
+        let never_send = crate::ai::never_send(Some(self.deps.project.read(cx).root()), &self.path);
         let work = cx.background_executor().spawn(async move {
+            if never_send {
+                anyhow::bail!(crate::ai::NEVER_SENT);
+            }
             dove_agents::native::complete_priced(ROLE, SYSTEM, &prompt, |event| {
                 let _ = match event {
                     dove_agents::native::Streamed::Model(name) => sender.try_send((true, name.to_owned())),

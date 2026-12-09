@@ -617,6 +617,9 @@ impl ChangesPage {
         let theme = cx.theme().highlight_theme.clone();
         self.conflict.combined = Some(Combined::Running);
         let job = cx.background_executor().spawn(async move {
+            if crate::ai::never_send(Some(&root), &root.join(&path)) {
+                return Err(crate::ai::NEVER_SENT.to_string());
+            }
             let text = std::fs::read_to_string(root.join(&path)).map_err(|error| error.to_string())?;
             let lines: Vec<&str> = text.lines().collect();
             let Some(Region::Conflict { lines: span, ours, theirs: other, .. }) = conflict_regions(&text).into_iter().find(|region| matches!(region, Region::Conflict { .. })) else {
