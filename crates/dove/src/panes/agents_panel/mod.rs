@@ -321,7 +321,7 @@ impl AgentsPanel {
         tasks::load_models(cx);
         let this = cx.weak_entity();
         let list = cx.new(|cx| list::TasksList::new(this.clone(), window, cx));
-        let new_task = cx.new(|cx| NewTask::new(window, cx));
+        let new_task = cx.new(|cx| NewTask::new(deps.project.clone(), window, cx));
         let store = AgentStore::global(cx);
         let subscriptions = vec![
             cx.subscribe_in(&new_task, window, |this, _, event: &NewTaskEvent, window, cx| match event {

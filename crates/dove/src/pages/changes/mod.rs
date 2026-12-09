@@ -352,10 +352,12 @@ impl ChangesPage {
         self.observed.insert(set.entity_id(), subscription);
     }
 
-    /// Every task with changes nobody kept or undone yet, newest first.
+    /// Every task of the page's project with changes nobody kept or undone
+    /// yet, newest first.
     fn groups(&mut self, cx: &mut Context<Self>) -> Vec<Group> {
         let mut groups = Vec::new();
-        for task in tasks::tasks(cx) {
+        let root = self.deps.project.read(cx).root().to_path_buf();
+        for task in tasks::tasks_of(Some(&root), cx) {
             if task.files == 0 && sessions::existing(&task.session, cx).is_none() {
                 continue;
             }
@@ -660,10 +662,11 @@ pub(super) fn task_files(session: &Entity<AgentSession>, set: &Entity<ChangeSet>
 }
 
 /// The Changes tab's count: the working tree's changed files (`changed`)
-/// less those of tasks ready to review, which wait under Review rather
-/// than as changes to commit; the same files "Not committed yet" counts.
-pub fn tab_count(changed: usize, cx: &App) -> usize {
-    let ready: usize = tasks::tasks(cx)
+/// less those of the project's (at `root`) tasks ready to review, which
+/// wait under Review rather than as changes to commit; the same files "Not
+/// committed yet" counts.
+pub fn tab_count(changed: usize, root: &std::path::Path, cx: &App) -> usize {
+    let ready: usize = tasks::tasks_of(Some(root), cx)
         .iter()
         .filter(|task| task.column == tasks::Column::ReadyToReview)
         .filter_map(|task| sessions::existing(&task.session, cx))

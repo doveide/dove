@@ -2742,10 +2742,15 @@ pub(crate) mod tests {
     /// Install a store that knows no agent and reads nothing from disk,
     /// for what looks the global one up.
     pub(crate) fn install_store(cx: &mut App) {
+        install_store_with(Vec::new(), cx);
+    }
+
+    /// [`install_store`] holding `sessions`, latest first.
+    pub(crate) fn install_store_with(sessions: Vec<Entity<AgentSession>>, cx: &mut App) {
         let store = cx.new(|_| AgentStore {
             flock: None,
             loading: false,
-            sessions: Vec::new(),
+            sessions,
             session_subscriptions: HashMap::new(),
             mcp_servers: Vec::new(),
             project: None,

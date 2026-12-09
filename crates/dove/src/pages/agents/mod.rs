@@ -160,7 +160,7 @@ impl AgentsPage {
     pub fn new(deps: PaneDeps, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search tasks"));
         let new_task = cx.new(|cx| {
-            let mut new_task = NewTask::new(window, cx);
+            let mut new_task = NewTask::new(deps.project.clone(), window, cx);
             new_task.show_flow_chip(cx);
             new_task
         });
@@ -391,12 +391,13 @@ impl AgentsPage {
 
     // ----- What the board shows -----
 
-    /// Every task with what its card needs, needs-you first, then by
-    /// latest activity.
+    /// Every task of the page's project (a window behind another shows its
+    /// own, not the front one's) with what its card needs, needs-you first,
+    /// then by latest activity.
     fn cards(&self, cx: &App) -> Vec<card::Card> {
         let today = chrono::Local::now().date_naive();
         let now = SystemTime::now();
-        tasks::tasks(cx)
+        tasks::tasks_of(Some(self.deps.project.read(cx).root()), cx)
             .into_iter()
             .map(|task| {
                 let mut card = card(task, today, now, &self.chat_times, cx);
@@ -1487,5 +1488,37 @@ mod tests {
         assert_eq!(phase_of(false, true, true, Column::Working, &building), Phase::Underway, "handed out: its agents show");
         assert_eq!(phase_of(true, false, true, Column::Working, &building), Phase::Queued);
         assert_eq!(phase_of(false, false, false, Column::Working, &[user("go"), call(ToolKind::Search)]), Phase::Planning);
+    }
+
+    /// #300: a window behind another (whose project `PaneDeps` names) shows
+    /// its own project's tasks on its board, and its box names its own
+    /// project.
+    #[test]
+    fn a_board_behind_another_window_shows_its_own_projects_tasks() {
+        let cx = gpui_test::TestAppContext::single();
+        let window = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            let ours = cx.new(|_| crate::agents::tests::session_in("/work/markdown-editor"));
+            let theirs = cx.new(|_| crate::agents::tests::session_in("/work/minecraft-clone"));
+            crate::agents::tests::install_store_with(vec![theirs, ours.clone()], cx);
+            let project = |root: &str, cx: &mut App| cx.new(|cx| crate::project::Project::new(PathBuf::from(root), cx));
+            let front = project("/work/minecraft-clone", cx);
+            cx.set_global(PaneDeps { project: front, workspace: WeakEntity::new_invalid() });
+            let own = project("/work/markdown-editor", cx);
+            let window = cx
+                .open_window(WindowOptions::default(), |window, cx| {
+                    cx.new(|cx| AgentsPage::new(PaneDeps { project: own, workspace: WeakEntity::new_invalid() }, window, cx))
+                })
+                .expect("the test platform opens windows");
+            (window, ours)
+        });
+        let (window, ours) = window;
+        cx.update(|cx| {
+            let page = window.read(cx).expect("the window is open");
+            let cards: Vec<EntityId> = page.cards(cx).iter().map(|card| card.task.session.entity_id()).collect();
+            assert_eq!(cards, vec![ours.entity_id()], "its own project's task, not the front one's");
+            assert_eq!(page.new_task.read(cx).project_dir(cx), PathBuf::from("/work/markdown-editor"));
+        });
     }
 }
