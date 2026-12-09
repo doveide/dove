@@ -1,9 +1,10 @@
-//! When the built-in flow lets an agent start a review agent. The lead works
-//! alone by default, and a review pays for itself only when the user asked
-//! for one or the change is large and risky; below that bar `task` declines
-//! the call with a note that tells the agent to check its work itself. A
-//! user's flow reviews as it was built to, so this is the built-in flow's
-//! rule only.
+//! When the built-in flow reviews. The lead works alone by default, and a
+//! review pays for itself only when the user asked for one or the change is
+//! large and risky. Below that bar `task` declines a review agent with a
+//! note that tells the agent to check its work itself; above it, a lead
+//! that finishes without one gets Default team's reviewer started on its
+//! change ([`reviews_on_its_own`]). A user's flow reviews as it was built
+//! to, so this is the built-in flow's rule only.
 
 use std::{path::Path, sync::LazyLock};
 
@@ -89,7 +90,7 @@ impl Change {
         change
     }
 
-    fn calls_for_review(&self) -> bool {
+    pub(crate) fn calls_for_review(&self) -> bool {
         self.files >= REVIEW_MIN_FILES || self.lines >= REVIEW_MIN_LINES || self.sensitive
     }
 }
@@ -143,21 +144,67 @@ pub(crate) fn review_declined(tasks: &[TaskSpec], asked: bool, change: impl FnOn
     Some(note)
 }
 
+/// Whether a flow node's `role` reviews (Default team's `reviewer`).
+pub(crate) fn is_reviewer(role: &str) -> bool {
+    REVIEWS.is_match(role)
+}
+
+/// Whether Default team's reviewer starts by itself on `change`, the lead's
+/// turn done and nothing having reviewed it: the change is large or risky,
+/// or the user asked for a review (`asked`) and something changed.
+pub(crate) fn reviews_on_its_own(change: &Change, asked: bool) -> bool {
+    change.calls_for_review() || (asked && change.files > 0)
+}
+
+/// What the reviewer that starts by itself is asked to do.
+pub(crate) fn review_brief(change: &Change) -> String {
+    format!(
+        "The lead finished a change on its own: {} file(s) changed or added, {} line(s). Review it: read `git status`, \
+         `git diff HEAD` and the new files, run the checks that cover it, then return your verdict with concrete \
+         issues (file, line, what is wrong and why).",
+        change.files, change.lines,
+    )
+}
+
+/// What the chat says as that reviewer starts.
+pub(crate) fn review_notice(change: &Change) -> String {
+    format!(
+        "The lead changed {} file(s), {} line(s) without a review: Default team's reviewer checks it, and the lead \
+         gets its findings.",
+        change.files, change.lines,
+    )
+}
+
 /// Why the built-in flow's agent `role` was skipped (the lead handed it
-/// nothing), for the run's record of its node. A review agent's says that
-/// nothing reviewed the lead's work, and when this team reviews.
+/// nothing), for the run's record of its node. A review agent's, when the
+/// lead's turn never ended for dove to measure its change ([`not_reviewed`]
+/// says why otherwise), says so.
 pub(crate) fn not_handed_work(role: &str) -> String {
     if REVIEWS.is_match(role) {
-        format!(
-            "Nothing reviewed the lead's work: it didn't hand it to the {role}. Unless you ask for a review, Default \
-             team reviews only a large or risky change ({REVIEW_MIN_FILES} or more files changed or added, \
-             {REVIEW_MIN_LINES} or more changed lines, or security-sensitive code)."
-        )
+        format!("Nothing reviewed the lead's work: the run ended before the lead finished, so the {role} didn't start.")
     } else {
         format!(
             "The lead did the work itself and handed none to the {role}: it hands out only independent parts big \
              enough to pay for another agent."
         )
+    }
+}
+
+/// Why the reviewer `role` didn't start on the lead's finished `change`
+/// (`None`: outside a repository, where it can't be measured).
+pub(crate) fn not_reviewed(role: &str, change: Option<&Change>) -> String {
+    match change {
+        None => "Nothing reviewed the lead's work: outside a git repository dove can't measure a change, so Default \
+                 team reviews only when the lead asks for it."
+            .to_owned(),
+        Some(change) if change.files == 0 => "Nothing to review: the lead changed no files.".to_owned(),
+        Some(change) if change.calls_for_review() => format!("Nothing reviewed the lead's work: the {role} could not start."),
+        Some(change) => format!(
+            "Nothing reviewed the lead's work: its change ({} file(s), {} line(s)) is below Default team's review \
+             bar. Unless you ask for a review, it reviews a change of {REVIEW_MIN_FILES} or more files changed or \
+             added, {REVIEW_MIN_LINES} or more changed lines, or security-sensitive code.",
+            change.files, change.lines,
+        ),
     }
 }
 
@@ -249,8 +296,28 @@ mod tests {
         git(&dir, &["add", "src/part0.c"]).unwrap();
         let change = Change::of_tree(&dir).expect("a repository");
         assert_eq!((change.files, change.lines), (12, 900), "{change:?}");
+        assert!(reviews_on_its_own(&change, false), "Default team's reviewer starts on it by itself");
         let reviewer = [spec("Reviewer", Some("reviewer"))];
         assert_eq!(review_declined(&reviewer, false, || Change::of_tree(&dir)), None, "a lead asking for a reviewer gets it");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The reviewer starts by itself on a large or risky change, or on any
+    /// change the user asked to have reviewed; its skipped node says why
+    /// it didn't, as it was.
+    #[test]
+    fn the_reviewer_starts_by_itself_past_the_bar_and_says_why_not_below_it() {
+        let small = Change { files: 2, lines: 40, sensitive: false };
+        assert!(!reviews_on_its_own(&small, false) && reviews_on_its_own(&small, true));
+        assert!(!reviews_on_its_own(&Change::default(), true), "nothing changed: nothing to review");
+        assert!(reviews_on_its_own(&Change { files: 9, lines: 551, sensitive: false }, false));
+        let below = not_reviewed("reviewer", Some(&small));
+        assert!(below.contains("(2 file(s), 40 line(s)) is below Default team's review bar"), "{below}");
+        assert_eq!(not_reviewed("reviewer", Some(&Change::default())), "Nothing to review: the lead changed no files.");
+        let failed = not_reviewed("reviewer", Some(&Change { files: 9, lines: 551, sensitive: false }));
+        assert!(failed.contains("the reviewer could not start"), "{failed}");
+        assert!(not_reviewed("reviewer", None).contains("outside a git repository"));
+        assert!(not_handed_work("reviewer").contains("the run ended before the lead finished"));
+        assert!(not_handed_work("worker").starts_with("The lead did the work itself"));
     }
 }

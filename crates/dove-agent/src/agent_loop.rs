@@ -72,7 +72,7 @@ use crate::{
         title::{TITLE_PROMPT, parse_title, title_messages},
     },
     subagent::{
-        SubagentSpawner,
+        SubagentSpawner, TaskSpec,
         bus::{Hub, Member, Presence, SavedAgent, parse_message_ref},
         isolation::PathMap,
         policy,
@@ -1351,6 +1351,9 @@ impl Agent {
                     if !self.cut_off() {
                         self.close_turn();
                     }
+                    if status == Status::Done && !self.closed {
+                        self.review_on_its_own();
+                    }
                     self.settle(status);
                     // Held for the agents it started: their results bring
                     // the next request as surely as a running command does.
@@ -1360,6 +1363,45 @@ impl Agent {
                     return;
                 },
             }
+        }
+    }
+
+    /// Default team reviews a large or risky change (`subagent::policy`):
+    /// the lead's turn done and its reviewer not having run this run, the
+    /// reviewer starts on the change in the background. Its findings wake
+    /// the lead as any agent's result does, and its next turn takes them
+    /// up; the review runs once a run. Else the run notes why it didn't,
+    /// for the reviewer's node.
+    fn review_on_its_own(&mut self) {
+        if self.child.is_some() {
+            return;
+        }
+        let Some(run) = self.flow_run.clone() else { return };
+        let Some(agent) = run.unused_reviewer() else { return };
+        let change = policy::Change::of_tree(&self.cwd);
+        let spawner = self.spawner();
+        let (Some(change), Some(spawner)) = (change.as_ref().filter(|change| policy::reviews_on_its_own(change, self.review_asked)), spawner)
+        else {
+            run.note_unreviewed(policy::not_reviewed(&agent, change.as_ref()));
+            return;
+        };
+        let spec = TaskSpec {
+            name: None,
+            agent: Some(agent.clone()),
+            task: policy::review_brief(change),
+            role: None,
+            model: None,
+            effort: None,
+            output_schema: None,
+            resume: None,
+            isolated: false,
+            merge: None,
+        };
+        self.notice(NoticeLevel::Info, policy::review_notice(change));
+        let started = spawner.spawn_batch("dove-review", "", vec![spec]);
+        if let Some(error) = started.into_iter().find_map(|started| started.error) {
+            self.notice(NoticeLevel::Warning, format!("Default team's reviewer could not start: {error}"));
+            run.note_unreviewed(format!("Nothing reviewed the lead's work: the {agent} could not start: {error}"));
         }
     }
 
