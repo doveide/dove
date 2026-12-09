@@ -191,6 +191,9 @@ struct State {
     /// Why the built-in flow's reviewer didn't start on the lead's change,
     /// as the lead's last turn ended ([`FlowRun::note_unreviewed`]).
     unreviewed: Option<String>,
+    /// Files the run changed, as the lead's last turn measured them
+    /// ([`FlowRun::note_changed`]).
+    files_changed: Option<usize>,
     /// Agent nodes the flow itself started (not delegated by a parent).
     flow_started: HashSet<NodePath>,
     /// Flow-started copies per node not yet continued: a copy that finds
@@ -1241,11 +1244,13 @@ impl FlowRun {
         if session.is_some() {
             self.save_end(&saved);
         }
+        let files = self.lock().files_changed;
         self.event(FlowEvent::RunFinished {
             run: self.id.clone(),
             outcome,
             cost_usd: cost,
             duration_ms: self.started.elapsed().as_millis() as u64,
+            files,
         });
         self.changed.notify_all();
         (self.cx.wake)();
@@ -1290,6 +1295,19 @@ impl FlowRun {
     /// its own work, not what was uncommitted before.
     pub(crate) fn measure(&self) -> crate::subagent::policy::Measure {
         crate::subagent::policy::Measure::since(&self.cx.cwd, self.base.get().and_then(Option::as_ref))
+    }
+
+    /// The run has changed `files` so far (`Self::measure`'s count), what
+    /// its end reports and the chat keeps.
+    pub(crate) fn note_changed(&self, files: usize) {
+        let session = {
+            let mut state = self.lock();
+            state.files_changed = Some(files);
+            state.session.is_some()
+        };
+        if session && let Err(error) = self.cx.shared.sessions.flow_run_changed(&self.id, files) {
+            log::warn!("can't save what flow run {} changed: {error:#}", self.id);
+        }
     }
 
     /// The definition of the built-in flow's reviewer when it hasn't run in
@@ -1359,6 +1377,12 @@ impl FlowRun {
             && let Err(error) = store.flow_run_base(&self.id, &base.to_text())
         {
             log::warn!("can't save flow run {}'s starting tree: {error:#}", self.id);
+        }
+        let files = self.lock().files_changed;
+        if let Some(files) = files
+            && let Err(error) = store.flow_run_changed(&self.id, files)
+        {
+            log::warn!("can't save what flow run {} changed: {error:#}", self.id);
         }
         match end {
             Some(end) => self.save_end(&end),

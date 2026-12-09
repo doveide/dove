@@ -583,7 +583,7 @@ mod tests {
         assert_eq!(status(&current, now).text, "Paused · spent $10.02 of $10");
         assert_eq!(status(&current, now).tone, Tone::Paused);
 
-        current.finished = Some(crate::agents::Finished { outcome: RunOutcome::Success, cost_usd: 1.2, duration: Duration::from_secs(100) });
+        current.finished = Some(crate::agents::Finished { outcome: RunOutcome::Success, cost_usd: 1.2, duration: Duration::from_secs(100), files: None });
         assert_eq!(status(&current, now).text, "Done · 1m 40s · 2 agents · $1.20");
     }
 

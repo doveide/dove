@@ -825,6 +825,70 @@ fn a_resumed_run_counts_the_agents_that_ended_before_the_relaunch() {
     assert!(reviews.is_empty(), "nothing else started after the relaunch, no second review: {reviews:?}");
 }
 
+/// Default team's lead writes five files and starts a runner that waits;
+/// dove goes away twice, and each time Resume takes the run up. The run
+/// measures its change from where it first began: once the runner hands in
+/// and the lead writes one more file, it ends having changed all six, not
+/// what changed since the last resume.
+#[test]
+fn a_run_resumed_twice_measures_its_change_from_where_it_first_began() {
+    let dir = scratch();
+    allow_everything(&dir);
+    let project = dir.join("project");
+    assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&project).output().unwrap().status.success());
+    let script = |ctx: &Context| -> (Vec<Content>, StopReason) {
+        let backs = user_texts(ctx).iter().filter(|user| user.starts_with("dove closed while you were working")).count();
+        let done = results(ctx);
+        let read = |words: &str| user_texts(ctx).iter().any(|user| user.contains(words)) || done.iter().any(|(_, text, _)| text.contains(words));
+        let ran = |name: &str| done.iter().filter(|(tool, _, _)| tool == name).count();
+        match me(ctx).as_str() {
+            "Hang" if backs >= 2 => tool("yield", json!({ "result": "Hang went on" })),
+            "Hang" => tool("inbox", json!({ "wait_seconds": 60 })),
+            "Flock" if ran("write") == 0 => {
+                let files: Vec<Json> = (0..5).map(|n| json!({ "path": format!("part{n}.c"), "content": "x = 1;\n".repeat(10) })).collect();
+                tool("write", json!({ "files": files }))
+            },
+            "Flock" if ran("task") == 0 => tool("task", json!({ "context": "", "tasks": [{ "agent": "runner", "task": "look", "name": "Hang" }] })),
+            "Flock" if read("Hang went on") && ran("write") == 1 => tool("write", json!({ "path": "after.c", "content": "y = 2;\n" })),
+            "Flock" if read("Hang went on") => say("all done"),
+            _ => say("waiting"),
+        }
+    };
+    let hang_waits = |event: &Event| {
+        matches!(event, Event::Subagents(list) if list.iter().any(|agent| &*agent.id == "Hang"
+            && agent.status == Status::Working && agent.activity.as_deref().is_some_and(|activity| activity.starts_with("inbox"))))
+    };
+    let mut first = Harness::start(dir.clone(), None, None, script);
+    first.until_idle();
+    first.prompt("go");
+    first.until("Hang waits", hang_waits);
+    std::thread::sleep(Duration::from_millis(300));
+    let session = session_of(&first);
+    first.dir = std::env::temp_dir().join("dove-flow-nonexistent");
+    drop(first);
+
+    let mut second = Harness::start(dir.clone(), None, Some(session.clone()), script);
+    second.until("the reopened session", |event| matches!(event, Event::Status(status) if *status != Status::Starting));
+    second.send(Command::Resume);
+    second.until("Hang waits again", hang_waits);
+    std::thread::sleep(Duration::from_millis(300));
+    second.dir = std::env::temp_dir().join("dove-flow-nonexistent");
+    drop(second);
+
+    let mut third = Harness::start(dir, None, Some(session), script);
+    third.until("the reopened session", |event| matches!(event, Event::Status(status) if *status != Status::Starting));
+    third.send(Command::Resume);
+    let Event::Flow(FlowEvent::RunFinished { files, .. }) = third.until("the run's end", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. }))) else {
+        unreachable!()
+    };
+    assert_eq!(files, Some(6), "five before the relaunches and one after: {:#?}", third.seen);
+    let said: Vec<String> = third.seen.iter().filter_map(|event| match event {
+        Event::ItemAdded(dove_agent_model::Item::Notice { text, .. }) if text.starts_with("Not reviewed") => Some(text.clone()),
+        _ => None,
+    }).collect();
+    assert_eq!(said, ["Not reviewed: 6 files, 51 lines is below the team's review bar."]);
+}
+
 // ===== what dove's closing cut off, in a user's flow =====
 
 /// A flow file with exactly `nodes` and `wires`, valid as dove-flow judges
