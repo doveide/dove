@@ -351,6 +351,9 @@ pub struct Menu {
     nested: bool,
     /// What was typed to filter the rows.
     filter: String,
+    /// What had the keys before the menu took them: they go back there
+    /// when it closes.
+    previous: Option<FocusHandle>,
 }
 
 impl EventEmitter<MenuEvent> for Menu {}
@@ -365,6 +368,7 @@ impl Menu {
     /// A menu of `items` whose `anchor` corner is at `position` (window
     /// coordinates), kept inside the window. It takes the keys.
     pub fn new(items: Vec<MenuItem>, position: Point<Pixels>, anchor: Anchor, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let previous = window.focused(cx);
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         Self {
@@ -378,6 +382,7 @@ impl Menu {
             bounds: Rc::new(Cell::new(Bounds::default())),
             nested: false,
             filter: String::new(),
+            previous,
         }
     }
 
@@ -394,7 +399,15 @@ impl Menu {
         self
     }
 
-    fn dismiss(&mut self, cx: &mut Context<Self>) {
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The keys go back where they were, unless something else took
+        // them meanwhile (a click elsewhere, the owner's own field).
+        if !self.nested
+            && self.focus_handle.contains_focused(window, cx)
+            && let Some(previous) = &self.previous
+        {
+            previous.focus(window, cx);
+        }
         self.submenu = None;
         cx.emit(MenuEvent::Dismissed);
     }
@@ -413,7 +426,7 @@ impl Menu {
             return;
         }
         let handler = row.on_select.clone();
-        self.dismiss(cx);
+        self.dismiss(window, cx);
         if let Some(handler) = handler {
             // After the menu's owner has let it go.
             window.defer(cx, move |window, cx| handler(window, cx));
@@ -452,7 +465,7 @@ impl Menu {
             parent.focus(window, cx);
         }
         let subscription = cx.subscribe_in(&menu, window, |this, _, event: &MenuEvent, window, cx| match event {
-            MenuEvent::Dismissed => this.dismiss(cx),
+            MenuEvent::Dismissed => this.dismiss(window, cx),
             MenuEvent::Back => {
                 this.submenu = None;
                 this.focus_handle.focus(window, cx);
@@ -523,7 +536,7 @@ impl Menu {
                 if self.nested {
                     cx.emit(MenuEvent::Back);
                 } else {
-                    self.dismiss(cx);
+                    self.dismiss(window, cx);
                 }
                 cx.stop_propagation();
                 return;
@@ -669,12 +682,12 @@ impl Render for Menu {
             .font_family(t.ui_font.clone())
             .text_color(t.text)
             .when(!nested, |this| {
-                this.on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                this.on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     // A click in the open submenu is inside the menu.
                     if open_submenu_bounds.as_ref().is_some_and(|bounds| bounds.get().contains(&event.position)) {
                         return;
                     }
-                    this.dismiss(cx);
+                    this.dismiss(window, cx);
                 }))
             })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -854,5 +867,57 @@ mod tests {
         // 10402's Git row near the bottom: the card ends 12px above it.
         assert_eq!(submenu_top(842., 120., 900.), 900. - 12. - 120.);
         assert_eq!(submenu_top(842., 2000., 900.), 12.);
+    }
+
+    #[test]
+    fn escape_gives_the_keys_back_to_what_had_them() {
+        use super::*;
+        use gpui_test::VisualTestContext;
+
+        /// A pane with the keys that opens a menu, as a terminal does.
+        struct Pane {
+            focus: FocusHandle,
+            menu: Option<(Entity<Menu>, Subscription)>,
+        }
+        impl Render for Pane {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().track_focus(&self.focus).children(self.menu.as_ref().map(|(menu, _)| menu_overlay(menu, cx)))
+            }
+        }
+
+        let cx = gpui_test::TestAppContext::single();
+        let mut pane = None;
+        let window = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let focus = cx.focus_handle();
+                focus.focus(window, cx);
+                let view = cx.new(|_| Pane { focus, menu: None });
+                pane = Some(view.clone());
+                view
+            })
+            .expect("the test platform opens windows")
+        });
+        let pane = pane.expect("the window was built");
+        let focus = cx.update(|cx| pane.read(cx).focus.clone());
+        let mut cx = VisualTestContext::from_window(window.into(), &cx);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| {
+            pane.update(cx, |pane, cx| {
+                let menu = cx.new(|cx| Menu::new(vec![MenuItem::new("Copy")], point(px(10.), px(10.)), Anchor::TopLeft, window, cx));
+                let subscription = cx.subscribe(&menu, |pane, _, _: &MenuEvent, cx| {
+                    pane.menu = None;
+                    cx.notify();
+                });
+                pane.menu = Some((menu, subscription));
+                cx.notify();
+            })
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(!cx.update(|window, _| focus.is_focused(window)), "the menu has the keys");
+        cx.simulate_keystrokes("escape");
+        assert!(cx.update(|_, cx| pane.read(cx).menu.is_none()), "Escape closed the menu");
+        assert!(cx.update(|window, _| focus.is_focused(window)), "the pane has the keys again");
     }
 }

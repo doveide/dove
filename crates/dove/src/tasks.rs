@@ -196,7 +196,13 @@ fn undone(session: &Entity<AgentSession>, cx: &App) -> bool {
 
 /// Every task of the project, needs-you first, then by latest activity.
 pub fn tasks(cx: &App) -> Vec<TaskSummary> {
-    let ours = project_filter(cx);
+    tasks_of(front_root(cx).as_deref(), cx)
+}
+
+/// [`tasks`] of the project at `root` (none: every task): a window's own
+/// project, which a window behind another doesn't find in `PaneDeps`.
+pub fn tasks_of(root: Option<&std::path::Path>, cx: &App) -> Vec<TaskSummary> {
+    let ours = project_filter(root);
     let mut tasks: Vec<TaskSummary> = AgentStore::read_global(cx)
         .sessions()
         .iter()
@@ -207,12 +213,17 @@ pub fn tasks(cx: &App) -> Vec<TaskSummary> {
     tasks
 }
 
-/// Whether a session is a task of the project the window shows: started in
-/// its folder, or in one of its task worktrees (a task "on new branch").
+/// The folder of the project the window in front shows.
+fn front_root(cx: &App) -> Option<std::path::PathBuf> {
+    cx.try_global::<crate::panes::PaneDeps>().map(|deps| deps.project.read(cx).root().to_path_buf())
+}
+
+/// Whether a session is a task of the project at `root`: started in its
+/// folder, or in one of its task worktrees (a task "on new branch").
 /// Other projects' tasks keep running and show when you switch back to
 /// them. With no project open, every task is.
-fn project_filter(cx: &App) -> impl Fn(&AgentSession) -> bool + use<> {
-    let root = cx.try_global::<crate::panes::PaneDeps>().map(|deps| deps.project.read(cx).root().to_path_buf());
+fn project_filter(root: Option<&std::path::Path>) -> impl Fn(&AgentSession) -> bool + use<> {
+    let root = root.map(std::path::Path::to_path_buf);
     let trees = root.as_deref().map(crate::shell::branches::task_trees);
     move |session: &AgentSession| belongs(root.as_deref(), trees.as_deref(), session.cwd())
 }
@@ -230,7 +241,12 @@ fn belongs(root: Option<&std::path::Path>, trees: Option<&std::path::Path>, cwd:
 /// with a card, or one when it waits without one, as the "need you"
 /// popover lists them ([`crate::approvals::cards_or_one`]).
 pub fn counts(cx: &App) -> (usize, usize) {
-    let ours = project_filter(cx);
+    counts_of(front_root(cx).as_deref(), cx)
+}
+
+/// [`counts`] over the tasks of the project at `root` (see [`tasks_of`]).
+pub fn counts_of(root: Option<&std::path::Path>, cx: &App) -> (usize, usize) {
+    let ours = project_filter(root);
     AgentStore::read_global(cx).sessions().iter().filter(|session| ours(session.read(cx))).fold((0, 0), |(working, needs), session| {
         let task = summarize(session, cx);
         let needs = needs + crate::approvals::cards_or_one(session.read(cx), task.column);

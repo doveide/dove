@@ -77,7 +77,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 fn usage() -> ! {
     dove_os::process::attach_parent_console();
     println!(
-        "dove {}\n\nUsage: dove [--new-instance] [--foreground] [FOLDER]\n\nOpens FOLDER in the running dove, or starts dove and returns.\n\n  --new-instance  run apart from the running dove: open only FOLDER, restore and save nothing\n  --foreground    start dove in this terminal and wait for it",
+        "dove {}\n\nUsage: dove [--new-instance] [--foreground] [FOLDER]\n\nOpens FOLDER in the running dove, or starts dove and returns.\n\n  --new-instance  run apart from the running dove: open only FOLDER, and leave its open and recent projects as they are\n  --foreground    start dove in this terminal and wait for it",
         VERSION
     );
     std::process::exit(0);
@@ -246,6 +246,9 @@ fn main() {
             // Before the first window: each opens at the text size.
             shell::text_size::init(cx);
             projects::init(cx);
+            if !main_instance {
+                cx.set_global(projects::Isolated);
+            }
             panes::register(cx);
             remote::init(cx);
             live_share::init(cx);

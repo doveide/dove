@@ -616,7 +616,7 @@ impl AgentsPanel {
                 // Tasks with agents at work, those waiting on you among
                 // them (5001's "2 running" over WORKING · 2; 6110 leaves
                 // out the question answered with no agents).
-                let running = tasks::tasks(cx).iter().filter(|task| matches!(task.column, tasks::Column::Working | tasks::Column::NeedsYou) && !task.agents.is_empty()).count();
+                let running = tasks::tasks_of(Some(self.deps.project.read(cx).root()), cx).iter().filter(|task| matches!(task.column, tasks::Column::Working | tasks::Column::NeedsYou) && !task.agents.is_empty()).count();
                 (running, self.deps.project.read(cx).name())
             };
             return header

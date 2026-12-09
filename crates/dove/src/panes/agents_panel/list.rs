@@ -589,7 +589,11 @@ impl Render for TasksList {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let query = self.search.read(cx).value().to_string();
-        let all = tasks::tasks(cx);
+        // The panel's own project: a window behind another lists its own tasks.
+        let all = match self.panel.upgrade() {
+            Some(panel) => tasks::tasks_of(Some(panel.read(cx).deps.project.read(cx).root()), cx),
+            None => tasks::tasks(cx),
+        };
         let total = all.len();
         let shown: Vec<TaskSummary> = all.into_iter().filter(|task| tasks::matches(task, &query, cx)).collect();
         let current = self.panel.upgrade().and_then(|panel| panel.read(cx).last_task());

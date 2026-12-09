@@ -592,6 +592,15 @@ pub fn clone_stats(line: &str) -> Option<CloneStats> {
     Some(stats)
 }
 
+/// Whether a window (`this`, `active` when it is the one in front) names
+/// its shown project in `PaneDeps`, the project the task lists follow and
+/// new tasks start in: when it is in front, or no window is (dove is
+/// behind another app). A window behind another that opens or switches a
+/// project (a clone ending there) leaves `PaneDeps` to the one in front.
+pub fn takes_deps<W: PartialEq>(active: bool, front: Option<W>, this: W) -> bool {
+    active || front.is_none_or(|front| front == this)
+}
+
 /// The file ids of `git ls-tree -r` output, one a line: what a partial
 /// clone fetches before its checkout (submodules' commits left out).
 pub fn tree_blobs(listing: &str) -> String {
@@ -1172,5 +1181,13 @@ mod tests {
         assert_eq!(github_slug("https://github.com/dove-ide/dove").as_deref(), Some("dove-ide/dove"));
         assert_eq!(github_slug("git@github.com:dove-ide/dove.git").as_deref(), Some("dove-ide/dove"));
         assert_eq!(github_slug("https://gitlab.com/a/b"), None);
+    }
+
+    #[test]
+    fn only_the_window_in_front_names_the_project_new_tasks_start_in() {
+        assert!(takes_deps(true, Some(1), 1), "the window in front");
+        assert!(!takes_deps(false, Some(1), 2), "a window behind it, where a clone just opened");
+        assert!(takes_deps(false, None, 2), "dove is behind another app");
+        assert!(takes_deps(false, Some(2), 2), "in front, before its activation is heard");
     }
 }

@@ -961,8 +961,10 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   File Explorer, Copy path and Remove from recent (Undo for a few seconds; the folder stays). A
   folder that moved offers Locate… or Remove. Find a project (Ctrl+F) filters by name and folder,
   and offers to open a folder when nothing matches. A folder dropped anywhere on the window opens
-  and joins the recent projects. The project picker's All projects shows it too; opening a
-  project that another window has open offers to switch to that window instead.
+  and joins the recent projects. The project picker's All projects shows it too (Esc, a view
+  tab or opening a file goes back to the project); opening a project that another window has
+  open offers to switch to that window instead, and Open in a new window or `dove <folder>`
+  brings that window up.
 - **Files** (the explorer) — lazy tree of the folder with git colours and status dots, fuzzy
   filter over the whole (gitignore-aware) file index. Right-click a file, a folder or the
   empty area (the folder itself) for what applies: New file / New folder (into the folder
