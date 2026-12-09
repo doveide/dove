@@ -77,7 +77,7 @@ use crate::{
     theme::{tokens, with_alpha},
 };
 use clone_dialog::{CloneDialog, CloneDialogEvent};
-use close_agents::{CloseAgentsDialog, CloseAgentsEvent, Closing, OnClose};
+use close_agents::{CloseAgentsDialog, CloseAgentsEvent, Closing, OnClose, Working};
 use new_project::{NewProjectDialog, NewProjectEvent};
 use start::{StartEvent, StartScreen};
 
@@ -225,6 +225,16 @@ pub fn window_root(window: &Window, cx: &App) -> Option<PathBuf> {
 /// open); `None` for a window that is no project window.
 pub fn window_workspace(window: &Window, cx: &App) -> Option<Entity<Workspace>> {
     Some(shell_of(window, cx)?.read(cx).shown_workspace().clone())
+}
+
+/// The agents' close question open over `window`, for the automation's
+/// `state.confirm` (a confirm card's shape); `None` when none is.
+#[cfg(automation)]
+pub fn automation_confirm(window: &Window, cx: &App) -> Option<serde_json::Value> {
+    match &shell_of(window, cx)?.read(cx).modal {
+        Some((Modal::CloseAgents(dialog), _)) => Some(dialog.read(cx).automation_state()),
+        _ => None,
+    }
 }
 
 /// The project window in front: the one whose shown project `PaneDeps`
@@ -1023,10 +1033,10 @@ impl ProjectShell {
         }
         let root = self.set.roots()[ix].clone();
         let unsaved = if unsaved_asked { Vec::new() } else { self.projects[ix].workspace.read(cx).unsaved_files(cx) };
-        let running = if self.projects.len() == 1 { running_agents(&root, cx) } else { Vec::new() };
-        match close_ask(unsaved.len(), running.len()) {
+        let at_work = if self.projects.len() == 1 { at_work(std::slice::from_ref(&root), cx) } else { Vec::new() };
+        match close_ask(unsaved.len(), at_work.len()) {
             CloseAsk::Unsaved => self.ask_unsaved(unsaved, Then::Project(root), window, cx),
-            CloseAsk::Agents if !self.ask_close(Some(root), running, false, window, cx) => {}
+            CloseAsk::Agents if !self.ask_close(Closing::Project, Some(root), at_work, window, cx) => {}
             CloseAsk::Agents | CloseAsk::Nothing => self.close_now(ix, window, cx),
         }
     }
@@ -1040,8 +1050,8 @@ impl ProjectShell {
     }
 
     /// [`Self::may_close`]; `unsaved_asked`: its unsaved files were answered
-    /// for; `quitting`: Dove quits, so the window's agents ask even while
-    /// another window is open, and the answers go on with the quit.
+    /// for; `quitting`: Dove quits, so only its unsaved files ask here (the
+    /// agents of every window ask once after, in [`continue_quit`]).
     fn may_close_with(&mut self, unsaved_asked: bool, quitting: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let id = cx.entity_id();
         if quitting && cx.try_global::<Quitting>().is_some_and(|quit| quit.answered.contains(&id)) {
@@ -1053,14 +1063,14 @@ impl ProjectShell {
         let unsaved = if unsaved_asked { Vec::new() } else { self.unsaved_files(cx) };
         // Another window keeps Dove, and so the agents, running.
         let here = window.window_handle();
-        let kept = !quitting && cx.try_global::<Shells>().is_some_and(|shells| shells.0.iter().any(|(handle, shell)| *handle != here && shell.upgrade().is_some()));
-        let running: Vec<Entity<AgentSession>> = if kept { Vec::new() } else { self.set.roots().iter().flat_map(|root| running_agents(root, cx)).collect() };
-        match close_ask(unsaved.len(), running.len()) {
+        let kept = quitting || cx.try_global::<Shells>().is_some_and(|shells| shells.0.iter().any(|(handle, shell)| *handle != here && shell.upgrade().is_some()));
+        let at_work = if kept { Vec::new() } else { at_work(self.set.roots(), cx) };
+        match close_ask(unsaved.len(), at_work.len()) {
             CloseAsk::Unsaved => {
                 self.ask_unsaved(unsaved, if quitting { Then::Quit } else { Then::Window }, window, cx);
                 false
             }
-            CloseAsk::Agents => self.ask_close(None, running, quitting, window, cx),
+            CloseAsk::Agents => self.ask_close(Closing::Window, None, at_work, window, cx),
             CloseAsk::Nothing => true,
         }
     }
@@ -1147,84 +1157,61 @@ impl ProjectShell {
         .detach();
     }
 
-    /// Agents work in what is closing (the project `root`, or the window, or
-    /// Dove while `quitting`): the kept answer applies at once (`true`:
-    /// close now), or the dialog asks (`false`), closing once answered.
-    fn ask_close(&mut self, root: Option<PathBuf>, running: Vec<Entity<AgentSession>>, quitting: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let closing = if root.is_some() { Closing::Project } else { Closing::Window };
+    /// Agents work in what is `closing` (the project `root`, the window, or
+    /// Dove): the kept answer applies at once (`true`: close now), or the
+    /// dialog asks (`false`), closing once answered.
+    fn ask_close(&mut self, closing: Closing, root: Option<PathBuf>, at_work: Vec<AtWork>, window: &mut Window, cx: &mut Context<Self>) -> bool {
         // Closing a project leaves the window: agents may always go on.
         // Quitting leaves nothing for them to go on in.
-        let keep_possible = !quitting && (closing == Closing::Project || (dove_os::tray::lives_in_dock() && self.persist) || crate::notify::tray::possible(self.persist));
+        let keep_possible = match closing {
+            Closing::Project => true,
+            Closing::Window => (dove_os::tray::lives_in_dock() && self.persist) || crate::notify::tray::possible(self.persist),
+            Closing::Quit => false,
+        };
         if let Some(answer) = OnClose::remembered().filter(|answer| *answer != OnClose::Keep || keep_possible) {
-            self.agents_on_close(answer, closing, &running, cx);
+            agents_on_close(answer, closing, &at_work, cx);
             return true;
         }
-        let mut names: Vec<String> = Vec::new();
-        for session in &running {
-            let cwd = session.read(cx).cwd().to_path_buf();
-            if let Some(root) = self.set.roots().iter().find(|root| dove_os::paths::within(root, &cwd)) {
-                let name = start::name_of(root);
-                if !names.contains(&name) {
-                    names.push(name);
-                }
-            }
-        }
-        let name = match names.as_slice() {
-            [one] => one.clone(),
-            _ => self.shown_project().read(cx).name().to_string(),
-        };
-        let dialog = cx.new(|_| CloseAgentsDialog::new(name.into(), running.len(), closing, keep_possible));
+        let projects = working(&at_work, cx);
+        let dialog = cx.new(|cx| CloseAgentsDialog::new(projects, closing, keep_possible, cx));
         let events = cx.subscribe_in(&dialog, window, move |this, _, event: &CloseAgentsEvent, window, cx| match event {
             CloseAgentsEvent::Cancel => {
                 this.close_modal(window, cx);
-                if quitting {
+                if closing == Closing::Quit {
                     quit_cancelled(cx);
                 }
             }
             CloseAgentsEvent::Close(answer) => {
                 this.close_modal(window, cx);
-                this.agents_on_close(*answer, closing, &running, cx);
-                match &root {
-                    Some(root) => {
-                        if let Some(ix) = this.set.position(root) {
+                agents_on_close(*answer, closing, &at_work, cx);
+                match closing {
+                    Closing::Project => {
+                        if let Some(ix) = root.as_ref().and_then(|root| this.set.position(root)) {
                             this.close_now(ix, window, cx);
                         }
                     }
-                    None if quitting => quit_answered(cx.entity_id(), cx),
-                    None => {
+                    Closing::Quit => quit_answered(cx.entity_id(), cx),
+                    Closing::Window => {
                         this.close_answered = true;
                         window.remove_window();
                     }
                 }
             }
         });
+        // Enter, Esc and Tab reach it, not what is under it.
+        dialog.focus_handle(cx).focus(window, cx);
         self.modal = Some((Modal::CloseAgents(dialog), events));
         cx.notify();
         false
     }
 
-    /// Do with `running` what the close was told.
-    fn agents_on_close(&self, answer: OnClose, closing: Closing, running: &[Entity<AgentSession>], cx: &mut Context<Self>) {
-        if closing == Closing::Window && matches!(answer, OnClose::Keep | OnClose::Pause) {
-            crate::notify::tray::keep_on_close(cx);
+    /// Put the dialog away unanswered; the agents' question so answers a
+    /// quit with Cancel.
+    fn dismiss_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.modal, Some((Modal::CloseAgents(_), _))) {
+            quit_cancelled(cx);
         }
-        match answer {
-            OnClose::Keep => {}
-            OnClose::Pause => {
-                for session in running {
-                    tasks::pause(session, None, cx);
-                    let cwd = session.read(cx).cwd().to_path_buf();
-                    if let Some(root) = self.set.roots().iter().find(|root| dove_os::paths::within(root, &cwd)) {
-                        cx.default_global::<PausedOnClose>().0.push((root.clone(), session.downgrade()));
-                    }
-                }
-            }
-            OnClose::Stop => {
-                for session in running {
-                    session.update(cx, |session, cx| session.cancel(cx));
-                }
-            }
-        }
+        self.close_modal(window, cx);
     }
 
     fn close_now(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1859,6 +1846,81 @@ fn running_agents(root: &Path, cx: &App) -> Vec<Entity<AgentSession>> {
         .collect()
 }
 
+/// The agents at work in one open project, for the close question.
+struct AtWork {
+    root: PathBuf,
+    sessions: Vec<Entity<AgentSession>>,
+}
+
+/// The agents at work in each of `roots`, each project's under its own name.
+fn at_work(roots: &[PathBuf], cx: &App) -> Vec<AtWork> {
+    by_project(roots, |root| running_agents(root, cx), Entity::entity_id).into_iter().map(|(root, sessions)| AtWork { root, sessions }).collect()
+}
+
+/// What `of` finds at work in each of `roots` (`key` tells them apart),
+/// kept by project: a project open twice and a task found in two of them
+/// count once; a project with nothing at work is left out.
+fn by_project<S, K: PartialEq>(roots: &[PathBuf], of: impl Fn(&Path) -> Vec<S>, key: impl Fn(&S) -> K) -> Vec<(PathBuf, Vec<S>)> {
+    let mut seen: Vec<K> = Vec::new();
+    let mut out: Vec<(PathBuf, Vec<S>)> = Vec::new();
+    for root in roots {
+        if out.iter().any(|(known, _)| dove_os::paths::same_path(known, root)) {
+            continue;
+        }
+        let found: Vec<S> = of(root)
+            .into_iter()
+            .filter(|item| {
+                let key = key(item);
+                let new = !seen.contains(&key);
+                if new {
+                    seen.push(key);
+                }
+                new
+            })
+            .collect();
+        if !found.is_empty() {
+            out.push((root.clone(), found));
+        }
+    }
+    out
+}
+
+/// How the question names `at_work`: each project with its agents at work
+/// (a team's each count) and where they work.
+fn working(at_work: &[AtWork], cx: &App) -> Vec<Working> {
+    at_work
+        .iter()
+        .map(|work| {
+            let mut working = Working::new(start::name_of(&work.root));
+            for session in &work.sessions {
+                // Outside the project's folder: in its task worktree.
+                let own_branch = !dove_os::paths::within(&work.root, session.read(cx).cwd());
+                working.add(tasks::summarize(session, cx).agents_on_it().max(1), own_branch);
+            }
+            working
+        })
+        .collect()
+}
+
+/// Do with the agents `at_work` what the close was told.
+fn agents_on_close(answer: OnClose, closing: Closing, at_work: &[AtWork], cx: &mut App) {
+    if closing == Closing::Window && matches!(answer, OnClose::Keep | OnClose::Pause) {
+        crate::notify::tray::keep_on_close(cx);
+    }
+    for work in at_work {
+        for session in &work.sessions {
+            match answer {
+                OnClose::Keep => {}
+                OnClose::Pause => {
+                    tasks::pause(session, None, cx);
+                    cx.default_global::<PausedOnClose>().0.push((work.root.clone(), session.downgrade()));
+                }
+                OnClose::Stop => session.update(cx, |session, cx| session.cancel(cx)),
+            }
+        }
+    }
+}
+
 /// What a close asks before anything goes: files with unsaved changes
 /// first, then agents still at work.
 #[derive(Debug, PartialEq, Eq)]
@@ -1906,13 +1968,15 @@ const UNSAVED_SAVE_WAIT: Duration = Duration::from_secs(5);
 struct Quitting {
     then: Option<Box<dyn FnOnce(&mut App)>>,
     answered: Vec<EntityId>,
+    /// The agents of every window were asked about (once, for all).
+    agents_asked: bool,
 }
 
 impl Global for Quitting {}
 
 /// Quit Dove, or do `then` in its place (a restart): every window asks
-/// first about its unsaved files and its agents at work, and Cancel in any
-/// stops it.
+/// first about its unsaved files, then one question asks about the agents
+/// at work in all of them, and Cancel in any stops it.
 pub fn quit_then(then: impl FnOnce(&mut App) + 'static, cx: &mut App) {
     begin_quit(then, continue_quit, cx);
 }
@@ -1928,11 +1992,13 @@ fn begin_quit(then: impl FnOnce(&mut App) + 'static, ask: impl FnOnce(&mut App) 
     cx.set_global(Quitting {
         then: Some(Box::new(then)),
         answered: Vec::new(),
+        agents_asked: false,
     });
     cx.defer(ask);
 }
 
-/// Ask the next window that has something to ask; once none has, quit.
+/// Ask the next window that has unsaved files; once none has, ask once
+/// about the agents at work in every window; once answered, quit.
 fn continue_quit(cx: &mut App) {
     if !cx.has_global::<Quitting>() {
         return;
@@ -1941,9 +2007,37 @@ fn continue_quit(cx: &mut App) {
         .try_global::<Shells>()
         .map(|shells| shells.0.iter().filter_map(|(handle, shell)| Some((*handle, shell.upgrade()?))).collect())
         .unwrap_or_default();
-    if !ask_windows(shells, |this, window, cx| this.may_close_with(false, true, window, cx), cx) {
-        finish_quit(cx);
+    if ask_windows(shells.clone(), |this, window, cx| this.may_close_with(false, true, window, cx), cx) {
+        return;
     }
+    if !std::mem::replace(&mut cx.global_mut::<Quitting>().agents_asked, true) && ask_quit_agents(&shells, cx) {
+        return;
+    }
+    finish_quit(cx);
+}
+
+/// Ask once, in the window in front, about the agents at work in every
+/// window's projects: `true` while the question is open.
+fn ask_quit_agents(shells: &[(AnyWindowHandle, Entity<ProjectShell>)], cx: &mut App) -> bool {
+    let roots: Vec<PathBuf> = shells.iter().flat_map(|(_, shell)| shell.read(cx).set.roots().to_vec()).collect();
+    let at_work = at_work(&roots, cx);
+    if at_work.is_empty() {
+        return false;
+    }
+    let front = front_window(cx);
+    let Some((handle, shell)) = shells.iter().find(|(handle, _)| Some(*handle) == front).or(shells.first()).cloned() else {
+        return false;
+    };
+    handle
+        .update(cx, |_, window, cx| {
+            let asking = !shell.update(cx, |this, cx| this.ask_close(Closing::Quit, None, at_work, window, cx));
+            if asking {
+                window.activate_window();
+            }
+            asking
+        })
+        // The window went: nothing is left to ask in.
+        .unwrap_or(false)
 }
 
 /// Ask `windows` in turn whether they may close (`ready`); the first that
@@ -2037,12 +2131,12 @@ impl Render for ProjectShell {
             let this = cx.entity().downgrade();
             content_layer(
                 ui::scrim("projects-scrim", view, move |window, cx| {
-                    let _ = this.update(cx, |this, cx| this.close_modal(window, cx));
+                    let _ = this.update(cx, |this, cx| this.dismiss_modal(window, cx));
                 })
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
                         cx.stop_propagation();
-                        this.close_modal(window, cx);
+                        this.dismiss_modal(window, cx);
                     }
                 }))
                 .into_any_element(),
@@ -2056,13 +2150,7 @@ impl Render for ProjectShell {
             .on_action(cx.listener(|this, _: &ProjectSwitcher, window, cx| this.toggle_picker(window, cx)))
             .on_action(cx.listener(|this, _: &AllProjects, window, cx| this.toggle_dashboard(window, cx)))
             .on_action(cx.listener(|this, _: &NewWindow, window, cx| this.new_window(window, cx)))
-            .on_action(cx.listener(|this, _: &CloseDialog, window, cx| {
-                // The agents' question put away answers a quit with Cancel.
-                if matches!(this.modal, Some((Modal::CloseAgents(_), _))) {
-                    quit_cancelled(cx);
-                }
-                this.close_modal(window, cx)
-            }))
+            .on_action(cx.listener(|this, _: &CloseDialog, window, cx| this.dismiss_modal(window, cx)))
             .on_action(cx.listener(|this, _: &NewProject, window, cx| this.show_new_project(window, cx)))
             .on_action(cx.listener(|this, _: &CloneFromGitHub, window, cx| this.show_clone(None, window, cx)))
             .on_action(cx.listener(|this, _: &ShowFirstRun, window, cx| this.show_first_run(window, cx)))
@@ -2133,6 +2221,25 @@ mod close_tests {
         assert_eq!(close_ask(1, 0), CloseAsk::Unsaved);
         assert_eq!(close_ask(0, 1), CloseAsk::Agents);
         assert_eq!(close_ask(0, 0), CloseAsk::Nothing, "nothing to lose: it closes at once");
+    }
+
+    /// Window 1 holds minecraft-clone (1 task) and chip8-emu (a team's
+    /// task); window 2 wasm-interp: each counts its own, once.
+    #[test]
+    fn agents_count_in_their_own_project() {
+        use std::path::{Path, PathBuf};
+        let roots: Vec<PathBuf> = ["/p/minecraft-clone", "/p/chip8-emu", "/p/idle", "/p/wasm-interp", "/p/chip8-emu"].iter().map(PathBuf::from).collect();
+        let of = |root: &Path| -> Vec<&'static str> {
+            match root.file_name().and_then(|name| name.to_str()) {
+                Some("minecraft-clone") => vec!["mc-task"],
+                Some("chip8-emu") => vec!["chip8-team"],
+                Some("wasm-interp") => vec!["wasm-task", "mc-task"],
+                _ => Vec::new(),
+            }
+        };
+        let found = super::by_project(&roots, of, |task| *task);
+        let found: Vec<(&str, Vec<&str>)> = found.iter().map(|(root, tasks)| (root.file_name().and_then(|name| name.to_str()).unwrap_or_default(), tasks.clone())).collect();
+        assert_eq!(found, [("minecraft-clone", vec!["mc-task"]), ("chip8-emu", vec!["chip8-team"]), ("wasm-interp", vec!["wasm-task"])], "a project open twice and a task seen twice count once; an idle project is left out");
     }
 
     #[test]

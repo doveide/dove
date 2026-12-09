@@ -759,8 +759,12 @@ fn state(window: &Window, cx: &App) -> Value {
         "windows": windows,
         "panes": panes,
         // The confirmation card open over the window, if any (title,
-        // detail, buttons with their bounds): answer it with `click` or `key`.
-        "confirm": crate::chrome::confirm::automation_state(window, cx),
+        // detail, buttons with their bounds), or the agents' close
+        // question (with its choices too): answer it with `click` or `key`.
+        "confirm": match crate::chrome::confirm::automation_state(window, cx) {
+            Value::Null => crate::projects::automation_confirm(window, cx).unwrap_or(Value::Null),
+            card => card,
+        },
         // Every agent session (headless ones too) with the Flock flow it
         // runs and its run's state (crate::agents).
         "agents": crate::agents::automation_state(cx),

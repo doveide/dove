@@ -51,8 +51,9 @@ actions!(
     ]
 );
 
-/// The card's key context.
-const CONTEXT: &str = "DoveConfirm";
+/// The card's key context; a dialog of its own that answers keys as the
+/// card does takes it too.
+pub(crate) const CONTEXT: &str = "DoveConfirm";
 /// Above every popover and the hover card (100).
 const PRIORITY: usize = 1000;
 /// The card's width, when the window has room.
