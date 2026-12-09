@@ -76,20 +76,25 @@ impl ChangesPage {
         let resolved = left_count == 0;
         // Pulling with Rebase (Settings › Git and GitHub) stops on a commit
         // of yours: it finishes by going on, not with a merge commit.
-        let (finish, finish_short, finishing, finish_note) = if merge.rebase {
+        let (finish, finish_short, finishing, finish_note) = if merge.am {
+            ("Continue applying the patches", "Continue", "Continuing with the patches", "The patch keeps its message.")
+        } else if merge.rebase {
             ("Continue the rebase", "Continue rebase", "Continuing the rebase", "Your commit keeps its message.")
         } else {
             ("Commit the merge", "Commit merge", "Committing the merge", "Message is written for you.")
         };
-        // What stopped, in words: a pull, or a merge or rebase of your own.
+        // What stopped, in words: a pull, a merge or rebase of your own, or
+        // patches applied with `git am`.
         let (what, title) = if merge.pull {
             ("pull", "Pull")
+        } else if merge.am {
+            ("patch", "Patch")
         } else if merge.rebase {
             ("rebase", "Rebase")
         } else {
             ("merge", "Merge")
         };
-        let resolved_note = if merge.pull || merge.rebase { format!("{finish} to finish the {what}.") } else { format!("{finish} to finish.") };
+        let resolved_note = if merge.pull || merge.rebase || merge.am { format!("{finish} to finish the {what}.") } else { format!("{finish} to finish.") };
 
         // Left.
         let mut left = div().flex().flex_col().size_full().bg(t.chrome_bg).child(self.render_branch_header(false, &t, cx)).child(
@@ -120,7 +125,7 @@ impl ChangesPage {
                     format!("{} changed the same lines as you in {first}. Pick what to keep, then finish the {what}.", theirs.trim_end_matches("'s"))
                 }))
                 .child(div().flex().child(div().flex_1()).child(link("changes-cancel-pull", format!("Cancel the {what}"), t.text_secondary, &t, cx.listener(move |this, _, window, cx| {
-                    this.cancel_merge(what, window, cx)
+                    this.ask_cancel_merge(what, window, cx)
                 })).text_size(px(12.)))),
         );
         left = left.child(section(if resolved { section_label(format!("Resolved · {}", stopped_on.len()), t.green) } else { section_label(format!("Conflicts · {left_count}"), t.red) }, None));
@@ -156,7 +161,7 @@ impl ChangesPage {
                         .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(name))
                         .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(folder))
                         .child(div().flex_1())
-                        .child(if open { div().text_size(px(11.5)).text_color(t.red).child(format!("{} left", conflicts_in(root, path))) } else { div().text_size(px(11.5)).text_color(t.green).child("resolved") }),
+                        .child(if open { div().text_size(px(11.5)).text_color(t.red).child(match conflicts_in(root, path) { 0 => "not resolved".to_string(), n => format!("{n} left") }) } else { div().text_size(px(11.5)).text_color(t.green).child("resolved") }),
                 ),
             );
         }
@@ -293,7 +298,10 @@ impl ChangesPage {
     }
 
     fn render_conflict_file(&mut self, root: &Path, path: &str, theirs: &str, merge: &MergeState, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
-        let text = std::fs::read_to_string(root.join(path)).unwrap_or_default();
+        // A file that isn't text (or can't be read) shows no conflict.
+        let read = std::fs::read_to_string(root.join(path));
+        let readable = read.is_ok();
+        let text = read.unwrap_or_default();
         let lines: Vec<&str> = text.lines().collect();
         let regions = conflict_regions(&text);
         if self.conflict.shown.as_ref().is_none_or(|shown| shown.path != path || shown.source != text) {
@@ -318,7 +326,11 @@ impl ChangesPage {
             .border_color(t.veil(0x0f))
             .child(file_icon(&open, t.text_secondary, t).size(px(14.)))
             .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(name))
-            .child(div().text_size(px(12.)).text_color(t.red).child(if left == 1 { "1 conflict left".to_string() } else { format!("{left} conflicts left") }))
+            .child(div().text_size(px(12.)).text_color(t.red).child(match left {
+                0 => "Not marked resolved".to_string(),
+                1 => "1 conflict left".to_string(),
+                n => format!("{n} conflicts left"),
+            }))
             .child(div().flex_1())
             .child(link("changes-open-conflict", "Open in editor", t.text_secondary, t, cx.listener(move |this, _, window, cx| this.open_in_editor(open.clone(), 0, window, cx))).text_size(px(12.)));
         let code = |range: Range<usize>, bg: Option<Hsla>| {
@@ -328,6 +340,9 @@ impl ChangesPage {
             }))
         };
         let mut body = div().id("changes-conflict").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().pt(px(8.));
+        if left == 0 {
+            body = body.child(self.render_unmarked(path, merge, readable, t, cx));
+        }
         let mut first = true;
         for region in &regions {
             match region {
@@ -480,6 +495,71 @@ impl ChangesPage {
         let Some(run) = builds.run().filter(|run| run.id == *id) else { return IDLE.into() };
         let errors = run.reported().iter().filter(|problem| problem.severity == dove_build::Severity::Error).count();
         check_text(run.outcome(), run.steps(), run.was_stopped(), errors)
+    }
+
+    /// A conflicted file with no conflict markers: deleted on one side and
+    /// changed on the other, not text, or fixed by hand in the editor. Git
+    /// lists it as unmerged until it is marked resolved.
+    fn render_unmarked(&self, path: &str, merge: &MergeState, readable: bool, t: &Tokens, cx: &mut Context<Self>) -> Div {
+        let (name, _) = model::name_and_folder(path);
+        let who = merge.author.split_whitespace().next().unwrap_or("the other side");
+        let deleted = merge.deleted.iter().find(|(deleted, _)| deleted == path).map(|(_, by_you)| *by_you);
+        let note = match deleted {
+            Some(true) => format!("You deleted {name}, and {who} changed it."),
+            Some(false) => format!("{name} was deleted by {who}, and you changed it."),
+            None if readable => format!("No conflict markers are left in {name}. Check it is what you want, then mark it resolved."),
+            None => format!("{name} can't be shown here as text. Make it the version you want, then mark it resolved."),
+        };
+        let (keep_path, delete_path) = (path.to_string(), path.to_string());
+        let buttons = div().flex().items_center().gap(px(6.)).child(div().flex_1());
+        let buttons = match deleted {
+            // The file on disk is the side that changed it.
+            Some(by_you) => buttons
+                .child(Btn::new("changes-keep-file", if by_you { format!("Keep {who}'s") } else { "Keep yours".to_string() }).on_click(cx.listener(move |this, _, window, cx| this.settle(keep_path.clone(), false, window, cx))))
+                .child(Btn::new("changes-delete-file", "Delete").on_click(cx.listener(move |this, _, window, cx| this.settle(delete_path.clone(), true, window, cx)))),
+            None => buttons.child(Btn::new("changes-mark-resolved", "Mark as resolved").primary().on_click(cx.listener(move |this, _, window, cx| this.settle(keep_path.clone(), false, window, cx)))),
+        };
+        div().flex().flex_col().gap(px(8.)).py(px(8.)).px(px(14.)).child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text).child(note)).child(buttons)
+    }
+
+    /// Mark `path` resolved as it is on disk, or resolve it by deleting it.
+    fn settle(&mut self, path: String, delete: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_git(
+            if delete { "Deleting" } else { "Resolving" },
+            move |root| {
+                if delete {
+                    dove_git::sync::resolve_by_deleting(&root, &path)?;
+                    return Ok(None);
+                }
+                dove_git::sync::mark_resolved(&root, &path)?;
+                Ok(Some(root.join(&path)))
+            },
+            |this, result: anyhow::Result<Option<std::path::PathBuf>>, window, cx| match result {
+                Ok(file) => {
+                    if let Some(file) = file {
+                        crate::lsp::written(&file, cx);
+                    }
+                }
+                Err(error) => report(this, Err::<(), _>(error), window, cx),
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Cancel asks first: what was resolved so far is lost with it.
+    fn ask_cancel_merge(&mut self, what: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let asked = crate::chrome::confirm::Confirm::new(format!("Cancel the {what}?"))
+            .detail(format!("Everything goes back to how it was before the {what}, and the conflicts you resolved so far are lost."))
+            .danger(format!("Cancel the {what}"))
+            .cancel("Keep resolving")
+            .ask(window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if asked.await == Some(0) {
+                let _ = this.update_in(cx, |this, window, cx| this.cancel_merge(what, window, cx));
+            }
+        })
+        .detach();
     }
 
     /// Cancel the stopped pull, merge or rebase: everything goes back to
