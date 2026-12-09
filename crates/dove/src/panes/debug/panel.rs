@@ -1117,10 +1117,34 @@ fn configuration_for_run(root: &Path, taken: &[String], cx: &App) -> String {
         }
         None => {
             let name = serde_json::Value::String(name).to_string();
+            let names: Vec<String> = std::fs::read_dir(root)
+                .map(|entries| entries.flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect())
+                .unwrap_or_default();
+            let (kind, program) = fill_in(&names);
             format!(
-                "        {{\n            \"name\": {name},\n            \"type\": \"lldb-dap\",\n            \"request\": \"launch\",\n            \"program\": \"${{workspaceFolder}}/\",\n            \"args\": [],\n            \"cwd\": \"${{workspaceFolder}}\"\n        }}"
+                "        {{\n            \"name\": {name},\n            \"type\": \"{kind}\",\n            \"request\": \"launch\",\n            \"program\": \"{program}\",\n            \"args\": [],\n            \"cwd\": \"${{workspaceFolder}}\"\n        }}"
             )
         }
+    }
+}
+
+/// The debugger and the program to fill in for a project whose program
+/// dove can't name, by the files at its top (`names`): Node for a
+/// package.json, debugpy for Python, .NET's for a project file, Delve for
+/// Go, else lldb-dap.
+fn fill_in(names: &[String]) -> (&'static str, &'static str) {
+    let has = |name: &str| names.iter().any(|each| each == name);
+    let ends = |suffix: &str| names.iter().any(|each| each.ends_with(suffix));
+    if has("package.json") {
+        ("node", "${workspaceFolder}/index.js")
+    } else if has("pyproject.toml") || has("requirements.txt") || has("setup.py") || ends(".py") {
+        ("debugpy", "${workspaceFolder}/main.py")
+    } else if ends(".csproj") || ends(".fsproj") {
+        ("coreclr", "${workspaceFolder}/bin/Debug/")
+    } else if has("go.mod") {
+        ("go", "${workspaceFolder}")
+    } else {
+        ("lldb-dap", "${workspaceFolder}/")
     }
 }
 
@@ -1166,7 +1190,7 @@ impl Render for DebugPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::short_function;
+    use super::{fill_in, short_function};
 
     #[test]
     fn frame_names_drop_package_paths() {
@@ -1175,5 +1199,14 @@ mod tests {
         assert_eq!(short_function("main.main"), "main");
         assert_eq!(short_function("render::Queue::submit(Command)"), "render::Queue::submit(Command)");
         assert_eq!(short_function("main"), "main");
+    }
+
+    #[test]
+    fn a_configuration_to_fill_in_fits_the_project() {
+        let names = |list: &[&str]| list.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
+        assert_eq!(fill_in(&names(&["package.json", "src"])).0, "node");
+        assert_eq!(fill_in(&names(&["pyproject.toml"])).0, "debugpy");
+        assert_eq!(fill_in(&names(&["App.csproj"])).0, "coreclr");
+        assert_eq!(fill_in(&names(&["Makefile", "main.c"])), ("lldb-dap", "${workspaceFolder}/"));
     }
 }

@@ -63,7 +63,10 @@ impl ConsolePanel {
                         this.history.remove(0);
                     }
                     this.cursor = this.history.len();
-                    this.store.update(cx, |store, cx| store.evaluate(expression, cx));
+                    // An agent's session evaluates only what the agent asks.
+                    if !super::driver::agent_drives(cx) {
+                        this.store.update(cx, |store, cx| store.evaluate(expression, cx));
+                    }
                 }
             }),
         ];

@@ -204,6 +204,9 @@ pub struct RunPage {
     /// The project's other tasks: cargo clippy, cargo bench, its package
     /// scripts.
     pub(crate) more_tasks: Vec<dove_build::Plan>,
+    /// Whether launch.json has a configuration, and when it was written
+    /// as last read.
+    pub(crate) launch_configs: std::cell::Cell<Option<(Option<std::time::SystemTime>, bool)>>,
     pub(crate) handed: Vec<Handed>,
     pub(crate) menu: Option<(Entity<Menu>, Subscription)>,
     /// The sidebar's top-left corner in the window, as last drawn: the Run
@@ -339,7 +342,8 @@ impl RunPage {
                     if this.follow_up {
                         this.follow_up = false;
                         this.ask_follow_up(text, cx);
-                    } else {
+                    } else if !debugger::driver::agent_drives(cx) {
+                        // An agent's session evaluates only what the agent asks.
                         this.debug.update(cx, |store, cx| store.evaluate(text, cx));
                     }
                 }
@@ -408,6 +412,7 @@ impl RunPage {
             hovered_test: None,
             task_commands: Vec::new(),
             more_tasks: Vec::new(),
+            launch_configs: Default::default(),
             handed: Vec::new(),
             menu: None,
             sidebar_origin: Default::default(),
