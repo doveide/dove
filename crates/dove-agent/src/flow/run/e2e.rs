@@ -1148,6 +1148,46 @@ fn the_builtin_flow_runs_each_prompt() {
     assert!(notices.is_empty(), "the built-in flow's answer is its report: {notices:?}");
 }
 
+/// A run keeps what it spent in its row while it runs: when dove closes in
+/// the middle (the lead's `sleep 45` here), its cost isn't lost.
+#[test]
+fn a_running_run_keeps_what_it_spent() {
+    let script = |ctx: &Context| match results(ctx).iter().any(|(called, _)| called == "bash") {
+        false if has_tool(ctx, "bash") => tool("bash", json!({ "command": "sleep 45" })),
+        _ => answer("Done."),
+    };
+    let mut setup = Setup::new(FlowChoice::Builtin, script);
+    setup.mcp = false;
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let held = release.clone();
+    setup.bash = Arc::new(move |_, _| {
+        let until = Instant::now() + Duration::from_secs(30);
+        while !held.load(Ordering::SeqCst) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        (true, "slept".into())
+    });
+    let mut h = Harness::start(setup);
+    h.prompt("Run sleep 45.");
+    let db = h.dir.join("agent").join("dove.db");
+    let spent = || -> Option<f64> {
+        let db = rusqlite::Connection::open(&db).ok()?;
+        db.query_row("SELECT cost_usd FROM flow_runs WHERE finished_at IS NULL", [], |row| row.get(0)).ok()
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut while_running = None;
+    while Instant::now() < deadline {
+        if let Some(cost) = spent().filter(|cost| *cost > 0.0) {
+            while_running = Some(cost);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    release.store(true, Ordering::SeqCst);
+    assert!(while_running.is_some(), "the lead's first step is in the run's row before the run ends");
+    assert_eq!(h.until_finished(1), RunOutcome::Success);
+}
+
 /// A built-in run whose lead does the work itself: its worker and reviewer
 /// read Skipped with why, the reviewer's saying nothing reviewed the work.
 #[test]
