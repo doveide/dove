@@ -594,7 +594,12 @@ impl Composer {
         if self.key_hints.version == version && (self.key_hints.exact || !focused) {
             return;
         }
-        let mut contexts = if focused { window.context_stack() } else { Vec::new() };
+        // The window's key contexts are those of its last frame. A window
+        // drawing its first (a project opened in a new window with its task
+        // box focused) has none, and gpui asserts on reading its empty
+        // dispatch tree; `frames_drawn` counts the frame being drawn.
+        let framed = window.frames_drawn() > 1;
+        let mut contexts = if focused && framed { window.context_stack() } else { Vec::new() };
         // Focused before its first frame, the prompt is not in the stack yet.
         let exact = contexts.last().is_some_and(|context| context.contains(INPUT_CONTEXT));
         if !exact {
@@ -1084,10 +1089,52 @@ fn selection_mention(path: &str, (first, last): (u32, u32)) -> String {
 
 #[cfg(test)]
 mod tests {
-    // Not `super::*`: the gpui glob brings its own `test` attribute.
+    // `super::*` brings in `gpui::test` (through `gpui_kit::*`); these are
+    // plain tests.
+    use core::prelude::v1::test;
     use std::path::Path;
 
-    use super::{lines_label, quote_block, quote_tooltip, relative, selection_mention};
+    use super::*;
+
+    /// A window whose task box takes the focus as it is built, before the
+    /// window's first frame (a project opened in a new window).
+    struct Focused {
+        composer: Entity<Composer>,
+    }
+
+    impl Render for Focused {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.composer.clone())
+        }
+    }
+
+    #[test]
+    fn a_task_box_focused_before_the_first_frame_draws_it() {
+        let cx = gpui_test::TestAppContext::single();
+        let window = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            crate::agents::tests::install_store(cx);
+            // Opening the window draws its first frame.
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let deps = ComposerDeps { cwd: PathBuf::new(), agent_name: "AI".into() };
+                let composer = cx.new(|cx| Composer::for_task(deps, "Ask AI, or describe a task", window, cx));
+                composer.update(cx, |composer, cx| composer.focus(window, cx));
+                cx.new(|_| Focused { composer })
+            })
+            .expect("the test platform opens windows")
+        });
+        cx.update(|cx| {
+            let composer = window.read(cx).expect("the window is open").composer.clone();
+            AnyWindowHandle::from(window)
+                .update(cx, |_, window, cx| {
+                    assert!(composer.read(cx).input.focus_handle(cx).is_focused(window), "the task box keeps the focus");
+                    window.draw(cx).clear(cx);
+                })
+                .expect("the window is open");
+            assert!(composer.read(cx).key_hints.exact, "from the second frame it reads the window's key contexts");
+        });
+    }
 
     #[test]
     fn a_reply_quotes_every_line_of_what_it_answers() {
