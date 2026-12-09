@@ -550,6 +550,16 @@ pub fn carried_context(carried: &Carried) -> String {
     text
 }
 
+/// The first line of `text`, trimmed and cut to `max` characters with
+/// "…": a worker's row on a card says what it does in one line.
+pub fn summary(text: &str, max: usize) -> String {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
+    match line.char_indices().nth(max) {
+        Some(_) => format!("{}…", line.chars().take(max.saturating_sub(1)).collect::<String>().trim_end()),
+        None => line.to_string(),
+    }
+}
+
 /// `text` cut to its last `max` characters (the newest part), marked.
 fn clip(text: &str, max: usize) -> String {
     let count = text.chars().count();
@@ -727,6 +737,15 @@ mod tests {
         assert_eq!(wait_label("8.0 s"), "8 s");
         assert_eq!(wait_label("5m"), "5 min");
         assert_eq!(wait_label("soon"), "soon");
+    }
+
+    #[test]
+    fn a_worker_row_summarizes_its_brief_in_one_short_line() {
+        let brief = "Strengthen the search of this engine: iterative deepening, move ordering\nand a transposition table.";
+        assert_eq!(summary(brief, 30), "Strengthen the search of this…");
+        assert_eq!(summary(brief, 30).chars().count(), 30);
+        assert_eq!(summary("\n  editing vt/parser.rs  \nmore", 30), "editing vt/parser.rs");
+        assert_eq!(summary("done", 4), "done");
     }
 
     #[test]
