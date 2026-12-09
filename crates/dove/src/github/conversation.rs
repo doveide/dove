@@ -88,6 +88,10 @@ pub struct Conversation {
     /// Who `gh` is signed in as.
     pub login: String,
     pub head: String,
+    /// The commit the head branch was at, as GitHub has it.
+    pub head_oid: String,
+    /// The head branch is a fork's, not a branch of this repository.
+    pub fork: bool,
     pub base: String,
     pub draft: bool,
     pub state: PrState,
@@ -318,8 +322,11 @@ struct RawFile {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Reviewer {
+    /// A person, a bot (Copilot) or a mannequin.
     User { login: String },
     Team { name: String },
+    /// A kind of reviewer the query reads nothing of.
+    Other {},
 }
 
 #[derive(Deserialize)]
@@ -346,6 +353,10 @@ struct RawPr {
     merge_commit: Option<Oid>,
     author: Option<Login>,
     head_ref_name: String,
+    #[serde(default)]
+    head_ref_oid: String,
+    #[serde(default)]
+    is_cross_repository: bool,
     base_ref_name: String,
     review_decision: Option<String>,
     #[serde(default)]
@@ -446,6 +457,8 @@ pub fn parse(json: &str) -> Result<Conversation, GhError> {
         author: login(pr.author),
         login: raw.viewer.login,
         head: pr.head_ref_name,
+        head_oid: pr.head_ref_oid,
+        fork: pr.is_cross_repository,
         base: pr.base_ref_name,
         draft: pr.is_draft,
         state: match pr.state.as_str() {
@@ -469,6 +482,7 @@ pub fn parse(json: &str) -> Result<Conversation, GhError> {
             .filter_map(|request| match request.requested_reviewer? {
                 Reviewer::User { login } => Some(login),
                 Reviewer::Team { name } => Some(name),
+                Reviewer::Other {} => None,
             })
             .collect(),
         threads,
@@ -481,8 +495,8 @@ pub fn parse(json: &str) -> Result<Conversation, GhError> {
 }
 
 const QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){viewer{login} repository(owner:$owner,name:$name){pullRequest(number:$number){\
-    number title url isDraft state mergedAt mergeCommit{oid} author{login} headRefName baseRefName reviewDecision mergeable \
-    reviewRequests(first:20){nodes{requestedReviewer{...on User{login} ...on Team{name}}}} \
+    number title url isDraft state mergedAt mergeCommit{oid} author{login} headRefName headRefOid isCrossRepository baseRefName reviewDecision mergeable \
+    reviewRequests(first:20){nodes{requestedReviewer{...on User{login} ...on Bot{login} ...on Mannequin{login} ...on Team{name}}}} \
     latestReviews(first:20){nodes{author{login} state body submittedAt}} \
     files(first:100){nodes{path additions deletions changeType}} changedFiles additions deletions \
     commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename \
@@ -604,5 +618,15 @@ mod tests {
         assert_eq!(conversation.blockers(), None);
         conversation.mergeable = Mergeable::Conflicts;
         assert_eq!(conversation.blockers().as_deref(), Some("Needs its conflicts with main resolved"));
+    }
+
+    #[test]
+    fn a_bot_or_an_unknown_kind_of_reviewer_still_reads() {
+        let json = answer().replace(
+            r#""reviewRequests":{"nodes":[]}"#,
+            r#""reviewRequests":{"nodes":[{"requestedReviewer":{"login":"Copilot"}},{"requestedReviewer":{"name":"core"}},{"requestedReviewer":{}},{"requestedReviewer":null}]}"#,
+        );
+        assert_ne!(json, answer(), "the requests were put in");
+        assert_eq!(parse(&json).unwrap().requested, ["Copilot", "core"]);
     }
 }

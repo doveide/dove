@@ -973,7 +973,9 @@ impl ChangesPage {
         let current = self.deps.project.read(cx).git().map(|git| git.branch.name.clone());
         let (head, base, delete_head, switch_base) = (pr.head.clone(), pr.base.clone(), pr.head.clone(), pr.base.clone());
         let on_base = current.as_deref() == Some(base.as_str());
-        let local = self.side.branches.as_ref().and_then(|branches| branches.as_ref().ok()).is_none_or(|branches| branches.local.iter().any(|branch| branch.name == head));
+        // A fork's branch of the same name is not yours to delete.
+        let local = !pr.fork && self.side.branches.as_ref().and_then(|branches| branches.as_ref().ok()).is_none_or(|branches| branches.local.iter().any(|branch| branch.name == head));
+        let merged_tip = pr.head_oid.clone();
         let tasks = merged.map(|merged| merged.tasks).unwrap_or_default();
         Some(
             div()
@@ -1004,7 +1006,7 @@ impl ChangesPage {
                             .child(div().text_size(px(12.)).text_color(t.text_secondary).child("Tidy up:"))
                             .when(local, |this| {
                                 this.child(Btn::new("pull-delete-branch", format!("Delete {head}")).outline().on_click(cx.listener(move |this, _, window, cx| {
-                                    let (head, base) = (delete_head.clone(), switch_base.clone());
+                                    let (head, base, merged_tip) = (delete_head.clone(), switch_base.clone(), merged_tip.clone());
                                     this.side.branches = None;
                                     this.run_git(
                                         "Deleting the branch",
@@ -1012,7 +1014,9 @@ impl ChangesPage {
                                             if current_branch(&root).as_deref() == Some(head.as_str()) {
                                                 dove_git::sync::switch(&root, &base, false)?;
                                             }
-                                            dove_git::sync::delete_branch(&root, &head)
+                                            // Squashed or rebased, its commits are in the base only as
+                                            // new ones: GitHub's head commit says what was merged.
+                                            if merged_tip.is_empty() { dove_git::sync::delete_branch(&root, &head) } else { dove_git::sync::delete_merged_branch(&root, &head, &merged_tip) }
                                         },
                                         report,
                                         window,

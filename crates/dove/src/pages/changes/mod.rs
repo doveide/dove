@@ -202,6 +202,11 @@ impl ChangesPage {
             }
         });
         let mut subscriptions = subscriptions;
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.prs_on_focus(cx);
+            }
+        }));
         let side = side::SideState::new(window, cx);
         for input in [&side.branch_query, &side.filter] {
             subscriptions.push(cx.subscribe(input, |_, _, _: &gpui_kit::component::input::InputEvent, cx| cx.notify()));

@@ -20,6 +20,11 @@ fn command(program: &str, args: &[&str], cwd: Option<&Path>) -> Command {
         .env("NO_COLOR", "1")
         .env("GH_PAGER", "")
         .env("GIT_TERMINAL_PROMPT", "0");
+    // Git's messages in English, as they are read here ("would be
+    // overwritten"), whatever language the system is in.
+    if Path::new(program).file_stem().is_some_and(|stem| stem == "git") {
+        command.env("LC_ALL", "C");
+    }
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
@@ -108,5 +113,13 @@ mod tests {
         let long: String = (1..=20).map(|n| format!("line {n}\n")).collect();
         assert_eq!(failure(&long).lines().collect::<Vec<_>>(), (13..=20).map(|n| format!("line {n}")).collect::<Vec<_>>());
         assert_eq!(failure(" \n"), "failed");
+    }
+
+    #[test]
+    fn git_answers_in_english_whatever_the_systems_language() {
+        let locale = |program: &str| command(program, &[], None).get_envs().find(|(key, _)| *key == "LC_ALL").and_then(|(_, value)| value.map(|value| value.to_owned()));
+        assert_eq!(locale("git").as_deref(), Some(std::ffi::OsStr::new("C")));
+        assert_eq!(locale("/usr/bin/git").as_deref(), Some(std::ffi::OsStr::new("C")));
+        assert_eq!(locale("gh"), None);
     }
 }

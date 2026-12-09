@@ -762,9 +762,40 @@ pub fn create_branch(root: &Path, name: &str, start: Option<&str>) -> Result<()>
     cli::git(root, &args).map(drop)
 }
 
-/// Delete local branch `name` (only when its work is merged somewhere).
+/// Delete local branch `name`, only when its work is merged: into the
+/// trunk (as Branches marks it), its upstream or the checked-out branch.
 pub fn delete_branch(root: &Path, name: &str) -> Result<()> {
-    cli::git(root, &["branch", "--delete", "--quiet", name]).map(drop)
+    // `branch --delete` checks against the upstream or HEAD only.
+    let in_trunk = stack::trunk(root)?.is_some_and(|trunk| trunk != name && cli::git(root, &["merge-base", "--is-ancestor", &format!("refs/heads/{name}"), &trunk]).is_ok());
+    cli::git(root, &["branch", if in_trunk { "-D" } else { "--delete" }, "--quiet", name]).map(drop)
+}
+
+/// Delete local branch `name` of a pull request GitHub merged with its
+/// commits up to `merged_tip`: when `name` has nothing past it, its work is
+/// in the base however it was merged (squashed, rebased). Otherwise as
+/// [`delete_branch`].
+pub fn delete_merged_branch(root: &Path, name: &str, merged_tip: &str) -> Result<()> {
+    if cli::git(root, &["merge-base", "--is-ancestor", &format!("refs/heads/{name}"), merged_tip]).is_ok() {
+        return cli::git(root, &["branch", "-D", "--quiet", name]).map(drop);
+    }
+    delete_branch(root, name)
+}
+
+/// Take back [`create_branch`] of `name`, made where HEAD was `before`
+/// ([`head_now`]): HEAD goes back to that branch (or commit, when it was
+/// detached) and `name` is deleted. Files and the index stay as they are:
+/// both are the same commit.
+pub fn drop_new_branch(root: &Path, name: &str, before: &(Option<String>, Option<String>)) -> Result<()> {
+    match before {
+        (_, Some(branch)) => cli::git(root, &["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")])?,
+        (Some(id), None) => cli::git(root, &["update-ref", "--no-deref", "HEAD", id])?,
+        (None, None) => bail!("there was no commit and no branch to go back to"),
+    };
+    // A branch with no commit yet has no ref to delete.
+    if cli::git(root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{name}")]).is_ok() {
+        cli::git(root, &["branch", "-D", "--quiet", name])?;
+    }
+    Ok(())
 }
 
 /// Delete local branch `name` even when its commits are merged nowhere.
@@ -1708,6 +1739,48 @@ mod tests {
         assert_eq!((state.picking, state.conflicts.as_slice()), (Some("cherry-pick"), &["f.txt".to_owned()][..]));
         abort_merge(&root).unwrap();
         assert_eq!(merge_state(&root).unwrap(), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_branch_merged_into_the_trunk_is_deleted_from_another_branch() {
+        let root = scratch("delete-merged");
+        commit(&root, "a.txt", "1\n");
+        cli::git(&root, &["switch", "-q", "-c", "feat-a"]).unwrap();
+        commit(&root, "a.txt", "2\n");
+        cli::git(&root, &["switch", "-q", "main"]).unwrap();
+        cli::git(&root, &["merge", "-q", "--no-ff", "--no-edit", "feat-a"]).unwrap();
+        cli::git(&root, &["switch", "-q", "-c", "feat-b", "HEAD~1"]).unwrap();
+        cli::git(&root, &["switch", "-q", "-c", "feat-c"]).unwrap();
+        commit(&root, "c.txt", "c\n");
+        cli::git(&root, &["switch", "-q", "feat-b"]).unwrap();
+        delete_branch(&root, "feat-a").unwrap();
+        let error = delete_branch(&root, "feat-c").unwrap_err().to_string();
+        assert!(error.contains("not fully merged"), "{error}");
+
+        // Squashed on GitHub: its commits are in nothing here.
+        let tip = cli::git(&root, &["rev-parse", "feat-c"]).unwrap().trim().to_owned();
+        cli::git(&root, &["switch", "-q", "-c", "feat-d", "feat-c"]).unwrap();
+        commit(&root, "d.txt", "not pushed\n");
+        cli::git(&root, &["switch", "-q", "feat-b"]).unwrap();
+        assert!(delete_merged_branch(&root, "feat-d", &tip).is_err(), "a commit made after the merge stays");
+        delete_merged_branch(&root, "feat-c", &tip).unwrap();
+        assert!(cli::git(&root, &["rev-parse", "--verify", "--quiet", "refs/heads/feat-c"]).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_new_branch_whose_commit_failed_is_taken_back() {
+        let root = scratch("new-branch-back");
+        commit(&root, "a.txt", "1\n");
+        fs::write(root.join("a.txt"), "2\n").unwrap();
+        cli::git(&root, &["add", "a.txt"]).unwrap();
+        let before = head_now(&root);
+        create_branch(&root, "feat", None).unwrap();
+        drop_new_branch(&root, "feat", &before).unwrap();
+        assert_eq!(head_now(&root), before);
+        assert!(cli::git(&root, &["rev-parse", "--verify", "--quiet", "refs/heads/feat"]).is_err());
+        assert_eq!(cli::git(&root, &["diff", "--cached", "--name-only"]).unwrap().trim(), "a.txt", "still staged");
         let _ = fs::remove_dir_all(&root);
     }
 }
