@@ -75,8 +75,14 @@ actions!(
 
 /// The terminal's own keys, in its key context.
 pub(crate) fn bind_keys(cx: &mut App) {
+    cx.bind_keys(key_bindings());
+}
+
+/// [`bind_keys`]' bindings. Add to chat is Ctrl Shift L (Cmd Shift L on
+/// macOS): plain Ctrl L clears the shell's screen.
+pub(crate) fn key_bindings() -> Vec<KeyBinding> {
     let context = Some(dove_terminal::KEY_CONTEXT);
-    cx.bind_keys([KeyBinding::new("ctrl-l", AddToChat, context)]);
+    vec![KeyBinding::new(crate::actions::secondary!("shift-l"), AddToChat, context)]
 }
 
 /// Where a shell of yours is.
