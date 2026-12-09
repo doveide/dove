@@ -7,8 +7,12 @@
 //! classifies a `Done` error with [`classify_error`]`(None, error_message)`,
 //! whose `"HTTP <status>: …"` prefix [`Failure::message`] writes, and waits
 //! [`retry_delay`] between attempts (or the server's [`retry_after_hint`]).
+//! [`failure_kind`] reads the same message as what the request ran into
+//! (no connection, a timeout, a rate limit, an answer that broke off), for
+//! the log and for what the board and the chat say.
 
 use std::{
+    fmt,
     io::Read,
     sync::LazyLock,
     thread,
@@ -29,6 +33,8 @@ pub const MAX_DELAY_MS: u64 = 300_000;
 
 /// Idle and first-event watchdog default.
 const DEFAULT_STREAM_TIMEOUT_MS: u64 = 300_000;
+/// How long opening a connection may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// A provider waits in-process only for short server-requested delays;
 /// longer ones go back to the loop, which shows the retry.
 const IN_PROVIDER_RETRY_MAX: Duration = Duration::from_secs(10);
@@ -59,19 +65,38 @@ pub fn retry_after_hint(error_message: &str) -> Option<Duration> {
 /// A stated wait beyond this (a year) is treated as this.
 const MAX_STATED_WAIT_SECS: f64 = 31_536_000.0;
 
+/// The stream watchdogs: `DOVE_STREAM_FIRST_EVENT_TIMEOUT_MS` bounds the
+/// wait for response headers, `DOVE_STREAM_IDLE_TIMEOUT_MS` each body read
+/// (`0` disables either).
+static WATCHDOGS: LazyLock<Watchdogs> = LazyLock::new(|| Watchdogs {
+    first_event: env_timeout("DOVE_STREAM_FIRST_EVENT_TIMEOUT_MS"),
+    idle: env_timeout("DOVE_STREAM_IDLE_TIMEOUT_MS"),
+});
+
 /// One agent for every provider: connection pooling, rustls, and the
-/// stream watchdogs (`DOVE_STREAM_FIRST_EVENT_TIMEOUT_MS` bounds the wait for
-/// response headers, `DOVE_STREAM_IDLE_TIMEOUT_MS` each body read; `0`
-/// disables either).
-static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+/// stream watchdogs.
+static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| stream_agent(*WATCHDOGS));
+
+/// How long a stream may stay silent.
+#[derive(Clone, Copy)]
+struct Watchdogs {
+    /// Until the response headers come.
+    first_event: Option<Duration>,
+    /// Between two reads of the body.
+    idle: Option<Duration>,
+}
+
+/// An agent with `watchdogs`. Nothing bounds a whole answer: one that
+/// thinks for many minutes streams for as long as its bytes keep coming.
+fn stream_agent(watchdogs: Watchdogs) -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
-        .timeout_connect(Some(Duration::from_secs(30)))
-        .timeout_recv_response(env_timeout("DOVE_STREAM_FIRST_EVENT_TIMEOUT_MS"))
-        .timeout_per_read(env_timeout("DOVE_STREAM_IDLE_TIMEOUT_MS"))
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_recv_response(watchdogs.first_event)
+        .timeout_per_read(watchdogs.idle)
         .build()
         .into()
-});
+}
 
 /// The shared agent: pooling, rustls and the stream watchdogs.
 pub fn agent() -> &'static ureq::Agent {
@@ -190,7 +215,7 @@ pub fn post(url: &str, headers: &[(String, String)], body: &[u8], abort: &AbortS
         if abort.is_aborted() {
             return Err(Failure::Aborted);
         }
-        let failure = match send_once(url, headers, body) {
+        let failure = match send_once(agent(), url, headers, body) {
             Ok(body) => return Ok(body),
             Err(failure) => failure,
         };
@@ -223,9 +248,9 @@ fn dump_request(body: &[u8]) {
     }
 }
 
-fn send_once(url: &str, headers: &[(String, String)], body: &[u8]) -> Result<ureq::Body, Failure> {
+fn send_once(agent: &ureq::Agent, url: &str, headers: &[(String, String)], body: &[u8]) -> Result<ureq::Body, Failure> {
     let sent = Instant::now();
-    let mut request = agent().post(url);
+    let mut request = agent.post(url);
     for (name, value) in headers {
         request = request.header(name.as_str(), value.as_str());
     }
@@ -296,6 +321,151 @@ fn status_prefix(message: &str) -> Option<u16> {
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
     (digits.len() == 3).then(|| digits.parse().ok()).flatten()
 }
+
+/// What a failed request ran into, read from its error message: what the
+/// log, the board and the chat say rather than one "can't reach".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureKind {
+    /// No connection: the name didn't resolve, the connection was refused
+    /// or didn't open, TLS failed.
+    Connect,
+    /// The provider went quiet: no response headers, or no byte of the
+    /// answer, for this long (when dove's own watchdog fired).
+    TimedOut(Option<Duration>),
+    /// A 429, or the provider saying to slow down.
+    RateLimited,
+    /// The provider is overloaded (529, "overloaded", "at capacity").
+    Busy,
+    /// Another HTTP error status.
+    Http(u16),
+    /// The answer broke off while it streamed: the provider's stream
+    /// error, or the stream ending or dropping before it finished.
+    Cut,
+    /// The model looped and the reply was cut short ([`crate::is_loop_error`]).
+    Loop,
+    /// Anything else.
+    Other,
+}
+
+impl FailureKind {
+    /// The title the board's banner and the chat give it: "Can't reach
+    /// Venice", "Venice timed out after 300 s", "The answer from Venice
+    /// broke off".
+    pub fn headline(self, provider: &str) -> String {
+        let line = match self {
+            Self::Connect => format!("Can't reach {provider}"),
+            Self::TimedOut(_) => format!("{provider} {self}"),
+            Self::RateLimited => format!("Rate limited by {provider}"),
+            Self::Busy => format!("{provider} is busy"),
+            Self::Http(status) => format!("{provider} answered HTTP {status}"),
+            Self::Cut => format!("The answer from {provider} broke off"),
+            Self::Loop => "The model repeated itself".to_owned(),
+            Self::Other => format!("{provider} didn't answer"),
+        };
+        let mut chars = line.chars();
+        chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
+    }
+}
+
+/// "can't connect", "timed out after 300 s", "rate limited", "HTTP 503",
+/// "answer broke off".
+impl fmt::Display for FailureKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Connect => f.write_str("can't connect"),
+            Self::TimedOut(Some(after)) => write!(f, "timed out after {}", seconds(*after)),
+            Self::TimedOut(None) => f.write_str("timed out"),
+            Self::RateLimited => f.write_str("rate limited"),
+            Self::Busy => f.write_str("provider busy"),
+            Self::Http(status) => write!(f, "HTTP {status}"),
+            Self::Cut => f.write_str("answer broke off"),
+            Self::Loop => f.write_str("model looped"),
+            Self::Other => f.write_str("request failed"),
+        }
+    }
+}
+
+/// "300 s", "1.5 s", "200 ms".
+fn seconds(duration: Duration) -> String {
+    match duration.as_millis() {
+        ms if ms < 1_000 => format!("{ms} ms"),
+        ms if ms % 1_000 == 0 => format!("{} s", ms / 1_000),
+        _ => format!("{:.1} s", duration.as_secs_f64()),
+    }
+}
+
+/// What the request whose `Done` error is `error` ran into (the message
+/// may go on, as a retry's notice does: "… Retrying in 1 s").
+pub fn failure_kind(error: &str) -> FailureKind {
+    if crate::is_loop_error(error) {
+        return FailureKind::Loop;
+    }
+    let status = status_prefix(error);
+    let text = error.to_lowercase();
+    let says = |patterns: &[&str]| patterns.iter().any(|pattern| text.contains(pattern));
+    if status == Some(429) || says(&["rate limit", "rate_limit", "ratelimit", "too many requests"]) {
+        return FailureKind::RateLimited;
+    }
+    if status == Some(529) || says(&["overloaded", "no capacity", "at capacity", "over capacity", "high demand"]) {
+        return FailureKind::Busy;
+    }
+    if let Some(status) = status {
+        return FailureKind::Http(status);
+    }
+    // The watchdogs of the shared agent, as ureq names them.
+    if text.contains("timeout: per read") {
+        return FailureKind::TimedOut(WATCHDOGS.idle);
+    }
+    if text.contains("timeout: receive response") {
+        return FailureKind::TimedOut(WATCHDOGS.first_event);
+    }
+    if says(CONNECT_PATTERNS) {
+        return FailureKind::Connect;
+    }
+    if says(&["timed out", "timeout"]) {
+        return FailureKind::TimedOut(None);
+    }
+    if says(CUT_PATTERNS) {
+        return FailureKind::Cut;
+    }
+    FailureKind::Other
+}
+
+/// A connection that didn't open, as lowercase substrings.
+const CONNECT_PATTERNS: &[&str] = &[
+    "timeout: connect",
+    "timeout: resolve",
+    "host not found",
+    "dns",
+    "failed to lookup",
+    "no such host",
+    "name or service not known",
+    "nodename nor servname",
+    "network is unreachable",
+    "network unreachable",
+    "connection refused",
+    "actively refused",
+    "connection failed",
+    "proxy failed",
+    "rustls",
+    "certificate",
+];
+
+/// An answer that broke off while it streamed, as lowercase substrings.
+const CUT_PATTERNS: &[&str] = &[
+    "stream error",
+    "stream failed",
+    "stream_incomplete",
+    "incomplete-stream",
+    "ended before",
+    "ended without",
+    "stream closed before",
+    "connection reset",
+    "connection closed",
+    "connection aborted",
+    "broken pipe",
+    "unexpected eof",
+];
 
 /// Context-overflow evidence in an error message, as lowercase substrings.
 const OVERFLOW_PATTERNS: &[&str] = &[
@@ -381,7 +551,120 @@ const TRANSIENT_PATTERNS: &[&str] = &[
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+    };
+
     use super::*;
+    use crate::sse::SseReader;
+
+    /// Answers one request on a loopback port: its headers after `wait`,
+    /// then `events` SSE events, `gap` before each, then holds the
+    /// connection `linger` before it ends the stream. Returns the URL.
+    fn serve_slowly(wait: Duration, events: usize, gap: Duration, linger: Duration) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let line = line.trim_end();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            thread::sleep(wait);
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n";
+            if stream.write_all(head.as_bytes()).is_err() {
+                return;
+            }
+            for n in 0..events {
+                thread::sleep(gap);
+                let event = format!("data: {{\"n\":{n}}}\n\n");
+                if stream.write_all(format!("{:x}\r\n{event}\r\n", event.len()).as_bytes()).is_err() {
+                    return;
+                }
+            }
+            thread::sleep(linger);
+            let _ = stream.write_all(b"0\r\n\r\n");
+        });
+        format!("http://{address}/v1/chat/completions")
+    }
+
+    #[test]
+    fn a_long_answer_streams_for_as_long_as_its_bytes_keep_coming() {
+        // Each read may wait half a second; the answer takes three times
+        // as long, a part every 100 ms.
+        let agent = stream_agent(Watchdogs { first_event: Some(Duration::from_millis(500)), idle: Some(Duration::from_millis(500)) });
+        let url = serve_slowly(Duration::ZERO, 15, Duration::from_millis(100), Duration::ZERO);
+        let started = Instant::now();
+        let body = send_once(&agent, &url, &[], b"{}").unwrap();
+        let events = SseReader::new(body.into_reader()).collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(events.len(), 15);
+        assert!(started.elapsed() > Duration::from_secs(1), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_provider_gone_quiet_times_out_and_says_so() {
+        // No headers within the first-event watchdog.
+        let agent = stream_agent(Watchdogs { first_event: Some(Duration::from_millis(300)), idle: Some(Duration::from_secs(5)) });
+        let url = serve_slowly(Duration::from_secs(3), 0, Duration::ZERO, Duration::ZERO);
+        let failure = send_once(&agent, &url, &[], b"{}").unwrap_err();
+        assert_eq!(failure_kind(&failure.message()), FailureKind::TimedOut(WATCHDOGS.first_event), "{failure:?}");
+        // An answer that stops coming, read as the providers read it.
+        let agent = stream_agent(Watchdogs { first_event: Some(Duration::from_secs(5)), idle: Some(Duration::from_millis(300)) });
+        let url = serve_slowly(Duration::ZERO, 1, Duration::ZERO, Duration::from_secs(3));
+        let mut events = SseReader::new(send_once(&agent, &url, &[], b"{}").unwrap().into_reader());
+        assert!(events.next().unwrap().is_ok());
+        let error = format!("network error: {}", events.next().unwrap().unwrap_err());
+        assert_eq!(failure_kind(&error), FailureKind::TimedOut(WATCHDOGS.idle), "{error}");
+    }
+
+    #[test]
+    fn a_failure_says_what_it_ran_into() {
+        use FailureKind::*;
+        // Venice ending a five-minute answer (#291): not a lost connection.
+        let cut = "OpenAI-compatible stream error: server_error: stream failed: the response ended before it completed; retry the request";
+        assert_eq!(failure_kind(cut), Cut);
+        assert_eq!(failure_kind(&format!("{cut}. Retrying in 1 s (attempt 1 of 10).")), Cut, "a retry's notice reads the same");
+        assert_eq!(failure_kind("stream_incomplete: stream closed before a finish_reason was received"), Cut);
+        assert_eq!(failure_kind("network error: io: Connection reset by peer (os error 54)"), Cut);
+        assert_eq!(failure_kind("network error: host not found"), Connect);
+        assert_eq!(failure_kind("network error: io: Connection refused (os error 61)"), Connect);
+        assert_eq!(failure_kind("network error: timeout: connect"), Connect);
+        assert_eq!(failure_kind("error sending request: dns error: failed to lookup address"), Connect);
+        assert_eq!(failure_kind("network error: timeout: per read"), TimedOut(WATCHDOGS.idle));
+        assert_eq!(failure_kind("network error: timeout: receive response"), TimedOut(WATCHDOGS.first_event));
+        assert_eq!(failure_kind("network error: io: Operation timed out (os error 60)"), TimedOut(None));
+        assert_eq!(failure_kind("HTTP 429 (retry after 2.5s): rate_limit_error: Slow down"), RateLimited);
+        assert_eq!(failure_kind("HTTP 529: overloaded_error: Overloaded"), Busy);
+        assert_eq!(failure_kind("Anthropic stream error: overloaded_error: Overloaded"), Busy);
+        assert_eq!(failure_kind("HTTP 503: upstream connect error"), Http(503));
+        assert_eq!(
+            failure_kind("Thinking loop detected: the model repeated near-identical content (x). Treating as a stream stall and retrying."),
+            Loop
+        );
+        assert_eq!(failure_kind("refusal"), Other);
+        // What the log and the card say, and the banner's title.
+        assert_eq!(TimedOut(Some(Duration::from_secs(300))).to_string(), "timed out after 300 s");
+        assert_eq!(TimedOut(Some(Duration::from_millis(1_500))).to_string(), "timed out after 1.5 s");
+        assert_eq!(Http(503).to_string(), "HTTP 503");
+        assert_eq!(Cut.headline("Venice"), "The answer from Venice broke off");
+        assert_eq!(Connect.headline("Venice"), "Can't reach Venice");
+        assert_eq!(TimedOut(Some(Duration::from_secs(300))).headline("Venice"), "Venice timed out after 300 s");
+        assert_eq!(RateLimited.headline("Venice"), "Rate limited by Venice");
+        assert_eq!(Busy.headline("the AI provider"), "The AI provider is busy");
+    }
 
     #[test]
     fn classifies_status_and_text() {

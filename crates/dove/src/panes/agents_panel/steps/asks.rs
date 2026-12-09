@@ -2,7 +2,7 @@
 //! question's step ("Asking you", needs you; its card is
 //! `crate::approvals::ask_card`); the card under a log you stopped
 //! ("Stopped by you · gutter.rs keeps its 4 new lines", Undo them,
-//! Continue); and the model not answering: "The model is busy. Retrying in
+//! Continue); and the model not answering: "Anthropic is busy. Retrying in
 //! 4s (attempt 2 of 5)" with Retry now and Switch model while it waits,
 //! "Couldn't reach Anthropic after 5 tries · Your work is saved" with Try
 //! again and Switch model once it gave up.
@@ -117,18 +117,12 @@ pub(in crate::panes::agents_panel) fn pause_said_again(items: &[Item], ix: usize
         })
 }
 
-/// "The model is busy." for a provider that asks to slow down, "Can't
-/// reach Anthropic." when the network fails, else "The model didn't
-/// answer."
+/// What the retried request ran into, as [`dove_llm::FailureKind`] reads
+/// it: "Anthropic is busy.", "Can't reach Anthropic." when no connection
+/// opened, "The answer from Venice broke off.", "Venice timed out after
+/// 300 s."
 fn trouble(error: &str, provider: &str) -> String {
-    let text = error.to_lowercase();
-    if ["429", "529", "rate limit", "rate_limit", "too many requests", "overloaded", "slow down", "busy"].iter().any(|word| text.contains(word)) {
-        "The model is busy.".into()
-    } else if ["dns", "connect", "network", "unreachable", "timed out", "timeout", "lookup"].iter().any(|word| text.contains(word)) {
-        format!("Can't reach {provider}.")
-    } else {
-        "The model didn't answer.".into()
-    }
+    format!("{}.", dove_llm::failure_kind(error).headline(provider))
 }
 
 /// A notice's frame: tinted `hue`, its icon and title, an optional line
@@ -306,9 +300,13 @@ mod tests {
             Some(Retry { error: "HTTP 529: overloaded".into(), attempt: 2, of: 5 })
         );
         assert_eq!(retry_of("Something else happened."), None);
-        assert_eq!(trouble("HTTP 529: overloaded", "Anthropic"), "The model is busy.");
+        assert_eq!(trouble("HTTP 529: overloaded", "Anthropic"), "Anthropic is busy.");
         assert_eq!(trouble("error sending request: connection refused (os error 10061): connect", "Anthropic"), "Can't reach Anthropic.");
-        assert_eq!(trouble("stream ended early", "Anthropic"), "The model didn't answer.");
+        assert_eq!(trouble("stream ended early", "Anthropic"), "Anthropic didn't answer.");
+        assert_eq!(
+            trouble("OpenAI-compatible stream error: server_error: stream failed: the response ended before it completed; retry the request", "Venice"),
+            "The answer from Venice broke off."
+        );
     }
 
     #[test]

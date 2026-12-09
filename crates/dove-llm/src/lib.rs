@@ -18,7 +18,7 @@ pub mod types;
 
 pub use auth::{AuthStore, CredentialSource, DeviceCode, LoginOutcome, LoginPrompt, LoginUi};
 pub use catalog::{Catalog, price};
-pub use http::classify_error;
+pub use http::{FailureKind, classify_error, failure_kind};
 pub use providers::{
     Provider, Providers,
     deepseek_dsml::{is_dsml_leak_target, remove_dsml_leak},
