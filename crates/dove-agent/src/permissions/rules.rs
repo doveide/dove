@@ -1,11 +1,12 @@
 //! Rules the user added: commands and websites agents may use without
 //! asking, or never (Always allow on a request, Settings › Agents ›
-//! Permission rules). All projects' live in `<agent dir>/permissions.json`,
-//! one project's in `<project>/.dove/permissions.json`, committed with it so
-//! everyone on the project gets them. Each file is `{"rules": [...]}`. A
-//! project's file only adds Never rules until the user says yes for the
-//! project ([`super::trust`]); a one-time allow counts only from the
-//! user's own file.
+//! Permission rules). The user's own live in `<agent dir>/permissions.json`:
+//! all projects', and the ones they picked in dove for one project, which
+//! name its folder and apply there only ([`for_project`]). A project's
+//! own, committed with it, live in `<project>/.dove/permissions.json`. Each
+//! file is `{"rules": [...]}`. A project's file only adds Never rules until
+//! the user says yes for the project ([`super::trust`]); a one-time allow
+//! counts only from the user's own file.
 //!
 //! What ran without asking is counted per pattern ("used 41 times") and
 //! kept for a week ("What agents ran this week") in
@@ -58,6 +59,10 @@ pub struct Rule {
     /// rule stopped it).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub once: bool,
+    /// The project folder it applies in, for a rule in the user's own file
+    /// they picked for one project; `None`: wherever its file applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -67,7 +72,12 @@ fn is_zero(n: &u64) -> bool {
 impl Rule {
     pub fn new(target: Target, effect: Effect, patterns: Vec<String>, from: Option<String>) -> Self {
         let patterns = patterns.iter().map(|pattern| clean(target, pattern)).filter(|pattern| !pattern.is_empty()).collect();
-        Self { target, effect, patterns, from, added: now(), once: false }
+        Self { target, effect, patterns, from, added: now(), once: false, project: None }
+    }
+
+    /// Whether it applies in the project at `cwd` (`None`: no project).
+    pub fn applies_in(&self, cwd: Option<&Path>) -> bool {
+        self.project.as_deref().is_none_or(|folder| cwd.is_some_and(|cwd| dove_os::paths::path_key(Path::new(folder)) == dove_os::paths::path_key(cwd)))
     }
 
     /// Whether it matches the simple command `segment`.
@@ -203,15 +213,25 @@ pub fn save(path: &Path, rules: &[Rule]) -> io::Result<()> {
 /// already there isn't added twice.
 pub fn add(path: &Path, rule: Rule) -> io::Result<()> {
     let mut rules = editable(path)?;
-    for other in rules.iter_mut().filter(|other| other.target == rule.target && other.effect != rule.effect) {
+    for other in rules.iter_mut().filter(|other| other.target == rule.target && other.effect != rule.effect && other.project == rule.project) {
         other.patterns.retain(|pattern| !rule.patterns.contains(pattern));
     }
     rules.retain(|other| !other.patterns.is_empty());
-    let known = rules.iter().any(|other| other.target == rule.target && other.effect == rule.effect && other.patterns == rule.patterns && other.once == rule.once);
+    let known = rules.iter().any(|other| {
+        other.target == rule.target && other.effect == rule.effect && other.patterns == rule.patterns && other.once == rule.once && other.project == rule.project
+    });
     if !known {
         rules.push(rule);
     }
     save(path, &rules)
+}
+
+/// Where a rule the user picks in dove for the project at `root` goes, and
+/// the rule as kept there: their own file in `agent_dir`, for that folder
+/// only. It applies to them at once and is never shared with the project.
+pub fn for_project(agent_dir: &Path, root: &Path, mut rule: Rule) -> (PathBuf, Rule) {
+    rule.project = Some(root.to_string_lossy().into_owned());
+    (user_file(agent_dir), rule)
 }
 
 /// Remove `rule` from `path`; false when it isn't there.
@@ -238,6 +258,8 @@ pub struct Added {
     /// The project's: only its Never rules while the user hasn't said yes
     /// for it ([`super::trust`]).
     pub project: Option<(PathBuf, Arc<Vec<Rule>>)>,
+    /// The user's own: all projects', and the ones they picked for this
+    /// project.
     pub user: Option<(PathBuf, Arc<Vec<Rule>>)>,
     /// The files of the two that can't be read ([`unreadable`]).
     pub unreadable: Vec<PathBuf>,
@@ -267,7 +289,14 @@ impl Added {
             (!never.is_empty()).then(|| (path, Arc::new(never)))
         });
         let unreadable = cwd.map(project_file).into_iter().chain(agent_dir.map(user_file)).filter(|path| unreadable(path).is_some()).collect();
-        Self { project, user: agent_dir.map(user_file).and_then(read), unreadable }
+        let user = agent_dir.map(user_file).and_then(read).and_then(|(path, rules)| {
+            if rules.iter().all(|rule| rule.applies_in(cwd)) {
+                return Some((path, rules));
+            }
+            let here: Vec<Rule> = rules.iter().filter(|rule| rule.applies_in(cwd)).cloned().collect();
+            (!here.is_empty()).then(|| (path, Arc::new(here)))
+        });
+        Self { project, user, unreadable }
     }
 
     fn all(&self) -> impl Iterator<Item = (&PathBuf, &Rule)> {

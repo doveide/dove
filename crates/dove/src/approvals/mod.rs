@@ -266,23 +266,20 @@ pub fn choices(session: &Entity<AgentSession>, approval: &Approval, request: &Pe
     let task = || {
         offered.then(|| Choice { icon: IconName::ListChecks, label: task_label(request).to_owned(), detail: Some("until it's done".to_owned()), action: ChoiceAction::Task })
     };
-    let user_file = dove_agents::native::agent_dir().map(|dir| rules::user_file(&dir));
+    let agent_dir = dove_agents::native::agent_dir();
+    // A rule picked here for the project is the user's own: it applies to
+    // them at once and isn't shared with the project.
+    let here = |rule: Rule| agent_dir.as_deref().map(|dir| rules::for_project(dir, &root, rule));
     match request.kind {
         RequestKind::Run => {
-            let file = rules::project_file(&root);
             let widths = rules::command_widths(&request.subject);
             let mut out: Vec<Choice> = widths
                 .into_iter()
                 .enumerate()
-                .map(|(ix, (label, pattern))| Choice {
-                    icon: IconName::Terminal,
-                    label,
-                    detail: (ix > 0).then(|| pattern.clone()),
-                    action: ChoiceAction::Rule {
-                        file: file.clone(),
-                        rule: Rule::new(Target::Command, Effect::Allow, vec![pattern], from.clone()),
-                        scope: name.clone(),
-                    },
+                .filter_map(|(ix, (label, pattern))| {
+                    let detail = (ix > 0).then(|| pattern.clone());
+                    let (file, rule) = here(Rule::new(Target::Command, Effect::Allow, vec![pattern], from.clone()))?;
+                    Some(Choice { icon: IconName::Terminal, label, detail, action: ChoiceAction::Rule { file, rule, scope: name.clone() } })
                 })
                 .collect();
             out.extend(task());
@@ -292,18 +289,16 @@ pub fn choices(session: &Entity<AgentSession>, approval: &Approval, request: &Pe
             let Some(host) = rules::host(request.subject.trim_start_matches("GET ").trim_start_matches("Open ")) else {
                 return (None, task().into_iter().collect());
             };
-            let mut out = vec![Choice {
-                icon: IconName::Globe,
-                label: format!("{host}, in {name}"),
-                detail: None,
-                action: ChoiceAction::Rule { file: rules::project_file(&root), rule: Rule::new(Target::Site, Effect::Allow, vec![host.clone()], from.clone()), scope: name.clone() },
-            }];
-            if let Some(file) = user_file {
+            let mut out: Vec<Choice> = here(Rule::new(Target::Site, Effect::Allow, vec![host.clone()], from.clone()))
+                .map(|(file, rule)| Choice { icon: IconName::Globe, label: format!("{host}, in {name}"), detail: None, action: ChoiceAction::Rule { file, rule, scope: name.clone() } })
+                .into_iter()
+                .collect();
+            if let Some(dir) = &agent_dir {
                 out.push(Choice {
                     icon: IconName::Globe,
                     label: format!("{host}, in all projects"),
                     detail: None,
-                    action: ChoiceAction::Rule { file, rule: Rule::new(Target::Site, Effect::Allow, vec![host], from), scope: "all projects".to_owned() },
+                    action: ChoiceAction::Rule { file: rules::user_file(dir), rule: Rule::new(Target::Site, Effect::Allow, vec![host], from), scope: "all projects".to_owned() },
                 });
             }
             out.extend(task());
@@ -361,10 +356,6 @@ pub fn always(session: &Entity<AgentSession>, approval: &Approval, choice: &Choi
             }
             allow(session, approval, cx);
             rule_added(file.clone(), rule.clone(), scope.clone(), window, cx);
-            let (root, _) = project(session, cx);
-            if *file == rules::project_file(&root) {
-                crate::pages::flows::project_trust::check(&root, window, cx);
-            }
         },
         ChoiceAction::Policy { id, scope, what } => {
             store::set(id, scope, Some(json!("allow")), cx);
