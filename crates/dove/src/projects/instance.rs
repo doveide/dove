@@ -186,10 +186,14 @@ pub fn serve(cx: &mut App, reopen: impl Fn(Option<PathBuf>, &mut App) + 'static)
     .detach();
 }
 
-/// Open the request's folder in the first dove window and bring it up.
-/// False when no dove window is open.
+/// Open the request's folder in the window where it is open, else the
+/// first dove window, and bring it up. False when no dove window is open.
 fn take(request: Request, cx: &mut App) -> bool {
-    for window in super::project_windows(cx) {
+    let holder = match &request {
+        Request::Open(path) => super::window_holding(path, cx),
+        Request::Show => None,
+    };
+    for window in holder_first(super::project_windows(cx), holder) {
         let request = request.clone();
         let taken = window.update(cx, |_, window, cx| {
             if let Request::Open(path) = request {
@@ -205,6 +209,15 @@ fn take(request: Request, cx: &mut App) -> bool {
         }
     }
     false
+}
+
+/// `windows` with `holder` (the one where the folder is open) first.
+fn holder_first<W: PartialEq>(mut windows: Vec<W>, holder: Option<W>) -> Vec<W> {
+    if let Some(ix) = holder.and_then(|holder| windows.iter().position(|window| *window == holder)) {
+        let holder = windows.remove(ix);
+        windows.insert(0, holder);
+    }
+    windows
 }
 
 /// Read one request per connection, each on a thread of its own.
@@ -298,5 +311,12 @@ mod tests {
         assert_eq!(Request::decode("open\t\n"), None);
         assert_eq!(Request::decode("format c:\n"), None);
         assert_eq!(Request::decode("show\r\n"), Some(Request::Show));
+    }
+
+    #[test]
+    fn a_folder_goes_to_the_window_where_it_is_open() {
+        assert_eq!(holder_first(vec!["main", "second", "third"], Some("second")), ["second", "main", "third"]);
+        assert_eq!(holder_first(vec!["main", "second"], None), ["main", "second"]);
+        assert_eq!(holder_first(vec!["main", "second"], Some("closed")), ["main", "second"]);
     }
 }

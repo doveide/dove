@@ -59,6 +59,22 @@ use more::{Answer, Badge, Lists};
 
 /// The dropdown's width.
 pub const WIDTH: Pixels = px(580.);
+/// What the dropdown keeps clear of each side of the window.
+const EDGE: Pixels = px(8.);
+
+/// The dropdown's width in a window `viewport` wide: [`WIDTH`], narrower
+/// when the window is, so it keeps [`EDGE`] from each side.
+pub fn width_in(viewport: Pixels) -> Pixels {
+    WIDTH.min(viewport - EDGE * 2.).max(px(0.))
+}
+
+/// The dropdown's left edge: centred on the command field's centre
+/// `field_center`, kept inside a window `viewport` wide.
+pub fn left_in(field_center: Pixels, viewport: Pixels) -> Pixels {
+    let width = width_in(viewport);
+    (field_center - width / 2.).min(viewport - width - EDGE).max(EDGE)
+}
+
 /// The list's tallest before it scrolls.
 const LIST_MAX: Pixels = px(440.);
 /// Rows listed per group while typing a name.
@@ -1991,7 +2007,7 @@ impl Render for Palette {
             .relative()
             .flex()
             .flex_col()
-            .w(WIDTH)
+            .w(width_in(window.viewport_size().width))
             .bg(t.raised_bg)
             .border_1()
             .border_color(t.veil(0x1f))
@@ -2451,5 +2467,19 @@ mod tests {
         assert!(listed.iter().all(|hit| commands[hit.ix].unavailable.is_none()));
         let named = listed_commands(&commands, &keys, "new terminal");
         assert!(named.iter().any(|hit| commands[hit.ix].unavailable.is_some()));
+    }
+
+    #[test]
+    fn the_dropdown_stays_inside_a_narrow_window() {
+        // Wide: centred on the field.
+        assert_eq!(left_in(px(720.), px(1440.)), px(720. - 290.));
+        // 720 wide, the field right of centre: the right edge keeps 8.
+        assert_eq!(left_in(px(440.), px(720.)), px(720. - 580. - 8.));
+        // The field near the left: the left edge keeps 8.
+        assert_eq!(left_in(px(200.), px(720.)), px(8.));
+        // Narrower than the dropdown: it narrows to the window less 8 a side.
+        assert_eq!(width_in(px(468.)), px(452.));
+        assert_eq!(left_in(px(234.), px(468.)), px(8.));
+        assert_eq!(width_in(px(1440.)), WIDTH);
     }
 }

@@ -152,6 +152,12 @@ fn shell_of(window: &Window, cx: &App) -> Option<Entity<ProjectShell>> {
         .and_then(|(_, shell)| shell.upgrade())
 }
 
+/// Whether `window` names its shown project in `PaneDeps`
+/// ([`model::takes_deps`]).
+fn in_front(window: &Window, cx: &App) -> bool {
+    model::takes_deps(window.is_window_active(), cx.active_window(), window.window_handle())
+}
+
 /// The open project windows (not the desktop dock or another helper window).
 /// Their roots are the UI kit's `Root`, so a downcast to [`ProjectShell`]
 /// doesn't find them; the shells registry does.
@@ -160,6 +166,20 @@ pub fn project_windows(cx: &App) -> Vec<AnyWindowHandle> {
         return Vec::new();
     };
     shells.0.iter().filter(|(_, shell)| shell.upgrade().is_some()).map(|(window, _)| *window).collect()
+}
+
+/// The project window where `path` (a folder, or a file in it) is open.
+fn window_holding(path: &Path, cx: &App) -> Option<AnyWindowHandle> {
+    // The folder `ProjectShell::open` would open.
+    let root = if crate::remote::is_remote(path) {
+        path.to_path_buf()
+    } else {
+        workspace::dunce_canonical(if path.is_file() { path.parent().unwrap_or(path) } else { path })
+    };
+    cx.try_global::<Shells>()?
+        .0
+        .iter()
+        .find_map(|(handle, shell)| shell.upgrade()?.read(cx).set.position(&root).map(|_| *handle))
 }
 
 /// Whether `workspace` is the one its window shows (not a background
@@ -239,6 +259,12 @@ pub fn canvas(workspace: EntityId, settings: bool, cx: &App) -> Option<AnyElemen
 /// `workspace` opened Settings: All projects' start screen, when it shows
 /// over it, gives way (with no project open, [`canvas`] already does).
 pub fn settings_opened(workspace: EntityId, cx: &mut App) {
+    leave_start(workspace, cx);
+}
+
+/// `workspace` shows a view or opens a file there (a view tab, Ctrl+K):
+/// All projects' start screen, when it shows over it, gives way.
+pub fn leave_start(workspace: EntityId, cx: &mut App) {
     // Later: the shell may be the one that asked the workspace, and can't
     // be read while it does.
     cx.defer(move |cx| {
@@ -310,6 +336,13 @@ enum Modal {
     Bring(Entity<BringDialog>),
     CloseAgents(Entity<CloseAgentsDialog>),
 }
+
+/// Set in a dove run apart from the running one (`--new-instance`, the
+/// automation harness): it leaves the open projects, the recent and pinned
+/// ones and All projects' view in settings as the running dove keeps them.
+pub struct Isolated;
+
+impl Global for Isolated {}
 
 /// Agents paused by closing their project's window (or the project), by
 /// project: they go on when it opens again.
@@ -609,7 +642,13 @@ impl ProjectShell {
     /// A workspace for `root`, followed for its folder and git state.
     fn build(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> OpenProject {
         resume_paused(&root, cx);
+        let front = cx.try_global::<PaneDeps>().cloned();
         let workspace = cx.new(|cx| Workspace::new(root, window, cx));
+        // The new workspace names itself in `PaneDeps` while its panes are
+        // built; a window behind another gives it back to the one in front.
+        if let Some(front) = front.filter(|_| !in_front(window, cx)) {
+            cx.set_global(front);
+        }
         let project = workspace.read(cx).project().clone();
         let subscriptions = vec![
             cx.observe(&project, |this, _, cx| this.schedule_refresh(cx)),
@@ -635,7 +674,11 @@ impl ProjectShell {
 
     /// The empty window's workspace, shown while no project is open.
     fn build_blank(window: &mut Window, cx: &mut Context<Self>) -> OpenProject {
+        let front = cx.try_global::<PaneDeps>().cloned();
         let workspace = cx.new(|cx| Workspace::blank(window, cx));
+        if let Some(front) = front.filter(|_| !in_front(window, cx)) {
+            cx.set_global(front);
+        }
         let project = workspace.read(cx).project().clone();
         OpenProject {
             workspace,
@@ -672,6 +715,14 @@ impl ProjectShell {
         });
     }
 
+    /// [`Self::install_deps`] unless a window in front of this one names
+    /// its own project there ([`model::takes_deps`]).
+    fn install_deps_in_front(&self, window: &Window, cx: &mut App) {
+        if in_front(window, cx) {
+            self.install_deps(cx);
+        }
+    }
+
     fn set_title(&self, window: &mut Window, cx: &App) {
         if self.projects.is_empty() {
             window.set_window_title("dove");
@@ -682,8 +733,11 @@ impl ProjectShell {
     }
 
     /// Keep the open projects (main window, none open too) and the recent
-    /// ones.
-    fn save(&self, _: &App) {
+    /// ones. A dove run apart ([`Isolated`]) keeps none.
+    fn save(&self, cx: &App) {
+        if cx.has_global::<Isolated>() {
+            return;
+        }
         let mut stored = Settings::load();
         if self.persist {
             self.set.store(&mut stored.projects);
@@ -848,7 +902,7 @@ impl ProjectShell {
         self.toasts.retain(|toast| !dove_os::paths::same_path(&toast.root, &root));
         self.touch(&root);
         self.refresh_start(cx);
-        self.install_deps(cx);
+        self.install_deps_in_front(window, cx);
         self.shown_workspace()
             .clone()
             .update(cx, |workspace, cx| workspace.activate(window, cx));
@@ -1016,7 +1070,7 @@ impl ProjectShell {
             // No project left: the empty window.
             self.dashboard_shown = false;
             self.blank = Some(Self::build_blank(window, cx));
-            self.install_deps(cx);
+            self.install_deps_in_front(window, cx);
             self.shown_workspace()
                 .clone()
                 .update(cx, |workspace, cx| workspace.activate(window, cx));
@@ -1027,7 +1081,7 @@ impl ProjectShell {
         } else if closing_shown && !self.dashboard_shown {
             self.shown(window, cx);
         } else {
-            self.install_deps(cx);
+            self.install_deps_in_front(window, cx);
             if let Some(root) = self.set.active_root() {
                 build::load_targets(root.to_path_buf(), cx);
             }
@@ -1040,6 +1094,11 @@ impl ProjectShell {
     /// Open `root` in a window of its own (taking it out of this one when
     /// it is open here).
     pub fn open_in_new_window(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        // Open in a window already: that window comes up instead.
+        if let Some(elsewhere) = self.open_elsewhere(&root, window, cx) {
+            self.switch_to(root, elsewhere, cx);
+            return;
+        }
         if let Some(ix) = self.set.position(&root) {
             if self.projects.len() == 1 {
                 notify(window, cx, NoticeLevel::Info, "This is the window's only project");
@@ -1279,6 +1338,12 @@ impl ProjectShell {
             StartEvent::Settings(page) => {
                 let page = *page;
                 self.shown_workspace().clone().update(cx, |workspace, cx| workspace.open_settings_page(page, window, cx));
+            }
+            StartEvent::Back => {
+                if self.start_shown && !self.projects.is_empty() {
+                    let ix = self.set.active();
+                    self.activate(ix, window, cx);
+                }
             }
         }
     }

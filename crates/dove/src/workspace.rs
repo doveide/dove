@@ -2216,6 +2216,8 @@ impl Workspace {
     /// Open `path` in the centre of the code view, or focus it if it is
     /// already open. From a tool view, Code shows first.
     pub fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        // Over All projects too: the file shows.
+        crate::projects::leave_start(self.weak.entity_id(), cx);
         self.enter_code(window, cx);
         if let Some(existing) = self.open_file_panel(&path, cx) {
             self.focus_panel(PanelId::from(existing.entity_id()), window, cx);
@@ -2241,6 +2243,7 @@ impl Workspace {
     /// Open `path` in a new split right of the current file (or focus it
     /// where it is already open).
     pub(crate) fn open_file_split(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        crate::projects::leave_start(self.weak.entity_id(), cx);
         self.enter_code(window, cx);
         if self.open_file_panel(&path, cx).is_some() {
             self.open_file(path, window, cx);
@@ -3174,7 +3177,7 @@ impl Workspace {
             ViewKind::Run => Some(ViewTab::Run),
             ViewKind::Flow | ViewKind::Profiler | ViewKind::Settings => None,
         };
-        let (_, needs_you) = tasks::counts(cx);
+        let (_, needs_you) = tasks::counts_of(Some(project.root()), cx);
         let branch = project.git().map(|git| SharedString::from(git.branch.name.clone()));
         TopBarInfo {
             project: Some((name, letter, color)),
@@ -3214,7 +3217,7 @@ impl Workspace {
         let branch = project
             .git()
             .map(|git| (SharedString::from(git.branch.name.clone()), git.branch.ahead, git.branch.behind));
-        let (working, needs_you) = tasks::counts(cx);
+        let (working, needs_you) = tasks::counts_of(Some(project.root()), cx);
         let file = self.active_file.as_ref().and_then(WeakEntity::upgrade);
         let (cursor, indent, encoding, language) = match file {
             Some(file) => {
@@ -3252,6 +3255,8 @@ impl Workspace {
 
     /// Show the top bar's `tab`, opening its view the first time.
     fn show_tab(&mut self, tab: ViewTab, window: &mut Window, cx: &mut Context<Self>) {
+        // Over All projects too: the view shows.
+        crate::projects::leave_start(self.weak.entity_id(), cx);
         match tab {
             ViewTab::Code => {
                 if !self.enter_code(window, cx) {
@@ -3754,7 +3759,7 @@ impl Render for Workspace {
                     .absolute()
                     .top(crate::shell::top_bar::HEIGHT - px(4.))
                     .map(|this| match field {
-                        Some(field) => this.left(field.center().x - crate::palette::WIDTH / 2.),
+                        Some(field) => this.left(crate::palette::left_in(field.center().x, window.viewport_size().width)),
                         None => this.left_0().right_0().flex().justify_center(),
                     })
                     .child(self.palette.clone()),
