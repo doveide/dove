@@ -90,13 +90,13 @@ pub fn set_reopen(reopen: impl Fn(&mut App) + 'static, cx: &mut App) {
     cx.default_global::<Tray>().reopen = Some(Rc::new(reopen));
 }
 
-/// Open a window again, from the tray.
+/// Open a window again, from the tray. The window takes Dove out of the
+/// tray ([`hide`]); one that can't open leaves the icon where it is.
 pub fn reopen(cx: &mut App) {
     let reopen = cx.try_global::<Tray>().and_then(|tray| tray.reopen.clone());
     if let Some(reopen) = reopen {
         reopen(cx);
     }
-    hide(cx);
 }
 
 /// Whether this instance may stay in the tray: the main instance, or a
@@ -135,35 +135,50 @@ pub fn keep_running(cx: &mut App) -> bool {
         return false;
     }
     cx.default_global::<Tray>().shown = true;
-    show(cx);
+    // Without an icon nothing would show that Dove still runs: quit as usual.
+    if !show(cx) {
+        hide(cx);
+        return false;
+    }
     true
 }
 
-/// Put Dove in the tray, or bring its words up to date.
-fn show(cx: &mut App) {
+/// Put Dove in the tray, or bring its words up to date. An icon that can't
+/// be updated (the tray's host went away) is made again. `false` when
+/// there is no icon.
+fn show(cx: &mut App) -> bool {
     let lines = summary(cx);
     let tooltip = format!("Dove · {}", lines.join(" · "));
     let menu = Menu { lines, items: ITEMS.iter().map(|(label, _)| (*label).to_string()).collect() };
     let tray = cx.default_global::<Tray>();
-    let shown = match &mut tray.icon {
-        Some(icon) => icon.update(&tooltip, &menu),
-        None => {
-            let commands = tray.commands.clone();
-            OsTray::new(ICON, &tooltip, &menu, move |event| {
-                let command = match event {
-                    Event::Open => Some(TrayCommand::Open),
-                    Event::Menu { x, y, scale } => Some(TrayCommand::Menu { x, y, scale }),
-                    Event::Item(ix) => ITEMS.get(ix).map(|(_, command)| *command),
-                };
-                if let (Some(commands), Some(command)) = (&commands, command) {
-                    let _ = commands.try_send(command);
-                }
-            })
-            .map(|icon| tray.icon = Some(icon))
+    if let Some(icon) = &mut tray.icon {
+        match icon.update(&tooltip, &menu) {
+            Ok(()) => return true,
+            Err(error) => log::warn!("updating Dove's tray icon: {error}"),
         }
-    };
-    if let Err(error) = shown {
-        log::warn!("putting Dove in the tray: {error}");
+        // Before a new one: dropping it takes the icon away.
+        tray.icon = None;
+    }
+    let commands = tray.commands.clone();
+    let made = OsTray::new(ICON, &tooltip, &menu, move |event| {
+        let command = match event {
+            Event::Open => Some(TrayCommand::Open),
+            Event::Menu { x, y, scale } => Some(TrayCommand::Menu { x, y, scale }),
+            Event::Item(ix) => ITEMS.get(ix).map(|(_, command)| *command),
+        };
+        if let (Some(commands), Some(command)) = (&commands, command) {
+            let _ = commands.try_send(command);
+        }
+    });
+    match made {
+        Ok(icon) => {
+            tray.icon = Some(icon);
+            true
+        }
+        Err(error) => {
+            log::warn!("putting Dove in the tray: {error}");
+            false
+        }
     }
 }
 
@@ -199,7 +214,8 @@ fn working_line(agents: usize, projects: &[String]) -> String {
     }
 }
 
-fn hide(cx: &mut App) {
+/// Dove leaves the tray: a window opened (whatever opened it), or it quits.
+pub fn hide(cx: &mut App) {
     let tray = cx.default_global::<Tray>();
     tray.keep_once = false;
     tray.shown = false;
@@ -394,8 +410,10 @@ impl Render for TrayMenu {
 pub fn update(cx: &mut App) {
     cx.defer(|cx| {
         let count = if store::get::<bool>(ids::TASKBAR_COUNT, None) { super::needs_count(cx) } else { 0 };
-        if cx.try_global::<Tray>().is_some_and(|tray| tray.shown) {
-            show(cx);
+        // The icon is gone and can't be made again: a window, so Dove
+        // never runs with neither.
+        if cx.try_global::<Tray>().is_some_and(|tray| tray.shown) && !show(cx) {
+            reopen(cx);
         }
         if cx.try_global::<Tray>().and_then(|tray| tray.count) == Some(count) {
             return;
