@@ -629,11 +629,15 @@ fn track_counts(track: &str) -> (usize, usize) {
 }
 
 /// Switch to `branch`; a remote branch ("origin/x") is checked out as a
-/// local branch that tracks it.
+/// local branch that tracks it, or as the local branch of that name when
+/// there is one already.
 pub fn switch(root: &Path, branch: &str, remote: bool) -> Result<()> {
     if remote {
         let local = branch.split_once('/').map_or(branch, |(_, name)| name);
-        return cli::git(root, &["switch", "--quiet", "--track", "-c", local, branch]).map(drop);
+        if cli::git(root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{local}")]).is_err() {
+            return cli::git(root, &["switch", "--quiet", "--track", "-c", local, branch]).map(drop);
+        }
+        return cli::git(root, &["switch", "--quiet", local]).map(drop);
     }
     cli::git(root, &["switch", "--quiet", branch]).map(drop)
 }
