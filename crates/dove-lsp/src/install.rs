@@ -39,6 +39,8 @@ pub const NODE_DIR: &str = "node";
 /// npm's and Go's download caches, under the servers folder: removing the
 /// servers folder removes everything dove put on the machine.
 const CACHE_DIR: &str = ".cache";
+/// What the UI says of a server installed as an x64 build on Windows on Arm.
+pub const EMULATED: &str = "an x64 build, run under emulation";
 
 /// How often download progress is reported.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
@@ -131,7 +133,9 @@ pub enum Step {
     /// Download Node.js into `<servers>/node/<version>`.
     Node { version: String, asset: Asset },
     /// Download the server's release file, check it and unpack it.
-    Download { asset: Asset },
+    /// `emulated`: an x64 build, for Windows on Arm to run under emulation
+    /// (see [`crate::registry::emulated`]).
+    Download { asset: Asset, emulated: bool },
     /// `npm install` the packages with Node.js at `node` (`None`: the one the
     /// step before installed), then check `package`'s integrity.
     Npm { node: Option<PathBuf>, packages: Vec<String>, package: String, integrity: String },
@@ -164,6 +168,11 @@ impl Plan {
         self.steps.iter().any(|step| matches!(step, Step::Node { .. }))
     }
 
+    /// Whether it installs a build that runs under emulation.
+    pub fn emulated(&self) -> bool {
+        self.steps.iter().any(|step| matches!(step, Step::Download { emulated: true, .. }))
+    }
+
     /// What it will do, in a line, for the UI to show before the user agrees.
     pub fn describe(&self) -> String {
         let steps: Vec<String> = self
@@ -171,7 +180,8 @@ impl Plan {
             .iter()
             .map(|step| match step {
                 Step::Node { version, .. } => format!("Node.js {version}"),
-                Step::Download { asset } => format!("download {}", file_name(&asset.url)),
+                Step::Download { asset, emulated: false } => format!("download {}", file_name(&asset.url)),
+                Step::Download { asset, emulated: true } => format!("download {} ({EMULATED})", file_name(&asset.url)),
                 Step::Npm { packages, .. } => format!("npm install {}", packages.join(" ")),
                 Step::Go { package, .. } => format!("go install {package}"),
                 Step::Pip { package, .. } => format!("pip install {package}"),
@@ -188,8 +198,14 @@ pub fn plan(registry: &Registry, server: &Server, machine: &Machine) -> Result<P
     let name = server.install_dir_name().ok_or(Blocked::NoRecipe)?.to_owned();
     let steps = match install {
         Install::Download { download, .. } => {
-            let asset = download.get(&machine.platform).ok_or_else(|| Blocked::NoBuild(machine.platform.clone()))?;
-            vec![Step::Download { asset: asset.clone() }]
+            let (asset, emulated) = match download.get(&machine.platform) {
+                Some(asset) => (asset, false),
+                None => crate::registry::emulated(&machine.platform)
+                    .and_then(|platform| download.get(platform))
+                    .map(|asset| (asset, true))
+                    .ok_or_else(|| Blocked::NoBuild(machine.platform.clone()))?,
+            };
+            vec![Step::Download { asset: asset.clone(), emulated }]
         }
         Install::Npm { package, version, integrity, with, .. } => {
             let mut steps = Vec::new();
@@ -308,7 +324,7 @@ pub fn execute(
         }
     }
     let bin = plan.steps.iter().find_map(|step| match step {
-        Step::Download { asset } => Some(asset.bin.as_str()),
+        Step::Download { asset, .. } => Some(asset.bin.as_str()),
         _ => None,
     });
     let mut used_node = node.clone();
@@ -316,7 +332,7 @@ pub fn execute(
         for step in &plan.steps {
             match step {
                 Step::Node { .. } => {}
-                Step::Download { asset } => download(fetch, asset, staging, on_progress, cancel)?,
+                Step::Download { asset, .. } => download(fetch, asset, staging, on_progress, cancel)?,
                 Step::Npm { node: on_path, packages, package, integrity } => {
                     let node = on_path.clone().or_else(|| node.clone()).ok_or_else(|| anyhow!("Node.js wasn't installed"))?;
                     npm_install(&plan.servers, &node, packages, staging, on_progress, cancel)?;
@@ -785,10 +801,25 @@ mod tests {
         // A download: the platform's file.
         let taplo = registry.server("taplo").unwrap();
         let windows = plan(registry, taplo, &machine(servers, "windows-x86_64", &nothing, &no_run)).unwrap();
-        let Step::Download { asset } = &windows.steps[0] else { panic!("{windows:?}") };
+        let Step::Download { asset, emulated: false } = &windows.steps[0] else { panic!("{windows:?}") };
         assert!(asset.url.ends_with("taplo-windows-x86_64.zip"));
         assert_eq!(windows.target(), servers.join("taplo").join("0.10.0"));
         assert_eq!(plan(registry, taplo, &machine(servers, "plan9-mips", &nothing, &no_run)), Err(Blocked::NoBuild("plan9-mips".into())));
+        // Windows on Arm: its own build where there is one, else the x64
+        // build under emulation; Linux on Arm doesn't run x64 builds.
+        let arm = plan(registry, taplo, &machine(servers, "windows-aarch64", &nothing, &no_run)).unwrap();
+        assert!(matches!(&arm.steps[0], Step::Download { asset, emulated: false } if asset.url.ends_with("taplo-windows-aarch64.zip")));
+        let clangd = registry.server("clangd").unwrap();
+        let arm = plan(registry, clangd, &machine(servers, "windows-aarch64", &nothing, &no_run)).unwrap();
+        assert!(arm.emulated());
+        let x64 = plan(registry, clangd, &machine(servers, "windows-x86_64", &nothing, &no_run)).unwrap();
+        assert!(!x64.emulated());
+        let (Step::Download { asset: arm, .. }, Step::Download { asset: x64, .. }) = (&arm.steps[0], &x64.steps[0]) else { panic!() };
+        assert_eq!(arm, x64);
+        assert_eq!(
+            plan(registry, clangd, &machine(servers, "linux-aarch64", &nothing, &no_run)),
+            Err(Blocked::NoBuild("linux-aarch64".into()))
+        );
 
         // An npm package without Node.js: Node.js first, then npm with it.
         let json = registry.server("vscode-json-language-server").unwrap();
@@ -852,7 +883,7 @@ mod tests {
             name: "fls".into(),
             version: "1.0".into(),
             servers: dir.path().to_path_buf(),
-            steps: vec![Step::Download { asset }],
+            steps: vec![Step::Download { asset, emulated: false }],
         };
         let fetch = Canned { body: b"#!fls\n".to_vec(), asked: RefCell::default() };
         let mut messages = Vec::new();
@@ -883,7 +914,7 @@ mod tests {
             name: "fls".into(),
             version: "1.0".into(),
             servers: dir.path().to_path_buf(),
-            steps: vec![Step::Download { asset }],
+            steps: vec![Step::Download { asset, emulated: false }],
         };
         let tampered = Canned { body: b"#!evil\n".to_vec(), asked: RefCell::default() };
         let err = execute(&plan, &server, &tampered, &mut |_| {}, &AtomicBool::new(false)).unwrap_err().to_string();

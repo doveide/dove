@@ -96,7 +96,11 @@ pub fn render(missing: &MissingServer, id: EntityId, cx: &mut App) -> Option<Any
             let (detail, action): (Option<String>, Option<AnyElement>) = match &missing.offer {
                 Ok(plan) => {
                     let target = missing.server;
-                    let detail = plan.installs_node().then(|| "installs Node.js too, into dove's folder".to_owned());
+                    let detail = if plan.installs_node() {
+                        Some("installs Node.js too, into dove's folder".to_owned())
+                    } else {
+                        plan.emulated().then(|| dove_lsp::install::EMULATED.to_owned())
+                    };
                     let install = button(id, "Install", true, &t, move |_, cx| {
                         installs::installs(cx).update(cx, |installs, cx| installs.install(target, cx))
                     });
