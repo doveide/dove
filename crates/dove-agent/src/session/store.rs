@@ -441,13 +441,23 @@ impl SessionStore {
                 models.insert(session, model);
             }
         }
+        // The first message's first text that is the user's: the project
+        // digest opening it isn't.
         let mut prompts: HashMap<String, String> = HashMap::new();
         let mut statement = db.prepare(
-            "SELECT session_id, json_extract(body, '$.message.content[0].text'), MIN(seq)
-             FROM entries WHERE kind = 'message' AND json_extract(body, '$.message.role') = 'user'
-             GROUP BY session_id",
+            "SELECT opening.session_id,
+                    (SELECT json_extract(part.value, '$.text') FROM json_each(opening.body, '$.message.content') part
+                     WHERE json_extract(part.value, '$.type') = 'text'
+                       AND substr(json_extract(part.value, '$.text'), 1, length(?1)) <> ?1
+                     ORDER BY part.key LIMIT 1)
+             FROM (SELECT session_id, body, MIN(seq) FROM entries
+                   WHERE kind = 'message' AND json_extract(body, '$.message.role') = 'user'
+                   GROUP BY session_id) opening",
         )?;
-        for row in statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))? {
+        let rows = statement.query_map([crate::prompt::digest::OPEN], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?;
+        for row in rows {
             if let (session, Some(text)) = row? {
                 prompts.insert(session, text);
             }
@@ -461,6 +471,23 @@ impl SessionStore {
                 session,
             })
             .collect())
+    }
+
+    /// How many of the agents `session` had started dove's closing cut off
+    /// (the Flock bus keeps them as `interrupted` until they go on): with
+    /// [`super::interrupted_turn`] of its branch, whether it waits for a
+    /// Resume rather than having ended.
+    pub fn interrupted_agents(&self, session: &str) -> anyhow::Result<usize> {
+        let db = self.db();
+        if !table_exists(&db, "flock_agents")? {
+            return Ok(0);
+        }
+        let count: i64 = db.query_row(
+            "SELECT COUNT(*) FROM flock_agents WHERE session_id = ?1 AND status = 'interrupted'",
+            [session],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or_default())
     }
 
     /// Delete `session`: its entries, their full-text rows and what the
@@ -1012,6 +1039,37 @@ mod tests {
         let left: i64 = store.connection().query_row("SELECT count(*) FROM flock_entries", [], |row| row.get(0)).unwrap();
         assert_eq!(left, 0, "the bus's rows of its run went too");
         assert!(store.delete(&old).is_err());
+    }
+
+    /// A task's first message opens with the project digest dove adds: the
+    /// chat is named by the user's own words, never "<project-digest>".
+    #[test]
+    fn a_chat_is_named_by_its_first_prompt_not_the_project_digest() {
+        use dove_llm::{Content, Message, UserMessage};
+        let store = memory();
+        let s = store.create(Path::new("/work")).unwrap().id;
+        let digest = format!("{}\nsrc/\n</project-digest>", crate::prompt::digest::OPEN);
+        let content = [digest.as_str(), "Make the engine stronger"]
+            .map(|text| Content::Text { text: text.into(), text_signature: None })
+            .to_vec();
+        store.append(&s, message(Message::User(UserMessage { content, timestamp: 1 }))).unwrap();
+        store.append(&s, message(user("and faster"))).unwrap();
+        assert_eq!(store.chats(10).unwrap()[0].first_prompt.as_deref(), Some("Make the engine stronger"));
+    }
+
+    #[test]
+    fn the_agents_dove_closing_cut_off_are_counted() {
+        let store = memory();
+        let s = store.create(Path::new("/work")).unwrap().id;
+        assert_eq!(store.interrupted_agents(&s).unwrap(), 0, "no Flock run here");
+        let db = store.connection();
+        db.execute_batch("CREATE TABLE flock_agents (session_id TEXT NOT NULL, name TEXT NOT NULL, status TEXT NOT NULL)").unwrap();
+        for (name, status) in [("Search", "interrupted"), ("Table", "interrupted"), ("Review", "done")] {
+            db.execute("INSERT INTO flock_agents (session_id, name, status) VALUES (?1, ?2, ?3)", [&*s, name, status]).unwrap();
+        }
+        db.execute("INSERT INTO flock_agents (session_id, name, status) VALUES ('other', 'Search', 'interrupted')", []).unwrap();
+        drop(db);
+        assert_eq!(store.interrupted_agents(&s).unwrap(), 2);
     }
 
     #[test]

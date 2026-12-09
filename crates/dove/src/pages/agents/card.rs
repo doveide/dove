@@ -741,7 +741,7 @@ impl AgentsPage {
         div()
             .id(SharedString::from(format!("past-{id}")))
             .role(gpui_kit::accesskit::Role::Button)
-            .aria_label(format!("Task: {}, {}", past.title, past.outcome.label()))
+            .aria_label(format!("Task: {}, {}", past.title, past.label()))
             .flex()
             .flex_none()
             .w_full()
@@ -764,7 +764,11 @@ impl AgentsPage {
                     this.open_task(session, window, cx);
                 }
             }))
-            .child(Icon::new(IconName::Check).size(px(14.)).text_color(t.green))
+            .child(if past.interrupted.is_some() {
+                Icon::new(IconName::Pause).size(px(14.)).text_color(t.warning)
+            } else {
+                Icon::new(IconName::Check).size(px(14.)).text_color(t.green)
+            })
             .child(
                 div()
                     .flex()
@@ -779,7 +783,7 @@ impl AgentsPage {
                             .items_center()
                             .gap(px(5.))
                             .children(past.roles.iter().map(|role| role_icon(*role, if matches!(role, Role::Worker | Role::Ai) { 13. } else { 15. }, &t)))
-                            .child(div().text_size(px(11.5)).text_color(t.text_muted).child(past.outcome.label())),
+                            .child(div().text_size(px(11.5)).text_color(t.text_muted).child(past.label())),
                     ),
             )
             .child(if hovered {

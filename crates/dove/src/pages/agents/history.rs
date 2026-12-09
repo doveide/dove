@@ -2,7 +2,8 @@
 //! open task shows sit in Done by the day they last changed (today's under
 //! Done today, the days before behind "Show 6 earlier tasks"); for the
 //! open ones the board takes the same time, so a task dove reopened on
-//! start keeps its day.
+//! start keeps its day. One dove's closing cut off says so, not what it
+//! came to: it didn't end.
 
 use std::{
     collections::HashMap,
@@ -15,7 +16,7 @@ use dove_llm::{Content, Message};
 use gpui_kit::SharedString;
 
 use super::board::CameTo;
-use crate::{kit::Role, panes::agent::history::Chat, tasks::Outcome};
+use crate::{agents::Interruption, kit::Role, panes::agent::history::Chat, tasks::Outcome};
 
 /// The most chats read: a project's history, not every chat ever.
 const CHAT_LIMIT: usize = 300;
@@ -39,6 +40,8 @@ pub struct Past {
     pub files: Vec<String>,
     pub notes: Option<String>,
     pub report: Option<String>,
+    /// What dove's closing cut off, for a chat that waits for a Resume.
+    pub interrupted: Option<Interruption>,
 }
 
 impl Past {
@@ -54,6 +57,12 @@ impl Past {
             .join("\n")
             .to_lowercase();
         query.split_whitespace().all(|word| haystack.contains(&word.to_lowercase()))
+    }
+
+    /// What its card says it came to: where dove's closing cut it off, or
+    /// its outcome ("Kept · 4 files").
+    pub fn label(&self) -> String {
+        self.interrupted.map_or_else(|| self.outcome.label(), Interruption::line)
     }
 }
 
@@ -109,19 +118,22 @@ pub fn load(root: &Path, known: &[Past]) -> anyhow::Result<Loaded> {
             }
         }
         let said = said(&entries);
-        loaded.past.push(past(chat, came, said));
+        let cut_off = dove_agent::session::interrupted_turn(&entries);
+        let agents = store.interrupted_agents(&chat.id)?;
+        let interrupted = (cut_off || agents > 0).then_some(Interruption { agents });
+        loaded.past.push(past(chat, came, said, interrupted));
     }
     Ok(loaded)
 }
 
-/// A saved transcript's first prompt, latest compaction notes and last
-/// answer.
+/// A saved transcript's first prompt (without the project digest opening
+/// it), latest compaction notes and last answer.
 fn said(entries: &[Entry]) -> (Option<String>, Option<String>, Option<String>) {
     let text = |content: &[Content]| {
         let text: String = content
             .iter()
             .filter_map(|part| match part {
-                Content::Text { text, .. } => Some(text.as_str()),
+                Content::Text { text, .. } if !dove_agent::prompt::digest::is_digest(text) => Some(text.as_str()),
                 _ => None,
             })
             .collect();
@@ -164,7 +176,12 @@ fn came_to(entries: &[Entry]) -> CameTo {
     came
 }
 
-fn past(chat: Chat, came: CameTo, (brief, notes, report): (Option<String>, Option<String>, Option<String>)) -> Past {
+fn past(
+    chat: Chat,
+    came: CameTo,
+    (brief, notes, report): (Option<String>, Option<String>, Option<String>),
+    interrupted: Option<Interruption>,
+) -> Past {
     let mut roles = Vec::new();
     for (_, kind) in &came.agents {
         let role = Role::of_agent(kind);
@@ -188,13 +205,14 @@ fn past(chat: Chat, came: CameTo, (brief, notes, report): (Option<String>, Optio
         files: came.files.into_iter().collect(),
         notes,
         report,
+        interrupted,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::Past;
-    use crate::tasks::Outcome;
+    use crate::{agents::Interruption, tasks::Outcome};
 
     #[test]
     fn a_past_task_is_found_by_its_chat_and_files_not_only_its_title() {
@@ -210,11 +228,46 @@ mod tests {
             files: vec!["crates/dove-git/src/gutter.rs".into()],
             notes: None,
             report: Some("Debounced the diff by 150 ms".into()),
+            interrupted: None,
         };
         assert!(past.matches("gutter"));
         assert!(past.matches("flickers typing"), "its first prompt");
         assert!(past.matches("150 ms"), "its last answer");
         assert!(past.matches("gutter.rs"), "a file it changed");
         assert!(!past.matches("minimap"));
+    }
+
+    /// A task dove's closing cut off says so, not that it kept what its
+    /// agents had edited in their own copies.
+    #[test]
+    fn a_past_task_cut_off_says_so_not_what_it_kept() {
+        let mut past = Past {
+            id: "c1".into(),
+            title: "Make the engine stronger".into(),
+            cwd: "/code/chess".into(),
+            updated_at: 0,
+            outcome: Outcome::of(false, 4, false, false, false),
+            roles: Vec::new(),
+            brief: None,
+            plan: Vec::new(),
+            files: Vec::new(),
+            notes: None,
+            report: None,
+            interrupted: None,
+        };
+        assert_eq!(past.label(), "Kept · 4 files");
+        past.interrupted = Some(Interruption { agents: 2 });
+        assert_eq!(past.label(), "Interrupted when dove closed, with 2 agents at work");
+    }
+
+    #[test]
+    fn a_first_prompt_leaves_the_project_digest_out() {
+        use dove_agent::{Entry, EntryBody};
+        use dove_llm::{Content, Message, UserMessage};
+        let text = |text: &str| Content::Text { text: text.into(), text_signature: None };
+        let digest = format!("{}\nsrc/\n</project-digest>", dove_agent::prompt::digest::OPEN);
+        let opening = Message::User(UserMessage { content: vec![text(&digest), text("Make the engine stronger")], timestamp: 0 });
+        let entry = Entry { id: "e1".into(), parent_id: None, seq: 0, created_at: 0, body: EntryBody::Message { message: opening } };
+        assert_eq!(super::said(&[entry]).0.as_deref(), Some("Make the engine stronger"));
     }
 }
