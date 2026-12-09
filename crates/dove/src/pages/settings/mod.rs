@@ -745,6 +745,56 @@ impl SettingsView {
                 .into_any_element(),
         )
     }
+
+    /// A settings file dove can't read (the user's, the project's): why,
+    /// and Open to fix it. Until then dove keeps the settings it had and
+    /// saves no change to that file.
+    fn render_unreadable(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (file, name, why) = match crate::settings::user_file_error() {
+            Some(why) => (store::user_file(), "settings.json", why),
+            None => {
+                let root = self.root(cx)?;
+                let why = store::project_error(&root)?;
+                (store::project_file(&root), ".dove/settings.json", why)
+            }
+        };
+        let t = tokens(cx);
+        let workspace = self.deps.workspace.clone();
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(10.))
+                .py(px(9.))
+                .pl(px(CONTENT_PAD.2))
+                .pr(px(20.))
+                .bg(with_alpha(t.warning, 0x1a))
+                .border_b_1()
+                .border_color(with_alpha(t.warning, 0x59))
+                .child(Icon::new(IconName::TriangleAlert).size(px(15.)).text_color(t.warning))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child(format!(
+                            "dove can't read {name}, so it keeps the settings it had and saves no change there until it's fixed."
+                        )))
+                        .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_secondary).child(why)),
+                )
+                .child(kit::outline_button("settings-open-unreadable", format!("Open {name}"), &t, move |window, cx| {
+                    let file = file.clone();
+                    let workspace = workspace.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = workspace.update(cx, |workspace, cx| workspace.open_file(file, window, cx));
+                    });
+                }))
+                .into_any_element(),
+        )
+    }
 }
 
 /// The design's size for each page's icon in the navigation.
@@ -829,6 +879,7 @@ impl Render for SettingsView {
         let showing_rules = rules_page.is_some();
         let banner = self.render_banner(cx);
         let import = self.import.clone();
+        let unreadable = self.render_unreadable(cx);
         div()
             .id("settings-page")
             .track_focus(&self.focus_handle)
@@ -850,6 +901,7 @@ impl Render for SettingsView {
                     .flex_col()
                     .bg(t.panel_bg)
                     .children(picker)
+                    .children(unreadable)
                     .child(
                         div()
                             .id("settings-scroll")
