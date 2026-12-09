@@ -20,8 +20,8 @@ use crate::settings::store;
 /// Dove's app id (Windows' AppUserModelId), under which its notifications
 /// show.
 const APP_ID: &str = "Dove.Editor";
-/// Dove's icon, on its notifications and in the tray.
-pub(super) const ICON: &[u8] = include_bytes!("../../../../assets/brand/app-icon-dark-256.png");
+/// Dove's app icon, on its notifications.
+const ICON: &[u8] = include_bytes!("../../../../assets/brand/app-icon-dark-256.png");
 
 thread_local! {
     /// The OS's notification centre, made by [`init`]; none where the OS

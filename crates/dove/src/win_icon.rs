@@ -1,9 +1,10 @@
 //! The window icon that follows dove's theme.
 //!
-//! The Windows exe embeds `dove-dark.ico` (cream bird on dark) as resource 1,
-//! which is what Explorer, pinned shortcuts and GPUI's window class show.
-//! Once a window is open, [`attach`] gives it the variant for dove's theme
-//! (Ivory: `dove-light.ico`, Dusk: `dove-dark.ico`), kept sized for its DPI,
+//! The Windows exe embeds `dove-dark.ico` (the folded mark on a near-black
+//! tile) as resource 1, which is what Explorer, pinned shortcuts and GPUI's
+//! window class show. Once a window is open, [`attach`] gives it the variant
+//! for dove's theme (Ivory: `dove-light.ico`, Dusk: `dove-dark.ico`, both
+//! drawn by `tools/brand`), kept sized for its DPI,
 //! and [`set_light`] switches every open window when the theme changes
 //! (`dove_os::window::attach_icons`). macOS shows the app bundle's icon and
 //! Linux desktops the desktop entry's: there these do nothing.
@@ -11,9 +12,9 @@
 use dove_os::window::{self, Icons, Op};
 
 static ICONS: Icons = Icons {
-    // Ink bird on ivory, for Ivory.
+    // The on-light mark on a white tile, for Ivory.
     light: include_bytes!("../../../assets/brand/dove-light.ico"),
-    // Cream bird on dark, for Dusk.
+    // The on-dark mark on a near-black tile, for Dusk.
     dark: include_bytes!("../../../assets/brand/dove-dark.ico"),
 };
 

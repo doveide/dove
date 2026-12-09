@@ -265,7 +265,7 @@ impl StartScreen {
                     .flex()
                     .items_center()
                     .gap(px(12.))
-                    .child(ui::dove_logo(44., 11., 26., 24., &t))
+                    .child(kit::dove_tile(44., 11., 24.29, &t))
                     .child(
                         div()
                             .flex()

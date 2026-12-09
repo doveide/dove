@@ -105,8 +105,6 @@ fn hero(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
     let state = updates::state(cx);
     let (icon, line) = update_line(&state, &t);
     let newer = matches!(state, UpdateState::Newer { .. });
-    // Ink on the light mark tile (`t.mark_bg`) in both themes.
-    let mark = "brand/dove-mark-ink.png";
     div()
         .flex()
         .items_center()
@@ -132,7 +130,7 @@ fn hero(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
                         .size(px(34.))
                         .rounded(px(6.))
                         .bg(t.mark_bg)
-                        .child(img(mark).w(px(24.)).h(px(22.6))),
+                        .child(crate::kit::dove_mark(22.7, crate::kit::Ground::Light)),
                 ),
         )
         .child(

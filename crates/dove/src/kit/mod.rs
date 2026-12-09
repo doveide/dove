@@ -7,6 +7,7 @@
 //! paddings and radii are the design's own numbers, written as they are.
 
 mod badge;
+mod brand;
 mod button;
 mod focus;
 mod menu;
@@ -18,6 +19,7 @@ mod status_item;
 mod surface;
 
 pub use badge::{Tone, count, dot, kbd, keys, tag};
+pub use brand::{Ground, dove_mark, dove_tile};
 pub use button::{Btn, IconBtn};
 pub use focus::{Control, focus_ring};
 pub use menu::{Menu, MenuEvent, MenuItem, menu_overlay};
