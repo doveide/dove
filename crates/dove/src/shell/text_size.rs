@@ -10,6 +10,7 @@ use serde_json::json;
 
 use crate::{
     actions::{DecreaseTextSize, IncreaseTextSize, ResetTextSize},
+    chrome::top_strip,
     projects::ProjectShell,
     settings::store::{self, Changed, Scope},
 };
@@ -66,9 +67,16 @@ pub fn apply_all(cx: &mut App) {
         let windows = &mut cx.default_global::<Windows>().0;
         windows.retain(|handle| open.contains(handle));
         for handle in windows.clone() {
-            let _ = handle.update(cx, |_, window, cx| window.set_ui_zoom(zoom, cx));
+            let _ = handle.update(cx, |_, window, cx| apply(window, zoom, cx));
         }
     });
+}
+
+/// `window` drawn at `zoom`, macOS's window buttons centred in its top
+/// strip at that size.
+fn apply(window: &mut Window, zoom: f32, cx: &mut App) {
+    window.set_ui_zoom(zoom, cx);
+    top_strip::place_window_buttons(window);
 }
 
 /// Ctrl + / Ctrl − / Ctrl 0 anywhere; each new project window opens at the
@@ -81,7 +89,7 @@ pub fn init(cx: &mut App) {
     cx.observe_new::<ProjectShell>(|_, window, cx| {
         if let Some(window) = window {
             cx.default_global::<Windows>().0.push(window.window_handle());
-            window.set_ui_zoom(zoom(current(cx)), cx);
+            apply(window, zoom(current(cx)), cx);
         }
     })
     .detach();
