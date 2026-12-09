@@ -338,7 +338,7 @@ pub fn summarize(session: &Entity<AgentSession>, cx: &App) -> TaskSummary {
     } else if waiting.is_some() {
         Column::Working
     } else {
-        column(s.status(), s.needs_you(), working, pending, reviewed(session, cx))
+        until_read(column(s.status(), s.needs_you(), working, pending, reviewed(session, cx)), branch::unread(session, cx))
     };
     // A wait that retries by itself (sheet 151912) is nothing to answer.
     let request = s.approvals().find(|approval| !crate::flow_runs::trouble::waits_by_itself(&approval.id)).map(|approval| Request {
@@ -1069,6 +1069,13 @@ pub fn spent(elapsed: Duration, cost: Option<f64>) -> String {
 /// changed: that work is in no project folder until merged.
 fn pending_files(set: Option<usize>, files: usize, on_branch: Option<&crate::shell::branches::TaskBranch>) -> usize {
     set.unwrap_or(files) + on_branch.map_or(0, |branch| branch.files)
+}
+
+/// A task that would be done while its branch isn't read yet (`unread`)
+/// stays in Working: it may have work there to review, and moving to Done
+/// first would keep its Ready to review from being announced.
+fn until_read(column: Column, unread: bool) -> Column {
+    if column == Column::Done && unread { Column::Working } else { column }
 }
 
 /// What became of a finished task, as its row says: "Kept · 4 files",
@@ -1802,7 +1809,7 @@ mod tests {
     use super::{
         Answer, Column, Outcome, Pause, PlanRow, Role, age, belongs, column, failure, file_request, matches_words,
         model_note, option_for, pending_files, pending_lines, plan_rows, plan_steps, planned, provider_group, request_parts, spent,
-        works_alone,
+        until_read, works_alone,
     };
     use crate::changes::LineCounts;
     use crate::kit::StepState;
@@ -2099,6 +2106,27 @@ mod tests {
         assert_eq!(column(&Status::Done, false, false, pending, false), Column::ReadyToReview);
         assert_eq!(column(&Status::Done, false, false, pending_files(Some(0), 12, None), false), Column::Done, "merged or on no branch");
         assert_eq!(column(&Status::Done, false, false, pending, true), Column::Done, "reviewed");
+    }
+
+    /// A branch task that stops before its branch is read stays in Working
+    /// until the read, then moves straight to Ready to review, which is
+    /// announced; through Done first it wouldn't be.
+    #[test]
+    fn a_branch_task_stopped_before_its_branch_is_read_still_announces_ready() {
+        use crate::notify::sources::{Event, event};
+        let branch = crate::shell::branches::TaskBranch { branch: "task/tiny".into(), base: "main".into(), commits: 1, files: 12, added: 300, removed: 0 };
+        let working = until_read(column(&Status::Working, false, true, 0, false), false);
+        let stopped = until_read(column(&Status::Done, false, false, pending_files(Some(0), 12, None), false), true);
+        assert_eq!(stopped, Column::Working, "not Done before its branch is read");
+        let read = until_read(column(&Status::Done, false, false, pending_files(Some(0), 12, Some(&branch)), false), false);
+        assert_eq!(read, Column::ReadyToReview);
+        assert_eq!(event(Some((working, false)), (stopped, false)), None);
+        assert_eq!(event(Some((stopped, false)), (read, false)), Some(Event::Ready));
+        assert_eq!(event(Some((Column::Done, false)), (read, false)), None, "what Done first would have said");
+        // Read with nothing on its branch, it is done; other columns stand.
+        assert_eq!(until_read(Column::Done, false), Column::Done);
+        assert_eq!(until_read(Column::NeedsYou, true), Column::NeedsYou);
+        assert_eq!(until_read(Column::ReadyToReview, true), Column::ReadyToReview);
     }
 
     #[test]
