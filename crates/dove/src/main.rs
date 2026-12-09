@@ -264,6 +264,8 @@ fn main() {
             spending::init(cx);
             // "Run #21 failed at Run tests".
             flow_runs::notices::init(cx);
+            // Runs past 90 days, also of flows deleted since.
+            flow_runs::prune(cx);
             {
                 let fallback = fallback.clone();
                 notify::tray::set_reopen(move |cx| reopen(None, fallback.clone(), cx), cx);

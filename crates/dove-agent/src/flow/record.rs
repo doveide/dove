@@ -33,15 +33,7 @@ impl Recorder {
             return None;
         }
         let trigger = run.node(&run.trigger).map(|node| node.kind.clone());
-        let by = match trigger {
-            _ if try_run => StartedBy::TryIt,
-            Some(dove_flow::NodeKind::OnPrComment { .. }) => {
-                StartedBy::PrComment { pr: run.payload().data.as_ref().and_then(|data| data.get("pr")).and_then(serde_json::Value::as_u64) }
-            },
-            Some(dove_flow::NodeKind::OnSchedule { .. }) => StartedBy::Schedule,
-            Some(dove_flow::NodeKind::OnFileSave { .. }) => StartedBy::FileSave,
-            _ => StartedBy::Task,
-        };
+        let by = started_by(trigger.as_ref(), run.payload().data.as_ref(), try_run);
         let head = RunHead {
             id: run.id.to_string(),
             flow: flow.id.clone(),
@@ -131,6 +123,22 @@ fn mark(state: &NodeState) -> (Mark, Option<String>) {
     }
 }
 
+/// What started a run from `trigger`, with what the trigger sent (`data`:
+/// `pr`, `issue`).
+fn started_by(trigger: Option<&dove_flow::NodeKind>, data: Option<&serde_json::Value>, try_run: bool) -> StartedBy {
+    let number = |key: &str| data.and_then(|data| data.get(key)).and_then(serde_json::Value::as_u64);
+    match trigger {
+        _ if try_run => StartedBy::TryIt,
+        Some(dove_flow::NodeKind::OnPrComment { .. }) => StartedBy::PrComment { pr: number("pr") },
+        Some(dove_flow::NodeKind::OnPullRequest { .. }) => StartedBy::PullRequest { pr: number("pr") },
+        Some(dove_flow::NodeKind::OnMerge { .. }) => StartedBy::Merge { pr: number("pr") },
+        Some(dove_flow::NodeKind::OnIssue { .. }) => StartedBy::Issue { issue: number("issue") },
+        Some(dove_flow::NodeKind::OnSchedule { .. }) => StartedBy::Schedule,
+        Some(dove_flow::NodeKind::OnFileSave { .. }) => StartedBy::FileSave,
+        _ => StartedBy::Task,
+    }
+}
+
 /// Agents of run `run` talked (the bus).
 pub(crate) fn said(run: &str, from: &str, to: &str, kind: MessageKind, body: &str) {
     let said = match kind {
@@ -159,5 +167,18 @@ mod tests {
     fn a_failed_node_keeps_why_and_the_request_its_first_line() {
         assert_eq!(mark(&NodeState::Failed("2 of 14 failed".into())), (Mark::Failed, Some("2 of 14 failed".to_owned())));
         assert_eq!(asked("\n  reverse crc_update in libz-mod.so\n\nmore"), "reverse crc_update in libz-mod.so");
+    }
+
+    #[test]
+    fn a_run_names_the_trigger_that_started_it() {
+        use dove_flow::NodeKind;
+        let pr = serde_json::json!({ "pr": 12, "url": "https://github.com/o/r/pull/12", "branch": "main" });
+        let issue = serde_json::json!({ "issue": 7, "url": "https://github.com/o/r/issues/7", "labels": [] });
+        assert_eq!(started_by(Some(&NodeKind::OnPullRequest { branch: None }), Some(&pr), false), StartedBy::PullRequest { pr: Some(12) });
+        assert_eq!(started_by(Some(&NodeKind::OnMerge { branch: None }), Some(&pr), false), StartedBy::Merge { pr: Some(12) });
+        assert_eq!(started_by(Some(&NodeKind::OnIssue { label: None }), Some(&issue), false), StartedBy::Issue { issue: Some(7) });
+        assert_eq!(started_by(Some(&NodeKind::OnIssue { label: None }), Some(&issue), true), StartedBy::TryIt);
+        assert_eq!(started_by(Some(&NodeKind::OnPrompt), None, false), StartedBy::Task);
+        assert_eq!(StartedBy::Issue { issue: Some(7) }.started_from(), "Started from issue #7");
     }
 }

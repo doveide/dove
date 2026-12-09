@@ -928,18 +928,43 @@ impl Spawner {
 
     /// Run `job` once it has a seat: its run's (copies at once of its node,
     /// agents at once of the run), else a slot of its call. Stopped while
-    /// it waited, it ends as stopped all the same.
+    /// it waited, it ends as stopped all the same; refused by a limit of its
+    /// run (a team's, a "can ask" wire's), it ends failed with why.
     fn run_seated(&self, job: &Job, context: &str, slots: &Arc<Slots>, shared_tree: bool, abort: &AbortSignal, quiet: bool) -> TaskResult {
         match (&self.run, &job.plan) {
-            (Some(run), Ok(plan)) => {
-                let _seat = run.admit(&plan.node, abort);
-                self.run_one(job, context, shared_tree, abort, quiet)
+            (Some(run), Ok(plan)) => match run.admit(&plan.node, abort) {
+                Ok(_seat) => self.run_one(job, context, shared_tree, abort, quiet),
+                Err(why) => self.refused(job, plan, why, quiet),
             },
             _ => {
                 let _slot = slots.take(abort);
                 self.run_one(job, context, shared_tree, abort, quiet)
             },
         }
+    }
+
+    /// A copy its run won't start: it ends failed with `why`, without
+    /// asking the model.
+    fn refused(&self, job: &Job, plan: &Plan, why: String, quiet: bool) -> TaskResult {
+        let result = TaskResult {
+            id: job.id.to_string(),
+            agent: job.spec.agent.as_deref().unwrap_or(DEFAULT_AGENT).to_owned(),
+            model: Some(model_id(&plan.model).to_string()),
+            exit_code: 1,
+            stopped: false,
+            output: why,
+            structured_output: None,
+            usage: Usage::default(),
+            duration: Duration::ZERO,
+        };
+        self.registry.update(&job.id, |subagent| subagent.status = Status::Failed(result.output.as_str().into()));
+        if let Some(run) = &self.run {
+            run.copy_state(&plan.node, &job.id, NodeState::Failed(result.output.as_str().into()));
+        }
+        if let Some(seat) = &job.seat {
+            seat.finish(&result_envelope(&result), quiet, End::Failed);
+        }
+        result
     }
 
     /// Run one copy of flow node `node` to its end on this thread, as a

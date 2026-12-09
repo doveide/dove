@@ -1140,3 +1140,142 @@ fn the_builtin_flow_runs_each_prompt() {
     let notices: Vec<String> = h.notices().into_iter().filter(|notice| notice.starts_with("Report")).collect();
     assert!(notices.is_empty(), "the built-in flow's answer is its report: {notices:?}");
 }
+
+/// A team asked at most twice a run: the Lead's third member doesn't start,
+/// and its result says why.
+#[test]
+fn a_team_starts_no_member_past_its_limit() {
+    let script = |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        if task_tool(ctx).contains("`researcher`") {
+            if !results(ctx).iter().any(|(called, _)| called == "task") {
+                return tool("task", json!({ "context": "", "blocking": true, "tasks": [
+                    { "name": "Res1", "agent": "researcher", "task": "RES: one" },
+                    { "name": "Res2", "agent": "researcher", "task": "RES: two" },
+                    { "name": "Res3", "agent": "researcher", "task": "RES: three" },
+                ]}));
+            }
+            return tool("yield", json!({ "result": "Lead: done." }));
+        }
+        tool("yield", json!({ "result": format!("found by {}", me(ctx)) }))
+    };
+    let file = json!({
+        "format": "dove-flow", "version": 1, "id": "0193c2e4-0000-7000-8000-00000000team", "name": "Team limit",
+        "limits": { "budget": 5.0, "maxAgents": 8, "maxDepth": 2 }, "talk": "wired",
+        "graph": {
+            "nodes": [
+                { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+                { "id": "t", "at": [0, 0], "kind": "swarm", "swarm": "team" },
+                report_node("r", "always", json!([])),
+            ],
+            "wires": [
+                wire("w1", "runsNext", ("p", "then"), ("t", "start")),
+                wire("w2", "handsWorkTo", ("p", "task"), ("t", "task")),
+                wire("w3", "runsNext", ("t", "then"), ("r", "report")),
+            ],
+        },
+        "swarms": { "team": { "name": "Team", "questions": 2, "graph": {
+            "nodes": [
+                { "id": "s1", "at": [0, 0], "kind": "swarmInput" },
+                { "id": "s2", "at": [0, 0], "kind": "teamLead", "role": "Lead", "model": "anthropic/claude-opus-5-5" },
+                { "id": "s3", "at": [0, 0], "kind": "agent", "role": "Researcher", "model": "anthropic/claude-opus-5-5", "purpose": "Answers one question." },
+                { "id": "s5", "at": [0, 0], "kind": "swarmOutput", "outputs": ["findings"] },
+            ],
+            "wires": [
+                wire("v1", "handsWorkTo", ("s1", "task"), ("s2", "task")),
+                wire("v2", "handsWorkTo", ("s2", "hands"), ("s3", "task")),
+                wire("v4", "results", ("s3", "result"), ("s5", "findings")),
+                wire("v6", "runsNext", ("s2", "then"), ("s5", "done")),
+            ],
+        } } },
+    });
+    let flow = dove_flow::parse(&file.to_string()).unwrap();
+    assert!(dove_flow::validate(&flow).iter().all(|problem| problem.severity != dove_flow::Severity::Error), "{:#?}", dove_flow::validate(&flow));
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.prompt("Find it.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+    let started = h.flow().iter().filter(|event| matches!(event, FlowEvent::Copy { node, state: NodeState::Running, .. } if &**node == "t/s3")).count();
+    assert_eq!(started, 2, "the third member never starts: {:#?}", h.flow());
+    let lead = h.requests().into_iter().rfind(|ctx| task_tool(ctx).contains("`researcher`")).unwrap();
+    let told = results(&lead).into_iter().filter(|(called, _)| called == "task").map(|(_, text)| text).collect::<Vec<_>>().join("\n");
+    assert!(told.contains("asked its members 2 times already"), "{told}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A turned-off Loop until runs its body once, then goes on through `done`.
+#[test]
+fn a_turned_off_loop_runs_its_body_once() {
+    let flow = small_flow(
+        "Loop off",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "l", "at": [0, 0], "kind": "loopUntil", "condition": { "type": "contains", "text": "green" }, "maxRounds": 3, "off": true },
+            { "id": "c", "at": [0, 0], "kind": "runCommand", "title": "Check", "command": "check" },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("l", "start")),
+            wire("w2", "runsNext", ("l", "body"), ("c", "run")),
+            wire("w3", "runsNext", ("c", "then"), ("l", "again")),
+            wire("w4", "results", ("c", "output"), ("l", "value")),
+            wire("w6", "runsNext", ("l", "done"), ("r", "report")),
+        ]),
+    );
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), no_model);
+    setup.bash = Arc::new(|_, _| (true, "still red".into()));
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.prompt("go");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+    let commands: Vec<String> = h.bash.lock().unwrap().iter().map(|(args, _)| args["command"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(commands, ["check"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Ask me's "Change…" aimed at the chat's own agent: the note is its next
+/// turn, and the run asks again after it.
+#[test]
+fn change_sends_the_note_to_the_chats_agent() {
+    let script = |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        let notes = user_texts(ctx).iter().filter(|text| text.contains("Mention the license.")).count();
+        answer(&format!("Draft {}", notes + 1))
+    };
+    let flow = small_flow(
+        "Change it",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "a", "at": [0, 0], "kind": "agent", "role": "Writer", "model": "anthropic/claude-opus-5-5" },
+            { "id": "k", "at": [0, 0], "kind": "askMeFirst", "question": "Ship it?" },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("a", "start")),
+            wire("w2", "handsWorkTo", ("p", "task"), ("a", "task")),
+            wire("w3", "runsNext", ("a", "then"), ("k", "ask")),
+            wire("w4", "runsNext", ("k", "approved"), ("r", "report")),
+        ]),
+    );
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.prompt("Write the README.");
+    for reply in ["change\nMention the license.", "approve"] {
+        let Event::ApprovalRequested(approval) = h.until("Ship it?", |event| matches!(event, Event::ApprovalRequested(_))) else { unreachable!() };
+        assert_eq!(approval.title, "Ship it?");
+        h.send(Command::Respond { approval: approval.id.clone(), option: reply.into() });
+    }
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+    let last = h.requests().into_iter().rfind(|ctx| !is_summary(ctx)).and_then(|ctx| user_texts(&ctx).last().cloned()).unwrap();
+    assert!(last.contains("# Your note\nMention the license."), "{last}");
+    let _ = std::fs::remove_dir_all(dir);
+}
