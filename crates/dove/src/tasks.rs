@@ -379,7 +379,7 @@ pub const WORKING_ALONE: &str = "Working alone · no other agents";
 
 /// Whether the lead, since the last prompt in `items`, changed files or ran
 /// a command itself, rather than only reading and answering.
-fn works_alone(items: &[Item]) -> bool {
+pub(crate) fn works_alone(items: &[Item]) -> bool {
     let since = items.iter().rposition(|item| matches!(item, Item::User { .. })).map_or(items, |ix| &items[ix + 1..]);
     since.iter().any(|item| {
         matches!(item, Item::Tool(call) if matches!(call.kind, ToolKind::Edit | ToolKind::Delete | ToolKind::Move | ToolKind::Execute))
