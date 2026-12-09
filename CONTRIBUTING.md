@@ -53,14 +53,16 @@ whisper.cpp is compiled for your CPU and can crash on another one
 
 ## Check a change before you send it
 
-CI runs these two on Windows, macOS and Linux, x64 and arm64, and a pull request is merged when
-all six pass. Run them first:
+CI checks formatting on Linux x64 and runs Clippy and tests on Windows, macOS and Linux,
+x64 and arm64. A pull request is merged when all six jobs pass. Run these first:
 
 ```sh
+cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
+- Run `cargo fmt --all` to apply the repository's formatting.
 - Warnings are errors. Fix the cause; an `#[allow]` needs a comment saying why.
 - `--locked` fails when `Cargo.lock` is out of date: commit the lock file with a dependency change.
 - While you work, `-p <crate>` instead of `--workspace` checks only the crates you touched.
