@@ -218,18 +218,22 @@ impl DebugPanel {
                     div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).child(format!("{} needs {}", config.name, adapter.label())),
                 ))
                 .child(div().font_family(t.mono_font.clone()).text_size(px(11.5)).text_color(t.text_muted).child(how.clone()))
-                .child(
+                .child({
+                    // netcoredbg on Windows on Arm: `how` says why there's no install.
+                    let installable = dove_dap::install::installable(*adapter);
                     h_flex()
                         .gap(px(6.))
+                        .when(installable, |row| {
+                            row.child(
+                                button("debug-install", "Install", true)
+                                    .on_click(cx.listener(|this, _, _, cx| this.store.update(cx, |store, cx| store.install_adapter(cx)))),
+                            )
+                        })
                         .child(
-                            button("debug-install", "Install", true)
-                                .on_click(cx.listener(|this, _, _, cx| this.store.update(cx, |store, cx| store.install_adapter(cx)))),
-                        )
-                        .child(
-                            button("debug-not-now", "Not now", false)
+                            button("debug-not-now", if installable { "Not now" } else { "Close" }, false)
                                 .on_click(cx.listener(|this, _, _, cx| this.store.update(cx, |store, cx| store.dismiss(cx)))),
-                        ),
-                )
+                        )
+                })
                 .into_any_element(),
             Phase::Installing { adapter, progress, .. } => {
                 let fraction = progress.fraction;

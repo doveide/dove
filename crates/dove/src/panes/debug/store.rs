@@ -1002,16 +1002,20 @@ impl DebugStore {
                 (config, Ok(command)) => this.build_then_launch(config, command, cx),
                 (config, Err(adapter)) => {
                     let how: SharedString = install::describe(adapter).into();
-                    this.push_console(
-                        LineKind::Info,
-                        format!("{} needs {}, which isn't installed. Install it: {how}", config.name, adapter.label()),
-                        cx,
-                    );
-                    this.notify_window(
-                        NoticeLevel::Info,
-                        format!("Debugging {} needs {}: install it from the Debug pane", config.name, adapter.label()),
-                        cx,
-                    );
+                    let (console, notice) = if install::installable(adapter) {
+                        (
+                            format!("{} needs {}, which isn't installed. Install it: {how}", config.name, adapter.label()),
+                            format!("Debugging {} needs {}: install it from the Debug pane", config.name, adapter.label()),
+                        )
+                    } else {
+                        // netcoredbg on Windows on Arm: nothing to install.
+                        (
+                            format!("{} needs {}, which isn't installed: {how}", config.name, adapter.label()),
+                            format!("Debugging {} needs {}: {how}", config.name, adapter.label()),
+                        )
+                    };
+                    this.push_console(LineKind::Info, console, cx);
+                    this.notify_window(NoticeLevel::Info, notice, cx);
                     this.phase = Phase::NeedsAdapter { adapter, config, how };
                     this.show_panes(cx);
                     cx.notify();

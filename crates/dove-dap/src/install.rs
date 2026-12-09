@@ -41,10 +41,21 @@ const POLL: Duration = Duration::from_millis(100);
 
 const DELVE_PACKAGE: &str = "github.com/go-delve/delve/cmd/dlv@latest";
 
-/// Whether dove can install `id`. lldb-dap comes with LLVM, so it isn't;
-/// CodeLLDB is the native adapter dove installs.
+/// Whether dove can install `id` on this machine. lldb-dap comes with LLVM,
+/// so it isn't; CodeLLDB is the native adapter dove installs. netcoredbg
+/// publishes no Windows on Arm build.
 pub fn installable(id: AdapterId) -> bool {
-    id != AdapterId::LldbDap
+    installable_on(id, std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// [`installable`] on a platform (`std::env::consts::OS` and `ARCH`
+/// spellings).
+fn installable_on(id: AdapterId, os: &str, arch: &str) -> bool {
+    match id {
+        AdapterId::LldbDap => false,
+        AdapterId::CodeLldb | AdapterId::Netcoredbg => asset_name(id, os, arch).is_some(),
+        AdapterId::Delve | AdapterId::Debugpy | AdapterId::JsDebug => true,
+    }
 }
 
 /// What installing `id` will do, for the UI to show before the user agrees.
@@ -68,7 +79,12 @@ pub fn describe(id: AdapterId) -> String {
             };
             match asset {
                 Some(asset) => format!("Download {asset} from the latest github.com/{} release into {}", repo(id), into(id)),
-                None => format!("{} publishes no build for this platform", id.label()),
+                None => format!(
+                    "{} publishes no build for {} {}, so dove can't install it",
+                    id.label(),
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                ),
             }
         }
     }
@@ -518,7 +534,12 @@ mod tests {
     #[test]
     fn describes_installs() {
         assert!(!installable(AdapterId::LldbDap));
-        assert!(AdapterId::ALL.iter().filter(|&&id| id != AdapterId::LldbDap).all(|&id| installable(id)));
+        for (os, arch) in [("windows", "x86_64"), ("linux", "x86_64"), ("linux", "aarch64"), ("macos", "x86_64"), ("macos", "aarch64")] {
+            assert!(AdapterId::ALL.iter().filter(|&&id| id != AdapterId::LldbDap).all(|&id| installable_on(id, os, arch)), "{os} {arch}");
+        }
+        // netcoredbg publishes no Windows on Arm build; CodeLLDB does.
+        assert!(!installable_on(AdapterId::Netcoredbg, "windows", "aarch64"));
+        assert!(installable_on(AdapterId::CodeLldb, "windows", "aarch64"));
         assert_eq!(describe(AdapterId::Delve), "go install github.com/go-delve/delve/cmd/dlv@latest");
         assert!(describe(AdapterId::Debugpy).contains("pip install"));
         assert!(describe(AdapterId::LldbDap).contains("LLVM"));

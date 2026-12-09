@@ -169,9 +169,13 @@ impl RunPage {
     /// states"): what is missing, installing it in one step, or running
     /// without it.
     fn render_needs_adapter(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (adapter, installing) = match self.debug.read(cx).phase() {
-            DebugPhase::NeedsAdapter { adapter, .. } => (*adapter, false),
-            DebugPhase::Installing { adapter, .. } => (*adapter, true),
+        // `blocked`: why dove can't install it here (netcoredbg on Windows
+        // on Arm), shown instead of the Install button.
+        let (adapter, installing, blocked) = match self.debug.read(cx).phase() {
+            DebugPhase::NeedsAdapter { adapter, how, .. } => {
+                (*adapter, false, (!dove_dap::install::installable(*adapter)).then(|| how.clone()))
+            }
+            DebugPhase::Installing { adapter, .. } => (*adapter, true, None),
             _ => return None,
         };
         let language = match adapter {
@@ -189,6 +193,8 @@ impl RunPage {
                 .child(spinner(13., t.text_secondary))
                 .child(div().text_size(px(12.)).text_color(t.text_secondary).child(format!("Installing {name}…")))
                 .into_any_element()
+        } else if let Some(blocked) = blocked {
+            div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(blocked).into_any_element()
         } else {
             h_flex()
                 .gap(px(6.))
