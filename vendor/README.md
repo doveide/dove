@@ -496,7 +496,8 @@ Marked `// dove patch (click-through frames)`.
 
 ## gpui-pre: ui zoom
 
-- `gpui-pre/src/window.rs`: `Window::ui_zoom()` and `Window::set_ui_zoom(zoom, cx)` draw the whole window `zoom` times larger, as a browser's zoom does: the window's scale factor is the display's times the zoom, its viewport and mouse position are the platform's divided by it, and the platform's input positions are divided by it before dispatch (`PlatformInput::unzoomed`). `Window::show_window_menu` multiplies back. `gpui-pre/src/platform.rs`: `PlatformInputHandler` gives the IME its bounds in the platform's pixels and reads its points from them.
+- `gpui-pre/src/window.rs`: `Window::ui_zoom()` and `Window::set_ui_zoom(zoom, cx)` draw the whole window `zoom` times larger, as a browser's zoom does: the window's scale factor is the display's times the zoom, its viewport and mouse position are the platform's divided by it, and the platform's input positions are divided by it before dispatch (`PlatformInput::unzoomed`). `Window::show_window_menu` and `Window::set_client_inset` multiply back. `gpui-pre/src/platform.rs`: `PlatformInputHandler` gives the IME its bounds in the platform's pixels and reads its points from them.
+- `gpui-component/gpui-component/src/window_border.rs`: the resize edges are hit-tested and drawn against `Window::viewport_size()`, the zoomed size the mouse position is in, not the platform's `window_bounds()`.
 
 dove's Text size (the gear popover's stepper, Settings › Appearance, Ctrl + / Ctrl − / Ctrl 0) sets it: every px in dove's UI is written at the design's size, so a whole-window zoom is the one way the size applies to everything at once. Marked `// dove patch (ui zoom)`.
 
