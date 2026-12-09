@@ -1,9 +1,12 @@
 //! A tool call's whole output, read-only, in an editor: "Show full output →"
 //! under a command in the chat's work log. It follows the call while it
-//! runs. Calls don't outlive dove,
-//! so a pane restored from a layout removes itself.
+//! runs. A finished command whose result was cut for the model shows the
+//! output it saved whole (the artifact its result names). Calls don't outlive
+//! dove, so a pane restored from a layout removes itself.
 
-use dove_agents::{Item, ItemId, ToolCall};
+use std::path::{Path, PathBuf};
+
+use dove_agents::{Item, ItemId, ToolCall, ToolStatus};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, Sizable as _,
@@ -24,6 +27,10 @@ pub const PANEL_NAME: &str = "dove.tool_output";
 /// Characters of the command a tab shows.
 const LABEL_CHARS: usize = 40;
 
+/// The largest saved output shown; a larger one leaves the call's own
+/// (cut) output in the pane.
+const FULL_MAX: u64 = 16 * 1024 * 1024;
+
 pub struct ToolOutputPanel {
     deps: PaneDeps,
     focus_handle: FocusHandle,
@@ -36,6 +43,9 @@ pub struct ToolOutputPanel {
     /// The output the editor holds, so an update that leaves it alone keeps
     /// the editor as it is.
     shown: String,
+    /// The saved whole output of a call whose result was cut, once looked
+    /// for: the artifact's id, and its text (`None`: it couldn't be read).
+    full: Option<(String, Option<String>)>,
     _subscription: Option<Subscription>,
 }
 
@@ -84,6 +94,7 @@ impl ToolOutputPanel {
             editor,
             label: SharedString::new_static("Output"),
             shown: String::new(),
+            full: None,
             _subscription: subscription,
         }
     }
@@ -102,13 +113,16 @@ impl ToolOutputPanel {
     /// scrolled to.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((session, id)) = self.source.clone() else { return };
-        let (label, output) = {
+        let (label, output, artifact) = {
             let session = session.read(cx);
             let Some(Item::Tool(call)) = session.item_index(&id).and_then(|ix| session.items().get(ix)) else {
                 return;
             };
-            (label_of(call), dove_build::ansi::strip(&call.output).into_owned())
+            let ended = !matches!(call.status, ToolStatus::Pending | ToolStatus::Running);
+            let artifact = ended.then(|| artifact_named(&call.output)).flatten().map(str::to_owned);
+            (label_of(call), dove_build::ansi::strip(&call.output).into_owned(), artifact)
         };
+        let output = artifact.and_then(|id| self.full_output(id)).unwrap_or(output);
         if label != self.label {
             self.label = label;
             cx.notify();
@@ -122,6 +136,19 @@ impl ToolOutputPanel {
             editor.set_scroll_offset(offset, cx);
         });
         self.shown = output;
+    }
+
+    /// The text of artifact `id`, read once.
+    fn full_output(&mut self, id: String) -> Option<String> {
+        if self.full.as_ref().is_none_or(|(read, _)| *read != id) {
+            let text = dove_agents::native::agent_dir()
+                .and_then(|dir| artifact_file(&dir.join("artifacts"), &id))
+                .filter(|path| std::fs::metadata(path).is_ok_and(|meta| meta.len() <= FULL_MAX))
+                .and_then(|path| std::fs::read(path).ok())
+                .map(|bytes| dove_build::ansi::strip(&String::from_utf8_lossy(&bytes)).into_owned());
+            self.full = Some((id, text));
+        }
+        self.full.as_ref().and_then(|(_, text)| text.clone())
     }
 
     fn remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -147,6 +174,24 @@ fn label_of(call: &ToolCall) -> SharedString {
         Some((end, _)) => format!("{}…", line[..end].trim_end()).into(),
         None => SharedString::from(line.to_owned()),
     }
+}
+
+/// The artifact a cut command result names in its footer ("Full output:
+/// artifact://bash-…"): where the whole output was saved.
+fn artifact_named(output: &str) -> Option<&str> {
+    let (_, after) = output.rsplit_once("artifact://")?;
+    let end = after.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')).unwrap_or(after.len());
+    Some(&after[..end]).filter(|id| !id.is_empty())
+}
+
+/// Artifact `id`'s file under `artifacts`, which holds a folder of them per
+/// session run (named before the session has an id).
+fn artifact_file(artifacts: &Path, id: &str) -> Option<PathBuf> {
+    std::fs::read_dir(artifacts)
+        .ok()?
+        .flatten()
+        .map(|run| dove_agent::tools::read::artifact_path(&run.path(), id))
+        .find(|path| path.is_file())
 }
 
 /// What a terminal is sent to have `command` typed in but not run: one line
@@ -237,5 +282,24 @@ mod tests {
     fn a_command_is_typed_in_but_not_run() {
         assert_eq!(typed_command("cargo test\n"), "cargo test");
         assert_eq!(typed_command("cd web &&\nnpm test"), "\u{1b}[200~cd web &&\nnpm test\u{1b}[201~");
+    }
+
+    #[test]
+    fn a_cut_result_leads_to_its_saved_output() {
+        let cut = "1\n2\n[Lines 81-4880 of 5000 (4800 lines, 23.4 KB) are not shown. Full output: artifact://bash-toolu_01Ab; read it with \"offset\": 81, \"limit\": 4800 to see them.]\n4999\n5000";
+        assert_eq!(artifact_named(cut), Some("bash-toolu_01Ab"));
+        assert_eq!(artifact_named("ok\n[Full output: artifact://bash-7]"), Some("bash-7"));
+        assert_eq!(artifact_named("1\n2\n3"), None);
+
+        let dir = std::env::temp_dir().join(format!("dove-tool-output-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (older, newer) = (dir.join("0190-run"), dir.join("0191-run"));
+        std::fs::create_dir_all(&older).unwrap();
+        std::fs::create_dir_all(&newer).unwrap();
+        std::fs::write(newer.join("bash-toolu_01Ab.log"), "1\n2\n3\n").unwrap();
+        assert_eq!(artifact_file(&dir, "bash-toolu_01Ab"), Some(newer.join("bash-toolu_01Ab.log")));
+        assert_eq!(artifact_file(&dir, "bash-toolu_02Cd"), None);
+        assert_eq!(artifact_file(&dir.join("none"), "bash-toolu_01Ab"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

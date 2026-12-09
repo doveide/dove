@@ -47,8 +47,11 @@ impl CommandFeed {
         Some(Self { lead, agent, source, item, command, cwd })
     }
 
-    pub(crate) fn item(&self) -> &ItemId {
-        &self.item
+    /// Whether it is `other`'s command: the same item of the same
+    /// transcript (item ids are counted per agent, so every task and every
+    /// worker has a `dove-tool-4`).
+    pub(crate) fn same_command(&self, other: &CommandFeed) -> bool {
+        self.source == other.source && self.item == other.item
     }
 
     pub(crate) fn session(&self) -> &Entity<AgentSession> {
@@ -241,5 +244,25 @@ mod tests {
         assert!(!stopped("boom\nExit code 3."));
         assert_eq!(exit_code("boom\n\nExit code 101."), Some(101));
         assert_eq!(exit_code("[Cancelled]"), None);
+    }
+
+    #[test]
+    fn a_command_is_its_transcripts_not_every_one_with_its_item_id() {
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            let (task_a, task_b) = (cx.new(|_| crate::agents::tests::session()), cx.new(|_| crate::agents::tests::session()));
+            let feed = |source: &Entity<AgentSession>, item: &str| CommandFeed {
+                lead: source.clone(),
+                agent: None,
+                source: source.clone(),
+                item: item.into(),
+                command: "seq 1 5000".into(),
+                cwd: PathBuf::from("."),
+            };
+            assert!(feed(&task_a, "dove-tool-4").same_command(&feed(&task_a, "dove-tool-4")));
+            // Another task's (or worker's) `dove-tool-4` is another command.
+            assert!(!feed(&task_a, "dove-tool-4").same_command(&feed(&task_b, "dove-tool-4")));
+            assert!(!feed(&task_a, "dove-tool-4").same_command(&feed(&task_a, "dove-tool-5")));
+        });
     }
 }
