@@ -16,6 +16,7 @@
 
 use std::{
     collections::HashMap,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -61,15 +62,17 @@ pub enum AgentsManagerEvent {
 enum Filter {
     All,
     Running,
+    Waiting,
     NeedsYou,
     Done,
     Ended,
 }
 
 impl Filter {
-    const ALL: [Filter; 5] = [
+    const ALL: [Filter; 6] = [
         Filter::All,
         Filter::Running,
+        Filter::Waiting,
         Filter::NeedsYou,
         Filter::Done,
         Filter::Ended,
@@ -79,6 +82,7 @@ impl Filter {
         match self {
             Filter::All => "All",
             Filter::Running => "Running",
+            Filter::Waiting => "Waiting",
             Filter::NeedsYou => "Needs you",
             Filter::Done => "Done",
             Filter::Ended => "Ended",
@@ -86,10 +90,14 @@ impl Filter {
     }
 
     /// Whether an agent in `status` (waiting on the user when `needs_you`)
-    /// passes. An interrupted one waits on the user too: for Resume.
-    fn matches(self, status: &Status, needs_you: bool) -> bool {
+    /// passes. An interrupted one waits on the user too: for Resume. A task
+    /// `held` by Settings › Agents › Tasks at once has not started: it only
+    /// waits for a free slot, whatever its status says.
+    fn matches(self, status: &Status, needs_you: bool, held: bool) -> bool {
         match self {
             Filter::All => true,
+            Filter::Waiting => held,
+            _ if held => false,
             Filter::Running => !needs_you && matches!(status, Status::Working | Status::Starting),
             Filter::NeedsYou => needs_you || matches!(status, Status::NeedsYou | Status::Interrupted),
             Filter::Done => matches!(status, Status::Done | Status::Idle),
@@ -101,6 +109,7 @@ impl Filter {
         match self {
             Filter::All => t.line_number,
             Filter::Running => t.accent,
+            Filter::Waiting => t.text_secondary,
             Filter::NeedsYou => t.warning,
             Filter::Done => t.status_done,
             Filter::Ended => t.text_muted,
@@ -184,6 +193,8 @@ struct TreeRow {
     depth: usize,
     logo: AnyElement,
     name: SharedString,
+    /// The project a task works on (in its folder or a task worktree).
+    project: Option<SharedString>,
     color: Hsla,
     ended: bool,
     cost: Option<f64>,
@@ -200,6 +211,8 @@ struct Detail {
     label: &'static str,
     color: Hsla,
     task: Option<SharedString>,
+    /// The project the task works on.
+    project: Option<SharedString>,
     /// The agent's logo and the model it runs.
     model: Option<(AnyElement, SharedString)>,
     now: Option<SharedString>,
@@ -371,9 +384,9 @@ impl AgentsManager {
         let mut entries = Vec::new();
         for session in self.store.read(cx).sessions() {
             let data = session.read(cx);
-            let own = self.filter.matches(data.status(), data.needs_you());
+            let own = self.filter.matches(data.status(), data.needs_you(), held(session, cx));
             let subagents = data.subagents();
-            let passes = |ix: usize| self.filter.matches(&subagents[ix].status, false);
+            let passes = |ix: usize| self.filter.matches(&subagents[ix].status, false, false);
             let id = session.entity_id();
             if self.by_parent {
                 // Each worker under the agent that started it, running ones
@@ -505,14 +518,17 @@ impl AgentsManager {
             let sessions = store.sessions();
             let mut tokens_used = 0;
             let mut elapsed = Duration::ZERO;
-            for session in sessions {
-                let session = session.read(cx);
+            for entity in sessions {
+                let session = entity.read(cx);
                 tokens_used += total_tokens(session.usage());
                 // Workers report their own usage.
                 for worker in session.subagents() {
                     tokens_used += total_tokens(&worker.usage);
                 }
-                elapsed += now.saturating_duration_since(session.started_at());
+                // A task waiting for a free slot has not started: no time yet.
+                if !held(entity, cx) {
+                    elapsed += now.saturating_duration_since(session.started_at());
+                }
             }
             let summary = format!(
                 "{} · {} · {} tok",
@@ -824,6 +840,7 @@ impl AgentsManager {
                         .when(is_selected, |name| name.font_weight(FontWeight::MEDIUM))
                         .child(row.name),
                 )
+                .children(row.project.map(|project| div().flex_none().text_size(t.row_size).text_color(t.text_muted).child(project)))
                 .child(div().flex_1())
                 .child(numeric(row.cost.map(format_cost).unwrap_or_default(), COST_COLUMN, t.text, t))
                 .child(numeric(row.elapsed.unwrap_or_default(), TIME_COLUMN, t.text_secondary, t))
@@ -878,6 +895,7 @@ impl AgentsManager {
                     .child(status_pill(detail.label, detail.color, t)),
             )
             .children(detail.task.map(|task| detail_row("Task", task, false, t)))
+            .children(detail.project.map(|project| detail_row("Project", project, false, t)))
             .children(detail.model.map(|(logo, model)| {
                 detail_line(
                     "Model",
@@ -1156,6 +1174,7 @@ impl Render for AgentsManager {
         let (rows, counts, detail) = {
             let store = self.store.read(cx);
             let sessions = store.sessions();
+            let projects = open_projects(cx);
 
             let rows: Vec<TreeRow> = entries
                 .iter()
@@ -1164,16 +1183,19 @@ impl Render for AgentsManager {
                     Some(match entry.key {
                         Selection::Session(_) => {
                             let usage = session.usage();
+                            // Waiting for a free slot, it has not started: no time yet.
+                            let waiting = held(&entry.session, cx);
                             TreeRow {
                                 key: entry.key,
                                 session: entry.session.clone(),
                                 depth: entry.depth,
                                 logo: agent_logo(session.info(), px(ROW_LOGO), &t),
-                                name: session.title(),
-                                color: session_color(session, &t),
+                                name: crate::tasks::title_of(&entry.session, cx),
+                                project: project_of(session.cwd(), &projects),
+                                color: if waiting { t.text_muted } else { session_color(session, &t) },
                                 ended: is_ended(session.status()),
                                 cost: usage.cost_usd,
-                                elapsed: Some(format_elapsed(now.saturating_duration_since(session.started_at()))),
+                                elapsed: (!waiting).then(|| format_elapsed(now.saturating_duration_since(session.started_at()))),
                                 tokens: format_tokens(total_tokens(usage)),
                                 context: usage.context_used,
                             }
@@ -1186,6 +1208,7 @@ impl Render for AgentsManager {
                                 depth: entry.depth,
                                 logo: worker_logo(session.info(), sub, px(ROW_LOGO), &t),
                                 name: SharedString::from(sub.name.clone()),
+                                project: None,
                                 color: status_color(&sub.status, &t),
                                 ended: is_ended(&sub.status),
                                 cost: sub.usage.cost_usd,
@@ -1204,14 +1227,15 @@ impl Render for AgentsManager {
             let mut counts = [0usize; Filter::ALL.len()];
             for entity in sessions {
                 let session = entity.read(cx);
+                let waiting = held(entity, cx);
                 for (count, filter) in counts.iter_mut().zip(Filter::ALL) {
-                    if filter.matches(session.status(), session.needs_you()) {
+                    if filter.matches(session.status(), session.needs_you(), waiting) {
                         *count += 1;
                     }
                     *count += session
                         .subagents()
                         .iter()
-                        .filter(|sub| filter.matches(&sub.status, false))
+                        .filter(|sub| filter.matches(&sub.status, false, false))
                         .count();
                 }
             }
@@ -1233,24 +1257,29 @@ impl Render for AgentsManager {
                             (agent_logo(info, px(16.), &t), name)
                         });
                         let tools = session.items().iter().filter(|item| matches!(item, Item::Tool(_))).count();
+                        let waiting = crate::ai::queue::waiting_prompt(entity, cx);
+                        let active = match waiting {
+                            Some(_) => "not started".to_string(),
+                            None => format!("{} active", format_elapsed(now.saturating_duration_since(session.started_at()))),
+                        };
                         let usage_line = format!(
-                            "{} · {} active · {tools} tools · {} tok",
+                            "{} · {active} · {tools} tools · {} tok",
                             format_cost(usage.cost_usd.unwrap_or(0.)),
-                            format_elapsed(now.saturating_duration_since(session.started_at())),
                             format_tokens(total_tokens(usage))
                         );
-                        let now_line = activity_line(session);
+                        let now_line = if waiting.is_some() { SharedString::from(crate::ai::queue::waiting_label()) } else { activity_line(session) };
                         Detail {
                             logo: agent_logo(info, px(28.), &t),
-                            name: session.title(),
-                            label: activity_label(session),
-                            color: session_color(session, &t),
-                            task: session.items().iter().find_map(|item| match item {
-                                Item::User { text, .. } if !crate::panes::agent::turns::is_injected(text) => {
-                                    Some(clip_task(text))
-                                }
-                                _ => None,
+                            name: crate::tasks::title_of(entity, cx),
+                            label: if waiting.is_some() { "waiting" } else { activity_label(session) },
+                            color: if waiting.is_some() { t.text_muted } else { session_color(session, &t) },
+                            task: waiting.as_deref().map(clip_task).or_else(|| {
+                                session.items().iter().find_map(|item| match item {
+                                    Item::User { text, .. } if !crate::panes::agent::turns::is_injected(text) => Some(clip_task(text)),
+                                    _ => None,
+                                })
                             }),
+                            project: project_of(session.cwd(), &projects),
                             model,
                             now: (!now_line.is_empty()).then_some(now_line),
                             usage: usage_line.into(),
@@ -1297,10 +1326,11 @@ impl Render for AgentsManager {
                             label: status_word(&sub.status),
                             color: status_color(&sub.status, &t),
                             task: (!sub.task.is_empty()).then(|| clip_task(&sub.task)),
+                            project: project_of(session.cwd(), &projects),
                             model: None,
                             now: None,
                             usage: usage_line.into(),
-                            lineage: Some((agent_logo(info, px(16.), &t), session.title())),
+                            lineage: Some((agent_logo(info, px(16.), &t), crate::tasks::title_of(entity, cx))),
                             failure: match &sub.status {
                                 Status::Failed(reason) => Some(SharedString::from(reason.to_string())),
                                 _ => None,
@@ -1310,7 +1340,7 @@ impl Render for AgentsManager {
                                 (
                                     entity.clone(),
                                     "Interrupted when dove closed".into(),
-                                    format!("It resumes with {}: {}.", session.title(), lower_first(&cut.hint())).into(),
+                                    format!("It resumes with {}: {}.", crate::tasks::title_of(entity, cx), lower_first(&cut.hint())).into(),
                                 )
                             }),
                             approval: None,
@@ -1429,6 +1459,31 @@ impl Render for AgentsManager {
 /// The session (or subagent) is gone: exited or failed.
 fn is_ended(status: &Status) -> bool {
     matches!(status, Status::Failed(_) | Status::Exited)
+}
+
+/// The task waits for a free slot (Settings › Agents › Tasks at once): it
+/// has not started.
+fn held(session: &Entity<AgentSession>, cx: &App) -> bool {
+    crate::ai::queue::waiting_prompt(session, cx).is_some()
+}
+
+/// Every window's open projects: name, folder, and the folder of its task
+/// worktrees.
+fn open_projects(cx: &App) -> Vec<(SharedString, PathBuf, PathBuf)> {
+    crate::projects::open_roots(cx)
+        .into_iter()
+        .map(|root| (crate::pages::settings::kit::project_name(&root), crate::shell::branches::task_trees(&root), root))
+        .collect()
+}
+
+/// The name of the project work in `cwd` is on: in its folder or one of its
+/// task worktrees, the innermost project when they nest.
+fn project_of(cwd: &Path, projects: &[(SharedString, PathBuf, PathBuf)]) -> Option<SharedString> {
+    projects
+        .iter()
+        .filter(|(_, trees, root)| crate::tasks::belongs(Some(root), Some(trees), cwd))
+        .max_by_key(|(_, _, root)| root.as_os_str().len())
+        .map(|(name, ..)| name.clone())
 }
 
 /// `text` with its first letter in lower case, to go on a sentence.
@@ -1612,16 +1667,37 @@ mod tests {
 
     #[test]
     fn filters_follow_status_and_needs_you() {
-        assert!(Filter::Running.matches(&Status::Working, false));
-        assert!(!Filter::Running.matches(&Status::Working, true));
-        assert!(Filter::NeedsYou.matches(&Status::Working, true));
-        assert!(Filter::Done.matches(&Status::Idle, false));
-        assert!(Filter::Ended.matches(&Status::Exited, false));
-        assert!(!Filter::Ended.matches(&Status::Done, false));
+        assert!(Filter::Running.matches(&Status::Working, false, false));
+        assert!(!Filter::Running.matches(&Status::Working, true, false));
+        assert!(Filter::NeedsYou.matches(&Status::Working, true, false));
+        assert!(Filter::Done.matches(&Status::Idle, false, false));
+        assert!(Filter::Ended.matches(&Status::Exited, false, false));
+        assert!(!Filter::Ended.matches(&Status::Done, false, false));
         // Interrupted is not ended, failed or done: it waits for Resume.
-        assert!(Filter::NeedsYou.matches(&Status::Interrupted, false));
+        assert!(Filter::NeedsYou.matches(&Status::Interrupted, false, false));
         for filter in [Filter::Running, Filter::Done, Filter::Ended] {
-            assert!(!filter.matches(&Status::Interrupted, false), "{filter:?}");
+            assert!(!filter.matches(&Status::Interrupted, false, false), "{filter:?}");
         }
+    }
+
+    #[test]
+    fn a_task_waiting_for_a_free_slot_is_waiting_never_done() {
+        // Held, it is idle: it has not started.
+        let passes: Vec<Filter> = Filter::ALL.into_iter().filter(|filter| filter.matches(&Status::Idle, false, true)).collect();
+        assert_eq!(passes, [Filter::All, Filter::Waiting]);
+        assert!(!Filter::Waiting.matches(&Status::Idle, false, false), "an idle task that started is not waiting");
+        assert!(!Filter::Waiting.matches(&Status::Working, false, false));
+    }
+
+    #[test]
+    fn a_task_is_labelled_with_the_project_it_works_on() {
+        let p = |path: &str| PathBuf::from(path);
+        let projects = vec![
+            (SharedString::from("tiny-git"), p("/data/task-trees/tiny-git-165da611"), p("/projects/tiny-git")),
+            (SharedString::from("lisp"), p("/data/task-trees/lisp-0000beef"), p("/projects/lisp")),
+        ];
+        assert_eq!(project_of(&p("/projects/lisp/src"), &projects).as_deref(), Some("lisp"));
+        assert_eq!(project_of(&p("/data/task-trees/tiny-git-165da611/task-implement-tiny"), &projects).as_deref(), Some("tiny-git"), "a task worktree is its project's");
+        assert_eq!(project_of(&p("/elsewhere"), &projects), None);
     }
 }
