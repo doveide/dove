@@ -62,6 +62,16 @@ jobs:
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libvulkan-dev \
             keyutils
 
+      # LLVM's linker, which ships with Rust, instead of MSVC's link.exe, as release.yml does (#187):
+      # the test build links dozens of large test binaries with their PDBs (#199). Before rust-cache:
+      # cargo rebuilds every dependency when the linker changes, so the cache key, which hashes every
+      # CARGO_* variable, has to change with it. x64 only: on arm64, whisper.cpp gets the static C
+      # runtime and the other C code the DLL one (#61), which link.exe accepts and lld-link doesn't.
+      - name: rust-lld for Windows x64
+        if: matrix.os == 'windows-2022'
+        shell: bash
+        run: echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld.exe" >> "$GITHUB_ENV"
+
       # Only main saves: a pull request restores main's cache and adds none of its own. One entry
       # per job is 1.2-1.6 GB and GitHub keeps 10 GB per repository, so entries saved by pull
       # requests pushed main's out and the next runs started cold (#175).
