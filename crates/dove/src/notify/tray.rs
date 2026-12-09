@@ -130,7 +130,7 @@ pub fn keep_running(cx: &mut App) -> bool {
         return true;
     }
     let asked = cx.try_global::<Tray>().is_some_and(|tray| tray.keep_once);
-    let working = tasks::tasks(cx).iter().any(|task| matches!(task.column, Column::Working | Column::NeedsYou));
+    let working = tasks::all_tasks(cx).iter().any(|task| matches!(task.column, Column::Working | Column::NeedsYou));
     if !dove_os::tray::supported() || !(asked || (working && store::get::<bool>(ids::TRAY, None))) {
         return false;
     }
@@ -169,7 +169,7 @@ fn show(cx: &mut App) {
 
 /// "3 agents working in dove", "2 need you".
 fn summary(cx: &App) -> Vec<String> {
-    let tasks = tasks::tasks(cx);
+    let tasks = tasks::all_tasks(cx);
     let agents: usize = tasks.iter().map(|task| task.working_agents()).sum();
     let mut projects: Vec<String> = tasks
         .iter()
@@ -212,7 +212,7 @@ fn run(command: TrayCommand, cx: &mut App) {
         TrayCommand::Open => reopen(cx),
         TrayCommand::Menu { x, y, scale } => open_menu(x, y, scale, cx),
         TrayCommand::PauseAgents => {
-            for task in tasks::tasks(cx) {
+            for task in tasks::all_tasks(cx) {
                 if matches!(task.column, Column::Working | Column::NeedsYou) {
                     tasks::pause(&task.session, None, cx);
                 }

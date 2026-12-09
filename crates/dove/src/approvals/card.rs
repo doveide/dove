@@ -423,8 +423,13 @@ fn answers(session: &Entity<AgentSession>, approval: &Approval, request: &Permis
         let (session, approval) = (session.clone(), approval.clone());
         let label = SharedString::from("Deny");
         let words = words(&label, deny_keys.as_ref(), shown.hints);
-        keyed(outline_of(format!("deny-{id}").into(), label, words, false, t), deny_keys, shown.hints, None, t).on_click(move |_, window, cx| {
+        keyed(outline_of(format!("deny-{id}").into(), label, words, false, t), deny_keys, shown.hints, None, t).on_click(move |event, window, cx| {
             cx.stop_propagation();
+            // A double-click's second press lands on the request drawn
+            // after the first one's answer: it answers nothing.
+            if event.click_count() > 1 {
+                return;
+            }
             super::ask_why(&session, &approval, shown.board, window, cx);
         })
     };
@@ -469,8 +474,11 @@ fn answers(session: &Entity<AgentSession>, approval: &Approval, request: &Permis
         let ink = if blue { gpui_kit::white() } else { t.on_primary };
         let label = SharedString::from(go);
         let words = words(&label, allow_keys.as_ref(), shown.hints);
-        keyed(primary_of(format!("allow-{id}").into(), label, words, blue, t), allow_keys, shown.hints, Some(ink), t).on_click(move |_, _, cx| {
+        keyed(primary_of(format!("allow-{id}").into(), label, words, blue, t), allow_keys, shown.hints, Some(ink), t).on_click(move |event, _, cx| {
             cx.stop_propagation();
+            if event.click_count() > 1 {
+                return;
+            }
             super::allow(&session, &approval, cx);
         })
     };

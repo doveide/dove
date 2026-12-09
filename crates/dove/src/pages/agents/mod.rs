@@ -315,8 +315,7 @@ impl AgentsPage {
                 if query.is_empty() {
                     !self.cleared_past.contains(&task.id) && (self.show_earlier || *day == Day::Today)
                 } else {
-                    let title = task.title.to_lowercase();
-                    query.split_whitespace().all(|word| title.contains(word))
+                    task.matches(&query)
                 }
             })
             .collect()
@@ -597,6 +596,8 @@ impl AgentsPage {
                 session.cancel(cx)
             }
         });
+        // One still waiting for a free slot never starts.
+        crate::ai::queue::forget(session.entity_id(), cx);
         let plan = {
             let s = session.read(cx);
             let edits = crate::changes::edits::session_edits(s.items(), s.worker_edits());
@@ -792,7 +793,16 @@ impl AgentsPage {
             InputEvent::PressEnter { .. } => {
                 let title = input.read(cx).value().trim().to_string();
                 if !title.is_empty() {
-                    target.update(cx, |session, cx| session.rename(title.into(), cx));
+                    target.update(cx, |session, cx| session.rename(title.clone().into(), cx));
+                    // Saved with its chat, as the chat history saves a rename.
+                    if let Some(id) = target.read(cx).session_id().cloned() {
+                        cx.background_spawn(async move {
+                            if let Err(error) = dove_agents::native::sessions().and_then(|store| store.set_title(&id, &title, false)) {
+                                log::error!("renaming the task failed: {error:#}");
+                            }
+                        })
+                        .detach();
+                    }
                 }
                 this.renaming = None;
                 this.focus_handle.focus(window, cx);
@@ -911,8 +921,10 @@ impl AgentsPage {
                 }
             }
             // Letters answer what the focused card asks: A allows, D denies.
+            // Not while it waits on a Deny's reason: that box hides the
+            // next request.
             "a" | "d" if !event.keystroke.modifiers.modified() => {
-                let card = self.selected.and_then(|id| self.cards(cx).into_iter().find(|card| card.id == id));
+                let card = self.selected.and_then(|id| self.cards(cx).into_iter().find(|card| card.id == id)).filter(|card| !self.denied.contains_key(&card.id));
                 if let Some((card, pending)) = card.and_then(|card| card.pending.clone().map(|pending| (card, pending))) {
                     let session = card.task.session.clone();
                     if key == "a" && pending.allow.is_some() {
@@ -953,7 +965,7 @@ impl AgentsPage {
             cx.propagate();
             return;
         };
-        if let Some(pending) = card.pending.as_ref().filter(|pending| pending.allow.is_some()) {
+        if let Some(pending) = card.pending.as_ref().filter(|pending| pending.allow.is_some() && !self.denied.contains_key(&card.id)) {
             self.allow(&card.task.session, &pending.id, cx);
         }
     }
