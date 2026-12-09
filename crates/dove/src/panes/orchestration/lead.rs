@@ -47,6 +47,8 @@ pub struct LeadPanel {
     composer: Entity<Composer>,
     focus_handle: FocusHandle,
     scroll: ScrollHandle,
+    /// The view of a project with no run: says so (it stays when restored).
+    empty: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -88,10 +90,16 @@ impl LeadPanel {
             composer,
             focus_handle: cx.focus_handle(),
             scroll: ScrollHandle::new(),
+            empty: false,
             _subscriptions: subscriptions,
         };
         this.sync_mentions(cx);
         this
+    }
+
+    /// The block of a project with no run, saying so.
+    pub fn empty(deps: PaneDeps, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self { empty: true, ..Self::new(deps, None, window, cx) }
     }
 
     /// The composer offers the run's workers after an `@`.
@@ -427,6 +435,11 @@ impl LeadPanel {
 }
 
 /// `text` trimmed and cut to `max` characters, with an ellipsis when cut.
+/// The project folder's name: `minecraft-clone`.
+fn project_name(cwd: &std::path::Path) -> Option<String> {
+    cwd.file_name().map(|name| name.to_string_lossy().into_owned())
+}
+
 fn clip(text: &str, max: usize) -> SharedString {
     let text = text.trim();
     match text.char_indices().nth(max) {
@@ -477,7 +490,7 @@ impl BasePanel for LeadPanel {
     }
 
     fn visible(&self, _: &App) -> bool {
-        self.orchestration.is_some()
+        self.orchestration.is_some() || self.empty
     }
 
     fn on_added_to(
@@ -486,7 +499,7 @@ impl BasePanel for LeadPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.orchestration.is_none() {
+        if self.orchestration.is_none() && !self.empty {
             remove_later(&self.deps, cx.entity(), window, cx);
         }
     }
@@ -508,7 +521,11 @@ impl Panel for LeadPanel {
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let session = self.session(cx).map(|session| session.read(cx));
-        let role = session.map(|_| "orchestrator · lead role");
+        // The project the run is of: the window may show another.
+        let role = session.map(|session| match project_name(session.cwd()) {
+            Some(project) => format!("orchestrator · {project}"),
+            None => "orchestrator · lead role".into(),
+        });
         h_flex()
             .gap(px(8.))
             .min_w_0()
@@ -580,7 +597,17 @@ impl Render for LeadPanel {
             .font_family(t.ui_font.clone())
             .text_color(t.text);
         let Some(session) = self.session(cx).cloned() else {
-            return root;
+            if !self.empty {
+                return root;
+            }
+            let project = project_name(self.deps.project.read(cx).root()).unwrap_or_else(|| "this project".into());
+            return root.items_center().justify_center().px(px(24.)).child(
+                div()
+                    .text_center()
+                    .text_size(px(12.5))
+                    .text_color(t.text_muted)
+                    .child(format!("No task with agents in {project}: start one to orchestrate it here.")),
+            );
         };
         let session = session.read(cx);
         let body = self.render_body(session, &t, window, cx);

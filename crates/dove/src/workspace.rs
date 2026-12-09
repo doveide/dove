@@ -1887,16 +1887,24 @@ impl Workspace {
         }
     }
 
-    /// "Orchestration view": the latest run with workers (else the latest
-    /// Flock session); the open view when there is no run.
+    /// "Orchestration view": the project's latest run with workers (else
+    /// its latest Flock session); an empty view when the project has none.
     fn open_latest_orchestration(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match crate::panes::orchestration::run_session(cx) {
-            Some(session) => self.open_orchestration(session, window, cx),
-            None if self.views.is_open(ViewKind::Orchestration) => {
-                self.show_view(ViewKind::Orchestration, window, cx);
-            }
-            None => notify(window, cx, NoticeLevel::Info, "No task with agents to orchestrate: start one first"),
+        let root = self.root(cx);
+        if let Some(session) = crate::panes::orchestration::run_session(&root, cx) {
+            self.open_orchestration(session, window, cx);
+            return;
         }
+        let empty = self.views.get(ViewKind::Orchestration).is_some_and(|slot| slot.session.is_none());
+        if !empty {
+            // Another project's run, or none: the view shows no run.
+            self.close_view(ViewKind::Orchestration, window, cx);
+            let lead = cx.new(|cx| crate::panes::orchestration::lead::LeadPanel::empty(self.deps(), window, cx));
+            let primary = PanelId::from(lead.entity_id());
+            let layout = DockLayout::tabs().panel_view(panel_handle(lead), cx);
+            self.build_view(ViewKind::Orchestration, layout, primary, None, window, cx);
+        }
+        self.show_view(ViewKind::Orchestration, window, cx);
     }
 
     /// Start Flock in the workspace folder, send `prompt` as its first
