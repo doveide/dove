@@ -41,6 +41,8 @@ pub fn matcher(query: &str, options: Options) -> Result<Option<Regex>, String> {
     RegexBuilder::new(&pattern)
         .case_insensitive(!options.case)
         .multi_line(true)
+        // `\r\n` is one line ending: `$` matches before it, `.` stops at it.
+        .crlf(true)
         .size_limit(1 << 22)
         .build()
         .map(Some)
@@ -81,8 +83,10 @@ pub fn find_in_text(text: &str, re: &Regex) -> Vec<Hit> {
     let flush = |line_start: usize, line_no: u32, matches: Vec<Range<usize>>, hits: &mut Vec<Hit>| {
         let end = text[line_start..].find('\n').map_or(text.len(), |at| line_start + at);
         let line = text[line_start..end].strip_suffix('\r').unwrap_or(&text[line_start..end]);
+        // A match can start in the line ending (`\n` after a `\r`), past
+        // the line as shown: both ends are kept inside it.
         let local: Vec<Range<usize>> =
-            matches.iter().map(|m| (m.start - line_start)..(m.end - line_start).min(line.len())).collect();
+            matches.iter().map(|m| (m.start - line_start).min(line.len())..(m.end - line_start).min(line.len())).collect();
         hits.push(preview(line, line_no + 1, &local));
     };
     for found in re.find_iter(text) {
@@ -373,6 +377,7 @@ pub fn any_of(patterns: &[String]) -> Result<Regex, String> {
     RegexBuilder::new(&joined.join("|"))
         .case_insensitive(true)
         .multi_line(true)
+        .crlf(true)
         .size_limit(1 << 22)
         .build()
         .map_err(|err| err.to_string())
@@ -576,5 +581,30 @@ mod tests {
         assert!(any_of(&["a(".into()]).is_err());
         let prompt = meaning_prompt("where edits wait", Some("crates/dove-git"), &["a.rs".into(), "b.rs".into()]);
         assert!(prompt.contains("the folder crates/dove-git") && prompt.contains("a.rs\nb.rs"));
+    }
+
+    #[test]
+    fn a_match_starting_in_a_crlf_line_ending_does_not_crash() {
+        for pattern in [r"\n", r"\n\s*\n", r"\r", r"\r\n", r"o\r\n\r"] {
+            let hits = find_in_text("foo\r\n\r\nbar\r\n", &re(pattern, Options { regex: true, ..Options::default() }));
+            assert_eq!(hits[0].line, 1, "{pattern}");
+            assert_eq!(hits[0].preview, "foo", "{pattern}");
+            assert!(hits.iter().all(|hit| hit.ranges.iter().all(|range| range.end <= hit.preview.len())), "{pattern}");
+        }
+        let any = any_of(&[r"\n".to_owned()]).unwrap();
+        assert_eq!(find_in_text("foo\r\nbar\r\n", &any)[0].preview, "foo");
+    }
+
+    #[test]
+    fn crlf_is_one_line_ending_for_a_pattern() {
+        let regex = Options { regex: true, ..Options::default() };
+        let text = "foo  \r\nbar\r\nbaz";
+        let lines = |pattern: &str| find_in_text(text, &re(pattern, regex)).iter().map(|hit| hit.line).collect::<Vec<_>>();
+        assert_eq!(lines("bar$"), [2]);
+        assert_eq!(lines(r"\s+$"), [1]);
+        let hits = find_in_text(text, &re("ba.*", regex));
+        let ranges: Vec<Vec<(usize, usize)>> = hits.iter().map(|hit| hit.ranges.iter().map(|range| (range.start, range.end)).collect()).collect();
+        assert_eq!(ranges, [[(0, 3)], [(0, 3)]]);
+        assert_eq!(find_in_text(text, &any_of(&["bar$".to_owned()]).unwrap()).len(), 1);
     }
 }

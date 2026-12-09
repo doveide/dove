@@ -569,4 +569,17 @@ mod tests {
         remember(&mut recent, Recent { query: "  ".into(), replace: None, kind: String::new() });
         assert_eq!(recent.len(), 2);
     }
+
+    #[test]
+    fn replacing_keeps_crlf_line_endings() {
+        let regex = |pattern: &str| {
+            crate::panes::sidebar::find::matcher(pattern, crate::panes::sidebar::find::Options { regex: true, ..Default::default() }).unwrap().unwrap()
+        };
+        let text = "foo  \r\n// TODO later\r\nbaz";
+        let trimmed = edits(text, &regex(r"\s+$"), "", true, &HashSet::new(), None);
+        assert_eq!(apply(text, &trimmed), "foo\r\n// TODO later\r\nbaz");
+        let done = edits(text, &regex("// TODO.*"), "// DONE", true, &HashSet::new(), None);
+        assert_eq!(apply(text, &done), "foo  \r\n// DONE\r\nbaz");
+        assert_eq!(line_changes(text, &done), [LineChange { line: 2, old: "// TODO later".into(), new: "// DONE".into(), count: 1 }]);
+    }
 }
