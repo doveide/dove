@@ -1276,8 +1276,10 @@ impl FlowRun {
         if let Err(error) = store.flow_run_nodes(&self.id, &nodes) {
             log::warn!("can't save flow run {}'s nodes: {error:#}", self.id);
         }
-        if let Some(end) = end {
-            self.save_end(&end);
+        match end {
+            Some(end) => self.save_end(&end),
+            // What it spent before it had a chat to be saved with.
+            None => self.save_spent(self.budget.spent()),
         }
     }
 
@@ -1653,14 +1655,19 @@ impl FlowRun {
     }
 
     /// Usage spent by an agent of `node` (or by the run itself): the budget,
-    /// and `Spend` (at most four a second).
+    /// the run's row (so a run dove's closing cuts off still counts what it
+    /// spent), and `Spend` (at most four a second).
     pub fn charge(&self, node: Option<&NodePath>, delta_usd: f64) -> BudgetState {
         let state = self.budget.charge(node, delta_usd);
         if delta_usd > 0.0 {
-            {
+            let saved = {
                 let mut st = self.lock();
                 *st.spend.entry(node.cloned()).or_default() += delta_usd;
                 st.spend_dirty = true;
+                st.session.is_some()
+            };
+            if saved {
+                self.save_spent(self.budget.spent());
             }
             self.flush_spend(false);
         }
@@ -1688,6 +1695,12 @@ impl FlowRun {
         };
         for event in events {
             self.event(event);
+        }
+    }
+
+    fn save_spent(&self, total: f64) {
+        if let Err(error) = self.cx.shared.sessions.flow_run_spent(&self.id, total) {
+            log::warn!("can't save flow run {}'s spend: {error:#}", self.id);
         }
     }
 

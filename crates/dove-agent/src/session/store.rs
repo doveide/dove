@@ -660,6 +660,17 @@ impl SessionStore {
         Ok(())
     }
 
+    /// What `run` has cost so far, while it runs: kept as it is spent, so a
+    /// run dove's closing cuts off still counts what it spent. A finished
+    /// run's cost (its end's) stays.
+    pub fn flow_run_spent(&self, run: &str, cost_usd: f64) -> anyhow::Result<()> {
+        self.db().execute(
+            "UPDATE flow_runs SET cost_usd = ?2 WHERE run_id = ?1 AND finished_at IS NULL",
+            params![run, cost_usd],
+        )?;
+        Ok(())
+    }
+
     /// `run` finished at `at` with `outcome` (`success`, `failure: …`,
     /// `stopped`), having cost `cost_usd`.
     pub fn flow_run_finished(&self, run: &str, at: i64, outcome: &str, cost_usd: f64) -> anyhow::Result<()> {
@@ -1446,7 +1457,12 @@ mod tests {
 
         store.flow_run_started(&s, "run-1", "prompt", 10).unwrap();
         store.flow_run_nodes("run-1", r#"{"lead":"Done"}"#).unwrap();
+        store.flow_run_spent("run-1", 0.1).unwrap();
+        let cost = |run: &str| -> f64 { store.db().query_row("SELECT cost_usd FROM flow_runs WHERE run_id = ?1", [run], |row| row.get(0)).unwrap() };
+        assert_eq!(cost("run-1"), 0.1, "spent while it runs, before any end");
         store.flow_run_finished("run-1", 20, "success", 0.25).unwrap();
+        store.flow_run_spent("run-1", 0.3).unwrap();
+        assert_eq!(cost("run-1"), 0.25, "an ended run keeps its end's cost");
         store.flow_run_started(&s, "run-2", "prompt", 30).unwrap();
         let saved = |run: &str, nodes: &str, outcome: Option<&str>, duration_ms: u64, cost_usd: f64| SavedRun {
             run: run.to_owned(),

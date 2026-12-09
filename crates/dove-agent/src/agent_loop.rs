@@ -5100,6 +5100,12 @@ impl Agent {
         if delta > 0.0 {
             self.charged = self.usage.cost.total;
             if let Some(run) = &self.flow_run {
+                // Saved with the chat from the lead's first spend on (a
+                // worker's transcript is no chat), so what it spent is kept
+                // should dove close before it ends.
+                if self.child.is_none() {
+                    self.bind_run_session(run);
+                }
                 run.charge(self.node.as_ref(), delta);
             }
         }
