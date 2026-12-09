@@ -79,8 +79,10 @@ pub fn init(cx: &mut App) {
     });
     // Debugging builds and runs a project's program: with none open (the
     // empty window) these do nothing.
+    // While an agent drives the session, the keys that move it are its
+    // (the toolbar's buttons are off then too): Take over makes it yours.
     cx.on_action(|_: &StartDebugging, cx| {
-        if !crate::panes::project_open(cx) {
+        if !crate::panes::project_open(cx) || driver::agent_drives(cx) {
             return;
         }
         let window = cx.active_window();
@@ -92,11 +94,31 @@ pub fn init(cx: &mut App) {
         store(cx).update(cx, |store, cx| store.start_or_continue(active_file, window, cx));
     });
     cx.on_action(|_: &StopDebugging, cx| store(cx).update(cx, |store, cx| store.stop(cx)));
-    cx.on_action(|_: &RestartDebugging, cx| store(cx).update(cx, |store, cx| store.restart(cx)));
-    cx.on_action(|_: &PauseDebugging, cx| store(cx).update(cx, |store, cx| store.pause(cx)));
-    cx.on_action(|_: &StepOver, cx| store(cx).update(cx, |store, cx| store.step_over(cx)));
-    cx.on_action(|_: &StepInto, cx| store(cx).update(cx, |store, cx| store.step_in(cx)));
-    cx.on_action(|_: &StepOut, cx| store(cx).update(cx, |store, cx| store.step_out(cx)));
+    cx.on_action(|_: &RestartDebugging, cx| {
+        if !driver::agent_drives(cx) {
+            store(cx).update(cx, |store, cx| store.restart(cx));
+        }
+    });
+    cx.on_action(|_: &PauseDebugging, cx| {
+        if !driver::agent_drives(cx) {
+            store(cx).update(cx, |store, cx| store.pause(cx));
+        }
+    });
+    cx.on_action(|_: &StepOver, cx| {
+        if !driver::agent_drives(cx) {
+            store(cx).update(cx, |store, cx| store.step_over(cx));
+        }
+    });
+    cx.on_action(|_: &StepInto, cx| {
+        if !driver::agent_drives(cx) {
+            store(cx).update(cx, |store, cx| store.step_in(cx));
+        }
+    });
+    cx.on_action(|_: &StepOut, cx| {
+        if !driver::agent_drives(cx) {
+            store(cx).update(cx, |store, cx| store.step_out(cx));
+        }
+    });
     cx.on_action(|_: &RemoveAllBreakpoints, cx| store(cx).update(cx, |store, cx| store.remove_all_breakpoints(cx)));
     cx.on_action(|_: &ShowDebug, cx| {
         if crate::panes::project_open(cx) {

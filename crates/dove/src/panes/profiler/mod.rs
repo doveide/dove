@@ -385,6 +385,12 @@ impl Profiler {
         }
     }
 
+    /// Whether it records program `pid`, attached to it (Run's "Record
+    /// profile"), now.
+    pub fn records_pid(&self, pid: u32) -> bool {
+        self.recording.is_some() && matches!(&self.last, Some(Request::Attach { pid: attached, .. }) if *attached == pid)
+    }
+
     /// Abandon whatever is in progress.
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
         if let Some(cancel) = self.install_cancel.take() {

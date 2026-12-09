@@ -126,12 +126,36 @@ impl RunPage {
             .into_any_element()
     }
 
-    /// No build system, or nothing it builds can run (once that is read).
+    /// Nothing set up at all (once that is read): no run target, no tasks,
+    /// no tests and no launch.json configuration. A project with any of
+    /// them (a Make or Node project, one with only tests) shows them.
     fn nothing_to_run(&self, cx: &App) -> bool {
         if self.debugging(cx) || self.program.read(cx).is_active() || !build::targets_read(cx) {
             return false;
         }
+        let tests = self.tests_are_ours(cx) && self.tests.read(cx).projects.iter().any(|entry| !entry.packages.is_empty());
         build::run_target(cx).is_none_or(|(_, options, _)| options.targets.is_empty())
+            && self.task_commands.is_empty()
+            && self.more_tasks.is_empty()
+            && !tests
+            && !self.has_launch_configs(cx)
+    }
+
+    /// Whether launch.json has a configuration dove can use (read again
+    /// only once the file changed).
+    fn has_launch_configs(&self, cx: &App) -> bool {
+        let root = self.root(cx);
+        let modified = [".dove", ".vscode"]
+            .iter()
+            .find_map(|dir| std::fs::metadata(root.join(dir).join("launch.json")).and_then(|meta| meta.modified()).ok());
+        if let Some((read, has)) = self.launch_configs.get()
+            && read == modified
+        {
+            return has;
+        }
+        let has = modified.is_some() && dove_dap::launch::load_file(&root, None).is_ok_and(|configs| !configs.is_empty());
+        self.launch_configs.set(Some((modified, has)));
+        has
     }
 
     /// "Can't start the debugger" (frame "Run tab · empty, loading and error
@@ -1293,12 +1317,11 @@ impl RunPage {
                 }
             }
         }
-        // launch.json's programs, run as they are without the debugger.
+        // launch.json's programs, run without the debugger (a Python script
+        // with Python, a JavaScript file with Node: `program::without_debugger`).
         match dove_dap::launch::load_file(&self.root(cx), None) {
             Ok(configs) => {
-                let runnable = configs.into_iter().filter(|config| {
-                    config.request == dove_dap::RequestKind::Launch && config.program.is_some() && matches!(config.adapter, dove_dap::AdapterId::LldbDap | dove_dap::AdapterId::CodeLldb)
-                });
+                let runnable = configs.into_iter().filter(|config| config.request == dove_dap::RequestKind::Launch && config.program.is_some());
                 for config in runnable {
                     let run = this.clone();
                     let (name, description) = (config.name.clone(), config.description.clone());
