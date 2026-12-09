@@ -415,14 +415,18 @@ fn parse_ps(text: &str) -> Vec<Process> {
         .collect()
 }
 
-/// The process listening on `port` in `netstat -ano` output.
+/// The process listening on `port` in `netstat -ano` output, IPv4 or IPv6.
 #[cfg(any(windows, test))]
 fn netstat_listener(text: &str, port: u16) -> Option<u32> {
     let suffix = format!(":{port}");
     text.lines().find_map(|line| {
         let fields: Vec<&str> = line.split_whitespace().collect();
         match fields.as_slice() {
-            [_, local, _, state, pid] if local.ends_with(&suffix) && state.eq_ignore_ascii_case("LISTENING") => pid.parse().ok(),
+            [proto, local, _, state, pid]
+                if proto.eq_ignore_ascii_case("TCP") && local.ends_with(&suffix) && state.eq_ignore_ascii_case("LISTENING") =>
+            {
+                pid.parse().ok()
+            }
             _ => None,
         }
     })
@@ -695,5 +699,18 @@ Active Connections
             std::thread::sleep(Duration::from_millis(50));
         };
         assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+    }
+
+    #[test]
+    fn netstat_of_every_protocol_names_a_listener_on_ipv6_only() {
+        let text = "
+  Proto  Local Address          Foreign Address        State           PID
+  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       1112
+  UDP    0.0.0.0:5173           *:*                                    700
+  TCP    [::1]:5173             [::]:0                 LISTENING       4412
+  UDP    [::]:5353              *:*                                    800
+";
+        assert_eq!(netstat_listener(text, 5173), Some(4412));
+        assert_eq!(netstat_listener(text, 5353), None);
     }
 }
