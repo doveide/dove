@@ -76,10 +76,46 @@ pub fn push(root: &Path) -> Result<()> {
 }
 
 /// Whether a failed push was turned away because the remote has commits
-/// this branch does not (pull first, then push).
+/// this branch does not (pull first, then push): git's `[rejected]` with
+/// `(fetch first)` or `(non-fast-forward)`. A push the server refuses for
+/// its own reasons (`[remote rejected]`: a protected branch, a hook) is
+/// not, and its message is git's to show.
 pub fn push_was_rejected(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    ["rejected", "fetch first", "non-fast-forward", "tip of your current branch is behind"].iter().any(|needle| lower.contains(needle))
+    message.lines().any(|line| line.contains("[rejected]") && (line.contains("(fetch first)") || line.contains("(non-fast-forward)")))
+}
+
+/// Whether `commit` is on the checked-out branch's upstream (pushed).
+pub fn on_upstream(root: &Path, commit: &str) -> bool {
+    upstream(root).is_some() && cli::git(root, &["merge-base", "--is-ancestor", commit, "@{u}"]).is_ok()
+}
+
+/// After a push was turned away: the upstream's tip, when every commit it
+/// has that the branch lacks is one this branch had made here and replaced
+/// since (amended, or undone and made again), so pushing over them loses
+/// nothing of anyone else's. `None` otherwise.
+pub fn replaced_upstream(root: &Path) -> Option<String> {
+    let branch = cli::git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok()?;
+    let tip = cli::git(root, &["rev-parse", "--verify", "--quiet", "@{u}"]).ok()?;
+    let theirs = cli::git(root, &["rev-list", "HEAD..@{u}"]).ok()?;
+    if theirs.trim().is_empty() {
+        return None;
+    }
+    // The commits made on this branch here: "commit: …", "commit (amend): …".
+    let log = cli::git(root, &["log", "--walk-reflogs", "--format=%H%x00%gs", &format!("refs/heads/{}", branch.trim())]).ok()?;
+    let made: Vec<&str> = log.lines().filter_map(|line| line.split_once('\0')).filter(|(_, subject)| subject.starts_with("commit")).map(|(id, _)| id).collect();
+    theirs.lines().all(|id| made.contains(&id)).then(|| tip.trim().to_owned())
+}
+
+/// Push the checked-out branch over its upstream's commits, as long as the
+/// upstream is still at `expected` (what [`replaced_upstream`] found):
+/// `--force-with-lease`, so a commit someone else pushed since is never lost.
+pub fn push_replacing(root: &Path, expected: &str) -> Result<()> {
+    let branch = cli::git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).context("no branch is checked out")?;
+    let branch = branch.trim();
+    let remote = cli::git(root, &["config", "--get", &format!("branch.{branch}.remote")])?;
+    let merge = cli::git(root, &["config", "--get", &format!("branch.{branch}.merge")])?;
+    let merge = merge.trim();
+    cli::git(root, &["push", "--quiet", &format!("--force-with-lease={merge}:{expected}"), remote.trim(), &format!("HEAD:{merge}")]).map(drop)
 }
 
 /// How a pull ended.
@@ -1493,5 +1529,65 @@ mod tests {
         let left: Vec<_> = fs::read_dir(&root).unwrap().filter_map(|entry| entry.ok()?.file_name().into_string().ok()).filter(|name| name.ends_with(".tmp")).collect();
         assert!(left.is_empty(), "no temporary file is left: {left:?}");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_a_remote_ahead_means_pull_first() {
+        assert!(push_was_rejected("git push: To github.com:x/y.git\n ! [rejected]        main -> main (fetch first)\nerror: failed to push some refs"));
+        assert!(push_was_rejected(" ! [rejected]        main -> main (non-fast-forward)"));
+        let protected = "git push: remote: error: GH006: Protected branch update failed for refs/heads/main.\nTo github.com:x/y.git\n ! [remote rejected] main -> main (protected branch hook declined)\nerror: failed to push some refs";
+        assert!(!push_was_rejected(protected));
+        assert!(!push_was_rejected(" ! [rejected]        main -> main (stale info)"));
+    }
+
+    #[test]
+    fn a_push_turned_away_says_why_and_a_replaced_commit_can_be_pushed_over() {
+        let root = scratch("turned-away");
+        let remote = scratch("turned-away-remote");
+        cli::git(&remote, &["config", "receive.denyCurrentBranch", "ignore"]).unwrap();
+        cli::git(&root, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+        commit(&root, "a.txt", "1");
+        push(&root).unwrap();
+        let tip = |dir: &Path| cli::git(dir, &["rev-parse", "main"]).unwrap();
+
+        // Refused by the server's own hook: git's lines, not "pull first".
+        let hooks = remote.join("hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        // Here, whatever folder the user's own config names for hooks.
+        cli::git(&remote, &["config", "core.hooksPath", hooks.to_str().unwrap()]).unwrap();
+        let hook = hooks.join("pre-receive");
+        fs::write(&hook, "#!/bin/sh\necho 'main is protected' >&2\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        commit(&root, "a.txt", "2");
+        let error = format!("{:#}", push(&root).unwrap_err());
+        assert!(error.contains("[remote rejected]") && error.contains("main is protected"), "{error}");
+        assert!(!push_was_rejected(&error));
+        fs::remove_file(&hook).unwrap();
+        push(&root).unwrap();
+
+        // Amended once pushed: the remote has the commit it replaced, and
+        // a push over it is offered.
+        assert!(on_upstream(&root, "HEAD"));
+        fs::write(root.join("a.txt"), "2 amended").unwrap();
+        crate::stage(&root, &["a.txt".into()]).unwrap();
+        crate::commit(&root, "a.txt: 2 amended", true).unwrap();
+        assert!(!on_upstream(&root, "HEAD"));
+        let error = format!("{:#}", push(&root).unwrap_err());
+        assert!(push_was_rejected(&error), "{error}");
+        let expected = replaced_upstream(&root).unwrap();
+        assert_eq!(expected, tip(&remote).trim());
+        push_replacing(&root, &expected).unwrap();
+        assert_eq!(tip(&remote), tip(&root));
+
+        // Someone else's commit on the remote is never pushed over.
+        commit(&remote, "b.txt", "theirs");
+        commit(&root, "a.txt", "3");
+        assert!(push_was_rejected(&format!("{:#}", push(&root).unwrap_err())));
+        cli::git(&root, &["fetch", "-q"]).unwrap();
+        assert_eq!(replaced_upstream(&root), None);
+        assert!(push_replacing(&root, &expected).is_err(), "the remote moved since");
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&remote);
     }
 }
