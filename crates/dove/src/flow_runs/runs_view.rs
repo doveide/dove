@@ -1242,7 +1242,10 @@ fn run_again(run: &Arc<RunRecord>, node: &str, model: Option<Arc<str>>, save: bo
                     let store = crate::agents::AgentStore::global(cx);
                     let Some(info) = store.read(cx).startable().cloned() else { return };
                     crate::tasks::init(cx);
-                    let session = store.update(cx, |store, cx| store.start_with_flow(&info, tree, choice, cx));
+                    if let Some(left_out) = tree.left_out {
+                        crate::workspace::notify(window, cx, crate::project::NoticeLevel::Info, left_out.to_string());
+                    }
+                    let session = store.update(cx, |store, cx| store.start_with_flow(&info, tree.path, choice, cx));
                     session.update(cx, |session, cx| session.fire(trigger.as_str().into(), payload, cx));
                     super::open_task(session, window, cx);
                 },
