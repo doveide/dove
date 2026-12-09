@@ -37,7 +37,8 @@ Requests: {\"cmd\":\"key\",\"keys\":\"ctrl-p\"}, {\"cmd\":\"type\",\"text\":\"ma
   {\"cmd\":\"active\",\"active\":true}, {\"cmd\":\"wait\",\"ms\":500},
   {\"cmd\":\"record\",\"dir\":\"C:/tmp/frames\",\"fps\":30,\"seconds\":8}, {\"cmd\":\"record_stop\"}, {\"cmd\":\"quit\"}
 `record` works on Windows only (it reads GPUI's Windows frame tap); `screenshot` needs X11 on Linux.
-Add \"window\":\"dock\" to send a request to the desktop dock's window.
+Requests go to the project window in front; add \"window\":1 to send one to another project
+window by its number in state's \"windows\", or \"window\":\"dock\" to the desktop dock's window.
 Script lines that are blank or start with # are skipped.";
 
 fn main() -> ExitCode {
