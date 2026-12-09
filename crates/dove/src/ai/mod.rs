@@ -201,7 +201,8 @@ pub fn init(cx: &mut App) {
     }
     cx.set_global(Started);
     let Some(dir) = dove_agents::native::agent_dir() else { return };
-    let config = read_config(&dir);
+    let mut config = read_config(&dir);
+    carry_old_ask(&mut config);
     for synced in SYNCED {
         if store::own(synced.id, &Scope::User).is_some() {
             continue;
@@ -212,6 +213,17 @@ pub fn init(cx: &mut App) {
     }
     sync_agent_config(cx);
     refresh_spend(cx);
+}
+
+/// An older dove's "Ask" (`approvals.mode: "ask"`) asked before edits too.
+/// Tasks now run on the mode `write`, under which an edit asks only when
+/// `approvals.edit` says so: with no edit policy of its own, that "Ask"
+/// becomes Edit files: Ask (`init` then takes it over and writes it back).
+fn carry_old_ask(config: &mut Value) {
+    let Some(approvals) = config.get_mut("approvals").and_then(Value::as_object_mut) else { return };
+    if approvals.get("mode").and_then(Value::as_str) == Some("ask") && !approvals.contains_key("edit") {
+        approvals.insert("edit".to_owned(), json!("ask"));
+    }
 }
 
 /// Write the runtime's settings to its `config.json`, off the UI thread.
@@ -367,6 +379,27 @@ mod tests {
         }
         for remote in ["anthropic", "openrouter", "litellm", "ollama-cloud"] {
             assert!(!is_local_provider(remote), "{remote} is billed elsewhere");
+        }
+    }
+
+    #[test]
+    fn an_older_doves_ask_still_asks_before_edits() {
+        use dove_agent::{ApprovalMode, ApprovalPolicy, ToolTier, approval::Decision, permissions::Rules, Tier};
+        // What dove 0.1.2 saved for "Ask before edits and commands".
+        let mut config = json!({"approvals": {"mode": "ask"}, "thinking": "medium"});
+        carry_old_ask(&mut config);
+        assert_eq!(pointer(&config, &["approvals", "edit"]).and_then(policy_of), Some(json!("ask")));
+        // Tasks run on `write`: the edit still waits for the user.
+        let mut policy = ApprovalPolicy::new(ApprovalMode::AlwaysAsk);
+        policy.rules = Rules::from_json(config.get("approvals"));
+        policy.set_session_mode(Some(ApprovalMode::Write));
+        let edit = ToolTier { tier: Tier::Write, override_reason: None };
+        assert_eq!(policy.decide("edit", &edit), Decision::Prompt { reason: None });
+        // An edit policy of its own, or another mode, is left as it is.
+        for kept in [json!({"approvals": {"mode": "ask", "edit": "allow"}}), json!({"approvals": {"mode": "write"}}), json!({})] {
+            let mut config = kept.clone();
+            carry_old_ask(&mut config);
+            assert_eq!(config, kept);
         }
     }
 }

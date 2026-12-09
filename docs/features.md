@@ -28,7 +28,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   correction. Off: Settings › Agents › Guards › Learn from my corrections (`guards.learn: false`).
 - **Docking shell** — gpui-component `DockArea` drawn as rounded islands with a gap between
   them: centre tabs plus left/right/bottom docks, drag tabs to split or re-tab, resize,
-  maximize a pane (Shift+Esc), per-folder layout persistence. Pane headers show the pane's
+  maximize a pane (Shift+Esc), per-folder layout persistence (a layout an older dove saved is
+  kept beside the new one as `<name>.v1.json`, and the files it had open open again on the
+  default layout). Pane headers show the pane's
   details: cursor position, diff count, terminal size, branch and change count. **Every pane
   closes**, however alone (a dock's last pane, the centre's last): the tab's ✕, the header's
   ✕ and ⋯ Close, the bottom bar's block menu, Ctrl+W and the palette's Close file /
@@ -854,7 +856,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     month and a monthly budget that pauses paid tasks or just tells you).
   - **Agents:** what new tasks start in (Ask or Always allow), what agents may do without asking
     (edit files, run commands, delete files, use the internet: Allow, Ask or Never; deleting asks
-    to confirm; pushing or publishing always asks), allowed commands (`cargo test *`), the team's
+    to confirm; pushing or publishing always asks; dove 0.1.2's "Ask", which asked before edits
+    too, becomes Edit files: Ask), allowed commands (`cargo test *`), the team's
     model per role and roles of your own, context warning level, tasks at once (more wait for a
     free slot), telling you (a notice and/or a sound when a task needs you or is ready), resume
     interrupted tasks, Guards, Flock flows and the desktop dock.
