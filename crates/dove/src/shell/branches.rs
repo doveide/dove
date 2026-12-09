@@ -13,6 +13,7 @@ use std::{
 
 use anyhow::{Result, anyhow};
 
+use super::task_start;
 use crate::panes::flow::run::{git, git_checked};
 
 /// One local branch.
@@ -215,8 +216,11 @@ pub fn create(root: &Path, name: &str) -> Result<()> {
 /// Start `name` at HEAD in a worktree of its own under `trees`, for a task
 /// to work in: the checkout at `root` and its changes stay as they are,
 /// and the branch menu lists it among the agents' branches. No hooks run.
-/// The branch checked out at `root` is kept as the one it started from
-/// ([`task_branch`] reads it, Merge merges into it). Its folder.
+/// The task starts from the project's files as they are: what `root`
+/// holds uncommitted is copied in, and that starting state is kept
+/// ([`task_start`]). The branch checked out at `root` is kept as the one
+/// it started from ([`task_branch`] reads it, Merge merges into it). Its
+/// folder.
 pub fn create_worktree(root: &Path, name: &str, trees: &Path) -> Result<PathBuf> {
     let name = name.trim();
     if !crate::panes::flow::git::is_valid_branch_name(name) {
@@ -229,6 +233,11 @@ pub fn create_worktree(root: &Path, name: &str, trees: &Path) -> Result<PathBuf>
     if let Some(base) = base {
         // Not kept, [`task_branch`] takes the project checkout's branch.
         let _ = git_checked(root, &["config", &base_key(name), &base]);
+    }
+    if let Err(err) = task_start::copy_uncommitted(root, &tree).and_then(|()| task_start::record(&tree, name)) {
+        dove_git::worktree::remove(root, &tree);
+        let _ = git(root, &["branch", "-D", name]);
+        return Err(err.context("The project's uncommitted files couldn't be copied for the task"));
     }
     Ok(tree)
 }
@@ -301,17 +310,27 @@ fn task_comparison(tree: &Path) -> Result<Option<(String, String, dove_git::bran
     let counts = git(tree, &["rev-list", "--left-right", "--count", &format!("{base}...{branch}")])?;
     let mut counts = counts.split_whitespace().map(|count| count.parse::<usize>().unwrap_or(0));
     let (behind, ahead) = (counts.next().unwrap_or(0), counts.next().unwrap_or(0));
-    let start = git(tree, &["merge-base", &base, &branch])?.trim().to_owned();
     let top = top(tree)?;
-    // The worktree's tracked files, committed or not, against the start.
-    let mut files: Vec<FileDiff> = git(&top, &["diff", "--numstat", "--no-renames", &start])?
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.splitn(3, '\t');
-            let (added, removed, path) = (fields.next()?, fields.next()?, fields.next()?);
-            Some(FileDiff { path: path.to_owned(), added: added.parse().unwrap_or(0), removed: removed.parse().unwrap_or(0) })
-        })
-        .collect();
+    let numstat = |out: String| -> Vec<FileDiff> {
+        out.lines()
+            .filter_map(|line| {
+                let mut fields = line.splitn(3, '\t');
+                let (added, removed, path) = (fields.next()?, fields.next()?, fields.next()?);
+                Some(FileDiff { path: path.to_owned(), added: added.parse().unwrap_or(0), removed: removed.parse().unwrap_or(0) })
+            })
+            .collect()
+    };
+    // Its files as they are now against its starting state, the project's
+    // uncommitted files included: only what the task changed counts.
+    if let Some(start) = task_start::start_of(&top, &branch) {
+        let now = task_start::snapshot(&top)?;
+        let files = numstat(git(&top, &["diff", "--numstat", "--no-renames", &start, &now])?);
+        return Ok(Some((branch, base, Comparison { ahead, behind, files })));
+    }
+    // None kept (a task from before): the worktree's tracked files,
+    // committed or not, against where its branch started.
+    let start = git(tree, &["merge-base", &base, &branch])?.trim().to_owned();
+    let mut files = numstat(git(&top, &["diff", "--numstat", "--no-renames", &start])?);
     // Untracked files are all new lines (none for a binary one).
     for path in git(&top, &["ls-files", "--others", "--exclude-standard", "-z"])?.split('\0').filter(|path| !path.is_empty()) {
         let added = std::fs::read(top.join(path)).ok().filter(|bytes| !bytes.contains(&0)).map_or(0, |bytes| String::from_utf8_lossy(&bytes).lines().count());
@@ -325,12 +344,26 @@ fn worktrees(dir: &Path) -> Result<Vec<(PathBuf, Option<String>)>> {
     Ok(parse_worktrees(&git(dir, &["worktree", "list", "--porcelain"])?))
 }
 
+/// A task branch merged: into which branch, and the `.orig` copies kept of
+/// the project's own files it wrote over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Merged {
+    pub base: String,
+    pub kept: Vec<String>,
+}
+
 /// Merge the task worktree at `tree` into the branch it started from:
 /// what it left uncommitted is committed first (as `message`), the merge
 /// runs where that branch is checked out (else only a fast-forward is
-/// made), and then the worktree and its branch are removed. Nothing
-/// changes when the merge stops on a conflict. The branch merged into.
-pub fn merge_task_branch(tree: &Path, message: &str) -> Result<String> {
+/// made), and then the worktree and its branch are removed.
+///
+/// Files that checkout holds uncommitted and the merge would write over
+/// are set aside first when they are still as the task found them; when
+/// one changed since (or no starting state was kept), the merge stops
+/// before it begins ([`task_start::ChangedSince`]), unless `keep_mine`:
+/// then yours are kept as `<file>.orig`. Nothing changes when the merge
+/// stops on a conflict: what was set aside is put back.
+pub fn merge_task_branch(tree: &Path, message: &str, keep_mine: bool) -> Result<Merged> {
     let tree = &top(tree)?;
     let task = task_branch(tree)?.ok_or_else(|| anyhow!("The task isn't on a branch of its own"))?;
     if !git(tree, &["status", "--porcelain"])?.trim().is_empty() {
@@ -339,12 +372,28 @@ pub fn merge_task_branch(tree: &Path, message: &str) -> Result<String> {
     }
     let trees = worktrees(tree)?;
     let (branch, base) = (&task.branch, &task.base);
+    let mut kept = Vec::new();
     match trees.iter().find(|(_, checked_out)| checked_out.as_deref() == Some(base.as_str())) {
         Some((checkout, _)) => {
-            if let Err(err) = git_checked(checkout, &["merge", "--no-edit", branch]) {
-                let _ = git(checkout, &["merge", "--abort"]);
-                return Err(anyhow!("{branch} couldn't be merged into {base}, nothing changed: {err}"));
+            let start = task_start::start_of(tree, branch);
+            let (same, changed) = task_start::in_the_way(checkout, tree, base, branch, start.as_deref())?;
+            if !changed.is_empty() && !keep_mine {
+                return Err(task_start::ChangedSince { base: base.clone(), files: changed, recorded: start.is_some() }.into());
             }
+            let mut aside = task_start::Aside::new(checkout, task_start::backup_dir());
+            let set = same.iter().map(|path| (path, false)).chain(changed.iter().map(|path| (path, true))).try_for_each(|(path, keep)| aside.set_aside(path, keep));
+            let merged = set.and_then(|()| git_checked(checkout, &["merge", "--no-edit", branch]).map(drop));
+            if let Err(err) = merged {
+                let _ = git(checkout, &["merge", "--abort"]);
+                let restored = aside.restore();
+                let err = anyhow!("{branch} couldn't be merged into {base}, nothing changed: {err}");
+                return Err(match restored {
+                    Ok(()) => err,
+                    Err(restore) => err.context(restore.to_string()),
+                });
+            }
+            kept = aside.kept();
+            aside.finish();
         }
         None => {
             git_checked(tree, &["fetch", "-q", ".", &format!("{branch}:{base}")])
@@ -352,7 +401,7 @@ pub fn merge_task_branch(tree: &Path, message: &str) -> Result<String> {
         }
     }
     remove_task_tree(&trees, tree, branch)?;
-    Ok(task.base)
+    Ok(Merged { base: task.base, kept })
 }
 
 /// Throw the task worktree at `tree` away: its folder, and its branch with
@@ -373,6 +422,7 @@ fn top(dir: &Path) -> Result<PathBuf> {
 fn remove_task_tree(trees: &[(PathBuf, Option<String>)], tree: &Path, branch: &str) -> Result<()> {
     let main = trees.first().map(|(path, _)| path.clone()).ok_or_else(|| anyhow!("No checkout of the repository was found"))?;
     dove_git::worktree::remove(&main, tree);
+    task_start::forget(&main, branch);
     git_checked(&main, &["branch", "-D", branch]).map(drop)
 }
 
@@ -591,11 +641,13 @@ mod tests {
         std::fs::write(repo.join("a.txt"), "a\n").unwrap();
         run(&["add", "a.txt"]);
         run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "a"]);
-        // An uncommitted change stays in the checkout, not in the task's tree.
+        // An uncommitted change stays in the checkout, and the task starts
+        // from it too.
         std::fs::write(repo.join("a.txt"), "changed\n").unwrap();
         let tree = create_worktree(&repo, "task/tabs-scroll", &trees).unwrap();
         assert_eq!(tree, trees.join("task-tabs-scroll"));
-        assert_eq!(std::fs::read_to_string(tree.join("a.txt")).unwrap().trim(), "a");
+        assert_eq!(std::fs::read_to_string(tree.join("a.txt")).unwrap().trim(), "changed");
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap().trim(), "changed");
         assert_eq!(git(&repo, &["symbolic-ref", "--short", "HEAD"]).unwrap().trim(), "main");
         let branches = load(&repo).unwrap();
         let task = branches.others.iter().find(|branch| branch.name == "task/tabs-scroll").unwrap();
@@ -704,7 +756,7 @@ mod tests {
         assert!(!repo.join("lib.rs").exists(), "the project folder doesn't have it yet");
         std::fs::write(tree.join("notes.txt"), "left uncommitted\n").unwrap();
 
-        assert_eq!(merge_task_branch(&tree, "Implement tiny").unwrap(), "main");
+        assert_eq!(merge_task_branch(&tree, "Implement tiny", false).unwrap().base, "main");
         for file in ["lib.rs", "main.rs", "notes.txt"] {
             assert!(repo.join(file).exists(), "{file} reached main's checkout");
         }
@@ -734,7 +786,7 @@ mod tests {
         changed.sort();
         assert_eq!(changed, [("a.txt".to_owned(), 1), ("main.go".to_owned(), 3), ("testdata/hello.bf".to_owned(), 1)]);
 
-        assert_eq!(merge_task_branch(&tree, "Build bf").unwrap(), "main");
+        assert_eq!(merge_task_branch(&tree, "Build bf", false).unwrap().base, "main");
         assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "a\nmore\n");
         assert!(repo.join("main.go").exists() && repo.join("testdata/hello.bf").exists());
         assert!(git(&repo, &["status", "--porcelain"]).unwrap().trim().is_empty(), "committed on main");
@@ -749,7 +801,7 @@ mod tests {
         let tree = create_worktree(&repo, "task/away", &trees).unwrap();
         git_checked(&repo, &["switch", "-q", "-c", "other"]).unwrap();
         commit(&tree, "b.txt", "b\n");
-        assert_eq!(merge_task_branch(&tree, "b").unwrap(), "main");
+        assert_eq!(merge_task_branch(&tree, "b", false).unwrap().base, "main");
         assert_eq!(git(&repo, &["show", "main:b.txt"]).unwrap().trim(), "b");
         assert!(!tree.exists() && !branch_exists(&repo, "task/away"));
         let _ = std::fs::remove_dir_all(&base);
@@ -764,7 +816,7 @@ mod tests {
         commit(&tree, "a.txt", "task\n");
         commit(&repo, "a.txt", "main\n");
         let head = git(&repo, &["rev-parse", "HEAD"]).unwrap();
-        let err = merge_task_branch(&tree, "clash").unwrap_err().to_string();
+        let err = merge_task_branch(&tree, "clash", false).unwrap_err().to_string();
         assert!(err.contains("couldn't be merged into main"), "{err}");
         assert_eq!(git(&repo, &["rev-parse", "HEAD"]).unwrap(), head);
         assert!(git(&repo, &["status", "--porcelain"]).unwrap().trim().is_empty(), "the merge was aborted");
@@ -781,5 +833,101 @@ mod tests {
     fn task_worktrees_are_told_from_other_folders() {
         assert!(is_task_tree(&task_trees(Path::new("/work/tiny-git")).join("task-implement-tiny")));
         assert!(!is_task_tree(Path::new("/work/tiny-git")));
+    }
+
+    /// A project whose `word_freq.py` was never committed and whose README
+    /// has an uncommitted change; a task started from it on a new branch
+    /// that rewrites `word_freq.py` and adds a test.
+    fn dirty_project_task(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let (base, repo, trees) = task_repo(name);
+        commit(&repo, "README.md", "readme\n");
+        std::fs::write(repo.join("README.md"), "readme\nmore\n").unwrap();
+        std::fs::write(repo.join("word_freq.py"), "one\ntwo\n").unwrap();
+        let tree = create_worktree(&repo, "task/min-length", &trees).unwrap();
+        assert_eq!(std::fs::read_to_string(tree.join("word_freq.py")).unwrap(), "one\ntwo\n", "the task starts from the project's files");
+        assert_eq!(std::fs::read_to_string(tree.join("README.md")).unwrap(), "readme\nmore\n");
+        assert!(!task_branch(&tree).unwrap().unwrap().unmerged(), "nothing of its own yet");
+        std::fs::write(tree.join("word_freq.py"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(tree.join("test_word_freq.py"), "def test(): pass\n").unwrap();
+        (base, repo, tree)
+    }
+
+    /// Only what the task changed counts, measured from where it started;
+    /// the project's own copies, as the task found them, are set aside so
+    /// the merge goes through, and end up merged.
+    #[test]
+    fn a_task_started_from_uncommitted_files_counts_its_own_change_and_merges() {
+        let (base, repo, tree) = dirty_project_task("task-start-same");
+        let read = task_branch(&tree).unwrap().unwrap();
+        assert_eq!((read.files, read.added, read.removed), (2, 2, 0), "word_freq.py +1, the test +1; not the README nor the whole file");
+        let mut changed: Vec<String> = task_changes(&tree).unwrap().files.into_iter().map(|file| file.path).collect();
+        changed.sort();
+        assert_eq!(changed, ["test_word_freq.py", "word_freq.py"]);
+
+        let merged = merge_task_branch(&tree, "Min length 2", false).unwrap();
+        assert_eq!(merged, Merged { base: "main".into(), kept: Vec::new() });
+        assert_eq!(std::fs::read_to_string(repo.join("word_freq.py")).unwrap(), "one\ntwo\nthree\n");
+        assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "readme\nmore\n", "your change is in the merge");
+        assert!(repo.join("test_word_freq.py").exists());
+        assert!(git(&repo, &["status", "--porcelain"]).unwrap().trim().is_empty());
+        assert!(!tree.exists() && !branch_exists(&repo, "task/min-length"));
+        assert!(task_start::start_of(&repo, "task/min-length").is_none(), "its starting state went with it");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A file of yours changed since the task started stops the merge,
+    /// naming it; kept as `.orig`, the merge goes through.
+    #[test]
+    fn a_file_you_changed_since_the_task_started_stops_the_merge_until_kept_as_orig() {
+        let (base, repo, tree) = dirty_project_task("task-start-changed");
+        std::fs::write(repo.join("word_freq.py"), "mine\n").unwrap();
+        let err = merge_task_branch(&tree, "Min length 2", false).unwrap_err();
+        let changed = err.downcast_ref::<task_start::ChangedSince>().expect("a ChangedSince");
+        assert_eq!(changed, &task_start::ChangedSince { base: "main".into(), files: vec!["word_freq.py".into()], recorded: true });
+        assert_eq!(std::fs::read_to_string(repo.join("word_freq.py")).unwrap(), "mine\n", "nothing of yours changed");
+        assert!(tree.exists());
+
+        let merged = merge_task_branch(&tree, "Min length 2", true).unwrap();
+        assert_eq!(merged.kept, ["word_freq.py.orig"]);
+        assert_eq!(std::fs::read_to_string(repo.join("word_freq.py.orig")).unwrap(), "mine\n");
+        assert_eq!(std::fs::read_to_string(repo.join("word_freq.py")).unwrap(), "one\ntwo\nthree\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// With no starting state kept (a task from before), any uncommitted
+    /// copy the merge would write over stops it, honestly, and `.orig`
+    /// still gets through.
+    #[test]
+    fn with_no_starting_state_kept_the_merge_stops_on_your_uncommitted_files() {
+        let (base, repo, tree) = dirty_project_task("task-start-none");
+        task_start::forget(&repo, "task/min-length");
+        let err = merge_task_branch(&tree, "Min length 2", false).unwrap_err();
+        let changed = err.downcast_ref::<task_start::ChangedSince>().expect("a ChangedSince");
+        assert!(!changed.recorded);
+        assert_eq!(changed.files, ["README.md", "word_freq.py"]);
+        assert!(changed.to_string().starts_with("2 files uncommitted in main would be written over by the merge"), "{changed}");
+        assert_eq!(std::fs::read_to_string(repo.join("word_freq.py")).unwrap(), "one\ntwo\n");
+        let merged = merge_task_branch(&tree, "Min length 2", true).unwrap();
+        assert_eq!(merged.kept, ["README.md.orig", "word_freq.py.orig"]);
+        assert_eq!(std::fs::read_to_string(repo.join("word_freq.py.orig")).unwrap(), "one\ntwo\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A merge that stops on a conflict after files were set aside puts
+    /// them back as they were.
+    #[test]
+    fn a_merge_that_fails_after_setting_files_aside_puts_them_back() {
+        let (base, repo, tree) = dirty_project_task("task-start-restore");
+        commit(&tree, "a.txt", "task\n");
+        // `main` moves on in a way the task's commit conflicts with.
+        std::fs::write(repo.join("a.txt"), "main\n").unwrap();
+        git_checked(&repo, &["commit", "-q", "-m", "main", "a.txt"]).unwrap();
+        let err = merge_task_branch(&tree, "Min length 2", false).unwrap_err().to_string();
+        assert!(err.contains("couldn't be merged into main"), "{err}");
+        assert_eq!(std::fs::read_to_string(repo.join("word_freq.py")).unwrap(), "one\ntwo\n");
+        assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "readme\nmore\n");
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "main\n");
+        assert!(git(&repo, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).is_err(), "no merge left half done");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
