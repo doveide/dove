@@ -32,10 +32,12 @@ use crate::{
     projects::instance::{Args, relaunch_args},
 };
 
-/// Relaunch as administrator, when asked to: the setting is on, and this
-/// launch is neither elevated already nor under automation.
+/// Relaunch as administrator, when asked to: the setting is on, this
+/// launch is neither elevated already nor under automation, and the account
+/// is an administrator's (a standard account would run as someone else).
 pub fn ensure(args: &Args, cwd: &Path, automation: bool) {
-    if !relaunches(automation, || crate::settings::store::get::<bool>(RUN_AS_ADMIN, None), dove_os::process::is_elevated) {
+    let wanted = || crate::settings::store::get::<bool>(RUN_AS_ADMIN, None);
+    if !relaunches(automation, wanted, dove_os::process::is_elevated, dove_os::process::can_elevate) {
         return;
     }
     let refused = "Dove is set to run as administrator, so the profiler can record without asking each time. \
@@ -49,10 +51,16 @@ pub fn ensure(args: &Args, cwd: &Path, automation: bool) {
 }
 
 /// Whether a launch relaunches as administrator: only with the setting on
-/// (`wanted`), outside automation, and when not elevated already. The
-/// setting and the rights are only looked up when they decide.
-fn relaunches(automation: bool, wanted: impl FnOnce() -> bool, elevated: impl FnOnce() -> bool) -> bool {
-    !automation && wanted() && !elevated()
+/// (`wanted`), outside automation, when not elevated already, and when the
+/// account `can_elevate` itself. The setting and the rights are only looked
+/// up when they decide.
+fn relaunches(
+    automation: bool,
+    wanted: impl FnOnce() -> bool,
+    elevated: impl FnOnce() -> bool,
+    can_elevate: impl FnOnce() -> bool,
+) -> bool {
+    !automation && wanted() && !elevated() && can_elevate()
 }
 
 #[cfg(test)]
@@ -64,13 +72,15 @@ mod tests {
     #[test]
     fn relaunches_only_when_the_setting_asks() {
         // Off (the default): never, elevated or not.
-        assert!(!relaunches(false, || false, || false));
-        assert!(!relaunches(false, || false, || true));
+        assert!(!relaunches(false, || false, || false, || true));
+        assert!(!relaunches(false, || false, || true, || true));
         // On: only a launch that isn't elevated yet.
-        assert!(relaunches(false, || true, || false));
-        assert!(!relaunches(false, || true, || true));
+        assert!(relaunches(false, || true, || false, || true));
+        assert!(!relaunches(false, || true, || true, || true));
         // Automation never does, whatever the setting says.
-        assert!(!relaunches(true, || true, || false));
+        assert!(!relaunches(true, || true, || false, || true));
+        // A standard account doesn't: it would run as another account.
+        assert!(!relaunches(false, || true, || false, || false));
         // The default is off.
         let setting = crate::settings::registry::find(RUN_AS_ADMIN).expect("the setting is registered");
         assert_eq!(setting.default.value(), serde_json::Value::Bool(false));

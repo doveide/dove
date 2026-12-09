@@ -13,7 +13,10 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE},
     Globalization::{GetACP, GetOEMCP, MB_ERR_INVALID_CHARS, MultiByteToWideChar},
-    Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
+    Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_QUERY, TokenElevation, TokenElevationType,
+        TokenElevationTypeLimited,
+    },
     System::{
         Console::{
             ATTACH_PARENT_PROCESS, AttachConsole, CTRL_C_EVENT, FreeConsole, GenerateConsoleCtrlEvent, GetConsoleOutputCP,
@@ -360,6 +363,27 @@ pub(super) fn is_elevated() -> bool {
         );
         CloseHandle(token);
         ok != 0 && elevation.TokenIsElevated != 0
+    }
+}
+
+pub(super) fn can_elevate() -> bool {
+    // SAFETY: plain Win32 calls on a token this function opens and closes.
+    unsafe {
+        let mut token: HANDLE = ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut kind: TOKEN_ELEVATION_TYPE = 0;
+        let mut size = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevationType,
+            (&raw mut kind).cast(),
+            mem::size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+            &mut size,
+        );
+        CloseHandle(token);
+        ok != 0 && kind == TokenElevationTypeLimited
     }
 }
 
