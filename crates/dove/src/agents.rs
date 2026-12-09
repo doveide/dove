@@ -629,6 +629,15 @@ pub struct FlockMessage {
     pub reply_to: Option<Arc<str>>,
 }
 
+/// A worker's saved transcript, read back for a reopened chat's changes.
+struct SavedWorkerEdits {
+    agent: Arc<str>,
+    /// Its items, each with when it was saved (ms since the epoch).
+    items: Vec<(Item, i64)>,
+    /// Its change waits for your review, or didn't merge.
+    held: bool,
+}
+
 /// A worker's edit, delete or move, as the backend forwards it.
 #[derive(Clone, Debug)]
 pub struct WorkerEdit {
@@ -786,6 +795,10 @@ pub struct AgentSession {
     /// task on the board): once it reports [`Status::Interrupted`], it goes
     /// on ([`Self::resume_once_reopened`]).
     resume_asked: bool,
+    /// A reopened chat's workers' edits from before dove closed are read
+    /// back from their saved transcripts ([`Self::read_saved_worker_edits`]):
+    /// the backend doesn't send them again.
+    worker_edits_wanted: bool,
     /// Where sessions dove resumed by itself are marked; `None` without an
     /// agent directory.
     auto_resume: Option<AutoResumed>,
@@ -934,6 +947,7 @@ impl AgentSession {
             guards: Vec::new(),
             resumes_itself: false,
             resume_asked: false,
+            worker_edits_wanted: false,
             auto_resume: None,
             auto_resumed: false,
             events_task: None,
@@ -1582,6 +1596,8 @@ impl AgentSession {
     /// what it ran may be why: it waits for the user and says so, so a
     /// crash doesn't repeat on every start.
     fn reopened(&mut self) {
+        // A reopened chat whose run had agents: their edits come back too.
+        self.worker_edits_wanted = self.lead.is_none() && self.session_id.is_some() && !self.subagents.is_empty();
         let resumes_itself = std::mem::take(&mut self.resumes_itself);
         let resume_asked = std::mem::take(&mut self.resume_asked);
         if self.status != Status::Interrupted {
@@ -1843,7 +1859,76 @@ impl AgentSession {
         self.apply_events(batch);
         self.pump_queue();
         self.deliver_to_workers(cx);
+        if std::mem::take(&mut self.worker_edits_wanted) {
+            self.read_saved_worker_edits(cx);
+        }
         self.flush(cx);
+    }
+
+    /// Read back, off the UI thread, the file changes the workers of this
+    /// reopened chat made before dove closed, from their saved transcripts,
+    /// so the task's changes ("From agents", Review, Undo) have them as
+    /// they had while it ran: the backend's replay holds only the lead's
+    /// own. One whose change waits for your review (or didn't merge) is
+    /// held, as it was.
+    fn read_saved_worker_edits(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.session_id.clone() else { return };
+        let agents: Vec<Arc<str>> = self.subagents.iter().map(|agent| agent.id.clone()).collect();
+        // What a worker brought back to work saves from now on arrives live.
+        let before = SystemTime::now();
+        let read = cx.background_spawn(async move {
+            let held: Vec<String> = dove_agents::native::agent_dir()
+                .map(|dir| dove_agent::isolation::held_merges(&dir, &session_id).into_iter().map(|merge| merge.worker).collect())
+                .unwrap_or_default();
+            agents
+                .into_iter()
+                .filter_map(|agent| {
+                    let items = dove_agents::native::worker_transcript(&session_id, &agent).ok()?;
+                    let held = held.iter().any(|worker| **worker == *agent);
+                    Some(SavedWorkerEdits { agent, items, held })
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let saved = read.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.restore_worker_edits(saved, before) {
+                    this.outbox.push(AgentSessionEvent::FlockChanged);
+                    this.flush(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Put `saved`'s finished edits from before `before` among the workers'
+    /// edits, each in the turn that ran when it was made, ahead of those
+    /// that arrived live; one already there is left alone. Whether any came
+    /// back.
+    fn restore_worker_edits(&mut self, saved: Vec<SavedWorkerEdits>, before: SystemTime) -> bool {
+        let mut restored: Vec<(SystemTime, WorkerEdit)> = Vec::new();
+        for SavedWorkerEdits { agent, items, held } in saved {
+            for (item, at_ms) in items {
+                let Item::Tool(call) = item else { continue };
+                let at = std::time::UNIX_EPOCH + Duration::from_millis(u64::try_from(at_ms).unwrap_or_default());
+                let edit = matches!(call.kind, ToolKind::Edit | ToolKind::Delete | ToolKind::Move);
+                if !edit || call.status != ToolStatus::Done || at > before {
+                    continue;
+                }
+                if self.worker_edits.iter().any(|known| known.agent == agent && known.call.id == call.id) {
+                    continue;
+                }
+                let after_item = self.times.iter().filter(|time| **time <= at).count();
+                restored.push((at, WorkerEdit { agent: agent.clone(), call, after_item, held }));
+            }
+        }
+        if restored.is_empty() {
+            return false;
+        }
+        restored.sort_by_key(|(at, edit)| (edit.after_item, *at));
+        let live = std::mem::take(&mut self.worker_edits);
+        self.worker_edits = restored.into_iter().map(|(_, edit)| edit).chain(live).collect();
+        true
     }
 
     /// Apply `batch` (draining it) and queue what it amounts to in
@@ -3766,6 +3851,61 @@ pub(crate) mod tests {
         // A rewind into the summarized turns drops the compaction.
         deliver(&mut session, vec![Event::Rewound { user_index: 1, text: "two".into() }]);
         assert!(session.compactions().is_empty());
+    }
+
+    /// Reopened after a relaunch, a task's workers' edits come back from
+    /// their saved transcripts, each in the turn it was made in and held
+    /// as it was, ahead of the edits that arrived live since.
+    #[test]
+    fn a_reopened_chats_worker_edits_come_back_from_their_saved_transcripts() {
+        let ms = |ms: u64| std::time::UNIX_EPOCH + Duration::from_millis(ms);
+        let call = |item: Item| match item {
+            Item::Tool(call) => call,
+            _ => unreachable!(),
+        };
+        let mut session = session();
+        apply(
+            &mut session,
+            vec![
+                Event::ItemAdded(edit("l1", ToolStatus::Done, Some("a\n"), "b\n")),
+                Event::ItemAdded(edit("l2", ToolStatus::Done, Some("b\n"), "c\n")),
+                Event::ItemTimes(vec![("l1".into(), 1_000), ("l2".into(), 3_000)]),
+                Event::WorkerTool { agent: "Worker1".into(), call: call(edit("w9", ToolStatus::Done, None, "new\n")), held: false },
+            ],
+        );
+        let saved = vec![
+            SavedWorkerEdits {
+                agent: "Worker1".into(),
+                items: vec![
+                    (edit("w1", ToolStatus::Done, None, "x\n"), 2_000),
+                    (edit("w2", ToolStatus::Running, None, "y\n"), 2_500),
+                    (edit("w9", ToolStatus::Done, None, "new\n"), 2_600),
+                    (edit("w3", ToolStatus::Done, None, "z\n"), 20_000),
+                ],
+                held: false,
+            },
+            SavedWorkerEdits { agent: "Reviewer".into(), items: vec![(edit("r1", ToolStatus::Done, None, "r\n"), 4_000)], held: true },
+        ];
+        assert!(session.restore_worker_edits(saved, ms(10_000)));
+        let back: Vec<(&str, &str, usize, bool)> =
+            session.worker_edits().iter().map(|edit| (&*edit.agent, &*edit.call.id, edit.after_item, edit.held)).collect();
+        assert_eq!(
+            back,
+            [("Worker1", "w1", 1, false), ("Reviewer", "r1", 2, true), ("Worker1", "w9", 2, false)],
+            "finished edits from before it reopened, in their turns, ahead of the live one (not twice)"
+        );
+        assert!(!session.restore_worker_edits(Vec::new(), ms(10_000)), "nothing new");
+    }
+
+    #[test]
+    fn only_a_reopened_chat_with_agents_reads_their_edits_back() {
+        let (mut reopened, _sent) = live_session();
+        reopened.session_id = Some("s-1".into());
+        deliver(&mut reopened, vec![Event::Subagents(vec![worker("Worker1", Status::Interrupted)]), Event::Status(Status::Interrupted)]);
+        assert!(reopened.worker_edits_wanted);
+        let (mut fresh, _sent) = live_session();
+        deliver(&mut fresh, vec![Event::Subagents(vec![worker("Worker1", Status::Working)]), Event::Status(Status::Idle)]);
+        assert!(!fresh.worker_edits_wanted, "a new chat's edits arrive live");
     }
 
     #[test]
