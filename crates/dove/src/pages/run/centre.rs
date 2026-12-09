@@ -69,7 +69,7 @@ impl RunPage {
             let name: SharedString = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default().into();
             let close_label = format!("Close {name}");
             // A library's file (a frame outside the project): "gpui · read only".
-            let library = (!debugger::model::path_key(&path).starts_with(&debugger::model::path_key(&root)))
+            let library = (!debugger::model::in_project(&root, &path))
                 .then(|| library_name(&path))
                 .map(|name| SharedString::from(format!("{} · read only", name.unwrap_or_else(|| "library".to_owned()))));
             let group = SharedString::from(format!("run-file-tab-{ix}"));
@@ -192,8 +192,8 @@ impl RunPage {
     fn render_frame_banner(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
         let store = self.debug.read(cx);
         let live = store.live().filter(|live| live.is_paused() && live.frame != live.stop_frame)?;
-        let root = debugger::model::path_key(&self.root(cx));
-        let yours = live.code.get(live.frame).and_then(|code| code.path()).is_some_and(|path| debugger::model::path_key(path).starts_with(&root));
+        let root = self.root(cx);
+        let yours = live.code.get(live.frame).and_then(|code| code.path()).is_some_and(|path| debugger::model::in_project(&root, path));
         // The call stack lists the frames down to the program's `main` and
         // folds the runtime's under it, so count those the user sees.
         let to_main = live.frames.iter().position(|frame| frame.name == "main" || frame.name.ends_with("::main")).map(|ix| ix + 1);

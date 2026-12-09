@@ -97,7 +97,8 @@ impl RunPage {
         let (tasks, tests) = if nothing.is_some() {
             (None, None)
         } else {
-            (self.render_tasks(&t, cx), Some(self.render_tests(&t, window, cx)))
+            // The app's test list may be another project's until its run ends.
+            (self.render_tasks(&t, cx), self.tests_are_ours(cx).then(|| self.render_tests(&t, window, cx)))
         };
         let background = self.render_background(&t, cx);
         let origin = self.sidebar_origin.clone();
@@ -1111,8 +1112,9 @@ impl RunPage {
 
     /// RUNNING IN THE BACKGROUND, when anything does.
     fn render_background(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let root = self.root(cx);
         let background = self.background.read(cx);
-        let rows: Vec<AnyElement> = background.listed().map(|process| self.process_row(process, t, cx)).collect();
+        let rows: Vec<AnyElement> = background.listed(&root).map(|process| self.process_row(process, t, cx)).collect();
         if rows.is_empty() {
             return None;
         }
@@ -1310,7 +1312,8 @@ impl RunPage {
                 }));
             }
         }
-        for entry in &self.tests.read(cx).projects {
+        let tests = if self.tests_are_ours(cx) { self.tests.read(cx).projects.as_slice() } else { &[] };
+        for entry in tests {
             for package in &entry.packages {
                 let (project, package_name) = (entry.key.clone(), package.name.clone());
                 let ids: Vec<String> = package.cases().map(|case| entry.cases[case].id.clone()).collect();

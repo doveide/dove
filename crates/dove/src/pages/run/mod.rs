@@ -294,21 +294,22 @@ pub(crate) fn listen<E: ?Sized>(
     }
 }
 
-struct PageGlobal(WeakEntity<RunPage>);
-
-impl Global for PageGlobal {}
-
 impl RunPage {
     pub fn new(deps: PaneDeps, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let debug = debugger::store(cx);
         let tests = test_store::store(cx);
-        let program = program::program(cx);
+        let root = deps.project.read(cx).root().to_path_buf();
+        let program = program::program(&root, cx);
         let builds = build::builds(cx);
         let background = background::background(cx);
-        let root = deps.project.read(cx).root().to_path_buf();
-        debug.update(cx, |store, cx| store.ensure_root(&root, cx));
-        tests.update(cx, |store, cx| store.ensure_root(&root, cx));
-        background.update(cx, |background, _| background.set_root(&root));
+        // A debug session or test run of another project goes on: the
+        // stores follow this project once it ends (`follow_tests`).
+        if !debug.read(cx).is_active() {
+            debug.update(cx, |store, cx| store.ensure_root(&root, cx));
+        }
+        if !tests.read(cx).is_running() {
+            tests.update(cx, |store, cx| store.ensure_root(&root, cx));
+        }
         build::load_targets(root.clone(), cx);
         let build_log = cx.new(|cx| BuildPanel::new(deps.clone(), window, cx));
         let console_input = cx.new(|cx| InputState::new(window, cx).placeholder(""));
@@ -317,7 +318,10 @@ impl RunPage {
         let watch_input = cx.new(|cx| InputState::new(window, cx).placeholder("Expression to watch"));
         let subscriptions = vec![
             cx.observe(&debug, |this, _, cx| this.debug_changed(cx)),
-            cx.observe(&tests, |_, _, cx| cx.notify()),
+            cx.observe(&tests, |this, _, cx| {
+                this.follow_tests(cx);
+                cx.notify();
+            }),
             cx.observe(&program, |this, _, cx| this.program_changed(cx)),
             cx.observe(&builds, |_, _, cx| cx.notify()),
             cx.observe(&background, |_, _, cx| cx.notify()),
@@ -370,7 +374,6 @@ impl RunPage {
             }),
         ];
         let load = Self::load_task_commands(root, cx);
-        cx.set_global(PageGlobal(cx.weak_entity()));
         let output = if program.read(cx).is_active() { OutputSource::Program } else { OutputSource::Task };
         let mut this = Self {
             deps,
@@ -435,6 +438,33 @@ impl RunPage {
 
     pub(crate) fn root(&self, cx: &App) -> PathBuf {
         self.deps.project.read(cx).root().to_path_buf()
+    }
+
+    /// This page's project became the one shown: the app's debugger and
+    /// test list, which serve one project at a time, follow it (a debug
+    /// session or test run of another project is left to end first).
+    pub(crate) fn project_shown(&mut self, cx: &mut Context<Self>) {
+        let root = self.root(cx);
+        if !self.debugging(cx) {
+            self.debug.update(cx, |store, cx| store.ensure_root(&root, cx));
+        }
+        self.follow_tests(cx);
+    }
+
+    /// The test list is another project's and runs nothing now, while this
+    /// page's project is the one shown: list this project's tests.
+    fn follow_tests(&mut self, cx: &mut Context<Self>) {
+        let root = self.root(cx);
+        let shown = cx.try_global::<PaneDeps>().is_some_and(|deps| deps.project == self.deps.project);
+        let store = self.tests.read(cx);
+        if shown && !store.is_running() && store.root() != Some(root.as_path()) {
+            self.tests.update(cx, |store, cx| store.ensure_root(&root, cx));
+        }
+    }
+
+    /// Whether the test list is this page's project's.
+    pub(crate) fn tests_are_ours(&self, cx: &App) -> bool {
+        self.tests.read(cx).root() == Some(self.root(cx).as_path())
     }
 
     pub(crate) fn workspace(&self) -> WeakEntity<Workspace> {
@@ -524,11 +554,8 @@ impl RunPage {
     }
 
     fn program_changed(&mut self, cx: &mut Context<Self>) {
-        if self.follow
-            && self.output == OutputSource::Program
-            && let Some(program) = program::read(cx)
-        {
-            let count = self.visible_line_count(program.lines(), cx);
+        if self.follow && self.output == OutputSource::Program {
+            let count = self.visible_line_count(self.program.read(cx).lines(), cx);
             if count > 0 {
                 self.output_scroll.scroll_to_item(count - 1, ScrollStrategy::Bottom);
             }
@@ -609,8 +636,12 @@ impl RunPage {
     pub(crate) fn run_task(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
         let root = self.root(cx);
         if job == Job::Test {
-            // Tests run through the test store, so the list fills in.
-            self.tests.update(cx, |store, cx| store.run(test_store::Request::All, cx));
+            // Tests run through the test store, so the list fills in; asked
+            // here, they are this project's.
+            self.tests.update(cx, |store, cx| {
+                store.ensure_root(&root, cx);
+                store.run(test_store::Request::All, cx)
+            });
             self.show_tab(BottomTab::Tests, window, cx);
             return;
         }
@@ -634,7 +665,7 @@ impl RunPage {
                 let deps = self.deps.clone();
                 // A frame's file outside the project (a library's) is read,
                 // not edited.
-                let outside = !key.starts_with(&debugger::model::path_key(&self.root(cx)));
+                let outside = !debugger::model::in_project(&self.root(cx), &path);
                 let file = cx.new(|cx| FilePanel::new(deps, path, false, window, cx));
                 if outside {
                     let editor = file.read(cx).editor().clone();
@@ -937,7 +968,7 @@ pub fn reveal(workspace: &Workspace, path: &Path, line: u32, col: u32, reload: b
     if workspace.shown_view() != ViewKind::Run {
         return false;
     }
-    let Some(page) = cx.try_global::<PageGlobal>().and_then(|global| global.0.upgrade()) else {
+    let Some(page) = workspace.run_page(cx) else {
         return false;
     };
     let path = path.to_path_buf();
@@ -977,7 +1008,7 @@ fn debug_words(agent: Option<&str>, program: &str, paused: bool) -> String {
 /// Run (Ctrl+F5) from anywhere: the Run view shows the program.
 pub fn run_from_anywhere(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
     workspace.show_run_view(window, cx);
-    if let Some(page) = cx.try_global::<PageGlobal>().and_then(|global| global.0.upgrade()) {
+    if let Some(page) = workspace.run_page(cx) {
         page.update(cx, |page, cx| page.run_program(window, cx));
     }
 }
@@ -988,7 +1019,9 @@ pub fn run_from_anywhere(workspace: &mut Workspace, window: &mut Window, cx: &mu
 pub fn panic_action(fix: bool, window: &mut Window, cx: &mut App) {
     window.dispatch_action(Box::new(crate::actions::ShowRunView), cx);
     window.defer(cx, move |window, cx| {
-        let Some(page) = cx.try_global::<PageGlobal>().and_then(|global| global.0.upgrade()) else { return };
+        // The project shown: the one whose Run view just came to the front.
+        let Some(workspace) = cx.try_global::<PaneDeps>().and_then(|deps| deps.workspace.upgrade()) else { return };
+        let Some(page) = workspace.read(cx).run_page(cx) else { return };
         page.update(cx, |page, cx| {
             if fix {
                 page.fix_panic(window, cx);

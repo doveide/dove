@@ -617,6 +617,22 @@ pub fn running_id(cx: &App) -> Option<u64> {
     read_builds(cx).and_then(|builds| builds.run().filter(|run| run.finished.is_none()).map(|run| run.id))
 }
 
+/// Why run `run` will never send [`BuildsEvent::Finished`]: another run
+/// took its place, or it was stopped; `None` while it may still finish.
+pub fn replaced(run: u64, cx: &App) -> Option<&'static str> {
+    replaced_by(read_builds(cx).and_then(Builds::run).map(|current| (current.id, current.stopped)), run)
+}
+
+/// [`replaced`] with the current run's id and whether it was stopped.
+fn replaced_by(current: Option<(u64, bool)>, run: u64) -> Option<&'static str> {
+    match current {
+        Some((id, _)) if id != run => Some("Another build took the place of its build: run it again"),
+        Some((_, true)) => Some("Its build was stopped"),
+        Some(_) => None,
+        None => Some("Its build was stopped"),
+    }
+}
+
 /// The current (or last) run as the Projects views show it: which folder it
 /// builds, its job, its progress while it runs, and how it ended.
 #[derive(Clone, PartialEq)]
@@ -1600,5 +1616,13 @@ mod tests {
         run.toggle_command(1, 40);
         assert_eq!(run.lines.len(), 3);
         assert!(run.lines[2].failure);
+    }
+
+    #[test]
+    fn a_run_another_replaced_or_someone_stopped_never_finishes() {
+        assert_eq!(replaced_by(Some((4, false)), 4), None, "still its own");
+        assert!(replaced_by(Some((5, false)), 4).is_some(), "a task, Build on save or an agent's build took over");
+        assert!(replaced_by(Some((4, true)), 4).is_some(), "stopped from elsewhere");
+        assert!(replaced_by(None, 4).is_some());
     }
 }

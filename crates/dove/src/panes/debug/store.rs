@@ -1597,7 +1597,7 @@ impl DebugStore {
                         // deep the panic machinery above it is.
                         let stepped = matches!(&live.status, Status::Paused { reason, .. } if reason.as_ref() == "step");
                         let own = |code: &FrameCode| match (code, root.as_deref()) {
-                            (FrameCode::File(path), Some(root)) => path_key(path).starts_with(root),
+                            (FrameCode::File(path), Some(root)) => super::model::in_project(Path::new(root), path),
                             _ => false,
                         };
                         live.frame = if panicked {
