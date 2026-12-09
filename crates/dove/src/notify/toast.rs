@@ -170,9 +170,16 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
-/// Whether the OS shows Dove's notifications here.
+/// Whether the OS shows Dove's notifications here: there is a centre, and
+/// the OS hasn't turned them off for Dove ([`turned_off`]).
 pub fn available() -> bool {
-    CENTRE.with(|cell| cell.borrow().is_some())
+    CENTRE.with(|cell| cell.borrow().as_ref().is_some_and(Centre::allowed))
+}
+
+/// Whether the OS could show Dove's notifications but has them turned off
+/// for it (macOS: refused at the first prompt, or in System Settings).
+pub fn turned_off() -> bool {
+    CENTRE.with(|cell| cell.borrow().as_ref().is_some_and(|centre| !centre.allowed()))
 }
 
 /// A click on a notification or one of its buttons.
