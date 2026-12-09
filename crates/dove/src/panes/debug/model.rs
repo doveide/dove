@@ -209,6 +209,12 @@ pub fn path_key(path: &Path) -> String {
     dove_os::paths::path_key(Path::new(text)).to_string_lossy().into_owned()
 }
 
+/// Whether `path` is in the project at `root`, folder by folder: a sibling
+/// whose name starts with the project's (`dove-kit` beside `dove`) is not.
+pub fn in_project(root: &Path, path: &Path) -> bool {
+    dove_os::paths::within(Path::new(&path_key(root)), Path::new(&path_key(path)))
+}
+
 /// How a value is coloured: by what it looks like, since adapters give
 /// values as text in their language's syntax.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -388,5 +394,13 @@ mod tests {
         assert_eq!(one_line("ab\ncd", 10), "ab…");
         assert_eq!(one_line("ab", 10), "ab");
         assert_eq!(place(&p("/x/handler.go"), 20), "handler.go:20");
+    }
+
+    #[test]
+    fn a_sibling_folder_named_like_the_project_is_not_in_it() {
+        let root = p("/home/me/dove");
+        assert!(in_project(&root, &p("/home/me/dove/crates/vt/parser.rs")));
+        assert!(!in_project(&root, &p("/home/me/dove-kit/src/lib.rs")), "a path dependency beside it");
+        assert!(!in_project(&root, &p("/home/me/other.rs")));
     }
 }

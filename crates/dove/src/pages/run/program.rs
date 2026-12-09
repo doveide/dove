@@ -5,7 +5,7 @@
 //! (stopped, exited, or crashed with a panic).
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     io::{self, BufRead as _, BufReader, PipeReader, Read, Write as _},
     path::{Path, PathBuf},
     process::{ChildStdin, Command, Stdio},
@@ -100,6 +100,9 @@ pub struct Program {
     rust_src: Option<PathBuf>,
     /// A program of launch.json it runs instead of Run's target.
     config: Option<LaunchConfig>,
+    /// How to start Run's target once built, read when its build started
+    /// (the build runner's targets follow the project shown).
+    command: Option<RunCommand>,
     /// "dove · debug build": the target and its configuration.
     label: SharedString,
     phase: Phase,
@@ -111,29 +114,33 @@ pub struct Program {
     stdin: Option<Arc<Mutex<ChildStdin>>>,
     stop: Option<Arc<AtomicBool>>,
     pub history: History,
-    _builds: Subscription,
+    _builds: [Subscription; 2],
     tasks: Vec<Task<()>>,
 }
 
-struct ProgramGlobal(Entity<Program>);
+#[derive(Default)]
+struct ProgramGlobal(HashMap<PathBuf, Entity<Program>>);
 
 impl Global for ProgramGlobal {}
 
-/// The app's program runner (created on first use).
-pub fn program(cx: &mut App) -> Entity<Program> {
-    if let Some(global) = cx.try_global::<ProgramGlobal>() {
-        return global.0.clone();
+/// The program runner of the project in `root` (created on first use):
+/// each project runs its own program.
+pub fn program(root: &Path, cx: &mut App) -> Entity<Program> {
+    if let Some(program) = cx.default_global::<ProgramGlobal>().0.get(root) {
+        return program.clone();
     }
     let program = cx.new(|cx| {
         let builds = build::builds(cx);
-        let subscription = cx.subscribe(&builds, |this: &mut Program, _, event: &BuildsEvent, cx| {
+        let finished = cx.subscribe(&builds, |this: &mut Program, _, event: &BuildsEvent, cx| {
             let BuildsEvent::Finished { run, success, .. } = *event;
             this.build_finished(run, success, cx);
         });
+        let replaced = cx.observe(&builds, |this: &mut Program, _, cx| this.build_replaced(cx));
         Program {
             root: None,
             rust_src: None,
             config: None,
+            command: None,
             label: SharedString::default(),
             phase: Phase::Idle,
             lines: VecDeque::new(),
@@ -143,17 +150,12 @@ pub fn program(cx: &mut App) -> Entity<Program> {
             stdin: None,
             stop: None,
             history: History::default(),
-            _builds: subscription,
+            _builds: [finished, replaced],
             tasks: Vec::new(),
         }
     });
-    cx.set_global(ProgramGlobal(program.clone()));
+    cx.global_mut::<ProgramGlobal>().0.insert(root.to_path_buf(), program.clone());
     program
-}
-
-/// The program runner, when it exists (for drawing without creating it).
-pub fn read(cx: &App) -> Option<&Program> {
-    cx.try_global::<ProgramGlobal>().map(|global| global.0.read(cx))
 }
 
 /// "dove · debug build" from Run's target and configuration.
@@ -236,9 +238,14 @@ impl Program {
             .detach();
         }
         self.root = Some(root.clone());
+        self.command = None;
         let built = match self.config {
             Some(_) => build::build_project(root, cx),
-            None => build::build_for_run(root, cx).map(Some),
+            // What it starts is read now, while the targets are this project's.
+            None => build::build_for_run(root, cx).and_then(|run| {
+                self.command = Some(build::run_command(cx)?);
+                Ok(Some(run))
+            }),
         };
         match built {
             Ok(Some(run)) => self.phase = Phase::Building { run },
@@ -258,8 +265,11 @@ impl Program {
     /// Stop the build for it, or the program.
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         match self.phase {
-            Phase::Building { .. } => {
-                build::stop(cx);
+            Phase::Building { run } => {
+                // Only its own build: another may have taken its place.
+                if build::running_id(cx) == Some(run) {
+                    build::stop(cx);
+                }
                 self.phase = Phase::Idle;
             }
             Phase::Running { .. } => self.stop_process(),
@@ -296,6 +306,16 @@ impl Program {
         cx.notify();
     }
 
+    /// Its build will never finish: another build (a task, Build on save,
+    /// an agent's, the debugger's) replaced it, or someone stopped it.
+    fn build_replaced(&mut self, cx: &mut Context<Self>) {
+        let Phase::Building { run } = self.phase else { return };
+        if let Some(message) = build::replaced(run, cx) {
+            self.phase = Phase::Failed { message: message.into() };
+            cx.notify();
+        }
+    }
+
     fn build_finished(&mut self, run: u64, success: bool, cx: &mut Context<Self>) {
         if self.phase != (Phase::Building { run }) {
             return;
@@ -322,7 +342,7 @@ impl Program {
                 )),
                 None => Err(format!("{} names no program to run", config.name)),
             },
-            None => build::run_command(cx).map(|command| (command, BTreeMap::new())),
+            None => self.command.clone().ok_or_else(|| "Nothing was read to run".to_owned()).map(|command| (command, BTreeMap::new())),
         };
         match command {
             Ok((command, env)) => self.launch(command, env, cx),
@@ -574,5 +594,16 @@ mod tests {
         let how = dove_os::process::ended(status);
         assert!(matches!(how, Ended::Signal { name: Some("SIGABRT"), .. }), "{how:?}");
         assert!(ended(how, false).crashed());
+    }
+
+    #[test]
+    fn each_project_runs_its_own_program() {
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            let a = program(Path::new("/p/a"), cx);
+            let b = program(Path::new("/p/b"), cx);
+            assert_ne!(a.entity_id(), b.entity_id());
+            assert_eq!(program(Path::new("/p/a"), cx).entity_id(), a.entity_id(), "the same project, the same runner");
+        });
     }
 }

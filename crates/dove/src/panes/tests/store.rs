@@ -428,6 +428,9 @@ impl TestStore {
         if self.root.as_deref() != Some(root) {
             self.root = Some(root.to_path_buf());
             self.stop(cx);
+            // Their late results belong to a list no longer shown: dropped
+            // with the runs, so none stays "running".
+            self.runs.clear();
             self.projects.clear();
             self.selected = None;
             self.last_duration = None;
