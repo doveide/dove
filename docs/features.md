@@ -885,11 +885,14 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     allows it (a push still asks); a guard's pause or a question keeps waiting for you. A
     guard's pause shows in the chat as "Paused: same failing command ×3" with who it paused,
     what tripped it, and Stop, Change approach and Continue.
-  - **Tools and MCP servers:** each server with on/off, Sign in, Manage (its tools, its own answer
-    for tools that read or change things, Edit `mcp.json`), Add a server (tested before it is
-    added) and Browse servers. **From your other tools** offers the servers Claude Code, Codex,
-    Gemini CLI, opencode, Copilot CLI or Cursor set up for every project that Dove lacks, added in
-    one click (Add them) to Dove's own `mcp.json`: the command or URL only, never keys or secrets.
+  - **Tools and MCP servers:** each server with on/off, Sign in (for a remote server that isn't
+    signed in or connected), Manage (its tools, its own answer for tools that read or change
+    things, Edit `mcp.json`), Add a server (tested before it is added; one that answers "sign in
+    first" can be added, then signed in to; a name already there is refused) and Browse servers.
+    A change that can't be saved says why above the list, a sign-in that fails on its row. **From
+    your other tools** offers the servers Claude Code, Codex, Gemini CLI, opencode, Copilot CLI or
+    Cursor set up for every project that Dove lacks, added in one click (Add them) to Dove's own
+    `mcp.json`: the command or URL only, never keys or secrets.
   - **Git and GitHub:** your name and email and signing commits (git's own config), the default
     branch for new projects, the GitHub account (Sign in / Sign out through gh), pull requests in
     Changes, pulling by merge or rebase, checking for new commits every N minutes, pushing after

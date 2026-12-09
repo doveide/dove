@@ -454,8 +454,9 @@ pub fn split_command_line(line: &str) -> Vec<String> {
     words
 }
 
-/// Add `name` to the user's own servers (`agent_dir/mcp.json`), or replace
-/// the entry of that name there. Other entries and keys are kept.
+/// Add `name` to the user's own servers (`agent_dir/mcp.json`). Other
+/// entries and keys are kept; a name already there is refused, so its entry
+/// (with its `env` and `headers`) is never replaced.
 pub fn save_server(agent_dir: &Path, name: &str, start: &NewServer) -> anyhow::Result<()> {
     let entry = match start {
         NewServer::Command(line) => {
@@ -465,9 +466,18 @@ pub fn save_server(agent_dir: &Path, name: &str, start: &NewServer) -> anyhow::R
         },
         NewServer::Url(url) => serde_json::json!({ "type": "http", "url": url.trim() }),
     };
+    let name = name.trim();
+    let mut taken = false;
     update_user_file(agent_dir, |root| {
-        object_at(root, "mcpServers").insert(name.trim().to_owned(), entry);
-    })
+        let servers = object_at(root, "mcpServers");
+        taken = servers.contains_key(name);
+        if !taken {
+            servers.insert(name.to_owned(), entry);
+        }
+        !taken
+    })?;
+    anyhow::ensure!(!taken, "A server named {name} is already there. Give this one another name.");
+    Ok(())
 }
 
 /// Turn `name` on or off for every project (`enabledServers` and
@@ -484,11 +494,13 @@ pub fn set_server_enabled(agent_dir: &Path, name: &str, on: bool) -> anyhow::Res
             }
             root.insert(key.to_owned(), Json::Array(names.into_iter().map(Json::String).collect()));
         }
+        true
     })
 }
 
-/// Read `agent_dir/mcp.json` (an object, or nothing yet), change it, write it.
-fn update_user_file(agent_dir: &Path, change: impl FnOnce(&mut Map<String, Json>)) -> anyhow::Result<()> {
+/// Read `agent_dir/mcp.json` (an object, or nothing yet), change it, and
+/// when `change` says it did, write it through a temporary file beside it.
+fn update_user_file(agent_dir: &Path, change: impl FnOnce(&mut Map<String, Json>) -> bool) -> anyhow::Result<()> {
     let path = agent_dir.join("mcp.json");
     let mut root = match std::fs::read_to_string(&path) {
         Ok(text) if !text.trim().is_empty() => match serde_json::from_str::<Json>(text.trim_start_matches('\u{feff}'))
@@ -501,10 +513,11 @@ fn update_user_file(agent_dir: &Path, change: impl FnOnce(&mut Map<String, Json>
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Map::new(),
         Err(error) => return Err(error).with_context(|| format!("can't read {}", path.display())),
     };
-    change(&mut root);
-    std::fs::create_dir_all(agent_dir).with_context(|| format!("can't create {}", agent_dir.display()))?;
-    let text = serde_json::to_string_pretty(&Json::Object(root))?;
-    std::fs::write(&path, text + "\n").with_context(|| format!("can't write {}", path.display()))
+    if !change(&mut root) {
+        return Ok(());
+    }
+    let text = serde_json::to_string_pretty(&Json::Object(root))? + "\n";
+    crate::tools::util::replace_file(&path, text.as_bytes()).with_context(|| format!("can't write {}", path.display()))
 }
 
 fn object_at<'a>(object: &'a mut Map<String, Json>, key: &str) -> &'a mut Map<String, Json> {
@@ -684,5 +697,41 @@ mod tests {
     fn nothing_configured() {
         let dirs = Dirs::new("empty");
         assert!(dirs.load(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_server_with_a_name_already_there_is_refused_and_the_old_one_kept() {
+        let dirs = crate::session::testing::TempDir::new();
+        let agent_dir = dirs.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let path = agent_dir.join("mcp.json");
+        let before = r#"{"mcpServers": {"linear": {"type": "http", "url": "https://old.example/mcp", "headers": {"X-Key": "secret"}}}}"#;
+        std::fs::write(&path, before).unwrap();
+        let error = save_server(&agent_dir, " linear ", &NewServer::Url("https://new.example/mcp".into())).unwrap_err();
+        assert!(error.to_string().contains("linear is already there"), "{error:#}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "the file is left as it was");
+        save_server(&agent_dir, "linear 2", &NewServer::Url("https://new.example/mcp".into())).unwrap();
+        let root: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(root["mcpServers"]["linear"]["headers"]["X-Key"], "secret");
+        assert_eq!(root["mcpServers"]["linear 2"]["url"], "https://new.example/mcp");
+    }
+
+    #[test]
+    fn a_change_to_an_mcp_json_that_cannot_be_read_fails_and_leaves_no_temporary_file() {
+        let dirs = crate::session::testing::TempDir::new();
+        let agent_dir = dirs.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let path = agent_dir.join("mcp.json");
+        let broken = "// x\n{\"mcpServers\": {}}\n";
+        std::fs::write(&path, broken).unwrap();
+        let error = save_server(&agent_dir, "linear", &NewServer::Url("https://mcp.linear.app/mcp".into())).unwrap_err();
+        assert!(format!("{error:#}").contains("isn't valid JSON"), "{error:#}");
+        assert!(set_server_enabled(&agent_dir, "linear", false).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+
+        std::fs::write(&path, "{}").unwrap();
+        save_server(&agent_dir, "linear", &NewServer::Url("https://mcp.linear.app/mcp".into())).unwrap();
+        let names: Vec<String> = std::fs::read_dir(&agent_dir).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["mcp.json"], "written through a temporary file that is renamed over it");
     }
 }

@@ -61,6 +61,11 @@ pub struct Servers {
     pub tools: Vec<(String, Vec<String>, Option<String>)>,
     /// What each server may do without asking (its own answers).
     pub rules: Vec<(String, Option<Policy>, Option<Policy>)>,
+    /// Why the last change to the servers wasn't made (`mcp.json` couldn't
+    /// be read or written, …), shown above the rows until one works.
+    pub error: Option<SharedString>,
+    /// The server whose last sign-in failed, and why.
+    pub sign_in_failed: Option<(String, SharedString)>,
     read: bool,
     _loading: Option<Task<()>>,
     _tools: Option<Task<()>>,
@@ -170,17 +175,41 @@ fn rules_of(name: &str, cx: &App) -> (Option<Policy>, Option<Policy>) {
 }
 
 /// Run `work` with dove's agent folder off the UI thread, then read the
-/// servers again.
+/// servers again. Why it failed shows above the rows.
 fn change(work: impl FnOnce(&Path) -> anyhow::Result<()> + Send + 'static, cx: &mut App) {
     let Some(dir) = native::agent_dir() else { return };
     let done = cx.background_executor().spawn(async move { work(&dir) });
     cx.spawn(async move |cx| {
-        if let Err(error) = done.await {
-            log::warn!("changing the tool servers: {error:#}");
-        }
-        cx.update(reload);
+        let result = done.await;
+        cx.update(|cx| {
+            changed(&result, cx);
+            reload(cx);
+        });
     })
     .detach();
+}
+
+/// Keep why a change failed (or forget the last failure).
+fn changed(result: &anyhow::Result<()>, cx: &mut App) {
+    if let Err(error) = result {
+        log::warn!("changing the tool servers: {error:#}");
+    }
+    cx.default_global::<Servers>().error = result.as_ref().err().map(|error| format!("{error:#}").into());
+}
+
+/// Whether a server's row offers Sign in: a remote server that asked for
+/// it, or one with no login that isn't connected (in a running task, or
+/// when its tools were listed). `listing` is true while the tools are
+/// being listed: a server not heard from yet isn't offered one.
+fn offers_sign_in(server: &Server, tools: Option<&(Vec<String>, Option<String>)>, listing: bool) -> bool {
+    if server.url.is_none() {
+        return false;
+    }
+    if server.status == Some(McpStatus::NeedsSignIn) {
+        return true;
+    }
+    let connected = server.status == Some(McpStatus::Connected) || matches!(tools, Some((_, None)));
+    !server.signed_in && !connected && !(listing && tools.is_none())
 }
 
 /// "localhost:5432" for a URL or a command naming one.
@@ -262,6 +291,7 @@ pub(crate) fn sign_in(server: String, window: &mut Window, cx: &mut App) {
             }
         }
     });
+    cx.default_global::<Servers>().sign_in_failed = None;
     cx.set_global(SignIn { server, bridge, view: LoginView::default(), answer, _events: events, _subscription: subscription });
     cx.refresh_windows();
 }
@@ -275,9 +305,10 @@ fn on_login(event: LoginEvent, cx: &mut App) {
         Step::Nothing | Step::Ask(_) => {}
         Step::OpenBrowser(url) => crate::automation::open_url(&url, cx),
         Step::Finished(result) => {
-            cx.remove_global::<SignIn>();
+            let server = cx.remove_global::<SignIn>().server;
             if let Err(error) = result {
                 log::warn!("signing in to a tool server: {error}");
+                cx.default_global::<Servers>().sign_in_failed = Some((server, format!("Signing in didn't work: {error}").into()));
             }
             reload(cx);
         }
@@ -334,6 +365,7 @@ pub fn rows(_: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
     let list = servers(cx);
     let signing = cx.try_global::<SignIn>().map(|sign_in| sign_in.server.clone());
     let count = list.len();
+    let (error, sign_in_failed, listing) = cx.try_global::<Servers>().map(|servers| (servers.error.clone(), servers.sign_in_failed.clone(), servers._tools.is_some())).unwrap_or_default();
     let cells: Vec<AnyElement> = list
         .into_iter()
         .map(|server| {
@@ -341,6 +373,8 @@ pub fn rows(_: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
             let (_, change_rule) = rules_of(&server.name, cx);
             let read_only = change_rule == Some(Policy::Deny);
             let needs_sign_in = server.url.is_some() && matches!(server.status, Some(McpStatus::NeedsSignIn));
+            let offers_sign_in = offers_sign_in(&server, tools.as_ref(), listing);
+            let sign_in_failed = sign_in_failed.as_ref().filter(|(who, _)| *who == server.name).map(|(_, why)| why.clone());
             let failed = match &server.status {
                 Some(McpStatus::Failed(why)) | Some(McpStatus::Disconnected(why)) if server.enabled => Some(why.clone()),
                 _ => None,
@@ -355,7 +389,7 @@ pub fn rows(_: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
             } else {
                 div().truncate().text_size(px(12.)).line_height(px(15.)).text_color(t.text_muted).child(describe(&server, tools.as_ref(), read_only)).into_any_element()
             };
-            let action: AnyElement = if needs_sign_in {
+            let action: AnyElement = if offers_sign_in {
                 let who = name.clone();
                 kit::primary_button(SharedString::from(format!("sign-in-{name}")), "Sign in", &t, move |window, cx| sign_in(who.clone(), window, cx)).into_any_element()
             } else if server.needs_approval.is_some() {
@@ -416,6 +450,7 @@ pub fn rows(_: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
                         .child(div().flex().flex_none().items_center().gap(px(10.)).child(action).child(toggle)),
                 )
                 .children(panel)
+                .children(sign_in_failed.map(|why| div().w_full().px(px(14.)).pb(px(11.)).text_size(px(12.)).line_height(px(15.)).text_color(t.red).child(why)))
                 .into_any_element()
         })
         .collect();
@@ -426,6 +461,7 @@ pub fn rows(_: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
         .flex()
         .flex_col()
         .w_full()
+        .children(error.map(|error| div().w_full().px(px(14.)).py(px(9.)).text_size(px(12.)).line_height(px(15.)).text_color(t.red).child(format!("That change wasn't saved: {error}"))))
         .children(cells.into_iter().enumerate().map(|(ix, cell)| div().w_full().when(ix + 1 < count, |this| this.border_b_1().border_color(t.veil(0x0f))).child(cell)))
         .children(empty)
         .into_any_element()
@@ -518,7 +554,16 @@ enum Tested {
     None,
     Testing,
     Connected(Vec<String>),
+    /// It answered "sign in first": it can be added, then signed in to.
+    NeedsSignIn,
     Failed(SharedString),
+}
+
+impl Tested {
+    /// Whether Add takes a server that tested like this.
+    fn can_add(&self) -> bool {
+        matches!(self, Tested::Connected(_) | Tested::NeedsSignIn)
+    }
 }
 
 pub struct ServerDialog {
@@ -528,6 +573,7 @@ pub struct ServerDialog {
     by_url: bool,
     tested: Tested,
     test: Option<Task<()>>,
+    saving: Option<Task<()>>,
     error: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
 }
@@ -547,7 +593,7 @@ impl ServerDialog {
             InputEvent::PressEnter { .. } => this.run_test(cx),
             _ => {}
         })];
-        Self { step, name, start, by_url: false, tested: Tested::None, test: None, error: None, _subscriptions: subscriptions }
+        Self { step, name, start, by_url: false, tested: Tested::None, test: None, saving: None, error: None, _subscriptions: subscriptions }
     }
 
     fn new_server(&self, cx: &App) -> NewServer {
@@ -574,7 +620,7 @@ impl ServerDialog {
             hub.shutdown(Duration::from_secs(2));
             match status {
                 Some(McpStatus::Connected) => Tested::Connected(tools),
-                Some(McpStatus::NeedsSignIn) => Tested::Failed("It needs you to sign in: add it, then Sign in.".into()),
+                Some(McpStatus::NeedsSignIn) => Tested::NeedsSignIn,
                 Some(McpStatus::Failed(why)) | Some(McpStatus::Disconnected(why)) => Tested::Failed(why.into()),
                 Some(McpStatus::Connecting) | None => Tested::Failed("It didn't answer in 15 seconds.".into()),
                 Some(McpStatus::NeedsApproval) => Tested::Failed("It waits for approval.".into()),
@@ -598,12 +644,32 @@ impl ServerDialog {
             cx.notify();
             return;
         }
-        if !matches!(self.tested, Tested::Connected(_)) {
+        if !self.tested.can_add() || self.saving.is_some() {
             return;
         }
+        let Some(dir) = native::agent_dir() else { return };
         let start = self.new_server(cx);
-        change(move |dir| dove_agent::mcp::config::save_server(dir, &name, &start), cx);
-        close(cx);
+        let saved = cx.background_executor().spawn(async move { dove_agent::mcp::config::save_server(&dir, &name, &start) });
+        // The dialog closes once the server is in `mcp.json`; when it
+        // couldn't be written (or the name is taken) it stays and says why.
+        self.saving = Some(cx.spawn(async move |this, cx| {
+            let result = saved.await;
+            let _ = this.update(cx, |this, cx| {
+                this.saving = None;
+                match result {
+                    Ok(()) => {
+                        changed(&Ok(()), cx);
+                        reload(cx);
+                        close(cx);
+                    }
+                    Err(error) => {
+                        log::warn!("adding a tool server: {error:#}");
+                        this.error = Some(format!("{error:#}").into());
+                        cx.notify();
+                    }
+                }
+            });
+        }));
     }
 
     fn render_add(&self, t: &Tokens, cx: &mut Context<Self>) -> Div {
@@ -678,6 +744,15 @@ impl ServerDialog {
                     })
                     .into_any_element(),
             ),
+            Tested::NeedsSignIn => Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.yellow))
+                    .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text).child("It answered, and needs you to sign in. Add it, then press Sign in on its row."))
+                    .into_any_element(),
+            ),
             Tested::Failed(why) => Some(
                 div()
                     .flex()
@@ -688,7 +763,7 @@ impl ServerDialog {
                     .into_any_element(),
             ),
         };
-        let ready = matches!(self.tested, Tested::Connected(_));
+        let ready = self.tested.can_add();
         let tested = !matches!(self.tested, Tested::None);
         div()
             .flex()
@@ -862,5 +937,32 @@ mod tests {
         let tools = (vec!["create_issue".to_string(), "list_pull_requests".into()], None);
         assert_eq!(describe(&github, Some(&tools), false), "2 tools · create issue, list pull requests · api.githubcopilot.com");
         assert_eq!(describe(&server(None, Some("node x.js")), Some(&(Vec::new(), Some("Failed".into()))), false), "Failed");
+    }
+
+    #[test]
+    fn a_server_that_answers_sign_in_first_can_be_added() {
+        assert!(Tested::NeedsSignIn.can_add());
+        assert!(Tested::Connected(Vec::new()).can_add());
+        assert!(!Tested::None.can_add());
+        assert!(!Tested::Testing.can_add());
+        assert!(!Tested::Failed("no".into()).can_add());
+    }
+
+    #[test]
+    fn sign_in_is_offered_for_a_remote_server_with_no_login_that_is_not_connected() {
+        let remote = server(Some("https://mcp.linear.app/mcp"), None);
+        let needs = (Vec::new(), Some("linear needs sign-in (Settings › MCP)".to_string()));
+        let listed = (vec!["search".to_string()], None);
+        // No task runs it (no status): what listing its tools found decides.
+        assert!(offers_sign_in(&remote, Some(&needs), false));
+        assert!(offers_sign_in(&remote, None, false));
+        assert!(!offers_sign_in(&remote, None, true), "not before it was heard from");
+        assert!(!offers_sign_in(&remote, Some(&listed), false), "it connects without a login");
+        assert!(!offers_sign_in(&Server { status: Some(McpStatus::Connected), ..remote.clone() }, None, false));
+        assert!(!offers_sign_in(&Server { signed_in: true, ..remote.clone() }, Some(&needs), false));
+        // A running task's connection asked for it: also when a login is stored (it ran out).
+        assert!(offers_sign_in(&Server { signed_in: true, status: Some(McpStatus::NeedsSignIn), ..remote.clone() }, Some(&listed), true));
+        // A local server never signs in.
+        assert!(!offers_sign_in(&server(None, Some("node x.js")), Some(&needs), false));
     }
 }
