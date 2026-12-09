@@ -151,12 +151,11 @@ pub(crate) struct FlowRun {
     record: OnceLock<Arc<super::record::Recorder>>,
     /// Models a "run again from a step" picked for its step, this run only.
     overrides: OnceLock<HashMap<NodePath, String>>,
-    /// The built-in flow's project tree as the run began
-    /// (`subagent::policy::snapshot`), or as the run a resume takes up
-    /// began: what the run changed, its review is measured against it
-    /// ([`Self::measure_from`]). `None` for another flow or outside a
-    /// repository.
-    base: OnceLock<Option<String>>,
+    /// The built-in flow's project as the run began (`subagent::policy::
+    /// Base`), or as the run a resume takes up began: what the run changed,
+    /// its review is measured against it ([`Self::measure_from`]). `None`
+    /// for another flow or outside a repository.
+    base: OnceLock<Option<crate::subagent::policy::Base>>,
 }
 
 #[derive(Default)]
@@ -1277,19 +1276,20 @@ impl FlowRun {
         new
     }
 
-    /// The built-in flow's run measures what it changes from `base` (the
-    /// tree the run a resume takes up began with), else from the tree as
-    /// it is now; set once, before the run starts.
+    /// The built-in flow's run measures what it changes from `base` (what
+    /// the run a resume takes up began with, as `flow_run_bases` keeps it),
+    /// else from the project as it is now; set once, before the run starts.
     pub(crate) fn measure_from(&self, base: Option<String>) {
+        use crate::subagent::policy::Base;
         if self.compiled.is_builtin() && self.compiled.mode == RunMode::Entry {
-            let _ = self.base.set(base.or_else(|| crate::subagent::policy::snapshot(&self.cx.cwd)));
+            let _ = self.base.set(base.as_deref().and_then(Base::from_text).or_else(|| Base::take(&self.cx.cwd)));
         }
     }
 
-    /// What the project changed since the run began (the built-in flow's,
-    /// in a repository): its own work, not what was uncommitted before.
-    pub(crate) fn change(&self) -> Option<crate::subagent::policy::Change> {
-        crate::subagent::policy::Change::since(&self.cx.cwd, self.base.get()?.as_deref()?)
+    /// What the project changed since the run began (the built-in flow's):
+    /// its own work, not what was uncommitted before.
+    pub(crate) fn measure(&self) -> crate::subagent::policy::Measure {
+        crate::subagent::policy::Measure::since(&self.cx.cwd, self.base.get().and_then(Option::as_ref))
     }
 
     /// The definition of the built-in flow's reviewer when it hasn't run in
@@ -1356,7 +1356,7 @@ impl FlowRun {
             log::warn!("can't save flow run {}'s nodes: {error:#}", self.id);
         }
         if let Some(Some(base)) = self.base.get()
-            && let Err(error) = store.flow_run_base(&self.id, base)
+            && let Err(error) = store.flow_run_base(&self.id, &base.to_text())
         {
             log::warn!("can't save flow run {}'s starting tree: {error:#}", self.id);
         }

@@ -1379,13 +1379,13 @@ impl Agent {
         }
         let Some(run) = self.flow_run.clone() else { return };
         let Some(agent) = run.unused_reviewer() else { return };
-        let change = run.change();
+        let measured = run.measure();
         let spawner = self.spawner();
-        let (Some(change), Some(spawner)) = (change.as_ref().filter(|change| policy::reviews_on_its_own(change, self.review_asked)), spawner)
+        let (Some(change), Some(spawner)) = (measured.change().filter(|change| policy::reviews_on_its_own(change, self.review_asked)), spawner)
         else {
             // Said once a run in the chat, quietly; the node keeps why.
-            if run.note_unreviewed(policy::not_reviewed(&agent, change.as_ref()))
-                && let Some(note) = policy::unreviewed_notice(change.as_ref())
+            if run.note_unreviewed(policy::not_reviewed(&agent, &measured))
+                && let Some(note) = policy::unreviewed_notice(&measured)
             {
                 self.notice(NoticeLevel::Info, note);
             }
