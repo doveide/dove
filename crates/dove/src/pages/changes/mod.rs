@@ -880,14 +880,16 @@ fn shown_page(window: &mut Window, cx: &mut App) -> Option<Entity<ChangesPage>> 
 
 /// Show the Changes view reviewing `session`'s task (only `agent`'s files
 /// when one is named): the board's and the agents panel's Review. A task
-/// whose work is all committed on a branch of its own, not merged yet,
-/// shows that branch compared with the one it started from.
+/// whose work is on a branch of its own, not merged yet, with nothing in
+/// its change set, shows that branch and its worktree's uncommitted files
+/// compared with the branch it started from.
 pub fn review_task(session: Entity<AgentSession>, agent: Option<Arc<str>>, window: &mut Window, cx: &mut App) {
     let nothing_to_keep = sessions::existing(&session, cx).is_none_or(|set| set.read(cx).files().is_empty());
     let branch = crate::tasks::branch::unmerged(&session, cx).filter(|_| agent.is_none() && nothing_to_keep);
+    let tree = session.read(cx).cwd().to_path_buf();
     if let Some(page) = shown_page(window, cx) {
         page.update(cx, |page, cx| match branch {
-            Some(branch) => page.compare_branches(branch.base, branch.branch, cx),
+            Some(branch) => page.compare_branches(branch.base, branch.branch, Some(tree), cx),
             None => page.review_task(session, agent, cx),
         });
     }

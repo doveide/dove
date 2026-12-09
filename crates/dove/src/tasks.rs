@@ -2239,7 +2239,7 @@ mod tests {
     /// its change set) is ready to review until merged.
     #[test]
     fn work_only_on_a_tasks_branch_is_ready_to_review() {
-        let branch = crate::shell::branches::TaskBranch { branch: "task/tiny".into(), base: "main".into(), commits: 1, files: 12, added: 300, removed: 0 };
+        let branch = crate::shell::branches::TaskBranch { branch: "task/tiny".into(), base: "main".into(), commits: 1, uncommitted: 0, files: 12, added: 300, removed: 0 };
         let pending = pending_files(Some(0), 12, Some(&branch));
         assert_eq!(column(&Status::Done, false, false, pending, false), Column::ReadyToReview);
         assert_eq!(column(&Status::Done, false, false, pending_files(Some(0), 12, None), false), Column::Done, "merged or on no branch");
@@ -2252,7 +2252,7 @@ mod tests {
     #[test]
     fn a_branch_task_stopped_before_its_branch_is_read_still_announces_ready() {
         use crate::notify::sources::{Event, event};
-        let branch = crate::shell::branches::TaskBranch { branch: "task/tiny".into(), base: "main".into(), commits: 1, files: 12, added: 300, removed: 0 };
+        let branch = crate::shell::branches::TaskBranch { branch: "task/tiny".into(), base: "main".into(), commits: 1, uncommitted: 0, files: 12, added: 300, removed: 0 };
         let working = until_read(column(&Status::Working, false, true, 0, false), false);
         let stopped = until_read(column(&Status::Done, false, false, pending_files(Some(0), 12, None), false), true);
         assert_eq!(stopped, Column::Working, "not Done before its branch is read");
