@@ -212,6 +212,15 @@ pub fn window_of(workspace: EntityId, cx: &App) -> Option<AnyWindowHandle> {
     cx.try_global::<Shells>()?.0.iter().find_map(|(handle, shell)| shell.upgrade()?.read(cx).index_of(workspace).map(|_| *handle))
 }
 
+/// The folder of the project `window` shows (the empty window's project
+/// with none open): the project of whatever is done in that window (a
+/// task its composer starts), in front or not. `None` for a window that is
+/// no project window.
+pub fn window_root(window: &Window, cx: &App) -> Option<PathBuf> {
+    let shell = shell_of(window, cx)?;
+    Some(shell.read(cx).current().project.read(cx).root().to_path_buf())
+}
+
 /// The folders of every window's open projects (Flock flow triggers run for
 /// these only).
 pub fn open_roots(cx: &App) -> Vec<PathBuf> {

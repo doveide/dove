@@ -748,7 +748,7 @@ impl ChangesPage {
 
     fn render_switch_ask(&self, ask: &SwitchAsk, t: &Tokens, cx: &mut Context<Self>) -> Div {
         let local = if ask.remote { ask.branch.split_once('/').map_or(ask.branch.as_str(), |(_, name)| name) } else { ask.branch.as_str() };
-        let agents = crate::tasks::counts(cx).0;
+        let agents = crate::tasks::counts_of(Some(self.deps.project.read(cx).root()), cx).0;
         let on = ask.from.clone().unwrap_or_else(|| "this branch".into());
         let commit_note = if self.commit.message.read(cx).value().trim().is_empty() { format!("On {on}, with a message AI writes from them.") } else { format!("On {on}, with the message in the box.") };
         let options = div()

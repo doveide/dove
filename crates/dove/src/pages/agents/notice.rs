@@ -61,17 +61,18 @@ struct UnderPointer(Option<Arc<str>>);
 
 impl Global for UnderPointer {}
 
-/// The notice of the newest request waiting on you, drawn over the window
-/// while `away` (any view but the Agents board). `shown`: the task the open
+/// The notice of the newest request waiting on you in the project at
+/// `root` (its window's, in front or not), drawn over the window while
+/// `away` (any view but the Agents board). `shown`: the task the open
 /// agents panel shows, whose request it answers itself. `beside`: how much
 /// of the window's right edge the agents panel (or its rail) takes, which
 /// the notice keeps clear of.
-pub fn needs_you_notice(away: bool, shown: Option<EntityId>, beside: Pixels, cx: &mut App) -> Option<AnyElement> {
+pub fn needs_you_notice(root: &std::path::Path, away: bool, shown: Option<EntityId>, beside: Pixels, cx: &mut App) -> Option<AnyElement> {
     if !away {
         return None;
     }
     let dismissed = cx.try_global::<Dismissed>();
-    let waiting: Vec<_> = tasks::tasks(cx)
+    let waiting: Vec<_> = tasks::tasks_of(Some(root), cx)
         .into_iter()
         .filter(|task| task.column == Column::NeedsYou && Some(task.session.entity_id()) != shown)
         .filter(|task| task.request.as_ref().is_some_and(|request| !dismissed.is_some_and(|dismissed| dismissed.0.contains(&request.id))))
