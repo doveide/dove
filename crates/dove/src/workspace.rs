@@ -2500,7 +2500,7 @@ impl Workspace {
     /// showing it already, else a new one.
     pub(crate) fn show_agent_command(&mut self, feed: crate::panes::terminal::CommandFeed, window: &mut Window, cx: &mut Context<Self>) {
         self.enter_code(window, cx);
-        let shown = self.panels_of::<TerminalPanel>(cx).into_iter().find(|terminal| terminal.read(cx).command_item() == Some(feed.item()));
+        let shown = self.panels_of::<TerminalPanel>(cx).into_iter().find(|terminal| terminal.read(cx).shows_command(&feed));
         let terminal = match shown {
             Some(terminal) => terminal,
             None => {
