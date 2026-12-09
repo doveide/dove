@@ -168,6 +168,10 @@ pub(super) fn listening_pid(port: u16) -> Option<u32> {
     os::listening_pid(port)
 }
 
+pub(super) fn foreground(pid: u32) -> Option<super::Foreground> {
+    os::foreground(pid)
+}
+
 pub(super) fn signal(status: ExitStatus) -> Option<i32> {
     status.signal()
 }
@@ -246,6 +250,10 @@ mod other {
     }
 
     pub(super) fn handles(_pid: u32) -> Option<u32> {
+        None
+    }
+
+    pub(super) fn foreground(_pid: u32) -> Option<super::super::Foreground> {
         None
     }
 

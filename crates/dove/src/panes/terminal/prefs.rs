@@ -5,6 +5,7 @@
 
 use std::{collections::HashMap, path::Path, time::Duration};
 
+use dove_os::process::Foreground;
 use dove_terminal::{TerminalCursor, TerminalOptions};
 use gpui_kit::*;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
@@ -108,19 +109,32 @@ pub(crate) enum ShellProcess {
 /// Console hosts Windows puts under a console program; not a command.
 const CONSOLE_HOSTS: &[&str] = &["conhost.exe", "openconsole.exe"];
 
-/// The name of a command running under `shell` (a process whose parent it
-/// is), if any. Blocking: reads the process table.
-pub(crate) fn running_command(shell: &ShellProcess) -> Option<String> {
+/// What a shell is doing, for the question before closing it.
+pub(crate) enum Busy {
+    /// It waits at its prompt.
+    Idle,
+    /// It runs this command.
+    Command(String),
+    /// Not known (no command of its own found, as when PowerShell runs a
+    /// built-in): the cursor's row tells ([`at_prompt`]).
+    Unknown,
+}
+
+/// What `shell` is doing: on macOS and Linux, whether a command holds its
+/// terminal (helpers its prompt starts, like gitstatusd, and background jobs
+/// don't); elsewhere, the name of a command running under it (a process
+/// whose parent it is). Blocking: reads the process table.
+pub(crate) fn running_command(shell: &ShellProcess) -> Busy {
     let mut system = System::new();
     system.refresh_processes_specifics(ProcessesToUpdate::All, ProcessRefreshKind::new());
     let pid = match shell {
-        ShellProcess::Pid(pid) => Pid::from_u32(*pid),
-        ShellProcess::Block { program, started_ms } => {
-            let stem = Path::new(program).file_stem()?.to_string_lossy().to_lowercase();
+        ShellProcess::Pid(pid) => Some(Pid::from_u32(*pid)),
+        ShellProcess::Block { program, started_ms } => Path::new(program).file_stem().and_then(|stem| {
+            let stem = stem.to_string_lossy().to_lowercase();
             let started = started_ms / 1000;
             // The daemon's shell: the program's name, under a dove, started
             // when the block was.
-            *system
+            system
                 .processes()
                 .iter()
                 .filter(|(_, process)| {
@@ -131,16 +145,26 @@ pub(crate) fn running_command(shell: &ShellProcess) -> Option<String> {
                             .and_then(|parent| system.process(parent))
                             .is_some_and(|parent| parent.name().to_string_lossy().to_lowercase().starts_with("dove"))
                 })
-                .min_by_key(|(_, process)| process.start_time().abs_diff(started))?
-                .0
-        }
+                .min_by_key(|(_, process)| process.start_time().abs_diff(started))
+                .map(|(pid, _)| *pid)
+        }),
     };
+    let Some(pid) = pid else { return Busy::Unknown };
+    match dove_os::process::foreground(pid.as_u32()) {
+        Some(Foreground::Shell) => return Busy::Idle,
+        Some(Foreground::Job(leader)) => {
+            let name = system.process(Pid::from_u32(leader)).map(|process| process.name().to_string_lossy().into_owned());
+            return Busy::Command(name.unwrap_or_else(|| "A command".to_string()));
+        }
+        None => {}
+    }
     system
         .processes()
         .values()
         .filter(|process| process.parent() == Some(pid))
         .map(|process| process.name().to_string_lossy().into_owned())
         .find(|name| !CONSOLE_HOSTS.contains(&name.to_lowercase().as_str()))
+        .map_or(Busy::Unknown, Busy::Command)
 }
 
 /// The characters shells end their prompts with: PowerShell and cmd `>`,
