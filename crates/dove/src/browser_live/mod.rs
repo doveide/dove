@@ -12,11 +12,12 @@
 //! from its corner (the place is remembered), maximizes over the panes,
 //! collapses to a chip (its LIVE pill), and hides with ×; Ctrl K "Show the
 //! agents' browser" ([`ShowBrowser`]) brings it back. It closes when the
-//! session ends; several sessions stack. Once its task's turn is over
-//! (Done, Idle, failed) it says Ended with the last page, without Pause,
-//! Stop or Take over, and folds to its chip; folded or hidden then, it
-//! stays so (over project switches too) until the agent uses the browser
-//! again.
+//! session ends; several sessions stack. Once its task's turn is over it
+//! says Ended with the last page, without Pause, Stop or Take over: a task
+//! that waits for you (Idle, interrupted) folds it to a chip docked at the
+//! bottom right (one per project), a finished one (Done, failed, closed)
+//! hides it (Show browser brings it back). Put away so, it stays so (over
+//! project switches too) until the agent uses the browser again.
 //!
 //! Sessions come from `dove_agent::tools::browser::live` through
 //! [`watch`], which [`crate::tool_watch::watch`] hands to every Flock
@@ -159,16 +160,53 @@ fn shown_in(root: &Path, cwd: &Path) -> bool {
     crate::tasks::in_project(root)(cwd)
 }
 
-/// Whether a browser's window shows it ended: its task (`status`; `None`
-/// once the task is gone) is no longer running, and the user doesn't have
-/// the browser (taken over, the agent waits on them).
-fn turn_over(status: Option<&dove_agents::Status>, taken: bool) -> bool {
-    !taken && status.is_none_or(|status| !crate::agents::is_running(status))
+/// Where a browser's task is, for its window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// The task runs, or the user has the browser (taken over, the agent
+    /// waits on them).
+    Live,
+    /// Its turn is over and it waits for you (Idle, interrupted).
+    Resting,
+    /// Finished: Done, failed, closed, or gone.
+    Over,
 }
 
-/// The turn just ended (`was_ended` → `ended`): the window folds to its chip.
-fn folds(was_ended: bool, ended: bool) -> bool {
-    ended && !was_ended
+/// The phase of a browser whose task is at `status` (`None`: the task is
+/// gone); `taken`: the user has the browser.
+fn phase_of(status: Option<&dove_agents::Status>, taken: bool) -> Phase {
+    use dove_agents::Status;
+    match status {
+        _ if taken => Phase::Live,
+        Some(status) if crate::agents::is_running(status) => Phase::Live,
+        Some(Status::Idle | Status::Interrupted) => Phase::Resting,
+        _ => Phase::Over,
+    }
+}
+
+/// How a window is put away when its task moves from `was` to `now`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Away {
+    /// Folded to its docked chip.
+    Chip,
+    /// Hidden; Show browser brings it back.
+    Hidden,
+}
+
+fn put_away_as(was: Phase, now: Phase) -> Option<Away> {
+    match (was, now) {
+        (Phase::Live, Phase::Resting) => Some(Away::Chip),
+        (Phase::Live | Phase::Resting, Phase::Over) => Some(Away::Hidden),
+        _ => None,
+    }
+}
+
+/// Of the windows shown (`ended_chips[i]`: window `i` is an ended task's
+/// chip), the ones drawn: every other window and the newest ended chip, so
+/// ended chips don't pile up.
+fn drawn(ended_chips: &[bool]) -> Vec<bool> {
+    let newest = ended_chips.iter().rposition(|chip| *chip);
+    ended_chips.iter().enumerate().map(|(ix, chip)| !chip || Some(ix) == newest).collect()
 }
 
 /// A window put away after its turn comes back when the agent uses the
@@ -230,6 +268,14 @@ pub fn overlay(root: &Path, top: Pixels, bottom: Pixels, cx: &App) -> Option<Any
         })
         .cloned()
         .collect();
+    let chips: Vec<bool> = shown
+        .iter()
+        .map(|view| {
+            let view = view.read(cx);
+            view.collapsed && view.turn_ended(view.control.hold(), cx)
+        })
+        .collect();
+    let shown: Vec<Entity<LiveView>> = shown.into_iter().zip(drawn(&chips)).filter_map(|(view, drawn)| drawn.then_some(view)).collect();
     if shown.is_empty() {
         return None;
     }
@@ -292,8 +338,8 @@ pub struct LiveView {
     maximized: bool,
     /// Stop was pressed; the session is closing.
     stopping: bool,
-    /// The task's turn was over when last looked at.
-    was_ended: bool,
+    /// The task's phase when last looked at.
+    was: Phase,
     /// Folded or hidden while (or because) the turn was over: the agent's
     /// next op on this browser brings the window back.
     put_away: bool,
@@ -349,7 +395,7 @@ impl LiveView {
             collapsed: false,
             maximized: false,
             stopping: false,
-            was_ended: false,
+            was: Phase::Live,
             put_away: false,
             _owner,
             grab: Point::default(),
@@ -371,19 +417,28 @@ impl LiveView {
 
     /// Its task's turn is over: the window says Ended, with no controls.
     fn turn_ended(&self, hold: Hold, cx: &App) -> bool {
-        let status = self.owner_session(cx).map(|session| session.read(cx).status());
-        turn_over(status, self.model.taken_over || hold.want_taken)
+        self.phase(hold, cx) != Phase::Live
     }
 
-    /// The task's status changed: once its turn is over the window folds
-    /// to its chip, out of the way of the board.
+    fn phase(&self, hold: Hold, cx: &App) -> Phase {
+        let status = self.owner_session(cx).map(|session| session.read(cx).status());
+        phase_of(status, self.model.taken_over || hold.want_taken)
+    }
+
+    /// The task's status changed: once its turn is over the window gets
+    /// out of the way of the board (its chip, or hidden once finished).
     fn follow_turn(&mut self, cx: &mut Context<Self>) {
-        let ended = self.turn_ended(self.control.hold(), cx);
-        if folds(self.was_ended, ended) {
-            self.collapsed = true;
-            self.put_away = true;
+        let now = self.phase(self.control.hold(), cx);
+        match put_away_as(self.was, now) {
+            Some(Away::Chip) => {
+                self.collapsed = true;
+                self.put_away = true;
+                cx.defer(|cx| cx.refresh_windows());
+            }
+            Some(Away::Hidden) => self.hide(cx),
+            None => {}
         }
-        self.was_ended = ended;
+        self.was = now;
         cx.notify();
     }
 
@@ -943,8 +998,16 @@ impl LiveView {
         h_flex()
             .id("browser-live-chip")
             .absolute()
-            .right(px(self.place.right))
-            .top(px(self.place.top))
+            // An ended task's chip docks at the bottom right, clear of
+            // the board's header and tabs; a live one stays where its
+            // window was.
+            .map(|chip| {
+                if ended {
+                    chip.right(px(MARGIN)).bottom(px(MARGIN))
+                } else {
+                    chip.right(px(self.place.right)).top(px(self.place.top))
+                }
+            })
             .h(px(32.))
             .max_w(px(self.place.width))
             .pl(px(10.))
@@ -1081,22 +1144,30 @@ mod tests {
     fn windows_say_ended_once_the_task_stops_running() {
         use dove_agents::Status;
         for running in [Status::Starting, Status::Working, Status::NeedsYou] {
-            assert!(!turn_over(Some(&running), false), "{running:?}: still live");
+            assert_eq!(phase_of(Some(&running), false), Phase::Live, "{running:?}: still live");
         }
-        for over in [Status::Done, Status::Idle, Status::Exited, Status::Failed("x".into())] {
-            assert!(turn_over(Some(&over), false), "{over:?}: ended");
-            assert!(!turn_over(Some(&over), true), "{over:?}: the user has the browser");
+        for resting in [Status::Idle, Status::Interrupted] {
+            assert_eq!(phase_of(Some(&resting), false), Phase::Resting, "{resting:?}: waits for you");
         }
-        assert!(turn_over(None, false), "the task is gone");
+        for over in [Status::Done, Status::Exited, Status::Failed("x".into())] {
+            assert_eq!(phase_of(Some(&over), false), Phase::Over, "{over:?}: finished");
+            assert_eq!(phase_of(Some(&over), true), Phase::Live, "{over:?}: the user has the browser");
+        }
+        assert_eq!(phase_of(None, false), Phase::Over, "the task is gone");
         assert_eq!(ended_line("http://localhost:5175/"), "Ended · localhost:5175");
         assert_eq!(ended_line(""), "Ended");
     }
 
     #[test]
     fn ended_windows_stay_put_away_until_the_agent_browses_again() {
-        assert!(folds(false, true), "the turn ends: fold to the chip");
-        assert!(!folds(true, true), "still over (a redraw, a project switch): no change");
-        assert!(!folds(false, false) && !folds(true, false));
+        assert_eq!(put_away_as(Phase::Live, Phase::Resting), Some(Away::Chip), "waits for you: its chip");
+        assert_eq!(put_away_as(Phase::Live, Phase::Over), Some(Away::Hidden), "Done: gone");
+        assert_eq!(put_away_as(Phase::Resting, Phase::Over), Some(Away::Hidden));
+        for still in [Phase::Live, Phase::Resting, Phase::Over] {
+            assert_eq!(put_away_as(still, still), None, "{still:?} again (a redraw, a project switch): no change");
+            assert_eq!(put_away_as(still, Phase::Live), None);
+        }
+        assert_eq!(put_away_as(Phase::Over, Phase::Resting), None);
         let step = LiveEvent::Step(dove_agent::tools::browser::live::LiveStep {
             call_id: "c".into(),
             op: "click".into(),
@@ -1110,6 +1181,13 @@ mod tests {
         assert!(!wakes(false, &step), "a window the user hid while live stays hidden");
         assert!(!wakes(true, &LiveEvent::Url("http://localhost:5173/".into())));
         assert!(!wakes(true, &LiveEvent::Frame { jpeg: Arc::from(&[][..]), viewport: (1., 1.) }));
+    }
+
+    #[test]
+    fn ended_chips_do_not_pile_up() {
+        assert_eq!(drawn(&[]), Vec::<bool>::new());
+        assert_eq!(drawn(&[false, false]), [true, true], "live windows all show");
+        assert_eq!(drawn(&[true, false, true, true]), [false, true, false, true], "the newest ended chip only");
     }
 
     #[test]
