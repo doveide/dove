@@ -1,7 +1,8 @@
 //! The project picker (frame "Dove IDE · Project picker open"): the top
 //! bar's project chip opens it under the chip. A search field, the open
-//! projects (this window's marked) and the recent ones, each with what its
-//! agents need, then Open folder…, Clone a repository… and New window.
+//! projects (in any window; this window's and another window's marked) and
+//! the recent ones, each with what its agents need, then Open folder…,
+//! Clone a repository… and New window.
 //!
 //! The shell's popups ([`crate::shell::popups`]) own the field, the
 //! selection and the keys; this module says what the picker lists, draws
@@ -32,6 +33,9 @@ pub const WIDTH: Pixels = px(380.);
 pub enum Pick {
     /// Show an open project, or open a recent one here.
     Project { root: PathBuf, open: Option<usize> },
+    /// A project open in another window: that window comes to the front,
+    /// showing it.
+    Window(PathBuf),
     /// A project in a window of its own.
     NewWindow(PathBuf),
     /// Clone the URL typed into the field.
@@ -65,9 +69,18 @@ pub struct Entry {
     pub hue: usize,
     /// Its pill index when open in this window.
     pub open: Option<usize>,
+    /// Open in another window (and not in this one).
+    pub elsewhere: bool,
     /// The project this window shows.
     pub shown: bool,
     pub status: Status,
+}
+
+impl Entry {
+    /// What picking the row does.
+    fn pick(&self) -> Pick {
+        if self.elsewhere { Pick::Window(self.root.clone()) } else { Pick::Project { root: self.root.clone(), open: self.open } }
+    }
 }
 
 /// Everything the picker lists for a query.
@@ -84,22 +97,18 @@ impl Listing {
     /// What each selectable row picks, in the order the keys move through.
     pub fn picks(&self) -> Vec<Pick> {
         let mut picks: Vec<Pick> = self.clone_url.iter().map(|url| Pick::Clone(url.clone())).collect();
-        picks.extend(
-            self.open
-                .iter()
-                .chain(&self.recent)
-                .map(|entry| Pick::Project { root: entry.root.clone(), open: entry.open }),
-        );
+        picks.extend(self.open.iter().chain(&self.recent).map(Entry::pick));
         picks.extend([Pick::OpenFolder, Pick::CloneRepository, Pick::NewProject, Pick::StartScreen]);
         picks
     }
 }
 
 /// What a project row says: a recent project when it was closed; an open
-/// one what its agents need (another project the request itself, when
-/// there is one), how many run, or that it is idle.
-pub fn status_text(status: &ProjectStatus, shown: bool, opened: Option<i64>, now: i64) -> Status {
-    if status.open.is_none() {
+/// one (here or in another window, `elsewhere`) what its agents need
+/// (another project the request itself, when there is one), how many run,
+/// or that it is idle.
+pub fn status_text(status: &ProjectStatus, shown: bool, elsewhere: bool, opened: Option<i64>, now: i64) -> Status {
+    if status.open.is_none() && !elsewhere {
         let text = match opened {
             Some(then) => format!("closed {}", short_ago(then, now)),
             None => "closed".into(),
@@ -149,11 +158,13 @@ pub fn listing(query: &str, window: &Window, cx: &App) -> Listing {
     let shell = shell.read(cx);
     let shown = (!shell.dashboard_shown && !shell.projects.is_empty()).then(|| shell.set.active());
     let now = super::status::now_secs();
+    let other_windows = shell.open_in_other_windows(cx);
     let entries: Vec<Entry> = shell
         .statuses
         .iter()
         .map(|status| {
             let is_shown = status.open.is_some() && status.open == shown;
+            let elsewhere = status.open.is_none() && other_windows.iter().any(|root| dove_os::paths::same_path(root, &status.root));
             let opened = shell.recent.iter().find(|recent| dove_os::paths::same_path(&recent.path, &status.root)).map(|recent| recent.opened);
             Entry {
                 root: status.root.clone(),
@@ -162,8 +173,9 @@ pub fn listing(query: &str, window: &Window, cx: &App) -> Listing {
                 letter: status.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default().into(),
                 hue: status.hue,
                 open: status.open,
+                elsewhere,
                 shown: is_shown,
-                status: status_text(status, is_shown, opened, now),
+                status: status_text(status, is_shown, elsewhere, opened, now),
             }
         })
         .collect();
@@ -187,7 +199,7 @@ fn filter(entries: Vec<Entry>, query: &str, cloning: Vec<(SharedString, SharedSt
             .map(|hit| entries[hit.ix].clone())
             .collect()
     };
-    let (open, recent) = ordered.into_iter().partition(|entry| entry.open.is_some());
+    let (open, recent) = ordered.into_iter().partition(|entry| entry.open.is_some() || entry.elsewhere);
     Listing { open, recent, cloning, clone_url }
 }
 
@@ -199,6 +211,7 @@ pub fn run(pick: Pick, window: &mut Window, cx: &mut App) {
     shell.update(cx, |shell: &mut ProjectShell, cx| match pick {
         Pick::Project { open: Some(ix), .. } => shell.activate(ix, window, cx),
         Pick::Project { root, open: None } => shell.open(root, window, cx),
+        Pick::Window(root) => shell.show_elsewhere(root, window, cx),
         Pick::NewWindow(root) => shell.open_in_new_window(root, window, cx),
         Pick::Clone(url) => shell.show_clone(Some(url), window, cx),
         Pick::OpenFolder => shell.pick_folder(window, cx),
@@ -344,7 +357,7 @@ fn project_row(
     on_hover: &Rc<dyn Fn(usize, &mut Window, &mut App)>,
     t: &Tokens,
 ) -> Stateful<Div> {
-    let pick = Pick::Project { root: entry.root.clone(), open: entry.open };
+    let pick = entry.pick();
     let (on_click, on_move) = (on_pick.clone(), on_hover.clone());
     let new_window = on_pick.clone();
     let root = entry.root.clone();
@@ -385,12 +398,15 @@ fn project_row(
                         )
                         .when(entry.shown, |this| {
                             this.child(div().flex_none().text_size(px(11.)).text_color(t.blue).child("this window"))
+                        })
+                        .when(entry.elsewhere, |this| {
+                            this.child(div().flex_none().text_size(px(11.)).text_color(t.text_muted).child("in another window"))
                         }),
                 )
                 .child(div().truncate().text_size(px(11.)).text_color(t.text_muted).child(entry.path.clone())),
         )
         .child(div().flex_1())
-        .when(selected && !entry.shown, |this| {
+        .when(selected && !entry.shown && !entry.elsewhere, |this| {
             this.child(
                 div()
                     .id(("project-picker-new-window", ix))
@@ -430,7 +446,7 @@ fn project_row(
                 })
                 .map(|this| match entry.status.dot {
                     Some(tone) => this.child(kit::dot(tone.color(t))),
-                    None if entry.open.is_none() => this.child(kit::dot(t.text_faint)),
+                    None if entry.open.is_none() && !entry.elsewhere => this.child(kit::dot(t.text_faint)),
                     None => this,
                 })
                 .child(entry.status.text.clone()),
@@ -525,19 +541,26 @@ mod tests {
 
     #[test]
     fn a_row_says_what_waits_then_what_runs_then_idle() {
-        let needs = status_text(&status(Some(0), 1, 2), true, None, 0);
+        let needs = status_text(&status(Some(0), 1, 2), true, false, None, 0);
         assert_eq!((needs.text.as_str(), needs.dot, needs.needs), ("1 needs you", Some(Tone::Needs), true));
-        assert_eq!(status_text(&status(Some(1), 3, 0), false, None, 0).text, "3 need you");
-        let running = status_text(&status(Some(1), 0, 2), false, None, 0);
+        assert_eq!(status_text(&status(Some(1), 3, 0), false, false, None, 0).text, "3 need you");
+        let running = status_text(&status(Some(1), 0, 2), false, false, None, 0);
         assert_eq!((running.text.as_str(), running.dot), ("2 working", Some(Tone::Good)));
-        assert_eq!(status_text(&status(Some(1), 0, 0), false, None, 0).text, "idle");
+        assert_eq!(status_text(&status(Some(1), 0, 0), false, false, None, 0).text, "idle");
     }
 
     #[test]
     fn a_recent_project_says_when_it_was_closed() {
         let now = 1_000_000;
-        assert_eq!(status_text(&status(None, 0, 0), false, Some(now - 2 * 86_400 - 30), now).text, "closed 2d ago");
-        assert_eq!(status_text(&status(None, 0, 0), false, Some(now - 300), now).text, "closed 5m ago");
+        assert_eq!(status_text(&status(None, 0, 0), false, false, Some(now - 2 * 86_400 - 30), now).text, "closed 2d ago");
+        assert_eq!(status_text(&status(None, 0, 0), false, false, Some(now - 300), now).text, "closed 5m ago");
+    }
+
+    #[test]
+    fn a_project_open_in_another_window_reads_as_open() {
+        let now = 1_000_000;
+        assert_eq!(status_text(&status(None, 0, 0), false, true, Some(now - 60), now).text, "idle");
+        assert_eq!(status_text(&status(None, 0, 2), false, true, Some(now - 60), now).text, "2 working");
     }
 
     fn entry(name: &str, open: Option<usize>) -> Entry {
@@ -548,6 +571,7 @@ mod tests {
             letter: "X".into(),
             hue: 0,
             open,
+            elsewhere: false,
             shown: false,
             status: Status { text: "idle".into(), dot: None, needs: false },
         }
@@ -566,5 +590,18 @@ mod tests {
         let listing = filter(entries, "https://github.com/doveide/dove.git", Vec::new());
         assert!(matches!(listing.picks()[0], Pick::Clone(_)));
         assert_eq!(listing.open.len(), 2);
+    }
+
+    #[test]
+    fn a_project_open_in_another_window_is_open_now_and_brings_its_window() {
+        let there = Entry { elsewhere: true, ..entry("there", None) };
+        let listing = filter(vec![entry("dove", Some(0)), there, entry("aracari", None)], "", Vec::new());
+        let open: Vec<&str> = listing.open.iter().map(|entry| entry.name.as_ref()).collect();
+        assert_eq!(open, ["dove", "there"]);
+        assert_eq!(listing.recent.len(), 1);
+        let picks = listing.picks();
+        assert_eq!(picks[0], Pick::Project { root: PathBuf::from("/code/dove"), open: Some(0) });
+        assert_eq!(picks[1], Pick::Window(PathBuf::from("/code/there")));
+        assert_eq!(picks[2], Pick::Project { root: PathBuf::from("/code/aracari"), open: None });
     }
 }

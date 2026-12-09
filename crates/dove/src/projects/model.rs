@@ -424,22 +424,21 @@ pub fn short_ago(secs: u64) -> String {
     }
 }
 
-/// The open projects (with their index), then the recent ones that are not
-/// open, each with when it was last opened.
-pub fn candidates(open: &[PathBuf], recent: &[RecentProject]) -> Vec<(PathBuf, Option<usize>, i64)> {
-    let mut out: Vec<(PathBuf, Option<usize>, i64)> = open
-        .iter()
-        .enumerate()
-        .map(|(ix, root)| {
-            let opened = recent
-                .iter()
-                .find(|project| same_path(&project.path, root))
-                .map_or(i64::MAX, |project| project.opened);
-            (root.clone(), Some(ix), opened)
-        })
-        .collect();
+/// The projects open here (with their index), then those open in other
+/// windows (`elsewhere`), then the recent ones open in no window, each with
+/// when it was last opened.
+pub fn candidates(open: &[PathBuf], elsewhere: &[PathBuf], recent: &[RecentProject]) -> Vec<(PathBuf, Option<usize>, i64)> {
+    let opened = |root: &Path| recent.iter().find(|project| same_path(&project.path, root)).map_or(i64::MAX, |project| project.opened);
+    let mut out: Vec<(PathBuf, Option<usize>, i64)> =
+        open.iter().enumerate().map(|(ix, root)| (root.clone(), Some(ix), opened(root))).collect();
+    let listed = |out: &[(PathBuf, Option<usize>, i64)], root: &Path| out.iter().any(|(kept, _, _)| same_path(kept, root));
+    for root in elsewhere {
+        if !listed(&out, root) {
+            out.push((root.clone(), None, opened(root)));
+        }
+    }
     for project in recent {
-        if !open.iter().any(|root| same_path(root, &project.path)) {
+        if !listed(&out, &project.path) {
             out.push((project.path.clone(), None, project.opened));
         }
     }
@@ -1080,7 +1079,7 @@ mod tests {
         );
         assert_eq!(stored.pinned, vec![p("/private/tmp/alpha")]);
         // Open, it is no recent project besides.
-        let rows = candidates(&stored.open, &stored.recent);
+        let rows = candidates(&stored.open, &[], &stored.recent);
         assert_eq!(rows.iter().map(|(root, open, _)| (root.clone(), *open)).collect::<Vec<_>>(), vec![(p("/private/tmp/alpha"), Some(0)), (p("/code/beta"), Some(1))]);
     }
 
@@ -1100,9 +1099,17 @@ mod tests {
             RecentProject { path: p("/c"), opened: 9 },
             RecentProject { path: p("/old"), opened: 5 },
             RecentProject { path: p("/k"), opened: 3 },
+            RecentProject { path: p("/there"), opened: 2 },
         ];
-        let list = candidates(&open, &recent);
-        assert_eq!(list, vec![(p("/k"), Some(0), 3), (p("/c"), Some(1), 9), (p("/old"), None, 5)]);
+        let list = candidates(&open, &[], &recent);
+        assert_eq!(list, vec![(p("/k"), Some(0), 3), (p("/c"), Some(1), 9), (p("/old"), None, 5), (p("/there"), None, 2)]);
+        // Open in another window: after this window's, before the recent
+        // ones, listed once.
+        let list = candidates(&open, &[p("/there"), p("/new"), p("/k")], &recent);
+        assert_eq!(
+            list,
+            vec![(p("/k"), Some(0), 3), (p("/c"), Some(1), 9), (p("/there"), None, 2), (p("/new"), None, i64::MAX), (p("/old"), None, 5)]
+        );
     }
 
     #[test]
