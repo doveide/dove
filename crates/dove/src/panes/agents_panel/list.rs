@@ -459,9 +459,12 @@ impl TasksList {
         });
         let hover = t.veil(0x0a);
         let session = task.session.clone();
-        // Held before it began: by Tasks at once, or by the budget.
+        // Held before it began: by Tasks at once, or by the budget. Or cut
+        // off when dove closed, waiting for Resume.
         let held = if task.queued {
             Some(crate::ai::queue::waiting_label())
+        } else if let Some(cut) = task.session.read(cx).interruption() {
+            Some(cut.line())
         } else {
             tasks::budget::holds(&task.session, cx).then(|| "Paused · budget reached".to_string())
         };

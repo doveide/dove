@@ -53,9 +53,10 @@ impl Column {
 
 /// The column of a task whose session is in `status`, from whether it waits
 /// on you, whether any of its agents works, how many changed files are
-/// still pending and whether you reviewed them.
+/// still pending and whether you reviewed them. One dove's closing cut off
+/// waits for your Resume.
 pub fn column(status: &Status, needs_you: bool, working: bool, pending_files: usize, reviewed: bool) -> Column {
-    if needs_you || matches!(status, Status::NeedsYou) {
+    if needs_you || matches!(status, Status::NeedsYou | Status::Interrupted) {
         Column::NeedsYou
     } else if working || matches!(status, Status::Working | Status::Starting) {
         Column::Working
@@ -231,7 +232,7 @@ fn project_filter(root: Option<&std::path::Path>) -> impl Fn(&AgentSession) -> b
 /// [`project_filter`]'s rule: a task working in `cwd` is the project's at
 /// `root` (none: every task is) when it works in the project or in its
 /// task worktrees' folder `trees`.
-fn belongs(root: Option<&std::path::Path>, trees: Option<&std::path::Path>, cwd: &std::path::Path) -> bool {
+pub(crate) fn belongs(root: Option<&std::path::Path>, trees: Option<&std::path::Path>, cwd: &std::path::Path) -> bool {
     use dove_os::paths::within;
     root.is_none_or(|root| within(root, cwd)) || trees.is_some_and(|trees| within(trees, cwd))
 }
@@ -727,7 +728,8 @@ pub fn reload_default_permission(cx: &mut App) {
 }
 
 /// Watch the project's tasks: each new session runs on the default
-/// permission (sent to its runtime) until its task picks another, and the
+/// permission (sent to its runtime), a reopened chat on Ask
+/// ([`first_permission`]), until its task picks another, and the
 /// monthly budget holds them once reached ([`budget`]). Once.
 pub fn init(cx: &mut App) {
     budget::init(cx);
@@ -744,15 +746,24 @@ pub fn init(cx: &mut App) {
             sessions.into_iter().filter(|session| !known.modes.contains_key(&session.entity_id())).collect();
         let default = known.default;
         for session in fresh {
-            set_permission(&session, default, cx);
+            let permission = first_permission(session.read(cx).session_id().is_some(), default);
+            set_permission(&session, permission, cx);
         }
     });
     cx.default_global::<Permissions>().watching = Some(watching);
     let sessions: Vec<Entity<AgentSession>> = store.read(cx).sessions().to_vec();
     let default = default_permission(cx);
     for session in sessions {
-        set_permission(&session, default, cx);
+        let permission = first_permission(session.read(cx).session_id().is_some(), default);
+        set_permission(&session, permission, cx);
     }
+}
+
+/// The permission a session dove hasn't seen yet runs on: a new task the
+/// config's `default`; a saved chat opened again (`resumed`, it has its id
+/// from the start) Ask, unless whoever opened it set its own choice first.
+fn first_permission(resumed: bool, default: Permission) -> Permission {
+    if resumed { Permission::Ask } else { default }
 }
 
 /// Run `session`'s agents on `permission` from now on: a call waiting on
@@ -1942,5 +1953,19 @@ mod tests {
         assert_eq!(super::local_name("qwen2.5-coder:latest"), "qwen 2.5-coder");
         assert_eq!(super::local_name("mistral"), "mistral");
         assert_eq!(super::local_name("gemma3:4b-it-q4"), "gemma 3 4b-it-q4");
+    }
+
+    #[test]
+    fn a_task_cut_off_by_quitting_needs_you() {
+        assert_eq!(column(&Status::Interrupted, false, false, 3, false), Column::NeedsYou, "not Ready to review");
+        assert_eq!(column(&Status::Interrupted, false, false, 0, false), Column::NeedsYou, "not Done");
+    }
+
+    #[test]
+    fn a_reopened_chat_comes_back_on_ask_and_a_new_task_on_the_default() {
+        use super::{Permission, first_permission};
+        assert_eq!(first_permission(true, Permission::AlwaysAllow), Permission::Ask);
+        assert_eq!(first_permission(false, Permission::AlwaysAllow), Permission::AlwaysAllow);
+        assert_eq!(first_permission(false, Permission::Ask), Permission::Ask);
     }
 }
