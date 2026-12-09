@@ -323,7 +323,8 @@ fn glob(pattern: &str, text: &str) -> bool {
 }
 
 /// The simple commands of a command line: split at `&&`, `||`, `;`, `|`,
-/// `&` and new lines outside quotes.
+/// `&` and new lines outside quotes. The `&` of a redirection (`2>&1`,
+/// `<&0`, `&>file`) separates nothing.
 fn segments(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
@@ -342,6 +343,7 @@ fn segments(line: &str) -> Vec<String> {
                     quote = Some(c);
                     current.push(c);
                 },
+                '&' if current.ends_with(['>', '<']) || chars.peek() == Some(&'>') => current.push(c),
                 ';' | '\n' | '|' | '&' => {
                     if matches!(c, '|' | '&') && chars.peek() == Some(&c) {
                         chars.next();
@@ -795,5 +797,18 @@ mod tests {
         assert_eq!(rules.judge("bash", &delete, Tier::Exec, false, &[]).policy, Policy::Allow, "the project's Allow");
         assert_eq!(user.judge("bash", &delete, Tier::Exec, false, &[]).policy, Policy::Prompt, "elsewhere the user's Ask");
         assert_eq!(rules.run, Some(Policy::Deny), "what the project leaves alone stays the user's");
+    }
+
+    #[test]
+    fn a_redirection_is_part_of_its_command() {
+        let allowed = rules(json!({ "run": "ask", "allowedCommands": ["cargo test *", "tail *"] }));
+        let policy = |line: &str| command(&allowed, line).policy;
+        assert_eq!(policy("cargo test 2>&1 | tail -20"), Policy::Allow);
+        assert_eq!(policy("cargo test &> log.txt"), Policy::Allow);
+        assert_eq!(policy("cargo test >&2"), Policy::Allow);
+        assert_eq!(policy("cargo test 2>&1 | head -5"), Policy::Prompt, "every command must be allowed");
+        assert_eq!(policy("cargo test & make"), Policy::Prompt, "a lone `&` still separates");
+        assert_eq!(policy("cargo test 2>&1 && make"), Policy::Prompt);
+        assert_eq!(segments("a 2>&1 | b &>/dev/null & c"), ["a 2>&1", "b &>/dev/null", "c"]);
     }
 }

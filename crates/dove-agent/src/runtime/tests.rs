@@ -5509,3 +5509,38 @@ fn an_outage_that_never_clears_is_sent_again_only_so_often() {
     h.until_status(Status::Done);
     assert_eq!(sent(&h), tries + 4);
 }
+
+/// A permission changed in Settings › Agents (config.json) reaches a
+/// running session from its next tool call, not only the mode.
+#[test]
+fn a_permission_change_reaches_the_running_session() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let tool_runs = runs.clone();
+    let mut setup = Setup::new(move |ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        if matches!(ctx.messages.last(), Some(Message::ToolResult(_))) {
+            reply(sink, vec![text("done")], StopReason::Stop);
+        } else {
+            let n = user_texts(ctx).len();
+            reply(sink, vec![call(&format!("rm-{n}"), "bash", json!({ "command": "rm notes.txt" }))], StopReason::ToolUse);
+        }
+    });
+    setup.config = Some(json!({ "approvals": { "mode": "ask", "delete": "allow" } }));
+    setup.tools = Some(Box::new(move || vec![Arc::new(RunTool { runs: tool_runs.clone() }) as Arc<dyn Tool>]));
+    let mut h = Harness::start(setup);
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "one".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "deleting is allowed");
+
+    // "Deleting files" set to Never while the session is open.
+    std::thread::sleep(Duration::from_millis(20));
+    let config = json!({ "approvals": { "mode": "ask", "delete": "deny" } });
+    std::fs::write(h.dir.join("agent").join("config.json"), config.to_string()).unwrap();
+    h.send(Command::Prompt { text: "two".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "the new Never refused it");
+    assert!(!h.seen.iter().any(|e| matches!(e, Event::ApprovalRequested(_))), "nothing asked");
+}

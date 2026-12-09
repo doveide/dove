@@ -2218,6 +2218,7 @@ impl Agent {
         let live = self.shared.live_settings();
         self.policy.mode = live.approval.mode;
         self.policy.per_tool = live.approval.per_tool;
+        self.policy.rules = live.approval.rules;
         if self.child.is_none() && !self.thinking_explicit {
             self.apply_thinking(live.default_thinking);
         }

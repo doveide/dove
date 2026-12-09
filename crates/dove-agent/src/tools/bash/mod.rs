@@ -32,7 +32,7 @@ use dove_os::process::{ProcessTree, Spawned};
 use serde_json::json;
 
 pub use checks::CheckRuns;
-pub(crate) use env::session_command;
+pub(crate) use env::{keys_removed, session_command};
 pub use env::set_user_env;
 pub use shell::{Shell, ShellKind, shell};
 pub(crate) use checks::outcome as check_outcome;
@@ -711,6 +711,7 @@ fn description(shell: &Shell, in_session: bool) -> String {
          Nothing is interactive: stdin is closed, pagers print straight through, editors exit at once, and git, package managers and cloud CLIs are told not to prompt (`CI=true`, `GIT_TERMINAL_PROMPT=0`, `TERM=dumb`, `NO_COLOR=1`). A program that asks anyway reads the end of its input instead of an answer; when it fails for that, the result names the question{stopped}. Then run it again so that it doesn't ask, or start it with the `service` tool and answer with `send`.{kept}{dialog}\n\
          Processes left in the background (`&`, `nohup`) are stopped when the command finishes; start servers and watchers with the `service` tool.\n\
          Put scratch files in `$TMPDIR` (also `TMP` and `TEMP`): a folder of this session's own, deleted when it ends.\n\
+         {keys}\n\
          Long output is cut down to its start and end (mostly the end when the command fails), with colors and progress redraws removed and repeated lines merged; a test or build command that is the whole command line and passes comes back as its summary lines (counts, timing). The full output is then saved as `artifact://<id>`; open it with `read`. A test or build inside a longer line (a pipe, `&&`, `;`) gets a `[check: …]` line with its own exit status, and one run again on files unchanged since its last run says so.\n\
          \n\
          Example: {{\"command\": \"cargo test -p parser\", \"cwd\": \"crates\", \"timeout\": 600}}\n\
@@ -718,6 +719,7 @@ fn description(shell: &Shell, in_session: bool) -> String {
          Avoid trimming output yourself with `| head` or `| tail`: it hides the errors you need, and the tool already shortens output while keeping all of it.\n",
         DEFAULT_TIMEOUT / 60,
         MAX_TIMEOUT / 60,
+        keys = env::keys_removed(),
     );
     text.push('\n');
     text.push_str(&match shell.kind {
