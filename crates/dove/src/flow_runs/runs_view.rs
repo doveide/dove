@@ -469,7 +469,9 @@ impl RunsView {
         let by_icon = match by {
             runs::StartedBy::Task => IconName::ListChecks,
             runs::StartedBy::TryIt => IconName::Play,
-            runs::StartedBy::PrComment { .. } => IconName::GitPullRequest,
+            runs::StartedBy::PrComment { .. } | runs::StartedBy::PullRequest { .. } => IconName::GitPullRequest,
+            runs::StartedBy::Merge { .. } => IconName::GitMerge,
+            runs::StartedBy::Issue { .. } => IconName::CircleDot,
             runs::StartedBy::Schedule => IconName::Clock,
             runs::StartedBy::FileSave => IconName::Save,
         };

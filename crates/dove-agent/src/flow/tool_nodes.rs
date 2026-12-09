@@ -127,9 +127,14 @@ fn outcome_line(text: &str, ok: bool) -> String {
     }
 }
 
-/// Open a pull request for what the run changed: a new branch when on the
-/// default one, a commit of the working tree (message written by the light
-/// model), push, then `gh pr create`. The PR's URL is the output.
+/// What the pull-request node runs, as it is approved: judged as this
+/// command line, so its push asks like any other.
+const PR_COMMAND: &str = "git add -A && git switch -c <branch> && git commit && git push -u origin <branch> && gh pr create";
+
+/// Open a pull request for what the run changed: a new branch unless on
+/// one known not to be the default, a commit of the working tree (message
+/// written by the light model), push, then `gh pr create`. The PR's URL is
+/// the output.
 fn open_pull_request(
     run: &FlowRun,
     title: &str,
@@ -140,53 +145,59 @@ fn open_pull_request(
     abort: &AbortSignal,
 ) -> (bool, String, Option<Json>) {
     let item = Item::new(run, title, ToolKind::Execute);
+    // Both found before anything changes: a dove started from the Finder
+    // or a desktop menu may not have them on its `PATH`.
+    let (Some(git), Some(gh)) = (dove_os::paths::find_program("git"), dove_os::paths::find_program("gh")) else {
+        let error = "Opening a pull request needs `git` and GitHub's `gh`; dove can't find them.".to_owned();
+        item.finish(run, false, &error, None);
+        return (false, error, None);
+    };
     let tier = ToolTier { tier: Tier::Exec, override_reason: None };
-    let shown = "git switch -c <branch> && git commit && git push -u && gh pr create";
-    if let Err(error) = approve(run, "bash", &tier, title, Some(shown.to_owned()), &item.call.id, abort) {
+    if let Err(error) = approve(run, "bash", &json!({ "command": PR_COMMAND }), &tier, title, Some(PR_COMMAND.to_owned()), &item.call.id, abort) {
         item.finish(run, false, &error, None);
         return (false, error, None);
     }
-    let exec = |program: &str, args: &[&str]| -> Result<String, String> {
-        let output = Process::new(program).args(args).current_dir(cwd).output().map_err(|error| format!("can't run {program}: {error}"))?;
+    let exec = |program: &Path, args: &[&str]| -> Result<String, String> {
+        let output = Process::new(program).args(args).current_dir(cwd).output().map_err(|error| format!("can't run {}: {error}", program.display()))?;
         let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         if output.status.success() { Ok(text) } else { Err(text.trim().to_owned()) }
     };
     let result = (|| -> Result<String, String> {
-        exec("git", &["add", "-A"])?;
-        let staged = exec("git", &["diff", "--staged", "--stat"])?;
+        exec(&git, &["add", "-A"])?;
+        let staged = exec(&git, &["diff", "--staged", "--stat"])?;
         let message = if staged.trim().is_empty() {
             None
         } else {
             let written = written_message(run, &staged, changes, abort);
             Some(if written.trim().is_empty() { format!("{}: changes", run.compiled.flow.name) } else { written })
         };
-        let branch = exec("git", &["rev-parse", "--abbrev-ref", "HEAD"])?.trim().to_owned();
-        let default = exec("git", &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
-            .map(|head| head.trim().trim_start_matches("origin/").to_owned())
-            .unwrap_or_else(|_| "main".to_owned());
+        let branch = exec(&git, &["rev-parse", "--abbrev-ref", "HEAD"])?.trim().to_owned();
+        let default = exec(&git, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+            .ok()
+            .map(|head| head.trim().trim_start_matches("origin/").to_owned());
         let subject = match (pr_title.trim(), &message) {
             ("", Some(message)) => first_line(message, "Changes"),
             ("", None) => run.compiled.flow.name.clone(),
             (title, _) => report::render(title, &report::Vars::of_input(run, changes)),
         };
-        let branch = if branch == default || branch == "HEAD" {
+        let branch = if needs_own_branch(&branch, default.as_deref()) {
             let new = pr_branch(&subject);
-            exec("git", &["switch", "-c", &new])?;
+            exec(&git, &["switch", "-c", &new])?;
             new
         } else {
             branch
         };
         if let Some(message) = &message {
             item.progress(run, &format!("{}\n", first_line(message, "")));
-            exec("git", &["commit", "-m", message.trim()])?;
+            exec(&git, &["commit", "-m", message.trim()])?;
         }
-        item.progress(run, &exec("git", &["push", "-u", "origin", &branch])?);
+        item.progress(run, &exec(&git, &["push", "-u", "origin", &branch])?);
         let body = tail(changes.text.trim(), 6000).to_owned();
         let mut args = vec!["pr", "create", "--title", subject.as_str(), "--body", body.as_str(), "--head", branch.as_str()];
         if draft {
             args.push("--draft");
         }
-        let created = exec("gh", &args)?;
+        let created = exec(&gh, &args)?;
         Ok(created.lines().rev().find(|line| line.trim().starts_with("http")).unwrap_or(created.trim()).trim().to_owned())
     })();
     match result {
@@ -199,6 +210,13 @@ fn open_pull_request(
             (false, error, None)
         },
     }
+}
+
+/// Whether the pull-request node makes its own branch: on the default
+/// branch, on none (a detached `HEAD`), or when the default isn't known
+/// (`origin/HEAD` unset), as `branch` may be it.
+fn needs_own_branch(branch: &str, default: Option<&str>) -> bool {
+    branch == "HEAD" || default.is_none_or(|default| default == branch)
 }
 
 /// A branch name from a PR's title: `flow/reverse-sub-140021a0`.
@@ -225,7 +243,7 @@ fn call(run: &FlowRun, title: &str, name: &str, args: Json, cwd: &Path, abort: &
         return (false, format!("The `{name}` tool isn't available in this session."), None);
     };
     let item = Item::new(run, title, ToolKind::Execute);
-    if let Err(error) = approve(run, name, &tool.tier_in(&args, cwd), title, approval_detail(&args), &item.call.id, abort) {
+    if let Err(error) = approve(run, name, &args, &tool.tier_in(&args, cwd), title, approval_detail(&args), &item.call.id, abort) {
         item.finish(run, false, &error, None);
         return (false, error, None);
     }
@@ -286,7 +304,7 @@ fn commit(
     let item = Item::new(run, title, ToolKind::Execute);
     let command = if push { "git add -A && git commit && git push" } else { "git add -A && git commit" };
     let tier = ToolTier { tier: Tier::Exec, override_reason: None };
-    if let Err(error) = approve(run, "bash", &tier, title, Some(command.to_owned()), &item.call.id, abort) {
+    if let Err(error) = approve(run, "bash", &json!({ "command": command }), &tier, title, Some(command.to_owned()), &item.call.id, abort) {
         item.finish(run, false, &error, None);
         return (false, error, None);
     }
@@ -360,7 +378,7 @@ fn mcp(
     let name = mcp_tool_name(server, tool);
     let item = Item::new(run, title, ToolKind::Other);
     let tier = ToolTier { tier: Tier::Write, override_reason: None };
-    if let Err(error) = approve(run, &name, &tier, title, Some(serde_json::to_string_pretty(&args).unwrap_or_default()), &item.call.id, abort) {
+    if let Err(error) = approve(run, &name, &Json::Object(args.clone()), &tier, title, Some(serde_json::to_string_pretty(&args).unwrap_or_default()), &item.call.id, abort) {
         item.finish(run, false, &error, None);
         return (false, error, None);
     }
@@ -395,10 +413,13 @@ impl Tool for HubCall<'_> {
     }
 }
 
-/// The session's policy on `tool`: allowed, denied, or asked on the desk.
+/// The session's policy on `tool` called with `args`: allowed, denied, or
+/// asked on the desk.
+#[allow(clippy::too_many_arguments)] // the call, what it shows, its item and the run's abort, as `decide_call` and `approval_request` take them
 pub(super) fn approve(
     run: &FlowRun,
     tool: &str,
+    args: &Json,
     tier: &ToolTier,
     title: &str,
     detail: Option<String>,
@@ -406,7 +427,7 @@ pub(super) fn approve(
     abort: &AbortSignal,
 ) -> Result<(), String> {
     let policy = run.spawner.get().map_or_else(|| run.cx.shared.settings.approval.clone(), |spawner| spawner.policy.clone());
-    match policy.decide(tool, tier) {
+    match policy.decide_call(tool, args, tier, Some(&run.cx.cwd)) {
         Decision::Allow => Ok(()),
         Decision::Deny(reason) => Err(reason),
         Decision::Prompt { reason } => {
@@ -484,7 +505,12 @@ impl Item {
 
 #[cfg(test)]
 mod tests {
-    use super::outcome_line;
+    use super::{PR_COMMAND, needs_own_branch, outcome_line};
+    use crate::{
+        ApprovalMode,
+        approval::{ApprovalPolicy, Decision},
+        tools::{Tier, ToolTier},
+    };
 
     #[test]
     fn a_checks_outcome_counts_its_tests() {
@@ -494,5 +520,23 @@ mod tests {
         assert_eq!(outcome_line("===== 1 failed, 9 passed in 0.31s =====", false), "1 of 10 failed");
         assert_eq!(outcome_line("Tests:       11 passed, 11 total", true), "11 tests pass");
         assert_eq!(outcome_line("Built in 3s\nwarning: unused", true), "Built in 3s");
+    }
+
+    #[test]
+    fn a_pull_request_makes_its_own_branch_unless_on_a_known_other_one() {
+        assert!(needs_own_branch("main", Some("main")));
+        assert!(needs_own_branch("HEAD", Some("main")), "a detached HEAD");
+        assert!(needs_own_branch("master", None), "origin/HEAD unset: master may be the default");
+        assert!(needs_own_branch("feat/x", None));
+        assert!(!needs_own_branch("feat/x", Some("main")));
+    }
+
+    #[test]
+    fn a_pull_request_asks_as_a_push_even_when_bash_is_allowed() {
+        let policy = ApprovalPolicy::new(ApprovalMode::Yolo);
+        policy.grant("bash");
+        let tier = ToolTier { tier: Tier::Exec, override_reason: None };
+        let decision = policy.decide_call("bash", &serde_json::json!({ "command": PR_COMMAND }), &tier, None);
+        assert!(matches!(decision, Decision::Prompt { reason: Some(_) }), "{decision:?}");
     }
 }

@@ -6,7 +6,8 @@
 //! the [`RunHead`] on the first line, then one [`Stamped`] event per line,
 //! appended as the run goes, so a crash keeps everything up to it (a cut
 //! last line is skipped). Runs older than [`KEEP_DAYS`] are dropped when the
-//! list is read. The runtime writes ([`RunStore::begin`], [`RunWriter`]);
+//! list is read, and every flow's when dove starts ([`RunStore::prune`]).
+//! The runtime writes ([`RunStore::begin`], [`RunWriter`]);
 //! the Runs tab reads and derives everything it shows from the events
 //! ([`RunRecord`]'s methods, [`stats`], [`compare`]).
 
@@ -75,6 +76,12 @@ pub enum StartedBy {
     Task,
     TryIt,
     PrComment { pr: Option<u64> },
+    /// A pull request opened (On PR).
+    PullRequest { pr: Option<u64> },
+    /// A pull request merged (On merge).
+    Merge { pr: Option<u64> },
+    /// A new issue (On issue).
+    Issue { issue: Option<u64> },
     Schedule,
     FileSave,
 }
@@ -87,6 +94,12 @@ impl StartedBy {
             StartedBy::TryIt => "Try it".into(),
             StartedBy::PrComment { pr: Some(pr) } => format!("PR #{pr}"),
             StartedBy::PrComment { pr: None } => "PR comment".into(),
+            StartedBy::PullRequest { pr: Some(pr) } => format!("PR #{pr} opened"),
+            StartedBy::PullRequest { pr: None } => "PR opened".into(),
+            StartedBy::Merge { pr: Some(pr) } => format!("PR #{pr} merged"),
+            StartedBy::Merge { pr: None } => "Merge".into(),
+            StartedBy::Issue { issue: Some(issue) } => format!("Issue #{issue}"),
+            StartedBy::Issue { issue: None } => "Issue".into(),
             StartedBy::Schedule => "Schedule".into(),
             StartedBy::FileSave => "File save".into(),
         }
@@ -99,6 +112,12 @@ impl StartedBy {
             StartedBy::TryIt => "Started from Try it".into(),
             StartedBy::PrComment { pr: Some(pr) } => format!("Started from a comment on PR #{pr}"),
             StartedBy::PrComment { pr: None } => "Started from a PR comment".into(),
+            StartedBy::PullRequest { pr: Some(pr) } => format!("Started when PR #{pr} opened"),
+            StartedBy::PullRequest { pr: None } => "Started when a PR opened".into(),
+            StartedBy::Merge { pr: Some(pr) } => format!("Started when PR #{pr} merged"),
+            StartedBy::Merge { pr: None } => "Started by a merge".into(),
+            StartedBy::Issue { issue: Some(issue) } => format!("Started from issue #{issue}"),
+            StartedBy::Issue { issue: None } => "Started from a new issue".into(),
             StartedBy::Schedule => "Started on schedule".into(),
             StartedBy::FileSave => "Started by a file save".into(),
         }
@@ -265,8 +284,12 @@ impl RunStore {
     }
 
     /// The next `#n` of `flow`: a counter beside its runs, so a deleted
-    /// run's number is never given again.
+    /// run's number is never given again. Taken under a lock on
+    /// `next.lock`, so two runs starting at once (in this dove or another)
+    /// never get the same one.
     fn take_number(&self, flow: &FlowId) -> io::Result<u32> {
+        let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(self.flow_dir(flow).join("next.lock"))?;
+        lock.lock()?;
         let counter = self.flow_dir(flow).join("next");
         let stored = fs::read_to_string(&counter).ok().and_then(|text| text.trim().parse::<u32>().ok());
         let next = match stored {
@@ -289,6 +312,27 @@ impl RunStore {
             keep
         });
         runs
+    }
+
+    /// Delete the runs older than [`KEEP_DAYS`] at `now_ms` of every flow,
+    /// also of flows deleted or no longer listed (only each file's head is
+    /// read).
+    pub fn prune(&self, now_ms: i64) {
+        let Ok(flows) = fs::read_dir(&self.dir) else { return };
+        for flow in flows.flatten() {
+            let Ok(runs) = fs::read_dir(flow.path()) else { continue };
+            for run in runs.flatten().map(|run| run.path()).filter(|path| path.extension().is_some_and(|ext| ext == "jsonl")) {
+                let Ok(file) = fs::File::open(&run) else { continue };
+                let mut head = String::new();
+                if io::BufRead::read_line(&mut io::BufReader::new(file), &mut head).is_err() {
+                    continue;
+                }
+                let Ok(head) = serde_json::from_str::<RunHead>(&head) else { continue };
+                if now_ms - head.started_at >= KEEP_DAYS * DAY_MS {
+                    let _ = fs::remove_file(&run);
+                }
+            }
+        }
     }
 
     fn list_all(&self, flow: &FlowId) -> Vec<RunRecord> {
