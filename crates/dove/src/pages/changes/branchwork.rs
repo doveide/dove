@@ -704,13 +704,14 @@ impl ChangesPage {
         let local = if ask.remote { ask.branch.split_once('/').map_or(ask.branch.as_str(), |(_, name)| name) } else { ask.branch.as_str() };
         let agents = crate::tasks::counts(cx).0;
         let on = ask.from.clone().unwrap_or_else(|| "this branch".into());
+        let commit_note = if self.commit.message.read(cx).value().trim().is_empty() { format!("On {on}, with a message AI writes from them.") } else { format!("On {on}, with the message in the box.") };
         let options = div()
             .flex()
             .flex_col()
             .gap(px(6.))
             .child(option(("switch-carry", 0usize), ask.carry == Carry::Along, "Bring them along", format!("They stay changed on {local}. Works when nothing clashes."), t, cx.listener(|this, _, _, cx| this.set_carry(Carry::Along, cx))))
             .child(option(("switch-carry", 1usize), ask.carry == Carry::Aside, "Put them aside (stash)", "Get them back later from Branches.".into(), t, cx.listener(|this, _, _, cx| this.set_carry(Carry::Aside, cx))))
-            .child(option(("switch-carry", 2usize), ask.carry == Carry::Commit, "Commit them first", format!("On {on}."), t, cx.listener(|this, _, _, cx| this.set_carry(Carry::Commit, cx))));
+            .child(option(("switch-carry", 2usize), ask.carry == Carry::Commit, "Commit them first", commit_note, t, cx.listener(|this, _, _, cx| this.set_carry(Carry::Commit, cx))));
         let body = div()
             .flex()
             .flex_col()
