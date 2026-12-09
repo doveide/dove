@@ -21,7 +21,7 @@ mod drop;
 mod edges;
 mod editor_tabs;
 mod empty;
-mod file_window;
+pub(crate) mod file_window;
 pub(crate) mod menus;
 mod panel_tabs;
 

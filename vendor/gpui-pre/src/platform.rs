@@ -2224,12 +2224,16 @@ impl PlatformInputHandler {
         }
     }
 
+    // dove patch (ui zoom): in the platform's pixels, as the IME takes them
+    // (`Window::invalidate_character_coordinates`).
     pub fn selected_bounds(&mut self, window: &mut Window, cx: &mut App) -> Option<Bounds<Pixels>> {
+        let zoom = window.ui_zoom();
         let marked_range = self.handler.marked_text_range(window, cx);
         let selection = self.handler.selected_text_range(true, window, cx)?;
         Self::compute_ime_candidate_bounds(marked_range, &selection, |range| {
             self.handler.bounds_for_range(range, window, cx)
         })
+        .map(|bounds| bounds.map(|c| c * zoom))
     }
 
     pub fn ime_candidate_bounds(&mut self) -> Option<Bounds<Pixels>> {

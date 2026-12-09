@@ -11385,7 +11385,7 @@ index 8c19e60..c4ee879 100644
  }
  
  impl Render for CompletionMenu {
-@@ -434,52 +501,65 @@ impl Render for CompletionMenu {
+@@ -434,52 +501,66 @@ impl Render for CompletionMenu {
              self.editor.clone(),
              move |anchor, window, cx| {
                  // `anchor` is in window coordinates, from the current frame.
@@ -11400,7 +11400,8 @@ index 8c19e60..c4ee879 100644
 -                    .selected_item()
 -                    .and_then(|item| item.documentation.clone());
 +                let look = CompletionLook::of(cx);
-+                let max_width = configured_max.min(look.width).min(window.bounds().size.width - anchor.x);
++                // dove patch (ui zoom): the window's room in its own pixels.
++                let max_width = configured_max.min(look.width).min(window.viewport_size().width - anchor.x);
 +                // dove patch (completion look): the highlighted item's
 +                // documentation, its first paragraph, under the rows.
 +                let selected = list.read(cx).delegate().selected_item().cloned();
@@ -11491,7 +11492,7 @@ index 8c19e60..c4ee879 100644
                          )
                      })
                      .on_mouse_down_out({
-@@ -502,20 +582,6 @@ impl Render for CompletionMenu {
+@@ -502,20 +583,6 @@ impl Render for CompletionMenu {
  mod tests {
      use super::*;
  
@@ -11512,7 +11513,7 @@ index 8c19e60..c4ee879 100644
      #[gpui::test]
      fn hiding_an_old_menu_does_not_dismiss_a_new_completion_response(
          cx: &mut gpui::TestAppContext,
-@@ -530,11 +596,12 @@ mod tests {
+@@ -530,11 +597,12 @@ mod tests {
                  ..Default::default()
              }];
              editor.update(cx, |editor, cx| {
@@ -11528,7 +11529,7 @@ index 8c19e60..c4ee879 100644
                  // The overlay observes the old request being hidden while a
                  // replacement request is pending. Its deferred dismissal must
                  // not act on the replacement response that arrives next.
-@@ -561,7 +628,7 @@ mod tests {
+@@ -561,7 +629,7 @@ mod tests {
              assert!(completion.open, "an old menu dismissed the new response");
              assert_eq!(completion.query, "co");
              assert_eq!(completion.items.len(), 1);

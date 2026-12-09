@@ -8363,7 +8363,8 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
 }
 
 // dove patch (ui zoom): an input's positions from the platform's pixels to
-// the zoomed window's.
+// the zoomed window's, and a pixel scroll's distance too, so the content
+// moves as far on screen as the fingers do at every zoom.
 impl PlatformInput {
     fn unzoomed(self, zoom: f32) -> Self {
         if (zoom - 1.).abs() <= f32::EPSILON {
@@ -8393,6 +8394,9 @@ impl PlatformInput {
             }
             PlatformInput::Scroll(mut event) => {
                 event.position = scale(event.position);
+                if let crate::ScrollDelta::Pixels(delta) = event.delta {
+                    event.delta = crate::ScrollDelta::Pixels(scale(delta));
+                }
                 PlatformInput::Scroll(event)
             }
             PlatformInput::Pinch(mut event) => {
