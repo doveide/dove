@@ -151,6 +151,11 @@ pub(super) fn handles(pid: u32) -> Option<u32> {
     count_entries(&format!("/proc/{pid}/fd"))
 }
 
+pub(super) fn foreground(pid: u32) -> Option<super::Foreground> {
+    let (group, terminal) = super::stat_groups(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)?;
+    super::foreground_of(group, terminal)
+}
+
 /// The listening socket's inode from `/proc/net/tcp{,6}`, then the process
 /// holding a descriptor on it. No `lsof` needed (minimal systems lack it).
 pub(super) fn listening_pid(port: u16) -> Option<u32> {

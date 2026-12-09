@@ -104,6 +104,20 @@ pub(super) fn threads(pid: u32) -> Option<u32> {
     u32::try_from(info.pti_threadnum).ok()
 }
 
+/// Who holds the terminal `pid` runs in, from its BSD info.
+pub(super) fn foreground(pid: u32) -> Option<super::Foreground> {
+    let pid = libc::pid_t::try_from(pid).ok()?;
+    // SAFETY: plain data, filled in by `proc_pidinfo`.
+    let mut info: libc::proc_bsdinfo = unsafe { mem::zeroed() };
+    let size = libc::c_int::try_from(mem::size_of_val(&info)).ok()?;
+    // SAFETY: `info` holds `size` bytes.
+    let filled = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    if filled != size {
+        return None;
+    }
+    super::foreground_of(i64::from(info.pbi_pgid), libc::pid_t::try_from(info.e_tpgid).map_or(-1, i64::from))
+}
+
 /// Open file descriptors, from the size libproc asks for their list.
 pub(super) fn handles(pid: u32) -> Option<u32> {
     let pid = libc::pid_t::try_from(pid).ok()?;

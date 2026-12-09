@@ -256,6 +256,42 @@ fn url_at(cells: &[char], column: usize) -> Option<String> {
     (real && column < first + url.chars().count()).then(|| url.to_owned())
 }
 
+/// The characters of the line through grid `point` as the program wrote it,
+/// the rows it wrapped onto joined, and where `point` is among them: a wide
+/// character (CJK) is one of them, not the two cells it covers.
+fn wrapped_line(
+    grid: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>,
+    point: AlacPoint,
+) -> (Vec<char>, usize) {
+    let last = Column(grid.columns() - 1);
+    let wraps = |line: Line| grid[line][last].flags.contains(Flags::WRAPLINE);
+    let mut first = point.line;
+    while first > grid.topmost_line() && wraps(first - 1) {
+        first -= 1;
+    }
+    let mut end = point.line;
+    while end < grid.bottommost_line() && wraps(end) {
+        end += 1;
+    }
+    let mut cells = Vec::new();
+    let mut column = 0;
+    for line in first.0..=end.0 {
+        let row = &grid[Line(line)];
+        for at in 0..grid.columns() {
+            let cell = &row[Column(at)];
+            let spacer = cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
+            if Line(line) == point.line && at == point.column.0 {
+                // The second half of a wide character is that character.
+                column = if cell.flags.contains(Flags::WIDE_CHAR_SPACER) { cells.len().saturating_sub(1) } else { cells.len() };
+            }
+            if !spacer {
+                cells.push(cell.c);
+            }
+        }
+    }
+    (cells, column)
+}
+
 /// Forwards alacritty's events onto an async channel read on the GPUI thread.
 #[derive(Clone)]
 struct Listener {
@@ -638,9 +674,8 @@ impl TerminalView {
         if point.line < grid.topmost_line() || point.line > grid.bottommost_line() {
             return None;
         }
-        let row = &grid[point.line];
-        let cells: Vec<char> = (0..grid.columns()).map(|column| row[Column(column)].c).collect();
-        url_at(&cells, point.column.0)
+        let (cells, column) = wrapped_line(grid, point);
+        url_at(&cells, column)
     }
 
     /// Draw the lines that report a failure ([`is_failure_line`]) in
@@ -1579,5 +1614,29 @@ mod tests {
     fn only_web_addresses_open() {
         assert_eq!(url_at(&cells("run file:///tmp/setup.command"), 8), None);
         assert_eq!(url_at(&cells("see https://docs.rs"), 8).as_deref(), Some("https://docs.rs"));
+    }
+
+    #[test]
+    fn a_link_runs_on_past_the_row_end_and_through_wide_characters() {
+        use super::{AlacPoint, Column, Config, GridSize, Line, Processor, Term, wrapped_line};
+        use alacritty_terminal::event::VoidListener;
+        let mut term = Term::new(Config::default(), &GridSize { columns: 20, lines: 5 }, VoidListener);
+        let mut parser: Processor = Processor::new();
+        // Rows of 20: the sign-in link wraps onto row 1; the wiki link fills
+        // row 2 and ends on row 3, where each of 東京 takes two cells.
+        parser.advance(&mut term, "go https://example.com/sign-in?code=1234\r\nhttps://ja.wikipedia.org/wiki/東京 ok".as_bytes());
+        let link = |line: i32, column: usize| {
+            let (cells, at) = wrapped_line(term.grid(), AlacPoint::new(Line(line), Column(column)));
+            url_at(&cells, at)
+        };
+        let sign_in = Some("https://example.com/sign-in?code=1234");
+        assert_eq!(link(0, 5).as_deref(), sign_in);
+        assert_eq!(link(1, 3).as_deref(), sign_in);
+        let wiki = Some("https://ja.wikipedia.org/wiki/東京");
+        assert_eq!(link(2, 0).as_deref(), wiki);
+        // On the second cell of each wide character.
+        assert_eq!(link(3, 11).as_deref(), wiki);
+        assert_eq!(link(3, 13).as_deref(), wiki);
+        assert_eq!(link(3, 16), None);
     }
 }

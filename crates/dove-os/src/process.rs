@@ -199,6 +199,44 @@ pub fn listening_pid(port: u16) -> Option<u32> {
     imp::listening_pid(port)
 }
 
+/// Who holds the terminal a shell runs in ([`foreground`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Foreground {
+    /// The shell's own process group: it waits at its prompt (its helpers
+    /// and background jobs don't hold the terminal).
+    Shell,
+    /// Another process group, led by this process: a command the shell runs.
+    Job(u32),
+}
+
+/// Who holds the terminal (its foreground process group) that process `pid`,
+/// a shell, runs in. `None` when that can't be told: `pid` is gone or has no
+/// terminal, or on Windows, whose consoles have no foreground group.
+/// Blocking: reads the process table.
+pub fn foreground(pid: u32) -> Option<Foreground> {
+    imp::foreground(pid)
+}
+
+/// [`Foreground`] from a shell's process `group` and its terminal's
+/// foreground group (`terminal`, not positive when it has none).
+#[cfg(any(unix, test))]
+fn foreground_of(group: i64, terminal: i64) -> Option<Foreground> {
+    match terminal {
+        ..=0 => None,
+        _ if terminal == group => Some(Foreground::Shell),
+        _ => u32::try_from(terminal).ok().map(Foreground::Job),
+    }
+}
+
+/// A process's group and its terminal's foreground group from its
+/// `/proc/<pid>/stat` line: `pid (comm) state ppid pgrp session tty tpgid
+/// ...`, where comm may hold spaces and parentheses.
+#[cfg(any(target_os = "linux", test))]
+fn stat_groups(stat: &str) -> Option<(i64, i64)> {
+    let fields: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
+    Some((fields.get(2)?.parse().ok()?, fields.get(5)?.parse().ok()?))
+}
+
 /// How a process ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ended {
@@ -712,5 +750,88 @@ Active Connections
 ";
         assert_eq!(netstat_listener(text, 5173), Some(4412));
         assert_eq!(netstat_listener(text, 5353), None);
+    }
+
+    #[test]
+    fn the_terminal_is_the_shells_unless_another_group_holds_it() {
+        assert_eq!(foreground_of(4242, 4242), Some(Foreground::Shell));
+        assert_eq!(foreground_of(4242, 4300), Some(Foreground::Job(4300)));
+        // No terminal.
+        assert_eq!(foreground_of(4242, -1), None);
+        assert_eq!(foreground_of(4242, 0), None);
+        let stat = "4242 (my (odd) name) S 1 4242 4242 34816 4300 4194304 120 0 0 0 31 12";
+        assert_eq!(stat_groups(stat), Some((4242, 4300)));
+        assert_eq!(stat_groups("4242 (zsh) S 1"), None);
+    }
+
+    /// A real shell on a terminal of its own: at its prompt it holds the
+    /// terminal, whatever its prompt shows; a command it runs takes it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_shell_holds_its_terminal_until_it_runs_a_command() {
+        use std::{
+            io::{Read as _, Write as _},
+            os::{
+                fd::{FromRawFd as _, OwnedFd},
+                unix::process::CommandExt as _,
+            },
+            process::Stdio,
+            time::Instant,
+        };
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: two out-pointers; no name, settings or size asked for.
+        let opened =
+            unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
+        assert_eq!(opened, 0, "{}", io::Error::last_os_error());
+        // SAFETY: both were just opened, and nothing else owns them.
+        let (master, slave) = unsafe { (std::fs::File::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+        let mut command = Command::new("sh");
+        command
+            .arg("-i")
+            .env_remove("ENV")
+            .env("PS1", "➜  dove git:(main) ✗ ")
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave));
+        // SAFETY: between fork and exec only `setsid` and `ioctl`, which are
+        // async-signal-safe: the shell leads a session whose terminal is the
+        // new one, as a terminal emulator's shell does.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut shell = command.spawn().unwrap();
+        let mut reader = master.try_clone().unwrap();
+        // The shell's output is read, so it never waits to write.
+        std::thread::spawn(move || {
+            let mut buffer = [0; 1024];
+            while reader.read(&mut buffer).is_ok_and(|read| read > 0) {}
+        });
+        let until = |what: &str, done: &dyn Fn(Option<Foreground>) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let found = foreground(shell.id());
+                if done(found) {
+                    return found;
+                }
+                assert!(Instant::now() < deadline, "{what}: {found:?}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        until("the shell at its prompt", &|found| found == Some(Foreground::Shell));
+        (&master).write_all(b"sleep 30\n").unwrap();
+        let job = until("the command it runs", &|found| matches!(found, Some(Foreground::Job(_))));
+        let Some(Foreground::Job(job)) = job else { unreachable!() };
+        assert_ne!(job, shell.id());
+        // SAFETY: plain calls; the group and the shell are this test's.
+        unsafe {
+            libc::kill(-libc::pid_t::try_from(job).unwrap(), libc::SIGKILL);
+        }
+        let _ = shell.kill();
+        let _ = shell.wait();
     }
 }
