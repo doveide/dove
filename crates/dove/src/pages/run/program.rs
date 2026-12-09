@@ -6,12 +6,13 @@
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    io::{self, BufRead as _, BufReader, PipeReader, Read, Write as _},
+    io::{self, PipeReader, Read, Write as _},
     path::{Path, PathBuf},
     process::{ChildStdin, Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -33,6 +34,18 @@ const MAX_LINES: usize = 20_000;
 const PANIC_TAIL: usize = 200;
 /// How often what the program uses is read.
 const SAMPLE_EVERY: Duration = Duration::from_secs(1);
+/// The most output read from a pipe at once.
+const CHUNK: usize = 8 * 1024;
+/// Chunks of output waiting for the window: a program writing faster
+/// waits on its pipe, so a flood can't pile up in memory.
+pub(super) const BACKLOG: usize = 64;
+/// Chunks shown at once; with more waiting, the window draws a frame (and
+/// takes a click on Stop) before the next ones.
+pub(super) const BATCH: usize = 16;
+/// The pause between batches while output waits.
+pub(super) const BATCH_PAUSE: Duration = Duration::from_millis(8);
+/// A line without a newline ends at this many bytes.
+pub(super) const MAX_LINE: usize = 16 * 1024;
 
 /// Where the program is.
 #[derive(Clone, Debug, PartialEq)]
@@ -109,9 +122,13 @@ pub struct Program {
     lines: VecDeque<LogLine>,
     /// Lines as they came, for finding a panic.
     raw_tail: VecDeque<String>,
+    /// The last line, as it came, while it hasn't ended (a prompt waiting
+    /// for input): the next output carries on with it.
+    open: Option<String>,
     warnings: usize,
     errors: usize,
-    stdin: Option<Arc<Mutex<ChildStdin>>>,
+    /// Lines for its stdin, written on a thread of their own.
+    stdin: Option<mpsc::Sender<String>>,
     stop: Option<Arc<AtomicBool>>,
     pub history: History,
     _builds: [Subscription; 2],
@@ -145,6 +162,7 @@ pub fn program(root: &Path, cx: &mut App) -> Entity<Program> {
             phase: Phase::Idle,
             lines: VecDeque::new(),
             raw_tail: VecDeque::new(),
+            open: None,
             warnings: 0,
             errors: 0,
             stdin: None,
@@ -289,18 +307,16 @@ impl Program {
         }
     }
 
-    /// Send a line to its stdin.
+    /// Send a line to its stdin (written on a thread of its own: a program
+    /// that reads nothing never holds the window up).
     pub fn send_input(&mut self, text: &str) -> Result<(), String> {
         let stdin = self.stdin.as_ref().ok_or("The program isn't running")?;
-        let mut stdin = stdin.lock().unwrap_or_else(|err| err.into_inner());
-        stdin
-            .write_all(format!("{text}\n").as_bytes())
-            .and_then(|()| stdin.flush())
-            .map_err(|err| format!("Could not send it: {err}"))
+        stdin.send(format!("{text}\n")).map_err(|_| "The program no longer reads its input".to_owned())
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.lines.clear();
+        self.open = None;
         self.warnings = 0;
         self.errors = 0;
         cx.notify();
@@ -355,7 +371,9 @@ impl Program {
 
     fn launch(&mut self, run: RunCommand, env: BTreeMap<String, String>, cx: &mut Context<Self>) {
         let mut command = Command::new(&run.program);
-        command.args(&run.args).current_dir(&run.cwd).envs(env).stdin(Stdio::piped());
+        // Python buffers its output on a pipe: lines would show only once
+        // it ended or wrote 8 KB.
+        command.args(&run.args).current_dir(&run.cwd).env("PYTHONUNBUFFERED", "1").envs(env).stdin(Stdio::piped());
         // A tree of its own: Stop reaches what it starts, and it all ends
         // when dove quits.
         ProcessTree::prepare(&mut command);
@@ -384,16 +402,17 @@ impl Program {
         let started = Instant::now();
         self.lines.clear();
         self.raw_tail.clear();
+        self.open = None;
         self.warnings = 0;
         self.errors = 0;
         self.history.clear();
         self.phase = Phase::Running { pid, started };
-        self.stdin = child.stdin.take().map(|stdin| Arc::new(Mutex::new(stdin)));
+        self.stdin = child.stdin.take().map(stdin_writer);
         let stop = Arc::new(AtomicBool::new(false));
         self.stop = Some(stop.clone());
 
-        let (lines, received) = smol::channel::unbounded::<String>();
-        read_pipe(output, lines);
+        let (chunks, received) = smol::channel::bounded::<String>(BACKLOG);
+        let _ = read_chunks(output, move |text| chunks.send_blocking(text).is_ok());
         let (exit_sender, exited) = smol::channel::bounded::<Ended>(1);
         tree.kill_at_exit();
         let _ = std::thread::Builder::new().name("dove-run-wait".into()).spawn(move || {
@@ -403,17 +422,21 @@ impl Program {
             let _ = exit_sender.send_blocking(ended);
         });
 
-        // Output, in batches so a flood still lets frames through.
+        // Output, in batches with a frame between them while more waits.
         let output = cx.spawn(async move |this, cx| {
             while let Ok(first) = received.recv().await {
                 let mut batch = vec![first];
-                while batch.len() < 512
+                while batch.len() < BATCH
                     && let Ok(next) = received.try_recv()
                 {
                     batch.push(next);
                 }
-                if this.update(cx, |this, cx| this.push_lines(batch, cx)).is_err() {
+                let more = batch.len() == BATCH;
+                if this.update(cx, |this, cx| this.push_output(batch, cx)).is_err() {
                     return;
+                }
+                if more {
+                    cx.background_executor().timer(BATCH_PAUSE).await;
                 }
             }
             // Both pipes closed: the program (and what held them) ended.
@@ -446,26 +469,51 @@ impl Program {
         cx.notify();
     }
 
-    fn push_lines(&mut self, batch: Vec<String>, cx: &mut Context<Self>) {
+    fn push_output(&mut self, batch: Vec<String>, cx: &mut Context<Self>) {
         let now = chrono::Local::now().format("%H:%M:%S%.3f").to_string();
-        for raw in batch {
-            let text = dove_build::ansi::strip(&raw).into_owned();
-            let line = log::parse(&text, &now, false);
-            if line.is_warning() {
-                self.warnings += 1;
-            } else if line.is_error() {
-                self.errors += 1;
+        for chunk in batch {
+            let open = self.open.take();
+            if open.is_some() {
+                self.pop_line();
             }
-            if self.lines.len() == MAX_LINES {
-                self.lines.pop_front();
+            for (raw, ended) in split_output(open.as_deref().unwrap_or_default(), &chunk) {
+                self.push_line(&raw, &now);
+                if !ended {
+                    self.open = Some(raw);
+                }
             }
-            self.lines.push_back(line);
-            if self.raw_tail.len() == PANIC_TAIL {
-                self.raw_tail.pop_front();
-            }
-            self.raw_tail.push_back(text);
         }
         cx.notify();
+    }
+
+    fn push_line(&mut self, raw: &str, now: &str) {
+        let text = dove_build::ansi::strip(raw.trim_end_matches('\r')).into_owned();
+        let line = log::parse(&text, now, false);
+        if line.is_warning() {
+            self.warnings += 1;
+        } else if line.is_error() {
+            self.errors += 1;
+        }
+        if self.lines.len() == MAX_LINES {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(line);
+        if self.raw_tail.len() == PANIC_TAIL {
+            self.raw_tail.pop_front();
+        }
+        self.raw_tail.push_back(text);
+    }
+
+    /// Take back the last line (one that hadn't ended, to show it longer).
+    fn pop_line(&mut self) {
+        if let Some(line) = self.lines.pop_back() {
+            if line.is_warning() {
+                self.warnings = self.warnings.saturating_sub(1);
+            } else if line.is_error() {
+                self.errors = self.errors.saturating_sub(1);
+            }
+        }
+        self.raw_tail.pop_back();
     }
 
     fn ended(&mut self, pid: u32, ended: Ended, started: Instant, cx: &mut Context<Self>) {
@@ -524,27 +572,81 @@ pub(super) fn output_pipe(command: &mut Command) -> io::Result<PipeReader> {
     Ok(reader)
 }
 
-/// Read `pipe` a line at a time into `lines` (on its own thread).
-fn read_pipe(pipe: impl Read + Send + 'static, lines: smol::channel::Sender<String>) {
-    let _ = std::thread::Builder::new().name("dove-run-output".into()).spawn(move || {
-        let mut reader = BufReader::new(pipe);
-        let mut buffer = Vec::new();
+/// Read `pipe` on a thread of its own, handing `send` what comes as it
+/// comes, so a prompt without a newline shows at once: chunks of at most
+/// [`CHUNK`] bytes, cut after a whole character. Ends with the pipe, or
+/// once `send` says no.
+pub(super) fn read_chunks(mut pipe: impl Read + Send + 'static, mut send: impl FnMut(String) -> bool + Send + 'static) -> io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new().name("dove-run-output".into()).spawn(move || {
+        let mut buffer = vec![0; CHUNK];
+        let mut kept = 0;
         loop {
-            buffer.clear();
-            match reader.read_until(b'\n', &mut buffer) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let text = String::from_utf8_lossy(&buffer);
-                    let text = text.trim_end_matches(['\n', '\r']);
-                    // A bare `\r` rewrites the line: keep what follows the last.
-                    let text = text.rsplit('\r').next().unwrap_or(text).to_owned();
-                    if lines.send_blocking(text).is_err() {
-                        break;
-                    }
-                }
+            let read = match pipe.read(&mut buffer[kept..]) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            let filled = kept + read;
+            let whole = complete_utf8(&buffer[..filled]);
+            let text = String::from_utf8_lossy(&buffer[..whole]).into_owned();
+            buffer.copy_within(whole..filled, 0);
+            kept = filled - whole;
+            if !text.is_empty() && !send(text) {
+                return;
+            }
+        }
+        if kept > 0 {
+            send(String::from_utf8_lossy(&buffer[..kept]).into_owned());
+        }
+    })
+}
+
+/// How much of `bytes` ends after a whole character: all but a UTF-8
+/// sequence cut short at its end (the next read finishes it).
+fn complete_utf8(bytes: &[u8]) -> usize {
+    match std::str::from_utf8(bytes) {
+        Err(err) if err.error_len().is_none() => err.valid_up_to(),
+        _ => bytes.len(),
+    }
+}
+
+/// Output `text`, a chunk that may end mid-line, after `open` (the last
+/// line so far, when it hadn't ended): the lines it makes, each with
+/// whether it ended. A carriage return redraws its line (what follows it
+/// is the line); a line reaching [`MAX_LINE`] bytes ends there.
+fn split_output(open: &str, text: &str) -> Vec<(String, bool)> {
+    let mut lines = Vec::new();
+    let mut line = open.to_owned();
+    let mut segments = text.split('\n').peekable();
+    while let Some(segment) = segments.next() {
+        line.push_str(segment);
+        // Keep what follows the last `\r` but one that ends it (a `\r\n`, or
+        // a redraw whose text comes next).
+        let body = line.strip_suffix('\r').unwrap_or(&line);
+        if let Some(at) = body.rfind('\r') {
+            line.drain(..=at);
+        }
+        let ended = segments.peek().is_some() || line.len() >= MAX_LINE;
+        if ended || !line.is_empty() {
+            lines.push((std::mem::take(&mut line), ended));
+        }
+    }
+    lines
+}
+
+/// A thread writing the lines it is sent to `stdin`, until one can't be
+/// written (the program ended) or the sender goes.
+fn stdin_writer(mut stdin: ChildStdin) -> mpsc::Sender<String> {
+    let (sender, received) = mpsc::channel::<String>();
+    let _ = std::thread::Builder::new().name("dove-run-input".into()).spawn(move || {
+        for text in received {
+            if stdin.write_all(text.as_bytes()).and_then(|()| stdin.flush()).is_err() {
+                return;
             }
         }
     });
+    sender
 }
 
 #[cfg(test)]
@@ -605,5 +707,63 @@ mod tests {
             assert_ne!(a.entity_id(), b.entity_id());
             assert_eq!(program(Path::new("/p/a"), cx).entity_id(), a.entity_id(), "the same project, the same runner");
         });
+    }
+
+    #[test]
+    fn a_prompt_without_a_newline_shows_and_carries_on() {
+        assert_eq!(split_output("", "Name: "), [("Name: ".to_owned(), false)]);
+        // The answer echoes after it: the same line, now ended.
+        assert_eq!(split_output("Name: ", "Hi\nnext"), [("Name: Hi".to_owned(), true), ("next".to_owned(), false)]);
+        assert_eq!(split_output("", "a\r\n\n"), [("a\r".to_owned(), true), (String::new(), true)]);
+        // A progress line redraws itself.
+        assert_eq!(split_output("", "50%\r"), [("50%\r".to_owned(), false)]);
+        assert_eq!(split_output("50%\r", "60%"), [("60%".to_owned(), false)]);
+    }
+
+    #[test]
+    fn a_line_that_never_ends_is_cut() {
+        let flood = "x".repeat(CHUNK);
+        let mut open = String::new();
+        let mut lines = 0;
+        for _ in 0..10 {
+            for (line, ended) in split_output(&open, &flood) {
+                assert!(line.len() < MAX_LINE + CHUNK, "{}", line.len());
+                open = if ended { lines += 1; String::new() } else { line };
+            }
+        }
+        assert!(lines >= 4, "{lines}");
+    }
+
+    #[test]
+    fn a_character_cut_by_a_read_waits_for_the_rest() {
+        let text = "héllo".as_bytes();
+        assert_eq!(complete_utf8(&text[..2]), 1, "the first byte of é");
+        assert_eq!(complete_utf8(text), text.len());
+        assert_eq!(complete_utf8(b"\xff ok"), 4, "bad bytes are not waited for");
+    }
+
+    /// The reader hands on a prompt at once and blocks the program, not
+    /// dove, once the window is behind.
+    #[test]
+    fn output_is_read_as_it_comes_with_a_bounded_backlog() {
+        let (reader, mut writer) = io::pipe().unwrap();
+        let (sender, received) = smol::channel::bounded::<String>(2);
+        let thread = read_chunks(reader, move |text| sender.send_blocking(text).is_ok()).unwrap();
+        writer.write_all(b"Name: ").unwrap();
+        assert_eq!(received.recv_blocking().unwrap(), "Name: ");
+        let writing = std::thread::spawn(move || {
+            for _ in 0..16 {
+                writer.write_all(&[b'y'; CHUNK]).unwrap();
+            }
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(received.len() <= 2, "the backlog stays bounded");
+        let mut total = 0;
+        while let Ok(text) = received.recv_blocking() {
+            total += text.len();
+        }
+        writing.join().unwrap();
+        thread.join().unwrap();
+        assert_eq!(total, 16 * CHUNK);
     }
 }
