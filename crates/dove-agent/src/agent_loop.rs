@@ -1293,6 +1293,13 @@ impl Agent {
                         summary: summary.clone(),
                     }));
                 },
+                EntryBody::Custom { custom_type, data } if custom_type == NOTICE_ENTRY => {
+                    if let Some((level, text)) = saved_notice_of(data) {
+                        let id = self.item_id("notice");
+                        times.push((id.clone(), entry.created_at));
+                        (self.emit)(Event::ItemAdded(Item::Notice { id, level, text }));
+                    }
+                },
                 EntryBody::Custom { custom_type, data } if custom_type == SHOWN_IMAGE_ENTRY => {
                     if let Some(image) = shown_image_from_json(data) {
                         self.show_image(image);
@@ -1391,7 +1398,7 @@ impl Agent {
             if run.note_unreviewed(policy::not_reviewed(&agent, &measured))
                 && let Some(note) = policy::unreviewed_notice(&measured)
             {
-                self.notice(NoticeLevel::Info, note);
+                self.saved_notice(NoticeLevel::Info, note);
             }
             return;
         };
@@ -1407,10 +1414,10 @@ impl Agent {
             isolated: false,
             merge: None,
         };
-        self.notice(NoticeLevel::Info, policy::review_notice(change));
+        self.saved_notice(NoticeLevel::Info, policy::review_notice(change));
         let started = spawner.spawn_batch("dove-review", "", vec![spec]);
         if let Some(error) = started.into_iter().find_map(|started| started.error) {
-            self.notice(NoticeLevel::Warning, format!("Default team's reviewer could not start: {error}"));
+            self.saved_notice(NoticeLevel::Warning, format!("Default team's reviewer could not start: {error}"));
             let _ = run.note_unreviewed(format!("Nothing reviewed the lead's work: the {agent} could not start: {error}"));
         }
     }
@@ -5352,6 +5359,13 @@ impl Agent {
         (self.emit)(Event::ItemAdded(Item::Notice { id, level, text }));
     }
 
+    /// [`Self::notice`], kept in the transcript too: a reopened chat shows
+    /// it in its place ([`NOTICE_ENTRY`]).
+    fn saved_notice(&mut self, level: NoticeLevel, text: String) {
+        self.persist(EntryBody::Custom { custom_type: NOTICE_ENTRY.into(), data: saved_notice_data(level, &text) });
+        self.notice(level, text);
+    }
+
     /// Hold for the agents this one started (`Some`: the status to report
     /// once they are done) or stop holding. dove hears of the change
     /// ([`Event::Held`]): a held agent's turn is over, so it takes the
@@ -5739,6 +5753,31 @@ const ARGS_REPAIRED_ENTRY: &str = "dove_args_repaired";
 /// when it ends its turn: the model reads it, the chat doesn't show it.
 const PLAN_REMINDER: &str = "dove_plan_reminder";
 
+/// `custom_type` of a chat note kept with the transcript, which a reopened
+/// chat shows again (Default team's review notes): `{ level, text }`. The
+/// model doesn't read it.
+const NOTICE_ENTRY: &str = "dove_notice";
+
+/// [`NOTICE_ENTRY`]'s data.
+fn saved_notice_data(level: NoticeLevel, text: &str) -> Json {
+    let level = match level {
+        NoticeLevel::Info => "info",
+        NoticeLevel::Warning => "warning",
+        NoticeLevel::Error => "error",
+    };
+    serde_json::json!({ "level": level, "text": text })
+}
+
+/// [`saved_notice_data`] read back.
+fn saved_notice_of(data: &Json) -> Option<(NoticeLevel, String)> {
+    let level = match data.get("level")?.as_str()? {
+        "warning" => NoticeLevel::Warning,
+        "error" => NoticeLevel::Error,
+        _ => NoticeLevel::Info,
+    };
+    Some((level, data.get("text")?.as_str()?.to_owned()))
+}
+
 /// A reopened call's card: the one it saved, else for an `edit` call what
 /// its arguments change (older calls included, shown only).
 fn card_of(saved: &HashMap<&str, ToolCard>, call_id: &str, name: &str, arguments: &Json) -> Option<ToolCard> {
@@ -5885,6 +5924,11 @@ pub(crate) fn transcript_items(entries: &[Entry], cwd: &Path) -> Vec<(Item, i64)
                         },
                         _ => {},
                     }
+                }
+            },
+            EntryBody::Custom { custom_type, data } if custom_type == NOTICE_ENTRY => {
+                if let Some((level, text)) = saved_notice_of(data) {
+                    items.push((Item::Notice { id: id("notice"), level, text }, at));
                 }
             },
             EntryBody::Custom { custom_type, data } if custom_type == SHOWN_IMAGE_ENTRY => {
