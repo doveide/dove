@@ -1167,7 +1167,10 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   with Pre-review with AI). Reviewing a task goes through its files with Viewed and Next
   file, Keep or Undo per file or all, and what the task was about; when every file is kept
   or undone the task is reviewed. A pull that stops on a conflict shows the conflicts with
-  Yours, Theirs, Keep both or Combine with AI, and the steps to finish it.
+  Yours, Theirs, Keep both or Combine with AI, and the steps to finish it. A file with no
+  conflict markers (fixed in the editor, not text, or deleted on one side) has Mark as
+  resolved, or Keep and Delete when one side deleted it. Cancel asks before it throws the
+  resolutions away.
 - **Changes** (`crates/dove-diff`, `panes/diff_surface`, `panes/changes_view`; the
   `dove::OpenChanges` action) — the complete diff of a change in one scroll: every file
   with a header that stays at the top while its file scrolls under it, every line of both

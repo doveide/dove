@@ -127,9 +127,25 @@ pub fn pull(root: &Path, mode: PullMode) -> Result<Pulled> {
     }
 }
 
-/// The folder of a rebase that stopped, if one did.
+/// The folder of a rebase that stopped, if one did. `git am` stops in
+/// `rebase-apply` too, with an `applying` file in it: that is not a rebase.
 fn rebase_dir(git_dir: &Path) -> Option<PathBuf> {
-    ["rebase-merge", "rebase-apply"].into_iter().map(|name| git_dir.join(name)).find(|dir| dir.is_dir())
+    ["rebase-merge", "rebase-apply"].into_iter().map(|name| git_dir.join(name)).find(|dir| dir.is_dir() && !dir.join("applying").exists())
+}
+
+/// Whether a `git am` stopped on a patch.
+fn am_stopped(git_dir: &Path) -> bool {
+    git_dir.join("rebase-apply").join("applying").exists()
+}
+
+/// The git command that goes on with, or cancels, what stopped: `am` or
+/// `rebase`; none for a merge.
+fn stopped_command(git_dir: &Path) -> Option<&'static str> {
+    if am_stopped(git_dir) {
+        Some("am")
+    } else {
+        rebase_dir(git_dir).map(|_| "rebase")
+    }
 }
 
 /// A merge that stopped: what is left to resolve and what went in cleanly.
@@ -148,12 +164,19 @@ pub struct MergeState {
     /// A rebase stopped (pulling with Rebase), not a merge: finishing goes
     /// on with the next commit, cancelling puts the branch back.
     pub rebase: bool,
+    /// A `git am` stopped applying a patch: finishing goes on with the next
+    /// patch, cancelling puts the branch back. Your branch is git's "ours",
+    /// as in a merge.
+    pub am: bool,
     /// It brings the remote's commits in (a pull, or a merge of a remote
     /// branch), not one local branch into another.
     pub pull: bool,
     /// Who made the last commit merged in, and when (Unix seconds).
     pub author: String,
     pub time: i64,
+    /// Conflicted files one side deleted and the other changed, with
+    /// whether it was you who deleted it. They have no conflict markers.
+    pub deleted: Vec<(String, bool)>,
 }
 
 impl MergeState {
@@ -177,6 +200,9 @@ impl MergeState {
 pub fn merge_state(root: &Path) -> Result<Option<MergeState>> {
     let git_dir = git_dir(root)?;
     let Ok(head) = fs::read_to_string(git_dir.join("MERGE_HEAD")) else {
+        if am_stopped(&git_dir) {
+            return am_state(root, &git_dir);
+        }
         return rebase_state(root, &git_dir);
     };
     let head = head.lines().next().unwrap_or_default().trim().to_owned();
@@ -189,7 +215,8 @@ pub fn merge_state(root: &Path) -> Result<Option<MergeState>> {
     let time = fields.next().and_then(|time| time.parse().ok()).unwrap_or(0);
     let remotes = remote_urls(root);
     let conflicted = conflicted_in(&message);
-    Ok(Some(MergeState { conflicts, conflicted, merged, theirs: merged_name(&message, &remotes), rebase: false, pull: pulls(&message), author, time }))
+    let deleted = deleted_in(root, false)?;
+    Ok(Some(MergeState { conflicts, conflicted, merged, theirs: merged_name(&message, &remotes), rebase: false, am: false, pull: pulls(&message), author, time, deleted }))
 }
 
 /// Whether git's merge `message` is a pull's ("Merge branch 'main' of
@@ -206,6 +233,32 @@ fn unmerged(root: &Path) -> Result<Vec<String>> {
         .split('\0')
         .filter(|path| !path.is_empty())
         .map(str::to_owned)
+        .collect())
+}
+
+/// The conflicted files one side deleted and the other changed, with
+/// whether you deleted it (`rebase` says which stage is yours, as
+/// [`MergeState::stages`] does).
+fn deleted_in(root: &Path, rebase: bool) -> Result<Vec<(String, bool)>> {
+    // "<mode> <object> <stage>\t<path>" for each side git has of each file.
+    let text = cli::git(root, &["ls-files", "--unmerged", "--full-name", "-z"])?;
+    let mut stages: Vec<(&str, Vec<&str>)> = Vec::new();
+    for entry in text.split('\0').filter(|entry| !entry.is_empty()) {
+        let Some((info, path)) = entry.split_once('\t') else { continue };
+        let stage = info.rsplit(' ').next().unwrap_or_default();
+        match stages.iter_mut().find(|(known, _)| *known == path) {
+            Some((_, seen)) => seen.push(stage),
+            None => stages.push((path, vec![stage])),
+        }
+    }
+    let (yours, other) = if rebase { ("3", "2") } else { ("2", "3") };
+    Ok(stages
+        .into_iter()
+        .filter_map(|(path, seen)| match (seen.contains(&yours), seen.contains(&other)) {
+            (false, true) => Some((path.to_owned(), true)),
+            (true, false) => Some((path.to_owned(), false)),
+            _ => None,
+        })
         .collect())
 }
 
@@ -245,7 +298,26 @@ fn rebase_state(root: &Path, git_dir: &Path) -> Result<Option<MergeState>> {
     let mut fields = about.trim_end().split('\0');
     let author = fields.next().unwrap_or_default().to_owned();
     let time = fields.next().and_then(|time| time.parse().ok()).unwrap_or(0);
-    Ok(Some(MergeState { conflicted: conflicts.clone(), conflicts, merged, theirs, rebase: true, pull, author, time }))
+    let deleted = deleted_in(root, true)?;
+    Ok(Some(MergeState { conflicted: conflicts.clone(), conflicts, merged, theirs, rebase: true, am: false, pull, author, time, deleted }))
+}
+
+/// A `git am` that stopped on a patch, as a [`MergeState`]: "theirs" is the
+/// patch, named after its author.
+fn am_state(root: &Path, git_dir: &Path) -> Result<Option<MergeState>> {
+    let conflicts = unmerged(root)?;
+    let merged = merged_cleanly(root, &conflicts);
+    // `GIT_AUTHOR_NAME='O'\''Brien'`, quoted for the shell.
+    let script = fs::read_to_string(git_dir.join("rebase-apply").join("author-script")).unwrap_or_default();
+    let field = |key: &str| {
+        let value = script.lines().find_map(|line| line.strip_prefix(key)?.strip_prefix('=')).unwrap_or_default();
+        value.strip_prefix('\'').and_then(|value| value.strip_suffix('\'')).unwrap_or(value).replace("'\\''", "'")
+    };
+    // The patch's date is a mail's; git reads it as `--since` does.
+    let since = cli::git(root, &["rev-parse", &format!("--since={}", field("GIT_AUTHOR_DATE"))]).unwrap_or_default();
+    let time = since.trim().strip_prefix("--max-age=").and_then(|time| time.parse().ok()).unwrap_or(0);
+    let deleted = deleted_in(root, false)?;
+    Ok(Some(MergeState { conflicted: conflicts.clone(), conflicts, merged, theirs: "the patch".into(), rebase: false, am: true, pull: false, author: field("GIT_AUTHOR_NAME"), time, deleted }))
 }
 
 /// The files under "# Conflicts:" in git's merge message.
@@ -315,11 +387,11 @@ fn remote_urls(root: &Path) -> Vec<(String, String)> {
 }
 
 /// Finish the stopped merge with git's own message, once nothing is left
-/// to resolve; a stopped rebase goes on with its next commit. Returns the
-/// new commit's short id.
+/// to resolve; a stopped rebase (or `git am`) goes on with its next commit.
+/// Returns the new commit's short id.
 pub fn finish_merge(root: &Path) -> Result<String> {
-    if rebase_dir(&git_dir(root)?).is_some() {
-        if let Err(error) = cli::git(root, &["rebase", "--continue"]) {
+    if let Some(command) = stopped_command(&git_dir(root)?) {
+        if let Err(error) = cli::git(root, &[command, "--continue"]) {
             if merge_state(root)?.is_some_and(|state| !state.conflicts.is_empty()) {
                 bail!("The next commit conflicts too: resolve it, then finish again.");
             }
@@ -332,11 +404,11 @@ pub fn finish_merge(root: &Path) -> Result<String> {
     Ok(cli::git(root, &["rev-parse", "--short", "HEAD"])?.trim().to_owned())
 }
 
-/// Cancel the stopped merge or rebase: everything goes back to before the
-/// pull.
+/// Cancel the stopped merge, rebase or `git am`: everything goes back to
+/// before the pull.
 pub fn abort_merge(root: &Path) -> Result<()> {
-    if rebase_dir(&git_dir(root)?).is_some() {
-        return cli::git(root, &["rebase", "--abort"]).map(drop);
+    if let Some(command) = stopped_command(&git_dir(root)?) {
+        return cli::git(root, &[command, "--abort"]).map(drop);
     }
     cli::git(root, &["merge", "--abort"]).map(drop)
 }
@@ -344,6 +416,12 @@ pub fn abort_merge(root: &Path) -> Result<()> {
 /// Mark `path` resolved (stage it as it is on disk).
 pub fn mark_resolved(root: &Path, path: &str) -> Result<()> {
     cli::git(root, &["add", "--", path]).map(drop)
+}
+
+/// Resolve the conflict on `path` by deleting it: it goes from the disk and
+/// from the next commit.
+pub fn resolve_by_deleting(root: &Path, path: &str) -> Result<()> {
+    cli::git(root, &["rm", "--quiet", "--", path]).map(drop)
 }
 
 /// The commits the upstream has that the checked-out branch does not,
@@ -1263,5 +1341,85 @@ mod tests {
         abort_merge(&clone).unwrap();
         let _ = fs::remove_dir_all(&origin);
         let _ = fs::remove_dir_all(&clone);
+    }
+
+    #[test]
+    fn a_conflict_one_side_deleted_has_no_markers_and_can_be_settled_either_way() {
+        let root = scratch("deleted");
+        commit(&root, "f.txt", "a\n");
+        commit(&root, "g.txt", "a\n");
+        cli::git(&root, &["switch", "-q", "-c", "feature"]).unwrap();
+        cli::git(&root, &["rm", "-q", "f.txt", "g.txt"]).unwrap();
+        cli::git(&root, &["commit", "-q", "-m", "gone"]).unwrap();
+        cli::git(&root, &["switch", "-q", "main"]).unwrap();
+        commit(&root, "f.txt", "mine\n");
+        commit(&root, "g.txt", "mine\n");
+
+        assert!(cli::git(&root, &["merge", "feature"]).is_err());
+        let state = merge_state(&root).unwrap().unwrap();
+        assert_eq!(state.conflicts, ["f.txt", "g.txt"]);
+        assert_eq!(state.deleted, [("f.txt".to_owned(), false), ("g.txt".to_owned(), false)], "the other side deleted them");
+        let text = fs::read_to_string(root.join("f.txt")).unwrap();
+        assert!(!conflict_regions(&text).iter().any(|region| matches!(region, Region::Conflict { .. })), "no markers: {text}");
+        mark_resolved(&root, "f.txt").unwrap();
+        resolve_by_deleting(&root, "g.txt").unwrap();
+        let state = merge_state(&root).unwrap().unwrap();
+        assert!(state.conflicts.is_empty() && state.deleted.is_empty());
+        assert!(!root.join("g.txt").exists());
+        finish_merge(&root).unwrap();
+        assert_eq!(cli::git(&root, &["ls-files"]).unwrap().trim(), "f.txt");
+
+        // In a rebase your commit is git's "theirs": here you deleted it.
+        cli::git(&root, &["switch", "-q", "-c", "topic", "HEAD~1"]).unwrap();
+        cli::git(&root, &["rm", "-q", "f.txt"]).unwrap();
+        cli::git(&root, &["commit", "-q", "-m", "drop f"]).unwrap();
+        cli::git(&root, &["switch", "-q", "main"]).unwrap();
+        commit(&root, "f.txt", "changed again\n");
+        cli::git(&root, &["switch", "-q", "topic"]).unwrap();
+        assert!(cli::git(&root, &["rebase", "main"]).is_err());
+        let state = merge_state(&root).unwrap().unwrap();
+        assert!(state.rebase);
+        assert_eq!(state.deleted, [("f.txt".to_owned(), true)], "you deleted it");
+        abort_merge(&root).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_stopped_git_am_is_not_a_rebase_and_can_be_finished_or_cancelled() {
+        let root = scratch("am");
+        commit(&root, "g.rs", "a\nshared\nz\n");
+        cli::git(&root, &["switch", "-q", "-c", "other"]).unwrap();
+        commit(&root, "g.rs", "a\ntheirs\nz\n");
+        let patches = root.join(".git").join("patches");
+        cli::git(&root, &["format-patch", "-q", "-1", "-o", patches.to_str().unwrap()]).unwrap();
+        let patch = fs::read_dir(&patches).unwrap().next().unwrap().unwrap().path();
+        cli::git(&root, &["switch", "-q", "main"]).unwrap();
+        commit(&root, "g.rs", "a\nmine\nz\n");
+        let apply = || cli::git(&root, &["am", "-q", "-3", patch.to_str().unwrap()]);
+
+        assert!(apply().is_err());
+        let state = merge_state(&root).unwrap().unwrap();
+        assert!(state.am && !state.rebase && !state.pull);
+        assert_eq!(state.conflicts, ["g.rs"]);
+        assert_eq!(state.author, "Dove Test");
+        assert!(state.time > 0, "the patch's date is read");
+        // Your branch is the first section, as in a merge.
+        let text = fs::read_to_string(root.join("g.rs")).unwrap();
+        let Some(Region::Conflict { ours, theirs, .. }) = conflict_regions(&text).into_iter().find(|region| matches!(region, Region::Conflict { .. })) else { panic!("{text}") };
+        let lines: Vec<&str> = text.lines().collect();
+        let (yours, _) = state.sides(ours, theirs);
+        assert_eq!(lines[yours], ["mine"]);
+        abort_merge(&root).unwrap();
+        assert_eq!(merge_state(&root).unwrap(), None);
+        assert_eq!(fs::read_to_string(root.join("g.rs")).unwrap(), "a\nmine\nz\n");
+
+        assert!(apply().is_err());
+        fs::write(root.join("g.rs"), "a\nmine\ntheirs\nz\n").unwrap();
+        mark_resolved(&root, "g.rs").unwrap();
+        finish_merge(&root).unwrap();
+        assert_eq!(merge_state(&root).unwrap(), None);
+        assert_eq!(fs::read_to_string(root.join("g.rs")).unwrap(), "a\nmine\ntheirs\nz\n");
+        assert_eq!(cli::git(&root, &["rev-list", "--count", "HEAD"]).unwrap().trim(), "3", "the patch is a commit on main");
+        let _ = fs::remove_dir_all(&root);
     }
 }
