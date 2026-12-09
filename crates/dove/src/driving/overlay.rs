@@ -215,15 +215,18 @@ impl Render for DriveOverlay {
             .opacity(opacity)
             .map(|outline| match self.mode {
                 Mode::HeadsUp => outline.border(px(1.5)).border_dashed().border_color(t.accent),
-                Mode::Driving => outline.border_2().border_color(t.accent).shadow(vec![
-                    BoxShadow {
+                // The glow only where a drop shadow stays outside its element
+                // (DirectX): Metal and wgpu would fill the driven window
+                // with it.
+                Mode::Driving => outline.border_2().border_color(t.accent).when(cfg!(windows), |outline| {
+                    outline.shadow(vec![BoxShadow {
                         color: t.accent.opacity(0.45),
                         offset: point(px(0.), px(0.)),
                         blur_radius: px(16.),
                         spread_radius: px(1.),
                         inset: false,
-                    },
-                ]),
+                    }])
+                }),
             });
 
         let label_top = if self.label_inside { top + 8. } else { top - LABEL_GAP - LABEL_HEIGHT };

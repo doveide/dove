@@ -4981,6 +4981,32 @@ impl Window {
             if shadow.inset {
                 continue;
             }
+            // dove patch (rings without the shadow clip): only DirectX clips
+            // a drop shadow to outside its element; Metal and wgpu fill the
+            // element with it too. A ring (no blur, no offset: a focus ring)
+            // is the border of the element grown by the spread there.
+            if cfg!(not(target_os = "windows"))
+                && shadow.blur_radius <= Pixels::ZERO
+                && shadow.offset == Point::default()
+                && shadow.spread_radius > Pixels::ZERO
+            {
+                let spread = shadow.spread_radius;
+                let outer = Corners {
+                    top_left: corner_radii.top_left + spread,
+                    top_right: corner_radii.top_right + spread,
+                    bottom_right: corner_radii.bottom_right + spread,
+                    bottom_left: corner_radii.bottom_left + spread,
+                };
+                self.paint_quad(quad(
+                    bounds.dilate(spread),
+                    outer,
+                    transparent_black(),
+                    Edges::all(spread),
+                    shadow.color,
+                    BorderStyle::default(),
+                ));
+                continue;
+            }
             let shadow_bounds = (bounds + shadow.offset).dilate(shadow.spread_radius);
             self.next_frame.scene.insert_primitive(Shadow {
                 order: 0,
