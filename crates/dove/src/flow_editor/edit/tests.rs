@@ -424,3 +424,40 @@ fn a_team_keeps_a_retry_inside_or_isnt_made() {
     let errors: Vec<_> = dove_flow::validate(&made).into_iter().filter(|problem| problem.severity == dove_flow::Severity::Error).collect();
     assert!(errors.is_empty(), "{errors:#?}");
 }
+
+#[test]
+fn copies_and_taking_apart_keep_every_setting() {
+    use dove_flow::model::{AfterLimit, Ask, NodeColor};
+    let mut flow: Flow = dove_flow::parse(REVERSE).unwrap();
+    let coder = flow.graph.nodes.iter_mut().find(|node| node.id.as_str() == "n3").unwrap();
+    coder.name = "Safe?".into();
+    coder.color = Some(NodeColor::Pink);
+    coder.off = true;
+    let back = flow.graph.wires.iter_mut().find(|wire| wire.id.as_str() == "w7").unwrap();
+    back.after_limit = AfterLimit::GoOn;
+    back.via = vec![[500., 300.]];
+    let picked = BTreeSet::from([NodeId::new("n3"), NodeId::new("n4")]);
+    let fragment = Fragment::copy(&flow, &[], &picked).unwrap();
+    let (edit, pasted) = fragment.paste(&flow, &[], [412., 448.], &mut Ids::for_flow(&flow));
+    let mut after = flow.clone();
+    edit.apply(&mut after);
+    let copy = pasted.iter().filter_map(|id| after.graph.node(id)).find(|node| node.name == "Safe?").expect("the name is copied");
+    assert_eq!((copy.color, copy.off), (Some(NodeColor::Pink), true));
+    let wire = after.graph.wires.iter().find(|wire| wire.retry == Some(3) && pasted.contains(&wire.to.node)).unwrap();
+    assert_eq!(wire.after_limit, AfterLimit::GoOn);
+    // Its bend moved with the nodes, 300 down.
+    assert_eq!(wire.via, vec![[500., 600.]]);
+
+    let mut research: Flow = dove_flow::parse(RESEARCH).unwrap();
+    let team = research.swarms.get_mut(&SwarmId::new("research")).unwrap();
+    let member = team.graph.nodes.iter_mut().find(|node| node.id.as_str() == "s3").unwrap();
+    member.name = "Scout".into();
+    member.off = true;
+    team.graph.wires.iter_mut().find(|wire| wire.id.as_str() == "v2").unwrap().ask = Some(Ask { purpose: "Check".into(), max: 2, both_ways: true });
+    let (edit, _) = ungroup(&research, &[], &NodeId::new("n3"), &mut Ids::for_flow(&research), size).unwrap();
+    edit.apply(&mut research);
+    let member = research.graph.node(&NodeId::new("s3")).unwrap();
+    assert_eq!((member.name.as_str(), member.off), ("Scout", true));
+    let asks = research.graph.wires.iter().find(|wire| wire.from.node.as_str() == "s2" && wire.to.node.as_str() == "s3").and_then(|wire| wire.ask.clone());
+    assert_eq!(asks, Some(Ask { purpose: "Check".into(), max: 2, both_ways: true }));
+}

@@ -34,6 +34,8 @@ const MAX_TOKENS: u32 = 32_000;
 #[derive(Clone, Debug)]
 pub enum AiEvent {
     Notice(SharedString),
+    /// Keep on a flow not saved yet: Save flow.
+    SaveFlow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -306,6 +308,21 @@ impl AiPanel {
         if after.name.trim().is_empty() {
             after.name = now.name.clone();
         }
+        // Edited while it thought: its change goes on top of those edits, or
+        // not at all when both changed one thing.
+        let (before, after) = if super::doc::same_flow(&before, &now) {
+            (before, after)
+        } else {
+            match dove_flow::merge::onto(&before, &now, &after) {
+                Some(merged) => (now, merged),
+                None => {
+                    self.turns.push(Turn::Failed(
+                        "While this answer was written, you changed what it changes too, so it wasn't applied. Ask again to build on the flow as it is now.".to_owned(),
+                    ));
+                    return;
+                }
+            }
+        };
         let found = diff::diff(&before, &after, &|selector| models::label(selector).0);
         if found.is_empty() {
             self.turns.push(Turn::Answer { text, changes: Vec::new(), cost: None, fate: Fate::Kept, note });
@@ -329,6 +346,9 @@ impl AiPanel {
     fn keep(&mut self, cx: &mut Context<Self>) {
         if let Some(Err(err)) = self.doc.update(cx, |doc, cx| doc.keep_ai(cx)) {
             cx.emit(AiEvent::Notice(format!("Kept, but not saved: {err}").into()));
+        }
+        if self.doc.read(cx).place().is_none() {
+            cx.emit(AiEvent::SaveFlow);
         }
         self.settle(Fate::Kept, cx);
     }
