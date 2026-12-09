@@ -423,7 +423,7 @@ fn said_in(text: &str, said: &[String]) -> Vec<SharedString> {
 
 /// What you wrote to an agent, in its chat: your message's blue bubble at
 /// the right (it was sent through the task, so it has no Edit or Rewind).
-fn said_bubble(text: SharedString, t: &Tokens) -> AnyElement {
+pub(super) fn said_bubble(text: SharedString, t: &Tokens) -> AnyElement {
     // As your bubble in the task chat: the lines it carried show as chips,
     // the selection it named (the box's "gutter.rs 46–48") not at all.
     let (said, quotes) = code_context::sent(&text);

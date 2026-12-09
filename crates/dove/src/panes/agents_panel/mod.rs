@@ -688,15 +688,16 @@ impl AgentsPanel {
         };
         let (back, title, role) = {
             let view = view.read(cx);
+            let task = tasks::title_of(view.session(), cx);
             let session = view.session().read(cx);
             match view.agent() {
                 Some(agent) => {
                     let found = tasks::find_agent(session.subagents(), agent);
                     let role = found.map(tasks::agent_role).unwrap_or(crate::kit::Role::Worker);
                     let name = found.map_or_else(|| SharedString::from(agent.to_string()), |found| SharedString::from(found.name.clone()));
-                    (tasks::title(session), name, Some(role))
+                    (task, name, Some(role))
                 }
-                None => (SharedString::new_static("All tasks"), tasks::title(session), None),
+                None => (SharedString::new_static("All tasks"), task, None),
             }
         };
         let hover = t.veil(0x0d);

@@ -1036,6 +1036,41 @@ fn a_run_without_a_lead_that_was_closed_on_purpose_reopens_idle() {
     assert!(listed.is_some_and(|list| list.len() == 2 && list.iter().all(|agent| agent.status == Status::Idle)), "its agents are stopped");
 }
 
+/// A run without a lead takes as long as its agents work: its chat is
+/// titled from the prompt as the run starts, not after it ends (every
+/// team task read as the flow's name until then).
+#[test]
+fn a_run_without_a_lead_is_titled_while_it_runs() {
+    let dir = scratch();
+    let nodes = vec![
+        on_prompt(),
+        json!({ "id": "par", "at": [0, 0], "kind": "parallel", "lanes": 2 }),
+        agent("a", "agent", "Alpha", "Does one half.", &[], 1, None),
+        agent("b", "agent", "Beta", "Does the other.", &[], 1, None),
+        report(),
+    ];
+    let wires = vec![
+        wire("w1", "runsNext", ("p", "then"), ("par", "start")),
+        wire("w2", "handsWorkTo", ("p", "task"), ("par", "task")),
+        wire("w3", "handsWorkTo", ("par", "a"), ("a", "task")),
+        wire("w4", "handsWorkTo", ("par", "b"), ("b", "task")),
+        wire("w5", "runsNext", ("a", "then"), ("rep", "report")),
+        wire("w6", "runsNext", ("b", "then"), ("rep", "report")),
+    ];
+    let path = whole_flow_file(&dir, "Two halves", nodes, wires);
+    let mut h = Harness::start(dir, Some(FlowChoice::File(path)), None, two_waiting);
+    h.until_idle();
+    h.prompt("Split the parser in two");
+    // The title comes while the run goes on: its agents wait for mail.
+    h.until("the title", |event| matches!(event, Event::Title(title) if title == "Flow"));
+    let last = h.seen.iter().rev().find_map(|event| match event {
+        Event::Status(status) => Some(status.clone()),
+        _ => None,
+    });
+    assert_eq!(last, Some(Status::Working), "the run still goes on");
+    h.send(Command::Cancel);
+}
+
 /// `bash` keeps a command gone silent as a service only for an agent that
 /// has `service` to wait for it with. The reviewer has `bash` alone: its
 /// command runs to its end.
