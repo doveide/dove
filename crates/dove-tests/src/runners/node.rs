@@ -11,7 +11,8 @@
 //!
 //! Discovery: `vitest list --json` (falling back to reading the test files);
 //! `jest --listTests` and then reading each file; for `node --test`, which
-//! has no list mode, reading the files node's default patterns pick. Reading
+//! has no list mode, reading the files the package's test script gives it,
+//! else those node's default patterns pick. Reading
 //! a file finds the `describe` / `it` / `test` calls (and node's `t.test`
 //! subtests) with literal titles.
 //!
@@ -23,7 +24,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::LazyLock,
+    sync::{LazyLock, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -101,7 +102,7 @@ impl TestRunner for NodeRunner {
                 match parse_vitest_list(&output.stdout, &project.root, &project.name) {
                     Some(cases) => cases,
                     None => {
-                        let files = test_files(&project.root, is_vitest_file);
+                        let files = test_files(&project.root, is_vitest_file, true);
                         if files.is_empty() && !output.success {
                             return Err(format!("vitest could not list the tests:\n{}", tail(&output.stderr, 20)));
                         }
@@ -123,7 +124,7 @@ impl TestRunner for NodeRunner {
                 }
                 scan_files(project, &files)
             }
-            _ => scan_files(project, &test_files(&project.root, is_node_test)),
+            _ => scan_files(project, &node_test_files(project)),
         };
         Ok(Discovery { cases, ..Discovery::default() })
     }
@@ -162,7 +163,7 @@ impl TestRunner for NodeRunner {
             _ => {
                 let files = match selected {
                     Some(cases) => files_of(cases),
-                    None => test_files(&project.root, is_node_test),
+                    None => node_test_files(project),
                 };
                 if files.is_empty() && selected.is_none() {
                     return Err(format!("no test files in {}", project.root.display()));
@@ -334,6 +335,116 @@ fn has_node_tests(dir: &Path) -> bool {
 
 const SCRIPT_EXTENSIONS: &[&str] = &["js", "mjs", "cjs", "ts", "mts", "cts"];
 
+/// Flags of node's that take the next word as their value.
+const NODE_VALUE_FLAGS: &[&str] = &[
+    "-r",
+    "--require",
+    "--import",
+    "--loader",
+    "--experimental-loader",
+    "-C",
+    "--conditions",
+    "--env-file",
+    "--test-reporter",
+    "--test-reporter-destination",
+    "--test-name-pattern",
+    "--test-skip-pattern",
+    "--test-concurrency",
+    "--test-timeout",
+    "--test-shard",
+    "--test-global-setup",
+    "--test-coverage-include",
+    "--test-coverage-exclude",
+];
+
+/// The files `node --test` runs in `project`: those its package's test
+/// script gives it (a TypeScript package's script often runs the copies it
+/// compiles, not its sources), else those node finds itself: TypeScript
+/// files only when this node runs them, and then not the compiled copies
+/// `.gitignore` leaves out (each test would be listed twice). With an older
+/// node, those copies are the tests.
+fn node_test_files(project: &Project) -> Vec<String> {
+    let script = Manifest::read(&project.root).map(|manifest| manifest.test_script).unwrap_or_default();
+    let named = script_test_paths(&script);
+    if !named.is_empty() {
+        return files_matching(&project.root, &named);
+    }
+    if runs_typescript(&project.program, &project.root) {
+        test_files(&project.root, is_node_test, true)
+    } else {
+        test_files(&project.root, is_node_js_test, false)
+    }
+}
+
+/// The paths and globs a package's test script gives `node --test`
+/// (`tsc && node --test dist-test/test/*.test.js`), without quotes or
+/// `./`; none when it runs `node --test` on node's own patterns, or not at
+/// all.
+fn script_test_paths(script: &str) -> Vec<String> {
+    for command in script.split(['&', '|', ';']) {
+        let words: Vec<&str> = command.split_whitespace().map(|word| word.trim_matches(['"', '\''])).collect();
+        let Some(node) = words.iter().position(|word| matches!(*word, "node" | "node.exe")) else { continue };
+        let args = &words[node + 1..];
+        if !args.contains(&"--test") {
+            continue;
+        }
+        let mut paths = Vec::new();
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            if !arg.starts_with('-') {
+                paths.push(arg.trim_start_matches("./").replace('\\', "/"));
+            } else if NODE_VALUE_FLAGS.contains(arg) {
+                args.next();
+            }
+        }
+        return paths;
+    }
+    Vec::new()
+}
+
+/// The files that `patterns` (what a test script gives `node --test`: a
+/// file, a glob, or a folder for the tests in it) name under `root`,
+/// relative and `/`-separated, sorted. The script names them, so output
+/// folders and what `.gitignore` leaves out count; dependencies don't.
+fn files_matching(root: &Path, patterns: &[String]) -> Vec<String> {
+    let mut files: Vec<String> = Vec::new();
+    for pattern in patterns {
+        let pattern = pattern.trim_end_matches('/');
+        let folder = root.join(pattern).is_dir();
+        let glob = if folder { format!("{pattern}/**") } else { pattern.to_owned() };
+        let Ok(glob) = globset::GlobBuilder::new(&glob).literal_separator(true).build() else { continue };
+        let glob = glob.compile_matcher();
+        // Looked for from its part before any wildcard.
+        let base: PathBuf = pattern.split('/').take_while(|part| !part.contains(['*', '?', '[', '{'])).collect();
+        for rel in files_in(root, &root.join(base), &["node_modules"], false, |rel| glob.is_match(rel) && (!folder || is_node_test(rel))) {
+            if !files.contains(&rel) {
+                files.push(rel);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// Whether the node at `program` runs TypeScript files itself: it strips
+/// their types by default from Node 22.18 and 23.6. Asked once a program.
+fn runs_typescript(program: &Path, dir: &Path) -> bool {
+    static KNOWN: LazyLock<Mutex<HashMap<PathBuf, bool>>> = LazyLock::new(Mutex::default);
+    if let Some(&known) = KNOWN.lock().unwrap_or_else(PoisonError::into_inner).get(program) {
+        return known;
+    }
+    let runs = crate::output(&Command::new(program, dir).arg("--version")).is_ok_and(|output| strips_types(&output.stdout));
+    KNOWN.lock().unwrap_or_else(PoisonError::into_inner).insert(program.to_path_buf(), runs);
+    runs
+}
+
+/// Whether node `version` (`v22.18.0`) strips TypeScript types by default.
+fn strips_types(version: &str) -> bool {
+    let mut parts = version.trim().trim_start_matches('v').split('.').map(|part| part.parse::<u32>().unwrap_or(0));
+    let (major, minor) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    major >= 24 || (major == 23 && minor >= 6) || (major == 22 && minor >= 18)
+}
+
 /// Whether node's default `--test` patterns pick `rel` (a `/`-separated
 /// path): `*.test.*`, `*-test.*`, `*_test.*`, `test-*.*`, `test.*` and
 /// anything in a `test` folder, for JavaScript and TypeScript files.
@@ -349,6 +460,11 @@ fn is_node_test(rel: &str) -> bool {
             || folders.split('/').any(|folder| folder == "test"))
 }
 
+/// [`is_node_test`] for JavaScript files only: what an older node runs.
+fn is_node_js_test(rel: &str) -> bool {
+    is_node_test(rel) && rel.rsplit_once('.').is_some_and(|(_, extension)| matches!(extension, "js" | "mjs" | "cjs"))
+}
+
 /// Whether vitest's default `include` picks `rel`: `*.test.*` and
 /// `*.spec.*` JavaScript and TypeScript files.
 fn is_vitest_file(rel: &str) -> bool {
@@ -358,20 +474,29 @@ fn is_vitest_file(rel: &str) -> bool {
 }
 
 /// The files under `root` that `wanted` picks, relative and `/`-separated,
-/// sorted; dependency, output and hidden folders are skipped, and so is
-/// what `.gitignore` leaves out (tests compiled into `dist-test/` would
-/// list each test twice).
-fn test_files(root: &Path, wanted: fn(&str) -> bool) -> Vec<String> {
-    let walk = ignore::WalkBuilder::new(root)
+/// sorted; dependency, output and hidden folders are skipped, and with
+/// `ignored` what `.gitignore` leaves out too (tests compiled into
+/// `dist-test/` would list each test twice).
+fn test_files(root: &Path, wanted: fn(&str) -> bool, ignored: bool) -> Vec<String> {
+    files_in(root, root, SKIPPED_DIRS, ignored, wanted)
+}
+
+/// The files under `start` (`root` or a path in it) that `wanted` picks,
+/// relative to `root` and `/`-separated, sorted. Hidden folders and those
+/// named in `skipped` aren't searched, nor with `ignored` what `.gitignore`
+/// leaves out.
+fn files_in(root: &Path, start: &Path, skipped: &'static [&'static str], ignored: bool, wanted: impl Fn(&str) -> bool) -> Vec<String> {
+    let walk = ignore::WalkBuilder::new(start)
         // Ten folders deep, as files at the bottom count too.
         .max_depth(Some(11))
+        .standard_filters(ignored)
         .hidden(false)
         .require_git(false)
-        .filter_entry(|entry| {
+        .filter_entry(move |entry| {
             let name = entry.file_name().to_string_lossy();
             entry.depth() == 0
                 || !entry.file_type().is_some_and(|kind| kind.is_dir())
-                || !(name.starts_with('.') || SKIPPED_DIRS.contains(&name.as_ref()))
+                || !(name.starts_with('.') || skipped.contains(&name.as_ref()))
         })
         .build();
     let mut files: Vec<String> = walk
@@ -1545,9 +1670,33 @@ it("after")
             std::fs::write(path, "").expect("writes");
         }
         std::fs::write(dir.join(".gitignore"), "dist-test/\n").expect("writes");
-        let files = test_files(&dir, is_node_test);
+        let files = test_files(&dir, is_node_test, true);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(files, ["test/a.test.ts"]);
+    }
+
+    /// A TypeScript package whose test script runs the compiled copies:
+    /// those are its tests (its sources import `../src/x.js`, which only
+    /// the compiled folder has); a script without paths leaves it to node.
+    #[test]
+    fn the_test_script_names_the_tests() {
+        assert_eq!(script_test_paths("tsc -p tsconfig.test.json && node --test dist-test/test/*.test.js"), ["dist-test/test/*.test.js"]);
+        assert_eq!(script_test_paths("node --import tsx --test-reporter spec --test \"./test/**/*.test.ts\""), ["test/**/*.test.ts"]);
+        assert!(script_test_paths("node --test").is_empty() && script_test_paths("vitest run").is_empty());
+        let dir = std::env::temp_dir().join(format!("dove-node-script-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for file in ["test/a.test.ts", "dist-test/test/a.test.js", "dist-test/src/a.js", "dist-test/test/helper.js.map"] {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).expect("creates the folder");
+            std::fs::write(path, "").expect("writes");
+        }
+        std::fs::write(dir.join(".gitignore"), "dist-test/\n").expect("writes");
+        let globbed = files_matching(&dir, &["dist-test/test/*.test.js".into()]);
+        let folder = files_matching(&dir, &["dist-test/".into()]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(globbed, ["dist-test/test/a.test.js"]);
+        assert_eq!(folder, ["dist-test/test/a.test.js"]);
+        assert!(strips_types("v24.17.0\n") && strips_types("v22.18.0") && !strips_types("v22.17.1") && !strips_types("v20.19.0"));
     }
 
     #[test]
