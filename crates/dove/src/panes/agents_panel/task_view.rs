@@ -1936,7 +1936,7 @@ impl Render for TaskView {
 
 /// A task Tasks at once holds: the prompt it starts with, as your bubble,
 /// and why it waits ("5 tasks at once; 5 are working").
-fn held_card(held: crate::ai::queue::Held, t: &Tokens) -> AnyElement {
+pub(crate) fn held_card(held: crate::ai::queue::Held, t: &Tokens) -> AnyElement {
     let note = v_flex()
         .min_w_0()
         .gap(px(2.))

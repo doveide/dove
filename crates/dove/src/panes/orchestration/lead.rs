@@ -49,6 +49,8 @@ pub struct LeadPanel {
     scroll: ScrollHandle,
     /// The view of a project with no run: says so (it stays when restored).
     empty: bool,
+    /// Whether the steer box says the task waits for a free slot.
+    held: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -68,7 +70,7 @@ impl LeadPanel {
         let look = SteerBox { lines: 4, scale: 1., framed: true, icon: None };
         let composer = cx.new(|cx| {
             let mut composer = Composer::steer_box(composer_deps, look, window, cx);
-            composer.set_placeholder("Steer all workers, or @worker to steer one…", window, cx);
+            composer.set_placeholder(steer_placeholder(false), window, cx);
             composer
         });
         let mut subscriptions = vec![cx.subscribe_in(&composer, window, |this, _, event: &ComposerEvent, window, cx| {
@@ -91,6 +93,7 @@ impl LeadPanel {
             focus_handle: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             empty: false,
+            held: false,
             _subscriptions: subscriptions,
         };
         this.sync_mentions(cx);
@@ -125,6 +128,13 @@ impl LeadPanel {
             self.composer.update(cx, |composer, cx| composer.restore(text, attachments, window, cx));
             return;
         };
+        // A held task has no lead to steer yet: sent now, it would start
+        // as a second task past the wait.
+        if crate::ai::queue::held(orchestration.read(cx).session(), cx).is_some() {
+            self.composer.update(cx, |composer, cx| composer.restore(text, attachments, window, cx));
+            crate::workspace::notify(window, cx, crate::project::NoticeLevel::Info, steer_placeholder(true));
+            return;
+        }
         let names: Vec<String> = orchestration
             .read(cx)
             .session()
@@ -435,6 +445,12 @@ impl LeadPanel {
 }
 
 /// `text` trimmed and cut to `max` characters, with an ellipsis when cut.
+/// The steer box's placeholder: while the task waits for a free slot it
+/// has nothing to steer, and a prompt typed there would be a second task.
+fn steer_placeholder(held: bool) -> &'static str {
+    if held { "Starts when a slot frees up" } else { "Steer all workers, or @worker to steer one…" }
+}
+
 /// The project folder's name: `minecraft-clone`.
 fn project_name(cwd: &std::path::Path) -> Option<String> {
     cwd.file_name().map(|name| name.to_string_lossy().into_owned())
@@ -609,8 +625,17 @@ impl Render for LeadPanel {
                     .child(format!("No task with agents in {project}: start one to orchestrate it here.")),
             );
         };
-        let session = session.read(cx);
-        let body = self.render_body(session, &t, window, cx);
+        let held = crate::ai::queue::held(&session, cx);
+        if held.is_some() != self.held {
+            self.held = held.is_some();
+            let placeholder = steer_placeholder(self.held);
+            self.composer.update(cx, |composer, cx| composer.set_placeholder(placeholder, window, cx));
+        }
+        // Held for a free slot: its prompt and why it waits, as its chat.
+        let body = match held {
+            Some(held) => v_flex().w_full().child(crate::panes::agents_panel::held_card(held, &t)),
+            None => self.render_body(session.read(cx), &t, window, cx),
+        };
         let composer = self.composer.clone();
         root.child(
             div()
@@ -640,5 +665,16 @@ impl Render for LeadPanel {
                 }))
                 .child(composer),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::steer_placeholder;
+
+    #[test]
+    fn a_held_tasks_steer_box_does_not_invite_a_second_task() {
+        assert_eq!(steer_placeholder(true), "Starts when a slot frees up");
+        assert!(steer_placeholder(false).starts_with("Steer all workers"));
     }
 }
