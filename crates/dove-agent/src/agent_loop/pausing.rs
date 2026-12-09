@@ -19,7 +19,6 @@
 //! run records the pause and how it went on.
 
 use std::{
-    net::{TcpStream, ToSocketAddrs},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -33,9 +32,10 @@ use super::Agent;
 pub(crate) const PAUSE_ID: &str = "pause-";
 /// How often a pause looks for a new key.
 const LOOK_EVERY: Duration = Duration::from_secs(20);
-/// How often a pause looks for the provider or the network coming back
-/// ("Dove tries every minute").
-const TRY_EVERY: Duration = Duration::from_secs(60);
+/// How often one request goes again by itself because the provider or the
+/// network looks back: one that keeps failing after that waits for you
+/// instead of being sent (and paid for) without end.
+pub(super) const MAX_AUTO_RESUMES: u32 = 3;
 /// A wait on a busy provider this long shows its card.
 const SHOW_WAIT: Duration = Duration::from_secs(10);
 
@@ -65,6 +65,9 @@ impl Trouble {
 pub(super) enum Paused {
     /// Send the request again (the model may have changed).
     Again,
+    /// The provider or the network looks back: the request goes again by
+    /// itself, once.
+    Back,
     /// Fail the turn as before: what was done is kept.
     Stop,
     /// The step before sends less ("Have Analyst send less"): this turn
@@ -209,21 +212,12 @@ pub(crate) fn successor<'a>(retired: &Model, models: &'a [Model]) -> Option<&'a 
         .max_by(|a, b| name_key(a).cmp(&name_key(b)))
 }
 
-/// "host:443" of a base URL.
-fn host_of(url: &str) -> Option<String> {
-    let rest = url.split("://").nth(1).unwrap_or(url);
-    let host = rest.split(['/', '?']).next()?;
-    if host.is_empty() {
-        return None;
-    }
-    Some(if host.contains(':') { host.to_owned() } else { format!("{host}:443") })
-}
-
-/// Whether `url`'s host answers at all (a TCP connection within 3 s).
+/// Whether the server at `url` answers again: any reply but a server
+/// error, within 5 s, asked through the client the requests go through (so
+/// through the proxy they use).
 fn reachable(url: &str) -> bool {
-    let Some(host) = host_of(url) else { return false };
-    let Ok(mut addrs) = host.to_socket_addrs() else { return false };
-    addrs.next().is_some_and(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(3)).is_ok())
+    let asked = dove_llm::http::agent().get(url).config().timeout_global(Some(Duration::from_secs(5))).build().call();
+    asked.is_ok_and(|response| !response.status().is_server_error())
 }
 
 impl Agent {
@@ -383,8 +377,10 @@ impl Agent {
     }
 
     /// Pause on `error` when it is a trouble a pause can wait out and
-    /// someone can answer; `None`: fail as before.
-    pub(super) fn pause(&mut self, model: &Model, class: ErrorClass, error: &str, credential: Option<i64>) -> Option<Paused> {
+    /// someone can answer; `None`: fail as before. With `look` off the
+    /// pause no longer looks for the provider or the network coming back:
+    /// the request went again by itself often enough.
+    pub(super) fn pause(&mut self, model: &Model, class: ErrorClass, error: &str, credential: Option<i64>, look: bool) -> Option<Paused> {
         if !self.can_pause() {
             return None;
         }
@@ -405,7 +401,8 @@ impl Agent {
                 card.push(("status", status_page(&model.provider).unwrap_or_default().to_owned()));
                 (format!("{whose} through {provider}, which isn't answering."), format!("can't reach {provider}"))
             },
-            Trouble::Offline => ("You're offline. It goes on by itself when you're back.".to_owned(), "offline".to_owned()),
+            Trouble::Offline if look => ("You're offline. It goes on by itself when you're back.".to_owned(), "offline".to_owned()),
+            Trouble::Offline => ("You're offline.".to_owned(), "offline".to_owned()),
             Trouble::TooBig => {
                 // What the provider counted, when it says ("240000 tokens > 200000 maximum"), else the estimate.
                 let counted = said_tokens(error).filter(|counted| *counted > u64::from(model.context_window));
@@ -484,9 +481,12 @@ impl Agent {
             run.paused(node, &reason, &said);
         }
         self.notice(NoticeLevel::Warning, format!("Paused: {reason}. Its work so far is kept."));
+        if !look && matches!(trouble, Trouble::Down | Trouble::Offline) {
+            self.notice(NoticeLevel::Warning, format!("Tried again {MAX_AUTO_RESUMES} times and it failed the same way. Waiting for you: Try again sends it once more."));
+        }
         let relayed = self.raise(approval);
         self.set_status(Status::NeedsYou);
-        let every = if trouble == Trouble::Key { LOOK_EVERY } else { TRY_EVERY };
+        let every = if trouble == Trouble::Key { LOOK_EVERY } else { self.shared.hooks.try_every };
         let mut looked = Instant::now();
         self.retry_now = false;
         let outcome = loop {
@@ -539,7 +539,7 @@ impl Agent {
                         Ok(Some(auth)) => auth.credential_id != credential,
                         _ => false,
                     },
-                    Trouble::Down | Trouble::Offline => reachable(&model.base_url),
+                    Trouble::Down | Trouble::Offline => look && reachable(&model.base_url),
                     Trouble::TooBig | Trouble::Retired => false,
                 };
                 if back {
@@ -548,7 +548,7 @@ impl Agent {
                         Trouble::Offline => "Resumed: back online".to_owned(),
                         _ => format!("Resumed: {provider} answers again"),
                     };
-                    break (Paused::Again, Some(how));
+                    break (if trouble == Trouble::Key { Paused::Again } else { Paused::Back }, Some(how));
                 }
                 // "Use DeepSeek directly": its key was added meanwhile.
                 if trouble == Trouble::Down
@@ -564,7 +564,7 @@ impl Agent {
             }
         };
         self.lower(&id, relayed);
-        if let (Paused::Again, Some(how), Some(run), Some(node)) = (&outcome.0, &outcome.1, &self.flow_run, &self.node) {
+        if let (Paused::Again | Paused::Back, Some(how), Some(run), Some(node)) = (&outcome.0, &outcome.1, &self.flow_run, &self.node) {
             run.resumed(node, how);
         }
         if !self.abort.is_aborted() {
@@ -593,8 +593,6 @@ mod tests {
     fn a_short_error_is_status_and_message() {
         assert_eq!(short_error(r#"HTTP 401: {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#), "401 · invalid x-api-key");
         assert_eq!(short_error("connection reset\nmore"), "connection reset");
-        assert_eq!(host_of("https://api.anthropic.com/v1"), Some("api.anthropic.com:443".to_owned()));
-        assert_eq!(host_of("http://127.0.0.1:8080/v1"), Some("127.0.0.1:8080".to_owned()));
         assert_eq!(provider_name("openrouter"), "OpenRouter");
         assert_eq!(provider_name("anthropic"), "Anthropic");
     }
