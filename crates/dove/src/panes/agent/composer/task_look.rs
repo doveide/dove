@@ -223,12 +223,14 @@ impl Composer {
                 this.permission_tip[0] = *hovered;
                 cx.notify();
             }));
+        let fixed = look.model_fixed;
         let model = look.model.clone().map(|(name, logo)| {
             let bounds = self.model_bounds.clone();
             let hover = t.veil(0x0d);
+            let role = if fixed { gpui_kit::accesskit::Role::Label } else { gpui_kit::accesskit::Role::Button };
             h_flex()
                 .id("task-composer-model")
-                .control(gpui_kit::accesskit::Role::Button, format!("Model: {name}"), t)
+                .control(role, format!("Model: {name}"), t)
                 .relative()
                 .flex_shrink(1.)
                 .min_w(px(40.))
@@ -236,16 +238,17 @@ impl Composer {
                 .py(px(2.))
                 .px(px(6.))
                 .rounded(px(6.))
-                .cursor_pointer()
-                .hover(move |this| this.bg(hover))
+                .when(!fixed, |this| this.cursor_pointer().hover(move |this| this.bg(hover)))
                 .children(logo.map(|logo| Icon::default().path(logo).size(px(12.)).text_color(t.text_secondary)))
                 .child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.text_secondary).child(name))
-                .child(Icon::new(IconName::ChevronDown).size(px(14.)).text_color(t.text_muted))
+                .when(!fixed, |this| this.child(Icon::new(IconName::ChevronDown).size(px(14.)).text_color(t.text_muted)))
                 .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
-                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    cx.emit(ComposerEvent::ModelPicker);
-                }))
+                .when(!fixed, |this| {
+                    this.on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        cx.emit(ComposerEvent::ModelPicker);
+                    }))
+                })
         });
         // The flow the task runs, on the Agents tab's box (39321's "flow
         // chip"): a pill that opens the flow picker.
