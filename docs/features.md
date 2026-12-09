@@ -44,52 +44,49 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   and after a restart.
   Narrower still, the sidebar and the agents panel become rails (see Narrow windows).
 - **Views** — each project has a code view (the layout above, saved per folder) and
-  full-window views for the big tools: **Changes** (one page, below), **Flow** (the
-  board and its card pane), **Profiler** (Profile, Top functions and Source) and
-  **Orchestration** (the latest run's lead, Workers and Needs you). Each view keeps its own
-  live dock, so switching never reloads a pane, and the switch cross-fades at the Pace
-  setting. A tool view opens in its frame's arrangement with no side docks; the top strip
-  reads "kestrel › Flow", and the project crumb, Esc (in a pane with no use for it), the
-  view's shortcut again or the palette's "Show code view" go back to Code.
+  full-window views: the top bar's **Agents**, **Changes** (one page, below) and **Run**
+  (Ctrl+2…4; Ctrl+1 is Code), and, from Ctrl K, **Flow** (the board and its card pane),
+  **Profiler** (Profile, Top functions and Source) and **Orchestration** (the latest run's
+  lead, Workers and Needs you). Each view keeps its own live dock, so switching never reloads
+  a pane, and the switch cross-fades at the Pace setting. A tool view opens in its frame's
+  arrangement with no side docks; Esc (in a pane with no use for it), the view's shortcut
+  again or the palette's "Show code view" go back to Code.
   Opening a file, a terminal or an agent's chat from a tool view does it in the code
   view; closing a view's last pane closes the view. Tool views aren't saved: they are built
   again the next time they open.
-- **Top strip** — the dove mark, the breadcrumb path of the focused file, split buttons, the
-  notification bell and the Windows caption buttons. Clicking the mark opens dove's menu:
-  Settings, the command palette, Projects, the Agents manager, Chat history and the Flock flow
-  editor first, then (on Windows and Linux, where there's no menu bar) File … Help as
-  submenus; an item shows its shortcut and is greyed where it doesn't apply. Clicking a folder
-  in the path opens a **path popover** to browse, filter and open files in place (Ctrl+Enter
-  opens in a split, Ctrl+B pins the folder as the files block).
+- **Top bar** — the dove mark, the project chip, the four views (Code, Agents, Changes, Run)
+  with what waits in them, the command field ("Search files, run a command, or ask AI",
+  Ctrl+K), the branch chip, the notification bell, the settings gear and the window's buttons;
+  its empty space drags the window. Clicking the mark opens dove's menu: the places visited
+  most, then (on Windows and Linux, where there's no menu bar) File … Help as submenus; an
+  item shows its shortcut and is greyed where it doesn't apply.
+- **Status bar** — the branch and what isn't pushed, the problems, the agents working and
+  waiting on you, then the active file's line and column, indentation, encoding and
+  language. Each item opens a popup upward from it.
 - **Projects** — several projects open in one window, each a live workspace of its own: its
   dock layout, terminals, builds and agent blocks keep running while another project is shown,
-  and switching is instant. The top strip starts with a **pill per open project** (its agents'
-  progress ring, amber while one needs you; a badge for what needs you or finished in the
-  background; hover to peek at its branch, agents and the question waiting on you, with Deny /
-  Allow once; click to switch, Ctrl+click for a window of its own, middle-click to close; `+` opens
-  the sheet). A toast with Switch says when an agent in another project finishes or needs you.
-  The **Projects sheet** (Ctrl+Shift+Space) lists open and recent projects as Needs you / Active
-  / Idle with their live status (what the agents do, branch and changes, build and tests), fuzzy
-  search, Enter to switch, Ctrl+Enter for a new window, Alt+1…9 for the Nth open project, ×
-  to close one or forget a recent one, Open folder, and **clone from a git URL** typed into the
-  input (`git clone` with its progress, then opened). **All projects** (from the sheet or the
-  palette) shows every project live: approvals, agents' rings and progress, a finished agent's
-  changes to review, recent agent activity, builds, tests and spend, as Live / Grid / List. The
-  open projects and the shown one are restored on launch (settings from before projects open
-  their last folder); each keeps its own layout file. Ctrl+O opens a folder as a new project.
-- **Flight bar** — a floating glass bar at the bottom with one chip per block (Alt+1…9 jump to
-  them; the git chip shows the change count) and the input of the **flight sheet** (Ctrl+K):
-  fuzzy (nucleo) commands and files in All / Files / Commands tabs, with key chips, and the
-  language servers' symbols in Symbols / Project symbols tabs. Clicking
-  the focused block's chip (or right-clicking any chip) opens its **dock menu**: the block's
-  tabs, recent files, Split, Focus and Close. With a query, the sheet's first row asks Flock
-  (`Ask Flock: …`), starting a session with the query as its first prompt.
+  and switching is instant. The top bar's **project chip** opens the **project picker**
+  (Ctrl+Shift+Space) under it: a search field, the open projects (this window's marked) and
+  the recent ones, each with what its agents need, then Open folder…, Clone a repository…
+  and New window (Alt+1…9 inside it show the Nth open project). A toast with Switch says when
+  an agent in another project finishes or needs you. **All projects** shows every project
+  live: approvals, agents' rings and progress, a finished agent's changes to review, recent
+  agent activity, builds, tests and spend, as Live / Grid / List. The open projects and the
+  shown one are restored on launch (settings from before projects open their last folder);
+  each keeps its own layout file. Ctrl+O opens a folder as a new project.
+- **Ctrl K** — the command field's dropdown under the top bar. Just opened, it lists what
+  needs you (an agent's request, with Allow), where you were and what you run often. Typing
+  a name lists what matches, grouped: files, the project's symbols, tasks, settings and
+  commands, under a first row that asks AI about it (Tab); a sentence offers to start a task
+  with it or to ask in the chat you're in. A first character narrows it down: `?` lists
+  them, `>` the commands, `@` the symbols of this file or the whole project, `:` goes to a
+  line, `#` lists tasks, flows and runs.
 - **Agents** (`crates/dove-agents`) — dove runs one agent, **Flock**, its own. Each session is
   an agent block (transcript, tool cards with the first rows of each edit's change and Show
-  full, plan, inline approvals, a composer to prompt, steer or stop). The flight bar's **agent
-  stack** shows the running agents (needs-you first); clicking it opens the **agents
-  popover**, and the **agents manager** shows every session as a tree with its workers, the
-  selected agent's task, model, usage and lineage.
+  full, plan, inline approvals, a composer to prompt, steer or stop). The status bar's
+  **Agents** item shows the agents working and waiting on you, and its popup lists them (or
+  the requests waiting, when there are any); the **agents manager** shows every session as
+  a tree with its workers, the selected agent's task, model, usage and lineage.
 - **Flock** (`crates/dove-agent`, `crates/dove-llm`) — the lead agent works alone by default and
   starts agents with `task` only for independent parts worth running in parallel or a broad
   search: `worker` (implements, with the core tools: read, edit, shell, build, web; its listed
@@ -210,13 +207,10 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     send the question with its code (the language server's declaration, the lines around
     it) as markdown fences, unchanged for the model; the prompt card shows the question as
     selectable markdown (drag and Cmd/Ctrl+C, like the agent's answers) with `path:line` as
-    file chips that open there, a Copy on hover that copies the message as it was sent, and
-    the code folded into chips under it. A click unfolds one in place: a code block with Open (the
-    lines at the line asked about; a declaration from where the symbol is used, through go to
-    definition) and Copy, the editor's syntax colours, the file's line numbers, the line
-    asked about marked, and long ranges cut at 12 lines with Show all. The chips come from
-    the message's text, so a resumed or restored chat shows them too; other fenced blocks in
-    a message draw as code blocks.
+    file chips that open there, a Copy on hover that copies what you wrote (without the code
+    sent along), and the code folded into chips under it. The chips come from the message's
+    text, so a resumed or restored chat shows them too; other fenced blocks in a message draw
+    as code blocks.
   - **A real browser** — `browser` drives Chrome or Edge (else `DOVE_BROWSER`) over the DevTools
     protocol with a throwaway profile in the temp folder (never the user's; removed when the
     browser quits, or by the next start after dove exited without closing it; the browser's
@@ -509,19 +503,10 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     the composer says which is which: its hint names the two keys as the keymap binds them
     ("Enter queues", "Ctrl+Enter steers"; ⌘⏎ on macOS), and the send button sits beside Stop
     as Queue, which is what Enter does then, with the key that steers in its tooltip. Queued
-    prompts show under the last turn of the task's chat as your own messages, dimmed, with
-    "Queued · sends when this turn ends", **Send now** (it steers the running turn instead)
-    and × (it leaves the queue). Each
-    message sent meanwhile shows its state above the input: **Queued** (it waits for the turn
-    to end), **Steering** (it is in the turn and goes in when the tool call that runs ends,
-    or the reply being written), **Delivered** once the agent's loop has taken it into a turn
-    that goes on, until an agent's own work goes on from it (a reply, its thinking, a tool
-    call; a notice such as a failed compaction does not count), and **Not read** when the
-    turn was stopped or failed first, also after the loop took it but before the agent
-    answered: the message stays in the conversation, and the agent reads it with your next
-    one. During a Flock flow's run a steer goes to the run's agents; with none of them
-    running it is Queued and starts the next run. The loop says which of these happened
-    (`Event::Deferred`), so no label is a guess.
+    prompts wait above the chat box, each with "Queued", "sends when this answer ends", **Send
+    now** (it steers the running turn instead), **Edit** (back into the box) and **Remove**. A
+    steered message shows in the chat as your own message. During a Flock flow's run a steer
+    goes to the run's agents; with none of them running it is Queued and starts the next run.
   - **One composer** — everywhere you write to an agent is the chat's composer: the
     agents panel's chat (the task's, or an agent's own), the orchestration view's steer input
     (`@worker` offered as you type) and its
@@ -761,10 +746,10 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   transcript's ages read from when its messages were sent.
 - **Interrupted sessions** — a session that was working when dove closed or crashed is not a
   failure: reopened, it and the agents it had started show as **interrupted** (an amber pill
-  in the Flock card, the Running agents popover, the Agents manager and the Orchestration
+  in the Flock card, the Agents manager and the Orchestration
   view, whose counts read "2 interrupted"; the desktop dock says "N interrupted · Resume in
   Dove"; never "failed" or "done", and no failure notification). **Resume** is one action on the
-  session, offered in a line over its composer, on its row of the popover and in the manager's
+  session, offered in a line over its composer and in the manager's
   details (on a worker's too, where it resumes the lead): the lead's turn goes on from its
   saved transcript with nothing new asked, and every agent that was running goes on from its
   own transcript with the assignment it had and the tasks it held, each bringing back the
@@ -1027,10 +1012,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     rename there renames). Enter renames it in every file, in the editors of the open ones
     (one undo step each) and on disk for the rest; Esc cancels. A name the server refuses
     is said under the input, which stays open.
-  - **Go to symbol**: Ctrl+Shift+O lists the active file's symbols in the flight sheet's
-    Symbols tab, Ctrl+T the project's in Project symbols (asked of the project's running
-    servers as you type), each with its kind, what it is in and its line; fuzzy-filtered like
-    the other tabs, Enter opens the file at the symbol.
+  - **Go to symbol**: Ctrl+Shift+O lists the active file's symbols in Ctrl K (`@`), Ctrl+T
+    the project's (asked of the project's running servers as you type), each with its kind,
+    what it is in and its line; fuzzy-filtered, Enter opens the file at the symbol.
   - **Format document** (Shift+Alt+F): the server's formatting as one undo step, the
     cursor kept on its text. **Format when saving** (Settings › Editor, off by
     default) formats before every save; a server that fails or takes over 3 s is said and
@@ -1046,8 +1030,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     and on a squiggle the problem with its quick fixes and Explain. It opens only while
     nothing else is open over the code: not with a menu, the references list, quick fixes,
     rename, the breakpoint editor or a completion list (in the pane beside it either), nor
-    with the palette, Settings or another sheet or popover of the window's top strip and
-    dock open; one of them opening closes a card that is up. What is open and not on
+    with the palette, Settings or another popup of the top bar or the status bar
+    open; one of them opening closes a card that is up. What is open and not on
     screen (a list left in a tab that is no longer in front) holds nothing back. The
     pane's popovers take the pointer: the code under them is not hovered, and the wheel
     over them does not scroll it. The card stays while the pointer goes from the name
@@ -1347,9 +1331,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   Check, Test and Clear output are in the block's ⋯ menu). Paths in the log are relative
   to the project, and the compiler command ninja echoes after `FAILED:` folds behind a
   "› command" toggle on that line.
-  The top strip's run configuration pill shows the target, configuration, compiler and
-  architecture ("kestrel Debug clang 19 · x64", read from CMake's file API, `cargo
-  metadata` or `go list`); its menu picks the target and configuration, kept per project.
+  The Run view names the target and its configuration ("kestrel · debug build", read from
+  CMake's file API, `cargo metadata` or `go list`).
   Run (F5) builds that target and runs it in a terminal tab (the same tab again while it
   is open); the flask runs every test in the test explorer.
   Diagnostics from cargo's JSON, gcc, clang and clang-tidy, MSVC and tsc, CMake, go build,
@@ -1357,8 +1340,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   toggles, a chip per tool, search; clicking one opens the file at its line) and the
   editor's squiggles and scrollbar marks; F8 steps through them. A failed build opens the
   problems block at its first error without taking focus (Settings › Editor › Languages turns this
-  off). The flight bar's build chip counts the build's steps, and the error count shows on
-  the problems chip (on the build chip while the problems block isn't showing).
+  off). The status bar's problems item shows the error count.
   A program the Run view started shows its CPU, memory, threads and handles (open files on
   macOS and Linux) under its sparklines on every OS, and a background command whose port is
   taken names the program holding it (on Linux read from `/proc`, no `lsof` needed). A
@@ -1371,7 +1353,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   regex lines, TAP or a JUnit XML report. Tests are listed project › package › file › test
   (⋯ groups by project or file), filtered by text and status, and run all, by group, one
   at a time, failed only or again; results stream in live with status icons, times,
-  pass/fail/skip totals and progress (also on the flight bar's Tests chip). Watch reruns a
+  pass/fail/skip totals and progress. Watch reruns a
   project's tests when one of its files is saved. The test result pane shows a failure's
   message, expected and actual values side by side (with the difference for numbers), where
   it failed as a link, the captured output and Fix with agent; Debug test starts dove's
@@ -1513,14 +1495,14 @@ and keys that belong to the terminal or to Vim's Ctrl+W. The palette and the men
 
 | Keys | Command |
 | --- | --- |
-| Ctrl+K | Flight sheet: commands and files |
-| Ctrl+Shift+P | Flight sheet: commands |
-| Ctrl+P | Flight sheet: files |
+| Ctrl+K | Ctrl K: files, symbols, tasks, settings and commands, or ask AI |
+| Ctrl+Shift+P | Ctrl K: commands |
+| Ctrl+P | Ctrl K: files |
 | Ctrl+, | Settings |
 | Ctrl+Tab | Nest overview (hold Ctrl, Tab to step, release to open) |
-| Alt+1 … Alt+9 | Focus the block of the Nth flight-bar chip |
+| Alt+1 … Alt+9 | Focus the Nth tab of the editor group last focused |
 | Ctrl+O | Open folder (as a new project of the window) |
-| Ctrl+Shift+Space | Projects sheet: open and recent projects, clone (Alt+1 … Alt+9 inside it jump to the Nth open project) |
+| Ctrl+Shift+Space | Project picker: open and recent projects, Open folder…, Clone a repository…, New window (Alt+1 … Alt+9 inside it show the Nth open project) |
 | Ctrl+Shift+J | Host switcher: this PC, SSH hosts, WSL, and their sessions |
 | Ctrl+S | Save file |
 | Ctrl+W | Close the focused block (a file asks to save first). In a terminal on Windows and Linux it's Ctrl+Shift+W, since Ctrl+W belongs to the shell. On macOS, with no block left, Cmd+W closes the window |
@@ -1534,8 +1516,8 @@ and keys that belong to the terminal or to Vim's Ctrl+W. The palette and the men
 | Ctrl+. (editor) | Quick fix for the problem under the cursor |
 | F2 (editor) | Rename the symbol at the cursor |
 | Shift+Alt+F (editor) | Format the document |
-| Ctrl+Shift+O | Flight sheet: the active file's symbols |
-| Ctrl+T | Flight sheet: the project's symbols (in a terminal on Windows and Linux Ctrl+T stays the shell's) |
+| Ctrl+Shift+O | Ctrl K: the active file's symbols |
+| Ctrl+T | Ctrl K: the project's symbols (in a terminal on Windows and Linux Ctrl+T stays the shell's) |
 | Ctrl+Shift+\` | New terminal |
 | Ctrl+\` | Toggle terminal dock |
 | Ctrl+\\ / Ctrl+Shift+\\ | Split focused pane right / down with a terminal |
@@ -1555,7 +1537,7 @@ and keys that belong to the terminal or to Vim's Ctrl+W. The palette and the men
 | Ctrl+Shift+M | Problems block |
 | F8 / Shift+F8 | Next / previous problem |
 | Ctrl+Shift+A | New agent (Flock, in a new block) |
-| Alt+A | Running agents popover |
+| Alt+A / Alt+D / Alt+W | Allow once / deny / allow for the rest of the task the request in view |
 | Alt+Shift+A | Agents manager |
 | Ctrl+Enter (commit box) | Commit staged changes |
 | Shift+Esc | Maximize / restore pane |
