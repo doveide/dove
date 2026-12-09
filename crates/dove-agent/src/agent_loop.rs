@@ -2312,6 +2312,11 @@ impl Agent {
             .or_else(|| self.model.clone());
         let Some(model) = model else { return };
         let (providers, creds, tx) = (self.shared.providers.clone(), self.shared.creds.clone(), self.tx.clone());
+        // What the title cost is kept aside, where Settings › Spending reads it.
+        let keep = match &self.log {
+            Log::Store { store, session: Some(id), .. } => Some((store.clone(), id.clone())),
+            _ => None,
+        };
         let spawned = thread::Builder::new().name("dove-agent-title".into()).spawn(move || {
             let Ok(Some(auth)) = creds.resolve(&model.provider) else { return };
             let Some(provider) = providers.get(model.api) else { return };
@@ -2324,6 +2329,16 @@ impl Agent {
                 }
                 ControlFlow::Continue(())
             });
+            if let (Some((store, id)), Some(message)) = (&keep, &mut reply)
+                && usage_tokens(&message.usage) > 0
+            {
+                if message.usage.cost.total == 0.0 {
+                    price(&model, &mut message.usage);
+                }
+                if let Err(error) = store.record_aside(Some(id), "title", message) {
+                    log::warn!("can't keep what session {id}'s title cost: {error:#}");
+                }
+            }
             if let Some(message) = reply.filter(|m| !matches!(m.stop_reason, StopReason::Error | StopReason::Aborted))
                 && let Some(title) = parse_title(&text_of(&message.content))
             {
@@ -4922,7 +4937,7 @@ impl Agent {
     /// Price the message (unless the provider did), add it to the totals and
     /// report usage.
     fn account(&mut self, model: &Model, message: &mut AssistantMessage) {
-        self.account_aside(model, message);
+        self.priced_and_added(model, message);
         // A request that never reached the model (no connection) measured
         // nothing and cost nothing: the context and the cache are as the
         // last answer left them.
@@ -4944,8 +4959,32 @@ impl Agent {
     }
 
     /// [`Self::account`] for a reply that is not part of the conversation
-    /// (a compaction's notes): its size says nothing about the context.
+    /// (a compaction's notes, a retried attempt): its size says nothing
+    /// about the context. Saved as a message never, its cost is kept aside
+    /// in the store (a Flock agent's, for its lead's task), where Settings ›
+    /// Spending reads it.
     fn account_aside(&mut self, model: &Model, message: &mut AssistantMessage) {
+        self.priced_and_added(model, message);
+        if usage_tokens(&message.usage) == 0 {
+            return;
+        }
+        match &self.log {
+            Log::Store { store, session: Some(id), .. } => {
+                if let Err(error) = store.record_aside(Some(id), "aside", message) {
+                    log::warn!("can't keep what session {id}'s reply cost: {error:#}");
+                }
+            },
+            Log::Store { session: None, .. } => {},
+            Log::Memory { .. } => {
+                if let Some(flock) = &self.flock {
+                    flock.record_aside(message);
+                }
+            },
+        }
+    }
+
+    /// Price the message (unless the provider did) and add it to the totals.
+    fn priced_and_added(&mut self, model: &Model, message: &mut AssistantMessage) {
         let usage = &mut message.usage;
         if usage.cost.total == 0.0 && usage_tokens(usage) > 0 {
             price(model, usage);

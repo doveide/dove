@@ -327,7 +327,7 @@ pub fn summarize(session: &Entity<AgentSession>, cx: &App) -> TaskSummary {
         added,
         removed,
         request,
-        cost: s.usage().cost_usd,
+        cost: crate::spending::task_cost(s),
         failure,
         outcome: Outcome::of(answer, files, s.merged_held(), undone(session, cx)),
         agents,

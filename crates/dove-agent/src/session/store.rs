@@ -34,7 +34,11 @@ const RUN_TABLES: [&str; 5] = ["message_recipients", "messages", "flock_tasks", 
 /// text of user and assistant messages for history search;
 /// `session_flows` is the Flock flow a chat runs, as it ran (a resumed chat,
 /// or a run, never changes under an edit of the flow); `flow_runs` each run
-/// of it, with the last state of every node for the live view.
+/// of it, with the last state of every node for the live view;
+/// `usage_asides` the paid replies that are no message of a conversation
+/// (a retried attempt, a reply a guard dropped, compaction notes: of
+/// `session_id`; the app's one-shot AI actions: of none, named by
+/// `label`), so Settings › Spending counts them.
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS sessions (
     id                TEXT PRIMARY KEY,
@@ -85,6 +89,13 @@ CREATE TABLE IF NOT EXISTS flow_runs (
     nodes       TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS flow_runs_session ON flow_runs(session_id, started_at);
+
+CREATE TABLE IF NOT EXISTS usage_asides (
+    session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+    label      TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    body       TEXT NOT NULL CHECK (json_valid(body))
+);
 ";
 
 /// A `sessions` row.
@@ -459,11 +470,13 @@ impl SessionStore {
     /// as its parent's, a Flock agent's transcript as its lead's), that
     /// task's folder and the flow it ran: what Settings › Spending sums by
     /// day, model, flow and project. A forked session's copied messages
-    /// count once.
+    /// count once. The replies kept aside count too ([`Self::record_aside`]):
+    /// a one-shot action's is a task of its own, named by its label.
     pub fn usage_since(&self, since_ms: i64) -> anyhow::Result<Vec<UsageRecord>> {
         let db = self.db();
         let mut statement = db.prepare(&format!(
-            "SELECT e.created_at, COALESCE(s.parent_session_id, s.id), COALESCE(p.title, s.title), COALESCE(p.cwd, s.cwd),
+            "SELECT e.created_at, COALESCE(s.parent_session_id, s.id, json_extract(e.body, '$.label')),
+                    COALESCE(p.title, s.title, CASE WHEN s.id IS NULL THEN json_extract(e.body, '$.label') END), COALESCE(p.cwd, s.cwd, ''),
                     f.flow_id, json_extract(f.flow, '$.name'),
                     json_extract(e.body, '$.message.provider'), json_extract(e.body, '$.message.model'),
                     COALESCE(json_extract(e.body, '$.message.usage.input'), 0),
@@ -472,7 +485,7 @@ impl SessionStore {
                     COALESCE(json_extract(e.body, '$.message.usage.cache_write'), 0),
                     COALESCE(json_extract(e.body, '$.message.usage.cost.total'), 0.0)
              FROM ({}) e
-             JOIN sessions s ON s.id = e.session_id
+             LEFT JOIN sessions s ON s.id = e.session_id
              LEFT JOIN sessions p ON p.id = s.parent_session_id
              LEFT JOIN session_flows f ON f.session_id = COALESCE(s.parent_session_id, s.id)
              WHERE json_extract(e.body, '$.message.role') = 'assistant'
@@ -497,6 +510,19 @@ impl SessionStore {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Keep what a paid reply that is no message of the conversation cost
+    /// (its usage; not its text): of `session` (a retried attempt, a reply
+    /// a guard dropped, compaction notes), or of none (a one-shot action,
+    /// named by `label`).
+    pub fn record_aside(&self, session: Option<&str>, label: &str, message: &AssistantMessage) -> anyhow::Result<()> {
+        let body = serde_json::to_string(&Message::Assistant(AssistantMessage { content: Vec::new(), ..message.clone() }))?;
+        self.db().execute(
+            "INSERT INTO usage_asides (session_id, label, created_at, body) VALUES (?1, ?2, ?3, ?4)",
+            params![session, label, now_ms(), body],
+        )?;
+        Ok(())
     }
 
     /// The models of `provider` its assistant messages came from, the most
@@ -746,15 +772,17 @@ fn table_exists(db: &Connection, table: &str) -> rusqlite::Result<bool> {
 }
 
 /// The messages since `?1` (Unix ms), each once (`session_id`,
-/// `created_at`, `body`): the sessions' own, and the transcripts the
-/// Flock bus keeps of a task's agents (`flock_entries`, when the bus ran
-/// here), which are no session of their own and belong to their lead's.
-/// A copy (a fork's, a resumed agent's) counts where it first was.
+/// `created_at`, `body`): the sessions' own, the transcripts the Flock bus
+/// keeps of a task's agents (`flock_entries`, when the bus ran here), which
+/// are no session of their own and belong to their lead's, and the replies
+/// kept aside (`usage_asides`, with their `label`). A copy (a fork's, a
+/// resumed agent's) counts where it first was.
 fn answers(db: &Connection) -> rusqlite::Result<String> {
     let own = "SELECT session_id, created_at, body FROM entries
                WHERE rowid IN (SELECT MIN(rowid) FROM entries WHERE kind = 'message' AND created_at >= ?1 GROUP BY body)";
+    let asides = "SELECT session_id, created_at, json_object('message', json(body), 'label', label) FROM usage_asides WHERE created_at >= ?1";
     if !table_exists(db, "flock_entries")? {
-        return Ok(own.to_owned());
+        return Ok(format!("{own} UNION ALL {asides}"));
     }
     Ok(format!(
         "{own}
@@ -764,7 +792,9 @@ fn answers(db: &Connection) -> rusqlite::Result<String> {
              FROM flock_entries
              WHERE json_extract(entry, '$.body.type') = 'message' AND json_extract(entry, '$.createdAt') >= ?1
              GROUP BY body
-         )"
+         )
+         UNION ALL
+         {asides}"
     ))
 }
 
@@ -1317,5 +1347,33 @@ mod tests {
         assert_eq!(store.session_flow("old").unwrap().unwrap().1, ChosenBy::Default);
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A retried attempt and a one-shot action are paid replies no
+    /// conversation keeps: they count where Spending reads, the attempt
+    /// for its task, the action as a task of its own.
+    #[test]
+    fn replies_kept_aside_count_in_spending() {
+        use dove_llm::{Content, Cost, Message, StopReason, Usage};
+        let costly = |text: &str, total: f64| {
+            let usage = Usage { input: 100, output: 20, cost: Cost { total, ..Cost::default() }, ..Usage::default() };
+            assistant_with(vec![Content::Text { text: text.into(), text_signature: None }], StopReason::Stop, usage)
+        };
+        let store = memory();
+        let s = store.create(Path::new("/work/dove")).unwrap().id;
+        store.append(&s, message(costly("kept", 0.5))).unwrap();
+        let Message::Assistant(retried) = costly("overloaded", 0.25) else { unreachable!() };
+        store.record_aside(Some(&s), "retry", &retried).unwrap();
+        let Message::Assistant(suggested) = costly("fn main", 0.01) else { unreachable!() };
+        store.record_aside(None, "AI suggestions", &suggested).unwrap();
+        let usage = store.usage_since(0).unwrap();
+        let mut rows: Vec<(&str, &str, Option<&str>, f64)> =
+            usage.iter().map(|answer| (answer.task.as_str(), answer.cwd.as_str(), answer.title.as_deref(), answer.cost)).collect();
+        rows.sort_by(|a, b| b.3.total_cmp(&a.3));
+        assert_eq!(rows, [(&*s, "/work/dove", None, 0.5), (&*s, "/work/dove", None, 0.25), ("AI suggestions", "", Some("AI suggestions"), 0.01)]);
+        let spent: f64 = store.spend_since(0).unwrap().iter().map(|(_, usd)| usd).sum();
+        assert!((spent - 0.76).abs() < 1e-9, "{spent}");
+        store.delete(&s).unwrap();
+        assert_eq!(store.usage_since(0).unwrap().len(), 1, "a deleted chat's attempts go with it");
     }
 }

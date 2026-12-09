@@ -215,7 +215,7 @@ impl TaskView {
         let session = self.session.read(cx);
         let done = steps.iter().filter(|step| step.finished).count();
         let total = steps.len().max(1);
-        let spent = tasks::spent(session.started_at().elapsed(), session.usage().cost_usd);
+        let spent = tasks::spent(session.started_at().elapsed(), crate::spending::task_cost(session));
         let paused = matches!(session.status(), Status::Interrupted) || !tasks::paused(&self.session, cx).is_empty();
         // "6m · $0.41": a click shows what it cost by agent and model, in a
         // card hanging under the head.

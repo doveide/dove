@@ -15,7 +15,10 @@ pub mod estimate;
 pub mod page;
 pub mod popover;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::{Path, PathBuf},
+};
 
 use chrono::{DateTime, Datelike as _, Days, Local, LocalResult, NaiveDate, TimeZone as _};
 use gpui_kit::*;
@@ -103,6 +106,24 @@ pub fn price(
     }
 }
 
+/// What was decided about one task's limit. Kept across restarts by its
+/// saved session's id ([`KEPT`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TaskLimit {
+    /// Its own limit ("Start with $3"); `None`: Settings'.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<f64>,
+    /// "Let it go on": past its limit for good.
+    #[serde(default)]
+    pub let_go: bool,
+    /// Told it reached its limit.
+    #[serde(default)]
+    pub told: bool,
+}
+
+/// The file under dove's data folder that keeps [`TaskLimit`]s by session id.
+const KEPT: &str = "spend-tasks.json";
+
 /// What was read, and what has been said about it today.
 #[derive(Default)]
 pub struct Spend {
@@ -110,10 +131,14 @@ pub struct Spend {
     pub read: bool,
     warned: Option<NaiveDate>,
     reached: Option<NaiveDate>,
-    /// Tasks told they reached the per-task limit.
-    told: HashSet<String>,
-    /// Tasks started with a limit of their own ("Start with $3").
-    own_limits: HashMap<EntityId, f64>,
+    /// What was decided about the open tasks' limits.
+    tasks: HashMap<EntityId, TaskLimit>,
+    /// What was decided about tasks with a saved session, by its id (read
+    /// from [`KEPT`] at start).
+    kept: HashMap<String, TaskLimit>,
+    /// Each open task's cost as it reported it when the last read began:
+    /// what it spent beyond that is not read yet.
+    marks: HashMap<EntityId, f64>,
 }
 
 impl Global for Spend {}
@@ -146,6 +171,12 @@ pub fn refresh(cx: &mut App) {
     let now = Local::now();
     let since: i64 = store::get(ids::SINCE, None);
     let from = day_start(read_from(now)).timestamp_millis().max(since);
+    // Before the read: what a task spends from here on is not in it.
+    let marks: HashMap<EntityId, f64> = crate::agents::AgentStore::read_global(cx)
+        .sessions()
+        .iter()
+        .map(|session| (session.entity_id(), live_cost(session.read(cx))))
+        .collect();
     let read = cx.background_executor().spawn(async move { dove_agents::native::sessions().and_then(|sessions| sessions.usage_since(from)) });
     cx.spawn(async move |cx| match read.await {
         Ok(records) => cx.update(|cx| {
@@ -175,6 +206,7 @@ pub fn refresh(cx: &mut App) {
             let spend = cx.default_global::<Spend>();
             spend.uses = uses;
             spend.read = true;
+            spend.marks = marks;
             crate::ai::budget::spend_read(cx);
             check(cx);
             cx.refresh_windows();
@@ -229,14 +261,72 @@ pub fn task_limit(_: &App) -> Option<f64> {
     dollars(ids::TASK)
 }
 
+/// What was decided about `task`'s limit: this run's, else what was kept
+/// for its saved session.
+pub fn decided(task: &Entity<crate::agents::AgentSession>, cx: &App) -> TaskLimit {
+    let Some(spend) = cx.try_global::<Spend>() else { return TaskLimit::default() };
+    spend
+        .tasks
+        .get(&task.entity_id())
+        .copied()
+        .or_else(|| task.read(cx).session_id().and_then(|id| spend.kept.get(&**id).copied()))
+        .unwrap_or_default()
+}
+
+/// Decide about `task`'s limit, and keep it.
+fn decide(task: &Entity<crate::agents::AgentSession>, change: impl FnOnce(&mut TaskLimit), cx: &mut App) {
+    let mut now = decided(task, cx);
+    change(&mut now);
+    cx.default_global::<Spend>().tasks.insert(task.entity_id(), now);
+    keep(task, cx);
+}
+
+/// Keep what was decided about `task` once it has a saved session (a
+/// limit is given before the first prompt, which makes the session).
+pub fn keep(task: &Entity<crate::agents::AgentSession>, cx: &mut App) {
+    let Some(id) = task.read(cx).session_id().cloned() else { return };
+    let spend = cx.default_global::<Spend>();
+    let Some(now) = spend.tasks.get(&task.entity_id()).copied() else { return };
+    if spend.kept.get(&*id) == Some(&now) {
+        return;
+    }
+    spend.kept.insert(id.to_string(), now);
+    if let Some(path) = kept_path() {
+        save_kept(&path, &spend.kept);
+    }
+}
+
+fn kept_path() -> Option<PathBuf> {
+    dove_home::data_local_dir().map(|dir| dir.join("dove").join(KEPT))
+}
+
+fn load_kept(path: &Path) -> HashMap<String, TaskLimit> {
+    std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+}
+
+fn save_kept(path: &Path, kept: &HashMap<String, TaskLimit>) {
+    let written = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(path, serde_json::to_string(kept).unwrap_or_default()));
+    if let Err(err) = written {
+        log::warn!("couldn't keep the tasks' spending limits: {err}");
+    }
+}
+
 /// `task`'s limit: its own when it was started with one, else Settings'.
-pub fn limit_of(task: EntityId, cx: &App) -> Option<f64> {
-    cx.try_global::<Spend>().and_then(|spend| spend.own_limits.get(&task).copied()).or_else(|| task_limit(cx))
+pub fn limit_of(task: &Entity<crate::agents::AgentSession>, cx: &App) -> Option<f64> {
+    decided(task, cx).limit.or_else(|| task_limit(cx))
 }
 
 /// Give `task` a limit of its own (the estimate's "Start with $3").
-pub fn set_limit_of(task: EntityId, limit: f64, cx: &mut App) {
-    cx.default_global::<Spend>().own_limits.insert(task, limit);
+pub fn set_limit_of(task: &Entity<crate::agents::AgentSession>, limit: f64, cx: &mut App) {
+    decide(task, |decided| decided.limit = Some(limit), cx);
+}
+
+/// "Let it go on": `task` goes on past its limit for good.
+pub fn let_go_past_limit(task: &Entity<crate::agents::AgentSession>, cx: &mut App) {
+    decide(task, |decided| decided.let_go = true, cx);
 }
 
 /// Whether reaching a limit pauses (else it only tells).
@@ -264,28 +354,43 @@ pub fn today(cx: &App) -> f64 {
 
 /// What `session`'s task and its agents cost so far, as they report it.
 pub fn live_cost(session: &crate::agents::AgentSession) -> f64 {
-    session.usage().cost_usd.unwrap_or(0.) + session.subagents().iter().filter_map(|agent| agent.usage.cost_usd).sum::<f64>()
+    task_cost(session).unwrap_or(0.)
 }
 
-/// What the tasks at work spent beyond the answers read. Answers are read
-/// again when a turn ends, so a long turn (a flow's run) would otherwise
-/// stay out of today's total, and never reach the daily limit, until it
-/// ends. Nothing before the first read: a task's earlier days would count.
+/// What `session`'s task cost: its lead's own and its agents'; `None`
+/// while none of them said.
+pub fn task_cost(session: &crate::agents::AgentSession) -> Option<f64> {
+    cost_of(session.usage().cost_usd, session.subagents().iter().map(|agent| agent.usage.cost_usd))
+}
+
+/// The lead's own cost and its agents', added up.
+fn cost_of(lead: Option<f64>, agents: impl IntoIterator<Item = Option<f64>>) -> Option<f64> {
+    agents.into_iter().fold(lead, |sum, agent| match (sum, agent) {
+        (Some(sum), Some(agent)) => Some(sum + agent),
+        (sum, agent) => sum.or(agent),
+    })
+}
+
+/// What the tasks at work spent beyond the answers read: since the last
+/// read began. Answers are read again when a turn starts and ends, so a
+/// long turn (a flow's run) would otherwise stay out of today's total, and
+/// never reach the daily limit, until it ends. Only what is new counts: a
+/// task's earlier cost (an earlier day, history cleared) is not today's.
+/// Free models count nothing, as the read prices them.
 fn unread(cx: &App) -> f64 {
-    if !cx.try_global::<Spend>().is_some_and(|spend| spend.read) {
-        return 0.;
-    }
-    let uses = uses(cx);
+    let Some(spend) = cx.try_global::<Spend>().filter(|spend| spend.read) else { return 0. };
     crate::agents::AgentStore::read_global(cx)
         .sessions()
         .iter()
-        .map(|session| session.read(cx))
-        .filter(|session| session.is_working())
-        .map(|session| {
-            let read: f64 = session.session_id().map_or(0., |id| uses.iter().filter(|used| used.task == **id).map(|used| used.cost).sum());
-            (live_cost(session) - read).max(0.)
-        })
+        .filter(|session| session.read(cx).is_working() && crate::tasks::budget::paid(session.read(cx), cx))
+        .map(|session| since_read(live_cost(session.read(cx)), spend.marks.get(&session.entity_id()).copied()))
         .sum()
+}
+
+/// What a task that reports `live` spent since the read that marked it at
+/// `mark` (none: it started after).
+fn since_read(live: f64, mark: Option<f64>) -> f64 {
+    (live - mark.unwrap_or(0.)).max(0.)
 }
 
 /// Whether today's spend reached the daily limit.
@@ -485,14 +590,15 @@ pub fn check_tasks(cx: &mut App) {
     let over: Vec<(String, f64, crate::tasks::TaskSummary)> = crate::tasks::tasks(cx)
         .into_iter()
         .filter_map(|task| {
-            let limit = limit_of(task.session.entity_id(), cx)?;
-            task.cost.is_some_and(|cost| cost >= limit).then(|| (task.session.entity_id().to_string(), limit, task))
+            let limit = limit_of(&task.session, cx)?;
+            over(Some(limit), task.cost.unwrap_or(0.)).then(|| (task.session.entity_id().to_string(), limit, task))
         })
         .collect();
     for (key, limit, task) in over {
-        if !cx.default_global::<Spend>().told.insert(key.clone()) {
+        if decided(&task.session, cx).told {
             continue;
         }
+        decide(&task.session, |decided| decided.told = true, cx);
         let session = task.session.clone();
         let open = move |window: &mut Window, cx: &mut App| crate::panes::agents_panel::open_task(session.clone(), window, cx);
         let mut notice = Notice::new(Kind::Spending, format!("spend:task:{key}"), format!("{} reached its {} limit", task.title, usd_short(limit)))
@@ -506,17 +612,23 @@ pub fn check_tasks(cx: &mut App) {
     }
 }
 
-/// Whether `cost` puts a task over the per-task limit.
-pub fn task_over(task: EntityId, cost: Option<f64>, cx: &App) -> bool {
-    limit_of(task, cx).is_some_and(|limit| cost.is_some_and(|cost| cost >= limit))
+/// Whether `task` and its agents spent its limit.
+pub fn task_over(task: &Entity<crate::agents::AgentSession>, cx: &App) -> bool {
+    over(limit_of(task, cx), live_cost(task.read(cx)))
 }
 
-/// Start (once): read what was spent.
+/// Whether `cost` reached `limit`.
+fn over(limit: Option<f64>, cost: f64) -> bool {
+    limit.is_some_and(|limit| cost >= limit)
+}
+
+/// Start (once): read what was spent, and what was decided about tasks.
 pub fn init(cx: &mut App) {
     if cx.has_global::<Spend>() {
         return;
     }
-    cx.set_global(Spend::default());
+    let kept = kept_path().map(|path| load_kept(&path)).unwrap_or_default();
+    cx.set_global(Spend { kept, ..Spend::default() });
     refresh(cx);
 }
 
@@ -611,5 +723,38 @@ mod tests {
         let tasks = tasks_today(&uses, today);
         assert_eq!(tasks.iter().map(|(task, _, flow, _)| (task.as_str(), *flow)).collect::<Vec<_>>(), [("b", true), ("a", false)]);
         assert!((tasks[1].3 - 0.8).abs() < 1e-9);
+    }
+
+    /// The per-task limit counts the task's workers, not only its lead.
+    #[test]
+    fn a_task_limit_counts_every_agent_of_the_task() {
+        let cost = cost_of(Some(0.8), [Some(15.), None]);
+        assert!(cost.is_some_and(|cost| (cost - 15.8).abs() < 1e-9));
+        assert!(over(Some(3.), cost.unwrap_or(0.)), "the workers' $15 count");
+        assert_eq!(cost_of(None, [Some(2.)]), Some(2.), "a lead that said nothing yet");
+        assert_eq!(cost_of(None, [None]), None);
+        assert!(!over(None, 99.), "no limit");
+    }
+
+    /// Only what a task spent since the last read counts beyond it: not
+    /// its earlier cost after Clear history (the read has none of it).
+    #[test]
+    fn a_task_counts_only_what_it_spent_since_the_read() {
+        assert_eq!(since_read(6.5, Some(6.)), 0.5);
+        assert_eq!(since_read(0.4, None), 0.4, "started after the read");
+        assert_eq!(since_read(1., Some(2.)), 0.);
+    }
+
+    /// A limit given to a task, "Let it go on" and the notice are kept
+    /// across restarts.
+    #[test]
+    fn what_was_decided_about_a_task_is_kept() {
+        let dir = std::env::temp_dir().join(format!("dove-spend-kept-{}", std::process::id()));
+        let path = dir.join("dove").join(KEPT);
+        assert!(load_kept(&path).is_empty());
+        let decided = TaskLimit { limit: Some(3.), let_go: true, told: true };
+        save_kept(&path, &HashMap::from([("session-1".to_string(), decided)]));
+        assert_eq!(load_kept(&path).get("session-1"), Some(&decided));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

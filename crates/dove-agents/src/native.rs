@@ -498,11 +498,59 @@ fn resolve_model(runtime: &Runtime, role: &str) -> anyhow::Result<dove_llm::Mode
         .context("No model is set up. Sign in or add an API key in Settings.")
 }
 
+/// The model the suggestion while typing asks for `role` (comma-separated
+/// candidates, as [`complete`] takes them): only one picked for one of
+/// them in Settings, never the lead's (a role nobody picked a model for
+/// inherits it), so typing sends nothing to the lead's model unasked.
+/// Blocking.
+pub fn assigned_model_for(role: &str) -> anyhow::Result<dove_llm::Model> {
+    assigned(&*runtime()?, role)
+}
+
+fn assigned(runtime: &Runtime, role: &str) -> anyhow::Result<dove_llm::Model> {
+    role.split(',')
+        .map(str::trim)
+        .find_map(|role| dove_agent::assigned_model(&runtime.catalog, &*runtime.auth, &runtime.agent_dir, role))
+        .context("No model is picked for suggestions.")
+}
+
+/// What Settings › Spending calls the one-shot AI actions' answers.
+const ONE_SHOT: &str = "AI actions";
+/// … and the suggestions while typing.
+const SUGGESTIONS: &str = "AI suggestions";
+
 /// [`complete_streaming`], with the answer's cost: what Explain and
 /// Replace with AI show beside the model's name ("Haiku 5 · $0.001").
-pub fn complete_priced(role: &str, system: &str, prompt: &str, mut on: impl FnMut(Streamed<'_>) -> bool) -> anyhow::Result<Priced> {
+pub fn complete_priced(role: &str, system: &str, prompt: &str, on: impl FnMut(Streamed<'_>) -> bool) -> anyhow::Result<Priced> {
     let runtime = runtime()?;
-    let (model, auth, provider) = connect(&runtime, role)?;
+    let model = resolve_model(&runtime, role)?;
+    let options = dove_llm::StreamOptions { max_tokens: Some(4096), ..dove_llm::StreamOptions::default() };
+    ask(&runtime, model, system, prompt, options, ONE_SHOT, on)
+}
+
+/// The suggestion while typing: [`complete`] on the model
+/// [`assigned_model_for`] `role`, stopped once `abort` is (the next
+/// keystroke).
+pub fn suggest(role: &str, system: &str, prompt: &str, abort: dove_llm::AbortSignal) -> anyhow::Result<String> {
+    let runtime = runtime()?;
+    let model = assigned(&runtime, role)?;
+    let options = dove_llm::StreamOptions { max_tokens: Some(4096), abort: abort.clone(), ..dove_llm::StreamOptions::default() };
+    let answer = ask(&runtime, model, system, prompt, options, SUGGESTIONS, |_| !abort.is_aborted())?;
+    anyhow::ensure!(!abort.is_aborted(), "typed on");
+    Ok(answer.text)
+}
+
+/// Ask `model` one question; `label` is what Spending calls its cost.
+fn ask(
+    runtime: &Runtime,
+    model: dove_llm::Model,
+    system: &str,
+    prompt: &str,
+    options: dove_llm::StreamOptions,
+    label: &str,
+    mut on: impl FnMut(Streamed<'_>) -> bool,
+) -> anyhow::Result<Priced> {
+    let (auth, provider) = sign_in(runtime, &model)?;
     let context = dove_llm::Context {
         system: vec![system.to_owned()],
         messages: vec![dove_llm::Message::User(dove_llm::UserMessage {
@@ -511,7 +559,6 @@ pub fn complete_priced(role: &str, system: &str, prompt: &str, mut on: impl FnMu
         })],
         tools: Vec::new(),
     };
-    let options = dove_llm::StreamOptions { max_tokens: Some(4096), ..dove_llm::StreamOptions::default() };
     let mut reply = None;
     let mut so_far = String::new();
     let mut stopped = !on(Streamed::Model(&model.name));
@@ -533,6 +580,9 @@ pub fn complete_priced(role: &str, system: &str, prompt: &str, mut on: impl FnMu
             _ => std::ops::ControlFlow::Continue(()),
         });
     }
+    if let Some(reply) = &reply {
+        keep_cost(runtime, label, reply);
+    }
     let provider = model.provider.to_string();
     if stopped {
         return Ok(Priced { text: so_far.trim().to_owned(), provider, cost: None });
@@ -542,16 +592,26 @@ pub fn complete_priced(role: &str, system: &str, prompt: &str, mut on: impl FnMu
     Ok(Priced { text: reply_text(reply)?, provider, cost })
 }
 
-/// `role`'s model, its sign-in and the API that talks to it.
-fn connect<'a>(runtime: &'a Runtime, role: &str) -> anyhow::Result<(dove_llm::Model, dove_llm::ResolvedAuth, &'a dyn dove_llm::Provider)> {
+/// Keep what a one-shot answer cost where Settings › Spending reads it.
+fn keep_cost(runtime: &Runtime, label: &str, reply: &dove_llm::AssistantMessage) {
+    let usage = &reply.usage;
+    if usage.input + usage.output + usage.cache_read + usage.cache_write == 0 && usage.cost.total == 0.0 {
+        return;
+    }
+    if let Err(error) = runtime.sessions.record_aside(None, label, reply) {
+        log::warn!("can't keep what an AI action cost: {error:#}");
+    }
+}
+
+/// `model`'s sign-in and the API that talks to it.
+fn sign_in<'a>(runtime: &'a Runtime, model: &dove_llm::Model) -> anyhow::Result<(dove_llm::ResolvedAuth, &'a dyn dove_llm::Provider)> {
     use dove_llm::CredentialSource as _;
-    let model = resolve_model(runtime, role)?;
     let auth = runtime
         .auth
         .resolve(&model.provider)?
         .with_context(|| format!("Not signed in to {}.", model.provider))?;
     let provider = runtime.providers.get(model.api).with_context(|| format!("dove can't talk to {}'s API.", model.provider))?;
-    Ok((model, auth, provider))
+    Ok((auth, provider))
 }
 
 /// A [`converse`] answer, and whether it ran out of room before its end.
@@ -567,7 +627,8 @@ pub struct Reply {
 /// most), long enough for a whole flow. Blocking.
 pub fn converse(role: &str, system: &str, turns: &[String], max_tokens: u32) -> anyhow::Result<Reply> {
     let runtime = runtime()?;
-    let (model, auth, provider) = connect(&runtime, role)?;
+    let model = resolve_model(&runtime, role)?;
+    let (auth, provider) = sign_in(&runtime, &model)?;
     let text = |text: &String| vec![dove_llm::Content::Text { text: text.clone(), text_signature: None }];
     let messages = turns
         .iter()
@@ -598,6 +659,7 @@ pub fn converse(role: &str, system: &str, turns: &[String], max_tokens: u32) -> 
         std::ops::ControlFlow::Continue(())
     });
     let reply = reply.context("The model sent no answer.")?;
+    keep_cost(&runtime, ONE_SHOT, &reply);
     let cut_off = reply.stop_reason == dove_llm::StopReason::Length;
     Ok(Reply { text: reply_text(reply)?, cut_off })
 }
