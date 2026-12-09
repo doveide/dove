@@ -751,37 +751,39 @@ fn a_resumed_agent_brings_back_the_agent_it_had_started() {
     assert!(!lead.iter().any(|ctx| read(ctx, "from=\"Sub\"")), "Sub's result is none of the lead's");
 }
 
-/// Default team's lead had two workers and its reviewer hand in, then
-/// started a runner that waits; dove went away. Back on Resume, the run
-/// counts the agents that ended before: its worker node reads Done with both
-/// copies (not "Skipped: the lead did the work itself"), and the review
-/// that already ran isn't started again for the large change.
+/// Default team's lead wrote a large change and had two workers and its
+/// reviewer hand in, then started a runner that waits; dove went away. Back
+/// on Resume, the run counts the agents that ended before: its worker node
+/// reads Done with both copies (not "Skipped: the lead did the work
+/// itself"), and the review that already ran isn't started again, though
+/// the change, measured from where the cut-off run began, is large.
 #[test]
 fn a_resumed_run_counts_the_agents_that_ended_before_the_relaunch() {
     let dir = scratch();
+    allow_everything(&dir);
     let project = dir.join("project");
-    let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(&project).output().unwrap().status.success());
-    git(&["init", "-q"]);
-    // A change large enough for Default team to review by itself.
-    for n in 0..9 {
-        std::fs::write(project.join(format!("part{n}.c")), "x = 1;\n".repeat(61)).unwrap();
-    }
+    assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&project).output().unwrap().status.success());
     let script = |ctx: &Context| -> (Vec<Content>, StopReason) {
         let back = user_texts(ctx).iter().any(|user| user.starts_with("dove closed while you were working"));
         let done = results(ctx);
         let read = |words: &str| user_texts(ctx).iter().any(|user| user.contains(words)) || done.iter().any(|(_, text, _)| text.contains(words));
-        let tasks = done.iter().filter(|(tool, _, _)| tool == "task").count();
+        let ran = |name: &str| done.iter().filter(|(tool, _, _)| tool == name).count();
         match me(ctx).as_str() {
             "W1" | "W2" => tool("yield", json!({ "result": "built my part" })),
             "Rev" => tool("yield", json!({ "result": { "verdict": "approve", "summary": "fine", "issues": [] } })),
             "Hang" if back => tool("yield", json!({ "result": "Hang went on" })),
             "Hang" => tool("inbox", json!({ "wait_seconds": 60 })),
-            "Flock" if tasks == 0 => tool("task", json!({ "context": "", "tasks": [
+            // A change large enough for Default team to review by itself.
+            "Flock" if ran("write") == 0 => {
+                let files: Vec<Json> = (0..9).map(|n| json!({ "path": format!("part{n}.c"), "content": "x = 1;\n".repeat(61) })).collect();
+                tool("write", json!({ "files": files }))
+            },
+            "Flock" if ran("task") == 0 => tool("task", json!({ "context": "", "tasks": [
                 { "agent": "worker", "task": "a", "name": "W1", "blocking": true },
                 { "agent": "worker", "task": "b", "name": "W2", "blocking": true },
                 { "agent": "reviewer", "task": "review it", "name": "Rev", "blocking": true },
             ] })),
-            "Flock" if tasks == 1 => tool("task", json!({ "context": "", "tasks": [{ "agent": "runner", "task": "look", "name": "Hang" }] })),
+            "Flock" if ran("task") == 1 => tool("task", json!({ "context": "", "tasks": [{ "agent": "runner", "task": "look", "name": "Hang" }] })),
             "Flock" if read("Hang went on") => say("all done"),
             _ => say("waiting"),
         }

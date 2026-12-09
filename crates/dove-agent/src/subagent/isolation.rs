@@ -1086,7 +1086,7 @@ fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
 }
 
 /// [`git_bytes`] with `env` set for git.
-fn git_env(dir: &Path, env: &[(&str, &OsStr)], args: &[&str]) -> Result<Vec<u8>, String> {
+pub(crate) fn git_env(dir: &Path, env: &[(&str, &OsStr)], args: &[&str]) -> Result<Vec<u8>, String> {
     let output = command("git")
         .arg("-C")
         .arg(dir)

@@ -1225,15 +1225,15 @@ fn a_large_change_the_lead_made_alone_is_reviewed() {
     h.prompt("Write a small path tracer with a Makefile.");
     assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
     assert!(skipped(&h, "reviewer").is_none(), "the reviewer ran: {:#?}", h.flow());
-    assert!(h.notices().iter().any(|notice| notice.contains("9 file(s), 551 line(s)")), "{:?}", h.notices());
+    assert!(h.notices().iter().any(|notice| notice.contains("The lead changed 9 files, 551 lines without a review")), "{:?}", h.notices());
     let reviewed = h.requests().into_iter().filter(|ctx| !has_tool(ctx, "yield") && has_tool(ctx, "write")).any(|ctx| user_texts(&ctx).iter().any(|text| text.contains("REVIEWED: an off-by-one")));
     assert!(reviewed, "the lead got the reviewer's findings");
     let reviewers = h.requests().into_iter().filter(|ctx| has_tool(ctx, "yield")).count();
     assert_eq!(reviewers, 1, "one review a run");
 }
 
-/// A small change the lead made alone isn't reviewed, and the reviewer's
-/// node says why: below the bar, with the change's size.
+/// A small change the lead made alone isn't reviewed: the reviewer's node
+/// says why, and the chat says it once, quietly, with the change's size.
 #[test]
 fn a_small_change_the_lead_made_alone_says_why_nothing_reviewed_it() {
     let mut setup = Setup::new(FlowChoice::Builtin, builds_alone(vec![("src/main.c".into(), 10)]));
@@ -1243,9 +1243,35 @@ fn a_small_change_the_lead_made_alone_says_why_nothing_reviewed_it() {
     h.prompt("Write a hello world.");
     assert_eq!(h.until_finished(1), RunOutcome::Success);
     let reviewer = skipped(&h, "reviewer").expect("the reviewer is skipped");
-    assert!(reviewer.contains("(1 file(s), 10 line(s)) is below Default team's review bar") && reviewer.contains("Unless you ask for a review"), "{reviewer}");
+    assert!(reviewer.contains("(1 file, 10 lines) is below Default team's review bar") && reviewer.contains("Unless you ask for a review"), "{reviewer}");
+    let said: Vec<String> = h.notices().into_iter().filter(|notice| notice.starts_with("Not reviewed")).collect();
+    assert_eq!(said, ["Not reviewed: 1 file, 10 lines is below the team's review bar."]);
     let worker = skipped(&h, "worker").expect("the worker is skipped");
     assert!(worker.starts_with("The lead did the work itself"), "{worker}");
+    assert!(h.requests().iter().all(|ctx| !has_tool(ctx, "yield")), "no reviewer started");
+}
+
+/// In a project with a large change already uncommitted when the run
+/// begins (and caches lying about), the lead's two-line note is all the run
+/// changed: it isn't reviewed, and the chat says what it measured.
+#[test]
+fn what_was_uncommitted_before_the_run_is_not_the_leads_change() {
+    let mut setup = Setup::new(FlowChoice::Builtin, builds_alone(vec![("NOTES.md".into(), 2)]));
+    setup.real_tools = Some(crate::tools::waiting::testing::FAST);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    let project = h.dir.join("project");
+    std::fs::write(project.join("README.md"), "test project\n\nBuild with make.\n").unwrap();
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    for n in 0..9 {
+        std::fs::write(project.join("src").join(format!("part{n}.cpp")), "int x;\n".repeat(99)).unwrap();
+    }
+    std::fs::create_dir_all(project.join("__pycache__")).unwrap();
+    std::fs::write(project.join("__pycache__").join("old.pyc"), "cached\n".repeat(300)).unwrap();
+    h.prompt("Add a note.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success);
+    let said: Vec<String> = h.notices().into_iter().filter(|notice| notice.contains("review")).collect();
+    assert_eq!(said, ["Not reviewed: 1 file, 2 lines is below the team's review bar."]);
     assert!(h.requests().iter().all(|ctx| !has_tool(ctx, "yield")), "no reviewer started");
 }
 
