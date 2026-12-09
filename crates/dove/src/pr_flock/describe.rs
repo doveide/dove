@@ -274,6 +274,7 @@ mod tests {
             parent: None,
             agent: Some("worker".into()),
             node: None,
+            isolated: false,
         };
         let result = |from: &str, body: &str| Event::AgentMessage {
             id: format!("m-{from}").into(),

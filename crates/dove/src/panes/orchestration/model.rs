@@ -559,6 +559,7 @@ mod tests {
             parent: None,
             agent: Some("worker".into()),
             node: None,
+            isolated: false,
         }
     }
 
