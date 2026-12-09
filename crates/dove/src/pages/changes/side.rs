@@ -798,7 +798,6 @@ impl ChangesPage {
                 let id: SharedString = format!("branch:{}", branch.name).into();
                 let hovered = self.side.hovered.as_ref() == Some(&id);
                 let (name, delete, compare) = (branch.name.clone(), branch.name.clone(), branch.name.clone());
-                let merged = branch.merged;
                 list = list.child(
                     // Hovered, its buttons take the note's place, so the name keeps its room.
                     branch_row(("changes-branch-local", ix), IconName::GitBranch, &branch.name, if hovered { String::new() } else { note }, false, t)
@@ -818,15 +817,10 @@ impl ChangesPage {
                                     .flex_none()
                                     .gap(px(6.))
                                     .child(Btn::new(("changes-branch-compare", ix), "Compare").on_click(cx.listener(move |this, _, _, cx| this.compare_with(compare.clone(), cx))))
-                                    // A merged branch goes at once; one whose work is merged nowhere asks first.
+                                    // A branch whose deleting loses nothing goes at once; otherwise
+                                    // Delete asks first, naming what goes.
                                     .child(Btn::new(("changes-branch-delete", ix), "Delete").on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                                        let name = delete.clone();
-                                        if merged {
-                                            this.run_git("Deleting the branch", move |root| dove_git::sync::delete_branch(&root, &name), report, window, cx)
-                                        } else {
-                                            this.dialog = Some(super::Dialog::DeleteBranch { name, at: point(event.position().x - px(280.), event.position().y + px(14.)) });
-                                            cx.notify();
-                                        }
+                                        this.ask_delete_branch(delete.clone(), point(event.position().x - px(280.), event.position().y + px(14.)), window, cx)
                                     })))
                                     .child(Btn::new(("changes-branch-switch", ix), "Switch").on_click(cx.listener(move |this, _, window, cx| this.switch_branch(name.clone(), false, window, cx)))),
                             )
