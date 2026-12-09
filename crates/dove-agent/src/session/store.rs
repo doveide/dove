@@ -38,7 +38,9 @@ const RUN_TABLES: [&str; 5] = ["message_recipients", "messages", "flock_tasks", 
 /// `usage_asides` the paid replies that are no message of a conversation
 /// (a retried attempt, a reply a guard dropped, compaction notes: of
 /// `session_id`; the app's one-shot AI actions: of none, named by
-/// `label`), so Settings › Spending counts them.
+/// `label`), so Settings › Spending counts them; `session_modes` the
+/// approval mode a chat runs on (its task's Ask or Always allow), so it
+/// goes on with it when reopened.
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS sessions (
     id                TEXT PRIMARY KEY,
@@ -95,6 +97,11 @@ CREATE TABLE IF NOT EXISTS usage_asides (
     label      TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     body       TEXT NOT NULL CHECK (json_valid(body))
+);
+
+CREATE TABLE IF NOT EXISTS session_modes (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    mode       TEXT NOT NULL
 );
 ";
 
@@ -330,10 +337,14 @@ impl SessionStore {
             renamed.insert(entry.id.clone(), copy);
         }
         tx.execute("UPDATE sessions SET leaf_entry_id = ?2 WHERE id = ?1", params![id, &*renamed[&last.id]])?;
-        // The fork runs the flow its source ran.
+        // The fork runs the flow its source ran, on the mode it ran on.
         tx.execute(
             "INSERT INTO session_flows (session_id, flow_id, rev, chosen_by, flow)
              SELECT ?2, flow_id, rev, chosen_by, flow FROM session_flows WHERE session_id = ?1",
+            params![session, id],
+        )?;
+        tx.execute(
+            "INSERT INTO session_modes (session_id, mode) SELECT ?2, mode FROM session_modes WHERE session_id = ?1",
             params![session, id],
         )?;
         let info = session_info(&tx, &id)?;
@@ -356,6 +367,30 @@ impl SessionStore {
             params![session, title, auto || title.is_none()],
         )?;
         Ok(())
+    }
+
+    /// Keep `mode` (`approvals.mode`: `yolo`, `write`, `ask`) as the one
+    /// `session` runs on; `None` forgets it (it follows the config).
+    pub fn set_approval_mode(&self, session: &str, mode: Option<&str>) -> anyhow::Result<()> {
+        let db = self.db();
+        match mode {
+            Some(mode) => db.execute(
+                "INSERT INTO session_modes (session_id, mode) VALUES (?1, ?2)
+                 ON CONFLICT(session_id) DO UPDATE SET mode = ?2",
+                params![session, mode],
+            )?,
+            None => db.execute("DELETE FROM session_modes WHERE session_id = ?1", [session])?,
+        };
+        Ok(())
+    }
+
+    /// The approval mode `session` last ran on; `None` when it kept none
+    /// (a chat from before modes were kept, or one that followed the config).
+    pub fn approval_mode(&self, session: &str) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .db()
+            .query_row("SELECT mode FROM session_modes WHERE session_id = ?1", [session], |row| row.get(0))
+            .optional()?)
     }
 
     /// The newest non-empty sessions in `cwd`.
@@ -1295,6 +1330,25 @@ mod tests {
         flow.name = name.to_owned();
         flow.rev = rev;
         flow
+    }
+
+    #[test]
+    fn a_chat_keeps_the_approval_mode_it_runs_on() {
+        let store = memory();
+        let s = store.create(Path::new("/work")).unwrap().id;
+        assert_eq!(store.approval_mode(&s).unwrap(), None, "a chat from before modes were kept");
+        store.set_approval_mode(&s, Some("write")).unwrap();
+        store.set_approval_mode(&s, Some("yolo")).unwrap();
+        assert_eq!(store.approval_mode(&s).unwrap().as_deref(), Some("yolo"));
+        let first = store.append(&s, message(user("one"))).unwrap();
+        let fork = store.fork(&s, &first).unwrap().id;
+        assert_eq!(store.approval_mode(&fork).unwrap().as_deref(), Some("yolo"), "a fork runs on its source's mode");
+        store.set_approval_mode(&fork, None).unwrap();
+        assert_eq!(store.approval_mode(&fork).unwrap(), None);
+        assert_eq!(store.approval_mode(&s).unwrap().as_deref(), Some("yolo"));
+        store.delete(&s).unwrap();
+        let left: i64 = store.db().query_row("SELECT COUNT(*) FROM session_modes", [], |row| row.get(0)).unwrap();
+        assert_eq!(left, 0, "a deleted chat's mode goes with it");
     }
 
     #[test]

@@ -1130,6 +1130,7 @@ impl Agent {
             if let Some(title) = info.title {
                 (self.emit)(Event::Title(title));
             }
+            self.restore_approval_mode(&info.id);
             match self.log.context() {
                 Ok(found) => context = found,
                 Err(error) => self.notice(NoticeLevel::Error, format!("Can't rebuild the session: {error:#}")),
@@ -1195,6 +1196,24 @@ impl Agent {
             },
             None => self.notice(NoticeLevel::Error, "No model is available: sign in or add an API key.".into()),
         }
+    }
+
+    /// A resumed session runs on the approval mode it kept (its task's
+    /// Ask or Always allow), it and every agent it brings back, before
+    /// anything runs; the UI hears which.
+    fn restore_approval_mode(&mut self, session: &str) {
+        let Log::Store { store, .. } = &self.log else { return };
+        let kept = match store.approval_mode(session) {
+            Ok(kept) => kept.as_deref().and_then(ApprovalMode::parse),
+            Err(error) => {
+                log::warn!("can't read the session's approval mode: {error:#}");
+                None
+            },
+        };
+        if kept.is_some() {
+            self.policy.set_session_mode(kept);
+        }
+        (self.emit)(Event::ApprovalMode(kept.map(|mode| mode.name().into())));
     }
 
     /// Show a resumed branch: user, thinking and assistant items, tool calls
@@ -4702,9 +4721,16 @@ impl Agent {
     /// for this agent and every agent of the session; an unknown name or
     /// `None` follows the config again. A call waiting on the user is
     /// judged again, and so are the workers' waiting on the session's desk.
+    /// The session keeps it, so it goes on with it when resumed.
     fn set_approval_mode(&mut self, mode: Option<&str>) {
-        self.policy.set_session_mode(mode.and_then(ApprovalMode::parse));
+        let parsed = mode.and_then(ApprovalMode::parse);
+        self.policy.set_session_mode(parsed);
         self.mode_changed = true;
+        if let Log::Store { store, session: Some(id), .. } = &self.log
+            && let Err(error) = store.set_approval_mode(id, parsed.map(ApprovalMode::name))
+        {
+            log::warn!("can't keep the session's approval mode: {error:#}");
+        }
         if !self.headless
             && let Some(desk) = &self.desk
         {
@@ -4924,6 +4950,12 @@ impl Agent {
                     let flow = self.shared.session_flow();
                     if let Err(error) = store.set_session_flow(&id, &flow.compiled.flow, flow.chosen_by) {
                         log::warn!("can't keep the session's Flock flow: {error:#}");
+                    }
+                    // And on the mode it was given before it was saved.
+                    if let Some(mode) = self.policy.session_mode()
+                        && let Err(error) = store.set_approval_mode(&id, Some(mode.name()))
+                    {
+                        log::warn!("can't keep the session's approval mode: {error:#}");
                     }
                     if let Some(flock) = &self.flock {
                         flock.set_session(&id);

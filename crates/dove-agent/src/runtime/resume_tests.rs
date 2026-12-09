@@ -168,3 +168,59 @@ fn a_resume_that_cannot_start_leaves_the_session_interrupted() {
     h.until_status(Status::Interrupted);
     assert!(h.requests().is_empty(), "nothing ran");
 }
+
+/// A task started on Always allow, reopened, goes on with it: the session
+/// kept its mode, says so at start, and runs a command unasked though the
+/// config asks first. A switch after that is kept too.
+#[test]
+fn a_reopened_session_runs_on_the_mode_it_ran_on() {
+    let respond = |ctx: &Context, _: &StreamOptions, sink: Sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        match ctx.messages.last() {
+            Some(Message::User(_)) => {
+                let id = format!("b{}", results(ctx).len());
+                reply(sink, vec![call(&id, "bash", json!({ "command": "ls" }))], StopReason::ToolUse);
+            },
+            _ => reply(sink, vec![text("Done.")], StopReason::Stop),
+        }
+    };
+    let runs = Arc::new(AtomicUsize::new(0));
+    let setup = |dir: Option<PathBuf>| {
+        let mut setup = Setup::new(respond);
+        setup.config = Some(json!({ "approvals": { "mode": "write" } }));
+        let tool_runs = runs.clone();
+        setup.tools = Some(Box::new(move || vec![Arc::new(RunTool { runs: tool_runs.clone() }) as Arc<dyn Tool>]));
+        setup.resume = dir.is_some();
+        setup.dir = dir;
+        setup
+    };
+    let asked = |h: &Harness| h.seen.iter().filter(|e| matches!(e, Event::ApprovalRequested(_))).count();
+    let dir;
+    {
+        let mut h = Harness::start(setup(None));
+        h.until_status(Status::Idle);
+        // The task's mode is set before its first message saves the session.
+        h.send(Command::SetApprovalMode { mode: Some("yolo".into()) });
+        h.send(Command::Prompt { text: "list".into(), attachments: Vec::new() });
+        h.until_status(Status::Done);
+        assert_eq!((runs.load(Ordering::SeqCst), asked(&h)), (1, 0), "Always allow runs it unasked");
+        dir = h.dir.clone();
+        h.dir = std::env::temp_dir().join("dove-agent-loop-nonexistent");
+    }
+    let _cleanup = Cleanup(dir.clone());
+
+    let mut h = Harness::start(setup(Some(dir)));
+    h.until("the kept mode", |e| matches!(e, Event::ApprovalMode(Some(mode)) if &**mode == "yolo"));
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "again".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+    assert_eq!((runs.load(Ordering::SeqCst), asked(&h)), (2, 0), "still Always allow, though the config asks");
+
+    h.send(Command::SetApprovalMode { mode: Some("write".into()) });
+    h.send(Command::Prompt { text: "once more".into(), attachments: Vec::new() });
+    h.until("the command's request", |e| matches!(e, Event::ApprovalRequested(_)));
+    let session = h.store.list_recent(&h.cwd, 1).unwrap()[0].id.clone();
+    assert_eq!(h.store.approval_mode(&session).unwrap().as_deref(), Some("write"), "the switch is kept");
+}
