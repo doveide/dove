@@ -46,6 +46,13 @@ impl FlowRef {
             FlowRef::Project(path) => project::reference(path),
         }
     }
+
+    /// Whether it can be what every project's new tasks start on: not a
+    /// project's own flow, which only that project's `.dove/flows` holds
+    /// (every other project's tasks would fall back to the default).
+    pub fn for_every_project(&self) -> bool {
+        !matches!(self, FlowRef::Project(_))
+    }
 }
 
 /// One flow as the page lists it.
@@ -491,5 +498,12 @@ mod tests {
         assert_eq!(money(0.6123), "$0.60");
         assert_eq!(money(0.001), "$0.05");
         assert_eq!(range(0.4), "About $0.20 to $0.60 a run");
+    }
+
+    #[test]
+    fn a_projects_own_flow_is_not_offered_for_every_project() {
+        assert!(FlowRef::Builtin.for_every_project());
+        assert!(FlowRef::User(FlowId::new("review")).for_every_project());
+        assert!(!FlowRef::Project(PathBuf::from("/code/shop/.dove/flows/review.json")).for_every_project());
     }
 }

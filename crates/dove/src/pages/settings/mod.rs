@@ -41,6 +41,7 @@ use gpui_kit::component::{
     Icon,
     dock::{BasePanel, Panel, PanelControl, PanelEvent, PanelState},
     input::{Input, InputEvent, InputState},
+    tooltip::Tooltip,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -209,8 +210,15 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// The project the window shows, if any.
+    /// The project whose own settings the page shows, if any: the one the
+    /// window shows, unless it is on an SSH host
+    /// ([`store::has_project_settings`]).
     fn root(&self, cx: &App) -> Option<PathBuf> {
+        self.shown(cx).filter(|root| store::has_project_settings(root))
+    }
+
+    /// The project the window shows, if any.
+    fn shown(&self, cx: &App) -> Option<PathBuf> {
         let project = self.deps.project.read(cx);
         (!project.is_none()).then(|| project.root().to_path_buf())
     }
@@ -291,7 +299,7 @@ impl SettingsView {
     fn render_nav(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let counts = (!self.query.is_empty()).then(|| self.matches(cx).into_iter().map(|(page, found)| (page.id, found.len())).collect::<Vec<_>>());
-        let project = self.root(cx).map(|root| kit::project_name(&root));
+        let project = self.shown(cx).map(|root| kit::project_name(&root));
         // With no project open, Settings was opened over the start screen.
         let back_label = match self.back {
             _ if project.is_none() => "Start",
@@ -478,6 +486,7 @@ impl SettingsView {
 
     fn scope_option(&self, id: &'static str, label: SharedString, on: bool, project: bool, t: &Tokens, cx: &mut Context<Self>) -> Stateful<Div> {
         let has_project = self.root(cx).is_some();
+        let on_host = project && !has_project && self.shown(cx).is_some();
         div()
             .id(id)
             .control(gpui_kit::accesskit::Role::RadioButton, label.clone(), t)
@@ -492,6 +501,9 @@ impl SettingsView {
             .when(on, |this| this.bg(t.veil(0x24)))
             .when(!on && (has_project || !project), |this| this.cursor_pointer().hover(|this| this.bg(t.veil(0x0a))))
             .when(project && !has_project, |this| this.opacity(0.5))
+            .when(on_host, |this| {
+                this.tooltip(|window, cx| Tooltip::new("This project is on an SSH host: dove can't keep its own settings there yet.").build(window, cx))
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !project || this.root(cx).is_some() {
                     this.project_only = project;

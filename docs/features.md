@@ -817,7 +817,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   from its default and hovering it offers Reset. Search ("/") looks through every page at once,
   with counts per page. **Applies to: All projects / <project> only** edits the project's own
   values, kept in `.dove/settings.json` and committed with it; a project value wins and the
-  row says so. A change that needs a restart shows a banner with Restart now. **Edit
+  row says so (not offered for a project on an SSH host yet: its file is on the host). A change that needs a restart shows a banner with Restart now. **Edit
   settings.json** opens the file with a banner and every option described as you type; a file
   that stops being valid JSON (the user's or a project's) is never written over: dove keeps
   the settings it held, and the file's banner, a banner on the Settings page (with Open) and,
@@ -1600,7 +1600,7 @@ and keys that belong to the terminal or to Vim's Ctrl+W. The palette and the men
 
 ## Flows page
 
-- Agents › Flows (the Tasks | Flows switch in the board's header, or "Edit flows" in the new-task box) lists every flow you can run: your own and the open project's `.dove/flows`, each card with its graph, who does what with which model, where it lives (Just me / This project), what a run costs, "used for new tasks" on the one new tasks start on, and a ⋯ menu (Edit, Use for new tasks in this project or in every project, Duplicate, Export as a file…, Copy as text, Keep it just for me or Move into this project, Open the file, Delete with Undo). Search flows filters the cards; Start from a template lists a few templates with See all.
+- Agents › Flows (the Tasks | Flows switch in the board's header, or "Edit flows" in the new-task box) lists every flow you can run: your own and the open project's `.dove/flows`, each card with its graph, who does what with which model, where it lives (Just me / This project), what a run costs, "used for new tasks" on the one new tasks start on, and a ⋯ menu (Edit, Use for new tasks in this project or in every project (a flow of your own, not one of `.dove/flows`), Duplicate, Export as a file…, Copy as text, Keep it just for me or Move into this project, Open the file, Delete with Undo). Search flows filters the cards; Start from a template lists a few templates with See all.
 - Add flow: Empty flow, Describe it to AI…, From a template… and Import…. Import (Add a flow) takes a link (a GitHub file or gist), a `.json` or `.dove-flow` file, or pasted JSON; it shows the flow's graph, matches its models to yours (a model you don't have can be swapped), lists the tools it needs with Install for missing ones (without them the nodes that use them stay turned off) and the commands it runs, and asks where it goes: Just me, on this computer, or This project, in `.dove/flows`.
 - Templates: the ones that come with Dove and Community ones from GitHub's `dove-flow` topic; Preview shows the graph and how it works, Use this template makes your own copy.
 - Share (in the flow editor's header): move a flow between Just me (saved on this computer only) and This project (in `.dove/flows`, so anyone who clones the project gets it through git), copy its GitHub link, copy it as text, or export it as a file.
