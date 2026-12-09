@@ -1139,11 +1139,14 @@ fn wants_a_review(ctx: &Context) -> (Vec<Content>, StopReason) {
     }
 }
 
-/// A small task, the user not asking for a review: the lead's reviewer is
-/// declined before anything starts, and the lead finishes alone.
+/// A small task in a repository, the user not asking for a review: the
+/// lead's reviewer is declined before anything starts, and the lead
+/// finishes alone.
 #[test]
 fn a_small_task_is_done_by_the_lead_alone_its_review_declined() {
-    let mut h = Harness::start(scratch(), None, wants_a_review, lead_tools);
+    let dir = scratch();
+    crate::subagent::isolation::git(&dir.join("project"), &["init", "-q"]).unwrap();
+    let mut h = Harness::start(dir, None, wants_a_review, lead_tools);
     h.until_status(Status::Idle);
     h.send(Command::Prompt { text: "Rename the helper and fix its test.".into(), attachments: Vec::new() });
     h.until_status(Status::Done);
@@ -1152,7 +1155,7 @@ fn a_small_task_is_done_by_the_lead_alone_its_review_declined() {
     assert_eq!(requests.len(), 2, "the declined call, then the reply");
     let (tool, text, failed) = results(&requests[1]).pop().unwrap();
     assert!(tool == "task" && failed && text.starts_with("Nothing started: Checker would review"), "{text}");
-    assert!(text.contains("0 existing file(s), 0 line(s)") && text.contains("run the tests that cover it once"), "{text}");
+    assert!(text.contains("changes 0 file(s), 0 line(s)") && text.contains("run the tests that cover it once"), "{text}");
     let started = subagent_lists(&h).into_iter().flatten().count();
     assert_eq!(started, 0, "no agent was even registered");
 }
