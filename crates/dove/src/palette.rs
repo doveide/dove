@@ -77,6 +77,16 @@ pub fn left_in(field_center: Pixels, viewport: Pixels) -> Pixels {
 
 /// The list's tallest before it scrolls.
 const LIST_MAX: Pixels = px(440.);
+/// The dropdown's height around its list: the list's padding, the footer
+/// of key hints and the border.
+const AROUND_LIST: Pixels = px(48.);
+
+/// The list's tallest in a window `viewport` tall: [`LIST_MAX`], shorter
+/// when the window is, so the footer keeps [`EDGE`] from its bottom.
+fn list_max_in(viewport: Pixels) -> Pixels {
+    let top = crate::shell::top_bar::HEIGHT - px(4.);
+    LIST_MAX.min(viewport - top - AROUND_LIST - EDGE).max(px(0.))
+}
 /// Rows listed per group while typing a name.
 const PER_GROUP: usize = 3;
 /// Rows listed for a prefix (`>`, `@`, `#`).
@@ -2091,7 +2101,7 @@ impl Render for Palette {
                     .flex_col()
                     .gap(px(1.))
                     .p(px(6.))
-                    .max_h(LIST_MAX)
+                    .max_h(list_max_in(window.viewport_size().height))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .children(rows)
@@ -2650,5 +2660,13 @@ mod tests {
             assert!(!cx.update(|_, cx| host.read(cx).palette.read(cx).is_open()), "{keys} closed the field");
         }
         assert_eq!(ran.borrow().len(), 4, "each chord ran once");
+    }
+
+    #[test]
+    fn the_list_leaves_room_for_the_footer_in_a_short_window() {
+        assert_eq!(list_max_in(px(900.)), LIST_MAX);
+        // The smallest window: 480 less the top bar (40), the footer and
+        // padding (48) and the edge (8).
+        assert_eq!(list_max_in(px(480.)), px(384.));
     }
 }
