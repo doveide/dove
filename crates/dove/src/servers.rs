@@ -3,19 +3,34 @@
 //! done, for the user to open, until its chat closes or dove quits; so
 //! they show where the user looks: a finished task's card ("1 server still
 //! running · localhost:8731 · Stop") and the status bar's "2 servers
-//! running", whose popover lists them by project, each with Stop.
+//! running", whose popover lists them by project and agent, each with Stop.
+//!
+//! A dove that closes unexpectedly can't stop them: they are written down
+//! as they start ([`record`]), and the next dove lists the ones still
+//! running as "Left from before dove closed", to stop (one or all). It
+//! stops none by itself.
 
+mod record;
+
+use std::{path::Path, time::Duration};
+
+use dove_os::process::Identity;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use self::record::{Member, Server};
 use crate::{
     kit::Btn,
-    pages::run::background::{self, Background, Origin, Process},
+    pages::run::background::{self, Background, Origin, Process, ServersChanged},
     theme::tokens,
 };
 
 /// The status bar popover's width.
-pub const WIDTH: f32 = 380.;
+pub const WIDTH: f32 = 400.;
+
+/// How often the record is brought up to date while agents' servers run:
+/// a shell starts its server a moment after the service starts.
+const REFRESH: Duration = Duration::from_secs(15);
 
 /// "1 server still running · localhost:8731", for a task whose agents
 /// left `count` servers running at `addresses` (those known).
@@ -29,9 +44,24 @@ pub fn running(count: usize) -> String {
     if count == 1 { "1 server running".to_owned() } else { format!("{count} servers running") }
 }
 
-/// The status bar's item, while agents' servers run in any project.
+/// The name of the project work in `cwd` is on: an open project's (a task
+/// worktree is its project's), else the folder's.
+pub fn project_label(cwd: &Path, cx: &App) -> SharedString {
+    let projects = crate::chrome::agents_manager::open_projects(cx);
+    crate::chrome::agents_manager::project_of(cwd, &projects).unwrap_or_else(|| crate::spending::project_name(&cwd.to_string_lossy()).into())
+}
+
+/// The agent a service names (a Flock worker's name; `None`: the task's
+/// own) as a row says it.
+fn agent_label(agent: Option<&str>) -> String {
+    agent.unwrap_or("Lead").to_owned()
+}
+
+/// The status bar's item, while agents' servers run in any project, or
+/// ones left from before dove closed.
 pub fn status_text(cx: &App) -> Option<SharedString> {
-    let count = background::existing(cx)?.read(cx).agents_running().count();
+    let count = background::existing(cx).map_or(0, |background| background.read(cx).agents_running().count())
+        + existing_ledger(cx).map_or(0, |ledger| ledger.read(cx).left().len());
     (count > 0).then(|| running(count).into())
 }
 
@@ -80,59 +110,233 @@ fn stop(background: &Entity<Background>, keys: &[u64], cx: &mut App) {
     });
 }
 
+fn identity(pid: u32) -> Option<Identity> {
+    dove_os::process::identity(pid)
+}
+
+/// The record of this dove's agents' servers, and those a dove that
+/// closed unexpectedly left running.
+pub struct Ledger {
+    background: Entity<Background>,
+    /// This dove, as the record names it; `None` until read (or when it
+    /// can't be).
+    me: Option<Member>,
+    /// Left from before dove closed; `None` until the record was read.
+    /// Nothing is written before then: what a crashed dove left would be
+    /// written over.
+    left: Option<Vec<Server>>,
+    writing: Task<()>,
+    _changes: Subscription,
+    _life: Task<()>,
+}
+
+struct LedgerGlobal(Entity<Ledger>);
+
+impl Global for LedgerGlobal {}
+
+/// The ledger (made on first use, by the first workspace: it reads what
+/// was left from before then).
+pub fn ledger(cx: &mut App) -> Entity<Ledger> {
+    if let Some(global) = cx.try_global::<LedgerGlobal>() {
+        return global.0.clone();
+    }
+    let background = background::background(cx);
+    let ledger = cx.new(|cx| {
+        let changes = cx.subscribe(&background, |this: &mut Ledger, _, _: &ServersChanged, cx| this.write(cx));
+        let life = cx.spawn(async move |this, cx| {
+            let (me, left) = cx
+                .background_executor()
+                .spawn(async {
+                    let me = Member::of(std::process::id(), &identity);
+                    let left = me.as_ref().map(|me| record::survivors(record::load(&record::path()), me, &identity)).unwrap_or_default();
+                    (me, left)
+                })
+                .await;
+            let read = this.update(cx, |this, cx| {
+                this.me = me;
+                this.left = Some(left);
+                this.changed(cx);
+            });
+            if read.is_err() {
+                return;
+            }
+            loop {
+                cx.background_executor().timer(REFRESH).await;
+                let running = this.update(cx, |this, cx| {
+                    if this.background.read(cx).agents_running().next().is_some() {
+                        this.write(cx);
+                    }
+                });
+                if running.is_err() {
+                    return;
+                }
+            }
+        });
+        Ledger { background: background.clone(), me: None, left: None, writing: Task::ready(()), _changes: changes, _life: life }
+    });
+    cx.set_global(LedgerGlobal(ledger.clone()));
+    ledger
+}
+
+/// The ledger, once [`ledger`] made it.
+pub fn existing_ledger(cx: &App) -> Option<Entity<Ledger>> {
+    cx.try_global::<LedgerGlobal>().map(|global| global.0.clone())
+}
+
+impl Ledger {
+    /// The servers left from before dove closed that still run.
+    pub fn left(&self) -> &[Server] {
+        self.left.as_deref().unwrap_or_default()
+    }
+
+    /// Stop `server` of [`Self::left`], or (`None`) all of them.
+    pub fn stop_left(&mut self, server: Option<&Server>, cx: &mut Context<Self>) {
+        let Some(left) = self.left.as_mut() else { return };
+        let stopped: Vec<Server> = match server {
+            Some(server) => match left.iter().position(|listed| listed == server) {
+                Some(ix) => vec![left.remove(ix)],
+                None => return,
+            },
+            None => std::mem::take(left),
+        };
+        cx.background_executor()
+            .spawn(async move {
+                for server in &stopped {
+                    record::stop(server, &identity);
+                }
+            })
+            .detach();
+        self.changed(cx);
+    }
+
+    /// The servers listed changed: write them down, and tell the bars.
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        self.write(cx);
+        cx.notify();
+        self.background.update(cx, |_, cx| cx.emit(ServersChanged));
+    }
+
+    /// Write down this dove's agents' servers as they run now (each
+    /// process of each, as it is), and those left from before.
+    fn write(&mut self, cx: &mut Context<Self>) {
+        let (Some(me), Some(left)) = (self.me.clone(), self.left.clone()) else { return };
+        let running: Vec<(Server, dove_agent::tools::service::ServiceFeed)> = self
+            .background
+            .read(cx)
+            .agents_running()
+            .filter_map(|process| match &process.origin {
+                Origin::Agent(feed) => Some((
+                    Server {
+                        dove: me.clone(),
+                        name: feed.name().to_owned(),
+                        command: process.command.to_string(),
+                        project: process.project.to_string(),
+                        agent: agent_label(feed.agent()),
+                        port: process.port,
+                        members: Vec::new(),
+                    },
+                    feed.clone(),
+                )),
+                Origin::Own { .. } => None,
+            })
+            .collect();
+        self.writing = cx.background_executor().spawn(async move {
+            let ours: Vec<Server> = running
+                .into_iter()
+                .map(|(server, feed)| Server { members: feed.pids().into_iter().filter_map(|pid| Member::of(pid, &identity)).collect(), ..server })
+                .chain(left)
+                .collect();
+            if let Err(error) = record::save(&record::path(), &me, &ours, &identity) {
+                log::warn!("could not write down the agents' servers: {error}");
+            }
+        });
+    }
+}
+
+/// A row of the popover: a dot, what it is and where (and, under it, who
+/// started it and its command), and Stop.
+fn row(id: ElementId, title: String, detail: String, on_stop: impl Fn(&mut App) + 'static, cx: &App) -> Stateful<Div> {
+    let t = tokens(cx);
+    div()
+        .id(id.clone())
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .py(px(4.))
+        .child(crate::kit::dot(t.green))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .child(div().truncate().text_size(px(12.5)).text_color(t.text).child(title))
+                .child(div().truncate().text_size(px(11.5)).text_color(t.text_muted).child(detail)),
+        )
+        .child(Btn::new(id, "Stop").small().on_click(move |_, _, cx| on_stop(cx)))
+}
+
+/// A project's (or the section's) heading.
+fn heading(text: String, cx: &App) -> Div {
+    let t = tokens(cx);
+    div().flex().items_center().pt(px(6.)).pb(px(2.)).text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.text_secondary).child(text)
+}
+
+/// "viz · localhost:8731".
+fn title(name: &str, port: Option<u16>) -> String {
+    match port {
+        Some(port) => format!("{name} · localhost:{port}"),
+        None => name.to_owned(),
+    }
+}
+
 /// The status bar's popover: each server agents left running, by project,
-/// with where it serves and Stop.
+/// with where it serves, who started it and Stop; then the ones left from
+/// before dove closed, with Stop and Stop all.
 pub fn render_list(cx: &mut App) -> AnyElement {
     let t = tokens(cx);
     let background = background::background(cx);
-    let mut rows: Vec<(String, SharedString, SharedString, Option<SharedString>, u64)> = background
+    let ledger = ledger(cx);
+    let mut rows: Vec<(SharedString, String, String, u64)> = background
         .read(cx)
         .agents_running()
         .map(|process| {
-            let project = crate::spending::project_name(&process.cwd.to_string_lossy());
-            (project, name_of(process), process.command.clone(), process.address(), process.key)
+            let agent = match &process.origin {
+                Origin::Agent(feed) => agent_label(feed.agent()),
+                Origin::Own { .. } => String::new(),
+            };
+            (process.project.clone(), title(&name_of(process), process.port), format!("{agent} · {}", process.command), process.key)
         })
         .collect();
     rows.sort_by(|a, b| a.0.cmp(&b.0));
-    let count = rows.len();
+    let left: Vec<Server> = ledger.read(cx).left().to_vec();
+    let count = rows.len() + left.len();
     let mut list = div().flex().flex_col().py(px(6.)).px(px(14.));
-    let mut last_project: Option<String> = None;
-    for (project, name, command, address, key) in rows {
+    let mut last_project: Option<SharedString> = None;
+    for (project, title, detail, key) in rows {
         if last_project.as_ref() != Some(&project) {
-            list = list.child(
-                div()
-                    .pt(px(6.))
-                    .pb(px(2.))
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.text_secondary)
-                    .child(project.clone()),
-            );
+            list = list.child(heading(project.to_string(), cx));
             last_project = Some(project);
         }
         let stopper = background.clone();
+        list = list.child(row(("server-stop", key).into(), title, detail, move |cx| stop(&stopper, &[key], cx), cx));
+    }
+    if !left.is_empty() {
+        let all = ledger.clone();
         list = list.child(
-            div()
-                .id(("server-row", key))
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .py(px(4.))
-                .child(crate::kit::dot(t.green))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().truncate().text_size(px(12.5)).text_color(t.text).child(match &address {
-                            Some(address) => format!("{name} · {address}"),
-                            None => name.to_string(),
-                        }))
-                        .child(div().truncate().text_size(px(11.5)).text_color(t.text_muted).child(command)),
-                )
-                .child(Btn::new(("server-stop", key), "Stop").small().on_click(move |_, _, cx| stop(&stopper, &[key], cx))),
+            heading("Left from before dove closed".to_owned(), cx).child(div().flex_1()).child(
+                Btn::new("servers-left-stop-all", "Stop all")
+                    .small()
+                    .on_click(move |_, _, cx| all.update(cx, |ledger, cx| ledger.stop_left(None, cx))),
+            ),
         );
+        for server in left {
+            let ledger = ledger.clone();
+            let what = format!("{} · {}", server.project, title(&server.name, server.port));
+            let who = format!("{} · {}", server.agent, server.command);
+            let id: ElementId = ("server-left-stop", server.members.first().map_or(0, |member| member.pid as usize)).into();
+            list = list.child(row(id, what, who, move |cx| ledger.update(cx, |ledger, cx| ledger.stop_left(Some(&server), cx)), cx));
+        }
     }
     div()
         .flex()
@@ -165,10 +369,14 @@ pub fn render_list(cx: &mut App) -> AnyElement {
                 .border_color(t.veil(0x0f))
                 .text_size(px(11.5))
                 .text_color(t.text_muted)
-                .child("Agents started these for you to open. They stop when their chat closes or dove quits."),
+                .child(FOOTER),
         )
         .into_any_element()
 }
+
+/// What the popover says of when they stop: true of a quit and of a crash.
+const FOOTER: &str = "Agents started these for you to open. They stop when their chat closes or you quit dove; \
+                      if dove closes unexpectedly, the ones still running are listed here next time.";
 
 #[cfg(test)]
 mod tests {
@@ -184,5 +392,8 @@ mod tests {
         assert_eq!(still_running(1, &[]), "1 server still running");
         assert_eq!(running(1), "1 server running");
         assert_eq!(running(3), "3 servers running");
+        assert_eq!(title("viz", Some(8731)), "viz · localhost:8731");
+        assert_eq!(agent_label(None), "Lead");
+        assert_eq!(agent_label(Some("worker-2")), "worker-2");
     }
 }

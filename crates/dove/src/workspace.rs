@@ -614,6 +614,9 @@ impl Workspace {
         // started before Run first shows (Settings › Terminal › Show agents'
         // terminals: Only under Run).
         let background = crate::pages::run::background::background(cx);
+        // Agents' servers are written down as they start; ones a dove that
+        // closed unexpectedly left running are read back now, to stop.
+        crate::servers::ledger(cx);
 
         let subscriptions = vec![
             cx.observe(&project, |_, _, cx| cx.notify()),

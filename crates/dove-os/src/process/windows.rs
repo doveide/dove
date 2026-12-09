@@ -338,6 +338,28 @@ pub(super) fn listening_pid(port: u16) -> Option<u32> {
     super::netstat_listener(&quiet_output("netstat", &["-ano"]).ok()?, port)
 }
 
+/// When it was created (a FILETIME, in 100 ns ticks) and its program's
+/// path.
+pub(super) fn identity(pid: u32) -> Option<super::Identity> {
+    use windows_sys::Win32::{Foundation::FILETIME, System::Threading::GetProcessTimes};
+    let command = image_name(pid)?;
+    // SAFETY: a query-only process handle, closed here; the times are plain
+    // data written by the call.
+    let created = unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        let ok = GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) != 0;
+        CloseHandle(process);
+        ok.then_some(created)?
+    };
+    let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+    Some(super::Identity { started: ticks.to_string(), command })
+}
+
 /// Windows has no signals.
 pub(super) fn signal(_status: ExitStatus) -> Option<i32> {
     None
