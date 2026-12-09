@@ -1189,7 +1189,7 @@ impl TaskView {
         });
         let current = self.session.read(cx).flow().map(|flow| flow.id.clone());
         items.push(MenuItem::separator());
-        items.push(super::flow_pick::flow_row(current.as_deref(), false, pick, cx));
+        items.push(super::flow_pick::flow_row(current.as_deref(), None, pick, cx));
         let anchor = self.composer.read(cx).add_anchor();
         let menu = cx.new(|cx| Menu::new(items, point(anchor.left() - px(87.), anchor.top() - px(8.)), Anchor::BottomLeft, window, cx));
         self.open_menu(menu, window, cx);

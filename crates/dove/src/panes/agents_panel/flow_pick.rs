@@ -101,12 +101,13 @@ fn listed(cx: &App) -> (Vec<Choice>, Option<PathBuf>) {
 }
 
 /// The "Flow" row and its submenu. `current` is the flow in use (`None`:
-/// the project's, or not known yet); `project` adds the project's flow as
-/// the first choice (the new-task box, where nothing runs yet).
-pub(super) fn flow_row(current: Option<&str>, project: bool, on_pick: OnPick, cx: &App) -> MenuItem {
+/// the project's, or not known yet); `project`, the name of the flow the
+/// project runs, adds "The project's flow" as the first choice (the
+/// new-task box, where nothing runs yet).
+pub(super) fn flow_row(current: Option<&str>, project: Option<SharedString>, on_pick: OnPick, cx: &App) -> MenuItem {
     let shown = match current {
         Some(id) => listed(cx).0.into_iter().find(|choice| &*choice.id == id).map(|choice| choice.name),
-        None => project.then(|| PROJECT.to_string()),
+        None => project.as_ref().map(|_| PROJECT.to_string()),
     };
     let row = MenuItem::new("Flow").icon(IconName::Workflow).submenu(flow_items(current, project, on_pick, cx));
     match shown {
@@ -115,25 +116,57 @@ pub(super) fn flow_row(current: Option<&str>, project: bool, on_pick: OnPick, cx
     }
 }
 
+/// One row of the flow menu, before it is a [`MenuItem`].
+#[derive(Debug, PartialEq, Eq)]
+struct Row {
+    /// The flow picking it runs; `None`: the project's.
+    id: Option<Arc<str>>,
+    name: String,
+    /// The flow the project runs, or why a chat can't run this one.
+    detail: Option<String>,
+    checked: bool,
+    refused: bool,
+}
+
+/// The menu's rows, `current` checked (`None`: the project's flow). With
+/// `project`, the name of the flow the project runs (what the chip says
+/// while nothing is picked), "The project's flow" comes first and names it.
+fn rows(choices: Vec<Choice>, current: Option<&str>, project: Option<SharedString>) -> Vec<Row> {
+    let project = project.map(|runs| Row { id: None, name: PROJECT.into(), detail: Some(runs.to_string()), checked: current.is_none(), refused: false });
+    let saved = choices.into_iter().map(|choice| Row {
+        checked: current == Some(&*choice.id),
+        refused: choice.refused.is_some(),
+        detail: choice.refused,
+        id: Some(choice.id),
+        name: choice.name,
+    });
+    project.into_iter().chain(saved).collect()
+}
+
 /// The flows to pick from, the one in use checked: the Flow row's
-/// submenu, and the menu of the Agents tab's flow chip.
-pub(super) fn flow_items(current: Option<&str>, project: bool, on_pick: OnPick, cx: &App) -> Vec<MenuItem> {
+/// submenu, and the menu of the Agents tab's flow chip. `project`: as
+/// [`flow_row`]'s.
+pub(super) fn flow_items(current: Option<&str>, project: Option<SharedString>, on_pick: OnPick, cx: &App) -> Vec<MenuItem> {
     let (choices, root) = listed(cx);
     let mut items = Vec::with_capacity(choices.len() + 2);
-    if project {
+    for row in rows(choices, current, project) {
         let pick = on_pick.clone();
-        items.push(MenuItem::new(PROJECT).check_icon(current.is_none()).on_select(move |window, cx| pick(None, window, cx)));
-        items.push(MenuItem::separator());
-    }
-    items.extend(choices.into_iter().map(|choice| {
-        let pick = on_pick.clone();
-        let (id, root) = (choice.id.clone(), root.clone());
-        let row = MenuItem::new(choice.name).check_icon(current == Some(&*choice.id));
-        match choice.refused {
-            Some(why) => row.detail(why).disabled(true),
-            None => row.on_select(move |window, cx| pick(Some(choice_of(&id, root.as_deref())), window, cx)),
+        let mut item = MenuItem::new(row.name).check_icon(row.checked);
+        if let Some(detail) = row.detail {
+            item = item.detail(detail);
         }
-    }));
+        match row.id {
+            None => {
+                items.push(item.on_select(move |window, cx| pick(None, window, cx)));
+                items.push(MenuItem::separator());
+            }
+            Some(_) if row.refused => items.push(item.disabled(true)),
+            Some(id) => {
+                let root = root.clone();
+                items.push(item.on_select(move |window, cx| pick(Some(choice_of(&id, root.as_deref())), window, cx)));
+            }
+        }
+    }
     items
 }
 
@@ -221,5 +254,26 @@ mod tests {
         assert_eq!(named(Some(BUILTIN_ID), &[], &library), DEFAULT);
         assert_eq!(named(Some("review"), &[], &library), "Review first");
         assert_eq!(named(Some("gone"), &[], &library), "gone");
+    }
+
+    /// Nothing picked, the chip names the flow the project runs, and the
+    /// menu's checked row, "The project's flow", names the same; once one
+    /// is picked, its row is the only one checked.
+    #[test]
+    fn the_chip_and_its_menu_agree() {
+        let library = [saved("review", "Review first", true, 0, true)];
+        let chip = named(None, &[], &library);
+        let checked = |current: Option<&str>| -> Vec<(String, Option<String>)> {
+            rows(choices(&library, &[]), current, Some(chip.clone().into()))
+                .into_iter()
+                .filter(|row| row.checked)
+                .map(|row| (row.name, row.detail))
+                .collect()
+        };
+        assert_eq!(checked(None), [(PROJECT.to_string(), Some(DEFAULT.to_string()))]);
+        assert_eq!(checked(Some(BUILTIN_ID)), [(DEFAULT.to_string(), None)]);
+        assert_eq!(checked(Some("review")), [("Review first".to_string(), None)]);
+        // A task's own box lists no project row.
+        assert!(rows(choices(&library, &[]), None, None).iter().all(|row| row.id.is_some() && !row.checked));
     }
 }
