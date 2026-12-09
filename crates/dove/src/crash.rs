@@ -195,9 +195,15 @@ pub fn notice(log: PathBuf, window: &mut Window, cx: &mut App) {
 }
 
 /// A crash log's GitHub issue: titled with the fatal panic's message, the
-/// body holding that panic's entry (the log's last) and the system.
+/// body holding that panic's entry and the system. The fatal panic is the
+/// log's first that closed dove: one in a GPUI task is followed by a second,
+/// "panic in a function that cannot unwind".
 fn issue(log: &str) -> (String, String) {
-    let entry = log.rfind(&format!("dove {VERSION} panicked at")).map_or(log, |at| &log[at..]).trim_end();
+    let header = format!("dove {VERSION} panicked at");
+    let starts: Vec<usize> = log.match_indices(&header).map(|(at, _)| at).collect();
+    let entries: Vec<&str> = starts.iter().enumerate().map(|(ix, &at)| &log[at..starts.get(ix + 1).copied().unwrap_or(log.len())]).collect();
+    let fatal = entries.iter().find(|entry| entry.lines().next().is_some_and(|line| line.ends_with("(dove closes)")));
+    let entry = fatal.or(entries.last()).copied().unwrap_or(log).trim_end();
     let message = entry.lines().find_map(|line| line.strip_prefix("message: ")).unwrap_or("dove closed unexpectedly");
     let body = format!(
         "**What you were doing**\n\n\n**The crash**\n```\n{entry}\n```\n\n---\n{}",
@@ -319,5 +325,16 @@ mod tests {
         assert_eq!(title, "Crash: second");
         assert!(body.contains("message: second") && !body.contains("message: first"), "{body}");
         assert!(body.contains(&format!("Dove {VERSION}")), "{body}");
+    }
+
+    #[test]
+    fn a_crash_issue_quotes_the_panic_that_closed_dove_not_the_abort_after_it() {
+        let log = format!(
+            "dove {VERSION} panicked at t1 (dove closes)\nthread: main\nmessage: index out of bounds\nlocation: a.rs:1:1\nbacktrace:\n\n\n\
+             dove {VERSION} panicked at t2 (dove closes)\nthread: main\nmessage: panic in a function that cannot unwind\nlocation: b.rs:2:2\nbacktrace:\n\n\n"
+        );
+        let (title, body) = issue(&log);
+        assert_eq!(title, "Crash: index out of bounds");
+        assert!(!body.contains("cannot unwind"), "{body}");
     }
 }

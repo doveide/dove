@@ -325,24 +325,28 @@ fn os_version() -> String {
     sysinfo::System::long_os_version().or_else(sysinfo::System::os_version).unwrap_or_default()
 }
 
-/// A new GitHub issue with `title` and `body` filled in. Bodies too long
-/// for a link are cut (the browser has a limit of its own).
+/// A new GitHub issue with `title` and `body` filled in. A body too long
+/// for a link is cut on a character so the whole link, encoded, stays
+/// under what GitHub opens (about 8,000 characters).
 pub fn issue_url(title: &str, body: &str) -> String {
-    const MAX_BODY: usize = 6000;
-    let mut body = body.to_string();
-    if body.len() > MAX_BODY {
-        let mut cut = MAX_BODY;
-        while !body.is_char_boundary(cut) {
-            cut -= 1;
+    const MAX_URL: usize = 7000;
+    let title = if title.is_empty() { String::new() } else { format!("&title={}", encode(title)) };
+    let mut encoded = encode(body);
+    let fixed = ISSUES_NEW.len() + "?body=".len() + title.len();
+    if fixed + encoded.len() > MAX_URL {
+        let note = encode("\n\u{2026} (cut: attach the whole log if you can)\n");
+        let budget = MAX_URL.saturating_sub(fixed + note.len());
+        encoded.clear();
+        for ch in body.chars() {
+            let one = encode(ch.encode_utf8(&mut [0; 4]));
+            if encoded.len() + one.len() > budget {
+                break;
+            }
+            encoded.push_str(&one);
         }
-        body.truncate(cut);
-        body.push_str("\n\u{2026} (cut: attach the whole log if you can)\n");
+        encoded.push_str(&note);
     }
-    let mut url = format!("{ISSUES_NEW}?body={}", encode(&body));
-    if !title.is_empty() {
-        url.push_str(&format!("&title={}", encode(title)));
-    }
-    url
+    format!("{ISSUES_NEW}?body={encoded}{title}")
 }
 
 /// Percent-encode `text` for a URL's query.
@@ -373,9 +377,9 @@ mod tests {
     #[test]
     fn long_bodies_are_cut_on_a_character() {
         let body = "é".repeat(5000);
-        let url = issue_url("", &body);
-        assert!(url.len() < 6000 * 3 + 300);
-        assert!(url.contains("%E2%80%A6"));
+        let url = issue_url("Crash: a long one", &body);
+        assert!(url.len() <= 7000, "{}", url.len());
+        assert!(url.contains("%E2%80%A6") && url.ends_with("&title=Crash%3A%20a%20long%20one"));
     }
 
     #[test]
