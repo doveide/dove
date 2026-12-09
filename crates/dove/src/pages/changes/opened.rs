@@ -201,14 +201,18 @@ impl ChangesPage {
         let What::Commit { id, summary, .. } = &opened.what else { return };
         let (id, summary, root) = (id.clone(), summary.clone(), opened.root.clone());
         opened.explained = Some(Explained::Running);
+        let asked = id.clone();
         let job = cx.background_executor().spawn(async move {
-            let diff = dove_git::sync::commit_patch(&root, &id).map_err(|error| format!("{error:#}"))?;
+            let diff = dove_git::sync::commit_patch(&root, &asked).map_err(|error| format!("{error:#}"))?;
             dove_agents::native::complete(ai::ROLE, ai::EXPLAIN_SYSTEM, &ai::explain_prompt(&summary, &diff)).map_err(|error| format!("{error:#}"))
         });
         cx.spawn_in(window, async move |this, cx| {
             let answer = job.await;
             let _ = this.update(cx, |this, cx| {
-                if let Mode::Opened(opened) = &mut this.mode {
+                // Only into the commit it explains, if it is still open.
+                if let Mode::Opened(opened) = &mut this.mode
+                    && matches!(&opened.what, What::Commit { id: open, .. } if *open == id)
+                {
                     opened.explained = Some(match answer {
                         Ok(text) => Explained::Done(text.into()),
                         Err(error) => Explained::Failed(error.into()),
