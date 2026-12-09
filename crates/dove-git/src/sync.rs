@@ -552,9 +552,9 @@ fn trailer_values(root: &Path, ids: &[String], key: &str) -> Result<std::collect
         return Ok(Default::default());
     }
     let format = format!("--format=%H%x00%(trailers:key={key},valueonly,separator=%x01)");
-    let mut args = vec!["log", "--no-walk=unsorted", format.as_str()];
-    args.extend(ids.iter().map(String::as_str));
-    let text = cli::git(root, &args)?;
+    // The ids go on stdin: a file with thousands of commits would pass
+    // Windows' 32k command-line limit.
+    let text = cli::git_stdin(root, &["log", "--no-walk=unsorted", format.as_str(), "--stdin"], ids.join("\n").as_bytes())?;
     Ok(text
         .lines()
         .filter_map(|line| {
@@ -1589,5 +1589,19 @@ mod tests {
         assert!(push_replacing(&root, &expected).is_err(), "the remote moved since");
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&remote);
+    }
+
+    #[test]
+    fn trailers_of_more_commits_than_a_command_line_holds_are_read() {
+        let root = scratch("many-trailers");
+        commit(&root, "a.txt", "1");
+        fs::write(root.join("a.txt"), "2").unwrap();
+        cli::git(&root, &["add", "a.txt"]).unwrap();
+        cli::git(&root, &["commit", "-q", "-m", &with_trailers("Two", &["Worker".into()], &[])]).unwrap();
+        let id = cli::git(&root, &["rev-parse", "HEAD"]).unwrap().trim().to_owned();
+        // 41 bytes each: about 1.2 MB of ids, past every platform's limit.
+        let ids = vec![id.clone(); 30_000];
+        assert_eq!(assisted(&root, &ids).unwrap()[&id], ["Worker"]);
+        let _ = fs::remove_dir_all(&root);
     }
 }

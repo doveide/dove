@@ -114,6 +114,8 @@ pub(super) struct BlameView {
     shown: bool,
     data: Option<Arc<FileBlame>>,
     reading: Option<Task<()>>,
+    /// The text or git changed during the read: read once more after it.
+    again: bool,
     card: Option<CardAt>,
     card_hovered: bool,
     linger: Option<Task<()>>,
@@ -135,6 +137,22 @@ impl FilePanel {
     /// Read the blame again (the text changed, or git did).
     pub(super) fn refresh_blame(&mut self, cx: &mut Context<Self>) {
         if self.load_error.is_some() || self.view_only {
+            return;
+        }
+        let line_note = self.deps.project.read(cx).git_root().is_some_and(crate::pages::settings::git::blame_line);
+        if !blame_wanted(self.blame.shown, line_note, self.blame.history.is_some()) {
+            // Nothing shows it: no git work, and no old read left to show
+            // once something does.
+            self.blame.reading = None;
+            self.blame.again = false;
+            if self.blame.data.take().is_some() {
+                self.apply_blame(cx);
+            }
+            return;
+        }
+        // One read at a time: a git blame can't be stopped once started.
+        if self.blame.reading.is_some() {
+            self.blame.again = true;
             return;
         }
         let Some((root, relative)) = self.blame_place(cx) else {
@@ -160,8 +178,19 @@ impl FilePanel {
                 this.blame.data = data.map(Arc::new);
                 this.apply_blame(cx);
                 cx.notify();
+                if std::mem::take(&mut this.blame.again) {
+                    this.refresh_blame(cx);
+                }
             });
         }));
+    }
+
+    /// Settings changed: Blame on the current line may have turned on, and
+    /// it needs the blame.
+    pub(super) fn blame_setting_changed(&mut self, cx: &mut Context<Self>) {
+        if self.blame.data.is_none() && self.blame.reading.is_none() {
+            self.refresh_blame(cx);
+        }
     }
 
     /// Ctrl Alt B: show the column, or hide it.
@@ -359,6 +388,9 @@ impl FilePanel {
         let Some((root, relative)) = self.blame_place(cx) else { return };
         self.blame.card = None;
         self.blame.history = Some(History::File { filter: Filter::All, read: None });
+        if self.blame.data.is_none() {
+            self.refresh_blame(cx);
+        }
         let job = cx.background_executor().spawn(async move {
             let commits = dove_git::sync::file_log(&root, &relative, HISTORY_LIMIT)?;
             let ids: Vec<String> = commits.iter().map(|commit| commit.id.clone()).collect();
@@ -386,6 +418,9 @@ impl FilePanel {
         let Some((root, relative)) = self.blame_place(cx) else { return };
         self.blame.card = None;
         self.blame.history = Some(History::Line { line, read: None });
+        if self.blame.data.is_none() {
+            self.refresh_blame(cx);
+        }
         let job = cx.background_executor().spawn(async move { dove_git::history::line_versions(&root, &relative, line as u32 + 1, 20) });
         self.blame.history_task = Some(cx.spawn(async move |this, cx| {
             let read = job.await.map(Arc::new).map_err(|error| SharedString::from(format!("{error:#}")));
@@ -863,4 +898,27 @@ fn history_row(ix: usize, commit: &CommitInfo, who: &Who, task: Option<String>, 
 
 fn note_row(words: impl Into<SharedString>, t: &Tokens) -> AnyElement {
     div().p(px(14.)).text_size(px(12.)).text_color(t.text_muted).child(words.into()).into_any_element()
+}
+
+/// Whether a file's blame is read: only while something shows it (the
+/// column, the note on the current line, or a history over the code, whose
+/// rows name you, the agents and the current line's commit).
+fn blame_wanted(column: bool, line_note: bool, history: bool) -> bool {
+    column || line_note || history
+}
+
+#[cfg(test)]
+mod tests {
+    use super::blame_wanted;
+
+    #[test]
+    fn blame_is_read_only_while_something_shows_it() {
+        // Typing, git and agent changes refresh the blame; with Blame on the
+        // current line off (the default) and the column hidden that was
+        // four git processes per open file each time.
+        assert!(!blame_wanted(false, false, false));
+        assert!(blame_wanted(true, false, false));
+        assert!(blame_wanted(false, true, false));
+        assert!(blame_wanted(false, false, true));
+    }
 }

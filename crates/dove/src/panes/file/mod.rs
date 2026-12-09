@@ -469,7 +469,8 @@ impl FilePanel {
             }),
             // Settings › Editor, and the code's look, as they change.
             cx.observe_global_in::<crate::settings::store::Changed>(window, |this, window, cx| {
-                this.apply_settings(window, cx)
+                this.apply_settings(window, cx);
+                this.blame_setting_changed(cx);
             }),
             // The suggesting model's name, as its setting changes.
             cx.observe_global::<crate::lsp::suggest::ModelLabel>(|this, cx| {
@@ -842,6 +843,7 @@ impl FilePanel {
             project.git_relative(&self.path),
         ) else {
             self.set_hunks(Vec::new(), false, cx);
+            self.refresh_blame(cx);
             return;
         };
         let text = self.editor.read(cx).text().to_string();
@@ -861,6 +863,9 @@ impl FilePanel {
                     this.set_hunks(Vec::new(), false, cx);
                 }
             });
+            // The text or git changed: so may the blame, when it shows (not
+            // when only an agent's marks moved, which also sets the hunks).
+            let _ = this.update(cx, |this, cx| this.refresh_blame(cx));
         }));
     }
 
@@ -918,7 +923,6 @@ impl FilePanel {
         }
         self.gutter.set(marks, cx);
         self.ruler.set(ruler, cx);
-        self.refresh_blame(cx);
         if self.hunks != hunks {
             if self.hunks.len() != hunks.len() {
                 self.diff_label = format!("{} vs index", hunks.len()).into();
