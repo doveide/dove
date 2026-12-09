@@ -11,10 +11,15 @@ pub(super) const PACKAGE_MANAGERS: &[PackageManager] =
 
 /// The terminal emulators tried, in order, and the arguments before the
 /// command they run: `$TERMINAL` comes first (taking `-e`), then Debian's
-/// `x-terminal-emulator` (the desktop's choice), then the usual ones.
+/// `x-terminal-emulator` and `xdg-terminal-exec` (the desktop's choice),
+/// then the usual ones: Ptyxis is Fedora's and Ubuntu's, GNOME Console
+/// (`kgx`) GNOME's own.
 const TERMINALS: &[(&str, &[&str])] = &[
     ("x-terminal-emulator", &["-e"]),
+    ("xdg-terminal-exec", &[]),
     ("gnome-terminal", &["--"]),
+    ("ptyxis", &["--"]),
+    ("kgx", &["-e"]),
     ("konsole", &["-e"]),
     ("xfce4-terminal", &["-x"]),
     ("mate-terminal", &["-x"]),
@@ -41,7 +46,7 @@ fn terminal() -> Option<(PathBuf, &'static [&'static str])> {
 }
 
 fn open(title: &str, program: &Path, args: &[String]) -> Result<(Script, std::process::Child)> {
-    let (terminal, flags) = terminal().ok_or(Error::Unsupported("a terminal emulator (x-terminal-emulator, GNOME Terminal, Konsole, xterm...)"))?;
+    let (terminal, flags) = terminal().ok_or(Error::Unsupported("a terminal emulator (x-terminal-emulator, GNOME Terminal, Ptyxis, Konsole, xterm...)"))?;
     let script = Script::write(title, program, args, ".sh")?;
     let launcher = Command::new(&terminal)
         .args(flags)

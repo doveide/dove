@@ -98,6 +98,16 @@ uninstall() {
         "$prefix/share/metainfo/io.github.doveide.dove.metainfo.xml"
     rm -f "$prefix"/share/icons/hicolor/*/apps/dove.png
     rm -rf "$prefix/share/licenses/dove"
+    # A sign-in dove didn't see to its end leaves its link handler (dove-url-<scheme>.desktop)
+    # and the default it made.
+    apps=${XDG_DATA_HOME:-$HOME/.local/share}/applications
+    rm -f "$apps"/dove-url-*.desktop
+    for list in "${XDG_CONFIG_HOME:-$HOME/.config}/mimeapps.list" "$apps/mimeapps.list"; do
+        [ -f "$list" ] || continue
+        sed -e 's/dove-url-[^;=]*\.desktop;\{0,1\}//g' -e '/^x-scheme-handler\/[^=]*=$/d' "$list" >"$list.dove-new" &&
+            cat "$list.dove-new" >"$list"
+        rm -f "$list.dove-new"
+    done
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database -q "$prefix/share/applications" 2>/dev/null || true
     fi

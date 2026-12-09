@@ -926,9 +926,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     Copy and *Open page*; logins of their own ask first (GitHub Enterprise domain, Snowflake
     account URL); logins with an account risk (Google Antigravity's suspensions) say so first.
     Z.AI's redirect (`zcode://`) comes back to dove by itself while its login waits: on
-    Windows dove is the link's handler for that long; on Linux dove becomes it (a hidden
-    `dove-url-zcode.desktop`, set with `xdg-mime`) unless another app already is; on macOS
-    `dove.app` claims the scheme. Otherwise the paste field takes the redirect URL.
+    Windows dove is the link's handler for that long; on Linux dove becomes it for that long
+    (a hidden `dove-url-zcode.desktop`, set with `xdg-mime`) unless another app already is; on
+    macOS `dove.app` claims the scheme. Otherwise the paste field takes the redirect URL.
     Claude has two providers that can both be connected: *Claude (Pro/Max)* (`anthropic`, the
     subscription's browser sign-in or `ANTHROPIC_OAUTH_TOKEN`) and *Anthropic API*
     (`anthropic-api`, a Console key or `ANTHROPIC_API_KEY`, priced per token), with the same
