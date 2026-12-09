@@ -156,7 +156,10 @@ impl Kind for Web {
                 .hover(|this| this.underline())
                 .child(gpui_kit::component::Icon::new(IconName::AppWindow).size(px(15.)).text_color(t.blue))
                 .child(div().text_size(px(11.5)).text_color(t.blue).child("Show browser"))
-                .on_click(cx.listener(|_, _: &ClickEvent, window, cx| crate::browser_live::show_all(window, cx)))
+                .on_click(cx.listener(|_, _: &ClickEvent, window, cx| {
+                    let root = cx.global::<crate::panes::PaneDeps>().project.read(cx).root().to_path_buf();
+                    crate::browser_live::show_all(&root, window, cx)
+                }))
                 .into_any_element(),
         )
     }
