@@ -157,16 +157,12 @@ fn listen(connection: Connection, shown: Arc<Mutex<Shown>>, on_activate: Box<dyn
     Ok(())
 }
 
-/// The app's icon as a file the daemon can read (in the user's runtime
-/// folder), or none when it can't be written.
+/// The app's icon as a file the daemon can read (in a folder only the user
+/// can open), or none when it can't be written.
 fn write_icon(app: &App) -> Option<PathBuf> {
-    let folder = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    let path = folder.join(format!("{}-notification-icon.png", app.name.to_lowercase()));
-    if std::fs::metadata(&path).map(|meta| meta.len()).ok() != Some(app.icon_png.len() as u64)
-        && let Err(error) = std::fs::write(&path, app.icon_png)
-    {
-        log::debug!("writing the notification icon: {error}");
-        return None;
-    }
-    Some(path)
+    let name = format!("{}-notification-icon.png", app.name.to_lowercase());
+    crate::icon_file::dir()
+        .and_then(|folder| crate::icon_file::write(&folder, &name, app.icon_png))
+        .inspect_err(|error| log::debug!("writing the notification icon: {error}"))
+        .ok()
 }

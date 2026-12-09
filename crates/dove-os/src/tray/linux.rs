@@ -108,17 +108,13 @@ impl Drop for Tray {
     }
 }
 
-/// The icon as `<runtime dir>/dove-tray/dove-tray.png`, the folder being
-/// the item's icon theme path; none when it can't be written (the host
-/// then looks the app's own icon up by name).
+/// The icon as `<folder only the user can open>/dove-tray/dove-tray.png`,
+/// the folder being the item's icon theme path; none when it can't be
+/// written (the host then looks the app's own icon up by name).
 fn write_icon(png: &[u8]) -> Option<PathBuf> {
-    let folder = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join(ICON_NAME);
-    let file = folder.join(format!("{ICON_NAME}.png"));
-    if std::fs::metadata(&file).map(|meta| meta.len()).ok() != Some(png.len() as u64)
-        && let Err(error) = std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&file, png))
-    {
-        log::debug!("writing the tray icon: {error}");
-        return None;
-    }
-    Some(folder)
+    crate::icon_file::dir()
+        .and_then(|folder| crate::icon_file::own_dir(&folder.join(ICON_NAME)))
+        .and_then(|folder| crate::icon_file::write(&folder, &format!("{ICON_NAME}.png"), png).map(|_| folder))
+        .inspect_err(|error| log::debug!("writing the tray icon: {error}"))
+        .ok()
 }
