@@ -11,7 +11,8 @@
 //!
 //! The daemon is started (or found) on a background thread at launch;
 //! terminals wait for it briefly and fall back to a PTY of their own when it
-//! can't be reached.
+//! can't be reached. On Windows a dove running as administrator doesn't use
+//! it at all ([`daemon::usable`]): its terminals end when it closes.
 
 use std::{
     collections::HashMap,
@@ -82,6 +83,8 @@ fn root() -> PathBuf {
 /// Install this build's daemon dir (once) and connect, starting the daemon
 /// from its copy of dove when it isn't running.
 fn connect() -> io::Result<Client> {
+    // On Windows, a dove running as administrator keeps its terminals itself.
+    daemon::usable()?;
     let installed = {
         let mut installed = lock(&SHARED.installed);
         match &*installed {
@@ -172,6 +175,7 @@ fn is_broken(err: &io::Error) -> bool {
 /// Run `op` on the daemon of an older `build`, if it still runs. Never
 /// starts one: that build's sessions only exist while it does.
 fn with_other<R>(build: &str, mut op: impl FnMut(&mut Client) -> io::Result<R>) -> io::Result<R> {
+    daemon::usable()?;
     let mut others = lock(&SHARED.others);
     if let Some(client) = others.get_mut(build) {
         match op(client) {

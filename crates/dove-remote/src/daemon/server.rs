@@ -84,6 +84,7 @@ impl ServerHandle {
                 pid: server.pid,
                 version: PROTOCOL_VERSION,
                 started_ms: server.started_ms,
+                elevated: Some(dove_os::process::is_elevated()),
             },
         )?;
         let spawned = (|| {

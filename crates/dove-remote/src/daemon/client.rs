@@ -14,7 +14,7 @@ use super::protocol::{
     ClientMsg, Frame, PROTOCOL_VERSION, ServerMsg, SessionInfo, SpawnSpec, parse_control, read_frame, write_control,
     write_data,
 };
-use super::{IO_TIMEOUT, build_of, lock, read_state, state_path};
+use super::{IO_TIMEOUT, build_of, lock, read_state, same_rights, state_path};
 
 /// How long `connect_or_spawn` waits for a fresh daemon.
 const SPAWN_WAIT: Duration = Duration::from_secs(5);
@@ -71,6 +71,15 @@ impl Endpoint {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionRefused,
                 format!("stale {} (pid {} is gone)", state_path(state_dir).display(), state.pid),
+            ));
+        }
+        if !same_rights(state.elevated, dove_os::process::is_elevated(), cfg!(windows)) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "the dove daemon in {} doesn't run with this dove's rights (as administrator or not)",
+                    state_dir.display()
+                ),
             ));
         }
         Ok(Endpoint { port: state.port, token: state.token, build: build_of(state_dir) })

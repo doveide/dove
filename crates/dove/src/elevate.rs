@@ -18,10 +18,12 @@
 //! ([`dove_os::process::relaunch_elevated`] is unsupported) and this does
 //! nothing.
 //!
-//! The persistence daemon (`dove --daemon`) is started by the app, so it
-//! has the app's rights. The automation harness (`DOVE_AUTOMATION=1`)
-//! stays unelevated: its pipe client runs as a normal process, and an
-//! elevated dove driven from an unelevated pipe would be a way around UAC.
+//! The persistence daemon (`dove --daemon`) only runs with the user's own
+//! rights: an elevated dove keeps its terminals itself, so they end when it
+//! closes ([`dove_remote::daemon::usable`]). The automation harness
+//! (`DOVE_AUTOMATION=1`) stays unelevated: its pipe client runs as a normal
+//! process, and an elevated dove driven from an unelevated pipe would be a
+//! way around UAC.
 
 use std::path::Path;
 
