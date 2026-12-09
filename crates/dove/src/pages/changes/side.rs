@@ -74,6 +74,10 @@ pub struct SideState {
     pub filtering: bool,
     pub prs: Prs,
     prs_task: Option<Task<()>>,
+    /// When the pull requests were last asked for.
+    prs_asked: Option<std::time::Instant>,
+    /// Waiting for the sign-in started in a terminal to finish.
+    pub signing_in: bool,
     pub prereview: HashMap<u64, PreReview>,
     /// The size of each pull request pre-reviewed, from the diff it read.
     pub pr_sizes: HashMap<u64, model::DiffSize>,
@@ -101,6 +105,8 @@ impl SideState {
             filtering: false,
             prs: Prs::NotRead,
             prs_task: None,
+            prs_asked: None,
+            signing_in: false,
             prereview: HashMap::new(),
             pr_sizes: HashMap::new(),
             fetching: false,
@@ -109,6 +115,15 @@ impl SideState {
         }
     }
 }
+
+/// How often, and how many times, a sign-in started from the Pull
+/// requests tab is checked for: ten minutes.
+const SIGN_IN_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
+const SIGN_IN_CHECKS: usize = 200;
+
+/// Pull requests read this recently are not read again when the window
+/// comes to the front.
+const PRS_FRESH: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl ChangesPage {
     pub(super) fn render_side(&mut self, groups: &[Group], mine: &[Mine], window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -165,6 +180,10 @@ impl ChangesPage {
                     this.side.tab = tab;
                     if tab == Tab::Branches {
                         this.side.branches = None;
+                    }
+                    // Shown again: read again (new review requests, comments).
+                    if tab == Tab::PullRequests && !this.side.signing_in && !matches!(this.side.prs, Prs::Reading) {
+                        this.side.prs = Prs::NotRead;
                     }
                     cx.notify();
                 }))
@@ -910,7 +929,11 @@ impl ChangesPage {
                 .child(
                     empty_note(IconName::GitPullRequest, t.veil(0x0f), t.text_secondary, "Sign in to see pull requests", "Dove signs in through GitHub CLI (gh), which asks GitHub for access to all your repositories.", 250., t)
                         .pt(px(40.))
-                        .child(div().flex().pt(px(4.)).child(Btn::new("changes-gh-sign-in", "Sign in with GitHub").primary().on_click(cx.listener(|this, _, window, cx| this.sign_in(window, cx)))))
+                        .child(div().flex().pt(px(4.)).child(if self.side.signing_in {
+                            div().text_size(px(12.)).text_color(t.text_secondary).child("Waiting for the sign-in in the terminal\u{2026}").into_any_element()
+                        } else {
+                            Btn::new("changes-gh-sign-in", "Sign in with GitHub").primary().on_click(cx.listener(|this, _, window, cx| this.sign_in(window, cx))).into_any_element()
+                        }))
                         .child(div().text_size(px(11.5)).text_color(t.text_faint).child("You can still commit and push without it.")),
                 )
                 .into_any_element(),
@@ -919,7 +942,10 @@ impl ChangesPage {
                 .flex_1()
                 .items_center()
                 .justify_center()
-                .child(empty_note(IconName::GitPullRequest, t.veil(0x0f), t.text_secondary, "No pull requests here", &error.to_string(), 240., t))
+                .child(
+                    empty_note(IconName::GitPullRequest, t.veil(0x0f), t.text_secondary, "No pull requests here", &error.to_string(), 240., t)
+                        .child(div().flex().pt(px(4.)).child(Btn::new("changes-prs-refresh", "Refresh").on_click(cx.listener(|this, _, _, cx| this.read_prs(cx))))),
+                )
                 .into_any_element(),
             Prs::Read(inbox) => {
                 // Mine: open and merged; To review: waiting for you; All.
@@ -960,6 +986,7 @@ impl ChangesPage {
                         }
                     }))
                     .child(div().flex_1())
+                    .child(link("changes-prs-reload", "Refresh", t.text_secondary, t, cx.listener(|this, _, _, cx| this.read_prs(cx))))
                     .child(link("changes-pr-new", "New", t.blue, t, cx.listener(|this, _, window, cx| this.ask_open_pr(window, cx))));
                 let body = if prs.is_empty() {
                     let (title, detail) = match filter {
@@ -1154,6 +1181,8 @@ impl ChangesPage {
     pub(super) fn read_prs(&mut self, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone() else { return };
         self.side.prs = Prs::Reading;
+        self.side.signing_in = false;
+        self.side.prs_asked = Some(std::time::Instant::now());
         let job = cx.background_executor().spawn(async move { github::inbox(&root) });
         self.side.prs_task = Some(cx.spawn(async move |this, cx| {
             let inbox = job.await;
@@ -1178,7 +1207,45 @@ impl ChangesPage {
         window.defer(cx, move |window, cx| {
             let _ = workspace.update(cx, |workspace, cx| workspace.type_in_new_terminal(&dove_build::RunCommand { program, args, cwd }, window, cx));
         });
-        self.side.prs = Prs::NotRead;
+        // The sign-in goes on in the browser: ask again until gh is signed
+        // in, for as long as a sign-in takes.
+        let Some(root) = self.root.clone() else { return };
+        self.side.signing_in = true;
+        self.side.prs_task = Some(cx.spawn(async move |this, cx| {
+            for _ in 0..SIGN_IN_CHECKS {
+                cx.background_executor().timer(SIGN_IN_EVERY).await;
+                let root = root.clone();
+                let inbox = cx.background_executor().spawn(async move { github::inbox(&root) }).await;
+                if matches!(inbox, Err(GhError::SignedOut)) {
+                    continue;
+                }
+                let _ = this.update(cx, |this, cx| {
+                    this.side.signing_in = false;
+                    this.side.prs_asked = Some(std::time::Instant::now());
+                    this.side.prs = match inbox {
+                        Ok(inbox) => Prs::Read(Arc::new(inbox)),
+                        Err(error) => Prs::Failed(error),
+                    };
+                    cx.notify();
+                });
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.side.signing_in = false;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// The window came to the front: pull requests asked for over a minute
+    /// ago are read again.
+    pub(super) fn prs_on_focus(&mut self, cx: &mut Context<Self>) {
+        let stale = self.side.prs_asked.is_none_or(|asked| asked.elapsed() >= PRS_FRESH);
+        if stale && !self.side.signing_in && matches!(self.side.prs, Prs::Read(_) | Prs::Failed(_)) && self.shows_prs() {
+            self.side.prs = Prs::NotRead;
+            cx.notify();
+        }
     }
 
     /// A pull request's diff in the middle (its Files' "Open the diff").

@@ -149,13 +149,15 @@ impl CloneJob {
 }
 
 /// `git` with what every clone step needs: no console window, no prompt
-/// for credentials.
+/// for credentials, messages in English.
 fn git_command(git: &Path) -> Command {
     let mut command = Command::new(git);
     command
         // Never wait on a terminal prompt for credentials.
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GCM_INTERACTIVE", "never");
+        .env("GCM_INTERACTIVE", "never")
+        // Its progress and failures in English, as they are read here.
+        .env("LC_ALL", "C");
     dove_os::spawn::quiet(&mut command);
     command
 }
