@@ -304,21 +304,28 @@ impl AgentsPage {
             .collect()
     }
 
-    /// The past tasks the Done column shows: today's not cleared (every
-    /// day's with the history open), or those a search finds.
+    /// The past tasks the board shows: each one dove's closing cut off
+    /// (it waits in Needs you, whatever its day), today's done ones not
+    /// cleared (every day's with the history open), or those a search finds.
     fn past_shown(&self, past: &[(usize, Day)]) -> Vec<(usize, Day)> {
         let query = self.query.trim().to_lowercase();
         past.iter()
             .copied()
             .filter(|(ix, day)| {
                 let task = &self.past[*ix];
-                if query.is_empty() {
-                    !self.cleared_past.contains(&task.id) && (self.show_earlier || *day == Day::Today)
-                } else {
+                if !query.is_empty() {
                     task.matches(&query)
+                } else {
+                    task.interrupted.is_some() || (!self.cleared_past.contains(&task.id) && (self.show_earlier || *day == Day::Today))
                 }
             })
             .collect()
+    }
+
+    /// `past` split into the tasks dove's closing cut off (Needs you) and
+    /// the done ones (Done).
+    fn split_past(&self, past: &[(usize, Day)]) -> (Vec<(usize, Day)>, Vec<(usize, Day)>) {
+        past.iter().copied().partition(|(ix, _)| self.past[*ix].interrupted.is_some())
     }
 
     /// Open the past task `past` as a task again: the one showing it, else
@@ -338,6 +345,16 @@ impl AgentsPage {
         // It was done: looking at it again doesn't put it up for review.
         tasks::mark_reviewed(&session, cx);
         Some(session)
+    }
+
+    /// Resume a past task dove's closing cut off: its chat reopens and goes
+    /// on from where it stopped, its card moving to Working.
+    fn resume_past(&mut self, past: &history::Past, window: &mut Window, cx: &mut Context<Self>) {
+        self.popup = None;
+        if let Some(session) = self.reopen(past, window, cx) {
+            session.update(cx, |session, cx| session.resume_once_reopened(cx));
+        }
+        cx.notify();
     }
 
     /// Look through the project for tasks to suggest when it has none: the
@@ -442,7 +459,8 @@ impl AgentsPage {
             .iter()
             .filter(|card| card.task.column == Column::Done && card.day != Day::Today && !self.cleared.contains(&card.id))
             .count();
-        live + past.iter().filter(|(ix, day)| *day != Day::Today && !self.cleared_past.contains(&self.past[*ix].id)).count()
+        let (_, done) = self.split_past(past);
+        live + done.iter().filter(|(ix, day)| *day != Day::Today && !self.cleared_past.contains(&self.past[*ix].id)).count()
     }
 
     // ----- Opening -----
@@ -764,7 +782,7 @@ impl AgentsPage {
         let cards = self.cards(cx);
         self.cleared
             .extend(cards.iter().filter(|card| card.task.column == Column::Done && card.day == Day::Today).map(|card| card.id));
-        let past = self.past_tasks(cx);
+        let (_, past) = self.split_past(&self.past_tasks(cx));
         self.cleared_past.extend(past.into_iter().filter(|(_, day)| *day == Day::Today).map(|(ix, _)| self.past[ix].id.clone()));
         cx.notify();
     }
@@ -900,7 +918,8 @@ impl AgentsPage {
             let columns = self.columns(&cards, cx);
             if crate::narrow::Fit::of(window).board_tabs {
                 // A narrow window: one column, two cards to a row.
-                let shown = &columns[column_ix(self.narrow_column(&columns))];
+                let cut_off = !self.split_past(&self.past_shown(&self.past_tasks(cx))).0.is_empty();
+                let shown = &columns[column_ix(self.narrow_column(&columns, cut_off))];
                 let at = self.selected.and_then(|id| shown.iter().position(|ix| cards[*ix].id == id));
                 if let Some(next) = board::grid_step(shown.len(), 2, at, dir) {
                     self.selected = Some(cards[shown[next]].id);
@@ -956,9 +975,11 @@ impl AgentsPage {
     }
 
     /// The column a narrow window shows: the one picked, else what needs
-    /// you when anything does, else what is at work.
-    fn narrow_column(&self, columns: &[Vec<usize>; 4]) -> Column {
-        self.narrow_column.unwrap_or(if columns[column_ix(Column::NeedsYou)].is_empty() { Column::Working } else { Column::NeedsYou })
+    /// you when anything does (a card, or a task dove's closing cut off:
+    /// `cut_off`), else what is at work.
+    fn narrow_column(&self, columns: &[Vec<usize>; 4], cut_off: bool) -> Column {
+        self.narrow_column
+            .unwrap_or(if columns[column_ix(Column::NeedsYou)].is_empty() && !cut_off { Column::Working } else { Column::NeedsYou })
     }
 
     /// Enter on the selected card (`actions::OpenSelectedTask`, rebindable
