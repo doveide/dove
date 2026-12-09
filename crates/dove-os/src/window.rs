@@ -200,6 +200,13 @@ pub fn click_through(handle: Handle, through: Through) -> Result<()> {
     imp::click_through(handle, through)
 }
 
+/// Whether this process's window `id` was made [`click_through`]: a click
+/// there reaches the window under it.
+#[cfg(target_os = "macos")]
+pub(crate) fn passes_clicks(id: WindowId) -> bool {
+    imp::passes_clicks(id)
+}
+
 /// Remove what the system draws behind a transparent window (Windows gives
 /// GPUI's transparent windows a tinting backdrop), so only what GPUI draws
 /// shows. Elsewhere there is none: `Ok`.

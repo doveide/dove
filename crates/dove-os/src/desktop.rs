@@ -75,6 +75,24 @@ pub fn supported() -> bool {
     check().is_ok()
 }
 
+/// Whether other apps' windows can be read past their list (what kind of
+/// window, its elements): [`supported`], and on macOS the Accessibility
+/// permission.
+pub fn reads_windows() -> bool {
+    #[cfg(target_os = "macos")]
+    return supported() && imp::reads_windows();
+    #[cfg(not(target_os = "macos"))]
+    supported()
+}
+
+/// Read the keyboard layout that [`press`] sends chords on, where the OS
+/// can't map a key when it's pressed (macOS). On the main thread: at start
+/// and whenever the layout changes.
+pub fn read_keyboard_layout() {
+    #[cfg(target_os = "macos")]
+    imp::read_keyboard_layout();
+}
+
 /// A rectangle in screen pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rect {

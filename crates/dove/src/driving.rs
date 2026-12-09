@@ -265,7 +265,10 @@ impl DrivingIndicator {
         });
         cx.set_global(GlobalIndicator(indicator));
         // Ops wait for the heads-up only where dove can show it.
-        driving::set_host(platform::supported());
+        driving::set_host(platform::driving_supported());
+        // Chords are sent as the keys of the layout in use (macOS).
+        dove_os::desktop::read_keyboard_layout();
+        cx.on_keyboard_layout_change(|_| dove_os::desktop::read_keyboard_layout()).detach();
         // The driving windows alone never keep dove running. GPUI runs
         // window-closed observers inside the update that closed the window,
         // which may be the indicator's own: read it once that update is over.

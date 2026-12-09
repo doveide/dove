@@ -178,7 +178,18 @@ pub fn click_through(handle: Handle, _through: Through) -> Result<()> {
     unsafe {
         let _: () = msg_send![window, setIgnoresMouseEvents: true];
     }
+    if let Some(id) = id(handle) {
+        CLICK_THROUGH.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(id);
+    }
     Ok(())
+}
+
+/// The windows [`click_through`] was applied to: the window list doesn't
+/// tell them from the others.
+static CLICK_THROUGH: std::sync::Mutex<Vec<WindowId>> = std::sync::Mutex::new(Vec::new());
+
+pub fn passes_clicks(id: WindowId) -> bool {
+    CLICK_THROUGH.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&id)
 }
 
 /// AppKit draws nothing behind a transparent window.
