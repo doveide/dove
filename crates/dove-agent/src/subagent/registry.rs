@@ -97,7 +97,7 @@ impl Desk {
     }
 
     /// The UI answered `id` (the shown request, or one still queued, from
-    /// the worker's own watch view): hand it to its agent. False when `id`
+    /// the worker's own chat): hand it to its agent. False when `id`
     /// isn't a relayed request (the lead's own dialogs).
     pub fn answer(&self, id: &str, option: &str) -> bool {
         self.relay(id, |approval| Command::Respond { approval, option: option.into() })

@@ -2,7 +2,7 @@
 //! lines of, where it is kept, and the messages agents are still answering.
 //!
 //! A change can be on show in several places at a time: an agent's change
-//! in the Changes pane and in its watch view, each with a [`ReviewThreads`]
+//! in the Changes pane and in a view of one of its edits, each with a [`ReviewThreads`]
 //! on its own diff. They all hold the same [`ReviewDoc`], the one of the
 //! [`Store`] the review is kept in ([`ReviewDoc::open`]). Every change to a
 //! thread is made here ([`ReviewDoc::edit`]), the views draw what it holds,

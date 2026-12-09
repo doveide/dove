@@ -339,8 +339,6 @@ pub struct Tokens {
     pub popover_ring: BoxShadow,
     /// Sheets: `0 30 70`.
     pub sheet_shadow: BoxShadow,
-    /// Glow around the focused pane: `0 6 24` in the accent.
-    pub pane_focus_shadow: BoxShadow,
     /// Nest overview cards: `0 6 16`.
     pub nest_card_shadow: BoxShadow,
     /// The dock's agent stack pill (`dock-agents`): its fill, the ring
@@ -412,8 +410,6 @@ pub struct Tokens {
     pub dock_bar_bottom: Pixels,
     /// Popovers, the files drawer, nest cards and the hint bar.
     pub radius_popover: Pixels,
-    /// Stroke of the focused pane (accent_border colour).
-    pub pane_focus_border: Pixels,
     /// Stroke of the selected nest card (accent colour).
     pub nest_card_border: Pixels,
     pub nest_card_width: Pixels,
@@ -428,9 +424,6 @@ pub struct Tokens {
     pub left_dock_min_width: Pixels,
     pub right_dock_min_width: Pixels,
     pub bottom_dock_min_height: Pixels,
-    /// The widest a transcript's text runs (the watch view's agent block):
-    /// past it the column centres, so lines stay readable on a wide window.
-    pub reading_width: Pixels,
 
     /// Flock's logo (three doves in a V): cream doves on a clay tile, the
     /// same in every theme, like the brand mark.
@@ -527,15 +520,6 @@ pub struct Tokens {
     /// What [`Tokens::veil`] tints with: white on a dark theme, black on a
     /// light one.
     pub veil_base: Hsla,
-    // Controls of a view's toolbars (the watch view's): its ghost buttons,
-    // toggles and segmented controls share one height, icon and label size
-    // (and [`Tokens::radius_control`]), so they line up and can't drift.
-    pub control_height: Pixels,
-    pub control_icon_size: Pixels,
-    pub control_text_size: Pixels,
-    /// The one header row of a view with columns (the watch view's): each
-    /// column's header lines up in it.
-    pub view_header_height: Pixels,
 }
 
 impl Tokens {
@@ -703,7 +687,6 @@ impl Tokens {
             popover_shadow: shadow(0., 14., 36., hexa(0x000000b0)),
             popover_ring: ring(hexa(0x00000000)),
             sheet_shadow: shadow(0., 24., 60., hexa(0x00000080)),
-            pane_focus_shadow: shadow(0., 0., 0., hexa(0x00000000)),
             nest_card_shadow: shadow(0., 6., 16., hexa(0x00000066)),
             agent_stack_bg: hexa(0xffffff0d),
             agent_stack_ring: chrome_bg,
@@ -836,7 +819,6 @@ impl Tokens {
             dock_bar_width: px(840.),
             dock_bar_bottom: px(18.),
             radius_popover: px(10.),
-            pane_focus_border: px(1.),
             nest_card_border: px(2.),
             nest_card_width: px(310.),
             nest_card_height: px(296.),
@@ -847,7 +829,6 @@ impl Tokens {
             left_dock_min_width: px(200.),
             right_dock_min_width: px(280.),
             bottom_dock_min_height: px(160.),
-            reading_width: px(720.),
             flock_tile: hex(0xf2f2f2),
             flock_mark: chrome_bg,
             ui_font: UI_FONT.into(),
@@ -903,10 +884,6 @@ impl Tokens {
             purple,
             orange: hex(0xff9f0a),
             veil_base: hex(0xffffff),
-            control_height: px(26.),
-            control_icon_size: px(14.),
-            control_text_size: px(12.),
-            view_header_height: px(44.),
         }
     }
 

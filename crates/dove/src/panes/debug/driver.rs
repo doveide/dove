@@ -58,15 +58,13 @@ pub fn agent(store: &DebugStore, cx: &App) -> Option<Agent> {
     Some(Agent { role, name, who, taken: driver.taken })
 }
 
-/// The chat of the agent driving the session (its watch tab, a worker's).
+/// The chat of the agent driving the session (a worker's own, else the
+/// task's) in the agents panel.
 pub fn open_chat(who: &Who, window: &mut Window, cx: &mut App) {
     let Some(workspace) = cx.try_global::<crate::panes::PaneDeps>().map(|deps| deps.workspace.clone()) else { return };
     let (session, worker) = (who.session.clone(), who.worker.clone());
     window.defer(cx, move |window, cx| {
-        let _ = workspace.update(cx, |workspace, cx| match worker {
-            Some(worker) => workspace.open_watch_on(session, Some(worker), window, cx),
-            None => workspace.open_session(session, window, cx),
-        });
+        let _ = workspace.update(cx, |workspace, cx| workspace.open_agent_chat(session, worker, window, cx));
     });
 }
 

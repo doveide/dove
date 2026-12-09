@@ -131,7 +131,7 @@ pub enum CanvasEvent {
     QuickAdd { screen: Point<Pixels>, world: Pos, from: Option<PortRef>, connect: bool },
     /// Something the user tried was refused.
     Notice(SharedString),
-    /// The live view: an agent copy double-clicked (open its watch tab).
+    /// The live view: an agent copy double-clicked (open its own chat).
     OpenCopy { agent: Arc<str> },
     /// The Fix button of a node with `NodeRun::fix` (its path).
     Fix(Arc<str>),

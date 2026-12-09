@@ -10,7 +10,8 @@
 //!   `Command::Cancel`); the same question waits in Needs you.
 //! - The canvas: node rings and chips per state, copies, a swarm's "9 of 12
 //!   done · $0.31", wire pills that fade after 4 s, pending paths dimmed;
-//!   double-click a swarm to enter it (Esc leaves), an agent to watch it.
+//!   double-click a swarm to enter it (Esc leaves), an agent to open its own
+//!   chat in the agents panel.
 //!
 //! Frames: the clock ticks once a second, only while a run goes and the
 //! window is active; the canvas animates only while a node runs. Idle,
@@ -216,7 +217,7 @@ impl FlowRunPanel {
             let canvas = cx.new(|cx| FlowCanvas::run_view(doc.clone(), cx));
             self._canvas_subscription = Some(cx.subscribe(&canvas, |this, _, event: &CanvasEvent, cx| {
                 if let CanvasEvent::OpenCopy { agent } = event {
-                    this.watch(agent.clone(), cx);
+                    this.open_copy_chat(agent.clone(), cx);
                 }
             }));
             self.canvas = Some((key, canvas, doc));
@@ -227,8 +228,8 @@ impl FlowRunPanel {
         cx.notify();
     }
 
-    /// Watch an agent copy (its watch tab), by its id or name.
-    fn watch(&self, agent: Arc<str>, cx: &mut Context<Self>) {
+    /// An agent copy's own chat in the agents panel, by its id or name.
+    fn open_copy_chat(&self, agent: Arc<str>, cx: &mut Context<Self>) {
         let Some(session) = self.session(cx) else { return };
         let name: Arc<str> = session
             .read(cx)
@@ -240,7 +241,7 @@ impl FlowRunPanel {
         cx.defer(move |cx| {
             if let Some(window) = cx.active_window() {
                 let _ = window.update(cx, |_, window, cx| {
-                    let _ = workspace.update(cx, |workspace, cx| workspace.open_watch_on(session, Some(name), window, cx));
+                    let _ = workspace.update(cx, |workspace, cx| workspace.open_agent_chat(session, Some(name), window, cx));
                 });
             }
         });

@@ -5,11 +5,9 @@
 //!
 //! [`ViewKind::Code`] is the workspace's everyday layout. Each open view
 //! keeps its own live dock area, so its panes stay alive while another view
-//! is shown, and only the shown view is drawn. An agent's watch view is a
-//! view of its own too, minimized to a tab of the Code view. [`Views`] is
-//! the bookkeeping: which views are open, which one is shown, and what
-//! happens when one empties. The workspace owns the dock areas
-//! (crate::workspace).
+//! is shown, and only the shown view is drawn. [`Views`] is the
+//! bookkeeping: which views are open, which one is shown, and what happens
+//! when one empties. The workspace owns the dock areas (crate::workspace).
 //!
 //! Views other than Code are not saved: they are rebuilt in their frame's
 //! arrangement the next time they open, from the state their panes read
@@ -46,9 +44,6 @@ pub enum ViewKind {
     Orchestration,
     /// The Settings page.
     Settings,
-    /// The agent watch view of a run, over the whole window. Minimized, it
-    /// is a tab of the code view instead.
-    Watch,
 }
 
 impl ViewKind {
@@ -64,7 +59,6 @@ impl ViewKind {
             ViewKind::Profiler => "profiler",
             ViewKind::Orchestration => "orchestration",
             ViewKind::Settings => "settings",
-            ViewKind::Watch => "watch",
         }
     }
 
@@ -80,7 +74,6 @@ impl ViewKind {
             ViewKind::Profiler => "dove-view-profiler",
             ViewKind::Orchestration => "dove-view-orchestration",
             ViewKind::Settings => "dove-view-settings",
-            ViewKind::Watch => "dove-view-watch",
         }
     }
 }

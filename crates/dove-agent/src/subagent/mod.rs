@@ -15,7 +15,7 @@ use dove_agent_model::Item;
 use crate::session::SessionStore;
 
 /// The saved transcript of `agent`, a Flock agent (worker) of the session
-/// `session_id`, as the items its watch view shows, each with when it was
+/// `session_id`, as the items its own chat shows, each with when it was
 /// saved (ms since the epoch): a finished or interrupted one, or one still
 /// running (up to its last saved entry). Empty when no such agent ran.
 /// Blocking (SQLite).
