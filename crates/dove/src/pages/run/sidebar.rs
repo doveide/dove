@@ -545,8 +545,10 @@ impl RunPage {
             return None;
         }
         let builds = self.builds.read(cx);
-        let current = builds.run().filter(|run| !run.by_agent()).map(|run| (run.job, run.outcome().is_none(), run.elapsed_time()));
-        let current_task = builds.run().filter(|run| !run.by_agent()).and_then(|run| run.task().cloned());
+        let root = self.deps.project.read(cx).root();
+        let own = builds.run_in(root).filter(|run| !run.by_agent());
+        let current = own.map(|run| (run.job, run.outcome().is_none(), run.elapsed_time()));
+        let current_task = own.and_then(|run| run.task().cloned());
         let tests = self.tests.read(cx);
         let total = tests.counts().total;
         let tests_running = tests.is_running();
@@ -562,7 +564,7 @@ impl RunPage {
                 match job {
                     Job::Test if total > 0 => Some(format!("{total} tests").into()),
                     Job::Test => None,
-                    _ => builds.last_duration(job).map(|duration| format!("{}s", duration.as_secs().max(1)).into()),
+                    _ => builds.last_duration(root, job).map(|duration| format!("{}s", duration.as_secs().max(1)).into()),
                 }
             };
             h_flex()
@@ -608,7 +610,7 @@ impl RunPage {
             let trailing: Option<SharedString> = if running {
                 current.map(|(.., elapsed)| short_age(elapsed).into())
             } else {
-                builds.last_task_duration(&command).map(|duration| format!("{}s", duration.as_secs().max(1)).into())
+                builds.last_task_duration(root, &command).map(|duration| format!("{}s", duration.as_secs().max(1)).into())
             };
             h_flex()
                 .id(("run-more-task", ix))

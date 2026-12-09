@@ -619,7 +619,7 @@ impl RunPage {
         match self.output {
             OutputSource::Background(key) => self.render_process_output(key, t, cx),
             OutputSource::Program if self.program.read(cx).is_active() => self.render_program_output(t, window, cx),
-            _ if self.builds.read(cx).run().is_some() => self.render_task_output(t, cx),
+            _ if self.builds.read(cx).run_in(self.deps.project.read(cx).root()).is_some() => self.render_task_output(t, cx),
             _ => self.render_discovery_output(t, cx).unwrap_or_else(|| {
                 empty_state(IconName::Terminal, "Nothing has run yet", "Output from your app, tasks, and tests shows here.".into(), t)
             }),
@@ -1079,7 +1079,7 @@ impl RunPage {
     fn render_build_failed(&mut self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let name = program_name(self.program.read(cx));
         let builds = self.builds.read(cx);
-        let Some(run) = builds.run() else { return div().into_any_element() };
+        let Some(run) = builds.run_in(self.deps.project.read(cx).root()) else { return div().into_any_element() };
         let command = run.command().clone();
         let meta = format!("{command} · {} s", run.elapsed_time().as_secs().max(1));
         let errors: Vec<Diagnostic> = run.reported().iter().filter(|diagnostic| diagnostic.severity == Severity::Error).cloned().collect();
@@ -1092,7 +1092,7 @@ impl RunPage {
     /// output").
     fn render_task_output(&mut self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let builds = self.builds.read(cx);
-        let Some(run) = builds.run() else { return div().into_any_element() };
+        let Some(run) = builds.run_in(self.deps.project.read(cx).root()) else { return div().into_any_element() };
         let command = run.command().clone();
         let root = run.root().to_path_buf();
         let elapsed = run.elapsed_time();
