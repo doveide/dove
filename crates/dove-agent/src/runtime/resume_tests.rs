@@ -141,7 +141,7 @@ fn a_resume_that_cannot_start_leaves_the_session_interrupted() {
         let mut h = Harness::start(Setup::new(respond));
         h.send(Command::Prompt { text: "hi".into(), attachments: Vec::new() });
         h.until_status(Status::Done);
-        h.until("title", |event| matches!(event, Event::Title(_)));
+        h.until_title();
         // dove closed while a step's tools ran.
         let id = h.store.list_recent(&h.cwd, 1).unwrap()[0].id.clone();
         let started = EntryBody::Custom { custom_type: crate::session::context::TURN_START.into(), data: json!(null) };

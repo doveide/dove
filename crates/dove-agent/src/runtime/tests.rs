@@ -330,6 +330,22 @@ impl Harness {
         self.until(&what, |event| matches!(event, Event::Status(s) if *s == status));
     }
 
+    /// The session's title: asked for as the first prompt is saved, it may
+    /// have come before the turn's end or after.
+    fn until_title(&mut self) -> String {
+        let seen = self.seen.iter().find_map(|event| match event {
+            Event::Title(title) => Some(title.clone()),
+            _ => None,
+        });
+        if let Some(title) = seen {
+            return title;
+        }
+        match self.until("title", |event| matches!(event, Event::Title(_))) {
+            Event::Title(title) => title,
+            _ => unreachable!(),
+        }
+    }
+
     /// Take in the events sent so far, without waiting.
     fn drain(&mut self) {
         while let Ok(event) = self.events.try_recv() {
@@ -493,7 +509,7 @@ fn a_full_turn_streams_runs_tools_persists_and_titles() {
 
     h.send(Command::Prompt { text: "What's in a.txt?".into(), attachments: Vec::new() });
     h.until_status(Status::Done);
-    h.until("title", |event| matches!(event, Event::Title(title) if title == "Reading a file"));
+    assert_eq!(h.until_title(), "Reading a file");
 
     // Items: the user echo, streamed text, the tool Pending → Running → Done.
     assert!(h.seen.iter().any(|e| matches!(e, Event::ItemAdded(Item::User { text, .. }) if text == "What's in a.txt?")));
@@ -550,7 +566,7 @@ fn resume_replays_the_branch() {
         let mut h = Harness::start(Setup::new(respond));
         h.send(Command::Prompt { text: "hi".into(), attachments: Vec::new() });
         h.until_status(Status::Done);
-        h.until("title", |event| matches!(event, Event::Title(_)));
+        h.until_title();
         dir = h.dir.clone();
         // Keep the directory for the second start.
         h.dir = std::env::temp_dir().join("dove-agent-loop-nonexistent");
@@ -598,7 +614,7 @@ fn resume_replays_how_the_last_run_ended() {
         let mut h = Harness::start(Setup::new(respond));
         h.send(Command::Prompt { text: "hi".into(), attachments: Vec::new() });
         h.until_status(Status::Done);
-        h.until("title", |event| matches!(event, Event::Title(_)));
+        h.until_title();
         dir = h.dir.clone();
         h.dir = std::env::temp_dir().join("dove-agent-loop-nonexistent");
     }
@@ -649,7 +665,7 @@ fn resuming_a_cut_off_turn_closes_its_calls() {
         let mut h = Harness::start(Setup::new(respond));
         h.send(Command::Prompt { text: "hi".into(), attachments: Vec::new() });
         h.until_status(Status::Done);
-        h.until("title", |event| matches!(event, Event::Title(_)));
+        h.until_title();
         dir = h.dir.clone();
         h.dir = std::env::temp_dir().join("dove-agent-loop-nonexistent");
     }
@@ -716,7 +732,7 @@ fn resume_gives_a_prompt_with_code_back_byte_for_byte() {
         let mut h = Harness::start(Setup::new(respond));
         h.send(Command::Prompt { text: PROMPT.into(), attachments: Vec::new() });
         h.until_status(Status::Done);
-        h.until("title", |event| matches!(event, Event::Title(_)));
+        h.until_title();
         dir = h.dir.clone();
         h.dir = std::env::temp_dir().join("dove-agent-loop-nonexistent");
     }

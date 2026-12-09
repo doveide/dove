@@ -1071,6 +1071,30 @@ fn a_run_without_a_lead_is_titled_while_it_runs() {
     h.send(Command::Cancel);
 }
 
+/// A lead's first turn lasts as long as its team works: the chat is titled
+/// from the prompt as soon as it is saved, while that turn still runs.
+#[test]
+fn a_run_with_a_lead_is_titled_while_the_leads_first_turn_runs() {
+    let dir = scratch();
+    let path = budget_flow(&dir, None, None, 1, 32);
+    let items = json!([{ "agent": "worker", "task": "work", "name": "Worker1" }]);
+    let script = move |ctx: &Context| match me(ctx).as_str() {
+        // The lead waits on its worker, which waits for mail that never comes.
+        "Flock" => tool("task", json!({ "context": "", "blocking": true, "tasks": items.clone() })),
+        _ => tool("inbox", json!({ "wait_seconds": 60 })),
+    };
+    let mut h = Harness::start(dir, Some(FlowChoice::File(path)), None, script);
+    h.until_idle();
+    h.prompt("Split the parser in two");
+    h.until("the title", |event| matches!(event, Event::Title(title) if title == "Flow"));
+    let prompted = h.seen.iter().rposition(|event| matches!(event, Event::Status(Status::Working))).expect("the turn started");
+    assert!(
+        !h.seen[prompted..].iter().any(|event| matches!(event, Event::Status(Status::Done | Status::Idle | Status::Failed(_)))),
+        "the lead's first turn still runs"
+    );
+    h.send(Command::Cancel);
+}
+
 /// `bash` keeps a command gone silent as a service only for an agent that
 /// has `service` to wait for it with. The reviewer has `bash` alone: its
 /// command runs to its end.
