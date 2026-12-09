@@ -17,8 +17,9 @@ element, as in CSS, so a glow or focus ring around a translucent element does
 not show through its fill: `shadow_fragment` in
 `gpui-pre-windows/src/shaders.hlsl` fades a drop shadow out inside the
 element's rounded rect. DirectX only; Metal and wgpu still draw the shadow
-under the element. `shadow-clip.patch` is this change as a diff against the
-crates.io sources.
+under the element, so a ring is drawn there another way ("rings without the
+shadow clip" below).
+`shadow-clip.patch` is this change as a diff against the crates.io sources.
 
 ### Attribution
 
@@ -57,6 +58,15 @@ Apache-2.0. Its NOTICE:
    below describe each change. Files dove added (`damage.rs`,
    `scroll_motion.rs`, ...) are not in the crates and stay as they are.
 4. Regenerate `shadow-clip.patch` (instructions at its top) and build dove.
+
+## gpui-pre: rings without the shadow clip
+
+- `gpui-pre/src/window.rs` (`paint_drop_shadows`): off Windows, a drop shadow
+  with no blur and no offset (a focus ring, the selected row's ring in Files)
+  is painted as a border quad, the element grown by the spread with that
+  width, instead of a shadow. Metal and wgpu paint a shadow under the whole
+  element, so a translucent control looked filled with the ring's colour
+  instead of ringed. Windows keeps the clipped shadow. Marked `// dove patch`.
 
 ## gpui-pre: eased mouse-wheel scrolling
 
