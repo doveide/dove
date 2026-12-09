@@ -13,7 +13,7 @@
 //! 3. **Who does what** ([`roles`]).
 //!
 //! "Open dove" opens the project (a clone still running opens when it is
-//! done); "Set this up later" leaves the window with no project. Either way
+//! done); "Set this up later" leaves the window as it is. Either way
 //! `first_run_done` is set and the first launch doesn't show again; a
 //! settings file from before this first launch counts as done when it has
 //! one ([`migrate`]). Help › Welcome shows it again.
@@ -371,15 +371,7 @@ impl FirstRun {
                     .child(div().h(px(30.)))
                     .child(self.steps(&t))
                     .child(div().h(px(34.)))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .w_full()
-                            .child(div().text_size(px(13.)).line_height(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_secondary).child("Start with a project"))
-                            .child(div().flex_1())
-                            .child(div().text_size(px(12.)).text_color(t.text_faint).child("Dove works in one folder at a time")),
-                    )
+                    .child(div().w_full().text_size(px(13.)).line_height(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_secondary).child("Start with a project"))
                     .child(div().h(px(12.)))
                     .child(
                         div()
