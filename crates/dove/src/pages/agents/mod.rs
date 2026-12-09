@@ -565,6 +565,20 @@ impl AgentsPage {
         crate::pages::changes::review_task(session, None, window, cx);
     }
 
+    /// Merge the task's branch into the branch it started from.
+    fn merge_branch(&mut self, session: &Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) {
+        self.popup = None;
+        tasks::branch::merge(session, window, cx);
+        cx.notify();
+    }
+
+    /// Throw the task's branch and its worktree away, asking first.
+    fn discard_branch(&mut self, session: &Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) {
+        self.popup = None;
+        tasks::branch::discard(session, window, cx);
+        cx.notify();
+    }
+
     /// Pause every working agent of the task; they go on when resumed.
     fn pause(&mut self, session: &Entity<AgentSession>, cx: &mut Context<Self>) {
         self.popup = None;

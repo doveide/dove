@@ -590,10 +590,15 @@ impl AgentsPage {
         None
     }
 
-    /// Ready to review: its files and lines, Review, and its tests.
+    /// Ready to review: its files and lines, Review, and its tests. A task
+    /// on a branch of its own counts what its branch changed, and offers to
+    /// merge it into the branch it started from.
     fn render_ready(&self, card: &Card, t: &Tokens, cx: &mut Context<Self>) -> Div {
         let task = &card.task;
         let session = task.session.clone();
+        let branch = crate::tasks::branch::unmerged(&session, cx);
+        let (files, added, removed) = branch.as_ref().map_or((task.files, task.added, task.removed), |branch| (branch.files, branch.added, branch.removed));
+        let merge = session.clone();
         div()
             .flex()
             .flex_col()
@@ -606,11 +611,18 @@ impl AgentsPage {
                     .items_center()
                     .gap(px(8.))
                     .text_size(px(12.))
-                    .child(div().text_color(t.text_secondary).child(board::files_label(task.files)))
-                    .child(div().text_color(t.green).child(format!("+{}", task.added)))
-                    .child(div().text_color(t.red).child(format!("−{}", task.removed)))
+                    .child(div().text_color(t.text_secondary).child(board::files_label(files)))
+                    .child(div().text_color(t.green).child(format!("+{added}")))
+                    .child(div().text_color(t.red).child(format!("−{removed}")))
                     .child(div().flex_1())
-                    .child(Btn::new("review", "Review").on_click(cx.listener(move |this, _, window, cx| this.review(session.clone(), window, cx)))),
+                    .child(Btn::new("review", "Review").on_click(cx.listener(move |this, _, window, cx| this.review(session.clone(), window, cx))))
+                    .when_some(branch, |this, branch| {
+                        this.child(
+                            Btn::new("merge", format!("Merge into {}", branch.base))
+                                .primary()
+                                .on_click(cx.listener(move |this, _, window, cx| this.merge_branch(&merge, window, cx))),
+                        )
+                    }),
             )
             .when_some(card.tests, |this, (passed, failed)| {
                 let (icon, color, line) = if failed > 0 {

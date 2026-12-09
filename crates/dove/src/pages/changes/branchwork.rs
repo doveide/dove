@@ -536,6 +536,16 @@ impl ChangesPage {
         self.read_compare(cx);
     }
 
+    /// Show Branches comparing `head` with `base`: a task's branch with the
+    /// one it started from.
+    pub(super) fn compare_branches(&mut self, base: String, head: String, cx: &mut Context<Self>) {
+        self.mode = super::Mode::Changes;
+        self.side.tab = super::side::Tab::Branches;
+        self.side.branches = None;
+        self.side.work.compare = Some(Compare { base, head, read: None, reading: None });
+        self.read_compare(cx);
+    }
+
     fn read_compare(&mut self, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone() else { return };
         let Some(compare) = &mut self.side.work.compare else { return };

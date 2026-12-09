@@ -153,6 +153,16 @@ impl AgentsPage {
         rows.push(Row::Sep);
         let s = session.clone();
         rows.push(Row::Item(Item::new(IconName::Square, "Stop, keep changes", move |this, _, _, cx| this.stop_keep(&s, cx))));
+        // Work on a branch of its own: merged into the branch it started
+        // from, or thrown away with it (undoing its files would leave its
+        // commits).
+        if let Some(branch) = crate::tasks::branch::unmerged(&session, cx) {
+            let s = session.clone();
+            rows.push(Row::Item(Item::new(IconName::GitMerge, format!("Merge into {}", branch.base), move |this, _, window, cx| this.merge_branch(&s, window, cx))));
+            let s = session.clone();
+            rows.push(Row::Item(Item::new(IconName::Trash, format!("Discard {}", branch.branch), move |this, _, window, cx| this.discard_branch(&s, window, cx)).danger()));
+            return menu(rows, t, cx);
+        }
         let s = session.clone();
         let mut undo = Item::new(IconName::Undo2, "Stop and undo changes", move |this, _, window, cx| this.undo_task(s.clone(), window, cx)).danger();
         let files = undo_files(&session, cx);
@@ -168,7 +178,7 @@ impl AgentsPage {
         let session = card.task.session.clone();
         let s = session.clone();
         let mut rows = vec![Row::Item(Item::new(IconName::PanelLeft, "Open", move |this, _, window, cx| this.open_task(s.clone(), window, cx)).keys("Enter"))];
-        if card.task.files > 0 {
+        if card.task.files > 0 || matches!(card.task.outcome, crate::tasks::Outcome::OnBranch { .. }) {
             let s = session.clone();
             rows.push(Row::Item(Item::new(IconName::GitCompare, "Show its changes", move |this, _, window, cx| this.review(s.clone(), window, cx))));
         }
@@ -176,10 +186,21 @@ impl AgentsPage {
         rows.push(Row::Item(Item::new(IconName::Reply, "Start a follow-up task", move |this, _, window, cx| this.follow_up(&s, false, window, cx))));
         let summary = card.clone();
         rows.push(Row::Item(Item::new(IconName::Copy, "Copy summary", move |this, _, _, cx| this.copy_summary(&summary, cx))));
+        let branch = crate::tasks::branch::unmerged(&session, cx);
+        if let Some(branch) = &branch {
+            let s = session.clone();
+            rows.push(Row::Item(Item::new(IconName::GitMerge, format!("Merge into {}", branch.base), move |this, _, window, cx| this.merge_branch(&s, window, cx))));
+        }
         rows.push(Row::Sep);
         let id = card.id;
         rows.push(Row::Item(Item::new(IconName::X, "Remove from board", move |this, _, _, cx| this.remove_from_board(id, cx))));
-        let files = undo_files(&session, cx);
+        if let Some(branch) = branch {
+            let s = session.clone();
+            rows.push(Row::Item(Item::new(IconName::Trash, format!("Discard {}", branch.branch), move |this, _, window, cx| this.discard_branch(&s, window, cx)).danger()));
+            return menu(rows, t, cx);
+        }
+        // A task's branch merged or thrown away took its files with it.
+        let files = if crate::tasks::branch::of(&session, cx).is_some() { 0 } else { undo_files(&session, cx) };
         if files > 0 && !matches!(card.task.outcome, crate::tasks::Outcome::Undone { .. }) {
             let s = session.clone();
             rows.push(Row::Item(
