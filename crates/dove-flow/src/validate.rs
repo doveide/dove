@@ -1,4 +1,4 @@
-//! Structural rules (F01–F18, W01–W04, W06, W07 of the design): pure and fast, run on
+//! Structural rules (F01–F19, W01–W04, W06, W07 of the design): pure and fast, run on
 //! every edit. The models' rules (C01, C02, C06: a node's model is in the
 //! list, signed in, thinks as hard as asked) run against an injected
 //! [`ModelAvailability`] ([`check_models`], [`validate_with`]); the MCP
@@ -616,6 +616,18 @@ fn graph_rules(scope: &Scope, problems: &mut Vec<Problem>) {
     if prompts.len() > 1 {
         let at = prompts.iter().map(|node| scope.node_target(&node.id)).collect();
         problems.push(error("F03", at, "Only one On prompt per flow; join paths with Parallel.".into()));
+    }
+
+    // F19: two nodes or two wires under one id (a hand edit, a model's
+    // answer) can't be told apart: an edit goes to the first, a delete
+    // takes both.
+    let mut ids = HashSet::new();
+    for node in graph.nodes.iter().filter(|node| !ids.insert(&node.id)) {
+        problems.push(error("F19", vec![scope.node_target(&node.id)], format!("Two nodes have the id ‘{}’; give one of them another.", node.id)));
+    }
+    let mut ids = HashSet::new();
+    for wire in graph.wires.iter().filter(|wire| !ids.insert(&wire.id)) {
+        problems.push(error("F19", vec![scope.wire_target(&wire.id)], format!("Two wires have the id ‘{}’; give one of them another.", wire.id)));
     }
 
     let reached = scope.reach(None);
