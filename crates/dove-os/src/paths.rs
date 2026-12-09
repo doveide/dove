@@ -262,6 +262,23 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
     imp::sync_dir(dir)
 }
 
+/// The folder for this user's sockets and short-lived scripts:
+/// `XDG_RUNTIME_DIR`, else the temporary folder, when only the user can
+/// open it (as both usually are; the temporary folder is per user on
+/// macOS); else a `dove-<uid>` folder in it. [`private_dir`] makes it.
+#[cfg(unix)]
+pub(crate) fn runtime_dir() -> PathBuf {
+    imp::runtime_dir()
+}
+
+/// Make `dir` when it is missing, as a folder only this user can open, and
+/// check that it is one: the user's own, closed to everyone else, and not a
+/// link to somewhere else.
+#[cfg(unix)]
+pub(crate) fn private_dir(dir: &Path) -> io::Result<()> {
+    imp::private_dir(dir)
+}
+
 /// Give `path` execute permission where files have one: `mode` (from an
 /// archive) when it has any bits, else `rwxr-xr-x`. Nothing to do on
 /// Windows.
