@@ -502,6 +502,30 @@ impl AgentsPage {
                     .into_any_element(),
             );
         }
+        // Cut off when dove closed: it waits for your Resume.
+        if let Some(cut) = session.read(cx).interruption() {
+            let resume = session.clone();
+            return Some(
+                section(7., 9.)
+                    .child(
+                        div()
+                            .flex()
+                            .w_full()
+                            .gap(px(6.))
+                            .child(div().flex_none().mt(px(5.5)).size(px(6.)).rounded_full().bg(t.yellow))
+                            .child(div().flex_1().min_w_0().text_size(px(12.)).line_height(px(17.)).text_color(t.text).child(cut.line())),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().flex_1())
+                            .child(Btn::new("resume", "Resume").primary().on_click(cx.listener(move |this, _, _, cx| this.retry(&resume, cx)))),
+                    )
+                    .into_any_element(),
+            );
+        }
         if let Some(compacting) = &card.compacting {
             let what = match compacting.messages {
                 0 => format!("Compacting · {} earlier {}", compacting.turns, if compacting.turns == 1 { "turn" } else { "turns" }),

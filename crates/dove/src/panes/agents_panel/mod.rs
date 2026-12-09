@@ -263,6 +263,39 @@ struct Saved {
     /// The chat shown, when a task was open.
     #[serde(default)]
     shown: Option<String>,
+    /// What each task's chat needs to go on as it was, by its id.
+    #[serde(default)]
+    chats: std::collections::HashMap<String, SavedChat>,
+}
+
+/// A task's chat as the layout keeps it: where it ran and its permission.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct SavedChat {
+    /// The folder it ran in: the project's, or its own task worktree's.
+    #[serde(default)]
+    folder: Option<PathBuf>,
+    /// It ran on Always allow; it comes back on Ask otherwise.
+    #[serde(default)]
+    always_allow: bool,
+}
+
+/// Where to reopen a saved task: the folder it ran in, while that folder
+/// is still there and is the project's at `root` (inside it, or one of its
+/// task worktrees under `trees`). `None` leaves it closed: another
+/// project's task, or a task worktree that was removed, never goes on in
+/// the project's checkout. A layout saved before folders were kept has
+/// none, and reopens it in `root`.
+fn restore_folder(folder: Option<&std::path::Path>, root: &std::path::Path, trees: &std::path::Path) -> Option<PathBuf> {
+    match folder {
+        None => Some(root.to_path_buf()),
+        Some(folder) => (tasks::belongs(Some(root), Some(trees), folder) && folder.is_dir()).then(|| folder.to_path_buf()),
+    }
+}
+
+/// The permission a reopened task goes on with: the one saved for it, else
+/// Ask.
+fn restored_permission(chat: Option<&SavedChat>) -> tasks::Permission {
+    if chat.is_some_and(|chat| chat.always_allow) { tasks::Permission::AlwaysAllow } else { tasks::Permission::Ask }
 }
 
 pub struct AgentsPanel {
@@ -349,12 +382,19 @@ impl AgentsPanel {
         let saved = saved.clone();
         self.pending = None;
         let root = self.deps.project.read(cx).root().to_path_buf();
+        let trees = crate::shell::branches::task_trees(&root);
         let mut shown = None;
         for id in &saved.tasks {
+            let chat = saved.chats.get(id);
             let id: Arc<str> = id.as_str().into();
             let session = match store.read(cx).session_of_chat(&id, cx) {
                 Some(open) => open,
-                None => store.update(cx, |store, cx| store.start_restored(&info, root.clone(), Some(id.clone()), cx)),
+                None => {
+                    let Some(folder) = restore_folder(chat.and_then(|chat| chat.folder.as_deref()), &root, &trees) else { continue };
+                    let session = store.update(cx, |store, cx| store.start_restored(&info, folder, Some(id.clone()), cx));
+                    tasks::set_permission(&session, restored_permission(chat), cx);
+                    session
+                }
             };
             if saved.shown.as_deref() == Some(&*id) {
                 shown = Some(session);
@@ -452,17 +492,26 @@ impl AgentsPanel {
         if let Some(pending) = &self.pending {
             return pending.clone();
         }
-        let store = AgentStore::read_global(cx);
-        let tasks = store
-            .sessions()
-            .iter()
-            .filter_map(|session| session.read(cx).session_id().map(|id| id.to_string()))
-            .collect();
-        let shown = self
+        // This project's tasks only, each with the folder it runs in: the
+        // store holds every open project's.
+        let root = self.deps.project.read(cx).root().to_path_buf();
+        let trees = crate::shell::branches::task_trees(&root);
+        let mut saved = Saved::default();
+        for session in AgentStore::read_global(cx).sessions() {
+            let s = session.read(cx);
+            let Some(id) = s.session_id() else { continue };
+            if !tasks::belongs(Some(&root), Some(&trees), s.cwd()) {
+                continue;
+            }
+            let always_allow = tasks::permission(session, cx) == tasks::Permission::AlwaysAllow;
+            saved.tasks.push(id.to_string());
+            saved.chats.insert(id.to_string(), SavedChat { folder: Some(s.cwd().to_path_buf()), always_allow });
+        }
+        saved.shown = self
             .task
             .as_ref()
             .and_then(|view| view.read(cx).session().read(cx).session_id().map(|id| id.to_string()));
-        Saved { tasks, shown }
+        saved
     }
 
     /// The chat history over the panel: with no `query`, the caret in its
@@ -823,4 +872,44 @@ pub(crate) fn register(cx: &mut App) {
         gpui_kit::component::dock::panel_handle(cx.new(|cx| AgentsPanel::restore(deps, saved, window, cx)))
     });
     task_panel::register(cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Saved, SavedChat, restore_folder, restored_permission};
+    use crate::tasks::Permission;
+
+    #[test]
+    fn a_restored_task_goes_on_in_the_folder_it_ran_in() {
+        let dir = std::env::temp_dir().join(format!("dove-restore-folder-{}", std::process::id()));
+        let (root, trees) = (dir.join("project"), dir.join("task-trees"));
+        let (worktree, gone, other) = (trees.join("task-gutter"), trees.join("task-merged"), dir.join("other-project"));
+        for folder in [&root, &worktree, &other] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        assert_eq!(restore_folder(Some(&worktree), &root, &trees), Some(worktree.clone()), "its own worktree, not the checkout");
+        assert_eq!(restore_folder(Some(&root.join("crates")), &root, &trees), None, "a folder that is gone stays closed");
+        assert_eq!(restore_folder(Some(&gone), &root, &trees), None, "a removed worktree never falls back to the checkout");
+        assert_eq!(restore_folder(Some(&other), &root, &trees), None, "another project's task");
+        assert_eq!(restore_folder(Some(&root), &root, &trees), Some(root.clone()));
+        assert_eq!(restore_folder(None, &root, &trees), Some(root.clone()), "a layout saved before folders were kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_restored_task_keeps_its_permission_and_else_asks() {
+        let always = SavedChat { folder: None, always_allow: true };
+        assert_eq!(restored_permission(Some(&always)), Permission::AlwaysAllow);
+        assert_eq!(restored_permission(Some(&SavedChat::default())), Permission::Ask);
+        assert_eq!(restored_permission(None), Permission::Ask, "nothing saved: Ask, not the default");
+    }
+
+    #[test]
+    fn a_layout_saved_before_folders_were_kept_still_reads() {
+        let saved: Saved = serde_json::from_str(r#"{"tasks":["a","b"],"shown":"b"}"#).unwrap();
+        assert_eq!(saved.tasks, ["a", "b"]);
+        assert!(saved.chats.is_empty());
+        let saved: Saved = serde_json::from_str(r#"{"tasks":["a"],"chats":{"a":{"folder":"/w/task-x","always_allow":true}}}"#).unwrap();
+        assert_eq!(saved.chats["a"], SavedChat { folder: Some("/w/task-x".into()), always_allow: true });
+    }
 }
