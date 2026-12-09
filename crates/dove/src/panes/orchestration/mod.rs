@@ -30,7 +30,7 @@ pub mod workers;
 
 use std::{
     collections::HashSet,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -413,15 +413,25 @@ pub(crate) fn files_label(count: usize) -> String {
     if count == 1 { "1 file".into() } else { format!("{count} files") }
 }
 
-/// The session the "Orchestration view" command opens: the latest active
-/// run with workers, else the latest session.
-pub fn run_session(cx: &App) -> Option<Entity<AgentSession>> {
-    let sessions = AgentStore::read_global(cx).sessions();
-    sessions
-        .iter()
-        .find(|session| !session.read(cx).subagents().is_empty())
-        .or_else(|| sessions.first())
-        .cloned()
+/// The session the "Orchestration view" command opens in the project at
+/// `root`: its latest active run with workers, else its latest session.
+/// Another project's runs are never picked.
+pub fn run_session(root: &Path, cx: &App) -> Option<Entity<AgentSession>> {
+    let in_project = crate::tasks::in_project(root);
+    pick_run(
+        AgentStore::read_global(cx).sessions(),
+        |session| in_project(session.read(cx).cwd()),
+        |session| !session.read(cx).subagents().is_empty(),
+    )
+    .cloned()
+}
+
+/// [`run_session`]'s choice among `sessions` (latest first): the first of
+/// the project with workers, else the first of the project.
+fn pick_run<S>(sessions: &[S], in_project: impl Fn(&S) -> bool, has_workers: impl Fn(&S) -> bool) -> Option<&S> {
+    let mut ours = sessions.iter().filter(|session| in_project(session));
+    let latest = ours.clone().next();
+    ours.find(|session| has_workers(session)).or(latest)
 }
 
 /// Register the blocks' builders: sessions don't outlive dove, so a block
@@ -547,4 +557,22 @@ pub(crate) fn action_button(id: impl Into<ElementId>, label: impl Into<SharedStr
 /// Whether `status` is a finished one (done, idle, exited).
 pub(crate) fn finished(status: &Status) -> bool {
     matches!(status, Status::Done | Status::Idle | Status::Exited)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_run;
+
+    #[test]
+    fn the_run_is_the_current_projects_never_anothers() {
+        // (project, has workers), latest first: other projects' runs first.
+        let sessions = [("gfx-lib", true), ("static-site", true), ("minecraft", false), ("minecraft", true), ("minecraft", true)];
+        let pick = |project: &str| pick_run(&sessions, |s| s.0 == project, |s| s.1).map(std::ptr::from_ref);
+        assert_eq!(pick("minecraft"), Some(std::ptr::from_ref(&sessions[3])));
+        assert_eq!(pick("gfx-lib"), Some(std::ptr::from_ref(&sessions[0])));
+        assert_eq!(pick("lean-copycat"), None);
+        // No run with workers: the project's latest session.
+        let lone = [("gfx-lib", true), ("lean", false)];
+        assert!(std::ptr::eq(pick_run(&lone, |s| s.0 == "lean", |s| s.1).unwrap(), &lone[1]));
+    }
 }
