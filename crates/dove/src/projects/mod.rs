@@ -820,7 +820,11 @@ impl ProjectShell {
             }
         }
         stored.projects.pinned = self.pinned.clone();
-        stored.projects.recent = merge_recent(&stored.projects.recent, &self.recent);
+        // Its open projects are open until now: left open at a quit, the
+        // next launch's picker reads "closed" from then.
+        let mut recent = self.recent.clone();
+        model::mark_open(&mut recent, self.set.roots(), status::now_secs());
+        stored.projects.recent = merge_recent(&stored.projects.recent, &recent);
         stored.projects.view = self.view;
         if let Err(err) = stored.save() {
             log::warn!("could not save settings: {err:#}");
@@ -1228,6 +1232,10 @@ impl ProjectShell {
 
     fn close_now(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let closing_shown = ix == self.set.active();
+        // It was open until now: the picker reads "closed" from here.
+        if let Some(root) = self.set.roots().get(ix) {
+            model::mark_open(&mut self.recent, std::slice::from_ref(root), status::now_secs());
+        }
         let closed = self.projects.remove(ix);
         self.set.close(ix);
         closed
