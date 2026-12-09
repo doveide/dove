@@ -1264,7 +1264,17 @@ pub fn load_models(cx: &mut App) {
             }
             _ => (Vec::new(), Vec::new(), Vec::new()),
         };
-        let lead = dove_agents::native::roles().ok().and_then(|roles| roles.into_iter().find(|role| role.role == "lead"));
+        let roles = dove_agents::native::roles().unwrap_or_default();
+        // A provider whose key is only in the environment that a role runs
+        // on, or a model was picked of, is in use: it stays in the pickers.
+        let recent = crate::settings::Settings::load().recent_models;
+        let used: Vec<&str> = roles
+            .iter()
+            .filter_map(|role| role.model.as_ref().map(|model| &*model.provider))
+            .chain(recent.iter().filter_map(|id| id.split_once('/').map(|(provider, _)| provider)))
+            .collect();
+        let env_in_use = in_use(&env_only, &used);
+        let lead = roles.into_iter().find(|role| role.role == "lead");
         let picked = lead.as_ref().is_some_and(|lead| lead.configured.is_some());
         let default = lead.and_then(|lead| lead.model).map(|model| Arc::<str>::from(format!("{}/{}", model.provider, model.id)));
         let choice = |model: &dove_llm::Model| ModelChoice {
@@ -1284,10 +1294,10 @@ pub fn load_models(cx: &mut App) {
         let connected = picked || available.iter().any(|model| !is_local(&model.provider, &model.base_url));
         // Nothing to run on: look for a model server on this machine.
         let local = (!connected).then(local_model).flatten();
-        (choices, unconnected, env_only, default, connected, local)
+        (choices, unconnected, env_only, env_in_use, default, connected, local)
     });
     let task = cx.spawn(async move |cx| {
-        let (choices, unconnected, env_only, default, connected, local) = work.await;
+        let (choices, unconnected, env_only, env_in_use, default, connected, local) = work.await;
         cx.update(|cx| {
             let models = cx.default_global::<Models>();
             models.choices = choices;
@@ -1298,10 +1308,17 @@ pub fn load_models(cx: &mut App) {
             models.local = local;
             models.loaded = true;
             models.loading = None;
+            crate::ai::providers::keep_env_in_use(&env_in_use, cx);
             cx.refresh_windows();
         });
     });
     cx.default_global::<Models>().loading = Some(task);
+}
+
+/// Of `env_only` (providers whose key is only in the environment), those
+/// `used` names.
+fn in_use(env_only: &[Arc<str>], used: &[&str]) -> Vec<Arc<str>> {
+    env_only.iter().filter(|provider| used.contains(&&***provider)).cloned().collect()
 }
 
 /// Providers whose only credential is a key found in the environment.
@@ -2015,5 +2032,14 @@ mod tests {
             session.update(cx, |session, cx| session.cancel(cx));
             assert!(super::paused(&session, cx).is_empty(), "the pause doesn't outlive Stop");
         });
+    }
+
+    /// The environment's providers a role runs on or a model was picked
+    /// of are in use; the others are not.
+    #[test]
+    fn an_environment_provider_a_role_uses_is_in_use() {
+        let env_only: Vec<Arc<str>> = vec!["openai".into(), "groq".into()];
+        assert_eq!(super::in_use(&env_only, &["anthropic", "openai"]), vec![Arc::<str>::from("openai")]);
+        assert!(super::in_use(&env_only, &[]).is_empty());
     }
 }

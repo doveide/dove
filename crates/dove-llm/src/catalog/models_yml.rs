@@ -252,7 +252,8 @@ impl ModelsConfig {
 /// `baseUrl`, `api: openai-completions` and model discovery, plus
 /// `auth: none` when it takes no key. The rest of the file is kept (its
 /// comments aren't: the YAML is rewritten). An existing provider of that
-/// name is an error.
+/// name is an error, and so is a provider dove knows ("openai"): the
+/// server would take its stored key and its models.
 pub fn add_endpoint(agent_dir: &Path, name: &str, base_url: &str, keyless: bool) -> anyhow::Result<()> {
     use anyhow::Context as _;
     use serde_yaml_ng::{Mapping, Value};
@@ -264,6 +265,7 @@ pub fn add_endpoint(agent_dir: &Path, name: &str, base_url: &str, keyless: bool)
         name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')),
         "use letters, digits, '-', '_' or '.' in the name"
     );
+    anyhow::ensure!(super::spec::provider(name).is_none(), "{name} is a provider dove knows; give the server a name of its own");
     anyhow::ensure!(
         base_url.starts_with("http://") || base_url.starts_with("https://"),
         "the base URL starts with http:// or https://"
@@ -649,5 +651,20 @@ providers:
         assert!(ModelsConfig::parse("providers: [not, a, map]").is_err());
         assert!(ModelsConfig::parse("providers:\n  x:\n    models:\n      - id: ''\n").is_err());
         assert!(ModelsConfig::parse("").unwrap().providers.is_empty());
+    }
+
+    /// A server named after a provider dove knows would replace that
+    /// provider's stored key.
+    #[test]
+    fn a_server_cannot_take_a_known_providers_name() {
+        let dir = std::env::temp_dir().join(format!("dove-models-yml-known-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for known in ["openai", "lm-studio"] {
+            let error = add_endpoint(&dir, known, "http://proxy.corp/v1", false).unwrap_err();
+            assert!(error.to_string().contains("a provider dove knows"), "{error}");
+        }
+        assert!(!dir.join("models.yml").exists(), "nothing written");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

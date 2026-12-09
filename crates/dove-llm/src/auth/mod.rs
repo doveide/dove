@@ -22,7 +22,7 @@ pub mod openai_codex;
 pub mod refresh;
 pub mod store;
 
-pub use check::{check_key, server_models};
+pub use check::{check_key, key_refused, server_models};
 pub use store::{AuthStore, mask_key};
 
 use crate::types::{ErrorClass, ResolvedAuth};

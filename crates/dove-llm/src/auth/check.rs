@@ -1,7 +1,7 @@
 //! Check an API key before it is saved: the catalog provider's own probe
 //! (`auth::api_key`), or for a custom endpoint, its model list.
 
-use super::api_key::{self, check_provider_key};
+use super::api_key::{self, ValidationError, check_provider_key};
 use crate::{catalog::spec, http::error_body_detail, types::Json};
 
 /// Check `key` for `provider`. `base_url` is the endpoint the key will be
@@ -22,6 +22,13 @@ pub fn check_key(provider: &str, base_url: &str, key: &str) -> anyhow::Result<Op
     }
     anyhow::ensure!(!base.is_empty(), "no endpoint to check the {provider} key against");
     list_models(&format!("{base}/models"), key)
+}
+
+/// Whether a key check failed because the provider refused the key (401,
+/// or 403), not for a reason that may pass on its own (no connection, too
+/// many requests, an outage).
+pub fn key_refused(error: &anyhow::Error) -> bool {
+    error.chain().filter_map(|cause| cause.downcast_ref::<ValidationError>()).any(|error| matches!(error.status, Some(401 | 403)))
 }
 
 /// Whether `base` is one of the provider's catalog endpoints.
@@ -66,7 +73,7 @@ fn models_body(url: &str, key: &str) -> anyhow::Result<Json> {
     let text = response.body_mut().read_to_string().unwrap_or_default();
     match status {
         200 => {}
-        401 | 403 => anyhow::bail!("the key was refused ({status})"),
+        401 | 403 => return Err(ValidationError { status: Some(status), message: format!("the key was refused ({status})") }.into()),
         _ => {
             let detail = error_body_detail(&text);
             if detail.is_empty() { anyhow::bail!("HTTP {status}") } else { anyhow::bail!("HTTP {status}: {detail}") }
@@ -128,5 +135,36 @@ mod tests {
         assert_eq!(server_models(&format!("{base}/"), "").unwrap(), ["qwen3-coder-30b", "deepseek-r1-distill-70b"]);
         let lines = server.join().unwrap();
         assert!(!lines.iter().any(|line| line.to_ascii_lowercase().starts_with("authorization")), "no key, no header: {lines:?}");
+    }
+
+    /// Only a refused key is refused: a busy or unreachable provider may
+    /// take it later.
+    #[test]
+    fn only_a_refusal_says_the_key_is_refused() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        let answering = |status: u16| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}/v1", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|read| read > 0) && !line.trim().is_empty() {
+                    line.clear();
+                }
+                write!(stream, "HTTP/1.1 {status} X\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
+            });
+            (base, server)
+        };
+        for (status, refused) in [(401, true), (403, true), (429, false), (503, false)] {
+            let (base, server) = answering(status);
+            let error = check_key("my-vllm", &base, "sk-x").unwrap_err();
+            server.join().unwrap();
+            assert_eq!(key_refused(&error), refused, "{status}: {error}");
+        }
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", gone.local_addr().unwrap());
+        drop(gone);
+        assert!(!key_refused(&check_key("my-vllm", &base, "sk-x").unwrap_err()), "can't reach it");
     }
 }

@@ -112,7 +112,7 @@ mod dev {
     pub(super) fn check(key: &str) -> anyhow::Result<Option<usize>> {
         std::thread::sleep(Duration::from_millis(300));
         if key.contains("bad") {
-            anyhow::bail!("the key was refused (401)")
+            return Err(dove_llm::auth::api_key::ValidationError { status: Some(401), message: "the key was refused (401)".into() }.into());
         }
         Ok(Some(12))
     }
