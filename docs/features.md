@@ -812,13 +812,13 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   at launch, a notice say why. A byte order mark before the JSON is fine. **Import from VS Code
   or Cursor** brings their settings, keys, theme and language servers across (backing up
   `settings.json` first).
-  - **General:** when Dove opens (reopen every project, the last one, or none), language
-    (English), check for updates (only checks; About and the gear say when a new version is
-    out), run Dove as administrator (Windows, off by default: the profiler then records without
-    asking each time, but Windows blocks dragging files in from File Explorer and terminals end
-    when Dove closes; applies the next time Dove starts), save automatically after a pause
-    (never while the file changed on disk waits for a choice), remove trailing spaces and end
-    files with a new line when saving (both
+  - **General:** when Dove opens (reopen every project, the last one, or none), check for
+    updates (only checks; About and the gear say when a new version is out), run Dove as
+    administrator (Windows, off by default: the profiler then records without asking each
+    time, but Windows blocks dragging files in from File Explorer and terminals end when Dove
+    closes; applies the next time Dove starts), save automatically after a pause (never while
+    the file changed on disk waits for a choice), remove trailing spaces and end files with a
+    new line when saving (both
     off by default; a project's `.editorconfig` `trim_trailing_whitespace` and
     `insert_final_newline` win; saving automatically leaves the caret's line), files to hide
     from Files and search (Include ignored files still

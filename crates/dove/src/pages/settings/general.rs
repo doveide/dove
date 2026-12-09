@@ -45,8 +45,6 @@ const ON_OPEN_CHOICES: &[Choice] = &[
     Choice::new(Def::Str("none"), "Start with no project").desc("Pick one from the projects you opened before."),
 ];
 
-const LANGUAGES: &[Choice] = &[Choice::new(Def::Str("en"), "English")];
-
 const AUTO_SAVE_CHOICES: &[Choice] = &[
     Choice::new(Def::Int(0), "Off").desc(concat!("Files save when you press ", crate::actions::secondary_name!(), " S.")),
     Choice::new(Def::Int(1000), "After 1 s without typing"),
@@ -67,8 +65,6 @@ const CONFLICTS: &[Choice] = &[
 pub const SETTINGS: &[Setting] = &[
     Setting::new(ON_OPEN, Page::General, "Starting up", "When Dove opens", Def::Str("reopen"), Control::Select(ON_OPEN_CHOICES))
         .words("startup launch restore session projects"),
-    Setting::new("general.language", Page::General, "Starting up", "Language", Def::Str("en"), Control::Select(LANGUAGES))
-        .words("locale translation"),
     Setting::new(CHECK_UPDATES, Page::General, "Starting up", "Check for updates", Def::Bool(true), Control::Toggle)
         .desc("Looks for a newer Dove when it starts and tells you. Nothing is downloaded or installed.")
         .words("version release upgrade"),
