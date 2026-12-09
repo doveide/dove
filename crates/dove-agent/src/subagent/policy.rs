@@ -6,19 +6,27 @@
 //! change ([`reviews_on_its_own`]). A user's flow reviews as it was built
 //! to, so this is the built-in flow's rule only.
 
-use std::{path::Path, sync::LazyLock};
+use std::{
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
 
 use regex::Regex;
 
-use super::{TaskSpec, isolation::git};
+use super::{
+    TaskSpec,
+    isolation::{git, git_env},
+};
 
 /// Files changed or added from which a change counts as large.
 pub(crate) const REVIEW_MIN_FILES: usize = 8;
 /// Lines changed or added from which a change counts as large.
 pub(crate) const REVIEW_MIN_LINES: u64 = 400;
-/// A new file larger than this is data, not code: it counts as a file, not
-/// for its lines.
-const NEW_FILE_MAX_BYTES: u64 = 1 << 20;
+/// Folders of caches and installed packages, never the work even where no
+/// `.gitignore` says so.
+const CACHES: [&str; 7] = ["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules", "target", ".venv"];
+/// The changed paths a reviewer's brief names at most.
+const BRIEF_PATHS: usize = 40;
 
 /// A prompt asking for a review or an audit (not a "preview").
 static ASKS: LazyLock<Regex> = LazyLock::new(|| {
@@ -46,34 +54,32 @@ fn is_review(spec: &TaskSpec) -> bool {
         || [&spec.name, &spec.resume].into_iter().flatten().any(|name| REVIEWS.is_match(name))
 }
 
-/// The working tree's change against `HEAD`, new files included.
+/// What changed in the project between two [`snapshot`]s: the run's own
+/// work, not what was already uncommitted when it began.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Change {
-    /// Files changed or added (tracked or not).
+    /// Files changed, added or removed.
     pub files: usize,
     /// Lines added and removed in them; a new file's lines all count.
     pub lines: u64,
-    /// A changed or new path looks security-sensitive.
+    /// A changed path looks security-sensitive.
     pub sensitive: bool,
+    /// The changed paths, from the repository's root.
+    pub paths: Vec<String>,
 }
 
 impl Change {
-    /// What `git` sees in `cwd`: tracked changes, staged new files and
-    /// untracked ones (a project built from scratch is all new files).
-    /// `None` outside a repository, where the change can't be measured.
-    pub(crate) fn of_tree(cwd: &Path) -> Option<Self> {
-        let untracked = git(cwd, &["ls-files", "--others", "--exclude-standard"]).ok()?;
-        // Before the first commit there is no `HEAD`: the index against nothing.
-        let numstat = git(cwd, &["diff", "--numstat", "HEAD"])
-            .or_else(|_| git(cwd, &["diff", "--numstat", "--cached"]))
-            .unwrap_or_default();
-        let new: Vec<(&str, u64)> = untracked.lines().map(|path| (path, lines_in(&cwd.join(path)))).collect();
-        Some(Self::parse(&numstat, &new))
+    /// What changed in `cwd` since `base`, a [`snapshot`] taken when the
+    /// run began; `None` when the tree can't be read.
+    pub(crate) fn since(cwd: &Path, base: &str) -> Option<Self> {
+        let now = snapshot(cwd)?;
+        let numstat = git(cwd, &["diff", "--numstat", "--no-renames", "--no-textconv", "--no-ext-diff", base, &now]).ok()?;
+        Some(Self::parse(&numstat))
     }
 
     /// From `git diff --numstat` (`added<TAB>removed<TAB>path`, `-` for a
-    /// binary file) and the untracked files with their lines.
-    fn parse(numstat: &str, untracked: &[(&str, u64)]) -> Self {
+    /// binary file).
+    fn parse(numstat: &str) -> Self {
         let mut change = Self::default();
         for line in numstat.lines() {
             let mut fields = line.splitn(3, '\t');
@@ -81,11 +87,7 @@ impl Change {
             change.files += 1;
             change.lines += added.parse::<u64>().unwrap_or(0) + removed.parse::<u64>().unwrap_or(0);
             change.sensitive |= SENSITIVE.is_match(path);
-        }
-        for (path, lines) in untracked {
-            change.files += 1;
-            change.lines += lines;
-            change.sensitive |= SENSITIVE.is_match(path);
+            change.paths.push(path.to_owned());
         }
         change
     }
@@ -93,20 +95,36 @@ impl Change {
     pub(crate) fn calls_for_review(&self) -> bool {
         self.files >= REVIEW_MIN_FILES || self.lines >= REVIEW_MIN_LINES || self.sensitive
     }
+
+    /// "1 file, 2 lines".
+    pub(crate) fn size(&self) -> String {
+        format!("{}, {}", count(self.files as u64, "file", "files"), count(self.lines, "line", "lines"))
+    }
 }
 
-/// The lines of the new text file at `path`, as `git diff --numstat`
-/// counts them; 0 for a binary file, a large one or one that can't be read.
-fn lines_in(path: &Path) -> u64 {
-    if std::fs::metadata(path).map_or(true, |meta| meta.len() > NEW_FILE_MAX_BYTES) {
-        return 0;
+/// `n` `one` or `many`: "1 file", "2 files".
+fn count(n: u64, one: &str, many: &str) -> String {
+    if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
+}
+
+/// The project's tree in `cwd` as it is now, as a git tree id: tracked
+/// files as they are and untracked ones too, ignored files and caches
+/// ([`CACHES`]) left out. Staged in a scratch copy of the index, so the
+/// user's own index is never touched. `None` outside a repository.
+pub(crate) fn snapshot(cwd: &Path) -> Option<String> {
+    let index = git(cwd, &["rev-parse", "--git-path", "index"]).ok()?;
+    let index = cwd.join(index.trim());
+    let scratch: PathBuf = std::env::temp_dir().join(format!("dove-review-{}.index", uuid::Uuid::now_v7()));
+    if index.exists() {
+        std::fs::copy(&index, &scratch).ok()?;
     }
-    let Ok(bytes) = std::fs::read(path) else { return 0 };
-    if bytes.contains(&0) {
-        return 0;
-    }
-    let breaks = bytes.iter().filter(|byte| **byte == b'\n').count() as u64;
-    breaks + u64::from(!bytes.is_empty() && !bytes.ends_with(b"\n"))
+    let env = [("GIT_INDEX_FILE", scratch.as_os_str())];
+    let excludes: Vec<String> = CACHES.iter().map(|dir| format!(":(top,exclude,glob)**/{dir}/**")).collect();
+    let mut add = vec!["add", "-A", "--", ":/"];
+    add.extend(excludes.iter().map(String::as_str));
+    let tree = git_env(cwd, &env, &add).and_then(|_| git_env(cwd, &env, &["write-tree"]));
+    let _ = std::fs::remove_file(&scratch);
+    Some(String::from_utf8_lossy(&tree.ok()?).trim().to_owned())
 }
 
 /// The note `task` returns instead of starting `tasks` when one of them is
@@ -132,11 +150,10 @@ pub(crate) fn review_declined(tasks: &[TaskSpec], asked: bool, change: impl FnOn
     let mut note = format!(
         "Nothing started: {} would review a change that doesn't call for it. A review agent starts only when the \
          user asked for a review, or for a large or risky change ({REVIEW_MIN_FILES} or more files changed or added, \
-         {REVIEW_MIN_LINES} or more changed lines, or security-sensitive code); this one changes {} file(s), {} \
-         line(s). Check it yourself: run the tests that cover it once, read your diff, then finish.",
+         {REVIEW_MIN_LINES} or more changed lines, or security-sensitive code); this run's change is {}. Check it \
+         yourself: run the tests that cover it once, read your diff, then finish.",
         reviews.join(", "),
-        change.files,
-        change.lines,
+        change.size(),
     );
     if tasks.len() > reviews.len() {
         note.push_str(" Call `task` again without the review for the other agents.");
@@ -156,23 +173,30 @@ pub(crate) fn reviews_on_its_own(change: &Change, asked: bool) -> bool {
     change.calls_for_review() || (asked && change.files > 0)
 }
 
-/// What the reviewer that starts by itself is asked to do.
+/// What the reviewer that starts by itself is asked to do: the run's
+/// change, by its paths (what was uncommitted before the run isn't its).
 pub(crate) fn review_brief(change: &Change) -> String {
+    let mut paths = change.paths.iter().take(BRIEF_PATHS).cloned().collect::<Vec<_>>().join(", ");
+    if change.paths.len() > BRIEF_PATHS {
+        paths.push_str(&format!(" and {} more", change.paths.len() - BRIEF_PATHS));
+    }
     format!(
-        "The lead finished a change on its own: {} file(s) changed or added, {} line(s). Review it: read `git status`, \
-         `git diff HEAD` and the new files, run the checks that cover it, then return your verdict with concrete \
-         issues (file, line, what is wrong and why).",
-        change.files, change.lines,
+        "The lead finished a change on its own ({}): {paths}. Review those files as they are now: run the checks that \
+         cover them, then return your verdict with concrete issues (file, line, what is wrong and why).",
+        change.size(),
     )
 }
 
 /// What the chat says as that reviewer starts.
 pub(crate) fn review_notice(change: &Change) -> String {
-    format!(
-        "The lead changed {} file(s), {} line(s) without a review: Default team's reviewer checks it, and the lead \
-         gets its findings.",
-        change.files, change.lines,
-    )
+    format!("The lead changed {} without a review: Default team's reviewer checks it, and the lead gets its findings.", change.size())
+}
+
+/// What the chat says, quietly, of a change the lead made below the review
+/// bar; `None` when there is nothing to say (no change, or none measured).
+pub(crate) fn unreviewed_notice(change: Option<&Change>) -> Option<String> {
+    let change = change.filter(|change| change.files > 0 && !change.calls_for_review())?;
+    Some(format!("Not reviewed: {} is below the team's review bar.", change.size()))
 }
 
 /// Why the built-in flow's agent `role` was skipped (the lead handed it
@@ -190,8 +214,8 @@ pub(crate) fn not_handed_work(role: &str) -> String {
     }
 }
 
-/// Why the reviewer `role` didn't start on the lead's finished `change`
-/// (`None`: outside a repository, where it can't be measured).
+/// Why the reviewer `role` didn't start on the run's `change` (`None`:
+/// outside a repository, where it can't be measured).
 pub(crate) fn not_reviewed(role: &str, change: Option<&Change>) -> String {
     match change {
         None => "Nothing reviewed the lead's work: outside a git repository dove can't measure a change, so Default \
@@ -200,10 +224,10 @@ pub(crate) fn not_reviewed(role: &str, change: Option<&Change>) -> String {
         Some(change) if change.files == 0 => "Nothing to review: the lead changed no files.".to_owned(),
         Some(change) if change.calls_for_review() => format!("Nothing reviewed the lead's work: the {role} could not start."),
         Some(change) => format!(
-            "Nothing reviewed the lead's work: its change ({} file(s), {} line(s)) is below Default team's review \
-             bar. Unless you ask for a review, it reviews a change of {REVIEW_MIN_FILES} or more files changed or \
-             added, {REVIEW_MIN_LINES} or more changed lines, or security-sensitive code.",
-            change.files, change.lines,
+            "Nothing reviewed the lead's work: its change ({}) is below Default team's review bar. Unless you ask for \
+             a review, it reviews a change of {REVIEW_MIN_FILES} or more files changed or added, {REVIEW_MIN_LINES} or \
+             more changed lines, or security-sensitive code.",
+            change.size(),
         ),
     }
 }
@@ -239,11 +263,11 @@ mod tests {
 
     #[test]
     fn a_small_change_declines_review_agents_and_says_why() {
-        let small = || Some(Change { files: 2, lines: 40, sensitive: false });
+        let small = || Some(Change { files: 2, lines: 40, ..Change::default() });
         let reviewer = spec("Reviewer1", Some("reviewer"));
         let note = review_declined(std::slice::from_ref(&reviewer), false, small).expect("declined");
         assert!(note.starts_with("Nothing started: Reviewer1 would review"), "{note}");
-        assert!(note.contains("changes 2 file(s), 40 line(s)") && note.contains("run the tests that cover it once"));
+        assert!(note.contains("this run's change is 2 files, 40 lines") && note.contains("run the tests that cover it once"), "{note}");
         assert!(!note.contains("without the review"), "no other agents in the call");
         // A worker sent to probe counts; so does reviving a reviewer.
         let prober = spec("SpecProber", Some("worker"));
@@ -273,32 +297,68 @@ mod tests {
     }
 
     #[test]
-    fn the_change_is_read_from_numstat_and_untracked_files() {
-        let change = Change::parse("3\t1\tsrc/lib.rs\n-\t-\tlogo.png\n10\t0\tsrc/main.rs\n", &[("notes.txt", 2)]);
-        assert_eq!(change, Change { files: 4, lines: 16, sensitive: false });
-        assert!(Change::parse("1\t1\tsrc/auth/token.rs\n", &[]).sensitive);
-        assert!(Change::parse("", &[("src/crypto/aes.rs", 1)]).sensitive);
-        assert_eq!(Change::of_tree(&std::env::temp_dir().join("dove-no-such-repo")), None);
+    fn the_change_is_read_from_numstat_and_said_in_words() {
+        let change = Change::parse("3\t1\tsrc/lib.rs\n-\t-\tlogo.png\n10\t0\tsrc/main.rs\n");
+        assert_eq!((change.files, change.lines, change.sensitive), (3, 14, false));
+        assert_eq!(change.paths, ["src/lib.rs", "logo.png", "src/main.rs"]);
+        assert!(Change::parse("1\t1\tsrc/auth/token.rs\n").sensitive);
+        assert_eq!(Change { files: 1, lines: 2, ..Change::default() }.size(), "1 file, 2 lines");
+        assert_eq!(Change { files: 2, lines: 1, ..Change::default() }.size(), "2 files, 1 line");
+        assert_eq!(snapshot(&std::env::temp_dir().join("dove-no-such-repo")), None);
+    }
+
+    /// A scratch repository in a folder of its own.
+    fn repo(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("dove-review-{name}-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        git(&dir, &["init", "-q"]).unwrap();
+        dir
     }
 
     /// A project built from scratch, all new files and never committed,
     /// is as large as the same change to tracked files: its review starts.
     #[test]
     fn a_project_built_from_scratch_calls_for_review() {
-        let dir = std::env::temp_dir().join(format!("dove-review-scratch-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("src")).unwrap();
-        git(&dir, &["init", "-q"]).unwrap();
+        let dir = repo("scratch");
+        let base = snapshot(&dir).expect("a repository");
         let file = "int line;\n".repeat(75);
         for n in 0..12 {
             std::fs::write(dir.join("src").join(format!("part{n}.c")), &file).unwrap();
         }
         git(&dir, &["add", "src/part0.c"]).unwrap();
-        let change = Change::of_tree(&dir).expect("a repository");
+        let change = Change::since(&dir, &base).expect("a repository");
         assert_eq!((change.files, change.lines), (12, 900), "{change:?}");
         assert!(reviews_on_its_own(&change, false), "Default team's reviewer starts on it by itself");
         let reviewer = [spec("Reviewer", Some("reviewer"))];
-        assert_eq!(review_declined(&reviewer, false, || Change::of_tree(&dir)), None, "a lead asking for a reviewer gets it");
+        assert_eq!(review_declined(&reviewer, false, || Change::since(&dir, &base)), None, "a lead asking for a reviewer gets it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only what changed since the run began counts: the user's uncommitted
+    /// files from before are not the lead's, and caches never count.
+    #[test]
+    fn only_the_runs_own_change_counts_not_what_was_uncommitted_or_cached() {
+        let dir = repo("dirty");
+        std::fs::write(dir.join("README.md"), "# Raytracer\n").unwrap();
+        git(&dir, &["add", "README.md"]).unwrap();
+        git(&dir, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]).unwrap();
+        // Uncommitted before the run: an edit and nine new files.
+        std::fs::write(dir.join("README.md"), "# Raytracer\n\nBuild with make.\n").unwrap();
+        for n in 0..9 {
+            std::fs::write(dir.join("src").join(format!("part{n}.cpp")), "int x;\n".repeat(90)).unwrap();
+        }
+        let base = snapshot(&dir).expect("a repository");
+        // The run: two lines in README.md, and caches a build and tests left.
+        std::fs::write(dir.join("README.md"), "# Raytracer\nWrites out.ppm.\n\nBuild with make.\nSee src/.\n").unwrap();
+        for cache in ["__pycache__", ".pytest_cache", "node_modules/left-pad", "target/debug"] {
+            std::fs::create_dir_all(dir.join(cache)).unwrap();
+            std::fs::write(dir.join(cache).join("blob.txt"), "cached\n".repeat(500)).unwrap();
+        }
+        let change = Change::since(&dir, &base).expect("a repository");
+        assert_eq!((change.size(), change.paths.clone()), ("1 file, 2 lines".to_owned(), vec!["README.md".to_owned()]), "{change:?}");
+        assert_eq!(unreviewed_notice(Some(&change)).as_deref(), Some("Not reviewed: 1 file, 2 lines is below the team's review bar."));
+        assert!(not_reviewed("reviewer", Some(&change)).contains("its change (1 file, 2 lines) is below Default team's review bar"));
+        assert_eq!(git(&dir, &["diff", "--cached", "--name-only"]).unwrap(), "", "the user's index is untouched");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -307,17 +367,22 @@ mod tests {
     /// it didn't, as it was.
     #[test]
     fn the_reviewer_starts_by_itself_past_the_bar_and_says_why_not_below_it() {
-        let small = Change { files: 2, lines: 40, sensitive: false };
+        let small = Change { files: 2, lines: 40, ..Change::default() };
+        let large = Change { files: 9, lines: 551, ..Change::default() };
         assert!(!reviews_on_its_own(&small, false) && reviews_on_its_own(&small, true));
         assert!(!reviews_on_its_own(&Change::default(), true), "nothing changed: nothing to review");
-        assert!(reviews_on_its_own(&Change { files: 9, lines: 551, sensitive: false }, false));
+        assert!(reviews_on_its_own(&large, false));
         let below = not_reviewed("reviewer", Some(&small));
-        assert!(below.contains("(2 file(s), 40 line(s)) is below Default team's review bar"), "{below}");
+        assert!(below.contains("(2 files, 40 lines) is below Default team's review bar"), "{below}");
         assert_eq!(not_reviewed("reviewer", Some(&Change::default())), "Nothing to review: the lead changed no files.");
-        let failed = not_reviewed("reviewer", Some(&Change { files: 9, lines: 551, sensitive: false }));
-        assert!(failed.contains("the reviewer could not start"), "{failed}");
+        assert!(not_reviewed("reviewer", Some(&large)).contains("the reviewer could not start"));
         assert!(not_reviewed("reviewer", None).contains("outside a git repository"));
         assert!(not_handed_work("reviewer").contains("the run ended before the lead finished"));
         assert!(not_handed_work("worker").starts_with("The lead did the work itself"));
+        // The chat says it only of a change the lead made below the bar.
+        assert_eq!(unreviewed_notice(Some(&small)).as_deref(), Some("Not reviewed: 2 files, 40 lines is below the team's review bar."));
+        assert_eq!(unreviewed_notice(Some(&Change::default())), None);
+        assert_eq!(unreviewed_notice(None), None);
+        assert_eq!(review_notice(&large), "The lead changed 9 files, 551 lines without a review: Default team's reviewer checks it, and the lead gets its findings.");
     }
 }

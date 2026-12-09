@@ -1155,7 +1155,7 @@ fn a_small_task_is_done_by_the_lead_alone_its_review_declined() {
     assert_eq!(requests.len(), 2, "the declined call, then the reply");
     let (tool, text, failed) = results(&requests[1]).pop().unwrap();
     assert!(tool == "task" && failed && text.starts_with("Nothing started: Checker would review"), "{text}");
-    assert!(text.contains("changes 0 file(s), 0 line(s)") && text.contains("run the tests that cover it once"), "{text}");
+    assert!(text.contains("this run's change is 0 files, 0 lines") && text.contains("run the tests that cover it once"), "{text}");
     let started = subagent_lists(&h).into_iter().flatten().count();
     assert_eq!(started, 0, "no agent was even registered");
 }
