@@ -49,6 +49,8 @@ pub(super) struct FindBar {
     replacing: bool,
     meaning: Meaning,
     matches: Vec<Range<usize>>,
+    /// What found `matches`; its groups fill `$1` in a regex Replace.
+    pattern: Option<Regex>,
     current: Option<usize>,
     /// Why the query matches nothing it could (a bad pattern, AI failing).
     error: Option<SharedString>,
@@ -112,6 +114,7 @@ impl FilePanel {
                 replacing: false,
                 meaning: Meaning::Off,
                 matches: Vec::new(),
+                pattern: None,
                 current: None,
                 error: None,
                 marks,
@@ -172,7 +175,8 @@ impl FilePanel {
                 pattern.ok().flatten()
             }
         };
-        find.matches = pattern.map(|pattern| find_all(&pattern, &text)).unwrap_or_default();
+        find.matches = pattern.as_ref().map(|pattern| find_all(pattern, &text)).unwrap_or_default();
+        find.pattern = pattern;
         let keep = find.current.filter(|ix| !from_cursor && *ix < find.matches.len());
         find.current = keep.or_else(|| first_from(&find.matches, cursor));
         self.show_find_marks(cx);
@@ -246,7 +250,9 @@ impl FilePanel {
         }
         let Some(find) = &self.find else { return };
         let Some(range) = find.current.and_then(|ix| find.matches.get(ix)).cloned() else { return };
-        let with = find.replace.read(cx).value().to_string();
+        let Some(pattern) = &find.pattern else { return };
+        let text = self.editor.read(cx).text().to_string();
+        let with = replacement(pattern, &text, &range, &find.replace.read(cx).value(), find.options.regex);
         self.editor.update(cx, |editor, cx| {
             editor.set_selected_range(range.clone(), cx);
             editor.replace(with.clone(), window, cx);
@@ -265,12 +271,13 @@ impl FilePanel {
             return;
         }
         let Some(find) = &self.find else { return };
+        let Some(pattern) = &find.pattern else { return };
         if find.matches.is_empty() {
             return;
         }
         let with = find.replace.read(cx).value().to_string();
         let text = self.editor.read(cx).text().to_string();
-        let replaced = replace_ranges(&text, &find.matches, &with);
+        let replaced = replace_ranges(&text, &find.matches, |range| replacement(pattern, &text, range, &with, find.options.regex));
         let cursor = self.editor.read(cx).cursor_position();
         self.editor.update(cx, |editor, cx| {
             editor.set_selected_range(0..editor.text().len(), cx);
@@ -569,13 +576,28 @@ fn count_label(current: Option<usize>, total: usize, has_query: bool) -> String 
     }
 }
 
-/// `text` with every one of the sorted, disjoint `ranges` replaced by `with`.
-fn replace_ranges(text: &str, ranges: &[Range<usize>], with: &str) -> String {
+/// What replaces the match of `pattern` at `range` in `text`: `with`, its
+/// `$1` and `${name}` filled from the match's groups when `expand` (the
+/// regex option is on), as the sidebar's Replace does.
+fn replacement(pattern: &Regex, text: &str, range: &Range<usize>, with: &str, expand: bool) -> String {
+    match pattern.captures_at(text, range.start) {
+        Some(caps) if expand && caps.get(0).is_some_and(|found| found.range() == *range) => {
+            let mut out = String::new();
+            caps.expand(with, &mut out);
+            out
+        }
+        _ => with.to_owned(),
+    }
+}
+
+/// `text` with every one of the sorted, disjoint `ranges` replaced by what
+/// `with` gives for it.
+fn replace_ranges(text: &str, ranges: &[Range<usize>], with: impl Fn(&Range<usize>) -> String) -> String {
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
     for range in ranges {
         out.push_str(&text[at..range.start]);
-        out.push_str(with);
+        out.push_str(&with(range));
         at = range.end;
     }
     out.push_str(&text[at..]);
@@ -585,7 +607,7 @@ fn replace_ranges(text: &str, ranges: &[Range<usize>], with: &str) -> String {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: it brings in `gpui::test` (through `gpui_kit::*`).
-    use super::{Options, count_label, find_all, first_from, replace_ranges, search};
+    use super::{Options, count_label, find_all, first_from, replace_ranges, replacement, search};
 
     #[test]
     fn whole_words_skip_longer_names() {
@@ -612,7 +634,16 @@ mod tests {
 
     #[test]
     fn replacing_every_match_keeps_the_text_between() {
-        assert_eq!(replace_ranges("a debounce b debounce", &[2..10, 13..21], "wait"), "a wait b wait");
-        assert_eq!(replace_ranges("abc", &[], "x"), "abc");
+        assert_eq!(replace_ranges("a debounce b debounce", &[2..10, 13..21], |_| "wait".into()), "a wait b wait");
+        assert_eq!(replace_ranges("abc", &[], |_| "x".into()), "abc");
+    }
+
+    #[test]
+    fn a_regex_replace_fills_in_the_groups() {
+        let text = "sam@dove.dev, lena@dove.dev";
+        let pattern = search::matcher(r"(\w+)@", Options { regex: true, ..Options::default() }).unwrap().unwrap();
+        let matches = find_all(&pattern, text);
+        assert_eq!(replace_ranges(text, &matches, |range| replacement(&pattern, text, range, "$1 at ", true)), "sam at dove.dev, lena at dove.dev");
+        assert_eq!(replacement(&pattern, text, &matches[1], "$1", false), "$1");
     }
 }

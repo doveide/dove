@@ -71,6 +71,17 @@ pub fn edits(text: &str, re: &Regex, with: &str, expand: bool, skip: &HashSet<u3
     out
 }
 
+/// The text of each of `lines` (1-based) in `text`, to tell later whether
+/// they are still where they were.
+pub fn line_texts(text: &str, lines: impl IntoIterator<Item = u32>) -> Vec<(u32, String)> {
+    lines.into_iter().map(|line| (line, text.lines().nth(line.saturating_sub(1) as usize).unwrap_or_default().to_owned())).collect()
+}
+
+/// Whether every line of `anchors` still holds the same text in `text`.
+pub fn lines_in_place(text: &str, anchors: &[(u32, String)]) -> bool {
+    line_texts(text, anchors.iter().map(|(line, _)| *line)) == anchors
+}
+
 /// `text` with `edits` made (in order, not overlapping).
 pub fn apply(text: &str, edits: &[Edit]) -> String {
     let mut out = String::with_capacity(text.len());
@@ -581,5 +592,14 @@ mod tests {
         let done = edits(text, &regex("// TODO.*"), "// DONE", true, &HashSet::new(), None);
         assert_eq!(apply(text, &done), "foo  \r\n// DONE\r\nbaz");
         assert_eq!(line_changes(text, &done), [LineChange { line: 2, old: "// TODO later".into(), new: "// DONE".into(), count: 1 }]);
+    }
+
+    #[test]
+    fn lines_moved_above_a_skipped_one_are_noticed() {
+        let before = "a\nfoo()\nb\nfoo()\n";
+        let anchors = line_texts(before, [2, 4]);
+        assert!(lines_in_place(before, &anchors));
+        assert!(lines_in_place(&before.replace('b', "c"), &anchors));
+        assert!(!lines_in_place(&format!("new\n{before}"), &anchors));
     }
 }
