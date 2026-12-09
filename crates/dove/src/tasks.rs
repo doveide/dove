@@ -21,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dove_agents::{Item, PlanStatus, RunOutcome, Status, Subagent, TaskState, ToolKind};
+use dove_agents::{Item, PlanStatus, RunOutcome, Status, Subagent, TaskState, ToolKind, ToolStatus};
 use gpui_kit::*;
 
 use crate::{
@@ -141,6 +141,10 @@ pub struct TaskSummary {
     /// Held by Settings › Agents › Tasks at once: it waits in Working for a
     /// free slot, nothing at work on it yet.
     pub queued: bool,
+    /// Another task at work in its folder, the same working tree (a task on
+    /// a branch of its own has a folder of its own): its title. Both edit
+    /// the same files.
+    pub shares_folder: Option<SharedString>,
 }
 
 impl TaskSummary {
@@ -353,6 +357,7 @@ pub fn summarize(session: &Entity<AgentSession>, cx: &App) -> TaskSummary {
     let answer = waiting.is_none() && agents.is_empty() && files == 0 && on_branch.is_none();
     let alone = waiting.is_none() && agents.is_empty() && (files > 0 || works_alone(s.items()));
     let queued = waiting.is_some();
+    let shares_folder = s.is_working().then(|| other_at_work_in(session, cx)).flatten();
     TaskSummary {
         session: session.clone(),
         title: title_of(session, cx),
@@ -380,11 +385,55 @@ pub fn summarize(session: &Entity<AgentSession>, cx: &App) -> TaskSummary {
             }
         },
         agents,
+        shares_folder,
     }
+}
+
+/// The title of another task at work in `session`'s folder: two tasks there
+/// change one working tree.
+pub fn other_at_work_in(session: &Entity<AgentSession>, cx: &App) -> Option<SharedString> {
+    let cwd = session.read(cx).cwd();
+    let others = AgentStore::read_global(cx).sessions().iter().filter(|other| other.entity_id() != session.entity_id());
+    let other = first_in(cwd, others.map(|other| (other.read(cx).cwd(), other.read(cx).is_working(), other)))?;
+    Some(title_of(other, cx))
+}
+
+/// The first of `others` (folder, at work, what) at work in `cwd`.
+fn first_in<'a, T>(cwd: &std::path::Path, others: impl IntoIterator<Item = (&'a std::path::Path, bool, T)>) -> Option<T> {
+    others.into_iter().find(|(folder, working, _)| *working && *folder == cwd).map(|(_, _, other)| other)
+}
+
+/// What starting a task in a folder another task is at work in says: the
+/// two change one working tree.
+pub fn shared_folder_note(other: &str) -> String {
+    format!("“{other}” is at work in this folder too: both tasks change the same files. To keep them apart, start one from Ctrl K, on a new branch.")
+}
+
+/// What a card of a task sharing its folder says.
+pub fn shares_folder_line(other: &str) -> String {
+    format!("Shares this folder with “{other}”")
 }
 
 /// What a task's card and row say while its lead works alone.
 pub const WORKING_ALONE: &str = "Working alone · no other agents";
+
+/// [`WORKING_ALONE`], or what the lead is at right now: a command running
+/// (a `sleep 45` is no planning), or files being changed.
+pub(crate) fn alone_line(items: &[Item]) -> &'static str {
+    let since = items.iter().rposition(|item| matches!(item, Item::User { .. })).map_or(items, |ix| &items[ix + 1..]);
+    let running = since.iter().rev().find_map(|item| match item {
+        Item::Tool(call) => Some(call),
+        _ => None,
+    });
+    match running {
+        Some(call) if matches!(call.status, ToolStatus::Pending | ToolStatus::Running) => match call.kind {
+            ToolKind::Execute => "Running a command · no other agents",
+            ToolKind::Edit | ToolKind::Delete | ToolKind::Move => "Editing files · no other agents",
+            _ => WORKING_ALONE,
+        },
+        _ => WORKING_ALONE,
+    }
+}
 
 /// Whether the lead, since the last prompt in `items`, changed files or ran
 /// a command itself, rather than only reading and answering.
@@ -1288,6 +1337,11 @@ fn start_with(
         Some(flow) => store.start_with_flow(&info, root, flow, cx),
         None => store.start(&info, root, cx),
     });
+    // Another task changes this working tree: say so as this one starts
+    // (its card says it too while both work).
+    if let Some(other) = other_at_work_in(&session, cx) {
+        crate::workspace::notify(window, cx, crate::project::NoticeLevel::Info, shared_folder_note(&other));
+    }
     set_permission(&session, options.permission, cx);
     if let Some(model) = options.model {
         session.update(cx, |session, cx| session.set_model(model, cx));
@@ -1869,7 +1923,7 @@ mod tests {
     use super::{
         Answer, Column, Outcome, Pause, PlanRow, Role, aborted, age, belongs, column, failure, file_request, matches_words,
         model_note, option_for, pending_files, pending_lines, plan_rows, plan_steps, planned, provider_group, request_parts, spent,
-        stopped, until_read, works_alone,
+        stopped, until_read, works_alone, alone_line, first_in, shared_folder_note, WORKING_ALONE,
     };
     use crate::changes::LineCounts;
     use crate::kit::StepState;
@@ -1898,6 +1952,29 @@ mod tests {
         assert!(works_alone(&[user(), call(ToolKind::Read), call(ToolKind::Edit)]));
         assert!(works_alone(&[user(), call(ToolKind::Execute)]));
         assert!(!works_alone(&[call(ToolKind::Edit), user(), call(ToolKind::Read)]), "an earlier prompt's edits don't count");
+        let running = |kind: ToolKind| match call(kind) {
+            Item::Tool(call) => Item::Tool(ToolCall { status: ToolStatus::Running, ..call }),
+            item => item,
+        };
+        // A lead running `sleep 45` says so, not "Planning".
+        assert!(works_alone(&[user(), running(ToolKind::Execute)]));
+        assert_eq!(alone_line(&[user(), running(ToolKind::Execute)]), "Running a command · no other agents");
+        assert_eq!(alone_line(&[user(), call(ToolKind::Execute), running(ToolKind::Edit)]), "Editing files · no other agents");
+        assert_eq!(alone_line(&[user(), call(ToolKind::Execute)]), WORKING_ALONE, "between steps");
+        assert_eq!(alone_line(&[user(), call(ToolKind::Edit), running(ToolKind::Read)]), WORKING_ALONE);
+    }
+
+    /// A task at work in the same folder shares its working tree; one on a
+    /// branch of its own (its own folder) or one that ended doesn't.
+    #[test]
+    fn a_task_at_work_in_the_same_folder_shares_it() {
+        let p = std::path::Path::new;
+        let here = p("/code/redis-clone");
+        let branch = p("/data/dove/task-trees/redis-clone-1a2b/task-x");
+        assert_eq!(first_in(here, [(here, true, "Add AOF")]), Some("Add AOF"));
+        assert_eq!(first_in(here, [(here, false, "Done before"), (branch, true, "On its branch")]), None);
+        assert_eq!(first_in(here, [(branch, true, "On its branch"), (here, true, "Add AOF")]), Some("Add AOF"));
+        assert!(shared_folder_note("Add AOF").contains("new branch"));
     }
 
     #[test]
@@ -2309,6 +2386,8 @@ mod tests {
         use gpui_kit::AppContext as _;
         let cx = gpui_test::TestAppContext::single();
         cx.update(|cx| {
+            // A task's summary looks for other tasks in its folder.
+            crate::agents::tests::install_store(cx);
             let ours = cx.new(|_| crate::agents::tests::session_in("/work/app"));
             let mut paused = crate::agents::tests::session_in("/work/other");
             let approval = dove_agents::Approval {

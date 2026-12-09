@@ -174,6 +174,17 @@ impl AgentsPage {
                         .child(div().text_size(px(11.5)).text_color(t.red).child(line)),
                 )
             })
+            // Another task changes the same working tree.
+            .when_some(task.shares_folder.clone().filter(|_| working), |this, other| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.warning))
+                        .child(div().text_size(px(11.5)).text_color(t.warning).truncate().child(crate::tasks::shares_folder_line(&other))),
+                )
+            })
             .child(self.render_top(card, hovered, &t, cx));
         match card.phase {
             Phase::Queued => {
@@ -195,7 +206,7 @@ impl AgentsPage {
             Phase::Alone if working && flow_line.is_none() => {
                 let line = match &card.stall {
                     Some((stall, _)) => format!("Paused · {}", stall.reason()),
-                    None => crate::tasks::WORKING_ALONE.to_string(),
+                    None => crate::tasks::alone_line(session.read(cx).items()).to_string(),
                 };
                 body = body.child(div().text_size(px(12.)).text_color(t.text_muted).child(line));
             }
