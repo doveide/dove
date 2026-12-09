@@ -103,18 +103,13 @@ impl Listing {
     }
 }
 
-/// What a project row says: a recent project when it was closed; an open
-/// one (here or in another window, `elsewhere`) what its agents need
-/// (another project the request itself, when there is one), how many run,
-/// or that it is idle.
+/// What a project row says: what its agents need first, open or not (a
+/// project not opened since dove started counts the tasks dove's closing
+/// left waiting on you, [`super::unopened`]), and for an open one (here or
+/// in another window, `elsewhere`) the request itself when it is another
+/// project's one; then a recent project when it was closed; an open one
+/// how many run, or that it is idle.
 pub fn status_text(status: &ProjectStatus, shown: bool, elsewhere: bool, opened: Option<i64>, now: i64) -> Status {
-    if status.open.is_none() && !elsewhere {
-        let text = match opened {
-            Some(then) => format!("closed {}", short_ago(then, now)),
-            None => "closed".into(),
-        };
-        return Status { text, dot: None, needs: false };
-    }
     if status.needs_you > 0 {
         let request = (!shown && status.needs_you == 1)
             .then(|| status.agents.iter().find_map(|agent| agent.approval.as_ref().map(|approval| approval.title.clone())))
@@ -125,6 +120,13 @@ pub fn status_text(status: &ProjectStatus, shown: bool, elsewhere: bool, opened:
             n => format!("{n} need you"),
         });
         return Status { text, dot: Some(Tone::Needs), needs: true };
+    }
+    if status.open.is_none() && !elsewhere {
+        let text = match opened {
+            Some(then) => format!("closed {}", short_ago(then, now)),
+            None => "closed".into(),
+        };
+        return Status { text, dot: None, needs: false };
     }
     if status.running > 0 {
         return Status { text: format!("{} working", status.running), dot: Some(Tone::Good), needs: false };
@@ -554,6 +556,15 @@ mod tests {
         let now = 1_000_000;
         assert_eq!(status_text(&status(None, 0, 0), false, false, Some(now - 2 * 86_400 - 30), now).text, "closed 2d ago");
         assert_eq!(status_text(&status(None, 0, 0), false, false, Some(now - 300), now).text, "closed 5m ago");
+    }
+
+    /// After a relaunch, a project not opened yet whose task dove's closing
+    /// cut off says so, not when it was closed.
+    #[test]
+    fn a_recent_project_with_a_task_waiting_on_you_says_so() {
+        let now = 1_000_000;
+        let row = status_text(&status(None, 1, 0), false, false, Some(now - 120), now);
+        assert_eq!((row.text.as_str(), row.needs), ("1 needs you", true));
     }
 
     #[test]
