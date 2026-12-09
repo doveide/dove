@@ -244,8 +244,8 @@ pub fn graphics(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
     };
     let about: &'static str = match (graphics.software, crate::lean::is_on(cx)) {
         (false, _) => "The graphics card that draws dove.",
-        (true, true) => "Not a graphics card: Windows draws dove on the processor here, which is slow, so the lean look is on.",
-        (true, false) => "Not a graphics card: Windows draws dove on the processor here, which is slow. The lean look is off.",
+        (true, true) => "Not a graphics card: dove is drawn on the processor here, which is slow, so the lean look is on.",
+        (true, false) => "Not a graphics card: dove is drawn on the processor here, which is slow. The lean look is off.",
     };
     kit::plain_row(graphics.adapter.clone(), Some(about.into()), None, &t).into_any_element()
 }

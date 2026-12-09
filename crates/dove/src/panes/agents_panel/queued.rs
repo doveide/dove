@@ -111,6 +111,6 @@ pub(super) fn hint(t: &Tokens) -> AnyElement {
         .justify_center()
         .text_size(px(11.))
         .text_color(t.text_muted)
-        .child("Enter queues · Ctrl+Enter sends now")
+        .child(concat!("Enter queues · ", crate::actions::secondary_name!(), "+Enter sends now"))
         .into_any_element()
 }

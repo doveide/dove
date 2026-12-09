@@ -120,10 +120,10 @@ fn chord(stroke: &Keystroke) -> Option<Chord> {
     CHORDS.iter().find(|(key, _)| *key == stroke.key).map(|(_, chord)| *chord)
 }
 
-/// "Ctrl K Ctrl F": how menus print a chord's keys.
+/// "Ctrl K Ctrl F" ("⌘ K ⌘ F" on macOS): how menus print a chord's keys.
 fn chord_name(key: &str) -> SharedString {
-    let secondary = actions::secondary_name!();
-    format!("{secondary} K {secondary} {}", key.to_uppercase()).into()
+    let secondary = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
+    actions::keys_name(&format!("{secondary}-k {secondary}-{key}"))
 }
 
 /// The keys menus print for `action`: its Ctrl K chord, else its binding
@@ -137,6 +137,16 @@ pub fn keys_for(action: &dyn Action, cx: &App) -> Option<SharedString> {
     let keymap = cx.key_bindings();
     let keymap = keymap.borrow();
     let chips = binding_chips(&keymap, action);
+    (!chips.is_empty()).then(|| chips.join(" ").into())
+}
+
+/// The keys menus print for `action` with the focus under `contexts`
+/// (outermost first): the binding that holds there, as [`keys_for`]
+/// prints it ("⌘ C" for the editor's Copy on macOS).
+pub fn keys_in(action: &dyn Action, contexts: &[&str], cx: &App) -> Option<SharedString> {
+    let keymap = cx.key_bindings();
+    let keymap = keymap.borrow();
+    let chips = actions::binding_chips_in(&keymap, action, contexts);
     (!chips.is_empty()).then(|| chips.join(" ").into())
 }
 
@@ -1894,7 +1904,8 @@ impl Palette {
     /// The keys and what they do; Tab asks in the chat you're in, when one
     /// is (`in_chat`).
     fn render_footer(&self, kind: Kind, query: &str, in_chat: bool, t: &Tokens) -> impl IntoElement {
-        const SECONDARY_ENTER: &str = concat!(crate::actions::secondary_name!(), " Enter");
+        let secondary_enter = actions::keys_name(actions::secondary!("enter"));
+        let secondary_enter: &str = &secondary_enter;
         let first = self.entries.first();
         let hints: Vec<(&str, &str)> = match kind {
             _ if self.answer_shown(query) => vec![("Tab", "asked AI"), ("Enter", "continue in chat"), ("Esc", "close")],
@@ -1902,17 +1913,17 @@ impl Palette {
             Kind::Home => vec![("↑↓", "move"), ("Enter", "open"), ("Tab", "ask AI"), (">", "commands"), ("@", "symbols")],
             Kind::Name if matches!(first, Some(Entry::Nothing(..))) => vec![("Enter", "pick"), ("Esc", "close")],
             Kind::Name if matches!(first, Some(Entry::Reading(..))) => vec![("↑↓", "move"), ("Enter", "open"), ("Esc", "close")],
-            Kind::Name => vec![("Enter", "open"), (SECONDARY_ENTER, "open beside"), ("Tab", "ask AI")],
+            Kind::Name => vec![("Enter", "open"), (secondary_enter, "open beside"), ("Tab", "ask AI")],
             Kind::Sentence => vec![
                 ("Enter", "start the task"),
                 ("Tab", if in_chat { "ask in this chat" } else { "ask AI" }),
-                (SECONDARY_ENTER, "start and open it"),
+                (secondary_enter, "start and open it"),
             ],
             Kind::Help => vec![("↑↓", "move"), ("Enter", "pick"), ("Esc", "close")],
-            Kind::Commands => vec![("Enter", "run"), (SECONDARY_ENTER, "change its key"), ("Esc", "close")],
+            Kind::Commands => vec![("Enter", "run"), (secondary_enter, "change its key"), ("Esc", "close")],
             Kind::Line => vec![("Enter", "go"), ("Esc", "close")],
             Kind::FileSymbols | Kind::ProjectSymbols => vec![("Enter", "go"), ("Shift Enter", "open to the side"), ("Esc", "close")],
-            Kind::Tasks => vec![("Enter", "open"), (SECONDARY_ENTER, "open in Code"), ("Esc", "close")],
+            Kind::Tasks => vec![("Enter", "open"), (secondary_enter, "open in Code"), ("Esc", "close")],
         };
         div()
             .flex()
@@ -2342,7 +2353,8 @@ mod tests {
         assert_eq!(run("f"), "typing");
         assert_eq!(run("ctrl-shift-f"), "typing");
         assert_eq!(run("ctrl-alt-s"), "typing");
-        assert_eq!(chord_name("f").as_ref(), concat!(crate::actions::secondary_name!(), " K ", crate::actions::secondary_name!(), " F"));
+        let k = if cfg!(target_os = "macos") { "⌘ K ⌘ F" } else { "Ctrl K Ctrl F" };
+        assert_eq!(chord_name("f").as_ref(), k, "in the chips' style");
     }
 
     #[test]

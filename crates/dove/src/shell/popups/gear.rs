@@ -285,7 +285,7 @@ impl ShellPopups {
             .border_color(t.veil(0x1a))
             .rounded(px(6.))
             .managed_tooltip_aligned(Placement::Bottom, Align::End, |window, cx| {
-                Tooltip::new("Ctrl + and Ctrl − work anywhere · Ctrl 0 resets").build(window, cx)
+                Tooltip::new(concat!(crate::actions::secondary_name!(), " + and ", crate::actions::secondary_name!(), " − work anywhere · ", crate::actions::secondary_name!(), " 0 resets")).build(window, cx)
             })
             .child(button("gear-text-smaller", IconName::Minus, 16., -1.))
             .child(
@@ -471,7 +471,7 @@ fn compact_chord(keys: &str) -> String {
     let Some(first) = words.next() else {
         return String::new();
     };
-    let modifier = ["Ctrl", "Alt", "Shift", "Cmd", "Super"].contains(&first);
+    let modifier = ["Ctrl", "Alt", "Shift", "Cmd", "Super", "⌃", "⌥", "⇧", "⌘"].contains(&first);
     std::iter::once(first).chain(words.filter(|word| !(modifier && *word == first))).collect::<Vec<_>>().join(" ")
 }
 
