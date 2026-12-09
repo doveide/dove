@@ -6,7 +6,7 @@
 
 use chrono::Local;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::Icon;
+use gpui_kit::component::{Icon, tooltip::Tooltip};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::json;
@@ -189,8 +189,7 @@ fn table(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
     };
     let rows: Vec<AnyElement> = Kind::ALL
         .iter()
-        .enumerate()
-        .map(|(ix, kind)| {
+        .map(|kind| {
             let kind = *kind;
             let channels = kind.channels();
             let (label, example) = kind.label();
@@ -199,29 +198,43 @@ fn table(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
                 let body = if !shown {
                     div().text_size(px(12.)).text_color(t.text_faint).child("\u{2013}").into_any_element()
                 } else {
-                    div()
-                        .id(SharedString::from(format!("notify-{}-{channel}", kind.id())))
-                        .control(
-                            accesskit::Role::CheckBox,
-                            match channel {
-                                "dove" => format!("{label}: in Dove"),
-                                "windows" => format!("{label}: from {}", dove_os::notify::SYSTEM_NAME),
-                                _ => format!("{label}: with a sound"),
-                            },
-                            &t,
-                        )
+                    let name = match channel {
+                        "dove" => format!("{label}: in Dove"),
+                        "windows" => format!("{label}: from {}", dove_os::notify::SYSTEM_NAME),
+                        _ => format!("{label}: with a sound"),
+                    };
+                    let id = SharedString::from(format!("notify-{}-{channel}", kind.id()));
+                    // A locked box is no Tab stop: there's nothing to change.
+                    let checkbox = if locked {
+                        div().id(id).role(accesskit::Role::CheckBox).aria_label(name)
+                    } else {
+                        div().id(id).control(accesskit::Role::CheckBox, name, &t)
+                    };
+                    // The cell centres the 14 px checkbox alone, as in every
+                    // other row; the lock hangs off its right side.
+                    checkbox
                         .aria_toggled(if on { accesskit::Toggled::True } else { accesskit::Toggled::False })
                         .aria_disabled(locked)
+                        .relative()
                         .flex()
                         .items_center()
-                        .gap(px(3.))
                         .when(!locked, |this| {
                             this.cursor_pointer().on_click(move |_, _, cx| {
                                 store::set(&kind.setting(channel), &Scope::User, Some(json!(!on)), cx);
                             })
                         })
                         .child(kit::checkbox(on, &t))
-                        .when(locked, |this| this.child(Icon::new(IconName::Lock).size(px(15.)).text_color(t.text_faint)))
+                        .when(locked, |this| {
+                            this.child(
+                                div()
+                                    .id("notify-lock")
+                                    .absolute()
+                                    .left(px(17.))
+                                    .top(px(-0.5))
+                                    .tooltip(|window, cx| Tooltip::new("Always shown in Dove").build(window, cx))
+                                    .child(Icon::new(IconName::Lock).size(px(15.)).text_color(t.text_faint)),
+                            )
+                        })
                         .into_any_element()
                 };
                 div().flex().flex_none().justify_center().items_center().w(px(COLUMN)).child(body)
@@ -234,8 +247,7 @@ fn table(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
                 .h(px(48.))
                 .pl(px(14.))
                 .pr(px(8.))
-                .when(ix + 1 < Kind::ALL.len(), |this| this.border_b_1().border_color(t.veil(0x0f)))
-                .child(Icon::new(icon).size(px(size)).text_color(hue))
+                .child(div().flex().flex_none().justify_center().w(px(15.)).child(Icon::new(icon).size(px(size)).text_color(hue)))
                 .child(
                     div()
                         .flex()
@@ -264,8 +276,8 @@ fn table(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .pl(px(14.))
-                .pr(px(8.))
+                .pl(px(15.))
+                .pr(px(9.))
                 .child(div().flex_1().text_size(px(12.5)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_secondary).child("Tell me when"))
                 .child(head("In Dove"))
                 .child(head(dove_os::notify::SYSTEM_TITLE))
