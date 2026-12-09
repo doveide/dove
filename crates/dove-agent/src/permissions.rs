@@ -298,9 +298,18 @@ fn strictness(policy: Policy) -> u8 {
     }
 }
 
-/// Words joined by single spaces.
+/// Words joined by single spaces, without what only joins output streams
+/// (`2>&1`, `>&2`, `<&0`): a rule covers a command with or without them.
 fn normalize(command: &str) -> String {
-    command.split_whitespace().collect::<Vec<_>>().join(" ")
+    command.split_whitespace().filter(|word| !joins_streams(word)).collect::<Vec<_>>().join(" ")
+}
+
+/// Whether `word` only points one stream at another (`2>&1`, `1>&2`,
+/// `>&2`, `<&0`, `2>&-`), touching no file.
+fn joins_streams(word: &str) -> bool {
+    let rest = word.trim_start_matches(|c: char| c.is_ascii_digit());
+    let Some(target) = rest.strip_prefix(">&").or_else(|| rest.strip_prefix("<&")) else { return false };
+    target == "-" || !target.is_empty() && target.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// `pattern` (normalized) against `command` (normalized): `*` stands for
@@ -928,5 +937,17 @@ mod tests {
         assert_eq!(category("bash -c 'git push origin main'"), Some(Category::Publish));
         assert_eq!(category("eval git push"), Some(Category::Publish));
         assert_eq!(category("cargo check"), Some(Category::Run));
+    }
+
+    #[test]
+    fn joining_output_streams_doesnt_change_what_a_rule_covers() {
+        let exact = rules(json!({ "run": "ask", "allowedCommands": ["echo hi"] }));
+        let policy = |line: &str| command(&exact, line).policy;
+        for line in ["echo hi", "echo hi 2>&1", "echo hi 1>&2", "echo hi >&2", "echo hi <&0"] {
+            assert_eq!(policy(line), Policy::Allow, "{line}");
+        }
+        for line in ["echo hi > out", "echo hi &>file", "echo hi 2>err.log", "echo hi >&out.log"] {
+            assert_eq!(policy(line), Policy::Prompt, "a file is part of the command: {line}");
+        }
     }
 }
