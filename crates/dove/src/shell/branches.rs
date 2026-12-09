@@ -241,7 +241,8 @@ pub fn task_trees(root: &Path) -> PathBuf {
 /// What the branch popup's buttons do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Remote {
-    /// Bring the upstream's commits in (fast-forward, or rebase ours on them).
+    /// Bring the upstream's commits in, as Settings › Git and GitHub › When
+    /// pulling says (merge or rebase).
     Pull,
     /// Pull, then push.
     Sync,
@@ -275,10 +276,13 @@ impl Remote {
     }
 }
 
-/// Run `op` on the checked-out `branch`: a branch with no upstream is
-/// pushed to `origin` and tracks it from then on.
-pub fn remote(root: &Path, branch: &str, has_upstream: bool, op: Remote) -> Result<()> {
-    let pull = || git_checked(root, &["pull", "--rebase", "--autostash"]).map(drop);
+/// Run `op` on the checked-out `branch`, pulling as `mode` says: a branch
+/// with no upstream is pushed to `origin` and tracks it from then on.
+pub fn remote(root: &Path, branch: &str, has_upstream: bool, op: Remote, mode: dove_git::sync::PullMode) -> Result<()> {
+    let pull = || match dove_git::sync::pull(root, mode)? {
+        dove_git::sync::Pulled::Conflicts(files) => Err(anyhow!("The pull stopped on conflicts in {}: finish it in Changes.", dove_git::branchwork::stash_name(&files))),
+        dove_git::sync::Pulled::UpToDate | dove_git::sync::Pulled::Merged => Ok(()),
+    };
     let push = || {
         if has_upstream {
             git_checked(root, &["push"]).map(drop)
@@ -301,6 +305,13 @@ pub fn remote(root: &Path, branch: &str, has_upstream: bool, op: Remote) -> Resu
             push()
         }
     }
+}
+
+/// Whether `op` on the checked-out `current` asks how first, as Changes'
+/// Pull does: it pulls, both sides moved, and Settings › Git and GitHub ›
+/// Ask when both sides moved is on (`asks`).
+pub fn asks_first(op: Remote, current: &Branch, asks: bool) -> bool {
+    asks && op != Remote::Push && current.upstream.is_some() && current.ahead > 0 && current.behind > 0
 }
 
 /// "2 commits not pushed · fetched 4 min ago": what the popup says about
@@ -412,6 +423,38 @@ mod tests {
         assert_eq!(task.worktree.as_deref().map(canonical), Some(canonical(&tree)));
         assert!(create_worktree(&repo, "task/tabs-scroll", &trees).is_err(), "a branch can't be started twice");
         let _ = git(&repo, &["worktree", "remove", "--force", &tree.to_string_lossy()]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_popup_pulls_as_settings_say_and_asks_when_both_sides_moved() {
+        let current = |ahead, behind| Branch { name: "main".into(), ahead, behind, upstream: Some("origin/main".into()), ..Branch::default() };
+        assert!(asks_first(Remote::Pull, &current(1, 1), true));
+        assert!(asks_first(Remote::Sync, &current(1, 1), true));
+        assert!(!asks_first(Remote::Push, &current(1, 1), true));
+        assert!(!asks_first(Remote::Pull, &current(1, 1), false), "Ask when both sides moved is off");
+        assert!(!asks_first(Remote::Pull, &current(0, 2), true), "a fast-forward asks nothing");
+
+        // When pulling: Merge joins both sides with a merge commit, no rebase.
+        let base = std::env::temp_dir().join(format!("dove-popup-pull-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (origin, clone) = (base.join("origin"), base.join("clone"));
+        std::fs::create_dir_all(&origin).unwrap();
+        let commit = |dir: &Path, file: &str| {
+            std::fs::write(dir.join(file), "x\n").unwrap();
+            git_checked(dir, &["add", file]).unwrap();
+            git_checked(dir, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", file]).unwrap();
+        };
+        git_checked(&origin, &["init", "-q", "-b", "main"]).unwrap();
+        commit(&origin, "a.txt");
+        git_checked(&base, &["clone", "-q", &origin.to_string_lossy(), &clone.to_string_lossy()]).unwrap();
+        git_checked(&clone, &["config", "user.name", "t"]).unwrap();
+        git_checked(&clone, &["config", "user.email", "t@t"]).unwrap();
+        commit(&origin, "theirs.txt");
+        commit(&clone, "mine.txt");
+        remote(&clone, "main", true, Remote::Pull, dove_git::sync::PullMode::Merge).unwrap();
+        let parents = git(&clone, &["rev-list", "--parents", "-n", "1", "HEAD"]).unwrap();
+        assert_eq!(parents.split_whitespace().count(), 3, "a merge commit: {parents}");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

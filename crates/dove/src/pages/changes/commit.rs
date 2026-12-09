@@ -25,6 +25,8 @@ use crate::{
 pub struct CommitState {
     pub message: Entity<TextareaState>,
     pub amend: bool,
+    /// The commit Amend replaces is already pushed.
+    pub amend_pushed: bool,
     /// AI wrote the message from this many staged files.
     pub written_from: Option<usize>,
     pub writing: bool,
@@ -36,7 +38,7 @@ pub struct CommitState {
 impl CommitState {
     pub fn new(window: &mut Window, cx: &mut Context<ChangesPage>) -> Self {
         let message = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).placeholder("Message"));
-        Self { message, amend: false, written_from: None, writing: false, branch: None, _subscriptions: Vec::new() }
+        Self { message, amend: false, amend_pushed: false, written_from: None, writing: false, branch: None, _subscriptions: Vec::new() }
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -212,6 +214,16 @@ impl ChangesPage {
             .border_color(t.veil(0x0f))
             .children(branch)
             .child(message)
+            .when(amend && self.commit.amend_pushed, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(6.))
+                        .child(Icon::new(IconName::TriangleAlert).size(px(13.)).text_color(t.yellow))
+                        .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_secondary).child("This commit is already pushed. Amending it means replacing the remote's copy when you push next.")),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -293,9 +305,11 @@ impl ChangesPage {
         .detach();
     }
 
-    /// Amend: the box starts from the message being replaced.
+    /// Amend: the box starts from the message being replaced, and warns
+    /// when that commit is already pushed.
     fn set_amend(&mut self, amend: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.commit.amend = amend;
+        self.commit.amend_pushed = amend && self.root.as_deref().is_some_and(|root| dove_git::sync::on_upstream(root, "HEAD"));
         if amend
             && self.commit.message.read(cx).value().trim().is_empty()
             && let Some(root) = self.root.as_deref()
@@ -319,7 +333,19 @@ impl ChangesPage {
             rows.push(Row::Item(Item::new("Amend last commit", |this, _, window, cx| this.set_amend(true, window, cx)).note(head)));
             rows.push(Row::Item(
                 Item::new("Undo last commit", |this, _, window, cx| {
-                    this.run_git("Undoing the commit", |root| dove_git::sync::undo_last_commit(&root), super::side::report, window, cx)
+                    this.run_git(
+                        "Undoing the commit",
+                        |root| {
+                            let pushed = dove_git::sync::on_upstream(&root, "HEAD");
+                            dove_git::sync::undo_last_commit(&root).map(|()| pushed)
+                        },
+                        |_, result, window, cx| match result {
+                            Ok(pushed) => tell_if_pushed(pushed, window, cx),
+                            Err(error) => Self::fail(window, cx, format!("{error:#}")),
+                        },
+                        window,
+                        cx,
+                    )
                 })
                 .note("keeps the changes"),
             ));
@@ -439,6 +465,14 @@ fn commit_made(root: &std::path::Path, message: &str, amend: bool) -> anyhow::Re
     let (before, _) = dove_git::sync::head_now(root);
     dove_git::commit(root, message, amend)?;
     dove_git::sync::Made::now(root, before, amend)
+}
+
+/// After a commit was undone: when it was already pushed, say that the
+/// remote keeps it until a push replaces it.
+pub(super) fn tell_if_pushed(pushed: bool, window: &mut Window, cx: &mut App) {
+    if pushed {
+        crate::workspace::notify(window, cx, crate::project::NoticeLevel::Info, "That commit was already pushed, so the remote still has it. Once you commit again, Push offers to replace it there.");
+    }
 }
 
 /// The message's text area, its text where the box's padding puts it: the

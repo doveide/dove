@@ -924,11 +924,26 @@ impl ShellPopups {
                 let Some(current) = self.branches.as_ref().and_then(|branches| branches.current.clone()) else {
                     return;
                 };
+                let Some(root) = self.root(cx) else { return };
+                // Both sides moved: Changes asks how to bring them together,
+                // as its own Pull does.
+                if branches::asks_first(op, &current, crate::pages::settings::git::pull_asks(&root)) {
+                    self.close(window, cx);
+                    window.defer(cx, move |window, cx| {
+                        let _ = workspace.update(cx, |workspace, cx| {
+                            if let Some(page) = workspace.show_changes_page(window, cx) {
+                                page.update(cx, |page, cx| page.ask_pull(op == Remote::Sync, window, cx));
+                            }
+                        });
+                    });
+                    return;
+                }
+                let mode = crate::pages::settings::git::pull_mode(&root);
                 self.busy = Some(op.progress());
                 cx.notify();
                 let done = format!("{} {}", op.done(), current.name);
                 self.git(done, window, cx, move |root| {
-                    branches::remote(&root, &current.name, current.upstream.is_some(), op)
+                    branches::remote(&root, &current.name, current.upstream.is_some(), op, mode)
                 });
             }
             other => {

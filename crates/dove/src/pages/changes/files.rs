@@ -551,13 +551,21 @@ impl ChangesPage {
                 let amend = made.amend;
                 self.run_git(
                     "Undoing the commit",
-                    move |root| dove_git::sync::undo_commit(&root, &made),
+                    move |root| {
+                        let pushed = dove_git::sync::on_upstream(&root, &made.id);
+                        let message = dove_git::sync::undo_commit(&root, &made)?;
+                        // An amend undone: Amend is ticked again, for the commit it replaced.
+                        let amend_pushed = amend && dove_git::sync::on_upstream(&root, "HEAD");
+                        Ok((message, pushed, amend_pushed))
+                    },
                     move |this, result, window, cx| match result {
-                        Ok(message) => {
+                        Ok((message, pushed, amend_pushed)) => {
                             if this.commit.message.read(cx).value().trim().is_empty() {
                                 this.commit.message.update(cx, |input, cx| input.set_value(message, window, cx));
                             }
                             this.commit.amend = amend;
+                            this.commit.amend_pushed = amend_pushed;
+                            super::commit::tell_if_pushed(pushed, window, cx);
                         }
                         Err(error) => Self::fail(window, cx, format!("{error:#}")),
                     },
@@ -669,7 +677,10 @@ impl ChangesPage {
     /// The remote turned the push away.
     fn render_rejected(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let waiting = self.snapshot.as_ref().map_or(0, |snapshot| snapshot.incoming.len());
+        let replaces = self.push_replaces.is_some();
         let words = match waiting {
+            // Your own commits from before an amend or an undo.
+            _ if replaces => "The remote still has the commit you amended or undid. Push to replace it with yours, or pull it back in first.".to_string(),
             0 => "The remote has commits on this branch that you don't have yet. Pull them first, then push again.".to_string(),
             1 => "GitHub has 1 commit on this branch that you don't have yet. Pull it first, then push again.".to_string(),
             n => format!("GitHub has {n} commits on this branch that you don't have yet. Pull them first, then push again."),
@@ -688,7 +699,10 @@ impl ChangesPage {
                             .items_center()
                             .gap(px(6.))
                             .pt(px(2.))
-                            .child(crate::kit::Btn::new("changes-pull-push", "Pull, then push").primary().on_click(cx.listener(|this, _, window, cx| this.ask_pull(true, window, cx))))
+                            .when(replaces, |this| {
+                                this.child(crate::kit::Btn::new("changes-push-replacing", "Push, replacing the remote's").primary().on_click(cx.listener(|this, _, window, cx| this.push_replacing(window, cx))))
+                            })
+                            .child(crate::kit::Btn::new("changes-pull-push", "Pull, then push").when(!replaces, |this| this.primary()).on_click(cx.listener(|this, _, window, cx| this.ask_pull(true, window, cx))))
                             .when(waiting > 0, |this| {
                                 this.child(crate::kit::Btn::new("changes-see-commit", "See the commit").on_click(cx.listener(|this, _, _, cx| {
                                     this.side.tab = super::side::Tab::History;

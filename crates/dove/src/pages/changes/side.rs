@@ -612,25 +612,50 @@ impl ChangesPage {
         );
     }
 
-    /// Push; turned away, the left column says why and offers Pull, then
-    /// push.
+    /// Push; turned away because the remote has commits this branch lacks,
+    /// the left column says so and offers Pull, then push (or a push over
+    /// them, when they are only commits replaced here). Any other refusal
+    /// shows git's own lines.
     pub(super) fn push(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.push_rejected = false;
+        self.push_replaces = None;
+        self.run_git(
+            "Pushing",
+            |root| match dove_git::sync::push(&root) {
+                Ok(()) => Ok(None),
+                Err(error) if dove_git::sync::push_was_rejected(&format!("{error:#}")) => Ok(Some(dove_git::sync::replaced_upstream(&root))),
+                Err(error) => Err(error),
+            },
+            |this, result, window, cx| {
+                this.pushed_hint = false;
+                match result {
+                    Ok(None) => {}
+                    Ok(Some(replaces)) => {
+                        this.push_rejected = true;
+                        this.push_replaces = replaces;
+                        // What waits on the remote, for the message.
+                        this.fetch(window, cx);
+                    }
+                    Err(error) => Self::fail(window, cx, format!("{error:#}")),
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Push over the remote's commits that were replaced here (amended,
+    /// undone), as long as the remote is still where it was when the push
+    /// was turned away.
+    pub(super) fn push_replacing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(expected) = self.push_replaces.take() else { return };
         self.push_rejected = false;
         self.run_git(
             "Pushing",
-            |root| dove_git::sync::push(&root),
+            move |root| dove_git::sync::push_replacing(&root, &expected),
             |this, result, window, cx| {
                 this.pushed_hint = false;
-                if let Err(error) = result {
-                    let message = format!("{error:#}");
-                    if dove_git::sync::push_was_rejected(&message) {
-                        this.push_rejected = true;
-                        // What waits on the remote, for the message.
-                        this.fetch(window, cx);
-                    } else {
-                        Self::fail(window, cx, message);
-                    }
-                }
+                report(this, result, window, cx);
             },
             window,
             cx,
@@ -641,6 +666,7 @@ impl ChangesPage {
     /// the conflict.
     pub(super) fn pull(&mut self, push: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.push_rejected = false;
+        self.push_replaces = None;
         // Settings › Git and GitHub › When pulling.
         let mode = self.root.as_deref().map(crate::pages::settings::git::pull_mode).unwrap_or_default();
         self.run_git(
