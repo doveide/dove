@@ -108,10 +108,12 @@ impl Tool {
     /// How it would be installed, or why it can't be.
     pub fn install_plan(self) -> Result<String, String> {
         match self {
-            Tool::Samply => Ok(match prebuilt_target() {
-                Some(_) => "Download samply from its GitHub release".into(),
-                None => "Build samply with cargo install".into(),
-            }),
+            Tool::Samply => match prebuilt_target() {
+                Some(_) => Ok("Download samply from its GitHub release".into()),
+                None => dove_os::paths::find_program("cargo")
+                    .map(|_| "Build samply with cargo install: it publishes no build for this machine".into())
+                    .ok_or_else(|| SAMPLY_NEEDS_CARGO.into()),
+            },
             Tool::PySpy => {
                 python().map(|_| "Install py-spy with pip".into()).ok_or_else(|| "py-spy needs Python with pip to install".into())
             }
@@ -141,7 +143,8 @@ pub enum Progress {
     Line(String),
 }
 
-/// The samply release asset for this machine, when there is one.
+/// The samply release asset for this machine, when there is one (none for
+/// Windows on Arm as of samply 0.13.1: it is built with cargo there).
 fn prebuilt_target() -> Option<(&'static str, &'static str)> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", "x86_64") => Some(("x86_64-pc-windows-msvc", "zip")),
@@ -152,6 +155,10 @@ fn prebuilt_target() -> Option<(&'static str, &'static str)> {
         _ => None,
     }
 }
+
+/// Why samply can't be installed where it has no build and cargo is missing.
+const SAMPLY_NEEDS_CARGO: &str =
+    "samply publishes no build for this machine and is built with cargo, which isn't installed (https://rustup.rs)";
 
 fn python() -> Option<PathBuf> {
     ["python3", "python", "py"].into_iter().find_map(|name| {
@@ -169,8 +176,7 @@ pub fn install(tool: Tool, progress: &dyn Fn(Progress), cancel: &AtomicBool) -> 
         Tool::Samply => match prebuilt_target() {
             Some((target, ext)) => install_samply_release(target, ext, progress, cancel)?,
             None => {
-                let cargo =
-                    dove_os::paths::find_program("cargo").ok_or("samply has no prebuilt for this machine and cargo is not installed")?;
+                let cargo = dove_os::paths::find_program("cargo").ok_or(SAMPLY_NEEDS_CARGO)?;
                 run_installer(&cargo, &["install", "--locked", "samply"], progress, cancel)?;
             }
         },
