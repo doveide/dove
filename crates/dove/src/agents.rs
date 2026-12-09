@@ -65,8 +65,9 @@ const MAX_BATCH: usize = 512;
 /// visible pane reports in every frame).
 const PANE_STALE: Duration = Duration::from_millis(250);
 
-/// A pane's place in the window, as the dock skin last drew it.
+/// A pane's place in its window, as the dock skin last drew it.
 struct PaneRecord {
+    window: WindowId,
     node: u64,
     title: SharedString,
     bounds: Bounds<Pixels>,
@@ -156,7 +157,11 @@ impl AgentStore {
         });
         // The workspace installs `PaneDeps` (and replaces it per window), so
         // follow it to know which project's MCP servers to read.
+        let capture = CaptureTarget::new();
+        let closed = capture.clone();
         let subscriptions = vec![
+            // A closed window's screenshots end with it.
+            cx.on_window_closed(move |_, window| closed.forget(window)),
             cx.observe_global::<PaneDeps>(|this, cx| {
                 if !this.loading {
                     this.watch_project(cx);
@@ -180,7 +185,7 @@ impl AgentStore {
             mcp_servers: Vec::new(),
             project: None,
             mcp_task: None,
-            capture: CaptureTarget::new(),
+            capture,
             panes: RefCell::new(Vec::new()),
             _load: load,
             _subscriptions: subscriptions,
@@ -241,16 +246,17 @@ impl AgentStore {
         &self.capture
     }
 
-    /// The dock skin, each frame: tab group `node` shows the pane `title`
-    /// at `bounds` (window coordinates). The capture target hears of it
-    /// only when something changed.
-    pub fn record_pane(&self, node: u64, title: &SharedString, bounds: Bounds<Pixels>) {
+    /// The dock skin, each frame: tab group `node` of `window` shows the
+    /// pane `title` at `bounds` (window coordinates). The capture target
+    /// hears of it only when something changed.
+    pub fn record_pane(&self, window: WindowId, node: u64, title: &SharedString, bounds: Bounds<Pixels>) {
         let now = Instant::now();
         let mut panes = self.panes.borrow_mut();
         let before = panes.len();
-        panes.retain(|pane| pane.node == node || now.duration_since(pane.seen) < PANE_STALE);
+        // A window behind another draws nothing: its panes stay.
+        panes.retain(|pane| pane.window != window || pane.node == node || now.duration_since(pane.seen) < PANE_STALE);
         let mut changed = panes.len() != before;
-        match panes.iter_mut().find(|pane| pane.node == node) {
+        match panes.iter_mut().find(|pane| pane.window == window && pane.node == node) {
             Some(pane) => {
                 pane.seen = now;
                 if pane.title != *title || pane.bounds != bounds {
@@ -261,6 +267,7 @@ impl AgentStore {
             }
             None => {
                 panes.push(PaneRecord {
+                    window,
                     node,
                     title: title.clone(),
                     bounds,
@@ -270,8 +277,8 @@ impl AgentStore {
             }
         }
         if changed {
-            self.capture
-                .set_panes(panes.iter().map(|pane| (pane.title.to_string(), pane.bounds)).collect());
+            let ours = panes.iter().filter(|pane| pane.window == window);
+            self.capture.set_panes(window, ours.map(|pane| (pane.title.to_string(), pane.bounds)).collect());
         }
     }
 
