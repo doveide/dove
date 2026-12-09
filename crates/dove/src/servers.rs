@@ -21,7 +21,7 @@ use gpui_kit::*;
 use self::record::{Member, Server};
 use crate::{
     kit::Btn,
-    pages::run::background::{self, Background, Origin, Process, ServersChanged},
+    pages::run::background::{self, Background, Origin, Process, ServersChanged, TaskKey},
     theme::tokens,
 };
 
@@ -74,12 +74,14 @@ fn name_of(process: &Process) -> SharedString {
     }
 }
 
-/// A finished task's line under its title, while servers its agents
-/// started still run: how many, where, and Stop (them all).
-pub fn card_line(task: EntityId, cx: &App) -> Option<AnyElement> {
+/// A task's line on its card (a done one's too), while servers its
+/// agents started still run, before a resume or after: how many, where,
+/// and Stop (them all).
+pub fn card_line(session: &Entity<crate::agents::AgentSession>, cx: &App) -> Option<AnyElement> {
     let background = background::existing(cx)?;
+    let task = TaskKey::of(session, cx);
     let processes: Vec<(u64, Option<SharedString>)> =
-        background.read(cx).of_task(task).map(|process| (process.key, process.address())).collect();
+        background.read(cx).of_task(&task).map(|process| (process.key, process.address())).collect();
     if processes.is_empty() {
         return None;
     }
@@ -94,9 +96,13 @@ pub fn card_line(task: EntityId, cx: &App) -> Option<AnyElement> {
             .child(crate::kit::dot(t.green))
             .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.text_secondary).child(still_running(keys.len(), &addresses)))
             .child(
-                Btn::new(SharedString::from(format!("task-servers-stop-{}", task.as_u64())), "Stop")
+                Btn::new(SharedString::from(format!("task-servers-stop-{}", task.entity.as_u64())), "Stop")
                     .small()
-                    .on_click(move |_, _, cx| stop(&background, &keys, cx)),
+                    // Not a press on the card it is on (a done card opens its task).
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        stop(&background, &keys, cx);
+                    }),
             )
             .into_any_element(),
     )
