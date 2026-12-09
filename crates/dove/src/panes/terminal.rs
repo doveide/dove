@@ -116,6 +116,28 @@ pub(crate) struct AgentRun {
 struct Owner {
     session: Entity<AgentSession>,
     role: Role,
+    /// The agent by name: "Lead", or the worker's ("worker-2").
+    who: SharedString,
+}
+
+impl Owner {
+    /// Agent `agent` of task `session` (a Flock worker's name; `None`: the
+    /// task's own, its lead).
+    fn of(session: Entity<AgentSession>, agent: Option<&str>, cx: &App) -> Self {
+        let (role, who) = agent_named(agent, session.read(cx).subagents());
+        Self { session, role, who }
+    }
+}
+
+/// The role and name a terminal's banner gives agent `agent` of a task
+/// whose agents are `agents`: the lead, or the worker by its name and
+/// kind.
+fn agent_named(agent: Option<&str>, agents: &[dove_agents::Subagent]) -> (Role, SharedString) {
+    let Some(name) = agent else { return (Role::Worker, "Lead".into()) };
+    match crate::tasks::find_agent(agents, name) {
+        Some(found) => (Role::of_agent(found.agent.as_deref().unwrap_or("worker")), found.name.clone().into()),
+        None => (Role::Worker, name.to_owned().into()),
+    }
 }
 
 /// Where the user is with an agent's terminal.
@@ -470,21 +492,28 @@ impl TerminalPanel {
         view.update(cx, |view, cx| view.mark_failures(colors, cx));
     }
 
-    /// The task whose agent started the service, found in its transcript.
+    /// The task and agent that started the command or service: the task
+    /// its service was reported with, else the one whose transcript has its
+    /// card.
     fn owner(&self, cx: &App) -> Option<Owner> {
         if let Some(command) = &self.command {
-            return Some(Owner { session: command.session().clone(), role: Role::Worker });
+            return Some(Owner::of(command.session().clone(), command.agent(), cx));
         }
         let pid = self.service_pid()?;
         if let Some(owner) = self.owner.borrow().clone() {
             return Some(owner);
         }
-        let session = AgentStore::read_global(cx).sessions().iter().find(|session| {
-            session.read(cx).items().iter().any(|item| {
-                matches!(item, Item::Tool(call) if matches!(&call.card, Some(ToolCard::Service(card)) if card.pid == pid))
-            })
-        })?;
-        let owner = Owner { session: session.clone(), role: Role::Worker };
+        let sessions = AgentStore::read_global(cx).sessions();
+        let task = crate::tool_watch::existing_tabs(cx).and_then(|tabs| tabs.read(cx).task_of(pid));
+        let session = match task.and_then(|task| sessions.iter().find(|session| session.entity_id() == task)) {
+            Some(session) => session,
+            None => sessions.iter().find(|session| {
+                session.read(cx).items().iter().any(|item| {
+                    matches!(item, Item::Tool(call) if matches!(&call.card, Some(ToolCard::Service(card)) if card.pid == pid))
+                })
+            })?,
+        };
+        let owner = Owner::of(session.clone(), self.service.as_ref().and_then(ServiceFeed::agent), cx);
         *self.owner.borrow_mut() = Some(owner.clone());
         Some(owner)
     }
@@ -774,7 +803,7 @@ impl TerminalPanel {
         let t = tokens(cx);
         let run = self.agent_run(cx)?;
         let role = run.role;
-        let who = role.label();
+        let who = self.owner(cx).map_or_else(|| SharedString::from(role.label()), |owner| owner.who);
         let in_worktree = !(cwd.starts_with(&self.group) && self.group.starts_with(cwd));
         let entity = cx.entity();
         let (tint, title, detail, button): (Hsla, String, String, AnyElement) = match (status, self.watch) {
@@ -898,7 +927,7 @@ impl TerminalPanel {
         }
         let t = tokens(cx);
         let role = self.agent_run(cx).map_or(Role::Worker, |run| run.role);
-        let who = role.label();
+        let who = self.owner(cx).map_or_else(|| SharedString::from(role.label()), |owner| owner.who);
         let cancel = cx.entity();
         let take = cx.entity();
         let popover = kit::popover(&t)
@@ -1484,6 +1513,33 @@ mod tests {
     use core::prelude::v1::test;
 
     use super::*;
+
+    /// A terminal's banner names the agent it belongs to: the lead when
+    /// the task's own agent started it, else the worker, with its kind's
+    /// role.
+    #[test]
+    fn the_banner_names_the_agent_that_owns_the_terminal() {
+        let agent = |id: &str, kind: &str| dove_agents::Subagent {
+            id: id.into(),
+            name: id.to_owned(),
+            task: String::new(),
+            status: dove_agents::Status::Working,
+            usage: Default::default(),
+            role: None,
+            model: None,
+            activity: None,
+            parent: None,
+            agent: Some(kind.into()),
+            node: None,
+            isolated: false,
+            ran_ms: None,
+        };
+        let agents = [agent("worker-1", "worker"), agent("reviewer-1", "reviewer")];
+        assert_eq!(agent_named(None, &agents), (Role::Worker, SharedString::from("Lead")));
+        assert_eq!(agent_named(Some("worker-1"), &agents), (Role::Worker, SharedString::from("worker-1")));
+        assert_eq!(agent_named(Some("reviewer-1"), &agents), (Role::Reviewer, SharedString::from("reviewer-1")));
+        assert_eq!(agent_named(Some("gone"), &agents), (Role::Worker, SharedString::from("gone")));
+    }
 
     /// The prompt line shows the folder and the command's first line only,
     /// and ends the colour before the command.

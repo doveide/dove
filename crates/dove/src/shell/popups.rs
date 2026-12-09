@@ -78,6 +78,8 @@ pub struct Anchors {
     pub spend: Slot,
     /// The status bar's "✦ Suggestions".
     pub suggestions: Slot,
+    /// The status bar's "2 servers running".
+    pub servers: Slot,
 }
 
 /// The popups.
@@ -98,6 +100,8 @@ pub enum Popup {
     Spend,
     /// The status bar's suggestions as you type ([`crate::shell::suggestions`]).
     Suggestions,
+    /// The status bar's servers agents left running ([`crate::servers`]).
+    Servers,
 }
 
 impl Popup {
@@ -558,7 +562,7 @@ impl ShellPopups {
             }
             // The bell's and the spend chip's popovers are drawn by their own
             // modules and handle their own clicks.
-            Some(Popup::GoToLine | Popup::Notifications | Popup::Spend | Popup::Suggestions) | None => Vec::new(),
+            Some(Popup::GoToLine | Popup::Notifications | Popup::Spend | Popup::Suggestions | Popup::Servers) | None => Vec::new(),
         }
     }
 
@@ -1910,10 +1914,11 @@ impl ShellPopups {
                 let right = anchor(&self.anchors.settings).map_or(f32::from(size.width) - 160., |bounds| f32::from(bounds.right()) + 8.);
                 place.top(px(f32::from(top_bar::HEIGHT) - 1.)).left(px(clamp_left(right - width)))
             }
-            Popup::StatusBranch | Popup::Problems | Popup::Agents => {
+            Popup::StatusBranch | Popup::Problems | Popup::Agents | Popup::Servers => {
                 let slot = match popup {
                     Popup::StatusBranch => &self.anchors.status_branch,
                     Popup::Problems => &self.anchors.problems,
+                    Popup::Servers => &self.anchors.servers,
                     _ => &self.anchors.agents,
                 };
                 let left = anchor(slot).map_or(14., |bounds| f32::from(bounds.left()) + inset);
@@ -1961,6 +1966,7 @@ impl ShellPopups {
             Popup::Notifications => &self.anchors.bell,
             Popup::Spend => &self.anchors.spend,
             Popup::Suggestions => &self.anchors.suggestions,
+            Popup::Servers => &self.anchors.servers,
         };
         slot.get()
     }
@@ -2067,6 +2073,7 @@ impl Render for ShellPopups {
             Popup::Notifications => (crate::notify::centre::WIDTH, crate::notify::centre::render(self.this.clone(), window, cx)),
             Popup::Spend => (crate::spending::popover::WIDTH, crate::spending::popover::render_today(self.this.clone(), cx)),
             Popup::Suggestions => (crate::shell::suggestions::WIDTH, crate::shell::suggestions::render(self.this.clone(), window, cx)),
+            Popup::Servers => (crate::servers::WIDTH, crate::servers::render_list(cx)),
         };
         let anchor = self.anchor_of(popup);
         let this = self.this.clone();
