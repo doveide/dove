@@ -28,6 +28,29 @@ struct Open(Option<(FlowRef, Point<Pixels>)>);
 
 impl Global for Open {}
 
+/// The open popover's link on GitHub, by flow file: resolved once when it
+/// opens, off the UI thread (it asks git three times), not on each redraw.
+#[derive(Default)]
+struct Link(Option<(std::path::PathBuf, Option<String>)>);
+
+impl Global for Link {}
+
+fn resolve_link(path: std::path::PathBuf, cx: &mut App) {
+    cx.set_global(Link::default());
+    cx.spawn(async move |cx| {
+        let link = cx.background_executor().spawn({
+            let path = path.clone();
+            async move { github_link(&path) }
+        });
+        let link = link.await;
+        cx.update(|cx| {
+            cx.set_global(Link(Some((path, link))));
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+}
+
 fn close(cx: &mut App) {
     cx.set_global(Open::default());
     cx.refresh_windows();
@@ -143,6 +166,9 @@ pub fn share_button(at: FlowRef, on_moved: OnMoved, cx: &App) -> AnyElement {
                     } else {
                         let at = event.position();
                         cx.set_global(Open(Some((clicked.clone(), point(at.x + px(30.), at.y + px(16.))))));
+                        if let FlowRef::Project(path) = &clicked {
+                            resolve_link(path.clone(), cx);
+                        }
                         cx.refresh_windows();
                     }
                 }),
@@ -219,7 +245,7 @@ fn popover(at: FlowRef, on_moved: OnMoved, cx: &App) -> AnyElement {
     let export = flow.clone();
     let text = flow.as_ref().map(dove_flow::to_json);
     let link = match &at {
-        FlowRef::Project(path) => github_link(path),
+        FlowRef::Project(path) => cx.try_global::<Link>().and_then(|link| link.0.as_ref()).filter(|(at, _)| at == path).and_then(|(_, link)| link.clone()),
         _ => None,
     };
     div()

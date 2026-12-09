@@ -57,6 +57,26 @@ pub(super) struct Conflict {
     by: Option<SharedString>,
     comparing: bool,
     merging: bool,
+    /// What the banner last counted: the saved text, the buffer and the
+    /// blocks between them.
+    counted: std::cell::RefCell<Option<(String, gpui_kit::component::input::Rope, usize)>>,
+}
+
+impl Conflict {
+    /// The blocks `buffer` changed from `saved`, for the banner: diffed
+    /// again only when either changed, not on every frame.
+    fn edits(&self, saved: &str, buffer: &gpui_kit::component::input::Rope) -> usize {
+        let mut counted = self.counted.borrow_mut();
+        if let Some((was_saved, was_buffer, edits)) = &*counted
+            && was_saved == saved
+            && was_buffer == buffer
+        {
+            return *edits;
+        }
+        let edits = Diff::new(saved, &buffer.to_string(), &DiffOptions::default()).blocks().len();
+        *counted = Some((saved.to_owned(), buffer.clone(), edits));
+        edits
+    }
 }
 
 impl DiskWatch {
@@ -151,7 +171,7 @@ impl FilePanel {
         }
         let by = self.changed_by(cx);
         let since = Instant::now();
-        self.disk.conflict = Some(Conflict { disk: text, line_ending, since, by, comparing: false, merging: false });
+        self.disk.conflict = Some(Conflict { disk: text, line_ending, since, by, comparing: false, merging: false, counted: Default::default() });
         self.show_comparison(cx);
         cx.notify();
     }
@@ -399,8 +419,7 @@ impl FilePanel {
     pub(super) fn render_disk_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let conflict = self.disk.conflict.as_ref()?;
         let t = tokens(cx);
-        let buffer = self.editor.read(cx).text().to_string();
-        let edits = Diff::new(&self.saved, &buffer, &DiffOptions::default()).blocks().len();
+        let edits = conflict.edits(&self.saved, self.editor.read(cx).text());
         let detail = changed_line(conflict.by.as_deref(), conflict.since.elapsed(), edits);
         let merging = conflict.merging;
         let comparing = conflict.comparing;
@@ -863,5 +882,19 @@ mod tests {
         assert_eq!(with_typed("a\nb\nc\n", "a\nb\nc\nd\n", "A\nb\nc\n".into()).as_deref(), Some("A\nb\nc\nd\n"));
         assert_eq!(with_typed("a\nb\n", "a\nb\n", "A\nb\n".into()).as_deref(), Some("A\nb\n"));
         assert_eq!(with_typed("a\nb\n", "x\nb\n", "A\nb\n".into()), None);
+    }
+
+    #[test]
+    fn the_banner_counts_the_edits_again_only_when_a_text_changed() {
+        let conflict = Conflict { disk: String::new(), line_ending: LineEnding::Lf, since: Instant::now(), by: None, comparing: false, merging: false, counted: Default::default() };
+        let saved = "a\nb\nc\n".repeat(1_000);
+        let mut buffer = gpui_kit::component::input::Rope::from(format!("x\n{saved}").as_str());
+        assert_eq!(conflict.edits(&saved, &buffer), 1);
+        // Drawn again with the same texts: the count kept, no diff.
+        conflict.counted.borrow_mut().as_mut().unwrap().2 = 99;
+        assert_eq!(conflict.edits(&saved, &buffer), 99);
+        buffer.insert(buffer.len(), "y\n");
+        assert_eq!(conflict.edits(&saved, &buffer), 2);
+        assert_eq!(conflict.edits(&saved[2..], &buffer), 2, "the saved text changed: counted again");
     }
 }
