@@ -357,8 +357,12 @@ impl FilePanel {
         let theirs = conflict.disk.clone();
         let theirs_name = conflict.by.clone().unwrap_or_else(|| "The file on disk".into());
         let place = self.deps.project.read(cx).relative(&self.path).unwrap_or_else(|| self.name.to_string());
+        let never_send = crate::ai::never_send(Some(self.deps.project.read(cx).root()), &self.path);
         let merged = cx.background_executor().spawn(async move {
             let parts = merge3(&base, &mine, &theirs);
+            if never_send && parts.iter().any(|part| matches!(part, MergePart::Conflict { .. })) {
+                return Err(crate::ai::NEVER_SENT.to_string());
+            }
             let mut text = String::new();
             for (ix, part) in parts.iter().enumerate() {
                 match part {

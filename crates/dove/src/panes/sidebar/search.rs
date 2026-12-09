@@ -1141,6 +1141,9 @@ impl SearchView {
         let mut lines: Vec<(usize, usize)> = Vec::new();
         let mut asked: Vec<(String, String)> = Vec::new();
         'files: for (file_ix, file) in self.results.iter().enumerate() {
+            if crate::ai::never_send(None, &file.path) {
+                continue;
+            }
             let name = file.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
             for (hit_ix, hit) in file.hits.iter().enumerate() {
                 if asked.len() == find::PLACES_HITS {

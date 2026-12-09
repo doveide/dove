@@ -48,10 +48,14 @@ pub struct Candidate {
     pub why: String,
 }
 
-/// What AI is asked about `candidates`.
+/// What AI is asked about `candidates`: those in files that are never sent
+/// are left out, so AI doesn't pick them.
 pub fn prompt(description: &str, candidates: &[Candidate]) -> String {
     let mut prompt = format!("The change: {description}\n\nLines (id. place: the match | the line):\n");
     for (id, candidate) in candidates.iter().enumerate() {
+        if crate::ai::never_send(None, &candidate.path) {
+            continue;
+        }
         prompt.push_str(&format!("{id}. {}: `{}` | {}\n", candidate.place, candidate.found, candidate.text));
     }
     prompt

@@ -357,6 +357,27 @@ pub fn is_local_provider(provider: &str) -> bool {
         })
 }
 
+/// What an AI action says when the file it would send is held back.
+pub const NEVER_SENT: &str = "This file is in \"Never send these files\" (Settings › AI and models), so AI doesn't see it.";
+/// What stands in for a file's text that is held back from AI.
+pub const LEFT_OUT: &str = "(left out: this file is in \"Never send these files\")";
+
+/// Whether `path` matches Settings › AI and models › Never send these
+/// files, so no AI action sends its text. `root` is the project it is in;
+/// without one, a pattern with a slash matches from any folder on the path.
+pub fn never_send(root: Option<&Path>, path: &Path) -> bool {
+    never_send_in(&crate::settings::store::get::<Vec<String>>(ids::NEVER_SEND, None), root, path)
+}
+
+fn never_send_in(patterns: &[String], root: Option<&Path>, path: &Path) -> bool {
+    if let Some(relative) = root.and_then(|root| path.strip_prefix(root).ok()) {
+        return dove_agent::privacy::matches(patterns, &relative.to_string_lossy().replace('\\', "/"), false);
+    }
+    let text = path.to_string_lossy().replace('\\', "/");
+    let parts: Vec<&str> = text.split('/').filter(|part| !part.is_empty()).collect();
+    (0..parts.len()).any(|start| dove_agent::privacy::matches(patterns, &parts[start..].join("/"), false))
+}
+
 #[cfg(test)]
 mod tests {
     use std::prelude::rust_2024::test;
@@ -411,5 +432,19 @@ mod tests {
     fn a_keyless_cloud_api_is_not_local() {
         assert!(!is_local_provider("bedrock-mantle"), "Bedrock Mantle runs on AWS");
         assert!(is_local_provider("apple"), "Apple's on-device model");
+    }
+
+    #[test]
+    fn never_send_matches_in_the_project_and_anywhere_on_a_path() {
+        let patterns: Vec<String> = [".env", "config/prod.json"].iter().map(|pattern| (*pattern).to_owned()).collect();
+        let root = Path::new("/work/app");
+        assert!(never_send_in(&patterns, Some(root), Path::new("/work/app/.env")));
+        assert!(never_send_in(&patterns, Some(root), Path::new("/work/app/config/prod.json")));
+        assert!(!never_send_in(&patterns, Some(root), Path::new("/work/app/web/config/prod.json")));
+        assert!(!never_send_in(&patterns, Some(root), Path::new("/work/app/src/main.rs")));
+        // No project known: held back wherever it could be the project's.
+        assert!(never_send_in(&patterns, None, Path::new("/elsewhere/web/config/prod.json")));
+        assert!(never_send_in(&patterns, None, Path::new("deploy/.env")));
+        assert!(!never_send_in(&patterns, None, Path::new("/elsewhere/.env.example")));
     }
 }
