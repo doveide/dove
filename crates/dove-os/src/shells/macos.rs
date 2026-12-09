@@ -145,4 +145,25 @@ mod tests {
         assert_eq!(parse(b"PATH=/usr/bin\0"), None);
         assert_eq!(parse(b"__DOVE_SHELL_ENV__HOME=/Users/me\0"), None);
     }
+
+    /// A stand-in login shell, called as `shell -l -i -c <line>`, prints
+    /// what an rc file might, sets a variable and runs the line: `run` and
+    /// `parse` read what it set and skip the rest.
+    #[test]
+    fn a_login_shells_environment_is_read_past_what_its_rc_files_print() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = std::env::temp_dir().join(format!("dove-os-shell-env-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let shell = root.join("shell");
+        std::fs::write(&shell, "#!/bin/sh\necho 'Last login: today'\nexport DOVE_RC_SET=yes\nexec /bin/sh -c \"$4\"\n").unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = root.join("out");
+        let result = run(&shell, &root, std::fs::File::create(&out).unwrap());
+        let output = std::fs::read(&out).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        result.unwrap();
+        let vars = parse(&output).expect("an environment with a PATH");
+        assert!(vars.contains(&(OsString::from("DOVE_RC_SET"), OsString::from("yes"))), "{vars:?}");
+        assert!(!vars.iter().any(|(name, _)| name == "PWD"), "{vars:?}");
+    }
 }

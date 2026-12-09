@@ -134,4 +134,27 @@ mod tests {
         let quoted = r#"echo "a  b" && echo second"#;
         assert_eq!(run(quoted), if cfg!(windows) { "\"a  b\" \nsecond\n" } else { "a  b\nsecond\n" });
     }
+
+    /// Both put the child in a process group of its own, out of reach of a
+    /// Ctrl+C or hangup aimed at this one.
+    #[cfg(unix)]
+    #[test]
+    fn detached_and_own_group_children_lead_their_own_group() {
+        let sleep = || {
+            let mut command = std::process::Command::new("sleep");
+            command.arg("60").stdin(std::process::Stdio::null());
+            command
+        };
+        let detached = super::detached(&mut sleep()).unwrap();
+        let grouped = super::own_group(&mut sleep()).spawn().unwrap();
+        for mut child in [detached, grouped] {
+            let pid = libc::pid_t::try_from(child.id()).unwrap();
+            // SAFETY: plain queries.
+            let (group, own) = unsafe { (libc::getpgid(pid), libc::getpgid(0)) };
+            let _ = child.kill();
+            let _ = child.wait();
+            assert_eq!(group, pid);
+            assert_ne!(group, own);
+        }
+    }
 }

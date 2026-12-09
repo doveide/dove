@@ -135,13 +135,16 @@ mod tests {
         assert!(text.contains("echo $status > '/tmp/d/status'"));
     }
 
+    /// The script's output (a title escape, the failure prompt) goes nowhere,
+    /// not into the test run's own output.
     #[test]
     fn waiting_reads_the_status_the_script_writes() {
+        use std::process::{Command, Stdio};
         let script = Script::write("t", Path::new("/bin/sh"), &["-c".into(), "exit 3".into()], ".sh").unwrap();
-        let launcher = std::process::Command::new("/bin/sh").arg(&script.path).stdin(std::process::Stdio::null()).spawn().unwrap();
+        let launcher = Command::new("/bin/sh").arg(&script.path).stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap();
         assert!(!script.wait(launcher).unwrap());
         let script = Script::write("t", Path::new("/bin/sh"), &["-c".into(), "true".into()], ".sh").unwrap();
-        let launcher = std::process::Command::new("/bin/sh").arg(&script.path).stdin(std::process::Stdio::null()).spawn().unwrap();
+        let launcher = Command::new("/bin/sh").arg(&script.path).stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap();
         assert!(script.wait(launcher).unwrap());
     }
 }
