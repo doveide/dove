@@ -77,6 +77,34 @@ the `metadata.json`. To set it up for releases:
    signing client, signs, and fails if signing fails. Only that job sees the secrets, and only
    its two steps that sign; it builds nothing.
 
+### winget
+
+dove is `doveide.dove` in the [Windows Package Manager community
+repository](https://github.com/microsoft/winget-pkgs), as the Inno Setup installer: machine scope,
+the setup's own UAC prompt, `dove` as its command. The product code
+`{6A1F4B8E-7D2C-4E55-9B0A-3C5D1E8F2A47}_is1` (`AppId` in `windows/dove.iss` and `_is1`) is how
+winget finds an install made from the downloaded setup, so `AppId` must never change.
+
+Version 0.1.2 was submitted by hand
+([microsoft/winget-pkgs#499936](https://github.com/microsoft/winget-pkgs/pull/499936)). After
+that, a stable tag's `winget` job opens the pull request for its version with
+[Komac](https://github.com/russellbanks/Komac), from the fork of the account that owns
+`WINGET_TOKEN`. Komac starts from the newest manifest in winget-pkgs and reads the rest from the
+setup, so what was written by hand (`Commands`, `MinimumOSVersion`, the description and tags)
+carries over. To change one of those, edit the newest version's manifests and submit them with
+`komac submit <folder>`. Microsoft's validation and a moderator merge each pull request, so a
+version reaches winget some hours or days after its GitHub Release. To set it up:
+
+1. With the account that will open the pull requests (a bot account, not a maintainer's), fork
+   `microsoft/winget-pkgs` and sign the [Microsoft CLA](https://cla.opensource.microsoft.com) when
+   its bot asks on the first pull request.
+2. Create a classic token for that account with the `public_repo` and `workflow` scopes (Komac
+   doesn't take fine-grained ones; `workflow` lets it sync the fork when winget-pkgs changes its
+   own workflows) and add it as `WINGET_TOKEN`.
+
+When the job fails, re-run it from the tag's run, or open the pull request from any machine:
+`komac update doveide.dove --version 0.2.0 --urls <setup URL> --submit`.
+
 ## Cutting a release
 
 1. Set `version` in the workspace `Cargo.toml` and run `cargo check`, so `Cargo.lock` carries the
@@ -92,8 +120,9 @@ from that run's builds, smoke-tests the signed setup, and publishes all packages
 checksums in one GitHub Release: the macOS `.dmg`, `.zip` and `.dSYM.zip`, the Linux tarballs and
 AppImages as main built them, and the Windows setup, `.zip` and `.pdb.zip`. For a stable tag, it
 also writes `Casks/dove.rb` (from `homebrew-cask.sh`) to
-[doveide/homebrew-tap](https://github.com/doveide/homebrew-tap). A tag with a `-` (`v0.2.0-beta.1`)
-is a pre-release and leaves the cask alone.
+[doveide/homebrew-tap](https://github.com/doveide/homebrew-tap) and opens the
+[winget](#winget) pull request for the version. A tag with a `-` (`v0.2.0-beta.1`) is a
+pre-release and leaves both alone.
 
 A tag on a commit main's workflow never built, or whose artifacts have expired, fails with that
 error; tag a commit of main that has a Release run. When main's run of the commit failed, re-run
@@ -116,6 +145,7 @@ never signed.
 | Secret | What |
 |---|---|
 | `HOMEBREW_TAP_TOKEN` | Fine-grained token with Contents read/write on `doveide/homebrew-tap`. Unset: no cask update. |
+| `WINGET_TOKEN` | Classic token with `public_repo` and `workflow` of the account whose `winget-pkgs` fork opens the [winget](#winget) pull requests. Unset: no winget update. |
 | `MACOS_CERTIFICATE` | Base64 of the Developer ID Application certificate exported as `.p12`. Unset: ad-hoc signature. |
 | `MACOS_CERTIFICATE_PASSWORD` | The `.p12`'s password. |
 | `APPLE_NOTARY_KEY` | Base64 of an App Store Connect API key (`.p8`) for `notarytool`. |

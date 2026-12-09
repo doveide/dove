@@ -95,13 +95,20 @@ Then open a folder from a terminal with `dove .`.
 
 ## Install on Windows
 
-Windows 10 (1703 or newer) and 11, x64. Download `dove-<version>-x64-setup.exe` from
-[Releases](https://github.com/doveide/dove/releases) and run it. It installs dove for all users,
-puts `dove` on the PATH, and upgrades an older install in place. Uninstall it under **Settings ›
-Apps › Installed apps**. On ARM64, [build from source](#build-on-windows).
+Windows 10 (1703 or newer) and 11, x64:
 
-- **Save your work first.** The setup and the uninstaller close a running dove without asking it
-  to save.
+```powershell
+winget install doveide.dove
+```
+
+It installs dove for all users after one administrator prompt and puts `dove` on the PATH.
+`winget upgrade doveide.dove` upgrades it and `winget uninstall doveide.dove` removes it. Without
+winget, download `dove-<version>-x64-setup.exe` from
+[Releases](https://github.com/doveide/dove/releases) and run it; winget upgrades that install too.
+On ARM64, [build from source](#build-on-windows).
+
+- **Save your work first.** Upgrading and uninstalling close a running dove without asking it to
+  save.
 - **"Windows protected your PC".** The setup isn't signed yet: choose **More info**, then **Run
   anyway**.
 - **Silently**, from an administrator prompt:
