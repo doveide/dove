@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! flock [-p|--print] "prompt" [--cwd DIR] [--model SEL] [--role-map role=sel,...] [--flow FLOW]
-//!       [--routing inherit|mixed] [--approve yolo|write|ask] [--json] [--resume ID] [--max-turns N]
+//!       [--routing inherit|mixed] [--approve yolo|write|ask] [--allow-push] [--json] [--resume ID] [--max-turns N]
 //!       [--compact-at TOKENS] [--keep-recent TOKENS] [--then SECONDS "prompt"]...
 //! ```
 //!
@@ -47,6 +47,8 @@ options:
                          `flock` for the built-in (default: the project's)
   --routing MODE         inherit (agents use the lead's model) or mixed (tiers by role)
   --approve MODE         yolo (default), write (ask before commands), ask (ask before edits and commands)
+  --allow-push           pushes and publishing (git push, gh pr create, npm publish, …) go by --approve
+                         like any command; without it they always ask, and a run without input refuses them
   --json                 print every event as one JSON object per line (a flow's as {\"flow\": …})
   --resume ID            continue a saved session
   --max-turns N          stop after N model requests in this prompt
@@ -108,6 +110,8 @@ struct Cli {
     roles: Vec<(String, String)>,
     routing: Option<Routing>,
     approve: Option<ApprovalMode>,
+    /// `--allow-push`: pushes and publishing go by the mode.
+    allow_push: bool,
     json: bool,
     resume: Option<String>,
     max_turns: Option<u32>,
@@ -157,6 +161,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
                 cli.approve =
                     Some(ApprovalMode::parse(&mode).ok_or(format!("--approve is yolo, write or ask, not `{mode}`"))?);
             },
+            "--allow-push" => cli.allow_push = true,
             "--json" => cli.json = true,
             "--stats" => cli.stats = true,
             "--resume" => cli.resume = Some(value(&flag)?),
@@ -523,6 +528,7 @@ fn session_args(cli: &Cli) -> anyhow::Result<(PathBuf, Overrides, StartOptions)>
     anyhow::ensure!(cwd.is_dir(), "{} isn't a directory", cwd.display());
     let overrides = Overrides {
         approval: cli.approve,
+        allow_publish: cli.allow_push,
         roles: cli.roles.clone(),
         routing: cli.routing,
         max_turns: cli.max_turns,
@@ -708,7 +714,11 @@ fn drive(
             },
             Event::Subagents(list) => agents = list.clone(),
             // One at a time, in the order they come: workers' requests
-            // queue behind each other.
+            // queue behind each other. A provider that asked to slow down
+            // is waited out by itself: nothing to answer.
+            Event::ApprovalRequested(approval) if waits_by_itself(approval) => {
+                eprintln!("\n… {} Waiting, then going on by itself.", approval.title);
+            },
             Event::ApprovalRequested(approval) => {
                 let option = answers.answer(approval);
                 session.send(Command::Respond { approval: approval.id.clone(), option })?;
@@ -732,6 +742,12 @@ fn drive(
         }
     }
     Ok(None)
+}
+
+/// A busy provider's "Waiting on …" card ("Reverser-pause-wait-3"): the
+/// agent waits it out and goes on by itself, nothing to answer.
+fn waits_by_itself(approval: &Approval) -> bool {
+    approval.id.contains("pause-wait-")
 }
 
 /// The run's outcome, once the lead has finished its turn (`Done` or
@@ -1315,6 +1331,7 @@ mod tests {
                 ],
                 routing: Some(Routing::Mixed),
                 approve: Some(ApprovalMode::AlwaysAsk),
+                allow_push: false,
                 json: true,
                 resume: Some("0193-abc".into()),
                 max_turns: Some(12),
@@ -1713,5 +1730,23 @@ mod tests {
     fn live_round_trip() {
         let cli = Cli { prompt: "Reply with the single word OK and nothing else.".into(), max_turns: Some(2), ..Cli::default() };
         assert!(run(cli).unwrap());
+    }
+
+    #[test]
+    fn a_busy_providers_wait_is_not_asked_and_pushes_can_be_allowed() {
+        let mut wait = dialog(&[("via:openrouter/x", ApprovalKind::AllowOnce)]);
+        wait.id = "Reverser-pause-wait-3".into();
+        assert!(waits_by_itself(&wait));
+        wait.id = "pause-wait-1".into();
+        assert!(waits_by_itself(&wait));
+        let mut down = dialog(&[("stop", ApprovalKind::RejectOnce)]);
+        down.id = "pause-2".into();
+        assert!(!waits_by_itself(&down), "an outage is asked");
+        assert!(!waits_by_itself(&dialog(&[])));
+        let Parsed::Run(cli) = args(&["open a PR", "--allow-push"]).unwrap() else { panic!("not a run") };
+        assert!(cli.allow_push);
+        assert!(session_args(&cli).unwrap().1.allow_publish);
+        let Parsed::Run(cli) = args(&["open a PR"]).unwrap() else { panic!("not a run") };
+        assert!(!session_args(&cli).unwrap().1.allow_publish, "off unless asked for");
     }
 }
