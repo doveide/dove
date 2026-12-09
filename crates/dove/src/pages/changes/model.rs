@@ -44,7 +44,8 @@ pub struct Mine {
     pub removed: usize,
 }
 
-/// Your files: the repository's changed files that no agent has pending.
+/// Your files: the repository's changed files that no agent has pending,
+/// and every staged file, an agent's too: the next commit takes it.
 /// `pending` holds the agents' files, absolute. What is staged comes first
 /// (it is what the next commit takes), each part as the file tree lists
 /// them: folders first. Files just kept from an agent (`arrived`: when, and
@@ -52,7 +53,7 @@ pub struct Mine {
 pub fn mine(files: &[FileStatus], root: &Path, pending: &HashSet<PathBuf>, arrived: &HashMap<String, (Instant, usize)>) -> Vec<Mine> {
     let mut mine: Vec<Mine> = files
         .iter()
-        .filter(|file| !pending.contains(&root.join(&file.path)))
+        .filter(|file| file.staged.is_some() || !pending.contains(&root.join(&file.path)))
         .map(|file| Mine {
             path: file.path.clone(),
             staged: Staged::of(file),
@@ -315,5 +316,14 @@ mod tests {
     fn a_diff_is_measured_without_its_headers() {
         let diff = "diff --git a/q.sql b/q.sql\n--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1,2 @@\n--- a comment\n+-- a better comment\n select 1;\ndiff --git a/new.rs b/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/new.rs\n@@ -0,0 +1,2 @@\n+fn a() {}\n+fn b() {}\n";
         assert_eq!(diff_size(diff), DiffSize { files: 2, added: 3, removed: 1 });
+    }
+
+    #[test]
+    fn a_staged_file_an_agent_has_pending_is_yours_to_commit() {
+        let root = Path::new("/r");
+        let files = [status("a.rs", Some(ChangeKind::Modified), None), status("b.rs", Some(ChangeKind::Modified), None), status("c.rs", None, Some(ChangeKind::Modified))];
+        let pending = HashSet::from([root.join("b.rs"), root.join("c.rs")]);
+        let paths: Vec<_> = mine(&files, root, &pending, &HashMap::new()).into_iter().map(|file| file.path).collect();
+        assert_eq!(paths, ["a.rs", "b.rs"], "the commit takes b.rs too");
     }
 }

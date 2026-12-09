@@ -24,11 +24,13 @@ use crate::{
     theme::{Tokens, tokens, with_alpha},
 };
 
-/// AI's resolution of the conflict shown, with its syntax colours.
+/// AI's resolution of the conflict shown, with its syntax colours. It is
+/// for `path`'s first conflict as it was then (`conflict`, its lines with
+/// the markers): one changed since is not resolved with it.
 #[derive(Clone)]
 pub enum Combined {
-    Running,
-    Done { why: String, lines: Vec<String>, colors: Arc<Highlights> },
+    Running { path: String },
+    Done { why: String, lines: Vec<String>, colors: Arc<Highlights>, conflict: String },
     Failed(SharedString),
 }
 
@@ -391,7 +393,7 @@ impl ChangesPage {
                                     .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(who))
                                     .child(div().text_size(px(11.5)).text_color(t.text_muted).child(note))
                                     .child(div().flex_1())
-                                    .child(Btn::new(id, label).on_click(cx.listener(move |this, _, window, cx| this.resolve_with(path.clone(), keep.clone(), window, cx)))),
+                                    .child(Btn::new(id, label).on_click(cx.listener(move |this, _, window, cx| this.resolve_with(path.clone(), keep.clone(), None, window, cx)))),
                             )
                             .child(code(range, Some(with_alpha(hue, 0x0d))))
                     };
@@ -411,7 +413,7 @@ impl ChangesPage {
                                 .gap(px(6.))
                                 .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child("Pick what to keep"))
                                 .child(div().flex_1())
-                                .child(Btn::new("changes-keep-both", "Keep both").on_click(cx.listener(move |this, _, window, cx| this.resolve_with(keep_both_path.clone(), both.clone(), window, cx))))
+                                .child(Btn::new("changes-keep-both", "Keep both").on_click(cx.listener(move |this, _, window, cx| this.resolve_with(keep_both_path.clone(), both.clone(), None, window, cx))))
                                 .child(ai_button("changes-combine", "Combine with AI", t, cx.listener(move |this, _, window, cx| this.combine(combine_path.clone(), window, cx)))),
                         )
                         .child(side(t.blue, "Yours".into(), branch, "Keep yours".into(), mine, ours, "changes-keep-yours", cx))
@@ -453,9 +455,9 @@ impl ChangesPage {
                 .child(div().flex_1())
         };
         match combined {
-            Combined::Running => card.child(head("writing\u{2026}".into())),
+            Combined::Running { .. } => card.child(head("writing\u{2026}".into())),
             Combined::Failed(error) => card.child(head(error.to_string())),
-            Combined::Done { why, lines, colors } => {
+            Combined::Done { why, lines, colors, conflict } => {
                 let (edit_path, use_path, keep) = (path.to_string(), path.to_string(), lines.clone());
                 let edit_line = first_number.saturating_sub(1) as u32;
                 let mut at = 0;
@@ -474,7 +476,7 @@ impl ChangesPage {
                             let open = this.root.clone().unwrap_or_default().join(&edit_path);
                             this.open_in_editor(open, edit_line, window, cx)
                         })))
-                        .child(Btn::new("changes-combined-use", "Use this").primary().on_click(cx.listener(move |this, _, window, cx| this.resolve_with(use_path.clone(), keep.clone(), window, cx)))),
+                        .child(Btn::new("changes-combined-use", "Use this").primary().on_click(cx.listener(move |this, _, window, cx| this.resolve_with(use_path.clone(), keep.clone(), Some(conflict.clone()), window, cx)))),
                 )
                 .child(div().flex().flex_col().children(rows))
             }
@@ -591,14 +593,18 @@ impl ChangesPage {
     }
 
     /// Replace the file's first conflict with `lines`; with none left, the
-    /// file is marked resolved.
-    fn resolve_with(&mut self, path: String, lines: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+    /// file is marked resolved. With `expected`, only while that conflict
+    /// still has those lines.
+    fn resolve_with(&mut self, path: String, lines: Vec<String>, expected: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.conflict.combined = None;
         self.run_git(
             "Resolving",
             move |root| {
                 let file = root.join(&path);
                 let text = std::fs::read_to_string(&file)?;
+                if expected.is_some_and(|expected| first_conflict(&text).is_none_or(|(_, now)| now != expected)) {
+                    anyhow::bail!("This conflict in {path} changed since it was combined: combine it again.");
+                }
                 let kept: Vec<&str> = lines.iter().map(String::as_str).collect();
                 let resolved = resolve_conflict(&text, 0, &kept).ok_or_else(|| anyhow::anyhow!("{path} has no conflict left"))?;
                 std::fs::write(&file, &resolved)?;
@@ -623,14 +629,15 @@ impl ChangesPage {
         let Some(merge) = self.snapshot.as_ref().and_then(|snapshot| snapshot.merge.clone()) else { return };
         let theirs = merge.author.clone();
         let theme = cx.theme().highlight_theme.clone();
-        self.conflict.combined = Some(Combined::Running);
+        self.conflict.combined = Some(Combined::Running { path: path.clone() });
+        let asked = path.clone();
         let job = cx.background_executor().spawn(async move {
             if crate::ai::never_send(Some(&root), &root.join(&path)) {
                 return Err(crate::ai::NEVER_SENT.to_string());
             }
             let text = std::fs::read_to_string(root.join(&path)).map_err(|error| error.to_string())?;
             let lines: Vec<&str> = text.lines().collect();
-            let Some(Region::Conflict { lines: span, ours, theirs: other, .. }) = conflict_regions(&text).into_iter().find(|region| matches!(region, Region::Conflict { .. })) else {
+            let Some((Region::Conflict { lines: span, ours, theirs: other, .. }, conflict)) = first_conflict(&text) else {
                 return Err("There is no conflict left in this file.".to_string());
             };
             let (ours, other) = merge.sides(ours, other);
@@ -641,13 +648,18 @@ impl ChangesPage {
             let answer = dove_agents::native::complete(ai::ROLE, ai::COMBINE_SYSTEM, &prompt).map_err(|error| format!("{error:#}"))?;
             let (why, combined) = ai::combined(&answer).ok_or_else(|| "The answer had no combined lines.".to_string())?;
             let colors = Highlights::new(&combined.join("\n"), language_for(Path::new(&path)), &theme);
-            Ok((why, combined, Arc::new(colors)))
+            Ok((why, combined, Arc::new(colors), conflict))
         });
         cx.spawn_in(window, async move |this, cx| {
             let answer = job.await;
             let _ = this.update(cx, |this, cx| {
+                // Only while this file's combining is still shown: another
+                // file picked or the conflict resolved since drops it.
+                if !matches!(&this.conflict.combined, Some(Combined::Running { path }) if *path == asked) {
+                    return;
+                }
                 this.conflict.combined = Some(match answer {
-                    Ok((why, lines, colors)) => Combined::Done { why, lines, colors },
+                    Ok((why, lines, colors, conflict)) => Combined::Done { why, lines, colors, conflict },
                     Err(error) => Combined::Failed(error.into()),
                 });
                 cx.notify();
@@ -656,6 +668,14 @@ impl ChangesPage {
         .detach();
         cx.notify();
     }
+}
+
+/// The first conflict in `text`, and its lines with the markers.
+fn first_conflict(text: &str) -> Option<(Region, String)> {
+    let region = conflict_regions(text).into_iter().find(|region| matches!(region, Region::Conflict { .. }))?;
+    let Region::Conflict { lines, .. } = &region else { return None };
+    let conflict = text.lines().skip(lines.start).take(lines.len()).collect::<Vec<_>>().join("\n");
+    Some((region, conflict))
 }
 
 /// How many conflicts `path` still has. The list asks on every redraw of
@@ -813,5 +833,16 @@ mod tests {
         assert_eq!(conflicts_in(&root, "a.txt"), 1);
         assert_eq!(conflicts_in(&root, "gone.txt"), 0);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_combined_answer_is_for_the_conflict_as_it_was() {
+        let text = "a\n<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> main\nb\n<<<<<<< HEAD\np\n=======\nq\n>>>>>>> main\n";
+        let (_, first) = first_conflict(text).unwrap();
+        assert_eq!(first, "<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> main");
+        // The first conflict resolved by hand since: the next one is not it.
+        let resolved = resolve_conflict(text, 0, &["x"]).unwrap();
+        assert_ne!(first_conflict(&resolved).map(|(_, conflict)| conflict), Some(first));
+        assert!(first_conflict("no markers\n").is_none());
     }
 }

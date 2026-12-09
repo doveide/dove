@@ -77,12 +77,6 @@ pub fn signing() -> bool {
     global("commit.gpgsign").is_some_and(|value| truthy(&value))
 }
 
-/// Whether commits made in `root` are signed: its own config wins over the
-/// global one, as git decides.
-pub fn signing_in(root: &Path) -> bool {
-    cli::git(root, &["config", "--get", "commit.gpgsign"]).is_ok_and(|value| truthy(&value))
-}
-
 /// The public keys `ssh-keygen` makes by default, most preferred first.
 const SSH_KEYS: [&str; 5] = ["id_ed25519.pub", "id_ed25519_sk.pub", "id_ecdsa.pub", "id_ecdsa_sk.pub", "id_rsa.pub"];
 

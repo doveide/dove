@@ -1184,7 +1184,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   changed that nobody kept yet grouped by task with Keep all, the tasks ready to review,
   and the commit box: Write it (the message written by AI from the staged diff), Amend,
   and Commit with commit and push, commit to a new branch and undo last commit. Commits
-  that take files kept from agents name them in an `Assisted-by:` trailer. Middle: the
+  that take files kept from agents name them in an `Assisted-by:` trailer. Every commit
+  runs the repository's git hooks, as in a terminal. Middle: the
   picked file's diff, Unified or Split, hunk by hunk under the code each is in, with Keep
   and Undo for an agent's hunk and Stage, Unstage and Undo for yours, the same for one
   line under the pointer or lines dragged over in the numbers. Right: History (the commit

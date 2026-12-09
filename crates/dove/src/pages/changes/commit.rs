@@ -281,6 +281,8 @@ impl ChangesPage {
             return;
         }
         self.commit.writing = true;
+        // What the box held: a message typed while AI writes stays.
+        let was = self.commit.message.read(cx).value().to_string();
         cx.notify();
         let system = ai::commit_system(&crate::pages::settings::git::message_style(&root));
         let job = cx.background_executor().spawn(async move {
@@ -292,6 +294,7 @@ impl ChangesPage {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.commit.writing = false;
                 match answer {
+                    Ok(_) if this.commit.message.read(cx).value() != was.as_str() => {}
                     Ok(answer) => {
                         let text = ai::commit_message(&answer);
                         this.commit.message.update(cx, |message, cx| message.set_value(text, window, cx));
@@ -382,8 +385,15 @@ impl ChangesPage {
         self.run_git(
             "Committing",
             move |root| {
+                let before = dove_git::sync::head_now(&root);
                 dove_git::sync::create_branch(&root, &name, None)?;
-                commit_made(&root, &dove_git::sync::with_trailers(&message, &agents, &tasks), false)
+                commit_made(&root, &dove_git::sync::with_trailers(&message, &agents, &tasks), false).map_err(|error| {
+                    // Back where you were: the branch goes with the failed commit.
+                    match dove_git::sync::drop_new_branch(&root, name.trim(), &before) {
+                        Ok(()) => error,
+                        Err(back) => anyhow::anyhow!("{error:#}\nYou are still on {}: {back:#}", name.trim()),
+                    }
+                })
             },
             |this, result, window, cx| this.committed(result, Then::Nothing, window, cx),
             window,

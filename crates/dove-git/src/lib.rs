@@ -533,59 +533,14 @@ pub fn unstage_all(root: &Path) -> Result<()> {
 
 /// Commit the index. With `amend`, replace the HEAD commit instead.
 /// Returns the short id of the new commit.
+///
+/// Through git itself, as in a terminal: the repository's hooks run, and
+/// the commit is signed when the user's config says so.
 pub fn commit(root: &Path, message: &str, amend: bool) -> Result<String> {
     let message = message.trim();
     if message.is_empty() {
         return Err(anyhow!("the commit message is empty"));
     }
-    if config::signing_in(root) {
-        return commit_signed(root, message, amend);
-    }
-    let repo = open(root)?;
-    let signature = repo
-        .signature()
-        .context("set user.name and user.email in your git config to commit")?;
-    let mut index = repo.index()?;
-    let tree_id = index.write_tree()?;
-    let tree = repo.find_tree(tree_id)?;
-    let head = match repo.head() {
-        Ok(head) => Some(head.peel_to_commit()?),
-        Err(err) if err.code() == ErrorCode::UnbornBranch => None,
-        Err(err) => return Err(err.into()),
-    };
-
-    let oid = if amend {
-        let head = head.ok_or_else(|| anyhow!("there is no commit to amend"))?;
-        head.amend(
-            Some("HEAD"),
-            None,
-            Some(&signature),
-            None,
-            Some(message),
-            Some(&tree),
-        )?
-    } else {
-        if let Some(head) = &head
-            && head.tree_id() == tree_id
-        {
-            return Err(anyhow!("nothing staged to commit"));
-        }
-        let parents: Vec<&git2::Commit<'_>> = head.iter().collect();
-        repo.commit(
-            Some("HEAD"),
-            &signature,
-            &signature,
-            message,
-            &tree,
-            &parents,
-        )?
-    };
-    Ok(oid.to_string()[..7].to_owned())
-}
-
-/// Commit through git itself, which signs the commit as the user's config
-/// says (libgit2 doesn't sign). Returns the short id.
-fn commit_signed(root: &Path, message: &str, amend: bool) -> Result<String> {
     if !amend {
         let staged = cli::git(root, &["diff", "--cached", "--quiet"]).is_err();
         let born = cli::git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok();
@@ -816,6 +771,30 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join("src/old_name.rs")).unwrap(), body);
         assert!(!root.join("src/new_name.rs").exists());
         assert!(read_state(&root).unwrap().files.is_empty(), "nothing left changed");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_commit_runs_the_repositorys_hooks_signed_or_not() {
+        let root = scratch_repo("hooks");
+        let hooks = root.join(".git").join("hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        // Here, whatever folder the user's own config names for hooks.
+        cli::git(&root, &["config", "core.hooksPath", hooks.to_str().unwrap()]).unwrap();
+        let hook = hooks.join("pre-commit");
+        fs::write(&hook, "#!/bin/sh\necho 'no commits on Fridays' >&2\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(root.join("a.txt"), "a\n").unwrap();
+        stage(&root, &["a.txt".into()]).unwrap();
+        let error = commit(&root, "first", false).unwrap_err().to_string();
+        assert!(error.contains("no commits on Fridays"), "{error}");
+        fs::remove_file(&hook).unwrap();
+        commit(&root, "first", false).unwrap();
+        assert_eq!(cli::git(&root, &["log", "-1", "--format=%s"]).unwrap().trim(), "first");
         let _ = fs::remove_dir_all(&root);
     }
 }
