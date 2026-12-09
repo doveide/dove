@@ -18,8 +18,9 @@ impl AgentsPage {
     /// "Tasks | Flows  in dove · 5 agents working" and the search; a
     /// narrow window ("Agents board at 1024") drops the project, narrows
     /// the search and starts tasks from "New task" instead of the composer.
-    /// `total` tasks, `found` of them by the search.
-    pub(super) fn render_header(&self, total: usize, found: usize, loading: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// `total` tasks, `found` of them by the search; `new_task` shows "New
+    /// task" while the composer is hidden ([`super::Dock`]).
+    pub(super) fn render_header(&self, total: usize, found: usize, loading: bool, new_task: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let narrow = crate::narrow::Fit::of(window).board_tabs;
         let project = self.deps.project.read(cx);
@@ -97,7 +98,7 @@ impl AgentsPage {
                 .child(div().text_size(px(12.)).text_color(t.text_muted).whitespace_nowrap().child(state))
                 .child(div().flex_1())
                 .child(search)
-                .child(Btn::new("narrow-new-task", "New task").primary().tall().icon(IconName::Plus).on_click(cx.listener(|this, _, window, cx| this.compose(window, cx))))
+                .when(new_task, |this| this.child(self.new_task_button(cx)))
                 .into_any_element();
         }
         div()
@@ -116,7 +117,13 @@ impl AgentsPage {
             .child(div().text_size(px(12.5)).text_color(t.text_muted).whitespace_nowrap().child(format!("in {project} · {state}")))
             .child(div().flex_1())
             .child(search)
+            .when(new_task, |this| this.child(self.new_task_button(cx)))
             .into_any_element()
+    }
+
+    /// "New task": the board's composer, when nothing else shows it.
+    fn new_task_button(&self, cx: &mut Context<Self>) -> Btn {
+        Btn::new("new-task", "New task").primary().tall().icon(IconName::Plus).on_click(cx.listener(|this, _, window, cx| this.compose(window, cx)))
     }
 
     /// "You've reached your $50 budget for this month": while the budget

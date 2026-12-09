@@ -123,8 +123,8 @@ pub struct AgentsPage {
     show_earlier: bool,
     /// The column a narrow window shows (`crate::narrow`), once picked.
     narrow_column: Option<Column>,
-    /// A narrow window's composer, opened by "New task": it shows over the
-    /// board until a task starts or Esc.
+    /// The composer opened by "New task" (a narrow window, or beside an
+    /// open task): it shows over the board until a task starts or Esc.
     composing: bool,
     /// Tasks to start from in a project with none ("Add tests for …").
     ideas: Vec<SharedString>,
@@ -1034,7 +1034,7 @@ impl AgentsPage {
         self.new_task.update(cx, |composer, cx| composer.set_text(idea, window, cx));
     }
 
-    /// "New task" in a narrow window: the composer, focused.
+    /// "New task": the composer, focused.
     pub(super) fn compose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.composing = true;
         self.new_task.update(cx, |composer, cx| composer.focus(window, cx));
@@ -1395,6 +1395,7 @@ impl Render for AgentsPage {
         let found = columns.iter().map(Vec::len).sum::<usize>() + past_shown.len();
         let empty = !loading && total == 0;
         let no_match = !loading && !empty && !self.query.trim().is_empty() && found == 0;
+        let dock = Dock::of(self.composing, self.open.is_some(), self.carry.is_some(), empty, crate::narrow::Fit::of(window).board_tabs);
         let board = div()
             .relative()
             .flex()
@@ -1403,7 +1404,7 @@ impl Render for AgentsPage {
             .min_w_0()
             .h_full()
             .bg(t.panel_bg)
-            .child(self.render_header(total, found, loading, window, cx))
+            .child(self.render_header(total, found, loading, dock.button, window, cx))
             .children(self.render_banner(&cards, cx))
             .map(|this| {
                 if loading {
@@ -1421,9 +1422,7 @@ impl Render for AgentsPage {
                     this.child(self.render_columns(&cards, &columns, &past_shown, earlier, window, cx))
                 }
             })
-            // "New task" shows the composer even beside an open task: in a
-            // narrow window the side chat's box only queues into that task.
-            .when(self.composing || (self.open.is_none() && (self.carry.is_some() || empty || !crate::narrow::Fit::of(window).board_tabs)), |this| {
+            .when(dock.composer, |this| {
                 this.child(self.render_dock(cx))
             })
             .when(no_match, |this| {
@@ -1477,6 +1476,24 @@ fn day_of_ms(ms: i64) -> chrono::NaiveDate {
     chrono::Local.timestamp_millis_opt(ms).single().map_or_else(|| chrono::Local::now().date_naive(), |at| at.date_naive())
 }
 
+/// Whether the board shows its composer, and its "New task" button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Dock {
+    composer: bool,
+    button: bool,
+}
+
+impl Dock {
+    /// A wide window keeps the composer under the board; a narrow one opens
+    /// it from "New task", unless the project is empty or a task is carried
+    /// in. An open task's side chat hides it at any width (its box only
+    /// queues into that task), so "New task" shows there too and opens it.
+    fn of(composing: bool, open: bool, carry: bool, empty: bool, narrow: bool) -> Self {
+        let by_itself = !open && (carry || empty || !narrow);
+        Self { composer: composing || by_itself, button: !by_itself }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::prelude::v1::test;
@@ -1484,6 +1501,21 @@ mod tests {
     use dove_agents::ToolCall;
 
     use super::*;
+
+    #[test]
+    fn new_task_shows_whenever_a_side_chat_hides_the_composer() {
+        // A wide board keeps its composer; a side chat hides it behind "New task".
+        assert_eq!(Dock::of(false, false, false, false, false), Dock { composer: true, button: false });
+        assert_eq!(Dock::of(false, true, false, false, false), Dock { composer: false, button: true });
+        assert_eq!(Dock::of(true, true, false, false, false), Dock { composer: true, button: true });
+        // A narrow board opens it from "New task", side chat or not.
+        assert_eq!(Dock::of(false, false, false, false, true), Dock { composer: false, button: true });
+        assert_eq!(Dock::of(false, true, false, false, true), Dock { composer: false, button: true });
+        assert_eq!(Dock::of(true, true, false, false, true), Dock { composer: true, button: true });
+        // An empty project or a carried task shows it without a side chat.
+        assert_eq!(Dock::of(false, false, true, false, true), Dock { composer: true, button: false });
+        assert_eq!(Dock::of(false, false, false, true, true), Dock { composer: true, button: false });
+    }
 
     fn user(text: &str) -> Item {
         Item::User { id: "u".into(), text: text.into(), attachments: Vec::new() }
