@@ -2,28 +2,34 @@
 //! question's step ("Asking you", needs you; its card is
 //! `crate::approvals::ask_card`); the card under a log you stopped
 //! ("Stopped by you · gutter.rs keeps its 4 new lines", Undo them,
-//! Continue); and the model not answering: "Anthropic is busy. Retrying in
+//! Continue), under a stopped run's last log what the turn left in the
+//! project (Review, Undo them), each stopped agent's saved change (Apply)
+//! and Resume; and the model not answering: "Anthropic is busy. Retrying in
 //! 4s (attempt 2 of 5)" with Retry now and Switch model while it waits,
 //! "Couldn't reach Anthropic after 5 tries · Your work is saved" with Try
 //! again and Switch model once it gave up.
 
 use std::{collections::HashSet, ops::Range, time::Duration};
 
+use dove_agent::isolation::{self, SavedChange};
 use dove_agents::{Item, NoticeLevel, ToolCall};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{End, Kind, Object, Step, file_name, is_intent, tool_is};
+use super::{End, Kind, Object, Step, count, file_name, is_intent, tool_is};
 use crate::{
+    agents::AgentSession,
     changes::edits::{FileChanges, turn_changes},
     kit::Btn,
     panes::agents_panel::{
         chat::{From, provider_of, retry_delay},
         task_view::{TaskView, turn_runs, undo_files},
     },
+    project::NoticeLevel as Level,
     theme::{Tokens, with_alpha},
+    workspace::notify,
 };
 
 pub(super) struct Asks;
@@ -157,8 +163,11 @@ fn notice(hue: Hsla, icon: IconName, icon_size: f32, title: String, line: Option
 
 impl TaskView {
     /// The card under a log you stopped, while nothing came after it: what
-    /// it kept, Undo them (its changes) and Continue.
-    pub(in crate::panes::agents_panel) fn stopped_card(&self, from: From, range: Range<usize>, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// it kept, Undo them (its changes) and Continue. Under the last log of
+    /// a stopped run (`run`) it says what the whole turn left in the project
+    /// (Review, Undo them), where each stopped agent's unfinished change is
+    /// saved (Apply it), and Resume.
+    pub(in crate::panes::agents_panel) fn stopped_card(&mut self, from: From, range: Range<usize>, run: bool, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
         if from != From::Shown {
             return None;
         }
@@ -169,12 +178,30 @@ impl TaskView {
             if turn_runs(session) || items[range.end.min(items.len())..].iter().any(|item| matches!(item, Item::User { .. })) {
                 return None;
             }
-            turn_changes(items, range.clone(), session.worker_edits(), session.cwd())
+            // A stopped run: everything its turn changed, from its prompt on.
+            let changed = if run { turn_start(items, range.start)..items.len() } else { range.clone() };
+            turn_changes(items, changed, session.worker_edits(), session.cwd())
         };
         let key = (shown.entity_id(), range.start);
         let undone = cx.try_global::<Undone>().is_some_and(|undone| undone.0.contains(&key));
-        let line = if undone { Some("Its changes are undone.".to_string()) } else { kept(&files) };
+        let saved = if run { self.saved_changes(key, &shown, cx) } else { Vec::new() };
+        let mut lines: Vec<String> = Vec::new();
+        if undone {
+            lines.push("Its changes are undone.".into());
+        } else if run && !files.is_empty() {
+            lines.push(format!("{} changed in the project.", count(files.len(), "file", "files")));
+        } else {
+            lines.extend(kept(&files));
+        }
+        lines.extend(saved.iter().map(saved_line));
         let mut buttons = Vec::new();
+        if run && !undone && !files.is_empty() {
+            let session = self.session.clone();
+            buttons.push(
+                Btn::new(SharedString::from(format!("chat-stopped-review-{}", range.start)), "Review")
+                    .on_click(move |_, window, cx| crate::pages::changes::review_task(session.clone(), None, window, cx)),
+            );
+        }
         if !undone && !files.is_empty() {
             buttons.push(Btn::new(SharedString::from(format!("chat-stopped-undo-{}", range.start)), "Undo them").on_click(cx.listener(move |_, _, window, cx| {
                 let view = cx.entity().downgrade();
@@ -186,11 +213,59 @@ impl TaskView {
                 });
             })));
         }
+        for change in saved {
+            let id = SharedString::from(format!("chat-stopped-apply-{}-{}", range.start, change.worker));
+            let label = format!("Apply {}'s change", change.worker);
+            buttons.push(Btn::new(id, label).on_click(cx.listener(move |this, _, window, cx| this.apply_saved(key, &change.worker, window, cx))));
+        }
         // In an agent's own chat the agent goes on, not the task.
-        buttons.push(
-            Btn::new(SharedString::from(format!("chat-stopped-continue-{}", range.start)), "Continue").on_click(cx.listener(|this, _, _, cx| this.go_on(cx))),
-        );
+        let go_on = if run { "Resume" } else { "Continue" };
+        buttons.push(Btn::new(SharedString::from(format!("chat-stopped-continue-{}", range.start)), go_on).on_click(cx.listener(|this, _, _, cx| this.go_on(cx))));
+        let line = (!lines.is_empty()).then(|| lines.join("\n"));
         Some(notice(t.text_secondary, IconName::CircleStop, 15., "Stopped by you".into(), line, buttons, t))
+    }
+
+    /// The unfinished changes `shown`'s stopped agents saved, read the
+    /// first time the card of stop `key` asks.
+    fn saved_changes(&mut self, key: (EntityId, usize), shown: &Entity<AgentSession>, cx: &App) -> Vec<SavedChange> {
+        if let Some(saved) = self.saved.get(&key) {
+            return saved.clone();
+        }
+        let saved = match (dove_agents::native::agent_dir(), shown.read(cx).session_id()) {
+            (Some(agent_dir), Some(session)) => isolation::saved_changes(&agent_dir, session),
+            _ => Vec::new(),
+        };
+        self.saved.insert(key, saved.clone());
+        saved
+    }
+
+    /// Apply `worker`'s saved change to the project, off the UI thread;
+    /// the card drops it once applied, a notice says how it went.
+    fn apply_saved(&mut self, key: (EntityId, usize), worker: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.shown().read(cx);
+        let (Some(agent_dir), Some(id)) = (dove_agents::native::agent_dir(), session.session_id().cloned()) else { return };
+        let (cwd, worker) = (session.cwd().to_path_buf(), worker.to_string());
+        let job = cx.background_executor().spawn({
+            let worker = worker.clone();
+            async move { isolation::apply_saved(&agent_dir, &id, &worker, &cwd) }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let applied = job.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match applied {
+                    Ok(files) => {
+                        if let Some(saved) = this.saved.get_mut(&key) {
+                            saved.retain(|change| change.worker != worker);
+                        }
+                        let text = format!("Applied {worker}'s change: {} in the project", count(files.len(), "file", "files"));
+                        notify(window, cx, Level::Info, text);
+                    }
+                    Err(error) => notify(window, cx, Level::Error, error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Row [`super::super::chat::Row::Retrying`]: the retry still waiting,
@@ -271,6 +346,16 @@ impl TaskView {
         }
         Some(notice(t.red, IconName::CircleX, 15., title, Some("Your work is saved. Nothing was lost.".into()), buttons, t))
     }
+}
+
+/// Where the turn that item `ix` is part of began: just after its prompt.
+fn turn_start(items: &[Item], ix: usize) -> usize {
+    items[..ix.min(items.len())].iter().rposition(|item| matches!(item, Item::User { .. })).map_or(0, |user| user + 1)
+}
+
+/// "SearchOrdering's unfinished change (2 files) is saved as …/SearchOrdering.patch."
+fn saved_line(change: &SavedChange) -> String {
+    format!("{}'s unfinished change ({}) is saved as {}.", change.worker, count(change.files.len(), "file", "files"), change.patch.display())
 }
 
 #[cfg(test)]

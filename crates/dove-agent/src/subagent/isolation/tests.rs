@@ -526,3 +526,69 @@ fn a_copy_without_its_record_is_left_alone() {
     assert_eq!(fs::read_to_string(first.map.copy.join("new.txt")).unwrap(), "only here\n");
     first.remove();
 }
+
+/// A worker stopped before it touched a tracked file: all it made is new
+/// files, one in a folder of its own. They are its change, saved whole,
+/// listed for the user and applied where the lead works.
+#[test]
+fn a_stopped_worker_with_only_new_files_saves_them_and_they_apply() {
+    let s = Scratch::repo();
+    let agent_dir = s.dir.clone();
+    let worker = Isolation::create(&s.project(), &s.worktrees(), "Worker1").unwrap();
+    edit(&worker, "src/tt.rs", "pub struct Tt;\n");
+    edit(&worker, "tests/transposition.rs", "#[test]\nfn probe() {}\n");
+    let patch = s.worktrees().join("Worker1.patch");
+    assert_eq!(worker.finish(MergeMode::Patch, false), Merged::Unmerged { patch: Some(patch.clone()) });
+    assert!(!s.worktrees().join("Worker1").exists());
+
+    let saved = saved_changes(&agent_dir, "session-1");
+    assert_eq!(saved, vec![SavedChange { worker: "Worker1".into(), patch: patch.clone(), files: vec!["src/tt.rs".into(), "tests/transposition.rs".into()] }]);
+    // From a folder inside the project, the patch applies at its root.
+    fs::create_dir_all(s.project().join("src")).unwrap();
+    let files = apply_saved(&agent_dir, "session-1", "Worker1", &s.project().join("src")).unwrap();
+    assert_eq!(files, ["src/tt.rs", "tests/transposition.rs"]);
+    assert_eq!(s.read("src/tt.rs"), "pub struct Tt;\n");
+    assert_eq!(s.read("tests/transposition.rs"), "#[test]\nfn probe() {}\n");
+    assert!(!patch.exists() && saved_changes(&agent_dir, "session-1").is_empty(), "applied, it is gone");
+}
+
+/// Outside git a stopped worker's new file is in its patch too.
+#[test]
+fn a_stopped_worker_outside_git_saves_its_new_files() {
+    let s = Scratch::new();
+    s.write("a.txt", "one\n");
+    let worker = Isolation::create(&s.project(), &s.worktrees(), "Worker1").unwrap();
+    edit(&worker, "src/new.rs", "fn main() {}\n");
+    let patch = s.worktrees().join("Worker1.patch");
+    assert_eq!(worker.finish(MergeMode::Patch, false), Merged::Unmerged { patch: Some(patch.clone()) });
+    let text = fs::read_to_string(&patch).unwrap();
+    assert!(text.contains("+fn main() {}"), "{text}");
+    assert_eq!(saved_changes(&s.dir, "session-1")[0].files, ["src/new.rs"]);
+    let error = apply_saved(&s.dir, "session-1", "Worker1", &s.project()).unwrap_err();
+    assert!(error.contains("not in a git repository") && error.contains(&patch.display().to_string()), "{error}");
+    assert!(patch.exists(), "a patch that can't be applied stays");
+}
+
+/// A team stopped at once: its workers' copies are put away together, and
+/// each one's change is saved; one that changed nothing has no patch.
+#[test]
+fn workers_stopped_together_each_save_their_change() {
+    let s = Scratch::repo();
+    let workers: Vec<Isolation> = (0..4).map(|n| Isolation::create(&s.project(), &s.worktrees(), &format!("Worker{n}")).unwrap()).collect();
+    for (n, worker) in workers.iter().enumerate().skip(1) {
+        edit(worker, &format!("new{n}.txt"), "made\n");
+    }
+    edit(&workers[1], "a.txt", "changed\n");
+    let ends: Vec<Merged> = std::thread::scope(|scope| {
+        let ending: Vec<_> = workers.into_iter().map(|worker| scope.spawn(move || worker.finish(MergeMode::Patch, false))).collect();
+        ending.into_iter().map(|end| end.join().unwrap()).collect()
+    });
+    assert_eq!(ends[0], Merged::Unmerged { patch: None });
+    for (n, end) in ends.iter().enumerate().skip(1) {
+        let patch = s.worktrees().join(format!("Worker{n}.patch"));
+        assert_eq!(end, &Merged::Unmerged { patch: Some(patch.clone()) });
+        run_git(&s.project(), &["apply", "--check", &patch.to_string_lossy()]);
+    }
+    let saved: Vec<String> = saved_changes(&s.dir, "session-1").into_iter().map(|saved| saved.worker).collect();
+    assert_eq!(saved, ["Worker1", "Worker2", "Worker3"]);
+}

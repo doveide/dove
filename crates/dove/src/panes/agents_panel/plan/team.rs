@@ -3,7 +3,8 @@
 //! agent (its role's mark, its name, what it is doing now, a pill: working,
 //! tests, waiting, needs you, done), an agent's request in its row, and
 //! "1 of 4 steps done   Open in Agents ↗". Once every agent finished it
-//! folds to "› 👥 3 agents finished · 6m 12s · 12 messages". The card's ⋯
+//! folds to "› 👥 3 agents finished · 6m 12s · 12 messages" ("2 agents
+//! stopped" when the task's stop cut them off). The card's ⋯
 //! (hovered) has Pause all and Edit plan; each row's ⋯ (hovered, beside its
 //! pill) the step's menu. A plan with no agents keeps the Plan
 //! card.
@@ -159,7 +160,8 @@ impl TaskView {
         let key = self.session.entity_id();
         let opened = cx.try_global::<Opened>().is_some_and(|opened| opened.0.contains(&key));
         if finished && !opened {
-            return self.render_team_folded(started, t, cx);
+            let stopped = session.subagents().iter().filter(|agent| agent.parent.is_none() && tasks::aborted(&agent.status)).count();
+            return self.render_team_folded(started, stopped, t, cx);
         }
         let workers: Vec<Option<Entity<AgentSession>>> =
             rows.iter()
@@ -321,9 +323,9 @@ impl TaskView {
             .into_any_element()
     }
 
-    /// "› 👥 3 agents finished · 6m 12s · 12 messages": a click opens the card
-    /// again.
-    fn render_team_folded(&self, started: usize, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    /// "› 👥 3 agents finished · 6m 12s · 12 messages" ("2 agents stopped"
+    /// when the task's stop cut them off): a click opens the card again.
+    fn render_team_folded(&self, started: usize, stopped: usize, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let session = self.session.read(cx);
         let workers: Vec<&AgentSession> = session.subagents().iter().filter_map(|agent| session.worker_session(&agent.name)).map(|worker| worker.read(cx)).collect();
         let mut transcripts: Vec<&[Item]> = vec![session.items()];
@@ -336,7 +338,7 @@ impl TaskView {
         if sent > 0 {
             rest.push(steps::count(sent, "message", "messages"));
         }
-        let title = if started == 1 { "1 agent finished".to_string() } else { format!("{started} agents finished") };
+        let title = folded_title(started, stopped);
         let rest: String = rest.into_iter().map(|part| format!(" · {part}")).collect();
         let key = self.session.entity_id();
         let hover = t.veil(0x0d);
@@ -379,6 +381,17 @@ impl TaskView {
         let position = point(anchor.right() + px(3.), anchor.bottom() + px(6.));
         let menu = cx.new(|cx| Menu::new(items, position, Anchor::TopRight, window, cx));
         self.open_menu(menu, window, cx);
+    }
+}
+
+/// The folded team's title: how many agents it started, and how many of
+/// them the task's stop cut off.
+fn folded_title(started: usize, stopped: usize) -> String {
+    let agents = if started == 1 { "1 agent".to_string() } else { format!("{started} agents") };
+    match stopped {
+        0 => format!("{agents} finished"),
+        _ if stopped >= started => format!("{agents} stopped"),
+        stopped => format!("{agents} · {stopped} stopped"),
     }
 }
 
@@ -454,5 +467,13 @@ mod tests {
         let lead = vec![call("message: Worker"), call("read: a.rs")];
         let worker = vec![call("ask_agent: Reviewer: ok?"), call("answer"), call("inbox")];
         assert_eq!(messages(&[lead.as_slice(), worker.as_slice()]), 3);
+    }
+
+    #[test]
+    fn a_team_the_stop_cut_off_says_stopped_not_finished() {
+        assert_eq!(folded_title(3, 0), "3 agents finished");
+        assert_eq!(folded_title(1, 0), "1 agent finished");
+        assert_eq!(folded_title(2, 2), "2 agents stopped");
+        assert_eq!(folded_title(3, 1), "3 agents · 1 stopped");
     }
 }
