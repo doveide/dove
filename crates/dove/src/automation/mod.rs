@@ -340,7 +340,7 @@ fn serve(file: &Stream, jobs: &smol::channel::Sender<Job>, captures: &Captures) 
             #[cfg(frame_tap)]
             Command::RecordStop => Ok(record::stop()),
             #[cfg(not(frame_tap))]
-            Command::Record { .. } | Command::RecordStop => Err("`record` needs GPUI's frame tap, which only its Windows platform has".into()),
+            Command::Record { .. } | Command::RecordStop => Err("`record` works on Windows only: it needs GPUI's frame tap, which only its Windows platform has".into()),
             command => on_ui(jobs, Work::Run(window, command)),
         };
         if !write(protocol::response(id.as_ref(), result)) {

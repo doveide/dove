@@ -643,6 +643,21 @@ fn spec(
 /// What a project-scoped command says while no project is open.
 pub const NEEDS_PROJECT: &str = "needs a project: open a folder first";
 
+/// What Run tests says in a project no test runner serves.
+pub const NO_TESTS: &str = "no tests here: no test runner found in this project";
+
+/// Mark the commands that run tests [`CommandSpec::unavailable`]: the
+/// project has none (an empty folder, a README).
+pub fn no_tests(commands: &mut [CommandSpec]) {
+    use std::any::TypeId;
+    for command in commands {
+        let id = command.action.as_any().type_id();
+        if command.unavailable.is_none() && (id == TypeId::of::<TestProject>() || id == TypeId::of::<RerunFailedTests>()) {
+            command.unavailable = Some(SharedString::new_static(NO_TESTS));
+        }
+    }
+}
+
 /// Whether `action` works with no project open (the empty window): the
 /// palette, opening a project or a window, settings, the
 /// welcome and the theme. Everything else works in a project's folder.

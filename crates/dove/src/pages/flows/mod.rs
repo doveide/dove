@@ -47,26 +47,52 @@ use crate::{
 
 pub use dialog::{is_open as dialog_open, overlay};
 
-/// Whether the Agents view shows Flows rather than the board.
+/// The projects (by folder) whose Agents view shows Flows rather than the
+/// board, and whether the next showing of the Agents view asked for Flows.
 #[derive(Default)]
-struct Shown(bool);
+struct Shown {
+    roots: std::collections::HashSet<PathBuf>,
+    requested: bool,
+}
 
 impl Global for Shown {}
 
-pub fn shown(cx: &App) -> bool {
-    cx.try_global::<Shown>().is_some_and(|shown| shown.0)
+/// Whether the Agents view of the project at `root` shows Flows.
+pub fn shown(root: &Path, cx: &App) -> bool {
+    cx.try_global::<Shown>().is_some_and(|shown| shown.roots.contains(root))
 }
 
-/// Show the Flows page (or the board) in the Agents view.
+/// Show the Flows page (or the board) in the Agents view of the project in
+/// front; another project's stays as it was.
 pub fn show(flows: bool, cx: &mut App) {
-    cx.set_global(Shown(flows));
+    let Some(root) = cx.try_global::<PaneDeps>().map(|deps| deps.project.read(cx).root().to_path_buf()) else { return };
+    let shown = cx.default_global::<Shown>();
+    if flows {
+        shown.roots.insert(root);
+    } else {
+        shown.roots.remove(&root);
+    }
     cx.refresh_windows();
+}
+
+/// The Agents view comes to the front (Ctrl 2, its tab, a notice's Open
+/// task): from another view it shows the board, where what you type next
+/// starts a task, unless what brought it there asked for Flows ([`open`]).
+/// `in_front`: it already showed.
+pub fn entering(in_front: bool, cx: &mut App) {
+    let requested = cx.try_global::<Shown>().is_some_and(|shown| shown.requested);
+    if requested {
+        cx.default_global::<Shown>().requested = false;
+    } else if !in_front {
+        show(false, cx);
+    }
 }
 
 /// The Agents view on Flows: the board's "Flows", the flow chip's "Edit
 /// flows", the flow editor's "‹ Flows".
 pub fn open(window: &mut Window, cx: &mut App) {
     show(true, cx);
+    cx.default_global::<Shown>().requested = true;
     if let Some(page) = cx.try_global::<Current>().and_then(|current| current.0.upgrade()) {
         page.update(cx, |page, cx| page.go(Route::List, cx));
     }
