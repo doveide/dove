@@ -1,10 +1,11 @@
 # Automation
 
 `DOVE_AUTOMATION=1 dove <folder>` serves the named pipe `\\.\pipe\dove-automation-<pid>` on
-Windows and the socket `dove-automation-<pid>.sock` in `$XDG_RUNTIME_DIR` (else `$TMPDIR`) on
-macOS and Linux (the name is printed to stderr; `record` is Windows only; `screenshot` needs X11
-on Linux) for scripted sessions that drive the real UI without OS input, e.g.
-while the desktop is locked. Each request is one JSON line. Input goes through the window's
+Windows and the socket `dove-automation-<pid>.sock` in `$XDG_RUNTIME_DIR` (else `$TMPDIR`, or
+a `dove-<uid>` folder in it when other users can open it) on macOS and Linux (the name is printed
+to stderr; `record` is Windows only; `screenshot` needs X11 on Linux) for scripted sessions that
+drive the real UI without OS input, e.g. while the desktop is locked; a client talks only to a
+dove running as the same user. Each request is one JSON line. Input goes through the window's
 own input paths (synthesized key and mouse events), and after each step the harness waits for
 the window to draw. A test instance's home folder (where dove reads `~/.ssh`,
 `~/.claude.json` and the like) is `DOVE_HOME` when set: Windows reports the real profile

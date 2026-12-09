@@ -6,10 +6,16 @@ use std::{
     ffi::c_void,
     fs::{File, OpenOptions},
     io,
-    os::windows::{ffi::OsStrExt, io::FromRawHandle},
+    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt as _, io::FromRawHandle},
     path::{Path, PathBuf},
     ptr,
     time::{Duration, Instant},
+};
+
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, HANDLE, LocalFree},
+    Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser},
+    System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION},
 };
 
 pub type Stream = File;
@@ -27,6 +33,9 @@ const BUFFER_SIZE: u32 = 64 * 1024;
 const ERROR_PIPE_CONNECTED: i32 = 535;
 /// Every instance of the pipe is serving another client.
 const ERROR_PIPE_BUSY: i32 = 231;
+/// What a server may do with a client's identity: learn it, never act as
+/// it (`SecurityIdentification << 16`).
+const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -41,6 +50,12 @@ unsafe extern "system" {
         security_attributes: *const c_void,
     ) -> *mut c_void;
     fn ConnectNamedPipe(pipe: *mut c_void, overlapped: *mut c_void) -> i32;
+    fn GetNamedPipeServerProcessId(pipe: *mut c_void, server_process_id: *mut u32) -> i32;
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
 }
 
 pub fn dir() -> PathBuf {
@@ -51,15 +66,19 @@ pub fn file_name(name: &str) -> String {
     name.to_owned()
 }
 
+/// Open the pipe, and keep it only when its server runs as this user.
 pub fn connect(path: &Path, wait: Duration) -> io::Result<Stream> {
     let deadline = Instant::now() + wait;
     loop {
-        match OpenOptions::new().read(true).write(true).open(path) {
+        match OpenOptions::new().read(true).write(true).security_qos_flags(SECURITY_IDENTIFICATION).open(path) {
             Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
                 if Instant::now() >= deadline {
                     return Err(io::Error::new(io::ErrorKind::TimedOut, format!("{} stayed busy", path.display())));
                 }
                 std::thread::sleep(Duration::from_millis(25));
+            },
+            Ok(pipe) if !super::same_user(server_user(&pipe), current_user()) => {
+                return Err(super::served_by_another_user(path));
             },
             opened => return opened,
         }
@@ -142,7 +161,64 @@ fn connect_instance(instance: &File) -> io::Result<()> {
     Ok(())
 }
 
-/// The signed-in user's name.
+/// The signed-in user: their SID, which names one account across machines
+/// and domains (the user name only when Windows doesn't tell the SID).
 pub fn user() -> String {
-    std::env::var("USERNAME").unwrap_or_default()
+    current_user().unwrap_or_else(|| std::env::var("USERNAME").unwrap_or_default())
+}
+
+/// The SID of the user this process runs as.
+fn current_user() -> Option<String> {
+    // SAFETY: the pseudo handle of this process needs no closing.
+    process_user(unsafe { GetCurrentProcess() })
+}
+
+/// The SID of the user the process serving `pipe` runs as.
+fn server_user(pipe: &File) -> Option<String> {
+    use std::os::windows::io::AsRawHandle;
+    let mut pid = 0u32;
+    // SAFETY: a valid pipe handle and a `u32` that outlive the calls; the
+    // process handle is opened and closed here.
+    unsafe {
+        if GetNamedPipeServerProcessId(pipe.as_raw_handle(), &raw mut pid) == 0 {
+            return None;
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let user = process_user(process);
+        CloseHandle(process);
+        user
+    }
+}
+
+/// The SID (`S-1-5-21-...`) of the user `process` runs as.
+fn process_user(process: HANDLE) -> Option<String> {
+    // SAFETY: the token is opened and closed here; the buffer is as large as
+    // said and aligned for a `TOKEN_USER`; the string `ConvertSidToStringSidW`
+    // makes ends with a NUL and is freed here.
+    unsafe {
+        let mut token: HANDLE = ptr::null_mut();
+        if OpenProcessToken(process, TOKEN_QUERY, &raw mut token) == 0 {
+            return None;
+        }
+        // u64s, so that the `TOKEN_USER` in it is aligned.
+        let mut buffer = [0u64; 16];
+        let mut len = 0u32;
+        let read = GetTokenInformation(token, TokenUser, buffer.as_mut_ptr().cast(), size_of_val(&buffer) as u32, &raw mut len);
+        CloseHandle(token);
+        if read == 0 {
+            return None;
+        }
+        let sid = (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        let mut text: *mut u16 = ptr::null_mut();
+        if ConvertSidToStringSidW(sid, &raw mut text) == 0 {
+            return None;
+        }
+        let len = (0..).take_while(|&ix| *text.add(ix) != 0).count();
+        let user = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+        LocalFree(text.cast());
+        Some(user)
+    }
 }

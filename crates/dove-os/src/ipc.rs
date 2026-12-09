@@ -2,8 +2,10 @@
 //! ([`scheme`]).
 //!
 //! An [`Endpoint`] is a named pipe (`\\.\pipe\<name>`) on Windows and a Unix
-//! socket (`<runtime dir>/<name>.sock`, the runtime dir being
-//! `XDG_RUNTIME_DIR` or else the temporary folder) elsewhere. Both carry a
+//! socket (`<runtime dir>/<name>.sock`, the runtime dir being a folder only
+//! the user can open: `XDG_RUNTIME_DIR` or else the temporary folder, or a
+//! `dove-<uid>` folder in it when it is shared) elsewhere. A client talks
+//! only to a server that runs as the same user. Both carry a
 //! byte stream in each direction ([`Stream`]); one [`Listener`] serves
 //! connections one at a time, each handed to its caller.
 
@@ -39,7 +41,7 @@ impl Endpoint {
     }
 
     /// `<name>-<user>`: one per user of the machine (named pipes are shared
-    /// by every session).
+    /// by every session; the user is their SID there).
     pub fn for_user(name: &str) -> Self {
         Self::for_name(&format!("{name}-{}", user_part(&imp::user())))
     }
@@ -49,8 +51,9 @@ impl Endpoint {
         &self.path
     }
 
-    /// Connect to whoever listens. On Windows a pipe whose every instance is
-    /// serving another client is retried for up to `wait`.
+    /// Connect to whoever listens, when it runs as this user. On Windows a
+    /// pipe whose every instance is serving another client is retried for
+    /// up to `wait`.
     pub fn connect(&self, wait: Duration) -> io::Result<Stream> {
         imp::connect(&self.path, wait).map(Stream)
     }
@@ -65,7 +68,12 @@ impl Endpoint {
     /// start with `prefix` and are being served now.
     pub fn list(prefix: &str) -> io::Result<Vec<String>> {
         let dir = imp::dir();
-        let mut names: Vec<String> = std::fs::read_dir(&dir)?
+        let entries = match std::fs::read_dir(&dir) {
+            // No endpoint was ever served here.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            entries => entries?,
+        };
+        let mut names: Vec<String> = entries
             .filter_map(Result::ok)
             .filter_map(|entry| endpoint_name(entry.file_name().to_str()?, prefix).map(str::to_owned))
             // A socket outlives its process: only the ones that answer.
@@ -80,6 +88,20 @@ impl Endpoint {
 /// `user` reduced to what is safe in an endpoint name.
 fn user_part(user: &str) -> String {
     user.chars().filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_').collect()
+}
+
+/// Whether the user a server runs as (`theirs`, when the OS told) is this
+/// one (`ours`).
+fn same_user<T: PartialEq>(theirs: Option<T>, ours: Option<T>) -> bool {
+    theirs.is_some() && theirs == ours
+}
+
+/// Why a client didn't talk to the server at `path`.
+fn served_by_another_user(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("{} is served by a program running as another user, so dove doesn't talk to it", path.display()),
+    )
 }
 
 /// The endpoint name behind a directory entry `file`, when it starts with
@@ -204,5 +226,18 @@ mod tests {
         drop(server.join().unwrap());
         assert!(!Endpoint::list("dove-os-test-").unwrap().contains(&name));
         assert!(Endpoint::for_name(&format!("{name}-none")).connect(Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn only_a_server_of_the_same_user_is_talked_to() {
+        assert!(same_user(Some(501), Some(501)));
+        assert!(!same_user(Some(0), Some(501)), "another user's");
+        assert!(!same_user(None, Some(501)), "the OS didn't say whose");
+        assert!(!same_user::<u32>(None, None));
+        let sid = "S-1-5-21-1004336348-1177238915-682003330-1001";
+        assert!(same_user(Some(sid), Some(sid)));
+        assert!(!same_user(Some("S-1-5-21-1004336348-1177238915-682003330-1002"), Some(sid)));
+        // A SID is safe in a pipe name as it is.
+        assert_eq!(user_part(sid), sid);
     }
 }
