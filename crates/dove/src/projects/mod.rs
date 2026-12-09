@@ -898,9 +898,7 @@ impl ProjectShell {
     /// now, so the next launch doesn't open this one again, even when dove
     /// then quits with no window open and saves nothing more (macOS).
     fn closing_window(&self, cx: &mut App) {
-        let windows = cx.default_global::<WindowSets>();
-        forget_window(&mut windows.0, &self.weak.entity_id());
-        let kept = windows_to_keep(&windows.0);
+        let Some(kept) = kept_after_close(self.weak.entity_id(), cx) else { return };
         if cx.has_global::<Isolated>() {
             return;
         }
@@ -2178,9 +2176,34 @@ fn ask_windows<T: 'static>(windows: Vec<(AnyWindowHandle, Entity<T>)>, ready: im
 /// Every window answered: do what the quit does.
 fn finish_quit(cx: &mut App) {
     let then = cx.remove_global::<Quitting>().then;
+    // From here windows go with dove: the quit's own save keeps them.
+    cx.set_global(QuitUnderway);
     if let Some(then) = then {
         then(cx);
     }
+}
+
+/// Every window answered and dove quits (or restarts): windows closing
+/// from here are no window closed by hand.
+struct QuitUnderway;
+
+impl Global for QuitUnderway {}
+
+/// Whether dove is quitting: a quit's questions are open, or answered.
+fn quitting(cx: &App) -> bool {
+    cx.has_global::<Quitting>() || cx.has_global::<QuitUnderway>()
+}
+
+/// What the other windows are once window `id` closed by hand, for the
+/// next launch to open again; `None` while dove quits, when the quit's own
+/// save (every window, this one too) keeps them and nothing changes here.
+fn kept_after_close(id: EntityId, cx: &mut App) -> Option<Vec<model::WindowProjects>> {
+    if quitting(cx) {
+        return None;
+    }
+    let windows = cx.default_global::<WindowSets>();
+    forget_window(&mut windows.0, &id);
+    Some(windows_to_keep(&windows.0))
 }
 
 /// The shell `id` answered for the quit: go on with it.
@@ -2467,6 +2490,26 @@ mod root_tests {
         assert_eq!(windows_to_keep(&sets), [window("/b")]);
         forget_window(&mut sets, &3);
         assert!(windows_to_keep(&sets).is_empty(), "the last other window closed: none comes back");
+    }
+
+    /// A window closed by hand leaves the others to come back; one closing
+    /// while dove quits changes nothing: the quit's own save keeps every
+    /// window, whatever the platform does with them as it quits.
+    #[test]
+    fn a_window_closing_while_dove_quits_leaves_the_kept_windows_alone() {
+        use gpui_kit::AppContext as _;
+        let window = |root: &str| WindowProjects { open: vec![root.into()], active: Some(root.into()) };
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            let (a, b) = (cx.new(|_| ()).entity_id(), cx.new(|_| ()).entity_id());
+            cx.set_global(super::WindowSets(vec![(a, false, window("/a")), (b, false, window("/b"))]));
+            assert_eq!(super::kept_after_close(a, cx), Some(vec![window("/b")]), "closed by hand");
+            super::begin_quit(|_| {}, |_| {}, cx);
+            assert_eq!(super::kept_after_close(b, cx), None, "a quit's questions are open");
+            super::finish_quit(cx);
+            assert_eq!(super::kept_after_close(b, cx), None, "the quit goes on");
+            assert_eq!(super::windows_to_keep(&cx.global::<super::WindowSets>().0), [window("/b")], "still kept for the quit's save");
+        });
     }
 
     #[test]
