@@ -214,6 +214,8 @@ struct Setup {
     mcp: Option<Arc<crate::mcp::McpHub>>,
     /// Pause on a trouble that can be waited out, as the app does.
     pause_on_trouble: bool,
+    /// How often a pause looks for the provider coming back.
+    try_every: Option<Duration>,
 }
 
 impl Setup {
@@ -230,6 +232,7 @@ impl Setup {
             overrides: Overrides::default(),
             mcp: None,
             pause_on_trouble: false,
+            try_every: None,
         }
     }
 }
@@ -279,6 +282,9 @@ impl Harness {
             hooks.keep_warm_after = after;
         }
         hooks.pause_on_trouble = setup.pause_on_trouble;
+        if let Some(every) = setup.try_every {
+            hooks.try_every = every;
+        }
         let refreshes = Arc::new(Mutex::new(Vec::new()));
         let sent = refreshes.clone();
         hooks.refreshing = Arc::new(move |ctx: &Context, idle| sent.lock().unwrap().push((ctx.clone(), idle)));
@@ -5433,4 +5439,73 @@ fn stopping_one_command_kills_it_and_the_turn_goes_on() {
     assert_eq!(last.status, ToolStatus::Failed);
     assert!(last.output.starts_with("Interrupted: the user stopped"), "{}", last.output);
     assert_eq!(requests.iter().filter(|ctx| !is_title(ctx)).count(), 2, "the model was asked again after the stop");
+}
+
+/// A model that keeps looping ends its turn where an app would pause: the
+/// loop is not an outage to wait out and send again.
+#[test]
+fn a_model_that_keeps_looping_ends_its_turn_without_a_pause() {
+    let loop_error = "Thinking loop detected: the model repeated near-identical content (x). Treating as a stream stall and retrying.";
+    let mut setup = Setup::new(move |ctx, _opts, sink| {
+        if !title_reply(ctx, sink) {
+            let _ = sink(StreamEvent::Done(message(Vec::new(), StopReason::Error, Some(loop_error))));
+        }
+    });
+    setup.retry_delay = Some(Arc::new(|_| Duration::from_millis(5)));
+    setup.pause_on_trouble = true;
+    let mut h = Harness::start(setup);
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "fix it".into(), attachments: Vec::new() });
+    h.until("failed", |event| matches!(event, Event::Status(Status::Failed(error)) if error.starts_with("Thinking loop detected")));
+    assert!(!h.seen.iter().any(|e| matches!(e, Event::ApprovalRequested(asked) if asked.id.contains("pause-"))), "paused on a loop");
+    assert_eq!(h.requests().iter().filter(|ctx| !is_title(ctx)).count(), 3, "the first try and two resamples");
+}
+
+/// A provider that answers every request with the same server error while
+/// its host answers: the paused request goes again by itself a few times,
+/// once each, then waits for you instead of being sent without end.
+#[test]
+fn an_outage_that_never_clears_is_sent_again_only_so_often() {
+    // The provider's host answers (404) through the HTTP client.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut buf = [0u8; 4096];
+            let _ = std::io::Read::read(&mut stream, &mut buf);
+            let _ = std::io::Write::write_all(&mut stream, b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    let up = Arc::new(AtomicBool::new(false));
+    let answers = up.clone();
+    let mut setup = Setup::new(move |ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        if answers.load(Ordering::SeqCst) {
+            reply(sink, vec![text("Back.")], StopReason::Stop);
+        } else {
+            let _ = sink(StreamEvent::Done(message(Vec::new(), StopReason::Error, Some("HTTP 503: service unavailable"))));
+        }
+    });
+    setup.retry_delay = Some(Arc::new(|_| Duration::from_millis(1)));
+    setup.pause_on_trouble = true;
+    setup.try_every = Some(Duration::from_millis(20));
+    setup.models = vec![Model { base_url: base_url.into(), ..model() }];
+    let mut h = Harness::start(setup);
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "hello".into(), attachments: Vec::new() });
+    h.until("the last pause", |e| matches!(e, Event::ItemAdded(Item::Notice { text, .. }) if text.starts_with("Tried again 3 times")));
+    let sent = |h: &Harness| h.requests().iter().filter(|ctx| !is_title(ctx)).count();
+    let tries = dove_llm::http::MAX_RETRIES as usize + 1;
+    assert_eq!(sent(&h), tries + 3, "the retries, then one request for each of three resumes");
+    // It waits for you: the request goes no more.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(sent(&h), tries + 3);
+    // Try again still sends it.
+    up.store(true, Ordering::SeqCst);
+    h.send(Command::Resume);
+    h.until_status(Status::Done);
+    assert_eq!(sent(&h), tries + 4);
 }

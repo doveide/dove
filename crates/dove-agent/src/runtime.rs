@@ -109,6 +109,9 @@ pub(crate) struct Hooks {
     /// A request that can't go on (a key, an outage) pauses and asks
     /// (`agent_loop::pausing`); off in unit tests, which expect the failure.
     pub pause_on_trouble: bool,
+    /// How often a pause looks for the provider or the network coming back
+    /// ("Dove tries every minute").
+    pub try_every: Duration,
 }
 
 impl Default for Hooks {
@@ -121,6 +124,7 @@ impl Default for Hooks {
             refreshing: Arc::new(|_, _| {}),
             wait_limits: crate::tools::waiting::Limits::default(),
             pause_on_trouble: !cfg!(test),
+            try_every: Duration::from_secs(60),
         }
     }
 }
