@@ -1,8 +1,8 @@
 //! X11 through x11rb's pure-Rust connection: EWMH for stacking and the
 //! active window, the SHAPE extension's input region, RandR monitors,
-//! `GetImage` captures. Desktop units are physical pixels. Under Wayland
-//! (GPUI's choice whenever `WAYLAND_DISPLAY` is set) every call is
-//! [`WAYLAND`].
+//! `GetImage` captures. Desktop units are physical pixels. In a Wayland
+//! session (`crate::wayland`, the one check computer use makes too) every
+//! call is [`WAYLAND`].
 
 use std::{fmt::Display, sync::LazyLock};
 
@@ -35,7 +35,7 @@ struct X11 {
 
 /// This process's connection to the X server, made on first use.
 static CONNECTION: LazyLock<Option<X11>> = LazyLock::new(|| {
-    if wayland() {
+    if crate::wayland() {
         return None;
     }
     match x11rb::connect(None) {
@@ -51,12 +51,7 @@ static CONNECTION: LazyLock<Option<X11>> = LazyLock::new(|| {
 });
 
 fn x11() -> Result<&'static X11> {
-    CONNECTION.as_ref().ok_or(if wayland() { WAYLAND } else { Error::Unsupported("no X server (DISPLAY)") })
-}
-
-/// A Wayland session, where GPUI opens Wayland windows.
-fn wayland() -> bool {
-    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty())
+    CONNECTION.as_ref().ok_or(if crate::wayland() { WAYLAND } else { Error::Unsupported("no X server (DISPLAY)") })
 }
 
 fn os(error: impl Display) -> Error {

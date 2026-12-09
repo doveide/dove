@@ -98,6 +98,17 @@ impl Rect {
     }
 }
 
+/// Whether a window takes the pointer at `point`, a point of `area` (its box
+/// on screen, `border` pixels of border included): its input region `input`
+/// (rectangles from the window's origin, inside the border) holds the point.
+/// A click-through window's region is empty: the click goes on below it.
+// Only X11 says its windows' input regions.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn input_holds(area: Rect, border: i32, input: &[Rect], point: (i32, i32)) -> bool {
+    let at = (point.0 - area.x - border, point.1 - area.y - border);
+    input.iter().any(|rect| rect.contains(at))
+}
+
 /// Pixels, top-down, four bytes (RGBA) each.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Image {
@@ -641,5 +652,19 @@ mod tests {
         assert!(top_windows(&[]).is_empty());
         let soon = Instant::now() + std::time::Duration::from_millis(100);
         assert!(!is_open(0) && !exists(0) && controls(0, soon).is_none() && print_window(0).is_none() && frame(0).is_none());
+    }
+
+    #[test]
+    fn a_click_lands_only_inside_the_input_region() {
+        // A window at (100, 50) with a 2-pixel border.
+        let area = Rect { x: 100, y: 50, w: 204, h: 104 };
+        let whole = [Rect { x: -2, y: -2, w: 204, h: 104 }];
+        assert!(input_holds(area, 2, &whole, (100, 50)) && input_holds(area, 2, &whole, (303, 153)));
+        // dove's outline takes nothing: the click is the window's below it.
+        assert!(!input_holds(area, 2, &[], (150, 100)));
+        // The dock takes its cards, not the transparent margin around them.
+        let card = [Rect { x: 20, y: 10, w: 50, h: 30 }];
+        assert!(input_holds(area, 2, &card, (122, 62)));
+        assert!(!input_holds(area, 2, &card, (121, 62)) && !input_holds(area, 2, &card, (172, 62)));
     }
 }
