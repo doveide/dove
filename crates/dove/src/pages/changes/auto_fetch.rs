@@ -28,6 +28,37 @@ pub fn is_due(minutes: u64, last: Option<SystemTime>, now: SystemTime) -> bool {
     }
 }
 
+/// Look at `projects` (each with its minutes) at `now`: fetch those due.
+/// `known` is when each was last seen fetched or tried: one not due by it
+/// is passed over without asking git. Returns what is known now, by
+/// project: when it last fetched, or `now` for one fetched or tried (a
+/// project without a remote waits its minutes, as a failed fetch does).
+fn look_at(
+    projects: Vec<(PathBuf, u64)>,
+    known: &HashMap<PathBuf, SystemTime>,
+    now: SystemTime,
+    last_fetch: impl Fn(&std::path::Path) -> Option<SystemTime>,
+    has_remote: impl Fn(&std::path::Path) -> bool,
+    fetch: impl Fn(&std::path::Path),
+) -> Vec<(PathBuf, SystemTime)> {
+    let mut seen = Vec::new();
+    for (root, minutes) in projects {
+        if !is_due(minutes, known.get(&root).copied(), now) {
+            continue;
+        }
+        let last = last_fetch(&root);
+        if !is_due(minutes, last, now) {
+            seen.extend(last.map(|last| (root, last)));
+            continue;
+        }
+        if has_remote(&root) {
+            fetch(&root);
+        }
+        seen.push((root, now));
+    }
+    seen
+}
+
 /// Start looking, for as long as dove runs. Call once at startup.
 pub fn start(cx: &mut App) {
     cx.spawn(async move |cx| {
@@ -47,27 +78,23 @@ pub fn start(cx: &mut App) {
             if projects.is_empty() {
                 continue;
             }
-            let attempts = tried.clone();
-            let fetched: Vec<PathBuf> = cx
+            let known = tried.clone();
+            let seen: Vec<(PathBuf, SystemTime)> = cx
                 .background_executor()
                 .spawn(async move {
-                    let now = SystemTime::now();
-                    let mut fetched = Vec::new();
-                    for (root, minutes) in projects {
-                        let last = dove_git::sync::last_fetch(&root).map(|fetch| fetch.at).into_iter().chain(attempts.get(&root).copied()).max();
-                        if !is_due(minutes, last, now) || !dove_git::sync::remotes(&root).is_ok_and(|remotes| !remotes.is_empty()) {
-                            continue;
-                        }
-                        let _ = dove_git::stack::fetch(&root);
-                        fetched.push(root);
-                    }
-                    fetched
+                    look_at(
+                        projects,
+                        &known,
+                        SystemTime::now(),
+                        |root| dove_git::sync::last_fetch(root).map(|fetch| fetch.at),
+                        |root| dove_git::sync::remotes(root).is_ok_and(|remotes| !remotes.is_empty()),
+                        |root| {
+                            let _ = dove_git::stack::fetch(root);
+                        },
+                    )
                 })
                 .await;
-            let now = SystemTime::now();
-            for root in fetched {
-                tried.insert(root, now);
-            }
+            tried.extend(seen);
         }
     })
     .detach();
@@ -88,5 +115,63 @@ mod tests {
         assert!(is_due(1, ago(30), now));
         assert!(!is_due(0, None, now), "never: not even the first time");
         assert!(!is_due(15, Some(now + Duration::from_secs(60)), now), "a clock that went back waits");
+    }
+
+    #[test]
+    fn a_project_without_a_remote_is_asked_again_only_once_its_minutes_are_up() {
+        let asked = std::cell::Cell::new(0);
+        let fetched = std::cell::Cell::new(0);
+        let root = PathBuf::from("/no-remote");
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let mut known = HashMap::new();
+        // Ten minutes of ticks, fetching every 5 minutes.
+        for tick in 0..20 {
+            let now = start + TICK * tick;
+            let seen = look_at(
+                vec![(root.clone(), 5)],
+                &known,
+                now,
+                |_| {
+                    asked.set(asked.get() + 1);
+                    None
+                },
+                |_| {
+                    asked.set(asked.get() + 1);
+                    false
+                },
+                |_| fetched.set(fetched.get() + 1),
+            );
+            known.extend(seen);
+        }
+        // Two git processes at 0 and 5 minutes; it was two every tick (40).
+        assert_eq!(asked.get(), 4);
+        assert_eq!(fetched.get(), 0);
+    }
+
+    #[test]
+    fn a_project_fetched_lately_is_not_asked_until_its_minutes_are_up() {
+        let asked = std::cell::Cell::new(0);
+        let fetched = std::cell::Cell::new(0);
+        let root = PathBuf::from("/fetched");
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let mut known = HashMap::new();
+        for tick in 0..20 {
+            let now = start + TICK * tick;
+            let seen = look_at(
+                vec![(root.clone(), 5)],
+                &known,
+                now,
+                |_| {
+                    asked.set(asked.get() + 1);
+                    Some(start - Duration::from_secs(60))
+                },
+                |_| true,
+                |_| fetched.set(fetched.get() + 1),
+            );
+            known.extend(seen);
+        }
+        // Read at 0 (fetched a minute ago), at 4 minutes (due: fetched), then at 9.
+        assert_eq!(fetched.get(), 2);
+        assert_eq!(asked.get(), 3);
     }
 }

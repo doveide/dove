@@ -139,6 +139,9 @@ pub struct ChangesPage {
     reading: Option<Task<()>>,
     /// Read again once the running read is done.
     read_again: bool,
+    /// How many files the repository at the root tracks, for "Checking N
+    /// files": read once, off the UI thread (0 until then).
+    tracked_files: Option<(PathBuf, usize)>,
     /// The working tree against the index, and the index against `HEAD`.
     working: Option<Entity<ChangeSet>>,
     staged: Option<Entity<ChangeSet>>,
@@ -219,6 +222,7 @@ impl ChangesPage {
             snapshot: None,
             reading: None,
             read_again: false,
+            tracked_files: None,
             working: None,
             staged: None,
             picked: None,

@@ -182,12 +182,13 @@ pub fn pr_prompt(messages: &[String], files: &Comparison) -> String {
 }
 
 impl ChangesPage {
-    /// The checked-out branch: as Branches read it, else from git.
-    fn current_branch_name(&self) -> Option<String> {
+    /// The checked-out branch: as Branches read it, else as the project's
+    /// last git status read it (none of its own: stashes ask in render).
+    fn current_branch_name(&self, cx: &App) -> Option<String> {
         if let Some(Ok(branches)) = &self.side.branches {
             return branches.local.iter().find(|branch| branch.current).map(|branch| branch.name.clone());
         }
-        self.root.as_deref().and_then(|root| dove_git::read_state(root).ok()).map(|state| state.branch.name).filter(|name| !name.is_empty() && name != "HEAD")
+        self.deps.project.read(cx).git().map(|state| state.branch.name.clone()).filter(|name| !name.is_empty() && name != "HEAD")
     }
 
     /// Switch to `branch`; with changes not committed, ask what to do with
@@ -200,7 +201,7 @@ impl ChangesPage {
         if ask.files.is_empty() {
             return self.switch_carrying(ask, window, cx);
         }
-        ask.from = self.current_branch_name();
+        ask.from = self.current_branch_name(cx);
         self.side.work.ask = Some(Ask::Switch(ask));
         cx.notify();
     }
@@ -308,7 +309,7 @@ impl ChangesPage {
     /// and description from the commits.
     pub(super) fn ask_open_pr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone() else { return };
-        let Some(head) = self.current_branch_name() else {
+        let Some(head) = self.current_branch_name(cx) else {
             Self::fail(window, cx, "Check out a branch first: a pull request is opened from one.");
             return;
         };
@@ -504,7 +505,7 @@ impl ChangesPage {
 
     /// Compare the checked-out branch with `other`.
     pub(super) fn compare_with(&mut self, other: String, cx: &mut Context<Self>) {
-        let Some(head) = self.current_branch_name() else { return };
+        let Some(head) = self.current_branch_name(cx) else { return };
         self.side.work.compare = Some(Compare { base: other, head, read: None, reading: None });
         self.read_compare(cx);
     }
@@ -533,7 +534,7 @@ impl ChangesPage {
         if self.side.work.stashes.is_empty() {
             return None;
         }
-        let current = self.current_branch_name();
+        let current = self.current_branch_name(cx);
         let now = super::gitkit::now_unix();
         let mut section = div().flex().flex_col().child(
             div().flex().flex_none().items_center().pt(px(12.)).pb(px(4.)).px(px(14.)).child(crate::kit::section_label(format!("Put aside \u{b7} {}", self.side.work.stashes.len()), t.text_muted)),

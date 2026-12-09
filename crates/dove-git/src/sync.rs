@@ -922,9 +922,11 @@ pub fn remove_index_lock(root: &Path) -> Result<()> {
 /// How many files the index tracks: what a first status has to look at.
 pub fn tracked_files(root: &Path) -> usize {
     let Ok(dir) = git_dir(root) else { return 0 };
-    let Ok(bytes) = fs::read(dir.join("index")) else { return 0 };
-    // DIRC, version, then the entry count, big-endian.
-    bytes.get(8..12).map_or(0, |count| u32::from_be_bytes([count[0], count[1], count[2], count[3]]) as usize)
+    // DIRC, version, then the entry count, big-endian: the first 12 bytes of
+    // an index that is many megabytes in a big repository.
+    let mut head = [0u8; 12];
+    let Ok(()) = fs::File::open(dir.join("index")).and_then(|mut index| std::io::Read::read_exact(&mut index, &mut head)) else { return 0 };
+    u32::from_be_bytes([head[8], head[9], head[10], head[11]]) as usize
 }
 
 /// One stretch of a file with conflict markers in it.
@@ -1602,6 +1604,18 @@ mod tests {
         // 41 bytes each: about 1.2 MB of ids, past every platform's limit.
         let ids = vec![id.clone(); 30_000];
         assert_eq!(assisted(&root, &ids).unwrap()[&id], ["Worker"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_tracked_files_are_counted_from_the_index() {
+        let root = scratch("tracked");
+        assert_eq!(tracked_files(&root), 0, "no index yet");
+        commit(&root, "a.txt", "1");
+        commit(&root, "b.txt", "1");
+        fs::create_dir_all(root.join("c")).unwrap();
+        commit(&root, "c/d.txt", "1");
+        assert_eq!(tracked_files(&root), 3);
         let _ = fs::remove_dir_all(&root);
     }
 }
