@@ -89,6 +89,14 @@ fn from_cocoa(rect: NSRect, height: f64) -> Rect {
     )
 }
 
+/// A rectangle in desktop units as Cocoa's (bottom-left origin).
+fn to_cocoa(rect: Rect, height: f64) -> NSRect {
+    NSRect::new(
+        NSPoint::new(f64::from(rect.x), height - f64::from(rect.y) - f64::from(rect.h)),
+        NSSize::new(f64::from(rect.w), f64::from(rect.h)),
+    )
+}
+
 pub fn id(handle: Handle) -> Option<WindowId> {
     let window = ns_window(handle).ok()?;
     // SAFETY: a live `NSWindow`.
@@ -98,10 +106,7 @@ pub fn id(handle: Handle) -> Option<WindowId> {
 
 pub fn set_rect(handle: Handle, rect: Rect) -> Result<()> {
     let window = ns_window(handle)?;
-    let content = NSRect::new(
-        NSPoint::new(f64::from(rect.x), primary_height() - f64::from(rect.y) - f64::from(rect.h)),
-        NSSize::new(f64::from(rect.w), f64::from(rect.h)),
-    );
+    let content = to_cocoa(rect, primary_height());
     // SAFETY: a live `NSWindow`, on the main thread.
     unsafe {
         let frame: NSRect = msg_send![window, frameRectForContentRect: content];
@@ -320,4 +325,22 @@ pub fn attach_icons(_handle: Handle, _icons: &'static Icons, _light: bool) -> Re
 
 pub fn set_icon_theme(_light: bool) -> Result<()> {
     Err(Error::Unsupported("window icons: macOS shows the app bundle's icon"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Cocoa counts up from the primary screen's bottom; desktop units down
+    /// from its top. A screen above the primary one is at a negative y.
+    #[test]
+    fn cocoa_rectangles_flip_against_the_primary_screens_height() {
+        let height = 900.;
+        let window = Rect::new(10., 20., 100., 50.);
+        let cocoa = to_cocoa(window, height);
+        assert_eq!((cocoa.origin.x, cocoa.origin.y, cocoa.size.width, cocoa.size.height), (10., 830., 100., 50.));
+        assert_eq!(from_cocoa(cocoa, height), window);
+        let above = NSRect::new(NSPoint::new(-200., 900.), NSSize::new(1920., 1080.));
+        assert_eq!(from_cocoa(above, height), Rect::new(-200., -1080., 1920., 1080.));
+    }
 }

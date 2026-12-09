@@ -618,4 +618,50 @@ Active Connections
         tree.kill();
         let _ = child.wait();
     }
+
+    /// The shell leads its group: `kill_tree` ends it and the `sleep` it
+    /// started. A process that leads no group is ended alone.
+    #[cfg(unix)]
+    #[test]
+    fn kill_tree_ends_the_group_a_process_leads_or_the_process_alone() {
+        use std::{process::Stdio, time::Instant};
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 60 & wait"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = ProcessTree::prepare(&mut command).spawn().unwrap();
+        let tree = ProcessTree::adopt(&child).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while tree.live_count().is_none_or(|count| count < 2) {
+            assert!(Instant::now() < deadline, "the shell started nothing");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        kill_tree(child.id());
+        assert!(matches!(ended(child.wait().unwrap()), Ended::Signal { name: Some("SIGTERM"), .. }));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while tree.live_count() != Some(0) {
+            assert!(Instant::now() < deadline, "the sleep outlived kill_tree");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let mut alone = Command::new("sleep").arg("60").stdin(Stdio::null()).spawn().unwrap();
+        kill_tree(alone.id());
+        assert!(matches!(ended(alone.wait().unwrap()), Ended::Signal { name: Some("SIGTERM"), .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupt_is_a_ctrl_c() {
+        let mut child = Command::new("sleep").arg("60").stdin(std::process::Stdio::null()).spawn().unwrap();
+        interrupt(child.id()).unwrap();
+        assert!(matches!(ended(child.wait().unwrap()), Ended::Signal { name: Some("SIGINT"), .. }));
+        assert!(interrupt(0).is_err(), "no process 0");
+    }
+
+    /// macOS asks `lsof`, Linux reads `/proc`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_process_listening_on_a_port_is_found() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert_eq!(listening_pid(port), Some(std::process::id()));
+    }
 }
