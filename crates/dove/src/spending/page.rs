@@ -54,8 +54,9 @@ fn set_a_price(id: &'static str, t: &Tokens) -> Stateful<Div> {
         .child("Set a price")
 }
 
-/// Under today's total and beside the daily limit, while models answered
-/// today without a price: "1 model not priced isn't counted · Set a price".
+/// Under today's total and the daily limit's description, while models
+/// answered today without a price: "1 model not priced isn't counted · Set
+/// a price".
 fn unpriced_note(id: &'static str, cx: &App, t: &Tokens) -> Option<Div> {
     let count = super::unpriced_today(cx);
     (count > 0).then(|| {
@@ -564,16 +565,16 @@ fn limit_name(unit: &str) -> &'static str {
     if unit == "a day" { "daily limit" } else { "limit per task" }
 }
 
-/// The daily limit's stepper, beside what it can't count: today's answers
-/// from models without a price.
 pub fn daily_stepper(row: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
-    let t = tokens(cx);
-    let note = super::daily_setting().and_then(|_| unpriced_note("spend-limit-unpriced", cx, &t));
-    let stepper = money_stepper(row, "a day", cx);
-    match note {
-        Some(note) => div().flex().items_center().gap(px(10.)).child(note).child(stepper).into_any_element(),
-        None => stepper,
-    }
+    money_stepper(row, "a day", cx)
+}
+
+/// Under the daily limit's description, once one is set: what it can't
+/// count, today's answers from models without a price. Beside the stepper
+/// it squeezed the description to a word per line.
+pub fn daily_unpriced(_: &RowCx, cx: &mut App) -> Option<AnyElement> {
+    super::daily_setting()?;
+    unpriced_note("spend-limit-unpriced", cx, &tokens(cx)).map(IntoElement::into_any_element)
 }
 
 pub fn task_stepper(row: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {

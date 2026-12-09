@@ -1344,7 +1344,8 @@ pub fn setting_row(row: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement
     } else {
         (!setting.description.is_empty()).then(|| description(setting.description, &t).into_any_element())
     };
-    row_shell(div().child(label_line).children(under).children(error_line), control)
+    let below = setting.below.and_then(|below| below(row, cx));
+    row_shell(div().child(label_line).children(under).children(below).children(error_line), control)
         .id(ElementId::Name(group.clone()))
         .group(group)
         .into_any_element()
