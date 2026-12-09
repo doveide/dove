@@ -203,6 +203,8 @@ pub struct SearchView {
     recent_open: bool,
     recent_ix: Option<usize>,
     preview: Option<(Entity<ReplacePreview>, Subscription)>,
+    /// The preview being worked out again (see [`Self::refresh_preview`]).
+    preview_task: Option<Task<()>>,
     ai: Option<(Entity<AiReplace>, Subscription)>,
     /// Replace with AI's picks: by file, each picked line's new text.
     picks: Option<HashMap<PathBuf, HashMap<u32, String>>>,
@@ -261,7 +263,7 @@ impl SearchView {
                 } else if matches!(event, InputEvent::Change) {
                     this.picks = None;
                     this.rebuild(cx);
-                    this.refresh_preview(cx);
+                    this.refresh_preview(DEBOUNCE, cx);
                 }
             }),
             cx.subscribe(&include, |this, _, event: &InputEvent, cx| {
@@ -329,6 +331,7 @@ impl SearchView {
             recent_open: false,
             recent_ix: None,
             preview: None,
+            preview_task: None,
             ai: None,
             picks: None,
             after: None,
@@ -631,7 +634,7 @@ impl SearchView {
             self.skip_files.insert(path);
         }
         self.rebuild(cx);
-        self.refresh_preview(cx);
+        self.refresh_preview(Duration::ZERO, cx);
     }
 
     /// A line's Skip: left out of the replace, or back in.
@@ -650,7 +653,7 @@ impl SearchView {
             self.skip_lines.insert((path, line));
         }
         self.rebuild(cx);
-        self.refresh_preview(cx);
+        self.refresh_preview(Duration::ZERO, cx);
     }
 
     fn open_hit(&mut self, file_ix: usize, hit_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -770,7 +773,7 @@ impl SearchView {
             PreviewEvent::SkipFile(path) => {
                 this.skip_files.insert(path.clone());
                 this.rebuild(cx);
-                this.refresh_preview(cx);
+                this.refresh_preview(Duration::ZERO, cx);
             }
             PreviewEvent::Open(path, line) => this.open_at(path.clone(), *line, 1, window, cx),
         });
@@ -795,13 +798,49 @@ impl SearchView {
         }
     }
 
-    fn refresh_preview(&mut self, cx: &mut Context<Self>) {
+    /// Work the preview out again after `delay` (typing rests), off the UI
+    /// thread: it reads every result file. A newer one drops this one.
+    fn refresh_preview(&mut self, delay: Duration, cx: &mut Context<Self>) {
         let Some((preview, _)) = &self.preview else {
             return;
         };
-        let preview = preview.clone();
-        let files = self.preview_files(cx);
-        preview.update(cx, |preview, cx| preview.set_files(files, cx));
+        let preview = preview.downgrade();
+        let matcher = self.matcher.clone();
+        let with = self.replace.read(cx).value().to_string();
+        let expand = self.options.regex;
+        // As `preview_files`, with the open files' texts read here and the
+        // others on disk, there.
+        let jobs = self
+            .results
+            .iter()
+            .filter(|file| !self.skip_files.contains(&file.path))
+            .map(|file| {
+                let open = self.open_editor(&file.path, cx).map(|editor| editor.read(cx).text().to_string());
+                let skip: HashSet<u32> = self.skip_lines.iter().filter(|(skipped, _)| *skipped == file.path).map(|(_, line)| *line).collect();
+                let picks = self.picks.as_ref().map(|picks| picks.get(&file.path).cloned().unwrap_or_default());
+                let file = PreviewFile { path: file.path.clone(), relative: file.relative.clone(), changes: Vec::new(), matches: file.matches(), waits: self.working.get(&file.path).copied() };
+                (file, open, skip, picks)
+            })
+            .collect::<Vec<_>>();
+        self.preview_task = Some(cx.spawn(async move |_, cx| {
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+            }
+            let files = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(matcher) = matcher else { return Vec::new() };
+                    jobs.into_iter()
+                        .filter_map(|(mut file, open, skip, picks)| {
+                            let text = open.or_else(|| find::read_text(&file.path))?;
+                            file.changes = replace::line_changes(&text, &replace::edits(&text, &matcher, &with, expand, &skip, picks.as_ref()));
+                            (!file.changes.is_empty()).then_some(file)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = preview.update(cx, |preview, cx| preview.set_files(files, cx));
+        }));
     }
 
     fn close_preview(&mut self, cx: &mut Context<Self>) {
