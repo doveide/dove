@@ -72,8 +72,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   an agent in another project finishes or needs you. **All projects** shows every project
   live: approvals, agents' rings and progress, a finished agent's changes to review, recent
   agent activity, builds, tests and spend, as Live / Grid / List. The open projects and the
-  shown one are restored on launch (settings from before projects open their last folder);
-  each keeps its own layout file. Ctrl+O opens a folder as a new project.
+  shown one are restored on launch, every window's (settings from before projects open their
+  last folder); each keeps its own layout file. Ctrl+O opens a folder as a new project.
 - **Ctrl K** — the command field's dropdown under the top bar. Just opened, it lists what
   needs you (an agent's request, with Allow), where you were and what you run often. Typing
   a name lists what matches, grouped: files, the project's symbols, tasks, settings and

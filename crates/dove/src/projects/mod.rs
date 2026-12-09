@@ -400,6 +400,36 @@ pub struct Isolated;
 
 impl Global for Isolated {}
 
+/// Each window's projects as it last saved them, by its shell, in the
+/// order the windows first saved: what a save keeps of the other windows.
+#[derive(Default)]
+struct WindowSets(Vec<(EntityId, bool, model::WindowProjects)>);
+
+impl Global for WindowSets {}
+
+/// The other windows open at the last quit, each opened again on its
+/// projects, `window_size` each (the main window's projects come back with
+/// it). A project gone, or open in a window already, isn't opened again; a
+/// window with none left isn't either.
+pub fn restore_windows(window_size: Size<Pixels>, cx: &mut App) {
+    if cx.has_global::<Isolated>() {
+        return;
+    }
+    let mut stored = Settings::load().projects;
+    model::canonicalize(&mut stored, project_root);
+    let mut taken = open_roots(cx);
+    for kept in &stored.windows {
+        let set = OpenSet::of_window(kept, &taken, |root| root.is_dir() || crate::remote::is_remote(root));
+        if set.is_empty() {
+            continue;
+        }
+        taken.extend(set.roots().iter().cloned());
+        if let Err(err) = open_window(set, false, window_size, cx, |_, _| {}, |_, _, _| {}) {
+            log::warn!("could not open a window again: {err:#}");
+        }
+    }
+}
+
 /// Agents paused by closing their project's window (or the project), by
 /// project: they go on when it opens again.
 #[derive(Default)]
@@ -624,9 +654,13 @@ impl ProjectShell {
                 async {}
             }),
             cx.on_release(|this, cx| {
+                let id = this.weak.entity_id();
                 if cx.has_global::<Shells>() {
-                    let id = this.weak.entity_id();
                     cx.global_mut::<Shells>().0.retain(|(_, shell)| shell.entity_id() != id);
+                }
+                // A window closed is no window of the next save.
+                if cx.has_global::<WindowSets>() {
+                    cx.global_mut::<WindowSets>().0.retain(|(shell, ..)| *shell != id);
                 }
             }),
             cx.subscribe_in(&start, window, |this, _, event: &StartEvent, window, cx| this.start_event(event, window, cx)),
@@ -806,9 +840,10 @@ impl ProjectShell {
         window.set_window_title(&format!("dove — {name}"));
     }
 
-    /// Keep the open projects (main window, none open too) and the recent
-    /// ones. A dove run apart ([`Isolated`]) keeps none.
-    fn save(&self, cx: &App) {
+    /// Keep the open projects (main window, none open too; the other
+    /// windows' for the next launch to open again) and the recent ones. A
+    /// dove run apart ([`Isolated`]) keeps none.
+    fn save(&self, cx: &mut App) {
         if cx.has_global::<Isolated>() {
             return;
         }
@@ -819,6 +854,14 @@ impl ProjectShell {
                 stored.last_folder = Some(root.to_path_buf());
             }
         }
+        let me = self.weak.entity_id();
+        let windows = cx.default_global::<WindowSets>();
+        match windows.0.iter_mut().find(|(id, ..)| *id == me) {
+            Some(kept) => *kept = (me, self.persist, self.set.window()),
+            None => windows.0.push((me, self.persist, self.set.window())),
+        }
+        stored.projects.windows =
+            windows.0.iter().filter(|(_, persist, window)| !persist && !window.open.is_empty()).map(|(.., window)| window.clone()).collect();
         stored.projects.pinned = self.pinned.clone();
         // Its open projects are open until now: left open at a quit, the
         // next launch's picker reads "closed" from then.
