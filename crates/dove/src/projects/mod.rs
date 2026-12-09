@@ -1845,6 +1845,13 @@ impl Global for Quitting {}
 /// first about its unsaved files and its agents at work, and Cancel in any
 /// stops it.
 pub fn quit_then(then: impl FnOnce(&mut App) + 'static, cx: &mut App) {
+    begin_quit(then, continue_quit, cx);
+}
+
+/// Start a quit that does `then` once every window has answered, asking
+/// them with `ask`. Not at once: Quit comes from a key or the menu while
+/// GPUI holds the window it reached, which can't be asked until it is back.
+fn begin_quit(then: impl FnOnce(&mut App) + 'static, ask: impl FnOnce(&mut App) + 'static, cx: &mut App) {
     // A question of this quit is already open.
     if cx.has_global::<Quitting>() {
         return;
@@ -1853,7 +1860,7 @@ pub fn quit_then(then: impl FnOnce(&mut App) + 'static, cx: &mut App) {
         then: Some(Box::new(then)),
         answered: Vec::new(),
     });
-    continue_quit(cx);
+    cx.defer(ask);
 }
 
 /// Ask the next window that has something to ask; once none has, quit.
@@ -1865,20 +1872,30 @@ fn continue_quit(cx: &mut App) {
         .try_global::<Shells>()
         .map(|shells| shells.0.iter().filter_map(|(handle, shell)| Some((*handle, shell.upgrade()?))).collect())
         .unwrap_or_default();
-    for (handle, shell) in shells {
-        let asked = handle
+    if !ask_windows(shells, |this, window, cx| this.may_close_with(false, true, window, cx), cx) {
+        finish_quit(cx);
+    }
+}
+
+/// Ask `windows` in turn whether they may close (`ready`); the first that
+/// can't yet (a question is open in it) comes to the front: `true`.
+fn ask_windows<T: 'static>(windows: Vec<(AnyWindowHandle, Entity<T>)>, ready: impl Fn(&mut T, &mut Window, &mut Context<T>) -> bool, cx: &mut App) -> bool {
+    windows.into_iter().any(|(handle, view)| {
+        handle
             .update(cx, |_, window, cx| {
-                let ready = shell.update(cx, |this, cx| this.may_close_with(false, true, window, cx));
+                let ready = view.update(cx, |this, cx| ready(this, window, cx));
                 if !ready {
                     window.activate_window();
                 }
                 !ready
             })
-            .unwrap_or(false);
-        if asked {
-            return;
-        }
-    }
+            // A window gone has nothing to ask.
+            .unwrap_or(false)
+    })
+}
+
+/// Every window answered: do what the quit does.
+fn finish_quit(cx: &mut App) {
     let then = cx.remove_global::<Quitting>().then;
     if let Some(then) = then {
         then(cx);
@@ -2039,7 +2056,7 @@ impl Render for ProjectShell {
 
 #[cfg(test)]
 mod close_tests {
-    use super::{CloseAsk, close_ask, unsaved_title};
+    use super::{CloseAsk, ask_windows, begin_quit, close_ask, finish_quit, unsaved_title};
 
     #[test]
     fn unsaved_files_ask_before_agents() {
@@ -2053,5 +2070,37 @@ mod close_tests {
     fn the_unsaved_question_names_one_file_or_counts_them() {
         assert_eq!(unsaved_title(&["main.rs".into()]), "Save changes to main.rs?");
         assert_eq!(unsaved_title(&["a.rs".into(), "b.rs".into()]), "Save changes to 2 files?");
+    }
+
+    /// Cmd+Q reaches Quit while GPUI holds the window it was pressed in:
+    /// that window still asks, and its open question holds the quit.
+    #[test]
+    fn a_quit_from_inside_a_window_asks_that_window() {
+        use gpui_kit::{AnyWindowHandle, AppContext as _, EmptyView, WindowOptions};
+        use std::{cell::Cell, rc::Rc};
+        let cx = gpui_test::TestAppContext::single();
+        let window: AnyWindowHandle = cx
+            .update(|cx| cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| EmptyView)))
+            .expect("the test platform opens windows")
+            .into();
+        let asked = cx.update(|cx| cx.new(|_| false));
+        let quit = Rc::new(Cell::new(false));
+        cx.update(|cx| {
+            window
+                .update(cx, |_, _, cx| {
+                    let (asked, quit) = (asked.clone(), quit.clone());
+                    let ask = move |cx: &mut gpui_kit::App| {
+                        let windows = vec![(window, asked)];
+                        if !ask_windows(windows, |asked, _, _| std::mem::replace(asked, true), cx) {
+                            finish_quit(cx);
+                        }
+                    };
+                    begin_quit(move |_| quit.set(true), ask, cx);
+                })
+                .expect("the window is open")
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|cx| *asked.read(cx)), "the window the quit came from was asked");
+        assert!(!quit.get(), "its open question holds the quit");
     }
 }
