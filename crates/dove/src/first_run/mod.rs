@@ -28,6 +28,7 @@
 mod bring;
 mod connect;
 pub mod keymap;
+mod languages;
 mod migrate;
 mod roles;
 pub mod theme_choice;
@@ -166,6 +167,8 @@ pub struct FirstRun {
     roles_picked: bool,
     focus: FocusHandle,
     counting: Option<Task<()>>,
+    languages: Option<Entity<languages::Languages>>,
+    show_languages: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -209,6 +212,8 @@ impl FirstRun {
             roles_picked: false,
             focus: cx.focus_handle(),
             counting: None,
+            languages: None,
+            show_languages: false,
             _subscriptions: subscriptions,
         }
     }
@@ -465,6 +470,15 @@ impl FirstRun {
                     .child(link("welcome-discord", ui::DISCORD_MARK, "Discord", about::DISCORD, &t))
                     .child(div().text_size(px(12.)).text_color(t.text_faint).child(concat!("Apache-2.0 license · ", env!("CARGO_PKG_VERSION"))))
                     .child(div().flex_1())
+                    .when(cfg!(target_os = "macos"), |footer| {
+                        footer.child(ui::outline_btn("welcome-languages", "Install languages", None, &t).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.languages.get_or_insert_with(|| cx.new(languages::Languages::new));
+                                this.show_languages = true;
+                                cx.notify();
+                            }),
+                        ))
+                    })
                     .child(
                         div()
                             .id("welcome-later")
@@ -709,6 +723,21 @@ impl Render for FirstRun {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let content = match self.step {
+            Step::Project if self.show_languages => div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(div().flex_1().min_h_0().children(self.languages.iter().cloned()))
+                .child(div().flex_none().px(px(24.)).pb(px(18.)).child(
+                    ui::outline_btn("welcome-languages-back", "Return to setup", Some(IconName::ChevronLeft), &t).on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.show_languages = false;
+                            this.focus.focus(window, cx);
+                            cx.notify();
+                        },
+                    )),
+                ))
+                .into_any_element(),
             Step::Project => self.render_welcome(cx),
             Step::Connect => {
                 let content = self.render_connect(window, cx);

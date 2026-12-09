@@ -1031,6 +1031,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   until a task starts or New task;
   "Set this up later" or "Continue without AI" are fine too. Settings from before this first
   launch count as done.
+  On macOS, **Install languages** opens an optional Languages page. Missing toolchains install
+  with Homebrew in an embedded Dove terminal; the list refreshes when the command ends. If Homebrew
+  isn't installed, the page says so. You can return to setup without installing anything.
 - **macOS permissions** — on a Mac, the first launch has a fourth step, **Permissions**, and
   Settings has a **Permissions** page with the same rows: Notifications, Microphone (push-to-talk),
   Accessibility and Screen Recording (agents using your Mac), Full Disk Access and Developer Tools

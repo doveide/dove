@@ -266,22 +266,20 @@ pub fn probe_program(program: &str, args: &[&str]) -> Option<(PathBuf, Option<St
 /// Find the first available program for `spec` and read its version.
 fn probe(spec: &Spec, dirs: &[PathBuf], go: Option<&Path>) -> Tool {
     for candidate in spec.probes {
-        let Some(path) = dove_os::paths::which_in(candidate.program, dirs) else {
-            continue;
-        };
-        let version = match candidate.query {
-            Query::Args(args) => match run(&path, args) {
-                Some(output) if output.usable() => parse_version(&output.text),
-                // Present but not runnable, e.g. a rustup proxy whose
-                // component is not installed: try the next candidate.
-                _ => continue,
-            },
-            Query::GoModule => go
-                .and_then(|go| run(go, &[OsStr::new("version"), OsStr::new("-m"), path.as_os_str()]))
-                .filter(|output| output.success)
-                .and_then(|output| parse_go_module_version(&output.text)),
-        };
-        return Tool { name: SharedString::new_static(candidate.program), version: version.map(SharedString::from), path: Some(path) };
+        for path in dove_os::paths::programs_in(candidate.program, dirs) {
+            let version = match candidate.query {
+                Query::Args(args) => match run(&path, args) {
+                    Some(output) if output.usable() => parse_version(&output.text),
+                    // A broken rustup proxy on PATH must not hide a working compiler.
+                    _ => continue,
+                },
+                Query::GoModule => go
+                    .and_then(|go| run(go, &[OsStr::new("version"), OsStr::new("-m"), path.as_os_str()]))
+                    .filter(|output| output.success)
+                    .and_then(|output| parse_go_module_version(&output.text)),
+            };
+            return Tool { name: SharedString::new_static(candidate.program), version: version.map(SharedString::from), path: Some(path) };
+        }
     }
     Tool { name: SharedString::new_static(spec.probes[0].program), version: None, path: None }
 }
@@ -495,6 +493,28 @@ mod tests {
 
     fn version(output: &str) -> Option<String> {
         parse_version(output)
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn broken_rustc_does_not_hide_the_homebrew_compiler() {
+        use std::{fs, os::unix::fs::PermissionsExt as _};
+
+        let tmp = Command::new("/usr/bin/mktemp").arg("-d").arg(std::env::temp_dir().join("dove-rust-probe.XXXXXXXX")).output().unwrap();
+        assert!(tmp.status.success());
+        let tmp = PathBuf::from(std::str::from_utf8(&tmp.stdout).unwrap().trim());
+        let dirs = [tmp.join("path"), tmp.join("homebrew/bin")];
+        for (dir, script) in dirs.iter().zip(["exit 1", "printf 'rustc 1.100.1\\n'"]) {
+            fs::create_dir_all(dir).unwrap();
+            let path = dir.join("rustc");
+            fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let spec = &CHAINS.iter().find(|chain| chain.name == "Rust").unwrap().specs[0];
+        let tool = probe(spec, &dirs, None);
+        fs::remove_dir_all(&tmp).unwrap();
+        assert_eq!(tool.path, Some(dirs[1].join("rustc")));
+        assert_eq!(tool.version.as_deref(), Some("1.100.1"));
     }
 
     #[test]
