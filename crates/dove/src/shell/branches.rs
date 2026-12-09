@@ -317,7 +317,8 @@ impl TaskBranch {
 /// the branch it would merge into.
 pub fn task_branch(tree: &Path) -> Result<Option<TaskBranch>> {
     let Some((branch, base, comparison)) = task_comparison(tree)? else { return Ok(None) };
-    let uncommitted = git(tree, &["status", "--porcelain"])?.lines().filter(|line| !line.is_empty()).count();
+    let caches = task_start::not_caches();
+    let uncommitted = git(tree, &task_start::with_work_paths(&["status", "--porcelain"], &caches))?.lines().filter(|line| !line.is_empty()).count();
     let (added, removed) = (comparison.added(), comparison.removed());
     let left_out = left_out_of(tree, &branch);
     Ok(Some(TaskBranch { branch, base, commits: comparison.ahead, uncommitted, files: comparison.files.len(), added, removed, left_out }))
@@ -354,18 +355,20 @@ fn task_comparison(tree: &Path) -> Result<Option<(String, String, dove_git::bran
             .collect()
     };
     // Its files as they are now against its starting state, the project's
-    // uncommitted files included: only what the task changed counts.
+    // uncommitted files included: only what the task changed counts, and
+    // never caches (`__pycache__`, `node_modules`…).
+    let caches = task_start::not_caches();
     if let Some(start) = task_start::start_of(&top, &branch) {
         let now = task_start::snapshot(&top)?;
-        let files = numstat(git(&top, &["diff", "--numstat", "--no-renames", &start, &now])?);
+        let files = numstat(git(&top, &task_start::with_work_paths(&["diff", "--numstat", "--no-renames", &start, &now], &caches))?);
         return Ok(Some((branch, base, Comparison { ahead, behind, files })));
     }
     // None kept (a task from before): the worktree's tracked files,
     // committed or not, against where its branch started.
     let start = git(tree, &["merge-base", &base, &branch])?.trim().to_owned();
-    let mut files = numstat(git(&top, &["diff", "--numstat", "--no-renames", &start])?);
+    let mut files = numstat(git(&top, &task_start::with_work_paths(&["diff", "--numstat", "--no-renames", &start], &caches))?);
     // Untracked files are all new lines (none for a binary one).
-    for path in git(&top, &["ls-files", "--others", "--exclude-standard", "-z"])?.split('\0').filter(|path| !path.is_empty()) {
+    for path in git(&top, &task_start::with_work_paths(&["ls-files", "--others", "--exclude-standard", "-z"], &caches))?.split('\0').filter(|path| !path.is_empty()) {
         let added = std::fs::read(top.join(path)).ok().filter(|bytes| !bytes.contains(&0)).map_or(0, |bytes| String::from_utf8_lossy(&bytes).lines().count());
         files.push(FileDiff { path: path.to_owned(), added, removed: 0 });
     }
@@ -399,8 +402,10 @@ pub struct Merged {
 pub fn merge_task_branch(tree: &Path, message: &str, keep_mine: bool) -> Result<Merged> {
     let tree = &top(tree)?;
     let task = task_branch(tree)?.ok_or_else(|| anyhow!("The task isn't on a branch of its own"))?;
-    if !git(tree, &["status", "--porcelain"])?.trim().is_empty() {
-        git_checked(tree, &["add", "-A"])?;
+    // What it left uncommitted is committed for the merge, caches aside.
+    let caches = task_start::not_caches();
+    git_checked(tree, &task_start::with_work_paths(&["add", "-A"], &caches))?;
+    if git(tree, &["diff", "--cached", "--quiet"]).is_err() {
         git_checked(tree, &["commit", "-q", "-m", message])?;
     }
     let trees = worktrees(tree)?;
@@ -1008,5 +1013,47 @@ mod tests {
             assert_eq!(std::fs::read_link(tree.join(link)).unwrap(), Path::new(points_to));
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Caches (`__pycache__`, `node_modules`…) are never a task's work, even
+    /// with no `.gitignore`: not copied in, not counted, not merged.
+    #[test]
+    fn caches_are_left_out_of_a_task_branch_even_when_not_ignored() {
+        let (base, repo, trees) = task_repo("task-caches");
+        let write = |dir: &Path, path: &str, text: &str| {
+            let file = dir.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        write(&repo, "word_freq.py", "one\n");
+        write(&repo, "__pycache__/word_freq.cpython-312.pyc", "bytecode");
+        write(&repo, "web/node_modules/left-pad/index.js", "module.exports = 1;\n");
+        let tree = create_worktree(&repo, "task/no-caches", &trees).unwrap().path;
+        assert!(tree.join("word_freq.py").exists(), "the project's own untracked file comes along");
+        assert!(!tree.join("__pycache__").exists() && !tree.join("web/node_modules").exists(), "its caches don't");
+
+        write(&tree, "word_freq.py", "one\ntwo\n");
+        write(&tree, "__pycache__/word_freq.cpython-312.pyc", "new bytecode");
+        write(&tree, ".pytest_cache/v/cache/lastfailed", "{}");
+        write(&tree, "tests/__pycache__/test_x.pyc", "bytecode");
+        let read = task_branch(&tree).unwrap().unwrap();
+        assert_eq!((read.files, read.added, read.removed), (1, 1, 0), "only word_freq.py counts");
+        let changed: Vec<String> = task_changes(&tree).unwrap().files.into_iter().map(|file| file.path).collect();
+        assert_eq!(changed, ["word_freq.py"]);
+
+        merge_task_branch(&tree, "Two words", false).unwrap();
+        let committed = git(&repo, &["ls-files"]).unwrap();
+        assert!(committed.lines().any(|path| path == "word_freq.py"), "{committed}");
+        assert!(!committed.contains("__pycache__") && !committed.contains(".pytest_cache") && !committed.contains("node_modules"), "{committed}");
+        assert_eq!(std::fs::read_to_string(repo.join("word_freq.py")).unwrap(), "one\ntwo\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_refusal_names_one_file_or_several() {
+        let one = task_start::ChangedSince { base: "main".into(), files: vec!["word_freq.py".into()], recorded: true };
+        assert_eq!(one.to_string(), "1 file in main changed since the task started, and merging would write over it: word_freq.py");
+        let two = task_start::ChangedSince { files: vec!["a.py".into(), "b.py".into()], ..one };
+        assert_eq!(two.to_string(), "2 files in main changed since the task started, and merging would write over them: a.py, b.py");
     }
 }
