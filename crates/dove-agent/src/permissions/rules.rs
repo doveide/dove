@@ -124,26 +124,66 @@ fn stamp(path: &Path) -> Stamp {
     std::fs::metadata(path).ok().and_then(|meta| Some((meta.modified().ok()?, meta.len())))
 }
 
-static CACHE: LazyLock<Mutex<HashMap<PathBuf, (Stamp, Arc<Vec<Rule>>)>>> = LazyLock::new(Mutex::default);
+/// A rules file as read: its rules, and why it can't be read when it is
+/// there but isn't a rules file.
+#[derive(Clone, Default)]
+struct Read {
+    rules: Arc<Vec<Rule>>,
+    error: Option<String>,
+}
 
-/// The rules in `path` (none when it is missing or broken). Read again
-/// when the file changes.
-pub fn load(path: &Path) -> Arc<Vec<Rule>> {
+static CACHE: LazyLock<Mutex<HashMap<PathBuf, (Stamp, Read)>>> = LazyLock::new(Mutex::default);
+
+/// `path` as read, again when the file changes.
+fn read(path: &Path) -> Read {
     let now = stamp(path);
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((known, rules)) = cache.get(path)
+    if let Some((known, read)) = cache.get(path)
         && *known == now
     {
-        return rules.clone();
+        return read.clone();
     }
-    let rules: Vec<Rule> = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<File>(text.trim_start_matches('\u{feff}')).ok())
-        .map(|file| file.rules)
-        .unwrap_or_default();
-    let rules = Arc::new(rules);
-    cache.insert(path.to_path_buf(), (now, rules.clone()));
-    rules
+    let read = match std::fs::read_to_string(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Read::default(),
+        Err(error) => Read { rules: Arc::default(), error: Some(error.to_string()) },
+        Ok(text) => match serde_json::from_str::<File>(text.trim_start_matches('\u{feff}')) {
+            Ok(file) => Read { rules: Arc::new(file.rules), error: None },
+            Err(error) => Read { rules: Arc::default(), error: Some(error.to_string()) },
+        },
+    };
+    cache.insert(path.to_path_buf(), (now, read.clone()));
+    read
+}
+
+/// The rules in `path`: none when it is missing or can't be read
+/// ([`unreadable`]). Read again when the file changes.
+pub fn load(path: &Path) -> Arc<Vec<Rule>> {
+    read(path).rules
+}
+
+/// Why `path` can't be read as rules, when it is there but isn't a rules
+/// file (a hand edit's typo, a merge conflict). Until it is fixed every
+/// action asks ([`Added::unreadable`]) and dove doesn't write to it.
+pub fn unreadable(path: &Path) -> Option<String> {
+    read(path).error
+}
+
+/// Why every action asks while `path` can't be read.
+pub fn unreadable_reason(path: &Path) -> String {
+    format!("{} can't be read, so its rules can't be checked: every action asks until the file is fixed.", path.display())
+}
+
+/// The rules of `path` to change; an error, and nothing written, when it
+/// can't be read.
+fn editable(path: &Path) -> io::Result<Vec<Rule>> {
+    let read = read(path);
+    match read.error {
+        Some(error) => Err(io::Error::other(format!(
+            "{} can't be read ({error}), so it was left as it is. Fix or remove it, then try again.",
+            path.display()
+        ))),
+        None => Ok(read.rules.as_ref().clone()),
+    }
 }
 
 /// Write `rules` to `path`; none removes the file.
@@ -154,18 +194,15 @@ pub fn save(path: &Path, rules: &[Rule]) -> io::Result<()> {
             _ => Ok(()),
         };
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let text = serde_json::to_string_pretty(&File { rules: rules.to_vec() }).map_err(io::Error::other)?;
-    std::fs::write(path, text + "\n")
+    dove_flow::store::write_atomic(path, (text + "\n").as_bytes())
 }
 
 /// Add `rule` to `path`. Its patterns leave the file's rules of the other
 /// effect (allowing what was never allowed takes the Never away); a rule
 /// already there isn't added twice.
 pub fn add(path: &Path, rule: Rule) -> io::Result<()> {
-    let mut rules = load(path).as_ref().clone();
+    let mut rules = editable(path)?;
     for other in rules.iter_mut().filter(|other| other.target == rule.target && other.effect != rule.effect) {
         other.patterns.retain(|pattern| !rule.patterns.contains(pattern));
     }
@@ -179,7 +216,7 @@ pub fn add(path: &Path, rule: Rule) -> io::Result<()> {
 
 /// Remove `rule` from `path`; false when it isn't there.
 pub fn remove(path: &Path, rule: &Rule) -> io::Result<bool> {
-    let mut rules = load(path).as_ref().clone();
+    let mut rules = editable(path)?;
     let Some(at) = rules.iter().position(|other| other == rule) else { return Ok(false) };
     rules.remove(at);
     save(path, &rules).map(|()| true)
@@ -187,7 +224,7 @@ pub fn remove(path: &Path, rule: &Rule) -> io::Result<bool> {
 
 /// Put `new` where `old` is in `path` (or at the end when `old` is gone).
 pub fn replace(path: &Path, old: &Rule, new: Rule) -> io::Result<()> {
-    let mut rules = load(path).as_ref().clone();
+    let mut rules = editable(path)?;
     match rules.iter().position(|other| other == old) {
         Some(at) => rules[at] = new,
         None => rules.push(new),
@@ -202,6 +239,8 @@ pub struct Added {
     /// for it ([`super::trust`]).
     pub project: Option<(PathBuf, Arc<Vec<Rule>>)>,
     pub user: Option<(PathBuf, Arc<Vec<Rule>>)>,
+    /// The files of the two that can't be read ([`unreadable`]).
+    pub unreadable: Vec<PathBuf>,
 }
 
 /// A rule that decided a call, and the file it is in.
@@ -227,7 +266,8 @@ impl Added {
             let never: Vec<Rule> = rules.iter().filter(|rule| rule.effect == Effect::Deny).cloned().collect();
             (!never.is_empty()).then(|| (path, Arc::new(never)))
         });
-        Self { project, user: agent_dir.map(user_file).and_then(read) }
+        let unreadable = cwd.map(project_file).into_iter().chain(agent_dir.map(user_file)).filter(|path| unreadable(path).is_some()).collect();
+        Self { project, user: agent_dir.map(user_file).and_then(read), unreadable }
     }
 
     fn all(&self) -> impl Iterator<Item = (&PathBuf, &Rule)> {
@@ -628,5 +668,20 @@ mod tests {
         assert!(added.denied_command("rm -r x").is_none());
         assert!(added.allows_reading("curl https://docs.rs/serde").is_some());
         assert!(added.allows_reading("curl https://docs.rs/$(cat notes.txt)").is_none(), "an address only known as it runs");
+    }
+
+    #[test]
+    fn a_file_that_cant_be_read_is_left_as_it_is_and_reported() {
+        let user = TempDir::new();
+        let file = user_file(user.path());
+        let broken = r#"{"rules": [{"target": "command", "effect": "deny", "patterns": ["rm -rf *"]},]}"#;
+        user.write("permissions.json", broken);
+        assert!(load(&file).is_empty());
+        assert!(unreadable(&file).is_some());
+        assert!(add(&file, rule(Target::Command, Effect::Allow, &["cargo test *"])).is_err());
+        assert!(remove(&file, &rule(Target::Command, Effect::Deny, &["rm -rf *"])).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), broken, "nothing written over it");
+        assert_eq!(Added::load(Some(user.path()), None).unreadable, vec![file]);
+        assert!(unreadable(&user_file(TempDir::new().path())).is_none(), "a missing file is no rules, not a broken one");
     }
 }

@@ -276,6 +276,12 @@ impl ApprovalPolicy {
         if let (Policy::Deny, Some(category)) = (verdict.policy, verdict.category) {
             return Decision::Deny(permissions::refusal(category));
         }
+        // A Never rule in a file that can't be read can't be checked.
+        if verdict.category.is_some()
+            && let Some(file) = added.unreadable.first()
+        {
+            return Decision::Prompt { reason: Some(rules::unreadable_reason(file)) };
+        }
         let mut pattern = line.and_then(|line| rules::allowing(commands.iter().chain(&self.rules.allowed_commands), line));
         if verdict.category == Some(permissions::Category::Internet) && verdict.policy != Policy::Allow {
             let site = match line {
@@ -622,5 +628,19 @@ mod tests {
         policy.rules = Rules::from_json(Some(&json!({ "allowedCommands": ["ls *"] })));
         assert_eq!(policy.decide_call("mcp__ssh_exec", &exec, &tier(Tier::Write), None), Decision::Prompt { reason: None });
         assert_eq!(policy.decide_call("bash", &exec, &tier(Tier::Exec), None), Decision::Allow);
+    }
+
+    #[test]
+    fn every_action_asks_while_a_rules_file_cant_be_read() {
+        let (agent_dir, project) = (crate::session::testing::TempDir::new(), crate::session::testing::TempDir::new());
+        let mut policy = ApprovalPolicy::new(ApprovalMode::Yolo);
+        policy.agent_dir = Some(agent_dir.path().to_path_buf());
+        let (exec, cwd) = (tier(Tier::Exec), Some(project.path()));
+        let bash = json!({ "command": "rm -rf target" });
+        assert_eq!(policy.decide_call("bash", &bash, &exec, cwd), Decision::Allow);
+        project.write(".dove/permissions.json", "<<<<<<< HEAD\n{\"rules\": []}");
+        let asked = policy.decide_call("bash", &bash, &exec, cwd);
+        assert!(matches!(&asked, Decision::Prompt { reason: Some(reason) } if reason.contains("permissions.json")), "{asked:?}");
+        assert_eq!(policy.decide_call("read", &json!({ "path": "a.rs" }), &tier(Tier::Read), cwd), Decision::Allow, "reading asks nothing");
     }
 }
