@@ -77,6 +77,12 @@ impl DiskWatch {
         self.stamp = stamp(path);
         self.stamped_at = SystemTime::now();
     }
+
+    /// Whether `path` changed on disk since the pane last read or wrote it
+    /// (and the poll has not looked yet).
+    pub(super) fn moved(&self, path: &Path) -> bool {
+        self.stamp.is_some() && stamp(path) != self.stamp
+    }
 }
 
 /// `path`'s modified time and length.
@@ -178,7 +184,6 @@ impl FilePanel {
                 editor.apply_edits_in_place(&[(all, text.to_string())], window, cx);
             }
         });
-        self.disk.remember(&self.path);
         self.on_edit(cx);
     }
 
@@ -214,19 +219,26 @@ impl FilePanel {
             return;
         }
         match read_text(&self.path) {
-            Ok((text, line_ending)) => self.take_saved(text, line_ending, window, cx),
+            Ok((text, line_ending)) => {
+                self.take_saved(text, line_ending, window, cx);
+                self.disk.remember(&self.path);
+            }
             Err(err) => notify(window, cx, NoticeLevel::Error, format!("Couldn't read {}: {err}", self.name)),
         }
     }
 
     /// Revert File: the unsaved edits go and the buffer is the last saved
-    /// text again (Ctrl Z brings them back).
+    /// text again, or the file on disk when it changed there meanwhile
+    /// (Ctrl Z brings them back).
     pub fn revert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.dirty || self.view_only || self.is_loading() {
             return;
         }
-        let saved = self.saved.clone();
-        self.take_saved(saved, self.line_ending, window, cx);
+        let (saved, line_ending) = match &self.disk.conflict {
+            Some(conflict) => (conflict.disk.clone(), conflict.line_ending),
+            None => (self.saved.clone(), self.line_ending),
+        };
+        self.take_saved(saved, line_ending, window, cx);
     }
 
     /// The buffer becomes `text`, which is what the file holds, in edits
@@ -321,6 +333,7 @@ impl FilePanel {
         conflict.merging = true;
         let base = self.saved.clone();
         let mine = self.editor.read(cx).text().to_string();
+        let at_click = mine.clone();
         let theirs = conflict.disk.clone();
         let theirs_name = conflict.by.clone().unwrap_or_else(|| "The file on disk".into());
         let place = self.deps.project.read(cx).relative(&self.path).unwrap_or_else(|| self.name.to_string());
@@ -343,13 +356,26 @@ impl FilePanel {
                     }
                 }
             }
+            if !ends_in_newline(&base, &mine, &theirs) && text.ends_with('\n') {
+                text.pop();
+            }
             Ok::<String, String>(text)
         });
         self.disk.merging = cx.spawn_in(window, async move |this, cx| {
             let merged = merged.await;
             let _ = this.update_in(cx, |this, window, cx| match merged {
                 Ok(text) => {
-                    let Some(conflict) = this.disk.conflict.take() else {
+                    let Some(mut conflict) = this.disk.conflict.take() else {
+                        return;
+                    };
+                    // Text typed while the model worked is merged in too.
+                    let now = this.editor.read(cx).text().to_string();
+                    let Some(text) = with_typed(&at_click, &now, text) else {
+                        conflict.merging = false;
+                        this.disk.conflict = Some(conflict);
+                        let text = format!("{} changed while merging: choose Merge both again", this.name);
+                        notify(window, cx, NoticeLevel::Error, text);
+                        cx.notify();
                         return;
                     };
                     this.saved = conflict.disk;
@@ -593,8 +619,54 @@ enum MergePart {
     Conflict { mine: String, theirs: String },
 }
 
-/// Merge `mine` and `theirs`, both changed from `base`, line by line.
+/// Whether the merge of `mine` and `theirs` ends in a line break: a side
+/// that added or removed the last one wins, as with any other change.
+fn ends_in_newline(base: &str, mine: &str, theirs: &str) -> bool {
+    let ends = |text: &str| text.is_empty() || text.ends_with('\n');
+    if ends(mine) == ends(base) { ends(theirs) } else { ends(mine) }
+}
+
+/// `merged` (made from the buffer as `at_click`) with what was typed since,
+/// the buffer being `now`; `None` when the typing and the merge touched
+/// the same lines.
+fn with_typed(at_click: &str, now: &str, merged: String) -> Option<String> {
+    if now == at_click {
+        return Some(merged);
+    }
+    merge3(at_click, now, &merged)
+        .into_iter()
+        .map(|part| match part {
+            MergePart::Clean(text) => Some(text),
+            MergePart::Conflict { .. } => None,
+        })
+        .collect()
+}
+
+/// Merge `mine` and `theirs`, both changed from `base`, line by line. A last
+/// line without a line break is merged as a line too.
 fn merge3(base: &str, mine: &str, theirs: &str) -> Vec<MergePart> {
+    let line = |text: &str| if text.is_empty() || text.ends_with('\n') { text.to_string() } else { format!("{text}\n") };
+    let mut parts = merge_lines(&line(base), &line(mine), &line(theirs));
+    if !ends_in_newline(base, mine, theirs) {
+        match parts.last_mut() {
+            Some(MergePart::Clean(text)) => {
+                text.pop();
+            }
+            Some(MergePart::Conflict { mine, theirs }) => {
+                for side in [mine, theirs] {
+                    if side.ends_with('\n') {
+                        side.pop();
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    parts
+}
+
+/// [`merge3`] of texts whose every line ends in a line break.
+fn merge_lines(base: &str, mine: &str, theirs: &str) -> Vec<MergePart> {
     let base_lines: Vec<&str> = base.split_inclusive('\n').collect();
     let mine_lines: Vec<&str> = mine.split_inclusive('\n').collect();
     let theirs_lines: Vec<&str> = theirs.split_inclusive('\n').collect();
@@ -775,5 +847,21 @@ mod tests {
     fn the_banner_line_says_who_when_and_how_many_edits() {
         assert_eq!(changed_line(Some("git pull"), Duration::from_secs(10), 3), "Changed by git pull · 10 s ago · your 3 edits are safe");
         assert_eq!(changed_line(None, Duration::from_secs(130), 1), "Changed outside dove · 2 min ago · your edit is safe");
+    }
+
+    #[test]
+    fn a_last_line_without_a_line_break_stays_a_line_of_its_own() {
+        assert_eq!(clean(&merge3("a\nb", "a\nb\nc", "A\nb")).as_deref(), Some("A\nb\nc"));
+        assert_eq!(clean(&merge3("a\nb\nc", "a\nb\nC", "A\nb\nc")).as_deref(), Some("A\nb\nC"));
+        assert_eq!(clean(&merge3("a\nb\n", "a\nb", "A\nb\n")).as_deref(), Some("A\nb"));
+        assert_eq!(clean(&merge3("a\nb", "a\nb", "A\nb\n")).as_deref(), Some("A\nb\n"));
+        assert!(!ends_in_newline("a\nb", "a\nb\nc", "A\nb"));
+    }
+
+    #[test]
+    fn text_typed_during_a_merge_is_kept() {
+        assert_eq!(with_typed("a\nb\nc\n", "a\nb\nc\nd\n", "A\nb\nc\n".into()).as_deref(), Some("A\nb\nc\nd\n"));
+        assert_eq!(with_typed("a\nb\n", "a\nb\n", "A\nb\n".into()).as_deref(), Some("A\nb\n"));
+        assert_eq!(with_typed("a\nb\n", "x\nb\n", "A\nb\n".into()), None);
     }
 }
