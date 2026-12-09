@@ -4,7 +4,8 @@
 //! context chips ("gutter.rs 46–48", "+ Context") with the context ring and
 //! its percentage at the right, the prompt, and the bar: Ask / Always
 //! allow, the model ("Opus 5.5"), the mic and send. While the task works
-//! send is Stop (Esc). Hovering Ask / Always allow shows what each does
+//! send is Stop (Esc; with what Ask / Always allow do showing, Esc only
+//! closes that). Hovering Ask / Always allow shows what each does
 //! (33355 "Hover Ask / Always allow").
 
 use gpui_kit::assets::IconName;
@@ -18,7 +19,10 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{Chip, ChipSource, Composer, ComposerEvent, TaskLook};
+use super::{
+    Chip, ChipSource, Composer, ComposerEvent, TaskLook,
+    keys::{KeyState, TaskEscape, task_escape},
+};
 use crate::{
     kit::{Control as _, ring},
     tasks::Permission,
@@ -363,13 +367,22 @@ impl Composer {
             .into_any_element()
     }
 
-    /// Esc while the task works and nothing is typed: Stop.
+    /// Esc in the task's box: it closes what Ask and Always allow do when
+    /// that shows; else, while the task works and nothing is typed, Stop.
     pub(super) fn task_escape(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.task.is_some() && self.busy && !self.has_content() && self.dictation.is_none() {
-            cx.emit(ComposerEvent::Stop);
-            return true;
+        if self.task.is_none() {
+            return false;
         }
-        false
+        let state = KeyState { busy: self.busy, has_content: self.has_content(), dictating: self.dictation.is_some(), sends_now: false };
+        match task_escape(state, self.permission_tip.contains(&true)) {
+            TaskEscape::ClosePopover => {
+                self.permission_tip = [false; 2];
+                cx.notify();
+            }
+            TaskEscape::Stop => cx.emit(ComposerEvent::Stop),
+            TaskEscape::Ignore => return false,
+        }
+        true
     }
 }
 

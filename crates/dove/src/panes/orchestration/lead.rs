@@ -624,6 +624,21 @@ impl Render for LeadPanel {
                 .pb(px(12.))
                 .child(body),
         )
-        .child(div().flex_none().w_full().px(px(18.)).pb(px(14.)).child(composer))
+        .child(
+            div()
+                .flex_none()
+                .w_full()
+                .px(px(18.))
+                .pb(px(14.))
+                // Esc in the steer box only leaves the box (the next one
+                // leaves the view): it never reaches a task's box as Stop.
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                        cx.stop_propagation();
+                        this.focus_handle.focus(window, cx);
+                    }
+                }))
+                .child(composer),
+        )
     }
 }

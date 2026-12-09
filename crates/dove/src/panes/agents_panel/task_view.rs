@@ -610,7 +610,7 @@ impl TaskView {
                         session.command(dove_agents::Command::StopWorker { name, reason: "The user pressed Stop in this agent's chat.".into() }, cx);
                     });
                 }
-                None => self.session.update(cx, |session, cx| session.cancel(cx)),
+                None => self.stop_task(window, cx),
             },
             // The runtime lets a call waiting on the task run once Always
             // allow allows it; a guard's pause or a question still waits.
@@ -627,6 +627,30 @@ impl TaskView {
             ComposerEvent::ResumePick => cx.emit(TaskViewEvent::ResumePick),
             _ => {}
         }
+    }
+
+    /// Stop the task: its turn and every agent under it. With agents at
+    /// work it asks first, so a key meant for something else never stops
+    /// a team.
+    fn stop_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let working = self.session.read(cx).subagents().iter().filter(|agent| crate::agents::is_running(&agent.status)).count();
+        let session = self.session.clone();
+        let Some(question) = stop_question(working) else {
+            session.update(cx, |session, cx| session.cancel(cx));
+            return;
+        };
+        let answer = Confirm::new(question)
+            .detail("They stop where they are. What they changed is kept, and Resume goes on from there.")
+            .danger("Stop")
+            .cancel("Keep working")
+            .ask(window, cx);
+        window
+            .spawn(cx, async move |cx| {
+                if let Some(0) = answer.await {
+                    let _ = cx.update(|_, cx| session.update(cx, |session, cx| session.cancel(cx)));
+                }
+            })
+            .detach();
     }
 
     /// Send `text` to the task, making a pending rewind final first.
@@ -1869,6 +1893,15 @@ impl Render for TaskView {
             .id("task-view")
             .relative()
             .track_focus(&self.focus_handle)
+            // Esc closes the context card over the box before the box
+            // takes it as Stop.
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() && this.context_card {
+                    this.context_card = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .size_full()
             // Files dropped anywhere on the chat attach to its box. Its
             // popovers occlude, so a drop on them is refused on purpose.
@@ -1915,6 +1948,16 @@ fn held_card(held: crate::ai::queue::Held, t: &Tokens) -> AnyElement {
         .child(super::chat::said_bubble(held.prompt.into(), t))
         .child(h_flex().w_full().items_start().gap(px(7.)).child(Icon::new(IconName::Clock).flex_none().mt(px(2.)).size(px(13.)).text_color(t.text_muted)).child(note))
         .into_any_element()
+}
+
+/// What Stop asks before it stops a task with `working` agents at work;
+/// `None`: nothing to ask, it stops.
+fn stop_question(working: usize) -> Option<String> {
+    match working {
+        0 => None,
+        1 => Some("Stop this task and its agent?".into()),
+        count => Some(format!("Stop this task and its {count} agents?")),
+    }
 }
 
 /// The group the chat's drop highlight follows.
@@ -1964,7 +2007,14 @@ fn chat_scrollbar(list: &ListState, t: &Tokens) -> impl IntoElement {
 mod tests {
     use dove_agents::{Attachment, Item};
 
-    use super::{context_after, draft_of, edited_since, join_and, pretty_model, replying};
+    use super::{context_after, draft_of, edited_since, join_and, pretty_model, replying, stop_question};
+
+    #[test]
+    fn stopping_a_team_at_work_asks_first() {
+        assert_eq!(stop_question(0), None);
+        assert_eq!(stop_question(1).as_deref(), Some("Stop this task and its agent?"));
+        assert_eq!(stop_question(2).as_deref(), Some("Stop this task and its 2 agents?"));
+    }
 
     #[test]
     fn models_read_by_their_names() {
