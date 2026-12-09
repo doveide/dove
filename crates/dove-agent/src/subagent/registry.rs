@@ -1245,7 +1245,8 @@ impl Spawner {
                     auto: plan.auto.clone(),
                     tools: tools.clone(),
                     role: role.clone(),
-                    policy: self.policy.clone(),
+                    // A worker in its own copy reads the project's rules where its lead does.
+                    policy: if isolation.is_some() { self.policy.in_copy_of(&self.cwd) } else { self.policy.clone() },
                     depth: self.depth + 1,
                     abort: abort.clone(),
                     parent_abort: self.background_abort.clone(),
