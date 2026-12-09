@@ -78,16 +78,23 @@ struct Seen {
     done: usize,
 }
 
+/// How a request that came is answered by key: `allow` (Alt A) when its
+/// card is the one the agents panel shows, else `jump` (Ctrl Shift N) to
+/// list it first, since Alt A answers only the request on screen.
+fn request_hint(shown: bool, allow: &str, jump: &str) -> String {
+    if shown { format!("{allow} to allow") } else { format!("{jump} to answer") }
+}
+
 /// What a change of a task between two looks says out loud, if anything
-/// at `level`: a request that came ("Reviewer needs you: …"), a step
-/// finished, the task ready to review.
-fn announcement(title: &str, before: Seen, now: Seen, request: Option<&str>, keys: &str, level: ReadOut) -> Option<String> {
+/// at `level`: a request that came ("Reviewer needs you: …" and `hint`,
+/// [`request_hint`]), a step finished, the task ready to review.
+fn announcement(title: &str, before: Seen, now: Seen, request: Option<&str>, hint: &str, level: ReadOut) -> Option<String> {
     if level == ReadOut::Nothing {
         return None;
     }
     if now.column == tasks::Column::NeedsYou && before.column != tasks::Column::NeedsYou {
         let request = request.unwrap_or("a question");
-        return Some(format!("{title} needs you: {request}. {keys} to allow."));
+        return Some(format!("{title} needs you: {request}. {hint}."));
     }
     if level != ReadOut::Everything {
         return None;
@@ -290,13 +297,16 @@ impl Workspace {
         jump.update(cx, |jump, cx| jump.toggle(window, cx));
     }
 
-    /// Alt A, Alt D, Alt W: answer the request of the task the agents
-    /// panel shows, else of the first task that needs you (its card shows
-    /// these keys, `approvals::answered_by_keys`).
+    /// Alt A, Alt D, Alt W in the agents panel (its key context): answer
+    /// the request of the task it shows (`approvals::answered_by_keys`).
+    /// With none, the key goes on (it types on macOS).
     pub(super) fn answer_request(&mut self, answer: tasks::Answer, cx: &mut Context<Self>) {
-        if let Some((session, id)) = crate::approvals::answered_by_keys(cx) {
-            tasks::answer(&session, &id, answer, cx);
+        if let Some((session, id)) = crate::approvals::answered_by_keys(cx)
+            && tasks::answer(&session, &id, answer, cx)
+        {
             cx.notify();
+        } else {
+            cx.propagate();
         }
     }
 
@@ -356,7 +366,10 @@ impl Workspace {
     fn announcer(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let level = read_out();
         if level != ReadOut::Nothing && !self.blank {
-            let keys = crate::palette::keys_for(&crate::actions::AllowRequest, cx).unwrap_or_else(|| "Alt A".into());
+            let allow = crate::palette::keys_for(&crate::actions::AllowRequest, cx).unwrap_or_else(|| "Alt A".into());
+            let jump = crate::palette::keys_for(&crate::actions::JumpToNeedsYou, cx)
+                .unwrap_or_else(|| concat!(crate::actions::secondary_name!(), " Shift N").into());
+            let shown = crate::panes::agents_panel::shown_task(cx).map(|task| task.session.entity_id());
             let mut seen = HashMap::new();
             for task in tasks::tasks(cx) {
                 let now = Seen { column: task.column, done: task.progress().0 };
@@ -366,7 +379,8 @@ impl Workspace {
                 {
                     let role = task.agents.iter().find(|agent| agent.activity.as_ref() == "needs you").map_or(crate::kit::Role::Ai, |agent| agent.role);
                     let request = task.request.as_ref().map(|request| crate::palette::request_label(role, request));
-                    if let Some(said) = announcement(&task.title, before, now, request.as_deref(), &keys, level) {
+                    let hint = request_hint(shown == Some(id), &allow, &jump);
+                    if let Some(said) = announcement(&task.title, before, now, request.as_deref(), &hint, level) {
                         self.keys.said = said.into();
                     }
                 }
@@ -411,7 +425,7 @@ mod tests {
         let working = Seen { column: Column::Working, done: 1 };
         let asks = Seen { column: Column::NeedsYou, done: 1 };
         let step = Seen { column: Column::Working, done: 2 };
-        let said = |before, now, level| announcement("gutter debounce", before, now, Some("Reviewer wants to run cargo test"), "Alt A", level);
+        let said = |before, now, level| announcement("gutter debounce", before, now, Some("Reviewer wants to run cargo test"), &request_hint(true, "Alt A", "Ctrl Shift N"), level);
         assert_eq!(
             said(working, asks, ReadOut::Needs).as_deref(),
             Some("gutter debounce needs you: Reviewer wants to run cargo test. Alt A to allow.")
@@ -420,6 +434,11 @@ mod tests {
         assert_eq!(said(working, step, ReadOut::Needs), None, "a step is not what needs me");
         assert_eq!(said(working, step, ReadOut::Everything).as_deref(), Some("gutter debounce: step 2 done."));
         assert_eq!(said(working, asks, ReadOut::Nothing), None);
+        // A request out of sight: Alt A would not answer it.
+        assert_eq!(
+            announcement("gutter debounce", working, asks, None, &request_hint(false, "Alt A", "Ctrl Shift N"), ReadOut::Needs).as_deref(),
+            Some("gutter debounce needs you: a question. Ctrl Shift N to answer.")
+        );
         let ready = Seen { column: Column::ReadyToReview, done: 2 };
         assert_eq!(said(step, ready, ReadOut::Everything).as_deref(), Some("gutter debounce is ready to review."));
     }
