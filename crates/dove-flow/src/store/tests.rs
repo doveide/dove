@@ -122,9 +122,9 @@ fn newer_and_damaged_files_dont_load() {
     let temp = Temp::new();
     let store = FlowStore::open(&temp.0);
     fs::create_dir_all(store.dir()).unwrap();
-    fs::write(store.dir().join("newer.dove-flow"), REVERSE.replacen("\"version\": 1", "\"version\": 2", 1)).unwrap();
+    fs::write(store.dir().join("newer.dove-flow"), REVERSE.replacen("\"version\": 1", "\"version\": 3", 1)).unwrap();
     fs::write(store.dir().join("damaged.dove-flow"), "{").unwrap();
-    assert_eq!(store.load(&FlowId::new("newer")), Err(LoadError::Newer { version: 2 }));
+    assert_eq!(store.load(&FlowId::new("newer")), Err(LoadError::Newer { version: 3 }));
     assert!(matches!(store.load(&FlowId::new("damaged")), Err(LoadError::Json(_))));
     assert!(matches!(store.load(&FlowId::new("missing")), Err(LoadError::Io(_))));
     assert!(store.flows().is_empty());
@@ -389,7 +389,7 @@ fn list_shows_files_that_dont_open_and_they_can_still_be_exported_and_deleted() 
     let store = FlowStore::open(&temp.0);
     let mut good = reverse();
     store.save(&mut good).unwrap();
-    let newer = REVERSE.replacen("\"version\": 1", "\"version\": 2", 1).replacen("\"name\": \"Reverse engineering\"", "\"name\": \"From the future\"", 1);
+    let newer = REVERSE.replacen("\"version\": 1", "\"version\": 3", 1).replacen("\"name\": \"Reverse engineering\"", "\"name\": \"From the future\"", 1);
     fs::write(store.dir().join("newer.dove-flow"), &newer).unwrap();
     fs::write(store.dir().join("damaged.dove-flow"), "{\"format\": \"dove-flow\", \"name\": ").unwrap();
     fs::write(store.dir().join("foreign.dove-flow"), "{\"format\": \"something\", \"version\": 1, \"name\": \"Not ours\"}").unwrap();
@@ -405,7 +405,7 @@ fn list_shows_files_that_dont_open_and_they_can_still_be_exported_and_deleted() 
         list.iter().map(|flow| (flow.id.as_str(), flow.name.as_str(), flow.unavailable.as_ref())).collect();
     assert_eq!(rows, [
         ("damaged", "damaged", Some(&LoadError::Json("EOF while parsing a value at line 1 column 32".into()))),
-        ("newer", "From the future", Some(&LoadError::Newer { version: 2 })),
+        ("newer", "From the future", Some(&LoadError::Newer { version: 3 })),
         ("My copy", "My copy", None),
         ("foreign", "Not ours", Some(&LoadError::NotAFlow)),
         (good.id.as_str(), "Reverse engineering", None),
@@ -415,7 +415,7 @@ fn list_shows_files_that_dont_open_and_they_can_still_be_exported_and_deleted() 
     assert_eq!(newer_row.path, store.dir().join("newer.dove-flow"));
     assert_eq!(
         newer_row.unavailable.as_ref().unwrap().to_string(),
-        "This flow was made by a newer dove (format 2). Update dove to open it."
+        "This flow was made by a newer dove (format 3). Update dove to open it."
     );
     assert_eq!(store.load(&FlowId::new("My copy")).unwrap().name, "My copy");
 

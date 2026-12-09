@@ -74,7 +74,8 @@ mod code_layout;
 mod keyboard;
 
 /// Bumped when the default layout changes incompatibly; older saved layouts
-/// are then replaced by the default.
+/// are then replaced by the default, kept beside it, and their files open
+/// again.
 const LAYOUT_VERSION: usize = 2;
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(800);
 /// Recently opened files kept for the dock menu.
@@ -298,6 +299,34 @@ fn saved_drags(json: &str) -> Option<HashMap<DockPlacement, f32>> {
         dragged: HashMap<DockPlacement, f32>,
     }
     serde_json::from_str::<Drags>(json).ok().map(|drags| drags.dragged)
+}
+
+/// A layout an older dove saved (`json`, of another version): its version
+/// and the files it had open, in order. `None` for this version's layout
+/// or what isn't one.
+fn older_layout(json: &str) -> Option<(u64, Vec<PathBuf>)> {
+    fn files(state: &serde_json::Value, out: &mut Vec<PathBuf>) {
+        if state.get("panel_name").and_then(serde_json::Value::as_str) == Some(crate::panes::file::PANEL_NAME)
+            && let Some(path) = state.pointer("/info/panel/path").and_then(serde_json::Value::as_str)
+            && !out.iter().any(|known| known.as_os_str() == path)
+        {
+            out.push(PathBuf::from(path));
+        }
+        match state {
+            serde_json::Value::Object(map) => map.values().for_each(|value| files(value, out)),
+            serde_json::Value::Array(items) => items.iter().for_each(|value| files(value, out)),
+            _ => {}
+        }
+    }
+    let layout: serde_json::Value = serde_json::from_str(json).ok()?;
+    layout.get("center")?;
+    let version = layout.get("version").and_then(serde_json::Value::as_u64).unwrap_or(0);
+    if version == LAYOUT_VERSION as u64 {
+        return None;
+    }
+    let mut out = Vec::new();
+    files(&layout, &mut out);
+    Some((version, out))
 }
 
 /// What a pane shows, for nest cards and the automation state.
@@ -1159,7 +1188,21 @@ impl Workspace {
                 });
                 self.apply_code_layout(window, cx);
             }
-            None => self.reset_layout(window, cx),
+            None => {
+                // An older dove's layout is kept beside the new one
+                // (`<name>.v1.json`), and the files it had open open again.
+                let files = json.as_deref().and_then(older_layout).map_or_else(Vec::new, |(version, files)| {
+                    let kept = path.with_extension(format!("v{version}.json"));
+                    if let Err(err) = std::fs::copy(&path, &kept) {
+                        log::warn!("could not keep the older layout as {}: {err}", kept.display());
+                    }
+                    files
+                });
+                self.reset_layout(window, cx);
+                for file in files.into_iter().filter(|file| file.is_file() || crate::remote::is_remote(file)) {
+                    self.open_file(file, window, cx);
+                }
+            }
         }
         self.fit_docks(window, cx);
         // Also takes away docks a layout was saved with empty.
@@ -4158,5 +4201,27 @@ mod tests {
                 })
                 .unwrap();
         });
+    }
+
+    #[test]
+    fn an_older_doves_layout_gives_back_its_open_files() {
+        // A layout as dove 0.1.2 saved it: two files in a split, a terminal.
+        let old = r#"{"version": 1,
+            "center": {"panel_name": "StackPanel", "info": {"stack": {"sizes": [700.0, 700.0], "axis": 0}}, "children": [
+                {"panel_name": "TabPanel", "info": {"tabs": {"active_index": 0}}, "children": [
+                    {"panel_name": "dove.file", "children": [], "info": {"panel": {"path": "/code/shop/src/main.rs", "rendered": false}}},
+                    {"panel_name": "dove.file", "children": [], "info": {"panel": {"path": "/code/shop/README.md", "rendered": true}}}]},
+                {"panel_name": "TabPanel", "info": {"tabs": {"active_index": 0}}, "children": [
+                    {"panel_name": "dove.file", "children": [], "info": {"panel": {"path": "/code/shop/src/main.rs"}}}]}]},
+            "bottom_dock": {"panel": {"panel_name": "dove.terminal", "children": [], "info": {"panel": {"cwd": "/code/shop"}}},
+                "placement": "bottom", "size": 240.0, "open": true}}"#;
+        assert_eq!(
+            older_layout(old),
+            Some((1, vec![PathBuf::from("/code/shop/src/main.rs"), PathBuf::from("/code/shop/README.md")]))
+        );
+        let current = old.replacen("\"version\": 1", &format!("\"version\": {LAYOUT_VERSION}"), 1);
+        assert_eq!(older_layout(&current), None, "this version's layout loads as it is");
+        assert_eq!(older_layout("{\"version\": 1"), None);
+        assert_eq!(older_layout("{\"theme\": \"Dark\"}"), None, "not a layout");
     }
 }
