@@ -156,17 +156,25 @@ impl ChangesPage {
             "Undoing",
             move |root| {
                 let file = root.join(&path);
-                let bytes = std::fs::read(&file).ok();
+                let one = std::slice::from_ref(&path);
+                // A staged rename goes back under its old name: that file changes too.
+                let mut touched = vec![file.clone()];
                 if tracked {
-                    dove_git::restore(&root, "HEAD", std::slice::from_ref(&path))?;
-                } else {
-                    let _ = dove_git::unstage(&root, std::slice::from_ref(&path));
-                    std::fs::remove_file(&file)?;
+                    touched.extend(dove_git::staged_renames_from(&root, one)?.iter().map(|old| root.join(old)));
                 }
-                Ok(bytes)
+                let (files, undone) = crate::changes::snapshotted(&touched, || -> anyhow::Result<()> {
+                    if tracked {
+                        dove_git::restore(&root, "HEAD", one)?;
+                    } else {
+                        let _ = dove_git::unstage(&root, one);
+                        std::fs::remove_file(&file)?;
+                    }
+                    Ok(())
+                });
+                undone.map(|()| files)
             },
             move |this, result, window, cx| match result {
-                Ok(bytes) => this.undone.push(Undone { path: keep.clone(), bytes, at: std::time::Instant::now() }),
+                Ok(files) => this.undone.push(Undone { path: keep.clone(), files, at: std::time::Instant::now() }),
                 Err(error) => Self::fail(window, cx, format!("{error:#}")),
             },
             window,

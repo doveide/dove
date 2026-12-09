@@ -116,8 +116,9 @@ enum Banner {
 /// A file "Undo changes…" threw away, kept to bring back.
 pub struct Undone {
     pub path: String,
-    /// What the file held (`None`: it did not exist).
-    pub bytes: Option<Vec<u8>>,
+    /// The files the undo changed (a rename's both names): what each held
+    /// before and what the undo left.
+    pub files: Vec<crate::changes::Snapshot>,
     pub at: Instant,
 }
 

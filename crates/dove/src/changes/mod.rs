@@ -54,7 +54,7 @@ pub use edits::UndoPlan;
 pub use git::GitCompare;
 pub use agent::{Span, Who, session_who};
 pub use parts::{Act, Discarded, Part};
-pub(crate) use parts::apply_working_part;
+pub(crate) use parts::{PutBackError, Snapshot, apply_working_part, put_back, snapshotted};
 pub(crate) use facts::tree_order;
 
 /// A file of a change set. The same file keeps its id for as long as the set
