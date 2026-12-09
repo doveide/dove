@@ -17,7 +17,7 @@ use crate::{
 };
 
 /// The window: a title bar naming the file, then its editor.
-struct FileWindow {
+pub(crate) struct FileWindow {
     file: Entity<FilePanel>,
     project: SharedString,
     _subscription: Subscription,

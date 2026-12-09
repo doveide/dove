@@ -504,7 +504,8 @@ impl Render for CompletionMenu {
             move |anchor, window, cx| {
                 // `anchor` is in window coordinates, from the current frame.
                 let look = CompletionLook::of(cx);
-                let max_width = configured_max.min(look.width).min(window.bounds().size.width - anchor.x);
+                // dove patch (ui zoom): the window's room in its own pixels.
+                let max_width = configured_max.min(look.width).min(window.viewport_size().width - anchor.x);
                 // dove patch (completion look): the highlighted item's
                 // documentation, its first paragraph, under the rows.
                 let selected = list.read(cx).delegate().selected_item().cloned();
