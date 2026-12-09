@@ -426,7 +426,16 @@ impl NeedsPanel {
                 let who = worker.as_deref().map_or_else(|| session.info().name.to_string(), str::to_string);
                 let (asks, detail, command) = model::approval_text(&approval.title, approval.detail.as_deref());
                 let title = if command { format!("{who} {asks}") } else { format!("{who}: {asks}") };
-                let mut options: Vec<(usize, &dove_agents::ApprovalOption)> = approval.options.iter().enumerate().collect();
+                // A command of several lines is allowed in the Agents panel,
+                // where its card shows all of it: here Deny or Open.
+                let whole = !command || detail.as_deref().is_none_or(|detail| !detail.contains('\n'));
+                let detail = if command { detail.map(|detail| crate::tasks::command_shown(&detail)) } else { detail };
+                let mut options: Vec<(usize, &dove_agents::ApprovalOption)> = approval
+                    .options
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, option)| whole || !matches!(option.kind, ApprovalKind::AllowOnce | ApprovalKind::AllowAlways))
+                    .collect();
                 // The frame's order: refuse, always, then the one that unblocks.
                 options.sort_by_key(|(ix, option)| {
                     let rank = match option.kind {
@@ -451,7 +460,7 @@ impl NeedsPanel {
                 // paused budget's) don't fit beside the text in a narrow
                 // block: they go on a line of their own under it.
                 let stacked = options.len() > 2 || options.iter().any(|(_, option)| option.label.chars().count() > 16);
-                let buttons = options
+                let mut buttons = options
                     .into_iter()
                     .map(|(ix, option)| {
                         let (approval_id, option_id) = (approval.id.clone(), option.id.clone());
@@ -462,6 +471,14 @@ impl NeedsPanel {
                             .into_any_element()
                     })
                     .collect::<Vec<_>>();
+                if !whole {
+                    let (session, approval_id) = (orchestration.session().clone(), approval.id.clone());
+                    buttons.push(
+                        action_button("orchestration-open", "Open", true, t)
+                            .on_click(move |_, window, cx| crate::panes::agents_panel::show_request(session.clone(), approval_id.clone(), window, cx))
+                            .into_any_element(),
+                    );
+                }
                 if stacked {
                     // A paused Flock flow run's question shows what it has
                     // spent now, as the run view's strip does (the text the
@@ -628,11 +645,10 @@ fn item_row(key: &str, avatar: AnyElement, title: String, detail: Option<String>
                         .child(SharedString::from(title)),
                 )
                 .children(detail.map(|detail| {
+                    // A command shows whole, wrapped: its answers cover all of it.
                     div()
                         .w_full()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
+                        .when(!mono, |detail| detail.overflow_hidden().text_ellipsis().whitespace_nowrap())
                         .when(mono, |detail| detail.font_family(t.mono_font.clone()))
                         .text_size(px(11.5))
                         .text_color(t.text_muted)

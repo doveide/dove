@@ -1351,13 +1351,25 @@ impl DockView {
         let actions = if self.settings.approvals {
             let choices: Vec<_> = question.choices().cloned().collect();
             if choices.is_empty() {
+                // Allow only beside all it answers: a command of several
+                // lines opens in Dove. Always allow is picked there, from
+                // its menu, which says how far it goes.
+                let whole = question.shows_whole();
+                let key = snap.key.clone();
                 h_flex()
                     .w_full()
                     .gap(px(6. * k))
                     .children(answer(ApprovalKind::RejectOnce, "Deny", false, cx))
-                    .when(toast, |row| row.children(answer(ApprovalKind::AllowAlways, "Always", false, cx)))
                     .child(div().flex_1())
-                    .children(answer(ApprovalKind::AllowOnce, "Allow once", true, cx))
+                    .when(whole, |row| row.children(answer(ApprovalKind::AllowOnce, "Allow once", true, cx)))
+                    .when(!whole, |row| {
+                        row.child(Self::button("dock-question-open", "Open in Dove", true, k, t).on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.open_agent(&key, cx);
+                            },
+                        )))
+                    })
             } else {
                 h_flex().w_full().gap(px(6. * k)).children(choices.into_iter().enumerate().map(|(ix, choice)| {
                     let (approval, option) = (question.id.clone(), choice.id.clone());
@@ -1411,12 +1423,13 @@ impl DockView {
                     )
                     .children(detail.map(|detail| {
                         let line = div().text_size(px(if toast { 11.5 } else { 11. } * k)).text_color(t.text_secondary);
-                        // A command is one line of mono; the toast of a
-                        // question says it, on up to three lines.
+                        // A command in mono, wrapped, its first line and how
+                        // many more; the toast of a question says it, on up
+                        // to three lines.
                         if toast && question.asks() {
                             line.line_height(px(16. * k)).line_clamp(3).child(detail)
                         } else {
-                            line.font_family(t.mono_font.clone()).truncate().child(detail)
+                            line.font_family(t.mono_font.clone()).child(crate::tasks::command_shown(&detail))
                         }
                     })),
             )
