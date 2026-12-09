@@ -20,10 +20,31 @@ use dove_agent::tools::service::{FeedEvent, FeedStatus, ServiceFeed};
 use dove_os::process::{Ended, ProcessTree};
 use gpui_kit::*;
 
-use crate::agents::AgentStore;
+use crate::agents::{AgentSession, AgentStore};
 
 /// Output lines kept per process.
 const MAX_LINES: usize = 5000;
+
+/// A task as the servers its agents started are told by: its session in
+/// this dove, and the id of its saved chat, which stays the same across a
+/// resume and a reopened chat while the session in front may not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskKey {
+    pub entity: EntityId,
+    pub chat: Option<Arc<str>>,
+}
+
+impl TaskKey {
+    pub fn of(session: &Entity<AgentSession>, cx: &App) -> Self {
+        Self { entity: session.entity_id(), chat: session.read(cx).session_id().cloned() }
+    }
+
+    /// Whether `other` is the same task: the same session, or the same
+    /// saved chat.
+    pub fn same(&self, other: &TaskKey) -> bool {
+        self.entity == other.entity || (self.chat.is_some() && self.chat == other.chat)
+    }
+}
 
 /// Who started a process.
 #[derive(Clone)]
@@ -59,9 +80,8 @@ pub struct Process {
     pub command: SharedString,
     pub cwd: PathBuf,
     pub origin: Origin,
-    /// The task (its session) whose agent started it; `None` for the Run
-    /// view's own.
-    pub task: Option<EntityId>,
+    /// The task whose agent started it; `None` for the Run view's own.
+    pub task: Option<TaskKey>,
     /// The project it belongs to, by name: its task's (a task worktree is
     /// its project's), not the folder it runs in (an agent's scratch
     /// folder, say).
@@ -166,10 +186,10 @@ impl Background {
         self.processes.iter().filter(|process| process.by_agent() && process.is_running())
     }
 
-    /// What the agents of task `task` (its session) started that still
-    /// runs.
-    pub fn of_task(&self, task: EntityId) -> impl Iterator<Item = &Process> {
-        self.agents_running().filter(move |process| process.task == Some(task))
+    /// What the agents of `task` started that still runs, whichever run of
+    /// it (before a resume or after) started it.
+    pub fn of_task(&self, task: &TaskKey) -> impl Iterator<Item = &Process> {
+        self.agents_running().filter(move |process| process.task.as_ref().is_some_and(|started| started.same(task)))
     }
 
     fn next_key(&mut self) -> u64 {
@@ -195,7 +215,9 @@ impl Background {
                 }
             }
         });
-        let task_cwd = AgentStore::read_global(cx).sessions().iter().find(|session| session.entity_id() == task).map(|session| session.read(cx).cwd().to_path_buf());
+        let session = AgentStore::read_global(cx).sessions().iter().find(|session| session.entity_id() == task).cloned();
+        let task_cwd = session.as_ref().map(|session| session.read(cx).cwd().to_path_buf());
+        let task = session.map_or(TaskKey { entity: task, chat: None }, |session| TaskKey::of(&session, cx));
         let project = crate::servers::project_label(task_cwd.as_deref().unwrap_or(feed.cwd()), cx);
         let status = match feed.status() {
             FeedStatus::Running { .. } => Status::Running,
@@ -644,6 +666,21 @@ mod tests {
         assert_eq!(coarse(Duration::from_secs(3 * 3600 + 5)), "3 h");
         assert_eq!(coarse(Duration::from_secs(150)), "2 min");
         assert_eq!(coarse(Duration::from_secs(40)), "40 s");
+    }
+
+    /// A task's card finds the servers its agents started whichever run of
+    /// it started them: one its resumed run started after a relaunch, or
+    /// one the run before started, shown now by a reopened chat (another
+    /// session in front, the same saved chat).
+    #[test]
+    fn a_task_is_known_by_its_saved_chat_across_resumes() {
+        let key = |entity: u64, chat: Option<&str>| TaskKey { entity: EntityId::from(entity), chat: chat.map(Arc::from) };
+        let card = key(7, Some("chat-sqlite"));
+        assert!(key(7, Some("chat-sqlite")).same(&card), "started by the resumed run of the task in front");
+        assert!(key(3, Some("chat-sqlite")).same(&card), "started by its run before the chat was reopened");
+        assert!(key(7, None).same(&card), "the same session, its chat not known yet");
+        assert!(!key(3, Some("chat-other")).same(&card), "another task");
+        assert!(!key(3, None).same(&key(4, None)), "no chat to tell by: another session is another task");
     }
 
     #[test]

@@ -243,7 +243,7 @@ impl AgentsPage {
         // Servers its agents left running, for the user to open: they run
         // on until its chat closes, so a finished task says so, with Stop.
         if !working {
-            body = body.children(crate::servers::card_line(session.entity_id(), cx));
+            body = body.children(crate::servers::card_line(&session, cx));
         }
         if ready {
             body = body.child(self.render_ready(card, &t, cx));
@@ -788,7 +788,9 @@ impl AgentsPage {
                                         })),
                                 )
                             }),
-                    ),
+                    )
+                    // Servers it left running, for the user to open (#301).
+                    .children(crate::servers::card_line(&card.task.session, cx)),
             )
             .child(if hovered {
                 more_button(
