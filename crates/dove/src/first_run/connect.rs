@@ -137,12 +137,12 @@ fn installed(program: &str, folders: &[&str]) -> bool {
 fn probe_local() -> (Local, Local) {
     let ollama = match local_get(11434, "/api/tags").and_then(|body| count_models(&body)) {
         Some(models) => Local::Running(models),
-        None if installed("ollama", &["Ollama"]) => Local::NotRunning,
+        None if installed("ollama", &["Ollama", "Ollama.app"]) => Local::NotRunning,
         None => Local::NotInstalled,
     };
     let lm_studio = match local_get(1234, "/v1/models").and_then(|body| count_models(&body)) {
         Some(models) => Local::Running(models),
-        None if installed("lms", &["LM Studio", "lm-studio"]) || dove_home::home_dir().is_some_and(|home| home.join(".lmstudio").is_dir()) => Local::NotRunning,
+        None if installed("lms", &["LM Studio", "LM Studio.app", "lm-studio"]) || dove_home::home_dir().is_some_and(|home| home.join(".lmstudio").is_dir()) => Local::NotRunning,
         None => Local::NotInstalled,
     };
     (ollama, lm_studio)
