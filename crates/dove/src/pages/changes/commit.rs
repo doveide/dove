@@ -324,8 +324,8 @@ impl ChangesPage {
     fn open_commit_button_menu(&mut self, staged: usize, at: Point<Pixels>, cx: &mut Context<Self>) {
         let head = self.snapshot.as_ref().and_then(|snapshot| snapshot.log.first().map(|commit| commit.short_id().to_string()));
         let mut rows = vec![
-            Row::Item(Item::new("Commit", |this, _, window, cx| this.commit(Then::Nothing, window, cx)).checked(true).keys("Ctrl Enter")),
-            Row::Item(Item::new("Commit and push", |this, _, window, cx| this.commit(Then::Push, window, cx)).keys("Ctrl Shift Enter")),
+            Row::Item(Item::new("Commit", |this, _, window, cx| this.commit(Then::Nothing, window, cx)).checked(true).keys(crate::palette::keys_for(&crate::actions::CommitStaged, cx).unwrap_or_default())),
+            Row::Item(Item::new("Commit and push", |this, _, window, cx| this.commit(Then::Push, window, cx)).keys(crate::actions::keys_name(crate::actions::secondary!("shift-enter")))),
             Row::Item(Item::new("Commit to a new branch\u{2026}", |this, _, window, cx| this.start_branch_commit(window, cx))),
         ];
         if let Some(head) = head {

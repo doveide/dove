@@ -563,7 +563,7 @@ pub(super) fn render_cover(
                 .primary()
                 .large()
                 .icon(IconName::Plus)
-                .kbd("Ctrl `")
+                .kbd(crate::palette::keys_for(&crate::actions::ToggleTerminalDock, cx).unwrap_or_default())
                 .on_click(move |_, window, cx| {
                     let _ = workspace_new.update(cx, |workspace, cx| workspace.new_terminal_here(window, cx));
                 }),

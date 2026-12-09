@@ -1010,7 +1010,7 @@ impl FlowEditor {
                 }));
             }
             items.push(MenuItem::separator());
-            items.push(MenuItem::new(format!("Delete {count} nodes")).kbd("Del").icon(IconName::Trash).danger().on_select(dispatch(Box::new(crate::actions::FlowDelete))));
+            items.push(MenuItem::new(format!("Delete {count} nodes")).kbd(crate::palette::keys_for(&crate::actions::FlowDelete, cx).unwrap_or_default()).icon(IconName::Trash).danger().on_select(dispatch(Box::new(crate::actions::FlowDelete))));
         } else {
             let Some(node) = selection.single_node().and_then(|id| doc.read(cx).node(id)).cloned() else { return };
             let id = node.id.clone();
@@ -1060,7 +1060,7 @@ impl FlowEditor {
                 }));
             }
             items.push(MenuItem::separator());
-            items.push(MenuItem::new("Delete").kbd("Del").icon(IconName::Trash).danger().on_select(dispatch(Box::new(crate::actions::FlowDelete))));
+            items.push(MenuItem::new("Delete").kbd(crate::palette::keys_for(&crate::actions::FlowDelete, cx).unwrap_or_default()).icon(IconName::Trash).danger().on_select(dispatch(Box::new(crate::actions::FlowDelete))));
         }
         self.show_menu(items, at, 260., window, cx);
     }
