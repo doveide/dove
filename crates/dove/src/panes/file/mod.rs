@@ -984,7 +984,14 @@ impl FilePanel {
         self.auto_save = cx.spawn_in(window, async move |this, cx| {
             pause.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.dirty {
+                // A change on disk waits for the banner's choice: one not
+                // seen yet is looked at first, and shows the banner.
+                if !this.dirty || this.disk.conflict.is_some() {
+                    return;
+                }
+                if this.disk.moved(&this.path) {
+                    this.check_disk(window, cx);
+                } else {
                     this.save(window, cx);
                 }
             });
