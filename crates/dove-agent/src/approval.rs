@@ -96,6 +96,15 @@ impl ApprovalMode {
             _ => None,
         }
     }
+
+    /// What `approvals.mode` holds for it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::AlwaysAsk => "ask",
+            Self::Write => "write",
+            Self::Yolo => "yolo",
+        }
+    }
 }
 
 /// A per-tool override (`approvals.tools.<tool>`).
@@ -212,6 +221,11 @@ impl ApprovalPolicy {
     /// `None`: by the config's mode again.
     pub fn set_session_mode(&self, mode: Option<ApprovalMode>) {
         *self.session_mode.lock().unwrap_or_else(PoisonError::into_inner) = mode;
+    }
+
+    /// The session's own mode; `None` while it follows the config.
+    pub fn session_mode(&self) -> Option<ApprovalMode> {
+        *self.session_mode.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The mode decisions follow: the session's, else the config's.

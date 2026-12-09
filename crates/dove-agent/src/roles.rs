@@ -290,11 +290,7 @@ fn save_effort(agent_dir: &Path, key: &str, effort: Option<Effort>) -> anyhow::R
 
 /// Set `approvals.mode` (`yolo`, `write`, `ask`), keeping `approvals.tools`.
 pub fn save_approval_mode(agent_dir: &Path, mode: ApprovalMode) -> anyhow::Result<()> {
-    let name = match mode {
-        ApprovalMode::Yolo => "yolo",
-        ApprovalMode::Write => "write",
-        ApprovalMode::AlwaysAsk => "ask",
-    };
+    let name = mode.name();
     update_config(agent_dir, |object| {
         let approvals = object.entry("approvals").or_insert_with(|| Value::Object(Map::new()));
         if !approvals.is_object() {

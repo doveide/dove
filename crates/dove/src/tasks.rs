@@ -25,7 +25,7 @@ use dove_agents::{Item, PlanStatus, Status, Subagent, TaskState, ToolKind};
 use gpui_kit::*;
 
 use crate::{
-    agents::{AgentSession, AgentStore},
+    agents::{AgentSession, AgentSessionEvent, AgentStore},
     changes::{ChangeSet, LineCounts},
     kit::{Role, StepState},
 };
@@ -787,6 +787,12 @@ impl Permission {
             dove_agent::ApprovalMode::Write | dove_agent::ApprovalMode::AlwaysAsk => Permission::Ask,
         }
     }
+
+    /// A reopened chat's permission: the one the approval mode it kept
+    /// amounts to; Ask for a chat that kept none.
+    fn of_kept(kept: Option<&str>) -> Self {
+        kept.and_then(dove_agent::ApprovalMode::parse).map_or(Permission::Ask, Permission::of_mode)
+    }
 }
 
 /// Each task's permission, and what keeps an Always allow task's edits.
@@ -798,6 +804,9 @@ struct Permissions {
     default: Permission,
     /// Sessions are watched (`init` ran).
     watching: Option<Subscription>,
+    /// Reopened chats waiting for their runtime to say which mode they
+    /// kept, each with what hears it ([`first_permission`]).
+    reopening: HashMap<EntityId, Subscription>,
 }
 
 impl Global for Permissions {}
@@ -823,9 +832,9 @@ pub fn reload_default_permission(cx: &mut App) {
 }
 
 /// Watch the project's tasks: each new session runs on the default
-/// permission (sent to its runtime), a reopened chat on Ask
-/// ([`first_permission`]), until its task picks another, and the
-/// monthly budget holds them once reached ([`budget`]). Once.
+/// permission (sent to its runtime), a reopened chat on the one it kept
+/// ([`first_permission`]), until its task picks another, and the monthly
+/// budget holds them once reached ([`budget`]). Once.
 pub fn init(cx: &mut App) {
     budget::init(cx);
     branch::init(cx);
@@ -840,31 +849,56 @@ pub fn init(cx: &mut App) {
         let known = cx.default_global::<Permissions>();
         let fresh: Vec<Entity<AgentSession>> =
             sessions.into_iter().filter(|session| !known.modes.contains_key(&session.entity_id())).collect();
-        let default = known.default;
         for session in fresh {
-            let permission = first_permission(session.read(cx).session_id().is_some(), default);
-            set_permission(&session, permission, cx);
+            first_permission(&session, cx);
         }
     });
     cx.default_global::<Permissions>().watching = Some(watching);
     let sessions: Vec<Entity<AgentSession>> = store.read(cx).sessions().to_vec();
-    let default = default_permission(cx);
     for session in sessions {
-        let permission = first_permission(session.read(cx).session_id().is_some(), default);
-        set_permission(&session, permission, cx);
+        first_permission(&session, cx);
     }
 }
 
 /// The permission a session dove hasn't seen yet runs on: a new task the
-/// config's `default`; a saved chat opened again (`resumed`, it has its id
-/// from the start) Ask, unless whoever opened it set its own choice first.
-fn first_permission(resumed: bool, default: Permission) -> Permission {
-    if resumed { Permission::Ask } else { default }
+/// config's, sent to its runtime; a saved chat opened again (it has its id
+/// from the start) the one it ran on, which its runtime kept, goes on with
+/// and reports. Until then (and for a chat that kept none) it shows Ask,
+/// and nothing is sent: that would replace the kept mode. A choice made
+/// meanwhile ([`set_permission`]) wins.
+fn first_permission(session: &Entity<AgentSession>, cx: &mut App) {
+    let id = session.entity_id();
+    let (reopened, kept) = {
+        let session = session.read(cx);
+        (session.session_id().is_some(), session.kept_approval_mode().map(|kept| kept.map(str::to_owned)))
+    };
+    if !reopened {
+        let default = default_permission(cx);
+        set_permission(session, default, cx);
+        return;
+    }
+    if let Some(kept) = kept {
+        set_permission(session, Permission::of_kept(kept.as_deref()), cx);
+        return;
+    }
+    let heard = cx.subscribe(session, |session, event: &AgentSessionEvent, cx| {
+        if !matches!(event, AgentSessionEvent::ApprovalModeKept)
+            || cx.default_global::<Permissions>().reopening.remove(&session.entity_id()).is_none()
+        {
+            return;
+        }
+        let kept = Permission::of_kept(session.read(cx).kept_approval_mode().flatten());
+        set_permission(&session, kept, cx);
+    });
+    let permissions = cx.default_global::<Permissions>();
+    permissions.modes.insert(id, Permission::Ask);
+    permissions.reopening.insert(id, heard);
 }
 
 /// Run `session`'s agents on `permission` from now on: a call waiting on
-/// the task runs if `permission` allows it (the runtime judges it again).
-/// Always allow keeps every edit of the task as it lands.
+/// the task runs if `permission` allows it (the runtime judges it again),
+/// and the chat keeps it for when it is reopened. Always allow keeps every
+/// edit of the task as it lands.
 pub fn set_permission(session: &Entity<AgentSession>, permission: Permission, cx: &mut App) {
     let id = session.entity_id();
     let mode: Arc<str> = permission.mode().into();
@@ -878,6 +912,7 @@ pub fn set_permission(session: &Entity<AgentSession>, permission: Permission, cx
     });
     let permissions = cx.default_global::<Permissions>();
     permissions.modes.insert(id, permission);
+    permissions.reopening.remove(&id);
     match keeper {
         Some(keeper) => permissions.keepers.insert(id, keeper),
         None => permissions.keepers.remove(&id),
@@ -2193,11 +2228,13 @@ mod tests {
     }
 
     #[test]
-    fn a_reopened_chat_comes_back_on_ask_and_a_new_task_on_the_default() {
-        use super::{Permission, first_permission};
-        assert_eq!(first_permission(true, Permission::AlwaysAllow), Permission::Ask);
-        assert_eq!(first_permission(false, Permission::AlwaysAllow), Permission::AlwaysAllow);
-        assert_eq!(first_permission(false, Permission::Ask), Permission::Ask);
+    fn a_reopened_chat_comes_back_on_the_mode_it_kept_and_else_on_ask() {
+        use super::Permission;
+        assert_eq!(Permission::of_kept(Some("yolo")), Permission::AlwaysAllow);
+        assert_eq!(Permission::of_kept(Some("write")), Permission::Ask);
+        assert_eq!(Permission::of_kept(Some("ask")), Permission::Ask);
+        assert_eq!(Permission::of_kept(None), Permission::Ask, "kept none: Ask, not the default");
+        assert_eq!(Permission::of_kept(Some("sometimes")), Permission::Ask);
     }
 
     #[test]

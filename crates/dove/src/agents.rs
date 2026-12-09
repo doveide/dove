@@ -362,6 +362,8 @@ impl AgentStore {
                 AgentSessionEvent::StatusChanged => cx.notify(),
                 // Settings › Guards lists the open chats' latest firings.
                 AgentSessionEvent::GuardsChanged => cx.notify(),
+                // Its task's permission hears it ([`crate::tasks`]).
+                AgentSessionEvent::ApprovalModeKept => {}
             }
         });
         self.session_subscriptions.insert(session.entity_id(), subscription);
@@ -568,6 +570,9 @@ pub enum AgentSessionEvent {
     /// A guard fired, or a firing changed (its pause answered, marked a
     /// false alarm): [`AgentSession::guards`].
     GuardsChanged,
+    /// A reopened chat's runtime said which approval mode it kept and runs
+    /// on ([`AgentSession::kept_approval_mode`]).
+    ApprovalModeKept,
 }
 
 /// A compaction that finished: the turns before item [`Compaction::at`] were
@@ -728,6 +733,9 @@ pub struct AgentSession {
     merged_held: bool,
     /// The id of the backend's saved session, once it has one (Native).
     session_id: Option<Arc<str>>,
+    /// The approval mode a reopened chat kept (`yolo`, `write`, `ask`) and
+    /// runs on, once its runtime said: `Some(None)` when it kept none.
+    kept_approval_mode: Option<Option<Arc<str>>>,
     /// Workers' own transcripts, by first event.
     workers: Vec<Worker>,
     /// Workers' events of the batch being applied, for their transcripts.
@@ -894,6 +902,7 @@ impl AgentSession {
             worker_edits: Vec::new(),
             merged_held: false,
             session_id: None,
+            kept_approval_mode: None,
             workers: Vec::new(),
             worker_inbox: Vec::new(),
             subagent_spans: HashMap::new(),
@@ -1077,6 +1086,12 @@ impl AgentSession {
     /// The id of the backend's saved session, once it has one (Native).
     pub fn session_id(&self) -> Option<&Arc<str>> {
         self.session_id.as_ref()
+    }
+
+    /// The approval mode a reopened chat kept and runs on (`yolo`, `write`,
+    /// `ask`): `None` until its runtime says, `Some(None)` when it kept none.
+    pub fn kept_approval_mode(&self) -> Option<Option<&str>> {
+        self.kept_approval_mode.as_ref().map(Option::as_deref)
     }
 
     /// When subagent `id` first appeared in `Event::Subagents`, and when it
@@ -2031,6 +2046,10 @@ impl AgentSession {
                 applied.flock = true;
             }
             Event::SessionId(id) => self.session_id = Some(id),
+            Event::ApprovalMode(mode) => {
+                self.kept_approval_mode = Some(mode);
+                self.outbox.push(AgentSessionEvent::ApprovalModeKept);
+            }
             Event::ItemTimes(times) => {
                 for (id, at_ms) in times {
                     if let Some(&ix) = self.index.get(&id)
@@ -3149,6 +3168,17 @@ pub(crate) mod tests {
         assert!(sent_texts(&sent).is_empty());
         assert_eq!(Interruption { agents: 0 }.line(), "Interrupted when dove closed");
         assert_eq!(Interruption { agents: 1 }.hint(), "Go on from where it stopped, with its agent");
+    }
+
+    #[test]
+    fn a_reopened_chat_says_which_approval_mode_it_kept() {
+        let (mut session, _sent) = live_session();
+        assert_eq!(session.kept_approval_mode(), None, "not said yet");
+        let emitted = deliver(&mut session, vec![Event::ApprovalMode(Some("yolo".into()))]);
+        assert!(emitted.contains(&AgentSessionEvent::ApprovalModeKept), "its task's permission hears it");
+        assert_eq!(session.kept_approval_mode(), Some(Some("yolo")));
+        deliver(&mut session, vec![Event::ApprovalMode(None)]);
+        assert_eq!(session.kept_approval_mode(), Some(None), "it kept none");
     }
 
     #[test]
