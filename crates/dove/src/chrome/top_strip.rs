@@ -29,11 +29,16 @@ use crate::{
 const GAP: Pixels = px(8.);
 /// Left inset of the mark tile.
 const LEFT_PAD: Pixels = px(16.);
+/// The strip's height, which macOS's window buttons are centred in.
+const STRIP_HEIGHT: f32 = 44.;
+/// The height of macOS's window buttons, in points.
+const TRAFFIC_LIGHT_HEIGHT: f32 = 14.;
 /// Where macOS puts the close button of a dove window: on the strip's left
-/// inset, centred in its 40px height (the buttons are 14px tall).
-pub(crate) const TRAFFIC_LIGHTS: Point<Pixels> = point(LEFT_PAD, px(13.));
-/// The mark tile's inset beside macOS's window buttons: past the three 14px
-/// buttons, 9px apart (macOS 26 and later; 6px before), from
+/// inset, centred in its 44px height. [`traffic_lights`] gives it for a
+/// window drawn at another text size.
+pub(crate) const TRAFFIC_LIGHTS: Point<Pixels> = point(LEFT_PAD, px((STRIP_HEIGHT - TRAFFIC_LIGHT_HEIGHT) / 2.));
+/// The mark tile's inset beside macOS's window buttons, in points: past the
+/// three 14px buttons, 9px apart (macOS 26 and later; 6px before), from
 /// `TRAFFIC_LIGHTS`, and a 14px gap.
 const TRAFFIC_LIGHTS_PAD: Pixels = px(16. + 3. * 14. + 2. * 9. + 14.);
 /// The brand tile and the bird inside it.
@@ -313,10 +318,34 @@ pub(crate) fn window_moves(bar: Stateful<Div>, key: &'static str, window: &mut W
 /// macOS (which hides them in full screen), else `LEFT_PAD`.
 pub(crate) fn leading_inset(window: &Window) -> Pixels {
     if cfg!(target_os = "macos") && !window.is_fullscreen() {
-        TRAFFIC_LIGHTS_PAD
+        traffic_lights_pad(window.ui_zoom())
     } else {
         LEFT_PAD
     }
+}
+
+/// `TRAFFIC_LIGHTS_PAD` in the pixels of a window drawn at `zoom` (its text
+/// size): the buttons keep their size in points, so as many points stay
+/// clear beside them at every text size.
+fn traffic_lights_pad(zoom: f32) -> Pixels {
+    TRAFFIC_LIGHTS_PAD * (1. / zoom)
+}
+
+/// Where macOS puts the close button of a window drawn at `zoom`, in
+/// points: the strip grows with the zoom and the buttons don't, so they
+/// move down to stay centred in it.
+pub(crate) fn traffic_lights(zoom: f32) -> Point<Pixels> {
+    point(LEFT_PAD, px((STRIP_HEIGHT * zoom - TRAFFIC_LIGHT_HEIGHT) / 2.))
+}
+
+/// Centre macOS's window buttons in the strip at the window's zoom
+/// (elsewhere dove draws its own caption buttons).
+pub(crate) fn place_window_buttons(window: &Window) {
+    let position = traffic_lights(window.ui_zoom());
+    #[cfg(target_os = "macos")]
+    window.set_traffic_light_position(position);
+    #[cfg(not(target_os = "macos"))]
+    let _ = position;
 }
 
 fn render_crumb(label: SharedString, last: bool, t: &Tokens) -> AnyElement {
@@ -476,5 +505,31 @@ impl RenderOnce for TopStrip {
         strip
             .child(bar)
             .children(captions)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // Not gpui's `test` (the glob brings it): the standard one.
+    use std::prelude::rust_2024::test;
+
+    #[test]
+    fn the_window_buttons_stay_centred_and_clear_at_every_text_size() {
+        assert_eq!(traffic_lights(1.), TRAFFIC_LIGHTS);
+        assert_eq!(TRAFFIC_LIGHTS.y, px(15.));
+        // The buttons' right end, in points (9pt apart, as on macOS 26).
+        let buttons_end = 16. + 3. * 14. + 2. * 9.;
+        for size in [10., 13., 16., 20.] {
+            let zoom = size / 13.;
+            // Centred: as much room above the buttons as below, in points.
+            let top = f32::from(traffic_lights(zoom).y);
+            let strip = STRIP_HEIGHT * zoom;
+            assert!((top - (strip - top - TRAFFIC_LIGHT_HEIGHT)).abs() < 1e-3, "size {size}");
+            // Clear: the content starts past them, in points; the top bar
+            // takes 2 zoomed px back.
+            let content = f32::from(traffic_lights_pad(zoom) - px(2.)) * zoom;
+            assert!(content > buttons_end + 8., "size {size}: content at {content}pt");
+        }
     }
 }
