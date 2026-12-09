@@ -465,7 +465,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     has the focus) and Not now (the op fails and the agent is told). It shows under every
     approvals mode, on top of an approval; Settings › AI and models ›
     "Heads-up before using the computer" (`computer.headsUp` in `config.json`) turns it
-    off. While an agent drives input, the driven window has a glowing clay outline that follows
+    off. While an agent drives input, the driven window has a clay outline (glowing on Windows) that follows
     it, labelled with what the agent does ("Flock is typing · Worker"), and Flock's cursor with
     its name glides to each point it acts on and ripples on a click; a bar at the top of the
     primary screen says what it drives in which window, with Stop, and Esc pressed anywhere stops
