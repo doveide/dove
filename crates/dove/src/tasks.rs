@@ -334,7 +334,9 @@ pub fn summarize(session: &Entity<AgentSession>, cx: &App) -> TaskSummary {
     let (added, removed) = work.totals();
     let on_branch = branch::unmerged(session, cx);
     let pending = pending_files(set.as_ref().map(|set| set.read(cx).files().len()), files, on_branch.as_ref());
-    let failure = failure(s.status(), s.subagents());
+    // A run that was stopped failed nothing, whatever its lead's last turn
+    // said: it reads Stopped, with Resume, in its column.
+    let failure = if was_stopped(s) { None } else { failure(s.status(), s.subagents()) };
     // A task held by Settings › Agents › Tasks at once waits in Working.
     let waiting = crate::ai::queue::waiting_prompt(session, cx);
     let column = if failure.is_some() {

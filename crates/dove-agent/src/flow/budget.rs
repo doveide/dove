@@ -67,8 +67,11 @@ struct MeterState {
     /// Bumped by every warning: agents remind themselves once per warning.
     warnings: u64,
     paused: bool,
-    /// The user chose "Stop the run".
+    /// The run stops: the user chose "Stop the run" at its limit, the flow
+    /// stops at its limit, or (`by_you`) the user stopped it.
     stopped: bool,
+    /// Stopped by the user's Stop, not at its budget.
+    by_you: bool,
     /// The flow says "When it's reached: stop": no question, the run stops.
     stop_at_limit: bool,
     /// The question on the desk while paused.
@@ -92,8 +95,10 @@ pub(crate) enum Admit {
     /// Not yet: the run is paused, or what's spent and reserved leaves no
     /// room until other requests finish.
     Wait,
-    /// Never: the user stopped the run.
+    /// Never: the run stopped at its budget; why, for the agent's failure.
     Stop(String),
+    /// Never: the user stopped the run; the agent's turn is cut off.
+    Aborted,
 }
 
 /// A request's expected cost, held against the run's budget while it runs.
@@ -208,8 +213,7 @@ impl Budget {
         // in neither and let more through.
         let spent = self.spent();
         if state.stopped {
-            let limit = state.limit_usd.map(usd).unwrap_or_default();
-            return Admit::Stop(format!("Stopped: the run spent its {limit} budget and you chose to stop it."));
+            return if state.by_you { Admit::Aborted } else { Admit::Stop(budget_stop(&state)) };
         }
         if state.paused {
             return Admit::Wait;
@@ -254,8 +258,7 @@ impl Budget {
         let mut state = meter.lock();
         loop {
             if state.stopped {
-                let limit = state.limit_usd.map(usd).unwrap_or_default();
-                return Err(format!("Stopped: the run spent its {limit} budget and you chose to stop it."));
+                return Err(if state.by_you { "Aborted.".to_owned() } else { budget_stop(&state) });
             }
             if !state.paused {
                 return Ok(());
@@ -297,12 +300,24 @@ impl Budget {
         self.charge(None, 0.0);
     }
 
-    /// "Stop the run": every agent of it stops at its next request.
+    /// The user stopped the run (`Command::Cancel`): every agent of it
+    /// stops at its next request, cut off rather than failed.
     pub fn stop(&self) {
+        self.halt(true);
+    }
+
+    /// "Stop and keep what's done" at the run's limit: every agent of it
+    /// stops at its next request, failed on its budget.
+    fn stop_at_budget(&self) {
+        self.halt(false);
+    }
+
+    fn halt(&self, by_you: bool) {
         let meter = &self.0;
         let asking = {
             let mut state = meter.lock();
             state.stopped = true;
+            state.by_you |= by_you;
             state.asking.take()
         };
         if let (Some(id), Some(desk)) = (asking, &meter.desk) {
@@ -311,9 +326,14 @@ impl Budget {
         meter.changed.notify_all();
     }
 
-    /// The user stopped the run at its budget: it finishes `Stopped`.
+    /// The run stops (at its budget or by the user's Stop): it finishes `Stopped`.
     pub fn stopped(&self) -> bool {
         self.0.lock().stopped
+    }
+
+    /// The user's Stop stopped the run, not its budget.
+    pub fn stopped_by_you(&self) -> bool {
+        self.0.lock().by_you
     }
 
     pub fn paused(&self) -> bool {
@@ -462,7 +482,7 @@ impl Meter {
                 match (picked.first().copied(), raised) {
                     (Some(ALLOW_MORE), _) => budget.set_limit(Some(limit + allow)),
                     (Some(RAISE_LIMIT), Some(raised)) => budget.set_limit(Some(raised)),
-                    _ => budget.stop(),
+                    _ => budget.stop_at_budget(),
                 }
                 return;
             }
@@ -470,6 +490,18 @@ impl Meter {
         if let Err(error) = spawned {
             log::error!("can't wait for the budget answer: {error}");
         }
+    }
+}
+
+/// Why an agent stops at a run stopped at its budget: "Stopped: the run
+/// spent its $1 budget and you chose to stop it." (no choice when the flow
+/// stops at its limit by itself).
+fn budget_stop(state: &MeterState) -> String {
+    let limit = state.limit_usd.map(usd).unwrap_or_default();
+    if state.stop_at_limit {
+        format!("Stopped: the run spent its {limit} budget.")
+    } else {
+        format!("Stopped: the run spent its {limit} budget and you chose to stop it.")
     }
 }
 
