@@ -559,7 +559,10 @@ impl AgentsPage {
                     .into_any_element(),
             );
         }
-        if let Some(failure) = &task.failure {
+        // Its Retry or Resume waits for a free slot: the card says so, and
+        // another press would only wait in line again.
+        let waiting = crate::ai::queue::waiting_prompt(&session, cx).is_some();
+        if !waiting && let Some(failure) = &task.failure {
             let line = failure.error.clone();
             let detail = card.failed.clone();
             let retry = session.clone();
@@ -615,7 +618,7 @@ impl AgentsPage {
             );
         }
         // Cut off when dove closed: it waits for your Resume.
-        if let Some(cut) = session.read(cx).interruption() {
+        if !waiting && let Some(cut) = session.read(cx).interruption() {
             let resume = session.clone();
             return Some(
                 section(7., 9.)
@@ -636,7 +639,7 @@ impl AgentsPage {
             );
         }
         // Stopped before its end: what it left in the project, and Resume.
-        if let Outcome::Stopped { files } = task.outcome {
+        if !waiting && let Outcome::Stopped { files } = task.outcome {
             let (review, resume) = (session.clone(), session.clone());
             let line = match files {
                 0 => "Stopped before it finished".to_string(),

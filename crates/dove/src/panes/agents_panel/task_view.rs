@@ -1900,12 +1900,15 @@ impl Render for TaskView {
         };
         let ready = self.render_ready(&t, cx);
         // Held by Settings › Agents › Tasks at once: nothing has read its
-        // prompt yet, so the chat shows it and why it waits.
+        // prompt yet, so the chat shows it and why it waits: a new task's
+        // in place of the chat, a follow-up's under what was said before.
         let held = if self.agent.is_none() {
             crate::ai::queue::held(&self.session, cx).map(|held| held_card(held, &self.session, &t))
         } else {
             None
         };
+        let follow_up = held.is_some() && self.session.read(cx).items().iter().any(|item| matches!(item, Item::User { .. }));
+        let (held, held_follow_up) = if follow_up { (None, held) } else { (held, None) };
         let branch = self.render_branch(&t, cx);
         let keyboard = window.last_input_was_keyboard();
         let loose = match self.agent.clone() {
@@ -2001,6 +2004,7 @@ impl Render for TaskView {
                     .child(chat_scrollbar(&self.list, &t))
                     .children(latest),
             )
+            .children(held_follow_up)
             .children(loose)
             .children(if self.agent.is_none() { super::queued::queued_rows(&self.session, &self.composer, &t, cx) } else { None })
             .child(div().flex_none().w_full().px(px(10.)).pb(px(10.)).child(self.composer.clone()))
