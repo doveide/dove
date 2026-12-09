@@ -6,7 +6,7 @@
 //! in dove's own folder, beside its sessions, by the session's id and the
 //! agent whose change it is ([`agent_review_name`]; a session with no saved
 //! id keeps it in memory while dove runs: nothing could find it after a
-//! restart). Every view of that change (the Changes pane, the watch view)
+//! restart). Every view of that change (the Changes pane, a view of one edit)
 //! names the same store. The review itself is `dove-review`'s saved form
 //! ([`Review::to_json`]).
 //!

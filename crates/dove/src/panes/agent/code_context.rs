@@ -14,8 +14,6 @@
 //! [`sent`] turns them back into the words and the quotes, which the chat
 //! shows as chips.
 
-use std::ops::Range;
-
 /// What leads the declaration's fence.
 const DECLARATION_LABEL: &str = "\nThe language server's declaration:\n\n";
 
@@ -162,8 +160,10 @@ pub(crate) struct Quote {
 
 impl Quote {
     /// Lines `rows` (0-based) of `text`: what `path` holds after the change,
-    /// or held `before` it. `None` when `text` has no such lines.
-    pub(crate) fn of(path: &str, text: &str, rows: Range<usize>, before: bool, language: &str) -> Option<Self> {
+    /// or held `before` it. `None` when `text` has no such lines. The tests'
+    /// way to make the quote a chat reads back from lines it was sent.
+    #[cfg(test)]
+    pub(crate) fn of(path: &str, text: &str, rows: std::ops::Range<usize>, before: bool, language: &str) -> Option<Self> {
         let lines: Vec<&str> = text.lines().skip(rows.start).take(rows.len()).collect();
         if lines.is_empty() || lines.len() < rows.len() {
             return None;

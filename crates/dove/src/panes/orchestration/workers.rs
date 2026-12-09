@@ -89,7 +89,7 @@ impl WorkersPanel {
         };
         let workspace = self.deps.workspace.clone();
         window.defer(cx, move |window, cx| {
-            let _ = workspace.update(cx, |workspace, cx| workspace.open_watch_on(session, Some(name), window, cx));
+            let _ = workspace.update(cx, |workspace, cx| workspace.open_agent_chat(session, Some(name), window, cx));
         });
     }
 

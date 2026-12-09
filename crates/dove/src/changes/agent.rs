@@ -884,7 +884,7 @@ mod tests {
 
     #[test]
     fn each_workers_change_is_its_own_edits() {
-        // The watch view's Diff: one worker's change.
+        // One worker's change, as Changes shows it.
         let session = flock_of_three();
         let of = |name: &str| {
             let change = open(session.items(), session.worker_edits(), Who::Worker(name.into()), Span::Session);

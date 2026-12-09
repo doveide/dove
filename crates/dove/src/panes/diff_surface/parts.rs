@@ -667,7 +667,7 @@ impl DiffSurface {
     pub(crate) fn body(&mut self, place: usize, body: Body, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         match body {
-            Body::Skeleton => skeleton(self.geometry.compact.then_some(self.geometry.numbers), &t, cx),
+            Body::Skeleton => skeleton(&t, cx),
             Body::Image => {
                 self.load_pictures(place, cx);
                 self.picture_body(place, &t, cx)
@@ -1059,27 +1059,23 @@ impl DiffSurface {
 
 impl DiffSurface {
     /// Where a file's note or pictures start: under the code of unified,
-    /// past its two number columns (one, compact).
+    /// past its two number columns.
     fn text_inset(&self) -> f32 {
-        let numbers = if self.geometry.compact { self.geometry.numbers } else { 2. * NUMBER };
-        LANE + numbers + EDGE + CODE_GAP
+        LANE + 2. * NUMBER + EDGE + CODE_GAP
     }
 }
 
-/// Placeholder rows for a file whose text is still being read; `compact`,
-/// the one number column's width.
-fn skeleton(compact: Option<f32>, t: &Tokens, cx: &App) -> AnyElement {
+/// Placeholder rows for a file whose text is still being read.
+fn skeleton(t: &Tokens, cx: &App) -> AnyElement {
     const WIDTHS: [f32; 4] = [190., 250., 120., 210.];
     let bar = |width: f32| div().w(px(width)).h(px(7.)).rounded(px(3.5)).bg(t.text.opacity(0.065));
-    let number = |width: f32| h_flex().w(px(width)).justify_end().pr(px(8.)).child(bar(18.));
+    let number = || h_flex().w(px(NUMBER)).justify_end().pr(px(8.)).child(bar(18.));
     let rows = v_flex().size_full().block_mouse_except_scroll().children(WIDTHS.map(|width| {
         h_flex()
             .h(px(LINE_HEIGHT))
             .child(div().w(px(LANE)))
-            .map(|row| match compact {
-                Some(numbers) => row.child(number(numbers)),
-                None => row.child(number(NUMBER)).child(number(NUMBER)),
-            })
+            .child(number())
+            .child(number())
             .child(div().w(px(EDGE + CODE_GAP)))
             .child(bar(width))
     }));

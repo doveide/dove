@@ -95,9 +95,8 @@ pub(super) struct AgentSource {
 /// edits) are what dove knows of now; `team`: the session handed work to
 /// workers, or comments were written on everyone's change.
 ///
-/// A session that never handed work out has one change, its lead's: the
-/// one the watch view shows, so the comments written there are the ones
-/// found here. Everyone's change is offered as soon as there are workers,
+/// A session that never handed work out has one change, its lead's.
+/// Everyone's change is offered as soon as there are workers,
 /// and for as long as its review holds a comment, whatever dove still
 /// knows of the workers' edits (after a restart: nothing).
 fn offered(lead: &str, lead_edits: usize, workers: &[(Arc<str>, usize)], team: bool) -> Vec<(Who, String, usize)> {

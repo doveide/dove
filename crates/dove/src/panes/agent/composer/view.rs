@@ -162,9 +162,8 @@ impl Composer {
             .child(mic)
             .child(send);
         let accent = t.accent;
-        // No drop target of its own: the view around it (the chat, the
-        // watch view's column) takes drops anywhere and shows the one
-        // highlight.
+        // No drop target of its own: the view around it (the chat) takes
+        // drops anywhere and shows the one highlight.
         v_flex()
             .id("composer-card")
             .w_full()

@@ -311,8 +311,8 @@ impl DesktopDock {
         });
     }
 
-    /// Bring Dove's window back on `session`'s agent block, or on worker
-    /// `worker`'s tab of its watch view.
+    /// Bring Dove's window back on `session`'s task in the agents panel:
+    /// worker `worker`'s own chat, or the task's for `None`.
     pub fn open_agent(session: Entity<AgentSession>, worker: Option<Arc<str>>, cx: &mut App) {
         Self::restore_main(Restore::LastSize, cx);
         let Some(main) = Self::global(cx).and_then(|dock| dock.read(cx).main) else {
@@ -322,10 +322,7 @@ impl DesktopDock {
             return;
         };
         let _ = main.update(cx, |_, window, cx| {
-            let _ = workspace.update(cx, |workspace, cx| match worker {
-                Some(worker) => workspace.open_watch_on(session, Some(worker), window, cx),
-                None => workspace.open_session(session, window, cx),
-            });
+            let _ = workspace.update(cx, |workspace, cx| workspace.open_agent_chat(session, worker, window, cx));
         });
     }
 }

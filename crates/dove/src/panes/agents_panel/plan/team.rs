@@ -215,7 +215,7 @@ impl TaskView {
             body = body.child(self.render_team_row(ix, row, line, waits, keyboard, t, cx));
         }
         let link = match self.host {
-            Host::CodePanel | Host::Transcript => "Open in Agents ↗",
+            Host::CodePanel => "Open in Agents ↗",
             Host::AgentsTab => "See changes ↗",
         };
         let footer = h_flex()

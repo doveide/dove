@@ -2,7 +2,7 @@
 //! order (needs-you first, then most recent activity), then a `+N` circle,
 //! and an amber dot while any agent needs you. Clicking it asks the
 //! workspace to open the agents popover anchored to it, naming the logo the
-//! click landed on (a second click on it opens that agent's watch view).
+//! click landed on.
 //!
 //! Motion follows design/NOTES.md "Agent activity ordering": every logo is
 //! sprung to its slot, so when an agent becomes active it slides left into

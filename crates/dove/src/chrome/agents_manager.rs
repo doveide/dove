@@ -4,7 +4,8 @@
 //! under it), filtered by status in the sidebar, and the selected agent's
 //! task, model, activity, usage and lineage on the right. Kill ends a
 //! session; Open transcript focuses its block; double-clicking a row opens
-//! the session's watch view; the sidebar's New agent starts a session. A
+//! that agent's own chat in the agents panel (a session's: its task's); the
+//! sidebar's New agent starts a session. A
 //! session dove's closing interrupted (or one of its agents) shows a card
 //! with Resume, which takes the session and every agent under it up again.
 //!
@@ -44,9 +45,10 @@ pub enum AgentsManagerEvent {
     /// Focus this session's agent block (opening it if needed). Sent for
     /// Open transcript; the manager hides itself.
     OpenSession(Entity<AgentSession>),
-    /// Open the watch view of this session (a row was double-clicked); the
-    /// manager hides itself.
-    WatchSession(Entity<AgentSession>),
+    /// Open this session's task in the agents panel on the agent's own
+    /// chat (a subagent by name; `None`: the task's), for a row
+    /// double-clicked; the manager hides itself.
+    OpenAgent(Entity<AgentSession>, Option<Arc<str>>),
     /// New agent: what the New agent binding (Ctrl+Shift+A) does; the
     /// manager hides itself.
     NewAgent,
@@ -737,6 +739,10 @@ impl AgentsManager {
             let is_selected = selected == Some(row.key);
             let key = row.key;
             let session = row.session.clone();
+            let agent: Option<Arc<str>> = match key {
+                Selection::Session(_) => None,
+                Selection::Subagent(_, ix) => session.read(cx).subagents().get(ix).map(|sub| Arc::from(sub.name.as_str())),
+            };
             let element_id = match row.key {
                 Selection::Session(id) => ElementId::NamedInteger("agents-manager-row".into(), id.as_u64()),
                 Selection::Subagent(id, ix) => {
@@ -834,7 +840,7 @@ impl AgentsManager {
                     cx.notify();
                     if event.click_count() >= 2 {
                         this.hide(cx);
-                        cx.emit(AgentsManagerEvent::WatchSession(session.clone()));
+                        cx.emit(AgentsManagerEvent::OpenAgent(session.clone(), agent.clone()));
                     }
                 }))
                 .with_spring(

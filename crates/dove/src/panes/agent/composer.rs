@@ -15,7 +15,7 @@
 //! ([`slash`]): `/resume [text]` asks for the chat history instead of
 //! being sent.
 //!
-//! Every other place that writes to an agent (a watch view's lead, the
+//! Every other place that writes to an agent (the
 //! orchestration view, the desktop dock, a review thread's reply) uses the
 //! composer as a [`SteerBox`] ([`Composer::steer_box`]): the chips, paste,
 //! drop, the paperclip, the mic and the keys, and a send goes at once (a
@@ -446,12 +446,6 @@ impl Composer {
         }
         self.focus(window, cx);
         cx.notify();
-    }
-
-    /// Send what the composer holds, as Enter does.
-    #[cfg(test)]
-    pub(crate) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.submit(false, window, cx);
     }
 
     /// Something is typed or attached: a draft its host keeps in view.

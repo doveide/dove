@@ -809,7 +809,7 @@ impl AgentsPage {
     /// Open chat: the agent's own transcript.
     fn open_agent_chat(&mut self, session: Entity<AgentSession>, agent: Arc<str>, window: &mut Window, cx: &mut Context<Self>) {
         self.popup = None;
-        let _ = self.workspace().update(cx, |workspace, cx| workspace.open_watch_on(session, Some(agent), window, cx));
+        let _ = self.workspace().update(cx, |workspace, cx| workspace.open_agent_chat(session, Some(agent), window, cx));
     }
 
     /// See files: the files a request names, with their sizes.

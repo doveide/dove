@@ -237,7 +237,7 @@ impl TaskView {
         let keyboard = window.last_input_was_keyboard();
         let rows: Vec<AnyElement> = steps.into_iter().enumerate().map(|(ix, step)| self.render_step(ix, count, step, keyboard, t, cx)).collect();
         let link = match self.host {
-            Host::CodePanel | Host::Transcript => "Open in Agents ↗",
+            Host::CodePanel => "Open in Agents ↗",
             Host::AgentsTab => "See changes ↗",
         };
         let hover = t.text;

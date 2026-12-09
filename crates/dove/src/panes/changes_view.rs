@@ -235,10 +235,10 @@ impl ChangesView {
             cx.subscribe_in(&review, window, |this, _, event: &ReviewEvent, window, cx| match event {
                 ReviewEvent::Notice(text) => crate::workspace::notify(window, cx, NoticeLevel::Info, text.clone()),
                 // After this pane's update: the workspace reads its panes.
-                ReviewEvent::Watch(session) => {
-                    let (workspace, session) = (this.deps.workspace.clone(), session.clone());
+                ReviewEvent::Watch(session, worker) => {
+                    let (workspace, session, worker) = (this.deps.workspace.clone(), session.clone(), worker.clone());
                     window.defer(cx, move |window, cx| {
-                        let _ = workspace.update(cx, |workspace, cx| workspace.open_session(session, window, cx));
+                        let _ = workspace.update(cx, |workspace, cx| workspace.open_agent_chat(session, worker, window, cx));
                     });
                 }
             }),
@@ -464,9 +464,8 @@ impl ChangesView {
                 cx.notify();
             }
             SurfaceEvent::InView => cx.notify(),
-            // Nothing in the pane's own chrome shows the selection yet, and
-            // only a view of one agent's work offers to ask it.
-            SurfaceEvent::Selection | SurfaceEvent::Ask { .. } => {}
+            // Nothing in the pane's own chrome shows the selection yet.
+            SurfaceEvent::Selection => {}
             // What a save in a file pane runs: the repository is looked at
             // again, and a save that was asked for builds and tests.
             SurfaceEvent::Saved { path, asked } => {
@@ -610,7 +609,7 @@ impl Render for ChangesView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let files = (!self.tree.hidden).then(|| self.files_panel(window, cx));
-        let bar = if self.pr.is_some() { div().into_any_element() } else { self.review.update(cx, |review, cx| review.bar(false, cx)).into_any_element() };
+        let bar = if self.pr.is_some() { div().into_any_element() } else { self.review.update(cx, |review, cx| review.bar(cx)).into_any_element() };
         h_flex()
             .id("dove-changes")
             .map(|pane| ReviewThreads::keys(&self.review, pane))
