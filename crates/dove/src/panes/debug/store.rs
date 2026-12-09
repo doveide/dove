@@ -974,6 +974,17 @@ impl DebugStore {
     /// The build runner changed: once the configuring build's targets are
     /// read, start debugging.
     fn builds_changed(&mut self, cx: &mut Context<Self>) {
+        // Its build will never finish: another build replaced it, or it
+        // was stopped elsewhere.
+        if let Phase::Building { run, config, .. } = &self.phase
+            && let Some(why) = build::replaced(*run, cx)
+        {
+            self.phase = Phase::Ended {
+                message: format!("{why}: {} was not started", config.name).into(),
+            };
+            cx.notify();
+            return;
+        }
         let Some(configuring) = &self.configuring else { return };
         if configuring.run.is_some() || build::run_generation(cx) == configuring.generation {
             return;
@@ -2305,8 +2316,13 @@ impl DebugStore {
             Phase::Live(_) => self.end("Stopped debugging", cx),
             Phase::Installing { .. } => self.cancel_install(cx),
             Phase::Building { .. } | Phase::Starting { .. } | Phase::Preparing => {
-                let configuring = self.configuring.take().is_some_and(|configuring| configuring.run.is_some());
-                if matches!(self.phase, Phase::Building { .. }) || configuring {
+                let configuring = self.configuring.take().and_then(|configuring| configuring.run);
+                let own = match &self.phase {
+                    Phase::Building { run, .. } => Some(*run),
+                    _ => configuring,
+                };
+                // Only its own build: another may have taken its place.
+                if own.is_some() && build::running_id(cx) == own {
                     build::stop(cx);
                 }
                 self.phase = Phase::Ended {
