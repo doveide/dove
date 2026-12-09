@@ -76,7 +76,13 @@ impl ChangesPage {
         let resolved = left_count == 0;
         // Pulling with Rebase (Settings › Git and GitHub) stops on a commit
         // of yours: it finishes by going on, not with a merge commit.
-        let (finish, finish_short, finishing, finish_note) = if merge.am {
+        let (finish, finish_short, finishing, finish_note) = if let Some(command) = merge.picking {
+            if command == "revert" {
+                ("Commit the revert", "Commit revert", "Committing the revert", "Message is written for you.")
+            } else {
+                ("Commit the cherry-pick", "Commit cherry-pick", "Committing the cherry-pick", "The commit keeps its message.")
+            }
+        } else if merge.am {
             ("Continue applying the patches", "Continue", "Continuing with the patches", "The patch keeps its message.")
         } else if merge.rebase {
             ("Continue the rebase", "Continue rebase", "Continuing the rebase", "Your commit keeps its message.")
@@ -87,6 +93,8 @@ impl ChangesPage {
         // patches applied with `git am`.
         let (what, title) = if merge.pull {
             ("pull", "Pull")
+        } else if let Some(command) = merge.picking {
+            if command == "revert" { ("revert", "Revert") } else { ("cherry-pick", "Cherry-pick") }
         } else if merge.am {
             ("patch", "Patch")
         } else if merge.rebase {
@@ -94,7 +102,7 @@ impl ChangesPage {
         } else {
             ("merge", "Merge")
         };
-        let resolved_note = if merge.pull || merge.rebase || merge.am { format!("{finish} to finish the {what}.") } else { format!("{finish} to finish.") };
+        let resolved_note = if merge.pull || merge.rebase || merge.am || merge.picking.is_some() { format!("{finish} to finish the {what}.") } else { format!("{finish} to finish.") };
 
         // Left.
         let mut left = div().flex().flex_col().size_full().bg(t.chrome_bg).child(self.render_branch_header(false, &t, cx)).child(

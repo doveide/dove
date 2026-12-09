@@ -491,7 +491,7 @@ impl ChangesPage {
                 JobState::Working => format!("{}: {words}", job.thread.path),
                 JobState::Finishing if held => format!("Ready: {}", job.thread.path),
                 JobState::Finishing => format!("Pushing the fix for {}", job.thread.path),
-                JobState::Pushed { sha, .. } => format!("Pushed {} and replied", &sha[..sha.len().min(7)]),
+                JobState::Pushed { sha, reply, .. } => pushed_line(sha, reply),
                 JobState::Failed(reason) => reason.clone(),
             };
             let mark = match &job.state {
@@ -1165,6 +1165,16 @@ fn and_list(items: &[&str]) -> String {
     }
 }
 
+/// A pushed fix's line in the plan: whether its reply on the thread went
+/// out too.
+fn pushed_line(sha: &str, reply: &Result<String, String>) -> String {
+    let short = &sha[..sha.len().min(7)];
+    match reply {
+        Ok(_) => format!("Pushed {short} and replied"),
+        Err(error) => format!("Pushed {short}; reply failed: {error}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1176,5 +1186,11 @@ mod tests {
         assert_eq!(and_list(&["build"]), "build");
         assert_eq!(who("sam", "sam"), "you");
         assert_eq!(who("lena-k", "sam"), "lena-k");
+    }
+
+    #[test]
+    fn a_pushed_fix_says_when_its_reply_failed() {
+        assert_eq!(pushed_line("a91c2f4e5", &Ok("Done. a91c2f4".into())), "Pushed a91c2f4 and replied");
+        assert_eq!(pushed_line("a91c2f4e5", &Err("HTTP 502".into())), "Pushed a91c2f4; reply failed: HTTP 502");
     }
 }

@@ -1,8 +1,8 @@
 //! The user's own git settings that dove shows and changes (Settings › Git
 //! and GitHub): who commits (`user.name`, `user.email`), signing commits
 //! with an SSH key, and the branch new repositories start on. They are read
-//! and written with `git config --global`, so git in a terminal sees the
-//! same values dove does.
+//! with `git config --global --includes` and written with `git config
+//! --global`, so dove sees the values git in a terminal does.
 
 use std::path::{Path, PathBuf};
 
@@ -28,10 +28,14 @@ pub fn home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// How [`global`] reads: the global file and the files it includes
+/// (`[include]`, `[includeIf]`), as git itself reads them.
+const GET_GLOBAL: [&str; 4] = ["config", "--global", "--includes", "--get"];
+
 /// A global git setting, `None` when it isn't set.
 pub fn global(key: &str) -> Option<String> {
     // `--get` exits 1 for a key that isn't set: that's `None`, not an error.
-    let value = cli::git(&anywhere(), &["config", "--global", "--get", key]).ok()?;
+    let value = cli::git(&anywhere(), &[&GET_GLOBAL[..], &[key]].concat()).ok()?;
     let value = value.trim_end_matches(['\r', '\n']);
     (!value.is_empty()).then(|| value.to_owned())
 }
@@ -45,9 +49,10 @@ pub fn set_global(key: &str, value: &str) -> Result<()> {
     cli::git(&anywhere(), &["config", "--global", key, value]).map(drop)
 }
 
-/// Remove a global git setting; one that isn't set is already gone.
+/// Remove a global git setting; one that isn't set is already gone. One set
+/// in a file the global one includes stays: only that file can change it.
 pub fn unset_global(key: &str) -> Result<()> {
-    if global(key).is_none() {
+    if cli::git(&anywhere(), &["config", "--global", "--get", key]).is_err() {
         return Ok(());
     }
     cli::git(&anywhere(), &["config", "--global", "--unset-all", key]).map(drop)
@@ -87,12 +92,19 @@ pub fn ssh_public_key(home: &Path) -> Option<PathBuf> {
     SSH_KEYS.iter().map(|name| dir.join(name)).find(|path| path.is_file())
 }
 
-/// Sign every commit with the user's SSH key: `gpg.format ssh`, the key as
-/// `user.signingkey` (one already set for SSH stays) and `commit.gpgsign`.
-/// Returns the key used.
+/// Sign every commit: `commit.gpgsign`. A key already set for GPG or X.509
+/// (`user.signingkey` without `gpg.format ssh`, or another `gpg.format`)
+/// stays as it is; otherwise commits are signed with the user's SSH key:
+/// `gpg.format ssh` and the key as `user.signingkey` (one already set for
+/// SSH stays). Returns the key used.
 pub fn sign_with_ssh() -> Result<String> {
-    let current = global("user.signingkey").filter(|_| global("gpg.format").as_deref() == Some("ssh"));
-    let key = match current {
+    let format = global("gpg.format");
+    let current = global("user.signingkey");
+    if keeps_its_signer(format.as_deref(), current.as_deref()) {
+        set_global("commit.gpgsign", "true")?;
+        return Ok(current.unwrap_or_default());
+    }
+    let key = match current.filter(|_| format.as_deref() == Some("ssh")) {
         Some(key) => key,
         None => {
             let Some(path) = home().as_deref().and_then(ssh_public_key) else {
@@ -107,9 +119,24 @@ pub fn sign_with_ssh() -> Result<String> {
     Ok(key)
 }
 
-/// Stop signing commits. The key and format stay for the next time.
+/// Whether signing set up for GPG or X.509 is kept as it is: `gpg.format`
+/// says so, or a key is set and no format (GPG is git's default).
+fn keeps_its_signer(format: Option<&str>, key: Option<&str>) -> bool {
+    match format {
+        Some(format) => format != "ssh",
+        None => key.is_some(),
+    }
+}
+
+/// Stop signing commits. The key and format stay for the next time. When
+/// a file the global one includes still turns signing on, the global file
+/// turns it off.
 pub fn stop_signing() -> Result<()> {
-    unset_global("commit.gpgsign")
+    unset_global("commit.gpgsign")?;
+    if signing() {
+        cli::git(&anywhere(), &["config", "--global", "commit.gpgsign", "false"])?;
+    }
+    Ok(())
 }
 
 /// The branch new repositories start on.
@@ -189,5 +216,26 @@ mod tests {
     fn git_reads_booleans_its_way() {
         assert!(truthy("true") && truthy("Yes") && truthy("on") && truthy("1"));
         assert!(!truthy("false") && !truthy("0") && !truthy(""));
+    }
+
+    #[test]
+    fn turning_signing_on_keeps_a_gpg_or_x509_key() {
+        assert!(keeps_its_signer(None, Some("ABCD1234")), "a GPG key, git's default format");
+        assert!(keeps_its_signer(Some("openpgp"), None), "GPG's own default key");
+        assert!(keeps_its_signer(Some("x509"), Some("0x1234")));
+        assert!(!keeps_its_signer(Some("ssh"), Some("~/.ssh/id_ed25519.pub")));
+        assert!(!keeps_its_signer(None, None), "nothing set up: the SSH key");
+    }
+
+    #[test]
+    fn global_settings_are_read_through_included_files() {
+        let dir = std::env::temp_dir().join(format!("dove-git-config-include-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("work.gitconfig"), "[init]\n\tdefaultBranch = trunk\n").unwrap();
+        std::fs::write(dir.join("gitconfig"), "[include]\n\tpath = work.gitconfig\n").unwrap();
+        let read = cli::command("git", &dir).env("GIT_CONFIG_GLOBAL", dir.join("gitconfig")).args(GET_GLOBAL).arg("init.defaultBranch").output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&read.stdout).trim(), "trunk");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

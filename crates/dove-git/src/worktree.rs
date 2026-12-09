@@ -55,11 +55,31 @@ pub fn add_detached(root: &Path, copy: &Path, revision: &str, checkout: bool) ->
         args.push("--no-checkout");
     }
     args.extend([&*path, revision]);
+    add(root, copy, &args, &args)
+}
+
+/// A worktree of `root` at `copy` on a new branch `branch` started at
+/// `revision`, its files checked out and no hooks run; made again as
+/// [`add_detached`] is when pruned under it.
+pub fn add_branch(root: &Path, copy: &Path, branch: &str, revision: &str) -> Result<()> {
+    let path = copy.to_string_lossy();
+    let mut first: Vec<&str> = NO_HOOKS.to_vec();
+    first.extend(["worktree", "add", "-q", "-b", branch, &*path, revision]);
+    // Git made the branch before the add failed: the next try checks it out.
+    let mut again: Vec<&str> = NO_HOOKS.to_vec();
+    again.extend(["worktree", "add", "-q", &*path, branch]);
+    add(root, copy, &first, &again)
+}
+
+/// Run `git first`, then `git again` while the entry of `copy` is pruned
+/// under it, one add at a time in this process.
+fn add(root: &Path, copy: &Path, first: &[&str], again: &[&str]) -> Result<()> {
     let name = copy.file_name().unwrap_or_default().to_string_lossy();
     let _one_at_a_time = one_at_a_time();
     let mut attempt = 1;
     loop {
-        match git(root, &args) {
+        let args = if attempt == 1 { first } else { again };
+        match git(root, args) {
             Err(error) if attempt < ADD_ATTEMPTS && pruned_while_adding(&error.to_string(), &name) => attempt += 1,
             added => return added.map(|_| ()),
         }
@@ -174,5 +194,30 @@ mod tests {
         let exists = "git worktree: fatal: '/x/worktrees/session-1/Worker4' already exists";
         assert!(!pruned_while_adding(exists, "Worker4"));
         assert!(!pruned_while_adding("git worktree: fatal: invalid reference: HEAD", "Worker4"));
+    }
+
+    #[test]
+    fn a_worktree_on_a_new_branch_runs_no_hooks_and_a_branch_is_started_once() {
+        let dir = std::env::temp_dir().join(format!("dove-git-worktree-branch-{}", std::process::id()));
+        let root = repo(&dir);
+        let hooks = root.join(".git").join("hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        // Here, whatever folder the user's own config names for hooks.
+        git(&root, &["config", "core.hooksPath", hooks.to_str().unwrap()]).unwrap();
+        let hook = hooks.join("post-checkout");
+        fs::write(&hook, "#!/bin/sh\ntouch hook-ran\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let tree = dir.join("task");
+        add_branch(&root, &tree, "task/x", "HEAD").unwrap();
+        assert_eq!(fs::read_to_string(tree.join("a.txt")).unwrap(), "a\n");
+        assert_eq!(git(&tree, &["symbolic-ref", "--short", "HEAD"]).unwrap().trim(), "task/x");
+        assert!(!tree.join("hook-ran").exists(), "the post-checkout hook ran");
+        assert!(add_branch(&root, &dir.join("again"), "task/x", "HEAD").is_err(), "a branch can't be started twice");
+        remove(&root, &tree);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
