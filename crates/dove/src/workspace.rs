@@ -67,7 +67,6 @@ use crate::{
     flow_editor::{FlowEditor, FlowEditorEvent},
     theme::{self, ThemeId, tokens},
     views::{self, Emptied, ViewKind, Views},
-    win_icon,
 };
 
 mod code_layout;
@@ -327,6 +326,14 @@ fn older_layout(json: &str) -> Option<(u64, Vec<PathBuf>)> {
     let mut out = Vec::new();
     files(&layout, &mut out);
     Some((version, out))
+}
+
+/// The theme preference (`appearance.theme`) that picks `id`.
+fn theme_preference(id: ThemeId) -> theme::ThemePreference {
+    match id {
+        ThemeId::Dark => theme::ThemePreference::Dark,
+        ThemeId::Light => theme::ThemePreference::Light,
+    }
 }
 
 /// What a pane shows, for nest cards and the automation state.
@@ -3141,17 +3148,13 @@ impl Workspace {
         cx.notify();
     }
 
+    /// "Theme: Dark" / "Theme: Light" set the preference Settings ›
+    /// Appearance shows (`appearance.theme`), so neither undoes the other.
     fn select_theme(&mut self, name: &str, cx: &mut Context<Self>) {
         let Some(id) = ThemeId::from_name(name) else {
             return;
         };
-        theme::apply(id, cx);
-        win_icon::set_light(id == ThemeId::Light);
-        let mut stored = Settings::load();
-        stored.theme = Some(id.name().to_string());
-        if let Err(err) = stored.save() {
-            log::warn!("could not save settings: {err:#}");
-        }
+        theme::set_preference(theme_preference(id), cx);
         cx.notify();
     }
 
@@ -4223,5 +4226,16 @@ mod tests {
         assert_eq!(older_layout(&current), None, "this version's layout loads as it is");
         assert_eq!(older_layout("{\"version\": 1"), None);
         assert_eq!(older_layout("{\"theme\": \"Dark\"}"), None, "not a layout");
+    }
+
+    #[test]
+    fn the_palettes_theme_is_the_one_settings_shows() {
+        assert!(matches!(theme_preference(ThemeId::Dark), theme::ThemePreference::Dark));
+        assert!(matches!(theme_preference(ThemeId::Light), theme::ThemePreference::Light));
+        // The older `theme` key counts only while `appearance.theme` is
+        // absent: the palette must write the newer one to win.
+        let setting = crate::settings::registry::find("appearance.theme").unwrap();
+        let user = serde_json::json!({"appearance.theme": "light", "theme": "Dark"});
+        assert_eq!(crate::settings::store::resolve(setting, user.as_object().unwrap(), None), serde_json::json!("light"));
     }
 }
