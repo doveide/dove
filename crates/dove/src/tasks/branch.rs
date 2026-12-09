@@ -149,24 +149,56 @@ fn read(session: &Entity<AgentSession>, cx: &mut App) {
 
 /// Merge `session`'s branch into the branch it started from (its uncommitted
 /// changes committed first, as the task's title), then remove its worktree
-/// and branch: the task is done, "Merged".
+/// and branch: the task is done, "Merged". When files of yours the merge
+/// would write over changed since the task started, it asks first whether
+/// to keep yours as `<file>.orig` and merge.
 pub fn merge(session: &Entity<AgentSession>, window: &mut Window, cx: &mut App) {
+    merge_keeping(session, false, window, cx);
+}
+
+fn merge_keeping(session: &Entity<AgentSession>, keep_mine: bool, window: &mut Window, cx: &mut App) {
     let Some(branch) = unmerged(session, cx) else { return };
     let tree = session.read(cx).cwd().to_path_buf();
     let message = super::title(session.read(cx)).to_string();
-    let job = cx.background_executor().spawn(async move { branches::merge_task_branch(&tree, &message) });
+    let job = cx.background_executor().spawn(async move { branches::merge_task_branch(&tree, &message, keep_mine) });
     let session = session.clone();
     window
         .spawn(cx, async move |cx| {
             let merged = job.await;
             let _ = cx.update(|window, cx| match merged {
-                Ok(base) => {
+                Ok(merged) => {
                     cx.default_global::<Branched>().merged.insert(session.entity_id());
                     super::mark_reviewed(&session, cx);
-                    crate::workspace::notify(window, cx, NoticeLevel::Success, format!("Merged {} into {base}", branch.branch));
+                    let kept = match merged.kept.as_slice() {
+                        [] => String::new(),
+                        [one] => format!("; yours is kept as {one}"),
+                        many => format!("; yours are kept as {}", many.join(", ")),
+                    };
+                    crate::workspace::notify(window, cx, NoticeLevel::Success, format!("Merged {} into {}{kept}", branch.branch, merged.base));
                 }
-                Err(err) => crate::workspace::notify(window, cx, NoticeLevel::Error, format!("{err:#}")),
+                Err(err) => match err.downcast_ref::<crate::shell::task_start::ChangedSince>() {
+                    Some(changed) if !keep_mine => ask_keep_mine(&session, changed, window, cx),
+                    _ => crate::workspace::notify(window, cx, NoticeLevel::Error, format!("{err:#}")),
+                },
             });
+        })
+        .detach();
+}
+
+/// The merge would write over files of yours that changed since the task
+/// started: ask whether to keep yours as `<file>.orig` and merge.
+fn ask_keep_mine(session: &Entity<AgentSession>, changed: &crate::shell::task_start::ChangedSince, window: &mut Window, cx: &mut App) {
+    let answer = crate::chrome::confirm::Confirm::new(format!("Merge into {}?", changed.base))
+        .detail(format!("{changed}. Yours can be kept beside the merged ones, as <file>.orig."))
+        .choice("Keep mine as .orig and merge")
+        .cancel("Cancel")
+        .ask(window, cx);
+    let session = session.clone();
+    window
+        .spawn(cx, async move |cx| {
+            if answer.await == Some(0) {
+                let _ = cx.update(|window, cx| merge_keeping(&session, true, window, cx));
+            }
         })
         .detach();
 }
