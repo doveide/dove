@@ -76,7 +76,7 @@ impl FileTree {
                 item(this, "New file…", move |this, window, cx| this.start_new(new.clone(), false, window, cx)),
                 item(this, "Rename", move |this, window, cx| this.start_rename(rename.clone(), false, window, cx)).kbd("F2"),
                 item(this, "Duplicate", move |this, window, cx| this.duplicate(duplicate.clone(), false, window, cx)),
-                item(this, "Delete", move |this, window, cx| this.delete(vec![(delete.clone(), false)], window, cx)).kbd("Del"),
+                item(this, "Delete", move |this, window, cx| this.delete(vec![(delete.clone(), false)], window, cx)).kbd(crate::palette::keys_for(&super::DeleteEntry, cx).unwrap_or_default()),
             ]);
             items.push(MenuItem::separator());
             items.extend(self.clip_items(this, vec![path.clone()]));
@@ -93,7 +93,7 @@ impl FileTree {
         items.push(MenuItem::separator());
         let (chat, ask) = (path.clone(), path.clone());
         items.extend([
-            MenuItem::new("Add to chat").icon(IconName::Plus).kbd("Ctrl L").on_select(move |window, cx| {
+            MenuItem::new("Add to chat").icon(IconName::Plus).on_select(move |window, cx| {
                 agents_panel::add_context(code_ref(&chat), window, cx);
             }),
             MenuItem::new("Ask AI about this file").ai().on_select(move |window, cx| {
@@ -136,7 +136,7 @@ impl FileTree {
             items.push(self.paste_item(this, path.clone(), cx));
             items.extend([
                 item(this, "Rename", move |this, window, cx| this.start_rename(rename.clone(), true, window, cx)).kbd("F2"),
-                item(this, "Delete", move |this, window, cx| this.delete(vec![(delete.clone(), true)], window, cx)).kbd("Del"),
+                item(this, "Delete", move |this, window, cx| this.delete(vec![(delete.clone(), true)], window, cx)).kbd(crate::palette::keys_for(&super::DeleteEntry, cx).unwrap_or_default()),
             ]);
         }
         let copy = path.clone();
@@ -191,7 +191,7 @@ impl FileTree {
         let mut items = vec![MenuItem::header(format!("{} items", picked.len()), None)];
         if !self.read_only(cx) {
             items.extend(self.clip_items(this, paths.clone()));
-            items.push(item(this, "Delete", move |this, window, cx| this.delete(picked.clone(), window, cx)).kbd("Del"));
+            items.push(item(this, "Delete", move |this, window, cx| this.delete(picked.clone(), window, cx)).kbd(crate::palette::keys_for(&super::DeleteEntry, cx).unwrap_or_default()));
             items.push(MenuItem::separator());
         }
         let (absolute, relative, chat) = (paths.clone(), paths.clone(), paths);
@@ -199,7 +199,7 @@ impl FileTree {
             item(this, "Copy paths", move |this, _, cx| this.copy_paths(&absolute, false, cx)).kbd("Shift Alt C"),
             item(this, "Copy relative paths", move |this, _, cx| this.copy_paths(&relative, true, cx)),
             MenuItem::separator(),
-            MenuItem::new("Add to chat").icon(IconName::Plus).kbd("Ctrl L").on_select(move |window, cx| {
+            MenuItem::new("Add to chat").icon(IconName::Plus).on_select(move |window, cx| {
                 for path in &chat {
                     agents_panel::add_context(code_ref(path), window, cx);
                 }

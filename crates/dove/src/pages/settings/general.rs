@@ -48,7 +48,7 @@ const ON_OPEN_CHOICES: &[Choice] = &[
 const LANGUAGES: &[Choice] = &[Choice::new(Def::Str("en"), "English")];
 
 const AUTO_SAVE_CHOICES: &[Choice] = &[
-    Choice::new(Def::Int(0), "Off").desc("Files save when you press Ctrl S."),
+    Choice::new(Def::Int(0), "Off").desc(concat!("Files save when you press ", crate::actions::secondary_name!(), " S.")),
     Choice::new(Def::Int(1000), "After 1 s without typing"),
     Choice::new(Def::Int(3000), "After 3 s without typing"),
     Choice::new(Def::Int(10000), "After 10 s without typing"),

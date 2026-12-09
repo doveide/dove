@@ -814,12 +814,12 @@ impl FlowEditor {
         let dispatch = |action: Box<dyn Action>| move |window: &mut Window, cx: &mut App| window.dispatch_action(action.boxed_clone(), cx);
         let mut items = Vec::new();
         if count > 1 {
-            items.push(MenuItem::new("Collapse into a team").kbd("Ctrl G").icon(IconName::Bot).on_select(dispatch(Box::new(crate::actions::FlowMakeSwarm))));
+            items.push(MenuItem::new("Collapse into a team").kbd(crate::palette::keys_for(&crate::actions::FlowMakeSwarm, cx).unwrap_or_default()).icon(IconName::Bot).on_select(dispatch(Box::new(crate::actions::FlowMakeSwarm))));
             {
                 let canvas = canvas.clone();
                 items.push(MenuItem::new("Add a comment around").kbd("C").icon(IconName::FileText).on_select(move |_, cx| canvas.update(cx, |canvas, cx| canvas.comment_around_selection(cx))));
             }
-            items.push(MenuItem::new(format!("Duplicate {count} nodes")).kbd("Ctrl D").icon(IconName::Copy).on_select(dispatch(Box::new(crate::actions::FlowDuplicate))));
+            items.push(MenuItem::new(format!("Duplicate {count} nodes")).kbd(crate::palette::keys_for(&crate::actions::FlowDuplicate, cx).unwrap_or_default()).icon(IconName::Copy).on_select(dispatch(Box::new(crate::actions::FlowDuplicate))));
             items.push(MenuItem::separator());
             {
                 let (ai, this) = (ai.clone(), this.clone());
@@ -856,10 +856,10 @@ impl FlowEditor {
                         doc.enter(&id, cx);
                     });
                 }));
-                items.push(MenuItem::new("Take apart").kbd("Ctrl Shift G").on_select(dispatch(Box::new(crate::actions::FlowUngroup))));
+                items.push(MenuItem::new("Take apart").kbd(crate::palette::keys_for(&crate::actions::FlowUngroup, cx).unwrap_or_default()).on_select(dispatch(Box::new(crate::actions::FlowUngroup))));
             }
-            items.push(MenuItem::new("Duplicate").kbd("Ctrl D").icon(IconName::Copy).on_select(dispatch(Box::new(crate::actions::FlowDuplicate))));
-            items.push(MenuItem::new("Collapse into a team").kbd("Ctrl G").icon(IconName::Bot).on_select(dispatch(Box::new(crate::actions::FlowMakeSwarm))));
+            items.push(MenuItem::new("Duplicate").kbd(crate::palette::keys_for(&crate::actions::FlowDuplicate, cx).unwrap_or_default()).icon(IconName::Copy).on_select(dispatch(Box::new(crate::actions::FlowDuplicate))));
+            items.push(MenuItem::new("Collapse into a team").kbd(crate::palette::keys_for(&crate::actions::FlowMakeSwarm, cx).unwrap_or_default()).icon(IconName::Bot).on_select(dispatch(Box::new(crate::actions::FlowMakeSwarm))));
             {
                 let (doc, id) = (doc.clone(), id.clone());
                 let off = node.off;

@@ -965,7 +965,7 @@ impl ChangesPage {
                                 file.after = std::fs::read(&file.path).ok();
                             }
                             let (name, _) = model::name_and_folder(&undone.path);
-                            crate::workspace::notify(window, cx, crate::project::NoticeLevel::Info, format!("Undid lines in {name}. Ctrl+Z or History \u{203a} Bring back puts them back."));
+                            crate::workspace::notify(window, cx, crate::project::NoticeLevel::Info, format!(concat!("Undid lines in {}. ", crate::actions::secondary_name!(), "+Z or History \u{203a} Bring back puts them back."), name));
                             this.undone.push(undone);
                             // The Ctrl+Z the notice offers reaches the page,
                             // unless a text box has the keys.

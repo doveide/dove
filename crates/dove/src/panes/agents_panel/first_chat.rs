@@ -112,7 +112,10 @@ pub(super) fn render(project: &Project, on_try: impl Fn(&'static str, &mut Windo
         .child(done)
         .child(div().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).text_color(t.text_secondary).child("Some first things to try"))
         .child(tries)
-        .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child("Ctrl K finds any file or command. Tasks you start here run in the Agents tab."))
+        .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(format!(
+            "{} finds any file or command. Tasks you start here run in the Agents tab.",
+            crate::palette::keys_for(&crate::actions::CommandPalette, cx).unwrap_or_else(|| crate::actions::keys_name(crate::actions::secondary!("k")))
+        )))
         .into_any_element()
 }
 

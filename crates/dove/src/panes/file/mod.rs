@@ -130,10 +130,12 @@ pub fn init(cx: &mut App) {
 }
 
 /// The AI suggestion's hint: faint ghost text, then "Tab accept all  Ctrl →
-/// one word  Esc dismiss · the model".
+/// one word  Esc dismiss · the model" (Option → on macOS: the input's next
+/// word key).
 fn suggestion_hint(cx: &App) -> input::InlineCompletionHint {
     let t = tokens(cx);
     let model = cx.try_global::<crate::lsp::suggest::ModelLabel>().and_then(|label| label.0.as_ref());
+    let word = crate::palette::keys_in(&input::MoveToNextWord, &[FILE_CONTEXT, "Input"], cx).unwrap_or_default();
     input::InlineCompletionHint {
         ghost: t.text_faint,
         key: "Tab".into(),
@@ -143,7 +145,7 @@ fn suggestion_hint(cx: &App) -> input::InlineCompletionHint {
         label: "accept all".into(),
         label_font: t.ui_font.clone(),
         label_text: t.text_muted,
-        more: vec![("Ctrl →".into(), "one word".into()), ("Esc".into(), "dismiss".into())],
+        more: vec![(word, "one word".into()), ("Esc".into(), "dismiss".into())],
         tail: model.map_or_else(SharedString::default, |model| format!("· {model}").into()),
     }
 }
