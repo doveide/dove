@@ -582,9 +582,13 @@ impl ChangesPage {
         cx.notify();
     }
 
-    /// "Checking 214,000 files for changes", while the first status runs.
-    fn render_checking(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
-        let files = self.root.as_deref().map_or(0, dove_git::sync::tracked_files);
+    /// "Checking 214,000 files for changes", while the first status runs;
+    /// why it failed, when it did.
+    fn render_checking(&mut self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(error) = self.deps.project.read(cx).git_error().cloned() {
+            return div().pt(px(12.)).pb(px(10.)).px(px(14.)).text_size(px(12.)).text_color(t.error_text).child(error).into_any_element();
+        }
+        let files = self.tracked_file_count(cx);
         let words = if files > 0 { format!("Checking {} files for changes", thousands(files)) } else { "Checking the files for changes".into() };
         div()
             .flex()
@@ -604,6 +608,34 @@ impl ChangesPage {
             .child(working_bar(t, cx))
             .child(div().text_size(px(11.5)).text_color(t.text_muted).child("Big repositories take a few seconds the first time."))
             .into_any_element()
+    }
+
+    /// How many files the root's index tracks: read once, off the UI
+    /// thread (the index of a big repository is many megabytes); 0 until
+    /// then.
+    fn tracked_file_count(&mut self, cx: &mut Context<Self>) -> usize {
+        let Some(root) = self.root.clone() else { return 0 };
+        if let Some((read, files)) = &self.tracked_files
+            && *read == root
+        {
+            return *files;
+        }
+        self.tracked_files = Some((root.clone(), 0));
+        cx.spawn(async move |this, cx| {
+            let files = cx.background_executor().spawn({
+                let root = root.clone();
+                async move { dove_git::sync::tracked_files(&root) }
+            });
+            let files = files.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.tracked_files.as_ref().is_some_and(|(read, _)| *read == root) {
+                    this.tracked_files = Some((root, files));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        0
     }
 
     /// Another git program's lock is in the way.

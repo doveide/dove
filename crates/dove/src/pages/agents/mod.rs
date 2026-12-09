@@ -146,6 +146,9 @@ pub struct AgentsPage {
     /// The chats were read once: until then the board is loading.
     past_read: bool,
     past_load: Option<Task<()>>,
+    /// Drawn since the last tick: the page shows, and its chats are read
+    /// again (a hidden page reads none).
+    drawn: bool,
     hovered_past: Option<Arc<str>>,
     /// Past tasks taken off the board (Clear).
     cleared_past: HashSet<Arc<str>>,
@@ -190,16 +193,21 @@ impl AgentsPage {
             }),
             cx.observe(&store, |this, _, cx| {
                 this.observe_sessions(cx);
-                this.read_past(cx);
+                if this.drawn {
+                    this.read_past(cx);
+                }
                 cx.notify();
             }),
         ];
         let ticker = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(TICK).await;
+                // Hidden since the last tick: nothing to redraw or read; the
+                // next draw reads the chats.
                 if this.update(cx, |this, cx| {
-                    this.read_past(cx);
-                    cx.notify();
+                    if std::mem::take(&mut this.drawn) {
+                        cx.notify();
+                    }
                 }).is_err() {
                     break;
                 }
@@ -233,6 +241,7 @@ impl AgentsPage {
             chat_times: HashMap::new(),
             past_read: false,
             past_load: None,
+            drawn: false,
             hovered_past: None,
             cleared_past: HashSet::new(),
             _subscriptions: subscriptions,
@@ -1279,6 +1288,10 @@ impl Panel for AgentsPage {
 
 impl Render for AgentsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.drawn {
+            self.drawn = true;
+            self.read_past(cx);
+        }
         if crate::pages::flows::shown(cx) {
             let deps = self.deps.clone();
             let flows = self.flows.get_or_insert_with(|| cx.new(|cx| crate::pages::flows::FlowsPage::new(deps, window, cx))).clone();
