@@ -2053,6 +2053,16 @@ impl Workspace {
         !self.all_panels(cx).is_empty()
     }
 
+    /// The file panes with unsaved changes, in every open view.
+    pub(crate) fn unsaved_files(&self, cx: &App) -> Vec<Entity<FilePanel>> {
+        self.views
+            .iter()
+            .flat_map(|(_, slot)| panels_in(slot.dock.read(cx)))
+            .filter_map(|panel| panel.view().downcast::<FilePanel>().ok())
+            .filter(|file| file.read(cx).is_dirty())
+            .collect()
+    }
+
     fn panels_of<T: 'static>(&self, cx: &App) -> Vec<Entity<T>> {
         self.all_panels(cx)
             .into_iter()
