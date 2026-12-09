@@ -539,7 +539,22 @@ impl EventEmitter<PaletteEvent> for Palette {}
 impl Palette {
     pub fn new(workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx));
-        let subscriptions = vec![cx.subscribe_in(&input, window, Self::on_input_event)];
+        let this = cx.weak_entity();
+        let subscriptions = vec![
+            cx.subscribe_in(&input, window, Self::on_input_event),
+            // The chords after Ctrl K ([`CHORDS`]), before any key binding
+            // sees the key: Cmd C (Ctrl C off macOS) is the field's Copy,
+            // Cmd S is Save, Cmd F is Find.
+            cx.intercept_keystrokes(move |event, window, cx| {
+                let Some(chord) = chord(&event.keystroke) else { return };
+                let _ = this.update(cx, |palette, cx| {
+                    if palette.open && palette.query(cx).is_empty() && palette.input.read(cx).focus_handle(cx).is_focused(window) {
+                        cx.stop_propagation();
+                        palette.chord(chord, window, cx);
+                    }
+                });
+            }),
+        ];
         Self {
             this: cx.weak_entity(),
             workspace,
@@ -703,15 +718,7 @@ impl Palette {
                             palette.confirm(true, window, cx);
                         }
                     });
-                    return;
                 }
-                let Some(chord) = chord(stroke) else { return };
-                let _ = keys.update(cx, |palette, cx| {
-                    if palette.query(cx).is_empty() {
-                        cx.stop_propagation();
-                        palette.chord(chord, window, cx);
-                    }
-                });
             })
             .on_action(move |_: &Escape, window, cx| {
                 let _ = escape.update(cx, |palette, cx| {
@@ -2580,5 +2587,68 @@ mod tests {
         assert_eq!(branch_name("修复"), "task/new");
         assert_eq!(branch_name("-- --"), "task/new");
         assert_eq!(branch_name("fix login bug"), "task/login-bug");
+    }
+
+    /// The field's input, and the commands the chords ran.
+    struct ChordHost {
+        palette: Entity<Palette>,
+        focus: FocusHandle,
+        ran: Rc<std::cell::RefCell<Vec<&'static str>>>,
+    }
+
+    impl Render for ChordHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let (comment, format, split, shortcuts) = (self.ran.clone(), self.ran.clone(), self.ran.clone(), self.ran.clone());
+            div()
+                .size_full()
+                .track_focus(&self.focus)
+                .on_action(move |_: &crate::panes::file::ToggleLineComment, _, _| comment.borrow_mut().push("comment"))
+                .on_action(move |_: &crate::panes::file::FormatSelection, _, _| format.borrow_mut().push("format"))
+                .on_action(move |_: &actions::SplitDown, _, _| split.borrow_mut().push("split"))
+                .on_action(move |_: &actions::OpenKeyboardShortcuts, _, _| shortcuts.borrow_mut().push("shortcuts"))
+                .child(self.palette.read(cx).input_element(cx))
+        }
+    }
+
+    /// Cmd C (Ctrl C off macOS) right after Ctrl K is the line comment, as
+    /// the menus print it, though it is also the field's Copy: the chords
+    /// come before the field's own keys.
+    #[test]
+    fn the_chords_after_ctrl_k_come_before_the_fields_own_keys() {
+        let cx = gpui_test::TestAppContext::single();
+        let ran = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut host = None;
+        let window = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(ThemeId::ALL[0], cx);
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let palette = cx.new(|cx| Palette::new(WeakEntity::new_invalid(), window, cx));
+                let view = cx.new(|cx| ChordHost { palette, focus: cx.focus_handle(), ran: ran.clone() });
+                host = Some(view.clone());
+                view
+            })
+            .expect("the test platform opens windows")
+        });
+        let host = host.expect("the window was built");
+        let mut cx = gpui_test::VisualTestContext::from_window(window.into(), &cx);
+        let secondary = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
+        for (key, command) in [("c", "comment"), ("f", "format"), ("\\", "split"), ("s", "shortcuts")] {
+            // Ctrl K opened the field, nothing typed yet.
+            cx.update(|window, cx| {
+                let (palette, focus) = (host.read(cx).palette.clone(), host.read(cx).focus.clone());
+                palette.update(cx, |palette, cx| {
+                    palette.open = true;
+                    palette.restore_focus = Some(focus);
+                    palette.input.read(cx).focus_handle(cx).focus(window, cx);
+                });
+                window.draw(cx).clear(cx);
+            });
+            let keys = format!("{secondary}-{key}");
+            cx.simulate_keystrokes(&keys);
+            cx.run_until_parked();
+            assert_eq!(ran.borrow().last().copied(), Some(command), "{keys}");
+            assert!(!cx.update(|_, cx| host.read(cx).palette.read(cx).is_open()), "{keys} closed the field");
+        }
+        assert_eq!(ran.borrow().len(), 4, "each chord ran once");
     }
 }
