@@ -806,6 +806,7 @@ impl Render for AgentsPanel {
         let t = tokens(cx);
         let panel = v_flex()
             .id("agents-panel")
+            .key_context(crate::actions::AGENTS_PANEL_CONTEXT)
             .track_focus(&self.focus_handle)
             .relative()
             .size_full()

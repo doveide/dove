@@ -611,6 +611,7 @@ impl Render for NeedsJump {
         let count = rows.len();
         let panel = kit::popover(&t)
             .id("dove-needs-you")
+            .key_context(actions::NEEDS_YOU_CONTEXT)
             .track_focus(&self.focus)
             .w(px(420.))
             .occlude()

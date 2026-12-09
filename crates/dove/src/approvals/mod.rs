@@ -377,12 +377,11 @@ pub fn has_card(approval: &Approval) -> bool {
     approval.request.is_some()
 }
 
-/// The request Alt A, Alt D and Alt W answer: the one of the task the
-/// Agents panel shows, else the first task's that waits on one.
+/// The request Alt A, Alt D and Alt W answer from the Agents panel: the
+/// one of the task it shows, whose card is on screen. None when it shows
+/// no request; a request out of sight is never answered by a key.
 pub fn answered_by_keys(cx: &App) -> Option<(Entity<AgentSession>, Arc<str>)> {
-    let task = crate::panes::agents_panel::shown_task(cx)
-        .filter(|task| task.request.is_some())
-        .or_else(|| tasks::tasks(cx).into_iter().find(|task| task.request.is_some()))?;
+    let task = crate::panes::agents_panel::shown_task(cx)?;
     Some((task.session, task.request?.id))
 }
 
