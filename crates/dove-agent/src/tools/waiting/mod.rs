@@ -264,8 +264,20 @@ pub struct Limits {
     /// stalled, while a program that waits on another machine, a database
     /// or a lock looks exactly like one that is stuck. So a stall is news,
     /// said once, never an error and never a reason to stop the program,
-    /// and a wait that was given its own timeout is not ended by it.
+    /// and a wait that was given its own timeout is not ended by it (a
+    /// `bash` call's is, past [`Limits::quiet_cap`]).
     pub stalled: Duration,
+    /// A `bash` command that says it serves (a ready line such as Vite's
+    /// `Local: http://localhost:5173/`, or a port it named that a process
+    /// of its tree listens on) and has printed nothing for this long is a
+    /// server up and waiting for requests: it would hold the call until
+    /// its timeout, so it runs on as a service. Long enough for a server
+    /// that prints its first page's build a moment after its banner.
+    pub served: Duration,
+    /// A stall ends even a `bash` call given its own `timeout` once the
+    /// command has printed nothing and done no work for this long: the
+    /// most any quiet command holds a turn up for.
+    pub quiet_cap: Duration,
 }
 
 impl Default for Limits {
@@ -275,6 +287,8 @@ impl Default for Limits {
             prompt: Duration::from_secs(1),
             guess: Duration::from_secs(5),
             stalled: Duration::from_secs(60),
+            served: Duration::from_secs(20),
+            quiet_cap: Duration::from_secs(600),
         }
     }
 }
@@ -459,6 +473,8 @@ pub(crate) mod testing {
         prompt: Duration::from_millis(300),
         guess: Duration::from_millis(1200),
         stalled: Duration::from_millis(2500),
+        served: Duration::from_millis(1500),
+        quiet_cap: Duration::from_secs(60),
     };
 
     /// [`FAST`] for a test that starts a program slow to start (this test
@@ -499,6 +515,14 @@ pub(crate) mod testing {
         asking("twice")
     }
 
+    /// A server that says nothing of being up: this test binary run again
+    /// as [`child`], listening on a port of 127.0.0.1, printing `bound to
+    /// 127.0.0.1:<port>` and `pid <its pid>`, then serving nobody for two
+    /// minutes.
+    pub(crate) fn listens() -> (Harness, String) {
+        asking("listen")
+    }
+
     fn asking(how: &str) -> (Harness, String) {
         let mut harness = Harness::new();
         harness.env.push(("DOVE_WAITING_CHILD".to_owned(), how.to_owned()));
@@ -535,6 +559,12 @@ pub(crate) mod testing {
             out.write_all(text.as_bytes()).unwrap();
             out.flush().unwrap();
         };
+        if how == "listen" {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            say(&format!("bound to {}\npid {}\n", listener.local_addr().unwrap(), std::process::id()));
+            std::thread::sleep(Duration::from_secs(120));
+            std::process::exit(0);
+        }
         if how == "twice" {
             say("First? [y/N] ");
             let first = line_by_bytes();
