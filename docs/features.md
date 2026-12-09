@@ -998,8 +998,10 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   selection (Go to definition, type definition and implementation, code actions, Rename
   symbol and Format document only when a language server provides them).
 - **Language servers** (`crates/dove-lsp`) — for C/C++ (clangd, given the build's
-  `compile_commands.json` folder, else one dove makes from the project's sources and its
-  Visual Studio projects, so References and the index span the whole project; with
+  `compile_commands.json` folder, else one dove makes from the project's sources and, on
+  Windows, its Visual Studio projects, so References and the index span the whole project;
+  none when clangd finds the project's own setup, a `compile_commands.json` or
+  `compile_flags.txt` above a source or a `.clangd` naming a `CompilationDatabase`; with
   clang-tidy), Rust (rust-analyzer), Go (gopls),
   TypeScript/JavaScript (typescript-language-server), Python (pyright, else pylsp), JSON,
   CSS/SCSS/LESS and HTML (the vscode-langservers-extracted servers), YAML
