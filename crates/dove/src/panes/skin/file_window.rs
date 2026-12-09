@@ -9,7 +9,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::{
-    chrome::top_strip::caption_buttons,
+    chrome::top_strip::{caption_buttons, leading_inset},
     panes::{PaneDeps, file::FilePanel, file_icon},
     theme::{ThemeId, tokens},
     win_icon,
@@ -33,7 +33,7 @@ impl Render for FileWindow {
             .id("dove-file-window-bar")
             .flex_none()
             .h(px(44.))
-            .pl(px(16.))
+            .pl(leading_inset(window))
             .gap(px(8.))
             .bg(t.chrome_bg)
             .when(!cfg!(target_family = "wasm"), |this| this.window_control_area(WindowControlArea::Drag))
