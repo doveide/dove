@@ -524,6 +524,42 @@ pub(crate) enum Steer {
     One(Arc<str>, String),
 }
 
+/// A message the user sent from the steer box, shown under the lead until
+/// the run ends (the bus posts it as the lead, so the run's own messages
+/// can't tell it apart).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Steered {
+    /// The worker's name, or `#flock` for every worker.
+    pub to: Arc<str>,
+    pub text: String,
+    /// How many messages the run had when it was sent: its own comes after.
+    pub since: usize,
+    /// It went to a worker whose turn was over, which starts again with it
+    /// rather than reading it on the bus.
+    pub revives: bool,
+    pub delivered: bool,
+}
+
+impl Steered {
+    /// "You → @InterpReviewer", "You → all workers".
+    pub fn heading(&self) -> String {
+        if &*self.to == "#flock" { "You → all workers".into() } else { format!("You → @{}", self.to) }
+    }
+}
+
+/// Whether `steered` reached its worker: its message is on the bus (after
+/// `since`), or the finished worker it went to works again.
+pub(crate) fn delivered(steered: &Steered, messages: &[FlockMessage], target_running: bool) -> bool {
+    if steered.revives {
+        return target_running;
+    }
+    let to = steered.to.trim_start_matches('@');
+    messages.get(steered.since..).unwrap_or_default().iter().any(|message| {
+        message.to.split(", ").any(|name| name.trim_start_matches('@').eq_ignore_ascii_case(to))
+            && message.body.starts_with(steered.text.trim_end())
+    })
+}
+
 /// Read the steer input: `@name rest` addresses worker `name` (any case;
 /// `@name,` and `@name:` too) when it is one; anything else goes to all.
 pub(crate) fn parse_steer(text: &str, workers: &[&str]) -> Steer {
@@ -786,6 +822,27 @@ mod tests {
         let wide = graph_layout(&[84.], 1092., 440.);
         assert_eq!((wide.plan.0, wide.cards[0].0, wide.merge.0), (126., 300., 800.));
         assert_eq!(wide.plan.1, 188.);
+    }
+
+    #[test]
+    fn a_steer_is_delivered_once_its_message_is_on_the_bus_or_its_worker_works_again() {
+        let steered = Steered { to: "InterpReviewer".into(), text: "wrap up now".into(), since: 1, revives: false, delivered: false };
+        let earlier = message("1", "lead", "InterpReviewer", MessageKind::Message, None);
+        assert!(!delivered(&steered, std::slice::from_ref(&earlier), false), "nothing posted since");
+        let mut posted = message("2", "lead", "InterpReviewer", MessageKind::Message, None);
+        posted.body = "wrap up now\n[Attached file: notes.md]".into();
+        let mut elsewhere = posted.clone();
+        elsewhere.to = "ParserWorker".into();
+        assert!(!delivered(&steered, &[earlier.clone(), elsewhere], false), "another worker's message");
+        assert!(delivered(&steered, &[earlier.clone(), posted.clone()], false));
+        let mut all = Steered { to: "#flock".into(), ..steered.clone() };
+        posted.to = "#flock".into();
+        assert!(delivered(&all, &[earlier.clone(), posted], false));
+        assert_eq!(all.heading(), "You → all workers");
+        all.revives = true;
+        assert!(!delivered(&all, &[], false), "a finished worker that hasn't started again");
+        assert!(delivered(&all, &[], true));
+        assert_eq!(steered.heading(), "You → @InterpReviewer");
     }
 
     #[test]

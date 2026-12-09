@@ -247,6 +247,11 @@ impl LeadPanel {
         if let Some(line) = self.render_working(session, t, window, cx) {
             body = body.child(line);
         }
+        if let Some(orchestration) = &self.orchestration {
+            for (ix, steered) in orchestration.read(cx).steered().iter().enumerate() {
+                body = body.child(render_steered(ix, steered, t));
+            }
+        }
         body
     }
 
@@ -445,6 +450,30 @@ impl LeadPanel {
 }
 
 /// `text` trimmed and cut to `max` characters, with an ellipsis when cut.
+/// A message sent from the steer box: "You → @worker", its text, and
+/// whether it reached the worker yet.
+fn render_steered(ix: usize, steered: &model::Steered, t: &Tokens) -> Stateful<Div> {
+    let state = if steered.delivered { "Delivered" } else { "Sending…" };
+    v_flex()
+        .id(("orchestration-steered", ix))
+        .w_full()
+        .gap(px(3.))
+        .px(px(12.))
+        .py(px(8.))
+        .rounded(px(10.))
+        .border_1()
+        .border_color(t.border)
+        .child(
+            h_flex()
+                .w_full()
+                .gap(px(8.))
+                .text_size(px(12.))
+                .child(div().flex_1().min_w_0().text_color(t.text_secondary).child(steered.heading()))
+                .child(div().flex_none().text_color(if steered.delivered { t.status_done } else { t.text_muted }).child(state)),
+        )
+        .child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text).child(clip(&steered.text, PROMPT_CHARS)))
+}
+
 /// The steer box's placeholder: while the task waits for a free slot it
 /// has nothing to steer, and a prompt typed there would be a second task.
 fn steer_placeholder(held: bool) -> &'static str {
