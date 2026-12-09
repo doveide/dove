@@ -1249,7 +1249,10 @@ fn try_again_on_an_outage_pause_sends_the_request_again_at_once() {
         unreachable!()
     };
     let said = h.notices(NoticeLevel::Warning);
-    assert!(said.last().is_some_and(|last| last.starts_with("Paused: can't reach ")), "{said:?}");
+    // It says what every try ran into: an answer, not an outage (#291).
+    assert_eq!(said.last().map(String::as_str), Some("Paused: Fake answered HTTP 503. Its work so far is kept."), "{said:?}");
+    let detail = paused.detail.as_deref().unwrap_or_default();
+    assert!(detail.contains("what=Fake answered HTTP 503, 10 tries") && paused.title.ends_with("which keeps failing."), "{paused:?}");
     // The provider answers again; Try again (Resume) doesn't wait for the
     // pause's next look a minute later.
     up.store(true, Ordering::SeqCst);
