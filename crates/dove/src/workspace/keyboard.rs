@@ -278,8 +278,8 @@ impl Workspace {
     /// inside files for …").
     pub(crate) fn search_files_for(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let root = self.root(cx);
-        self.pin_files(&root, window, cx);
-        if let Some(sidebar) = self.panels_of::<SidebarPanel>(cx).into_iter().next() {
+        // The railed sidebar too, which no dock holds.
+        if let Some(sidebar) = self.pin_files(&root, window, cx) {
             sidebar.update(cx, |sidebar, cx| sidebar.search_for(text, window, cx));
         }
     }

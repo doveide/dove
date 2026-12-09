@@ -197,10 +197,6 @@ impl SidebarPanel {
         }
     }
 
-    pub fn is_collapsed(&self) -> bool {
-        self.collapsed
-    }
-
     /// The tab, the tree, the search and the outline, for the automation's
     /// `state`.
     #[cfg(automation)]
