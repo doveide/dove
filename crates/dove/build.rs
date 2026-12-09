@@ -13,7 +13,9 @@ fn rev_parse(args: &[&str]) -> Option<String> {
 /// license)]`, sorted by name. Empty when cargo can't say, which fails a
 /// release build: a packaged dove must carry the list. `--offline` also
 /// needs the dev-dependencies, which building dove alone never downloads:
-/// the packaging scripts run `cargo fetch --locked` first.
+/// the packaging scripts run `cargo fetch --locked` first, and a release
+/// build without them (`cargo run --release` in a fresh clone) asks again
+/// online, which downloads them.
 fn write_licenses() {
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR")).join("licenses.rs");
     println!("cargo:rerun-if-changed=../../Cargo.lock");
@@ -21,20 +23,26 @@ fn write_licenses() {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let target = std::env::var("TARGET").unwrap_or_default();
     let manifest = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR")).join("Cargo.toml");
-    let output = Command::new(cargo)
-        .args(["metadata", "--format-version", "1", "--offline", "--filter-platform", &target, "--manifest-path"])
-        .arg(&manifest)
-        .output();
+    let release = std::env::var("PROFILE").is_ok_and(|profile| profile == "release");
     let mut packages: Vec<(String, String, String)> = Vec::new();
-    match output {
-        Ok(output) if output.status.success() => match serde_json::from_slice::<serde_json::Value>(&output.stdout) {
-            Ok(meta) => packages = dependencies(&meta),
-            Err(err) => println!("cargo:warning=licenses: cargo metadata's output didn't parse: {err}"),
-        },
-        Ok(output) => println!("cargo:warning=licenses: cargo metadata failed: {}", String::from_utf8_lossy(&output.stderr).trim()),
-        Err(err) => println!("cargo:warning=licenses: could not run cargo metadata: {err}"),
+    for network in ["--offline", "--locked"].into_iter().take(if release { 2 } else { 1 }) {
+        let output = Command::new(&cargo)
+            .args(["metadata", "--format-version", "1", network, "--filter-platform", &target, "--manifest-path"])
+            .arg(&manifest)
+            .output();
+        match output {
+            Ok(output) if output.status.success() => match serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+                Ok(meta) => packages = dependencies(&meta),
+                Err(err) => println!("cargo:warning=licenses: cargo metadata's output didn't parse: {err}"),
+            },
+            Ok(output) => println!("cargo:warning=licenses: cargo metadata {network} failed: {}", String::from_utf8_lossy(&output.stderr).trim()),
+            Err(err) => println!("cargo:warning=licenses: could not run cargo metadata: {err}"),
+        }
+        if !packages.is_empty() {
+            break;
+        }
     }
-    if packages.is_empty() && std::env::var("PROFILE").is_ok_and(|profile| profile == "release") {
+    if packages.is_empty() && release {
         panic!("licenses: no package list for Settings \u{203a} About Dove \u{203a} Licenses (see the warnings above). Run `cargo fetch --locked`, then build again.");
     }
     let mut code = String::from("pub const PACKAGES: &[(&str, &str, &str)] = &[\n");
