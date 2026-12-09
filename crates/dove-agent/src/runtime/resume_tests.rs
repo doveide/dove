@@ -247,3 +247,43 @@ fn a_reopened_session_runs_on_the_mode_it_ran_on() {
     let session = h.store.list_recent(&h.cwd, 1).unwrap()[0].id.clone();
     assert_eq!(h.store.approval_mode(&session).unwrap().as_deref(), Some("write"), "the switch is kept");
 }
+
+/// dove closes while the lead waits on its agents through `tool`: the
+/// reopened chat names the step it ran (`wait_agents`), not the gateway,
+/// and the call's closing result keeps the name it was called by.
+#[test]
+fn a_cut_off_call_through_tool_is_named_by_the_tool_it_ran() {
+    let respond = |ctx: &Context, _: &StreamOptions, sink: Sink| {
+        if !title_reply(ctx, sink) {
+            reply(sink, vec![text("Hello.")], StopReason::Stop);
+        }
+    };
+    let (dir, id);
+    {
+        let mut h = Harness::start(Setup::new(respond));
+        h.send(Command::Prompt { text: "hi".into(), attachments: Vec::new() });
+        h.until_status(Status::Done);
+        id = h.store.list_recent(&h.cwd, 1).unwrap()[0].id.clone();
+        let started = EntryBody::Custom { custom_type: crate::session::context::TURN_START.into(), data: json!(null) };
+        h.store.append(&id, started).unwrap();
+        let asked = Message::User(dove_llm::UserMessage { content: vec![text("go on")], timestamp: 5 });
+        h.store.append(&id, EntryBody::Message { message: asked }).unwrap();
+        let waiting = call("w1", "tool", json!({ "name": "wait_agents", "args": {} }));
+        h.store.append(&id, EntryBody::Message { message: Message::Assistant(message(vec![waiting], StopReason::ToolUse, None)) }).unwrap();
+        dir = h.dir.clone();
+        h.dir = std::env::temp_dir().join("dove-agent-loop-nonexistent");
+    }
+    let _cleanup = Cleanup(dir.clone());
+    let mut setup = Setup::new(respond);
+    setup.dir = Some(dir);
+    setup.resume = true;
+    let mut h = Harness::start(setup);
+    h.until_status(Status::Interrupted);
+    let said = h.notices(NoticeLevel::Warning).join("\n");
+    assert!(said.contains("(`wait_agents` never finished)"), "{said}");
+    let last = h.store.branch(&id).unwrap().pop().unwrap();
+    assert!(
+        matches!(&last.body, EntryBody::Message { message: Message::ToolResult(result) } if result.tool_call_id == "w1" && result.tool_name == "tool"),
+        "{last:?}"
+    );
+}

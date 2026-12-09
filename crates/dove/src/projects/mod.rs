@@ -707,6 +707,8 @@ impl ProjectShell {
     /// A workspace for `root`, followed for its folder and git state.
     fn build(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> OpenProject {
         resume_paused(&root, cx);
+        // What dove's closing cut off in it waits in Needs you again.
+        crate::pages::agents::reopen_cut_off(root.clone(), cx);
         let front = cx.try_global::<PaneDeps>().cloned();
         let workspace = cx.new(|cx| Workspace::new(root, window, cx));
         // The new workspace names itself in `PaneDeps` while its panes are
