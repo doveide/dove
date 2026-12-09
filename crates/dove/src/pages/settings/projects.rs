@@ -40,6 +40,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting::new("projects.changes", Page::Projects, "Project settings", "Settings this project changes", Def::Null, Control::Block(project_changes))
         .words(".dove/settings.json override reset project only"),
     Setting::new("projects.changes.note", Page::Projects, "Project settings", "", Def::Null, Control::NoteWith(saved_note)),
+    Setting::new("projects.own", Page::Projects, "Project settings", "Its own flows and rules", Def::Null, Control::Block(own_files))
+        .words("trust .dove flows triggers permissions.json rules own allow"),
     Setting::new(
         crate::projects::close_agents::SETTING,
         Page::Projects,
@@ -300,6 +302,28 @@ pub fn saved_note(cx: &App) -> Option<String> {
     let root = shown_root(cx).filter(|root| store::has_project_settings(root))?;
     let name = kit::project_name(&root);
     Some(format!("Saved in .dove/settings.json inside the project, so everyone working on {name} gets them."))
+}
+
+/// Whether the shown project's own flows start on their own and its rules
+/// let agents work without asking (the user's answer, kept outside it).
+fn own_files(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
+    let t = tokens(cx);
+    let (Some(root), Some(agent_dir)) = (shown_root(cx), dove_agents::native::agent_dir()) else {
+        return div().into_any_element();
+    };
+    let on = dove_agent::permissions::trust::trusted(Some(&agent_dir), &root);
+    let name = kit::project_name(&root);
+    let toggle = kit::toggle("project-own-files", on, &t, move |on, window, cx| {
+        crate::pages::flows::project_trust::answer(&root, on, cx);
+        window.refresh();
+    });
+    kit::plain_row(
+        format!("Use {name}'s own flows and rules"),
+        Some("Flows in its .dove folder may start on their own, and its rules may let agents work without asking. Off: only its Never rules apply.".into()),
+        Some(toggle.into_any_element()),
+        &t,
+    )
+    .into_any_element()
 }
 
 #[cfg(test)]
