@@ -18,6 +18,9 @@ use crate::{
     theme::{Tokens, with_alpha},
 };
 
+/// How much of a worker's brief its row on a card shows.
+const SUMMARY_CHARS: usize = 120;
+
 /// A task with what its card shows beyond the summary.
 #[derive(Clone)]
 pub(crate) struct Card {
@@ -348,7 +351,9 @@ impl AgentsPage {
                     (_, Some((stall, _))) if card.task.column == Column::Working => (SharedString::from(format!("paused · {}", stall.reason())), t.text_muted),
                     _ => (agent.activity.clone(), if lit { t.text_secondary } else { t.text_muted }),
                 };
-                this.child(div().flex_1().min_w_0().text_size(px(12.)).text_color(color).child(activity))
+                // One line, cut short: a worker's whole brief would lay out
+                // a word wide and stretch the card down the window.
+                this.child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(color).child(board::summary(&activity, SUMMARY_CHARS)))
             })
             .into_any_element()
     }
