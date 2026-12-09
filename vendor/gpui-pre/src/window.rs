@@ -3338,7 +3338,9 @@ impl Window {
     /// When using client side decorations, set this to the width of the invisible decorations (Wayland and X11)
     pub fn set_client_inset(&mut self, inset: Pixels) {
         self.client_inset = Some(inset);
-        self.platform_window.set_client_inset(inset);
+        // dove patch (ui zoom): the inset is drawn in the zoomed window's
+        // pixels; the platform takes its own.
+        self.platform_window.set_client_inset(inset * self.ui_zoom);
     }
 
     /// Sets the client-drawn corner radii so platform effects can match the window's shape.
