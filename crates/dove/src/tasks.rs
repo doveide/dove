@@ -298,9 +298,11 @@ pub fn waiting_of(root: Option<&std::path::Path>, cx: &App) -> usize {
 
 /// What the tasks of every project but the one at `root` ask of you, as
 /// [`counts_of`] counts it: the status bar's "1 needs you in another
-/// project", so a pause shows whichever project is in front.
+/// project", so a pause shows whichever project is in front. With what
+/// waits in the projects not opened since dove started
+/// ([`crate::projects::unopened`]).
 pub fn needs_elsewhere(root: &std::path::Path, cx: &App) -> usize {
-    needs_outside(root, AgentStore::read_global(cx).sessions(), cx)
+    needs_outside(root, AgentStore::read_global(cx).sessions(), cx) + crate::projects::unopened::count_outside(root, cx)
 }
 
 /// [`needs_elsewhere`] over `sessions`.

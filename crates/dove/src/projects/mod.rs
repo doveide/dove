@@ -43,6 +43,7 @@ pub(crate) mod start;
 pub(crate) mod status;
 pub(crate) mod picker;
 pub(crate) mod ui;
+pub(crate) mod unopened;
 
 use std::{
     collections::HashMap,
@@ -594,6 +595,9 @@ impl ProjectShell {
             }
         }
         let projects: Vec<OpenProject> = built.into_iter().flatten().collect();
+        // What waits on you in the projects not opened yet, counted as dove
+        // starts.
+        unopened::init(set.roots(), cx);
         // No project open: the empty window.
         let blank = set.is_empty().then(|| Self::build_blank(window, cx));
 
@@ -707,6 +711,7 @@ impl ProjectShell {
     /// A workspace for `root`, followed for its folder and git state.
     fn build(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> OpenProject {
         resume_paused(&root, cx);
+        unopened::opened(&root, cx);
         // What dove's closing cut off in it waits in Needs you again.
         crate::pages::agents::reopen_cut_off(root.clone(), cx);
         // The tasks a quit left waiting for a free slot wait again.

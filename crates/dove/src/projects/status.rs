@@ -186,7 +186,15 @@ pub fn collect(sources: &[Source], cx: &App) -> Vec<ProjectStatus> {
                 None => (read_head(source.root).map(SharedString::from), None),
             };
             let rows = std::mem::take(&mut agents[ix]);
-            let needs_you = rows.iter().filter(|row| row.state == AgentState::NeedsYou).count();
+            // As the status bar counts it: a request with a card each, else
+            // one for a task that waits on you without one (cut off when
+            // dove closed, kept until you Start it); with what waits in the
+            // project while it isn't open.
+            let needs_you = rows
+                .iter()
+                .map(|row| crate::approvals::cards_or_one(row.session.read(cx), crate::tasks::summarize(&row.session, cx).column))
+                .sum::<usize>()
+                + super::unopened::count(source.root, cx);
             let running = rows.iter().filter(|row| row.state.is_running()).count();
             let known: Vec<f32> = rows
                 .iter()
