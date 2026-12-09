@@ -72,6 +72,8 @@ pub struct SideState {
     pub new_branch_error: Option<SharedString>,
     pub filter: Entity<InputState>,
     pub filtering: bool,
+    /// How many commits History lists: "Show more" adds [`repo::HISTORY`].
+    pub history: usize,
     pub prs: Prs,
     prs_task: Option<Task<()>>,
     /// When the pull requests were last asked for.
@@ -103,6 +105,7 @@ impl SideState {
             new_branch_error: None,
             filter: cx.new(|cx| InputState::new(window, cx).placeholder("Filter commits")),
             filtering: false,
+            history: super::repo::HISTORY,
             prs: Prs::NotRead,
             prs_task: None,
             prs_asked: None,
@@ -288,8 +291,8 @@ impl ChangesPage {
         }
         // What waits on the remote.
         if !snapshot.incoming.is_empty() && self.side.file.is_none() {
-            let count = snapshot.incoming.len();
-            let remote = if snapshot.upstream.as_deref().is_some_and(|upstream| upstream.starts_with("origin")) { "GitHub" } else { "the remote" };
+            let count = snapshot.incoming_count;
+            let remote = if snapshot.github { "GitHub" } else { "the remote" };
             list = list.child(
                 div()
                     .flex()
@@ -400,6 +403,14 @@ impl ChangesPage {
             );
         } else {
             list = list.child(graph);
+            // More of the history, when there is more than is listed.
+            if snapshot.log.len() >= self.side.history {
+                list = list.child(div().flex().justify_center().pb(px(8.)).child(link("changes-history-more", "Show more", t.blue, t, cx.listener(|this, _, _, cx| {
+                    this.side.history += super::repo::HISTORY;
+                    this.read_repo(cx);
+                    cx.notify();
+                }))));
+            }
         }
         // The pull requests under the history.
         if self.side.file.is_none()
@@ -559,11 +570,11 @@ impl ChangesPage {
     /// The commit's page on GitHub, through gh.
     fn open_on_github(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone() else { return };
-        let job = cx.background_executor().spawn(async move { github::repo(&root) });
+        let job = cx.background_executor().spawn(async move { github::repo_url(&root) });
         cx.spawn_in(window, async move |_, cx| {
             let repo = job.await;
             let _ = cx.update(|window, cx| match repo {
-                Ok((owner, name)) => cx.open_url(&format!("https://github.com/{owner}/{name}/commit/{id}")),
+                Ok(url) => cx.open_url(&format!("{}/commit/{id}", url.trim_end_matches('/'))),
                 Err(error) => Self::fail(window, cx, error.to_string()),
             });
         })
@@ -1256,11 +1267,12 @@ impl ChangesPage {
             let refs = github::fetch(&root, &detail).map_err(|error| format!("{error:#}"))?;
             Ok::<_, String>((root, detail.summary.title.clone(), refs))
         });
-        self.busy = Some("Reading the pull request\u{2026}".into());
+        let label: SharedString = "Reading the pull request\u{2026}".into();
+        self.start_busy(label.clone());
         cx.spawn_in(window, async move |this, cx| {
             let fetched = job.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.busy = None;
+                this.end_busy(&label);
                 match fetched {
                     Ok((root, title, (base, head))) => {
                         let opened = Opened::pull_request(root, number, title, base, head, cx);
