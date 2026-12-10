@@ -43,6 +43,8 @@ const DOTS_CYCLE: std::time::Duration = std::time::Duration::from_millis(1200);
 pub struct LeadPanel {
     deps: PaneDeps,
     orchestration: Option<Entity<Orchestration>>,
+    /// "Hold isolated changes for review", in the ⋯ menu.
+    tools: crate::panes::Tools,
     /// The steer input: the chat's composer, `@worker` offered.
     composer: Entity<Composer>,
     focus_handle: FocusHandle,
@@ -83,6 +85,7 @@ impl LeadPanel {
         }
         let mut this = Self {
             deps,
+            tools: super::tools(orchestration.as_ref()),
             orchestration,
             composer,
             focus_handle: cx.focus_handle(),
@@ -93,6 +96,10 @@ impl LeadPanel {
         };
         this.sync_mentions(cx);
         this
+    }
+
+    pub(crate) fn tools(&self) -> &crate::panes::Tools {
+        &self.tools
     }
 
     /// The block of a project with no run, saying so.

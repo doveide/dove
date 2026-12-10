@@ -87,6 +87,7 @@ impl AsmPanel {
         let tools: Tools = Rc::new([Tool {
             icon: IconName::RefreshCw,
             label: "Reload the binary",
+            checked: None,
             run: Box::new(move |_, cx| {
                 let _ = reload.update(cx, |session, cx| session.reload(cx));
             }),

@@ -302,6 +302,7 @@ impl FlowCardPanel {
         let tools: Tools = Rc::new([Tool {
             icon: IconName::Link,
             label: "Copy link",
+            checked: None,
             run: Box::new(move |window, cx| {
                 let card = link.read(cx).selected_card();
                 let text = card.and_then(|card| {

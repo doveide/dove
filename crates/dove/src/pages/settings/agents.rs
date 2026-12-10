@@ -160,6 +160,16 @@ pub const SETTINGS: &[Setting] = &[
     Setting::new("agents.team.add", Page::Agents, TEAM, "Add a role", Def::Null, Control::Block(ui::team_add))
         .words("team roles new custom agent"),
     Setting::new(
+        "agents.team.hold_review",
+        Page::Agents,
+        TEAM,
+        crate::panes::orchestration::HOLD_REVIEW,
+        Def::Null,
+        Control::Custom(hold_review),
+    )
+    .desc("A worker with its own copy of the project waits in Needs you until you merge or discard its change.")
+    .words("isolation merge review worktree held changes flock workers"),
+    Setting::new(
         "agents.team.note",
         Page::Agents,
         TEAM,
@@ -200,6 +210,18 @@ pub const SETTINGS: &[Setting] = &[
         .words("desktop dock notifications toasts")
         .when(dock_supported),
 ];
+
+/// Flock's `isolation.merge` setting, kept in the agents' `config.json`.
+fn hold_review(_: &crate::settings::store::RowCx, _: &mut gpui_kit::Window, cx: &mut gpui_kit::App) -> gpui_kit::AnyElement {
+    use crate::panes::orchestration::{holding_for_review, save_hold_review};
+    use gpui_kit::IntoElement as _;
+    let t = crate::theme::tokens(cx);
+    crate::pages::settings::kit::toggle("agents.team.hold_review", holding_for_review(), &t, |on, window, cx| {
+        save_hold_review(on, window, cx);
+        cx.refresh_windows();
+    })
+    .into_any_element()
+}
 
 /// "Commands that never ask", and the way to every rule: "All permission
 /// rules ›".

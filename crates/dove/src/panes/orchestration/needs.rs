@@ -43,6 +43,8 @@ const ENTER: std::time::Duration = std::time::Duration::from_millis(220);
 pub struct NeedsPanel {
     deps: PaneDeps,
     orchestration: Option<Entity<Orchestration>>,
+    /// "Hold isolated changes for review", in the ⋯ menu.
+    tools: crate::panes::Tools,
     /// The question being answered, and the answer's composer.
     answering: Option<(Arc<str>, Entity<Composer>)>,
     /// The guard pause being given a new direction (Change approach), or
@@ -59,6 +61,10 @@ pub struct NeedsPanel {
 }
 
 impl NeedsPanel {
+    pub(crate) fn tools(&self) -> &crate::panes::Tools {
+        &self.tools
+    }
+
     pub fn new(deps: PaneDeps, orchestration: Option<Entity<Orchestration>>, _: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut subscriptions = Vec::new();
         if let Some(orchestration) = &orchestration {
@@ -68,6 +74,7 @@ impl NeedsPanel {
         }
         Self {
             deps,
+            tools: super::tools(orchestration.as_ref()),
             orchestration,
             answering: None,
             directing: None,

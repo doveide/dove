@@ -937,7 +937,12 @@ fn more_button(
             if let Some(tools) = &tools {
                 for (ix, tool) in tools.iter().enumerate() {
                     let all = tools.clone();
-                    items.push(MenuItem::new(tool.label).icon(tool.icon).on_select(move |window, cx| (all[ix].run)(window, cx)));
+                    let item = MenuItem::new(tool.label).icon(tool.icon);
+                    let item = match tool.checked {
+                        Some(checked) => item.checked(checked()),
+                        None => item,
+                    };
+                    items.push(item.on_select(move |window, cx| (all[ix].run)(window, cx)));
                 }
                 items.push(MenuItem::separator());
             }
