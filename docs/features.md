@@ -1579,7 +1579,8 @@ and keys that belong to the terminal or to Vim's Ctrl+W. The palette and the men
 | Ctrl+Shift+A | New agent (Flock, in a new block) |
 | Alt+A / Alt+D / Alt+W (agents panel, a request's card) | Allow / deny / allow for the rest of the task the request on screen; elsewhere the keys type or reach the shell |
 | Alt+Shift+A | Agents manager |
-| Ctrl+Enter (commit box) | Commit staged changes |
+| Ctrl+Enter (commit box, in the message too) | Commit staged changes |
+| Ctrl+Shift+Enter (Changes commit box) | Commit staged changes and push |
 | Shift+Esc | Maximize / restore pane |
 | Ctrl+Shift+C / Ctrl+Shift+V, Shift+Insert (terminal) | Copy / paste (on Windows also Ctrl+C with a selection / Ctrl+V; on Linux plain Ctrl+C and Ctrl+V stay the shell's) |
 | Ctrl+Shift+L (terminal) | Add the selection, or the latest output, to the agent chat. Ctrl+L, Ctrl+G, Ctrl+N, Ctrl+J, Ctrl+Q and Ctrl+/ stay the shell's |

@@ -11,7 +11,7 @@ use gpui_kit::component::{
     checkbox::Checkbox,
     dock::{BasePanel, Panel, PanelControl, PanelEvent, PanelState},
     h_flex,
-    input::{Enter, Textarea, TextareaState},
+    input::{Textarea, TextareaState},
     scroll::ScrollableElement as _,
     v_flex,
 };
@@ -450,15 +450,6 @@ impl Render for GitPanel {
             .key_context(COMMIT_CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &CommitStaged, window, cx| this.commit(window, cx)))
-            // Ctrl+Enter in the message is the field's own binding (its
-            // context is deeper than the panel's): take it before the field
-            // adds a line, and commit as the button's hint says.
-            .capture_action(cx.listener(|this, action: &Enter, window, cx| {
-                if action.secondary {
-                    cx.stop_propagation();
-                    this.commit(window, cx);
-                }
-            }))
             .size_full()
             .child(
                 v_flex()
