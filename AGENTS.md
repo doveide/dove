@@ -78,6 +78,32 @@ gh pr create --draft --base main --title "<the user-facing sentence>" --body-fil
 - **One pull request per change.** When `main` moves and your branch conflicts, run
   `git rebase origin/main`, run the checks again and push with `--force-with-lease`. Don't open a
   second pull request with the same change.
+- **Never point a pull request at another branch.** `gh pr create --base <branch>` with anything
+  but `main` lands the change on that branch when it merges, not on `main`. A change that needs
+  another unmerged change goes in a stack (next section).
+
+## Stack changes that build on each other
+
+When a change needs another change that hasn't merged yet, send them as a stack with
+[`gh stack`](https://gh.io/stacks) (`gh extension install github/gh-stack`). Each branch is still
+one issue, one commit and one pull request; the stack links each pull request to the ones below it
+and merges them into `main` together.
+
+```sh
+gh stack init feat/<issue>-<slug>     # the bottom branch, on main
+gh stack add feat/<issue>-<slug>      # a branch on top of the current one; commit on it
+gh stack submit --auto                # push every branch, open the pull requests as drafts, link them
+```
+
+- **One worktree holds the whole stack.** `gh stack` checks its branches out in turn, and git can't
+  check out a branch another worktree holds. Start it in the bottom change's worktree.
+- **`--auto` writes its own titles.** Give every pull request its title and body as above:
+  `gh pr edit <number> --title "<the user-facing sentence>" --body-file <file>`.
+- **Branches that already exist:** `gh stack init <bottom> … <top>` adopts them, and
+  `gh stack link <bottom> … <top>` (branches or pull request numbers) links their pull requests.
+- **When `main` moves or a lower branch changes,** run `gh stack rebase`, the checks again, then
+  `gh stack push` (it pushes with `--force-with-lease`). `gh stack rebase` rebases onto the latest
+  `origin/main`; it fast-forwards the main checkout's `main` only when that checkout has no changes.
 
 ## Merge
 
@@ -89,8 +115,10 @@ gh pr checks <number> --required --watch --fail-fast
 gh pr merge <number> --rebase
 ```
 
-Rebase is the only merge method; squash and merge commits are turned off. When the pull request
-has merged, remove its worktree and branches:
+Rebase is the only merge method; squash and merge commits are turned off. A pull request in a
+stack merges with `gh stack merge <number> --rebase --yes`, which merges it and every pull request
+below it into `main` at once. Never run `gh pr merge` on a pull request in a stack: it merges into
+the branch below. When the pull request has merged, remove its worktree and branches:
 
 ```sh
 git worktree remove .worktrees/<issue>-<slug>
