@@ -127,6 +127,35 @@ fn two_inputs_that_read_the_same_take_their_sources_last_word() {
 }
 
 #[test]
+fn three_answers_dropped_on_one_agent_are_three_inputs_and_it_waits_for_all_3() {
+    let mut flow = flow(
+        vec![
+            node("a", [0., 0.], agent("Worker A", Some(("answer", PinType::Text)))),
+            node("b", [0., 200.], agent("Worker B", Some(("answer", PinType::Text)))),
+            node("c", [0., 400.], agent("Worker C", Some(("answer", PinType::Text)))),
+            node("review", [300., 200.], agent("Reviewer", None)),
+            node("check", [600., 200.], NodeKind::Branch { condition: Condition::Passed }),
+        ],
+        Vec::new(),
+    );
+    let inputs = PortRef { node: NodeId::new("review"), port: PortId::new("inputs") };
+    for (id, from) in [("w1", "a"), ("w2", "b"), ("w3", "c")] {
+        // Dropping another answer on Reviewer's inputs replaces none of them.
+        assert_eq!(replaced_by_drop(&flow.graph, &flow.swarms, &inputs), None);
+        flow.graph.wires.push(wire(id, WireKind::Results, (from, "result"), ("review", "inputs")));
+        flow.graph.wires.push(wire(&format!("{id}t"), WireKind::RunsNext, (from, "then"), ("review", "start")));
+    }
+    let review = laid(&flow, "review", false);
+    let labels: Vec<&str> = review.ports.iter().filter(|slot| slot.wire.is_some()).map(|slot| slot.label.as_str()).collect();
+    assert_eq!(labels, ["answer A", "answer B", "answer C"]);
+    assert_eq!(review.tag.as_deref(), Some("waits for all 3"));
+    // A Check's single question still takes the new wire in its place.
+    flow.graph.wires.push(wire("q", WireKind::Results, ("a", "result"), ("check", "value")));
+    let value = PortRef { node: NodeId::new("check"), port: PortId::new("value") };
+    assert_eq!(replaced_by_drop(&flow.graph, &flow.swarms, &value), Some(WireId::new("q")));
+}
+
+#[test]
 fn wires_going_back_run_along_a_lane_and_loops_go_over_the_top() {
     let upper = Rect { x: 600., y: 60., w: 170., h: 150. };
     let lower = Rect { x: 200., y: 440., w: 190., h: 160. };

@@ -955,6 +955,18 @@ pub fn card(cx: &CardCx, node: &Node) -> Card {
     card
 }
 
+/// The wire a new one dropped on the data input `into` takes the place of:
+/// the one on an input that takes a single wire. An input that takes
+/// several (an agent's inputs) gets one more row instead, so no wire goes
+/// without the user lifting it off.
+pub fn replaced_by_drop(graph: &Graph, swarms: &BTreeMap<SwarmId, Swarm>, into: &PortRef) -> Option<WireId> {
+    let port = graph.node(&into.node).and_then(|node| ports::find(&node.kind, swarms, &into.port))?;
+    if port.multi {
+        return None;
+    }
+    graph.wires.iter().find(|wire| &wire.to == into).map(|wire| wire.id.clone())
+}
+
 /// The muted words after a node's title.
 fn tag(kind: &NodeKind, graph: &Graph, node: &Node) -> Option<String> {
     let waits = graph
@@ -966,10 +978,13 @@ fn tag(kind: &NodeKind, graph: &Graph, node: &Node) -> Option<String> {
             *counts.entry(port).or_default() += 1;
             counts
         })
-        .values()
-        .any(|count| *count > 1);
-    if waits {
-        return Some("waits for both".to_owned());
+        .into_values()
+        .max()
+        .unwrap_or(0);
+    match waits {
+        0 | 1 => {}
+        2 => return Some("waits for both".to_owned()),
+        n => return Some(format!("waits for all {n}")),
     }
     match kind {
         NodeKind::Branch { .. } => Some("yes / no".to_owned()),
