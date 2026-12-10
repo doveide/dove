@@ -187,7 +187,7 @@ impl GuardsPage {
             .or_else(|| guard.as_ref().map(dove_agent::guards::guard_file_text))
             .unwrap_or_else(|| library::NEW_GUARD.to_owned());
         let origin = guard.as_ref().map_or(GuardOrigin::Project, |guard| guard.source.origin);
-        let line = |value: &str, placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>| {
+        let line = |value: &str, placeholder: String, window: &mut Window, cx: &mut Context<Self>| {
             let value = value.to_owned();
             cx.new(|cx| {
                 let mut state = InputState::new(window, cx).placeholder(placeholder);
@@ -199,10 +199,10 @@ impl GuardsPage {
         // The live test starts inside the guard's own scope (a bash guard
         // tests a bash call, not an edit).
         let (stream, test_tool, test_path) = library::test_defaults(&library::scope_of(&text));
-        let name = line(&shown_id, "no-box-leak", window, cx);
-        let tool = line(&test_tool, "edit", window, cx);
-        let file = line(&test_path, "src/lib.rs", window, cx);
-        let model = line("", "any model (deepseek/deepseek-chat)", window, cx);
+        let name = line(&shown_id, "no-box-leak".into(), window, cx);
+        let tool = line(&test_tool, "edit".into(), window, cx);
+        let file = line(&test_path, "src/lib.rs".into(), window, cx);
+        let model = line("", model_placeholder(crate::tasks::default_model(cx).as_deref()), window, cx);
         let text_state = cx.new(|cx| {
             let mut state = TextareaState::new(window, cx).auto_grow(8, 18);
             state.set_value(text, window, cx);
@@ -1541,6 +1541,12 @@ impl Render for GuardsPage {
     }
 }
 
+/// The live test's model field when empty: any model, naming the one
+/// tasks run on as an example.
+fn model_placeholder(model: Option<&str>) -> String {
+    model.map_or_else(|| "any model".to_owned(), |model| format!("any model (e.g. {model})"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1558,5 +1564,11 @@ mod tests {
         assert_eq!(stats_text(Some(&stats)), "7 fires · 2 rewinds · 1 pause · 1 false alarm");
         assert_eq!(stats_text(None), "hasn't fired");
         assert!(ago(0).ends_with("d ago"));
+    }
+
+    #[test]
+    fn the_model_field_names_the_model_in_use() {
+        assert_eq!(model_placeholder(Some("venice/deepseek-v4-1-flash-1017")), "any model (e.g. venice/deepseek-v4-1-flash-1017)");
+        assert_eq!(model_placeholder(None), "any model");
     }
 }
