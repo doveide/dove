@@ -94,15 +94,22 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # Unit and integration tests only: rustdoc on every library crate costs 3-11 s per job, and
+      # the examples get linked, for two doc tests (#202). Those run once, below.
       - name: Tests
-        run: cargo test --workspace --locked --no-fail-fast
+        run: cargo test --workspace --locked --no-fail-fast --lib --bins --tests
+
+      # Only these crates have doc tests: a crate that gets one is added here (CONTRIBUTING.md).
+      - name: Doc tests
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-24.04' }}
+        run: cargo test --locked --no-fail-fast --doc -p dove-diff -p dove-review
 
       # Every library a macOS build links comes with macOS: libgit2 is built in (#342), and a build
       # that links a copy the image has (Homebrew's) would fail to start on users' Macs.
       - name: Only macOS's own libraries are linked
         if: ${{ !cancelled() && runner.os == 'macOS' }}
         run: |
-          bins="$(cargo test --workspace --locked --no-run --message-format=json | jq -r 'select(.executable != null) | .executable')"
+          bins="$(cargo test --workspace --locked --no-run --lib --bins --tests --message-format=json | jq -r 'select(.executable != null) | .executable')"
           linked="$(for bin in $bins; do otool -L "$bin" | tail -n +2; done | awk '{print $1}' | sort -u)"
           echo "$linked"
           if grep -Ev '^(/usr/lib/|/System/Library/)' <<<"$linked"; then

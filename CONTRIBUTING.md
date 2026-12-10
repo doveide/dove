@@ -68,6 +68,8 @@ cargo test --workspace --locked
 - While you work, `-p <crate>` instead of `--workspace` checks only the crates you touched.
 - Code behind `cfg(windows)` or `cfg(target_os = …)` compiles only on that platform. If you can't
   build there, say so in the pull request and let CI tell you.
+- CI runs doc tests only for the crates in the Doc tests step of
+  [.github/workflows/ci.yml](.github/workflows/ci.yml): a crate's first doc test adds it there.
 
 ## Where code goes
 
