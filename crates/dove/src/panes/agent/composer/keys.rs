@@ -75,18 +75,33 @@ pub(super) enum TaskEscape {
 }
 
 /// Esc in a task's box in `state`, with one of its popovers `open`: the
-/// popover closes first; only with nothing open, nothing typed and a turn
-/// running does Esc ask to stop the task.
+/// popover closes first; with nothing open and a turn running, Esc asks to
+/// stop the task, draft or not (the draft stays in the box).
 pub(super) fn task_escape(state: KeyState, open: bool) -> TaskEscape {
     if state.dictating {
         TaskEscape::Ignore
     } else if open {
         TaskEscape::ClosePopover
-    } else if state.busy && !state.has_content {
+    } else if state.busy {
         TaskEscape::Stop
     } else {
         TaskEscape::Ignore
     }
+}
+
+/// The buttons at the right end of a task's box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TaskButtons {
+    /// Stop the running task.
+    pub stop: bool,
+    /// Send what is typed (or dictated).
+    pub send: bool,
+}
+
+/// While the task works Stop always shows; Send joins it once there is
+/// something to send. Idle, there is only Send.
+pub(super) fn task_buttons(busy: bool, can_send: bool) -> TaskButtons {
+    TaskButtons { stop: busy, send: can_send || !busy }
 }
 
 /// Ctrl+Space, held to talk.
@@ -196,11 +211,20 @@ mod tests {
         assert_eq!(task_escape(working, true), TaskEscape::ClosePopover);
         // The popover closed, the next Esc stops.
         assert_eq!(task_escape(working, false), TaskEscape::Stop);
-        // Idle there is nothing to stop; with text typed Esc keeps it.
+        // Idle there is nothing to stop.
         assert_eq!(task_escape(KeyState::default(), false), TaskEscape::Ignore);
-        assert_eq!(task_escape(KeyState { has_content: true, ..working }, false), TaskEscape::Ignore);
+        // A draft never keeps Esc from asking to stop (#346).
+        assert_eq!(task_escape(KeyState { has_content: true, ..working }, false), TaskEscape::Stop);
         assert_eq!(task_escape(KeyState { has_content: true, ..working }, true), TaskEscape::ClosePopover);
         assert_eq!(task_escape(KeyState { dictating: true, ..working }, true), TaskEscape::Ignore);
+    }
+
+    #[test]
+    fn stop_stays_beside_send_while_the_task_works() {
+        assert_eq!(task_buttons(true, false), TaskButtons { stop: true, send: false });
+        assert_eq!(task_buttons(true, true), TaskButtons { stop: true, send: true });
+        assert_eq!(task_buttons(false, true), TaskButtons { stop: false, send: true });
+        assert_eq!(task_buttons(false, false), TaskButtons { stop: false, send: true });
     }
 
     #[test]
