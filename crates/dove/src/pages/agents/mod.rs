@@ -1142,7 +1142,7 @@ fn card(task: TaskSummary, today: chrono::NaiveDate, now: SystemTime, times: &Ha
     let at = |ms: i64| SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(u64::try_from(ms).unwrap_or(0));
     let chat = session.session_id().and_then(|id| times.get(id));
     let since = |elapsed: std::time::Duration| now.checked_sub(elapsed).unwrap_or(now);
-    let started = chat.map_or_else(|| since(task.started.elapsed()), |times| at(times.created));
+    let started = chat.map_or_else(|| since(task.elapsed), |times| at(times.created));
     let finished = chat.map_or_else(|| since(task.last_activity.elapsed()), |times| at(times.updated));
     let day = Day::of(chrono::DateTime::<chrono::Local>::from(finished).date_naive(), today);
     let set = crate::changes::sessions::existing(&task.session, cx);

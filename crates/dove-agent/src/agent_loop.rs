@@ -562,6 +562,9 @@ pub(crate) struct Agent {
     /// Its user (or, for a subagent, its assignment) asked for a review:
     /// the review agents it starts aren't declined (`subagent::policy`).
     review_asked: bool,
+    /// Its user asked it to work alone without a team or subagents: neither
+    /// `task` calls nor Default team's automatic reviewer start.
+    solo_asked: bool,
     /// What of its spend has been charged to its runs (USD).
     charged: f64,
     /// What of its tokens (in, out) has been counted to its run's step.
@@ -794,6 +797,7 @@ impl Agent {
             task_budget: None,
             leads: true,
             review_asked: false,
+            solo_asked: false,
             charged: 0.0,
             tokens_counted: (0, 0),
             budget_warnings: 0,
@@ -962,6 +966,7 @@ impl Agent {
             task_budget: setup.budget_per_task,
             leads: setup.leads,
             review_asked: false,
+            solo_asked: false,
             charged: 0.0,
             tokens_counted: (0, 0),
             budget_warnings: 0,
@@ -1292,6 +1297,7 @@ impl Agent {
                     let id = self.item_id("u");
                     times.push((id.clone(), entry.created_at));
                     let (text, attachments) = split_user_content(&user.content);
+                    self.note_user_policy(&text);
                     (self.emit)(Event::ItemAdded(Item::User { id, text, attachments }));
                 }
                 EntryBody::Message { message: Message::Assistant(message) } => {
@@ -1446,8 +1452,12 @@ impl Agent {
         let Some(agent) = run.unused_reviewer() else { return };
         let spawner = self.spawner();
         let (Some(change), Some(spawner)) =
-            (measured.change().filter(|change| policy::reviews_on_its_own(change, self.review_asked)), spawner)
+            (measured.change().filter(|change| policy::reviews_on_its_own(change, self.review_asked, self.solo_asked)), spawner)
         else {
+            if self.solo_asked {
+                let _ = run.note_unreviewed(policy::not_reviewed_solo());
+                return;
+            }
             // Said once a run in the chat, quietly; the node keeps why.
             if run.note_unreviewed(policy::not_reviewed(&agent, &measured))
                 && let Some(note) = policy::unreviewed_notice(&measured)
@@ -4183,6 +4193,7 @@ impl Agent {
             run: self.flow_run.clone(),
             static_block: self.system.first().cloned(),
             review_asked: self.review_asked,
+            solo_asked: self.solo_asked,
         }))
     }
 
@@ -5082,7 +5093,7 @@ impl Agent {
         (self.emit)(Event::ItemAdded(Item::User { id: id.clone(), text: input.text.clone(), attachments: input.attachments }));
         // A lead's first turn can last the whole task: the title comes now.
         self.request_title();
-        self.review_asked |= policy::asks_for_review(&input.text);
+        self.note_user_policy(&input.text);
         // A helper's assignment is its lead's text, not the user asking.
         if self.child.is_none()
             && let Some(auto) = &mut self.auto
@@ -5090,6 +5101,17 @@ impl Agent {
             auto.user(&input.text);
         }
         self.learn_from_user(&input.text, id);
+    }
+
+    /// Update solo / review policy flags from a user prompt (or replayed turn).
+    fn note_user_policy(&mut self, text: &str) {
+        if policy::asks_for_solo(text) {
+            self.solo_asked = true;
+            self.review_asked = false;
+        } else if policy::asks_for_review(text) {
+            self.review_asked = true;
+            self.solo_asked = false;
+        }
     }
 
     /// An image in the chat.

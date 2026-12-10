@@ -699,6 +699,9 @@ pub struct AgentSession {
     effort: Option<EffortInfo>,
     subagents: Vec<Subagent>,
     started_at: Instant,
+    /// Elapsed time already recorded across replayed items before this session
+    /// was reopened (for example after a crash / `kill -9`).
+    prior_elapsed: Duration,
     last_activity: Instant,
     /// When the running turn started.
     turn_started: Option<Instant>,
@@ -896,6 +899,7 @@ impl AgentSession {
             effort: None,
             subagents: Vec::new(),
             started_at: now,
+            prior_elapsed: Duration::ZERO,
             last_activity: now,
             turn_started: None,
             tool_started: HashMap::new(),
@@ -1282,6 +1286,16 @@ impl AgentSession {
 
     pub fn started_at(&self) -> Instant {
         self.started_at
+    }
+
+    /// How long the task has run, including the span recorded across its
+    /// replayed items when reopened after a restart or crash.
+    pub fn elapsed(&self) -> Duration {
+        self.elapsed_at(Instant::now())
+    }
+
+    pub fn elapsed_at(&self, now: Instant) -> Duration {
+        self.prior_elapsed.saturating_add(now.saturating_duration_since(self.started_at))
     }
 
     /// When the running turn started, while one runs.
@@ -2116,12 +2130,20 @@ impl AgentSession {
                 self.outbox.push(AgentSessionEvent::ApprovalModeKept);
             }
             Event::ItemTimes(times) => {
+                let mut bounds: Option<(i64, i64)> = None;
                 for (id, at_ms) in times {
+                    bounds = Some(match bounds {
+                        Some((min, max)) => (min.min(at_ms), max.max(at_ms)),
+                        None => (at_ms, at_ms),
+                    });
                     if let Some(&ix) = self.index.get(&id)
                         && let Some(time) = self.times.get_mut(ix)
                     {
                         *time = std::time::UNIX_EPOCH + Duration::from_millis(u64::try_from(at_ms).unwrap_or_default());
                     }
+                }
+                if let Some((first, last)) = bounds {
+                    self.prior_elapsed = Duration::from_millis(u64::try_from(last.saturating_sub(first)).unwrap_or_default());
                 }
             }
             Event::Compaction(event) => {
@@ -4187,6 +4209,28 @@ pub(crate) mod tests {
             task.update(cx, |task, cx| task.set_pending_rewind(Some(rewind.clone()), cx));
             feed(&task, vec![Event::Rewound { user_index: 0, text: "first".into() }], cx);
             assert_eq!(task.read(cx).pending_rewind(), None);
+        });
+    }
+
+    #[test]
+    fn reopened_session_preserves_prior_elapsed_time_from_item_times() {
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            let task = cx.new(|_| session());
+            let start_ms: i64 = 1_700_000_000_000;
+            let ten_min_ms: i64 = 10 * 60 * 1_000;
+            feed(
+                &task,
+                vec![
+                    Event::ItemAdded(Item::User { id: "u1".into(), text: "build it".into(), attachments: Vec::new() }),
+                    Event::ItemAdded(Item::Assistant { id: "a1".into(), text: "working".into() }),
+                    Event::ItemTimes(vec![("u1".into(), start_ms), ("a1".into(), start_ms + ten_min_ms)]),
+                ],
+                cx,
+            );
+            let elapsed = task.read(cx).elapsed();
+            assert!(elapsed >= Duration::from_secs(600), "expected >= 10m, got {elapsed:?}");
+            assert_eq!(crate::tasks::spent(elapsed, Some(0.29)), "10m · $0.29");
         });
     }
 }

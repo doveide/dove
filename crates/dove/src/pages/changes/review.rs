@@ -86,13 +86,13 @@ impl ChangesPage {
             [one] => (*one).to_string(),
             [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
         };
-        let minutes = task.started.elapsed().as_secs() / 60;
+        let minutes = task.elapsed.as_secs() / 60;
         let age = if minutes < 1 {
             "just now".to_string()
         } else if minutes < 60 {
             format!("{minutes} min")
         } else {
-            tasks::age(task.started.elapsed(), true)
+            tasks::age(task.elapsed, true)
         };
         let done = files.iter().filter(|file| viewed.contains(&file.id)).count();
         let progress = if files.is_empty() { 0. } else { done as f32 / files.len() as f32 };

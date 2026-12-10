@@ -545,6 +545,9 @@ pub(crate) struct Spawner {
     /// The parent was asked for a review (by the user, or in its own
     /// assignment): review agents start whatever the change.
     pub review_asked: bool,
+    /// The user asked the lead to work alone without a team or subagents:
+    /// every `task` call is declined.
+    pub solo_asked: bool,
 }
 
 impl SubagentSpawner for Spawner {
@@ -598,6 +601,9 @@ impl SubagentSpawner for Spawner {
     fn declined(&self, tasks: &[TaskSpec]) -> Option<String> {
         if !self.shared.flow().is_builtin() {
             return None;
+        }
+        if let Some(note) = policy::solo_declined(tasks, self.solo_asked) {
+            return Some(note);
         }
         // The run's own change: what was uncommitted before it isn't its.
         policy::review_declined(tasks, self.review_asked, || self.run.as_ref().and_then(|run| run.measure().into_change()))

@@ -598,12 +598,7 @@ impl ChangesPage {
                     .child(Icon::new(IconName::GitFork).size(px(13.)).text_color(t.yellow))
                     .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(title))
                     .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(t.text_muted)
-                            .child(crate::tasks::spent(summary.started.elapsed(), summary.cost)),
-                    )
+                    .child(div().text_size(px(11.5)).text_color(t.text_muted).child(crate::tasks::spent(summary.elapsed, summary.cost)))
                     .child(
                         Btn::new("pull-run-open", "Open task")
                             .outline()

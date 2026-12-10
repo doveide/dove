@@ -128,6 +128,8 @@ pub struct TaskSummary {
     /// How full the context is, 0..=1.
     pub context: f32,
     pub started: Instant,
+    /// Total elapsed run time, including time recorded before a crash/restart.
+    pub elapsed: Duration,
     pub last_activity: Instant,
     pub files: usize,
     pub added: usize,
@@ -424,6 +426,7 @@ pub fn summarize(session: &Entity<AgentSession>, cx: &App) -> TaskSummary {
         steps: plan_steps(s.items(), s.subagents(), s.board(), column == Column::NeedsYou),
         context: s.usage().context_used.unwrap_or(0.),
         started: s.started_at(),
+        elapsed: s.elapsed(),
         last_activity: s.last_activity(),
         files,
         added,

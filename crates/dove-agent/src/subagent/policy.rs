@@ -42,6 +42,13 @@ const BRIEF_PATHS: usize = 40;
 /// A prompt asking for a review or an audit (not a "preview").
 static ASKS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:review(?:s|ed|er|ers|ing)?|audit(?:s|ed|ing)?|second opinion)\b").expect("valid regex"));
+/// A prompt asking the lead to work alone without spawning a team or subagents.
+static SOLO: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:no\s+(?:team|sub-?agents?|agents?|workers?|helpers?|reviewers?)|(?:do|handle|work|build|write|fix)\s+(?:it\s+|this\s+)?(?:all\s+)?(?:by\s+)?yourself|work\s+alone|don'?t\s+(?:spawn|start|use|spin\s+up|create)\s+(?:any\s+)?(?:team|sub-?agents?|agents?|workers?|helpers?|reviewers?)|without\s+(?:a\s+)?(?:team|sub-?agents?|workers?|helpers?|reviewers?))\b",
+    )
+    .expect("valid regex")
+});
 /// An agent's name that says it reviews, probes or audits
 /// (`SpecReviewer`, `ApiProber`, `Audit2`).
 static REVIEWS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)review|prob(?:e|er|ing)|audit|verif").expect("valid regex"));
@@ -53,6 +60,12 @@ static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
 /// Whether `text`, a prompt, asks for a review.
 pub(crate) fn asks_for_review(text: &str) -> bool {
     ASKS.is_match(text)
+}
+
+/// Whether `text`, a prompt, asks the lead to work alone without a team or
+/// subagents (for example "Do it all yourself, no team").
+pub(crate) fn asks_for_solo(text: &str) -> bool {
+    SOLO.is_match(text)
 }
 
 /// Whether `spec` starts (or revives) an agent that reviews: the
@@ -262,6 +275,18 @@ impl Measure {
     }
 }
 
+/// The note `task` returns instead of starting `tasks` when the user asked
+/// the lead to work alone without a team or subagents.
+pub(crate) fn solo_declined(tasks: &[TaskSpec], solo: bool) -> Option<String> {
+    if !solo || tasks.is_empty() {
+        return None;
+    }
+    Some(
+        "Nothing started: the user asked you to work alone without a team or subagents. Do the work yourself instead of calling `task`."
+            .to_owned(),
+    )
+}
+
 /// The note `task` returns instead of starting `tasks` when one of them is
 /// a review agent the work doesn't call for: the user didn't ask for a
 /// review (`asked`) and the `change` (read only when needed) is small. A
@@ -303,9 +328,15 @@ pub(crate) fn is_reviewer(role: &str) -> bool {
 
 /// Whether Default team's reviewer starts by itself on `change`, the lead's
 /// turn done and nothing having reviewed it: the change is large or risky,
-/// or the user asked for a review (`asked`) and something changed.
-pub(crate) fn reviews_on_its_own(change: &Change, asked: bool) -> bool {
-    change.calls_for_review() || (asked && change.files > 0)
+/// or the user asked for a review (`asked`) and something changed — unless
+/// the user asked the lead to work alone (`solo`).
+pub(crate) fn reviews_on_its_own(change: &Change, asked: bool, solo: bool) -> bool {
+    !solo && (change.calls_for_review() || (asked && change.files > 0))
+}
+
+/// Why the reviewer didn't start when the user asked the lead to work alone.
+pub(crate) fn not_reviewed_solo() -> String {
+    "Nothing reviewed the lead's work: you asked the lead to work alone without a team.".to_owned()
 }
 
 /// What the reviewer that starts by itself is asked to do: the run's
@@ -401,6 +432,26 @@ mod tests {
     }
 
     #[test]
+    fn prompts_that_ask_to_work_alone_decline_subagents_and_auto_review() {
+        assert!(asks_for_solo("Do it all yourself, no team"));
+        assert!(asks_for_solo("Build the synth. Work alone on this."));
+        assert!(asks_for_solo("Don't spawn any workers or reviewers"));
+        assert!(asks_for_solo("Handle this yourself without a team"));
+        assert!(!asks_for_solo("Build a solo racing game"));
+        assert!(!asks_for_solo("Add a team roster view"));
+
+        let worker = spec("AudioSynth", Some("worker"));
+        let reviewer = spec("Reviewer1", Some("reviewer"));
+        assert!(solo_declined(std::slice::from_ref(&worker), true).is_some());
+        assert!(solo_declined(&[reviewer], true).is_some());
+        assert_eq!(solo_declined(&[worker], false), None);
+
+        let large = Change { files: REVIEW_MIN_FILES + 2, added: REVIEW_MIN_LINES + 100, ..Change::default() };
+        assert!(!reviews_on_its_own(&large, false, true));
+        assert!(!reviews_on_its_own(&large, true, true));
+    }
+
+    #[test]
     fn a_small_change_declines_review_agents_and_says_why() {
         let small = || Some(Change { files: 2, added: 40, ..Change::default() });
         let reviewer = spec("Reviewer1", Some("reviewer"));
@@ -475,7 +526,7 @@ mod tests {
         git(&dir, &["add", "src/part0.c"]).unwrap();
         let change = changed(&dir, &base);
         assert_eq!((change.files, change.lines()), (12, 900), "{change:?}");
-        assert!(reviews_on_its_own(&change, false), "Default team's reviewer starts on it by itself");
+        assert!(reviews_on_its_own(&change, false, false), "Default team's reviewer starts on it by itself");
         let reviewer = [spec("Reviewer", Some("reviewer"))];
         assert_eq!(review_declined(&reviewer, false, || Some(changed(&dir, &base))), None, "a lead asking for a reviewer gets it");
         let _ = std::fs::remove_dir_all(&dir);
@@ -575,9 +626,9 @@ mod tests {
     fn the_reviewer_starts_by_itself_past_the_bar_and_says_why_not_below_it() {
         let small = Change { files: 2, added: 40, ..Change::default() };
         let large = Change { files: 9, added: 551, ..Change::default() };
-        assert!(!reviews_on_its_own(&small, false) && reviews_on_its_own(&small, true));
-        assert!(!reviews_on_its_own(&Change::default(), true), "nothing changed: nothing to review");
-        assert!(reviews_on_its_own(&large, false));
+        assert!(!reviews_on_its_own(&small, false, false) && reviews_on_its_own(&small, true, false));
+        assert!(!reviews_on_its_own(&Change::default(), true, false), "nothing changed: nothing to review");
+        assert!(reviews_on_its_own(&large, false, false));
         let below = not_reviewed("reviewer", &Measure::Change(small.clone()));
         assert!(below.contains("(2 files, 40 lines) is below Default team's review bar"), "{below}");
         assert_eq!(not_reviewed("reviewer", &Measure::Change(Change::default())), "Nothing to review: the lead changed no files.");

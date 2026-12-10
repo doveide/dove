@@ -374,8 +374,8 @@ impl RenderOnce for StatusBar {
             .when(!fit.compact_bar, |this| this.children(problems))
             .children(agents)
             .children(elsewhere)
-            // Servers agents left running, in any project: each with Stop.
-            .when_some(crate::servers::status_text(cx).filter(|_| !fit.icon_tabs), |this, text| {
+            // Servers agents left running in this window's projects: each with Stop.
+            .when_some(crate::servers::status_text(window, cx).filter(|_| !fit.icon_tabs), |this, text| {
                 this.child(
                     item("status-servers", Popup::Servers, info, &anchors.servers, &t)
                         .aria_label(text.clone())

@@ -443,10 +443,10 @@ impl TasksList {
     fn render_card(&self, task: &TaskSummary, current: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let (done, steps) = task.progress();
         let right = if steps > 0 {
-            let time = tasks::spent(task.started.elapsed(), None);
+            let time = tasks::spent(task.elapsed, None);
             format!("{done} of {steps} steps · {time}")
         } else {
-            tasks::spent(task.started.elapsed(), task.cost)
+            tasks::spent(task.elapsed, task.cost)
         };
         let needs = task.request.as_ref().and_then(|request| tasks::request_parts(&request.title, request.detail.as_deref()).agent);
         let title = h_flex()
