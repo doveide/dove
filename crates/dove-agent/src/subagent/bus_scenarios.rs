@@ -223,6 +223,30 @@ impl Harness {
         self.until(&what, |event| matches!(event, Event::Status(s) if *s == status));
     }
 
+    /// Until `done` holds (of the requests) and the session has said Done
+    /// since the request it looked at. A turn says Working before its
+    /// request, so once a look ends, every status sent before it is queued.
+    fn until_done_with(&mut self, what: &str, done: impl Fn(&Harness) -> bool) {
+        loop {
+            let looked = done(self);
+            let mut drained = false;
+            while let Ok(event) = self.events.try_recv() {
+                self.seen.push(event);
+                drained = true;
+            }
+            let last = self.seen.iter().rev().find_map(|event| match event {
+                Event::Status(status) => Some(status),
+                _ => None,
+            });
+            if looked && last == Some(&Status::Done) {
+                return;
+            }
+            if !drained {
+                self.until(what, |_| true);
+            }
+        }
+    }
+
     fn requests(&self) -> Vec<Context> {
         self.provider.requests.lock().unwrap().clone()
     }
@@ -1291,7 +1315,14 @@ fn a_session_dove_closed_on_is_interrupted_and_one_resume_brings_the_lead_and_it
     assert!(second.requests().is_empty(), "nothing goes on before the user says so");
 
     second.send(Command::Resume);
-    second.until_status(Status::Done);
+    // Done can come before the lead read its workers' results: each wakes
+    // it again. Wait for the turn that read both.
+    second.until_done_with("the lead reading both results", |h| {
+        h.requests().into_iter().rfind(|ctx| me(ctx).starts_with("Flock")).is_some_and(|ctx| {
+            let read = seen_text(&ctx);
+            read.contains("W1 went on; remembers its assignment: true") && read.contains("W2 went on; remembers its assignment: true")
+        })
+    });
     // Each worker went on from its own transcript, with the assignment it had.
     for (name, task) in [("W1", "dig one"), ("W2", "dig two")] {
         let requests = second.requests_of(name);
