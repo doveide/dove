@@ -505,7 +505,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     that haven't started are skipped, and a pending approval is declined. While a turn runs
     the composer says which is which: its hint names the two keys as the keymap binds them
     ("Enter queues", "Ctrl+Enter steers"; ⌘⏎ on macOS), and the send button sits beside Stop
-    as Queue, which is what Enter does then, with the key that steers in its tooltip. Queued
+    as Queue, which is what Enter does then, with the key that steers in its tooltip. Esc asks
+    to stop the turn whether or not the box holds a draft, and the draft stays. Queued
     prompts wait above the chat box, each with "Queued", "sends when this answer ends", **Send
     now** (it steers the running turn instead), **Edit** (back into the box) and **Remove**. A
     steered message shows in the chat as your own message. During a Flock flow's run a steer

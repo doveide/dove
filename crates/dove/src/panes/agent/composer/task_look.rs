@@ -4,7 +4,8 @@
 //! context chips ("gutter.rs 46–48", "+ Context") with the context ring and
 //! its percentage at the right, the prompt, and the bar: Ask / Always
 //! allow, the model ("Opus 5.5"), the mic and send. While the task works
-//! send is Stop, and Esc asks to stop it (with what Ask / Always allow do
+//! Stop shows (beside send once something is typed), and Esc asks to stop it,
+//! draft or not (with what Ask / Always allow do
 //! showing, Esc only closes that). Hovering Ask / Always allow shows what each does
 //! (33355 "Hover Ask / Always allow").
 
@@ -21,7 +22,7 @@ use gpui_kit::*;
 
 use super::{
     Chip, ChipSource, Composer, ComposerEvent, TaskLook,
-    keys::{KeyState, TaskEscape, task_escape},
+    keys::{KeyState, TaskEscape, task_buttons, task_escape},
 };
 use crate::{
     kit::{Control as _, ring},
@@ -305,48 +306,59 @@ impl Composer {
                 this.toggle_dictation(window, cx)
             }));
         let can_send = listening || self.has_content();
-        // While the task works and nothing is typed, send is Stop.
-        let stops = self.busy && !can_send;
-        let send = div()
-            .id("task-composer-send")
-            .control(gpui_kit::accesskit::Role::Button, if stops { "Stop" } else { "Send" }, t)
-            .aria_disabled(!(stops || can_send))
-            .flex_none()
-            .size(px(26.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(7.))
-            .bg(t.primary)
-            .map(|send| {
-                if stops {
-                    send.child(div().size(px(9.)).rounded(px(2.)).bg(t.on_primary))
-                } else {
-                    send.child(Icon::new(IconName::ArrowUp).size(px(14.)).text_color(t.on_primary))
-                }
-            })
-            .when(stops || can_send, |send| send.cursor_pointer().hover(|this| this.opacity(0.9)))
-            // Above the button, its right edge on the button's (the panel's
-            // edge is right there).
-            .managed_tooltip_aligned(gpui_kit::component::Placement::Top, gpui_kit::base::Align::End, move |window, cx| {
+        // While the task works Stop shows, with Send beside it once something is typed.
+        let buttons = task_buttons(self.busy, can_send);
+        let stop = buttons.stop.then(|| {
+            div()
+                .id("task-composer-stop")
+                .control(gpui_kit::accesskit::Role::Button, "Stop", t)
+                .flex_none()
+                .size(px(26.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(7.))
+                .map(|stop| if buttons.send { stop.bg(t.veil(0x1a)) } else { stop.bg(t.primary) })
+                .child(div().size(px(9.)).rounded(px(2.)).bg(if buttons.send { t.text } else { t.on_primary }))
+                .cursor_pointer()
+                .hover(|this| this.opacity(0.9))
                 // Esc asks to stop; the button stops.
-                let tooltip = if stops {
-                    Tooltip::new("Stop")
-                } else {
-                    Tooltip::new("Send").key_binding(Keystroke::parse("enter").ok().map(Kbd::new))
-                };
-                tooltip.build(window, cx)
-            })
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                cx.stop_propagation();
-                if stops {
+                .managed_tooltip_aligned(gpui_kit::component::Placement::Top, gpui_kit::base::Align::End, |window, cx| {
+                    Tooltip::new("Stop").build(window, cx)
+                })
+                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
                     cx.emit(ComposerEvent::Stop { ask: false });
-                } else if this.dictation.is_some() {
-                    this.finish_dictation(true, cx);
-                } else {
-                    this.submit(false, window, cx);
-                }
-            }));
+                }))
+        });
+        let send = buttons.send.then(|| {
+            div()
+                .id("task-composer-send")
+                .control(gpui_kit::accesskit::Role::Button, "Send", t)
+                .aria_disabled(!can_send)
+                .flex_none()
+                .size(px(26.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(7.))
+                .bg(t.primary)
+                .child(Icon::new(IconName::ArrowUp).size(px(14.)).text_color(t.on_primary))
+                .when(can_send, |send| send.cursor_pointer().hover(|this| this.opacity(0.9)))
+                // Above the button, its right edge on the button's (the panel's
+                // edge is right there).
+                .managed_tooltip_aligned(gpui_kit::component::Placement::Top, gpui_kit::base::Align::End, |window, cx| {
+                    Tooltip::new("Send").key_binding(Keystroke::parse("enter").ok().map(Kbd::new)).build(window, cx)
+                })
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    if this.dictation.is_some() {
+                        this.finish_dictation(true, cx);
+                    } else if this.has_content() {
+                        this.submit(false, window, cx);
+                    }
+                }))
+        });
         h_flex()
             .w_full()
             .h(px(26.))
@@ -356,13 +368,14 @@ impl Composer {
             .children(model)
             .child(div().flex_1())
             .child(mic)
-            .child(send)
+            .children(stop)
+            .children(send)
             .into_any_element()
     }
 
     /// Esc in the task's box: it closes what Ask and Always allow do when
-    /// that shows; else, while the task works and nothing is typed, it
-    /// asks to stop it (never stops at once: a stray Esc ends no work).
+    /// that shows; else, while the task works, it asks to stop it, keeping
+    /// any draft (never stops at once: a stray Esc ends no work).
     pub(super) fn task_escape(&mut self, cx: &mut Context<Self>) -> bool {
         if self.task.is_none() {
             return false;
