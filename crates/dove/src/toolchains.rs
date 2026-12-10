@@ -30,7 +30,7 @@ const MAX_OUTPUT: u64 = 64 * 1024;
 pub struct Toolchain {
     /// "C / C++", "Go" or "Rust".
     pub name: &'static str,
-    /// The compiler and its version, e.g. "clang 19.1.7" or "stable 1.91.1 · rustup".
+    /// The compiler and its version, e.g. "clang 19.1.7" or "stable 1.91.1".
     /// `None` when the compiler was not found.
     pub headline: Option<SharedString>,
     pub tools: Vec<Tool>,
@@ -86,7 +86,7 @@ struct Spec {
 enum Headline {
     /// "<compiler> <version>".
     Compiler,
-    /// "<channel> <version>", plus "· rustup" when rustup manages it.
+    /// "<channel> <version>".
     Rust,
 }
 
@@ -187,6 +187,13 @@ static CHAINS: [ChainSpec; 3] = [
 /// threads; await this from `cx.background_executor().spawn(..)`.
 pub async fn detect() -> Vec<Toolchain> {
     let dirs: Arc<[PathBuf]> = dove_os::paths::program_dirs().into();
+    // The general search puts installer directories ahead of /usr/bin to avoid
+    // Apple's shims. Rust must not let that reorder executables on the user's PATH.
+    let rust_dirs = dove_os::paths::path_dirs().into_iter().chain(dove_os::paths::install_dirs()).collect();
+    detect_in(dirs, rust_dirs).await
+}
+
+async fn detect_in(dirs: Arc<[PathBuf]>, rust_dirs: Arc<[PathBuf]>) -> Vec<Toolchain> {
     let go: Option<Arc<Path>> = dove_os::paths::which_in("go", dirs.iter()).map(Arc::from);
 
     // Start every probe before awaiting any, so they run concurrently.
@@ -197,9 +204,10 @@ pub async fn detect() -> Vec<Toolchain> {
                 .specs
                 .iter()
                 .map(|spec| {
-                    let dirs = dirs.clone();
+                    let rust = chain.headline == Headline::Rust;
+                    let dirs = if rust { &rust_dirs } else { &dirs }.clone();
                     let go = go.clone();
-                    smol::unblock(move || probe(spec, &dirs, go.as_deref()))
+                    smol::unblock(move || probe(spec, &dirs, go.as_deref(), rust))
                 })
                 .collect()
         })
@@ -221,19 +229,11 @@ fn headline(kind: Headline, tools: &[Tool]) -> Option<SharedString> {
     let text = match (kind, compiler.version.as_deref()) {
         (Headline::Compiler, Some(version)) => format!("{} {version}", compiler.name),
         (Headline::Compiler, None) => compiler.name.to_string(),
-        (Headline::Rust, version) => {
-            let mut text = match version {
-                Some(version) => {
-                    let (channel, number) = rust_channel(version);
-                    format!("{channel} {number}")
-                }
-                None => compiler.name.to_string(),
-            };
-            if tools.iter().any(|tool| tool.name.as_str() == "rustup" && tool.found()) {
-                text.push_str(" · rustup");
-            }
-            text
+        (Headline::Rust, Some(version)) => {
+            let (channel, number) = rust_channel(version);
+            format!("{channel} {number}")
         }
+        (Headline::Rust, None) => compiler.name.to_string(),
     };
     Some(text.into())
 }
@@ -264,13 +264,14 @@ pub fn probe_program(program: &str, args: &[&str]) -> Option<(PathBuf, Option<St
 }
 
 /// Find the first available program for `spec` and read its version.
-fn probe(spec: &Spec, dirs: &[PathBuf], go: Option<&Path>) -> Tool {
+fn probe(spec: &Spec, dirs: &[PathBuf], go: Option<&Path>, respect_precedence: bool) -> Tool {
     for candidate in spec.probes {
-        for path in dove_os::paths::programs_in(candidate.program, dirs) {
+        // A failing Rust proxy still shadows binaries later in PATH. Don't report tools the shell can't run.
+        let limit = if respect_precedence { 1 } else { usize::MAX };
+        for path in dove_os::paths::programs_in(candidate.program, dirs).take(limit) {
             let version = match candidate.query {
                 Query::Args(args) => match run(&path, args) {
                     Some(output) if output.usable() => parse_version(&output.text),
-                    // A broken rustup proxy on PATH must not hide a working compiler.
                     _ => continue,
                 },
                 Query::GoModule => go
@@ -432,7 +433,7 @@ const GO: Package = Package { name: "Go", winget: "GoLang.Go", brew: "go", apt: 
 const PYTHON: Package = Package {
     name: "Python",
     winget: "Python.Python.3.13",
-    brew: "python@3.13",
+    brew: "python",
     apt: "python3",
     dnf: "python3",
     pacman: "python",
@@ -471,8 +472,8 @@ pub fn runtime_package(toolchain: dove_lsp::registry::Toolchain) -> Package {
 }
 
 /// Each language with a compiler package ([`language_package`]) and its
-/// compiler as found ("clang 19.1.7", "stable 1.91.1 · rustup",
-/// "Python 3.13.1"), `None` when there is none.
+/// compiler as found ("clang 19.1.7", "stable 1.91.1",
+/// "Python 3.13.1"), `None` when there is none. Rust also requires Cargo.
 pub async fn compilers() -> Vec<(&'static str, Option<SharedString>)> {
     let python = smol::unblock(|| {
         ["python", "python3", "py"]
@@ -481,7 +482,16 @@ pub async fn compilers() -> Vec<(&'static str, Option<SharedString>)> {
             .map(|(_, version)| SharedString::from(version.map_or_else(|| "Python".to_owned(), |version| format!("Python {version}"))))
     });
     let chains = detect().await;
-    let compiler = |name: &str| chains.iter().find(|chain| chain.name == name && chain.detected()).and_then(|chain| chain.headline.clone());
+    let compiler = |name: &str| {
+        chains
+            .iter()
+            .find(|chain| {
+                chain.name == name
+                    && chain.detected()
+                    && (name != "Rust" || chain.tools.iter().any(|tool| tool.name.as_str() == "cargo" && tool.found()))
+            })
+            .and_then(|chain| chain.headline.clone())
+    };
     vec![("c", compiler("C / C++")), ("rust", compiler("Rust")), ("go", compiler("Go")), ("python", python.await)]
 }
 
@@ -496,25 +506,35 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
-    fn broken_rustc_does_not_hide_the_homebrew_compiler() {
+    #[cfg(unix)]
+    fn rust_probes_preserve_path_precedence_for_rustc_and_cargo() {
         use std::{fs, os::unix::fs::PermissionsExt as _};
 
         let tmp = Command::new("/usr/bin/mktemp").arg("-d").arg(std::env::temp_dir().join("dove-rust-probe.XXXXXXXX")).output().unwrap();
         assert!(tmp.status.success());
         let tmp = PathBuf::from(std::str::from_utf8(&tmp.stdout).unwrap().trim());
         let dirs = [tmp.join("path"), tmp.join("homebrew/bin")];
-        for (dir, script) in dirs.iter().zip(["exit 1", "printf 'rustc 1.100.1\\n'"]) {
+        for (dir, script) in dirs.iter().zip(["exit 1", "printf '%s 1.100.1\\n' \"${0##*/}\""]) {
             fs::create_dir_all(dir).unwrap();
-            let path = dir.join("rustc");
-            fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            for program in ["rustc", "cargo"] {
+                let path = dir.join(program);
+                fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
         }
-        let spec = &CHAINS.iter().find(|chain| chain.name == "Rust").unwrap().specs[0];
-        let tool = probe(spec, &dirs, None);
+        let rust = CHAINS.iter().find(|chain| chain.headline == Headline::Rust).unwrap();
+        let path: Arc<[PathBuf]> = dirs.clone().into();
+        // Main's general search may put Homebrew before directories later on PATH.
+        let general = [dirs[1].clone(), dirs[0].clone()].into();
+        let chains = smol::block_on(detect_in(general, path));
+        let shadowed = &chains.iter().find(|chain| chain.name == "Rust").unwrap().tools[..2];
+        assert!(shadowed.iter().all(|tool| !tool.found()), "{shadowed:?}");
+        let results = [&rust.specs[0], &rust.specs[1]].map(|spec| probe(spec, &dirs[1..], None, true));
         fs::remove_dir_all(&tmp).unwrap();
-        assert_eq!(tool.path, Some(dirs[1].join("rustc")));
-        assert_eq!(tool.version.as_deref(), Some("1.100.1"));
+        for (found, program) in results.into_iter().zip(["rustc", "cargo"]) {
+            assert_eq!(found.path, Some(dirs[1].join(program)));
+            assert_eq!(found.version.as_deref(), Some("1.100.1"));
+        }
     }
 
     #[test]
@@ -639,7 +659,7 @@ mod tests {
         assert_eq!(headline(Headline::Compiler, &[tool("clang", None, false)]), None);
         assert_eq!(
             headline(Headline::Rust, &[tool("rustc", Some("1.99.1"), true), tool("rustup", Some("1.29.3"), true)]).as_deref(),
-            Some("stable 1.99.1 · rustup")
+            Some("stable 1.99.1")
         );
         assert_eq!(headline(Headline::Rust, &[tool("rustc", Some("1.93.0-nightly"), true)]).as_deref(), Some("nightly 1.93.0"));
     }

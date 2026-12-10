@@ -342,6 +342,16 @@ impl FirstRun {
         })
     }
 
+    fn finish(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.languages.as_ref().is_some_and(|languages| languages.read(cx).running(cx)) {
+            self.show_languages = true;
+            self.focus.focus(window, cx);
+            cx.notify();
+        } else {
+            cx.emit(FirstRunEvent::Finish { open });
+        }
+    }
+
     fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let card =
@@ -487,7 +497,7 @@ impl FirstRun {
                             .gap(px(16.))
                             .cursor_pointer()
                             .hover(|this| this.opacity(0.8))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(FirstRunEvent::Finish { open: false })))
+                            .on_click(cx.listener(|this, _, window, cx| this.finish(false, window, cx)))
                             .child(div().text_size(px(12.)).text_color(t.text_muted).child("Set this up later"))
                             .child(Icon::new(IconName::ArrowRight).size(px(13.)).text_color(t.text_muted)),
                     ),
@@ -562,7 +572,7 @@ impl FirstRun {
                 (
                     status,
                     ui::blue_btn("roles-open", label, Some(IconName::ArrowRight), &t)
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(FirstRunEvent::Finish { open: true })))
+                        .on_click(cx.listener(|this, _, window, cx| this.finish(true, window, cx)))
                         .into_any_element(),
                 )
             }
@@ -723,7 +733,7 @@ impl Render for FirstRun {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let content = match self.step {
-            Step::Project if self.show_languages => div()
+            _ if self.show_languages => div()
                 .flex()
                 .flex_col()
                 .size_full()
