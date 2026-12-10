@@ -288,9 +288,9 @@ pub fn choices(
             let mut out: Vec<Choice> = widths
                 .into_iter()
                 .enumerate()
-                .filter_map(|(ix, (label, pattern))| {
-                    let detail = (ix > 0).then(|| pattern.clone());
-                    let (file, rule) = here(Rule::new(Target::Command, Effect::Allow, vec![pattern], from.clone()))?;
+                .filter_map(|(ix, (label, patterns))| {
+                    let detail = (ix > 0).then(|| patterns.join(", "));
+                    let (file, rule) = here(Rule::new(Target::Command, Effect::Allow, patterns, from.clone()))?;
                     Some(Choice { icon: IconName::Terminal, label, detail, action: ChoiceAction::Rule { file, rule, scope: name.clone() } })
                 })
                 .collect();

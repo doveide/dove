@@ -886,10 +886,12 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     a pull request, an MCP tool, your computer), why in the agent's own words, and what it would
     do or change (the lines of an edit, the files a delete removes, what a push sends). Answers:
     Allow once; Deny, with an optional reason the agent gets; Always allow at the width you pick
-    (this exact command, the command with anything after it, any command of the program, a
+    (this exact command, the command with anything after it, any command of the program; for a
+    chain, every command in it or any command of each of its programs; a
     website in this project or all projects, or for this task only, named by all it lets run: any command, any website, any change to files), with a toast naming the
     rule and Undo; Install without scripts for an install; See the changes for a push. A request
-    you said no to shows in the chat as "You said no to …" with your reason, the agent's next
+    you said no to shows in the chat as "You said no to …" (the program, or a chain's line cut
+    short) with your reason, the agent's next
     step under it (not as a run that failed). Files an agent deletes go to the Recycle Bin (the Trash on macOS and Linux). A
     call a Never rule stops shows what was blocked and what the agent did instead, with Allow
     this once and Edit the rule. The status bar's "need

@@ -631,14 +631,25 @@ mod tests {
         let ask = Decision::Prompt { reason: None };
         assert_eq!(decide("echo hi", project.path()), ask);
         // What the request card's Always allow › This exact command adds.
-        let pattern = rules::command_widths("echo hi").remove(0).1;
-        let picked = rules::Rule::new(rules::Target::Command, rules::Effect::Allow, vec![pattern], Some("Run echo hi".into()));
+        let patterns = rules::command_widths("echo hi").remove(0).1;
+        let picked = rules::Rule::new(rules::Target::Command, rules::Effect::Allow, patterns, Some("Run echo hi".into()));
         let (file, rule) = rules::for_project(agent_dir.path(), project.path(), picked.clone());
         rules::add(&file, rule).unwrap();
         assert_eq!(permissions::trust::answer(agent_dir.path(), project.path()), None, "the project isn't answered");
         assert_eq!(decide("echo hi", project.path()), Decision::Allow, "at once");
         assert_eq!(decide("echo hi 2>&1", project.path()), Decision::Allow);
         assert_eq!(decide("echo hi", other.path()), ask, "only in that project");
+        // Any command of every program in a chain lets the chain through.
+        let chain = "python3 notes.py add hi && echo ok && cat notes.json";
+        assert_eq!(decide(chain, project.path()), ask);
+        let patterns = rules::command_widths(chain).pop().unwrap().1;
+        let (file, rule) = rules::for_project(
+            agent_dir.path(),
+            project.path(),
+            rules::Rule::new(rules::Target::Command, rules::Effect::Allow, patterns, None),
+        );
+        rules::add(&file, rule).unwrap();
+        assert_eq!(decide("python3 x.py && echo done && cat out.json", project.path()), Decision::Allow);
         assert_eq!(policy.decide_call("bash", &json!({ "command": "echo hi" }), &exec, None), ask);
         assert!(!project.path().join(".dove").exists(), "nothing is written into the project");
         // The same rule committed in a project's own file waits for a yes.
