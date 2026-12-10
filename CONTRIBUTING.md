@@ -54,8 +54,9 @@ whisper.cpp is compiled for your CPU and can crash on another one
 ## Check a change before you send it
 
 CI checks formatting on Linux x64 and runs Clippy and tests on Windows, macOS and Linux,
-x64 and arm64. A pull request that changes only documentation or release tooling runs the
-clean-room test instead. A pull request is merged when its `CI` check passes. Run these first:
+x64 and arm64; on pull requests macOS x64 is left out and runs once the change is on `main`.
+A pull request that changes only documentation or release tooling runs the clean-room test
+instead. A pull request is merged when its `CI` check passes. Run these first:
 
 ```sh
 cargo fmt --all --check
