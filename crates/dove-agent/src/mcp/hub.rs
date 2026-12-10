@@ -272,6 +272,18 @@ impl McpHub {
         self.inner.lock().servers.iter().map(|server| (server.config.name.clone(), server.status.clone())).collect()
     }
 
+    /// Project servers currently waiting for the user's approval, with their
+    /// config and command line, in config order.
+    pub fn pending_approvals(&self) -> Vec<(McpServerConfig, String)> {
+        self.inner
+            .lock()
+            .servers
+            .iter()
+            .filter(|server| server.status == McpStatus::NeedsApproval)
+            .filter_map(|server| Some((server.config.clone(), super::config::command_line(&server.config.transport)?)))
+            .collect()
+    }
+
     /// The last lines `server`'s local process wrote to stderr, oldest
     /// first (a run's "See its log"); empty for a remote server.
     pub fn log(&self, server: &str) -> Vec<String> {

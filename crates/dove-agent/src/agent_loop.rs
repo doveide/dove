@@ -600,6 +600,8 @@ pub(crate) struct Agent {
     retry_now: bool,
     /// MCP servers said to have stopped answering, until they connect again.
     mcp_down: HashSet<String>,
+    /// Project MCP servers already asked about in this session (allowed or skipped).
+    mcp_asked: HashSet<String>,
     /// Images the running batch showed, saved after its results.
     shown: Vec<ShownImage>,
     /// Cards the running batch's calls ended with, by call id, saved after
@@ -814,6 +816,7 @@ impl Agent {
             compact_requested: false,
             retry_now: false,
             mcp_down: HashSet::new(),
+            mcp_asked: HashSet::new(),
             shown: Vec::new(),
             cards: Vec::new(),
             answers: VecDeque::new(),
@@ -983,6 +986,7 @@ impl Agent {
             compact_requested: false,
             retry_now: false,
             mcp_down: HashSet::new(),
+            mcp_asked: HashSet::new(),
             shown: Vec::new(),
             cards: Vec::new(),
             answers: VecDeque::new(),
@@ -2203,10 +2207,18 @@ impl Agent {
             Inbox::Mcp(McpChange::Status { server, status: McpStatus::NeedsSignIn }) => {
                 self.notice(NoticeLevel::Info, format!("{server} needs sign-in — Settings → MCP"))
             }
-            Inbox::Mcp(McpChange::Status { server, status: McpStatus::NeedsApproval }) => self.notice(
-                NoticeLevel::Info,
-                format!("This project's MCP server `{server}` runs a command on your machine; allow it in Settings → MCP to use it"),
-            ),
+            Inbox::Mcp(McpChange::Status { server, status: McpStatus::NeedsApproval }) => {
+                // Interactive lead sessions hold the turn with an approval card
+                // before the first step; headless sessions still get a notice.
+                if self.headless || self.child.is_some() {
+                    self.notice(
+                        NoticeLevel::Info,
+                        format!(
+                            "This project's MCP server `{server}` runs a command on your machine; allow it in Settings → MCP to use it"
+                        ),
+                    );
+                }
+            }
             Inbox::Mcp(McpChange::Status { .. }) => {}
             // `ask` outside a batch (a tool thread that outlived its turn).
             Inbox::Ask { reply, .. } => {
@@ -2709,6 +2721,11 @@ impl Agent {
         self.drift.new_turn();
         if let Some(briefing) = self.flock_briefing() {
             self.add_user(briefing);
+        }
+        // Hold the turn until the user allows or skips any untrusted project
+        // MCP server, so its tools are ready before the first model call.
+        if !self.ask_untrusted_mcp() {
+            return TurnEnd::Aborted;
         }
         let limit = self.shared.settings.max_turns.filter(|_| self.child.is_none());
         let mut turns = 0;
@@ -4804,6 +4821,92 @@ impl Agent {
             }
         }
         self.answers.clear();
+    }
+
+    /// Ask the user before starting the turn when a project MCP server waits
+    /// for trust approval, so allowing it brings its tools into the first step.
+    /// Returns `false` if the turn was cancelled or closed while waiting.
+    fn ask_untrusted_mcp(&mut self) -> bool {
+        if self.child.is_some() || self.headless {
+            return true;
+        }
+        let Some(hub) = self.shared.mcp.clone() else {
+            return true;
+        };
+        let pending: Vec<(crate::mcp::McpServerConfig, String)> = hub
+            .pending_approvals()
+            .into_iter()
+            .filter(|(config, _)| self.mcp.allows_server(&config.name) && !self.mcp_asked.contains(&config.name))
+            .collect();
+        if pending.is_empty() {
+            return true;
+        }
+        for (config, line) in pending {
+            self.mcp_asked.insert(config.name.clone());
+            self.approvals_requested += 1;
+            let id: Arc<str> = format!("mcp-trust-{}-{}", config.name, self.approvals_requested).into();
+            let approval = dove_agent_model::Approval {
+                id: id.clone(),
+                title: format!("Allow this project's MCP server {}?", config.name),
+                detail: Some(line.clone()),
+                tool: None,
+                options: vec![
+                    dove_agent_model::ApprovalOption {
+                        id: ALLOW_ONCE.into(),
+                        label: "Allow it".into(),
+                        kind: dove_agent_model::ApprovalKind::AllowOnce,
+                    },
+                    dove_agent_model::ApprovalOption {
+                        id: REJECT_ONCE.into(),
+                        label: "Go on without it".into(),
+                        kind: dove_agent_model::ApprovalKind::RejectOnce,
+                    },
+                ],
+                request: None,
+            };
+            (self.emit)(Event::ApprovalRequested(approval));
+            self.set_status(Status::NeedsYou);
+            loop {
+                match self.inbox.recv() {
+                    Ok(Inbox::Ui(Command::Respond { approval: reply_id, option })) if reply_id == id => {
+                        (self.emit)(Event::ApprovalResolved { id: id.clone() });
+                        if matches!(&*option, ALLOW_ONCE | crate::approval::ALLOW_ALWAYS) {
+                            if let Err(err) = crate::mcp::allow_project_server(&self.cwd, &self.shared.agent_dir, &config, &line) {
+                                log::warn!("allowing project MCP server {}: {err:#}", config.name);
+                            }
+                            hub.allow(&config.name, &line);
+                            hub.wait_ready(Duration::from_secs(5));
+                        }
+                        break;
+                    }
+                    Ok(Inbox::Mcp(McpChange::Status { server, status })) if server == config.name && status != McpStatus::NeedsApproval => {
+                        (self.emit)(Event::ApprovalResolved { id: id.clone() });
+                        break;
+                    }
+                    Ok(Inbox::Ui(Command::Cancel)) => {
+                        (self.emit)(Event::ApprovalResolved { id: id.clone() });
+                        self.abort.abort();
+                        self.stop_asked = true;
+                        return false;
+                    }
+                    Ok(Inbox::Ui(Command::Close)) => {
+                        (self.emit)(Event::ApprovalResolved { id: id.clone() });
+                        self.closed = true;
+                        self.abort.abort();
+                        return false;
+                    }
+                    Ok(other) => self.background(other),
+                    Err(_) => {
+                        (self.emit)(Event::ApprovalResolved { id: id.clone() });
+                        self.closed = true;
+                        self.abort.abort();
+                        return false;
+                    }
+                }
+            }
+        }
+        self.set_status(Status::Working);
+        true
     }
 
     // ===== Flock =====

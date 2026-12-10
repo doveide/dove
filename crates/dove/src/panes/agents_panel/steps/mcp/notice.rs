@@ -175,13 +175,9 @@ pub(in crate::panes::agents_panel) fn notice(
             let line = waiting_line(key, row, &cwd, server, cx);
             let allowed = answered(cx, key, |answered| &answered.allowed);
             let changed = answered(cx, key, |answered| &answered.changed);
-            let text = match (&line, changed) {
-                (Some(None), _) => "This project's server runs a command on your machine. Settings › MCP shows it.",
-                (_, true) => "Its command changed since this card showed it. Allow it to run this one instead:",
-                _ => "This project's server runs this command on your machine. Allow it to use its tools:",
-            };
             let shown = line.clone().flatten();
-            let title = format!("This project's server {server} waits for your OK");
+            let (title, text) = approve_copy(server, allowed, changed, shown.is_some());
+            let (tone, icon) = if allowed { (t.green, IconName::Check) } else { (t.yellow, IconName::Plug) };
             let server = server.to_string();
             let allow = shown.clone().map(|line| {
                 Btn::new(id("allow"), if allowed { "Allowed" } else { "Allow it" }).disabled(allowed).on_click(cx.listener(
@@ -227,7 +223,7 @@ pub(in crate::panes::agents_panel) fn notice(
             });
             let buttons = h_flex().w_full().gap(px(6.)).children(allow).child(div().flex_1()).child(settings_link(id("settings"), t));
             let actions = v_flex().w_full().gap(px(8.)).children(command).child(buttons);
-            Some(card(t.yellow, IconName::Plug, title, text.into(), actions, t))
+            Some(card(tone, icon, title, text.into(), actions, t))
         }
     }
 }
@@ -267,6 +263,21 @@ fn waiting_line(
     })
     .detach();
     None
+}
+
+/// Title and body for a project MCP server's approval card.
+fn approve_copy(server: &str, allowed: bool, changed: bool, has_line: bool) -> (String, &'static str) {
+    if allowed {
+        return (format!("This project's server {server} is allowed"), "Allowed. Its tools are ready to use.");
+    }
+    let text = if changed {
+        "Its command changed since this card showed it. Allow it to run this one instead:"
+    } else if has_line {
+        "This project's server runs this command on your machine. Allow it to use its tools:"
+    } else {
+        "This project's server runs a command on your machine. Settings › MCP shows it."
+    };
+    (format!("This project's server {server} waits for your OK"), text)
 }
 
 /// A notice's card in `tone`: its icon and title, what happened, what to do.
@@ -334,5 +345,14 @@ mod tests {
         assert_eq!(sentence("connection refused after 3 tries"), "Connection refused after 3 tries.");
         assert_eq!(sentence("Timed out!"), "Timed out!");
         assert_eq!(sentence("  "), "");
+    }
+
+    #[test]
+    fn an_allowed_server_card_no_longer_says_it_waits() {
+        let (waiting_title, _) = approve_copy("fs", false, false, true);
+        assert_eq!(waiting_title, "This project's server fs waits for your OK");
+        let (allowed_title, allowed_body) = approve_copy("fs", true, false, true);
+        assert_eq!(allowed_title, "This project's server fs is allowed");
+        assert!(allowed_body.starts_with("Allowed"));
     }
 }

@@ -212,13 +212,18 @@ fn picked(items: &[Item], item: usize) -> Option<String> {
     None
 }
 
-/// What came back, in a line: the result's first line, or why it failed
+/// What came back, in a line: the result's first content line (skipping
+/// dove's code-fence wrapper around structured JSON), or why it failed
 /// (without the "MCP tool `x` on `y`: " every failure starts with), at
 /// most [`RESULT_CHARS`] characters.
 fn result(output: &str, failed: bool) -> Option<String> {
-    let line = output.lines().map(str::trim).find(|line| !line.is_empty())?;
-    let line = if failed && line.starts_with("MCP tool `") { line.split_once("`: ").map_or(line, |(_, why)| why) } else { line };
-    let mut chars = line.chars();
+    let preview = if failed {
+        let line = output.lines().map(str::trim).find(|line| !line.is_empty())?;
+        line.strip_prefix("MCP tool `").and_then(|rest| rest.split_once("`: ")).map_or(line, |(_, why)| why).to_owned()
+    } else {
+        preview_content(output)?
+    };
+    let mut chars = preview.chars();
     let first = chars.next()?;
     let first: String = if failed { first.to_uppercase().collect() } else { first.to_string() };
     let mut out: String = first.chars().chain(chars.by_ref().take(RESULT_CHARS - 1)).collect();
@@ -226,6 +231,45 @@ fn result(output: &str, failed: bool) -> Option<String> {
         out.push('…');
     }
     Some(out)
+}
+
+/// First readable line of a tool's output: unwraps a leading ```` ```json ````
+/// (or plain code) fence and pulls a human-readable string or key/value line
+/// from structured JSON instead of showing ```` ```json ```` or `{`.
+fn preview_content(output: &str) -> Option<String> {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let body = if trimmed.starts_with("```") {
+        let after_open = trimmed.split_once('\n').map_or("", |(_, rest)| rest);
+        after_open.rsplit_once("\n```").map_or(after_open, |(inner, _)| inner).trim()
+    } else {
+        trimmed
+    };
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(body)
+        && let Some(line) = json_preview(&value)
+    {
+        return Some(line);
+    }
+    body.lines().map(str::trim).find(|line| !line.is_empty() && !line.starts_with("```")).map(str::to_owned)
+}
+
+fn json_preview(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) => text.lines().map(str::trim).find(|line| !line.is_empty()).map(str::to_owned),
+        serde_json::Value::Object(map) => {
+            for key in ["content", "text", "message", "summary", "result", "output", "body", "value"] {
+                if let Some(found) = map.get(key).and_then(json_preview) {
+                    return Some(found);
+                }
+            }
+            let compact = serde_json::to_string(value).ok()?;
+            (!compact.is_empty()).then_some(compact)
+        }
+        serde_json::Value::Array(items) => items.first().and_then(json_preview).or_else(|| serde_json::to_string(value).ok()),
+        other => Some(other.to_string()),
+    }
 }
 
 /// Where a result names something to look at (an issue "#482", a link),
@@ -473,6 +517,9 @@ mod tests {
         assert_eq!(reference("Created #482").map(|range| &"Created #482"[range]), Some("#482"));
         assert_eq!(reference("See https://x.dev/a.").map(|range| &"See https://x.dev/a."[range]), Some("https://x.dev/a"));
         assert_eq!(reference("Created issue 482 (#x)"), None);
+        // Structured JSON wrapped in a ```json fence previews its content, not "```json".
+        assert_eq!(result("```json\n{\n  \"content\": \"pub fn main() {}\"\n}\n```", false).as_deref(), Some("pub fn main() {}"));
+        assert_eq!(result("```json\n{\n  \"total\": 12\n}\n```", false).as_deref(), Some(r#"{"total":12}"#));
     }
 
     #[test]
