@@ -211,7 +211,8 @@ pub fn target_config(
         return Ok(go_target(&project.root, &target.name, package));
     }
     let run = options.run_command(project, selection)?;
-    Ok(native_target(&project.root, &target.name, run, AdapterId::LldbDap))
+    let adapter = if project.system == dove_build::System::Cargo { AdapterId::CodeLldb } else { AdapterId::LldbDap };
+    Ok(native_target(&project.root, &target.name, run, adapter))
 }
 
 /// `config` as a `launch.json` configuration, indented as an item of
@@ -443,15 +444,16 @@ pub fn for_program(program: &Path, args: Vec<String>, cwd: &Path) -> LaunchConfi
 }
 
 /// The adapter for `config`, or the one to install. A native program whose
-/// preferred adapter (lldb-dap) is missing uses CodeLLDB when that is there.
-/// Blocking: it looks for adapters.
+/// preferred adapter is missing uses its alternative when installed (except
+/// CodeLLDB on macOS, where Apple's `lldb-dap` lacks Rust support so CodeLLDB
+/// is offered instead). Blocking: it looks for adapters.
 pub fn find_adapter(config: &mut LaunchConfig) -> Result<AdapterCommand, AdapterId> {
     if let Some(command) = adapter::find(config.adapter) {
         return Ok(command);
     }
     let alternatives: &[AdapterId] = match config.adapter {
         AdapterId::LldbDap => &[AdapterId::CodeLldb],
-        AdapterId::CodeLldb => &[AdapterId::LldbDap],
+        AdapterId::CodeLldb if !cfg!(target_os = "macos") => &[AdapterId::LldbDap],
         _ => &[],
     };
     for &other in alternatives {
