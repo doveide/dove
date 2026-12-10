@@ -7,6 +7,7 @@
 
 pub mod blame;
 pub mod branchwork;
+pub mod build_output;
 mod cli;
 pub mod compare;
 pub mod config;
