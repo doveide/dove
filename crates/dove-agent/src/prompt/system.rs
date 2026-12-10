@@ -413,7 +413,9 @@ fn agents_section(s: &mut String, p: &PromptInputs) {
              user asked for a review, or when the change is large and risky: it changes or adds \
              {REVIEW_MIN_FILES} or more files, or security-sensitive code (authentication, \
              permissions, cryptography, secrets, payments). Below that bar your own check is the review: run the \
-             tests once; the edit results already showed you the diff. dove declines a review agent there.\n"
+             tests once; the edit results already showed you the diff. dove declines a review agent there.\n\
+             If the user asks you to work alone (for example, \"do it yourself\" or \"no team\"), do not call `task` \
+             at all: dove declines subagents there.\n"
         );
     }
     s.push_str(

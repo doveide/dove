@@ -94,12 +94,18 @@ pub struct Listing {
     pub cloning: Vec<(SharedString, SharedString)>,
     /// A git URL typed into the field.
     pub clone_url: Option<String>,
+    /// An existing directory path typed into the field (not already in open or
+    /// recent).
+    pub typed_path: Option<PathBuf>,
 }
 
 impl Listing {
     /// What each selectable row picks, in the order the keys move through.
     pub fn picks(&self) -> Vec<Pick> {
         let mut picks: Vec<Pick> = self.clone_url.iter().map(|url| Pick::Clone(url.clone())).collect();
+        if let Some(path) = &self.typed_path {
+            picks.push(Pick::Project { root: path.clone(), open: None });
+        }
         picks.extend(self.open.iter().chain(&self.recent).map(Entry::pick));
         picks.extend([Pick::OpenFolder, Pick::CloneRepository, Pick::NewProject, Pick::StartScreen]);
         picks
@@ -200,13 +206,51 @@ pub fn listing(query: &str, window: &Window, cx: &App) -> Listing {
     filter(entries, query, cloning.collect())
 }
 
+/// Resolve `query` to an existing absolute directory (expanding a leading `~`
+/// against `home` and stripping optional surrounding quotes).
+fn resolve_typed_dir(query: &str, home: Option<&std::path::Path>) -> Option<PathBuf> {
+    let trimmed = query.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(trimmed)
+        .trim();
+    if unquoted.is_empty() {
+        return None;
+    }
+    let path = if unquoted == "~" {
+        home?.to_path_buf()
+    } else if let Some(rest) = unquoted.strip_prefix("~/").or_else(|| unquoted.strip_prefix("~\\")) {
+        home?.join(rest)
+    } else {
+        PathBuf::from(unquoted)
+    };
+    (path.is_absolute() && path.is_dir()).then_some(path)
+}
+
 /// Keep the entries matching `query` (best first while typing), split into
 /// open and recent.
 fn filter(entries: Vec<Entry>, query: &str, cloning: Vec<(SharedString, SharedString)>) -> Listing {
+    let home = dove_home::home_dir();
+    filter_with_home(entries, query, cloning, home.as_deref())
+}
+
+fn filter_with_home(
+    entries: Vec<Entry>,
+    query: &str,
+    cloning: Vec<(SharedString, SharedString)>,
+    home: Option<&std::path::Path>,
+) -> Listing {
     let query = query.trim();
     let clone_url = model::is_git_url(query).then(|| model::clone_url(query));
+    let resolved_dir = if clone_url.is_none() { resolve_typed_dir(query, home) } else { None };
+    let exact_entry = resolved_dir.as_ref().and_then(|dir| entries.iter().position(|entry| dove_os::paths::same_path(&entry.root, dir)));
+    let typed_path = if exact_entry.is_some() { None } else { resolved_dir };
     let ordered: Vec<Entry> = if query.is_empty() || clone_url.is_some() {
         entries
+    } else if let Some(ix) = exact_entry {
+        vec![entries[ix].clone()]
     } else {
         let keys: Vec<String> = entries.iter().map(|entry| format!("{} {}", entry.name, entry.path)).collect();
         fuzzy::rank_labeled(query, entries.iter().zip(&keys).map(|(entry, key)| (entry.name.as_ref(), key.as_str())), usize::MAX)
@@ -215,7 +259,7 @@ fn filter(entries: Vec<Entry>, query: &str, cloning: Vec<(SharedString, SharedSt
             .collect()
     };
     let (open, recent) = ordered.into_iter().partition(|entry| entry.open.is_some() || entry.elsewhere);
-    Listing { open, recent, cloning, clone_url }
+    Listing { open, recent, cloning, clone_url, typed_path }
 }
 
 /// Run `pick` on the window's projects.
@@ -287,6 +331,30 @@ pub fn render(
             None,
             ix == selected,
             Pick::Clone(url.clone()),
+            &on_pick,
+            &on_hover,
+            &t,
+        ));
+    }
+    if let Some(path) = &listing.typed_path {
+        let ix = next();
+        let name = crate::pages::settings::kit::project_name(path);
+        body = body.child(item_row(
+            ix,
+            Icon::new(IconName::FolderOpen).size(px(14.)).text_color(t.text_secondary).into_any_element(),
+            format!("Open {name}"),
+            Some(
+                div()
+                    .min_w_0()
+                    .max_w(px(170.))
+                    .truncate()
+                    .text_size(px(11.5))
+                    .text_color(t.text_muted)
+                    .child(path_label(path))
+                    .into_any_element(),
+            ),
+            ix == selected,
+            Pick::Project { root: path.clone(), open: None },
             &on_pick,
             &on_hover,
             &t,
@@ -633,5 +701,36 @@ mod tests {
         assert_eq!(picks[0], Pick::Project { root: PathBuf::from("/code/dove"), open: Some(0) });
         assert_eq!(picks[1], Pick::Window(PathBuf::from("/code/there")));
         assert_eq!(picks[2], Pick::Project { root: PathBuf::from("/code/aracari"), open: None });
+    }
+
+    #[test]
+    fn typing_an_existing_folder_path_offers_to_open_it() {
+        let uniq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let dir = std::env::temp_dir().join(format!("dove-picker-path-{}-{uniq}", std::process::id()));
+        let sub = dir.join("my-repo");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let entries = vec![entry("dove", Some(0))];
+        let listing = filter_with_home(entries.clone(), &sub.to_string_lossy(), Vec::new(), Some(&dir));
+        assert_eq!(listing.typed_path.as_deref(), Some(sub.as_path()));
+        assert_eq!(listing.picks()[0], Pick::Project { root: sub.clone(), open: None });
+
+        // Home-relative (~) path resolves against home.
+        let tilde = filter_with_home(entries.clone(), "~/my-repo", Vec::new(), Some(&dir));
+        assert_eq!(tilde.typed_path.as_deref(), Some(sub.as_path()));
+        assert_eq!(tilde.picks()[0], Pick::Project { root: sub.clone(), open: None });
+
+        // Already-open path selects the existing entry instead of duplicating it.
+        let already = Entry { root: sub.clone(), ..entry("my-repo", Some(1)) };
+        let matched = filter_with_home(vec![entry("dove", Some(0)), already], &sub.to_string_lossy(), Vec::new(), Some(&dir));
+        assert_eq!(matched.typed_path, None);
+        assert_eq!(matched.picks()[0], Pick::Project { root: sub.clone(), open: Some(1) });
+
+        // Non-existent path does not offer an Open row.
+        let missing = dir.join("does-not-exist");
+        let none = filter_with_home(entries, &missing.to_string_lossy(), Vec::new(), Some(&dir));
+        assert_eq!(none.typed_path, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

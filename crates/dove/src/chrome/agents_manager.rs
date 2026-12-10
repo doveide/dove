@@ -509,7 +509,7 @@ impl AgentsManager {
                 }
                 // A task waiting for a free slot has not started: no time yet.
                 if !held(entity, cx) {
-                    elapsed += now.saturating_duration_since(session.started_at());
+                    elapsed += session.elapsed_at(now);
                 }
             }
             let summary = format!("{} · {} · {} tok", format_cost(store.total_cost(cx)), format_total(elapsed), format_tokens(tokens_used));
@@ -1077,7 +1077,7 @@ impl Render for AgentsManager {
                                 color: if waiting { t.text_muted } else { session_color(session, &t) },
                                 ended: is_ended(session.status()),
                                 cost: usage.cost_usd,
-                                elapsed: (!waiting).then(|| format_elapsed(now.saturating_duration_since(session.started_at()))),
+                                elapsed: (!waiting).then(|| format_elapsed(session.elapsed_at(now))),
                                 tokens: format_tokens(total_tokens(usage)),
                                 context: usage.context_used,
                             }
@@ -1136,7 +1136,7 @@ impl Render for AgentsManager {
                         let waiting = crate::ai::queue::waiting_prompt(entity, cx);
                         let active = match waiting {
                             Some(_) => "not started".to_string(),
-                            None => format!("{} active", format_elapsed(now.saturating_duration_since(session.started_at()))),
+                            None => format!("{} active", format_elapsed(session.elapsed_at(now))),
                         };
                         let usage_line = format!(
                             "{} · {active} · {tools} tools · {} tok",

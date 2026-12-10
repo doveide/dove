@@ -59,11 +59,25 @@ fn agent_label(agent: Option<&str>) -> String {
     agent.unwrap_or("Lead").to_owned()
 }
 
-/// The status bar's item, while agents' servers run in any project, or
-/// ones left from before dove closed.
-pub fn status_text(cx: &App) -> Option<SharedString> {
-    let count = background::existing(cx).map_or(0, |background| background.read(cx).agents_running().count())
-        + existing_ledger(cx).map_or(0, |ledger| ledger.read(cx).left().len());
+/// The names of the projects open in `window`.
+fn window_projects(window: &Window, cx: &App) -> Vec<SharedString> {
+    crate::projects::window_roots(window, cx).into_iter().map(|root| crate::pages::settings::kit::project_name(&root)).collect()
+}
+
+/// Whether a server belonging to `project` should be shown in a window whose
+/// open projects are `open`.
+fn belongs_to_window(project: &str, open: &[SharedString]) -> bool {
+    open.iter().any(|name| name.as_ref() == project)
+}
+
+/// The status bar's item, while agents' servers run in any project open in
+/// `window`, or ones left from before dove closed for those projects.
+pub fn status_text(window: &Window, cx: &App) -> Option<SharedString> {
+    let open = window_projects(window, cx);
+    let count = background::existing(cx)
+        .map_or(0, |background| background.read(cx).agents_running().filter(|process| belongs_to_window(&process.project, &open)).count())
+        + existing_ledger(cx)
+            .map_or(0, |ledger| ledger.read(cx).left().iter().filter(|server| belongs_to_window(&server.project, &open)).count());
     (count > 0).then(|| running(count).into())
 }
 
@@ -232,6 +246,32 @@ impl Ledger {
         self.changed(cx);
     }
 
+    /// Stop every server of [`Self::left`] that belongs to one of `projects`.
+    pub fn stop_left_for(&mut self, projects: &[SharedString], cx: &mut Context<Self>) {
+        let Some(left) = self.left.as_mut() else { return };
+        let mut stopped = Vec::new();
+        let mut kept = Vec::new();
+        for server in std::mem::take(left) {
+            if belongs_to_window(&server.project, projects) {
+                stopped.push(server);
+            } else {
+                kept.push(server);
+            }
+        }
+        *left = kept;
+        if stopped.is_empty() {
+            return;
+        }
+        cx.background_executor()
+            .spawn(async move {
+                for server in &stopped {
+                    record::stop(server, &identity);
+                }
+            })
+            .detach();
+        self.changed(cx);
+    }
+
     /// The servers listed changed: tell the bars, and through them the
     /// ledger itself, which writes them down ([`ServersChanged`]).
     fn changed(&mut self, cx: &mut Context<Self>) {
@@ -327,16 +367,19 @@ fn title(name: &str, port: Option<u16>) -> String {
     }
 }
 
-/// The status bar's popover: each server agents left running, by project,
-/// with where it serves, who started it and Stop; then the ones left from
-/// before dove closed, with Stop and Stop all.
-pub fn render_list(cx: &mut App) -> AnyElement {
+/// The status bar's popover: each server agents left running in projects open
+/// in `window`, by project, with where it serves, who started it and Stop;
+/// then the ones left from before dove closed for those projects, with Stop
+/// and Stop all.
+pub fn render_list(window: &Window, cx: &mut App) -> AnyElement {
     let t = tokens(cx);
+    let open = window_projects(window, cx);
     let background = background::background(cx);
     let ledger = ledger(cx);
     let mut rows: Vec<(SharedString, String, String, u64)> = background
         .read(cx)
         .agents_running()
+        .filter(|process| belongs_to_window(&process.project, &open))
         .map(|process| {
             let agent = match &process.origin {
                 Origin::Agent(feed) => agent_label(feed.agent()),
@@ -346,7 +389,7 @@ pub fn render_list(cx: &mut App) -> AnyElement {
         })
         .collect();
     rows.sort_by(|a, b| a.0.cmp(&b.0));
-    let left: Vec<Server> = ledger.read(cx).left().to_vec();
+    let left: Vec<Server> = ledger.read(cx).left().iter().filter(|server| belongs_to_window(&server.project, &open)).cloned().collect();
     let count = rows.len() + left.len();
     let mut list = div().flex().flex_col().py(px(6.)).px(px(14.));
     let mut last_project: Option<SharedString> = None;
@@ -360,11 +403,12 @@ pub fn render_list(cx: &mut App) -> AnyElement {
     }
     if !left.is_empty() {
         let all = ledger.clone();
+        let projects = open.clone();
         list = list.child(
             heading("Left from before dove closed".to_owned(), cx).child(div().flex_1()).child(
                 Btn::new("servers-left-stop-all", "Stop all")
                     .small()
-                    .on_click(move |_, _, cx| all.update(cx, |ledger, cx| ledger.stop_left(None, cx))),
+                    .on_click(move |_, _, cx| all.update(cx, |ledger, cx| ledger.stop_left_for(&projects, cx))),
             ),
         );
         for server in left {
@@ -436,5 +480,13 @@ mod tests {
         assert_eq!(title("viz", Some(8731)), "viz · localhost:8731");
         assert_eq!(agent_label(None), "Lead");
         assert_eq!(agent_label(Some("worker-2")), "worker-2");
+    }
+
+    #[test]
+    fn servers_are_scoped_to_projects_open_in_this_window() {
+        let open: Vec<SharedString> = vec!["bodycam-cpp".into()];
+        assert!(belongs_to_window("bodycam-cpp", &open));
+        assert!(!belongs_to_window("minecraft-clone", &open));
+        assert!(!belongs_to_window("minecraft-clone", &[]));
     }
 }

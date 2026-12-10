@@ -2100,7 +2100,7 @@ impl Render for ShellPopups {
             Popup::Notifications => (crate::notify::centre::WIDTH, crate::notify::centre::render(self.this.clone(), window, cx)),
             Popup::Spend => (crate::spending::popover::WIDTH, crate::spending::popover::render_today(self.this.clone(), cx)),
             Popup::Suggestions => (crate::shell::suggestions::WIDTH, crate::shell::suggestions::render(self.this.clone(), window, cx)),
-            Popup::Servers => (crate::servers::WIDTH, crate::servers::render_list(cx)),
+            Popup::Servers => (crate::servers::WIDTH, crate::servers::render_list(window, cx)),
         };
         let anchor = self.anchor_of(popup);
         let this = self.this.clone();

@@ -215,6 +215,14 @@ pub fn window_root(window: &Window, cx: &App) -> Option<PathBuf> {
     Some(shell.read(cx).current().project.read(cx).root().to_path_buf())
 }
 
+/// The folders of every project open in `window`.
+pub fn window_roots(window: &Window, cx: &App) -> Vec<PathBuf> {
+    let Some(shell) = shell_of(window, cx) else {
+        return Vec::new();
+    };
+    shell.read(cx).set.roots().to_vec()
+}
+
 /// The workspace `window` shows (the empty window's with no project
 /// open); `None` for a window that is no project window.
 pub fn window_workspace(window: &Window, cx: &App) -> Option<Entity<Workspace>> {
