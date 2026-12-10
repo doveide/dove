@@ -89,8 +89,13 @@ gh pr checks <number> --required --watch --fail-fast
 gh pr merge <number> --rebase
 ```
 
+`gh pr merge --rebase` adds the pull request to `main`'s merge queue; it doesn't merge it right
+away. The queue runs CI on the pull request on top of `main` and the pull requests ahead of it, and
+lands it as a rebase only if that run passes. If it fails, the pull request leaves the queue and
+`main` never gets its commits: fix the branch, push, and run `gh pr merge` again.
+
 Rebase is the only merge method; squash and merge commits are turned off. When the pull request
-has merged, remove its worktree and branches:
+has merged (`gh pr view <number> --json state` says `MERGED`), remove its worktree and branches:
 
 ```sh
 git worktree remove .worktrees/<issue>-<slug>
@@ -103,7 +108,8 @@ git push origin --delete <branch>
 | Rule | Effect |
 | --- | --- |
 | Pull request required | No one can push to `main` directly, including admins |
-| Required checks | `CI` from GitHub Actions must pass. It passes when every job of the CI workflow passed or was skipped: the targets' builds and tests (on a pull request five of them: macOS x64 runs on `main` only), or for a pull request that changes no code, only the clean-room test. The branch doesn't need to be up to date with `main` |
+| Required checks | `CI` from GitHub Actions must pass. It passes when every job of the CI workflow passed or was skipped: the targets' builds and tests (on a pull request five of them: macOS x64 runs in the merge queue and on `main`), or for a pull request that changes no code, only the clean-room test. The branch doesn't need to be up to date with `main`: the merge queue tests it on top of `main` |
+| Merge queue | Merging adds the pull request to a queue, which runs `CI` on it combined with `main` and the pull requests ahead of it and rebase-merges it only if that passes |
 | Rebase merge only, linear history | Every commit in the pull request lands on `main` as it is |
 | No force-push, no deletion | `main`'s history is never rewritten |
 | Approvals | None required. Code owners are asked to review automatically |

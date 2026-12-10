@@ -54,9 +54,10 @@ whisper.cpp is compiled for your CPU and can crash on another one
 ## Check a change before you send it
 
 CI checks formatting on Linux x64 and runs Clippy and tests on Windows, macOS and Linux,
-x64 and arm64; on pull requests macOS x64 is left out and runs once the change is on `main`.
-A pull request that changes only documentation or release tooling runs the clean-room test
-instead. A pull request is merged when its `CI` check passes. Run these first:
+x64 and arm64; on pull requests macOS x64 is left out and runs in the merge queue. A pull
+request that changes only documentation or release tooling runs the clean-room test instead.
+A pull request goes into the merge queue once its `CI` check passes, and is merged when the
+queue's run, on top of the latest `main`, passes too. Run these first:
 
 ```sh
 cargo fmt --all --check
@@ -119,9 +120,10 @@ live in dove's own crates, and then:
 
 ## Pull requests
 
-`main` is protected: every change lands through a pull request, rebase-merged once its `CI`
-check passes. [AGENTS.md](AGENTS.md) has the branch, commit and pull request workflow step by step;
-AI agents follow it, and so can you.
+`main` is protected: every change lands through a pull request and the merge queue, which
+rebase-merges it once `CI` passes on it combined with the latest `main`. [AGENTS.md](AGENTS.md)
+has the branch, commit and pull request workflow step by step; AI agents follow it, and so can
+you.
 
 - **One issue per pull request.** Open an issue first for anything large, so the approach is
   agreed before the code is written. Write `Fixes #123` in the description.
