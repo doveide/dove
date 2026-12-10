@@ -107,8 +107,14 @@ pub(crate) async fn read_raw(recv: &mut RecvStream, cap: usize) -> Result<Option
     if len > cap {
         bail!("a {len}-byte frame is over the {cap}-byte limit");
     }
-    let mut body = vec![0; len];
-    recv.read_exact(&mut body).await?;
+    // Grow with the chunks that arrive, not the length the peer declares.
+    let mut body = Vec::with_capacity(len.min(64 << 10));
+    while body.len() < len {
+        match recv.read_chunk(len - body.len()).await? {
+            Some(chunk) => body.extend_from_slice(&chunk),
+            None => bail!("the stream finished {} bytes into a {len}-byte frame", body.len()),
+        }
+    }
     Ok(Some(body))
 }
 
