@@ -454,6 +454,9 @@ impl AgentsPage {
         let mut row = div().flex().flex_1().min_h_0().w_full().gap(px(12.)).pt(px(14.)).px(px(16.)).pb(px(16.));
         for (ix, column) in Column::ALL.into_iter().enumerate() {
             let shown: Vec<&Card> = columns[ix].iter().map(|ix| &cards[*ix]).collect();
+            // Tasks waiting for a free slot: a group of their own under
+            // those at work, which the count leaves out (#350).
+            let (shown, slot) = super::waiting_group(column, shown);
             let done = column == Column::Done;
             let waiting: &[(usize, Day)] = if column == Column::NeedsYou { &cut } else { &[] };
             let count = shown.len() + waiting.len() + if done { past.len() } else { 0 };
@@ -461,7 +464,7 @@ impl AgentsPage {
                 self.render_done_column(&shown, &past, earlier, searching, cx)
             } else {
                 let mut body = div().flex().flex_col().gap(px(8.));
-                if shown.is_empty() && waiting.is_empty() && searching {
+                if shown.is_empty() && slot.is_empty() && waiting.is_empty() && searching {
                     body = body.child(no_matches(cx));
                 }
                 for card in shown.iter() {
@@ -469,6 +472,12 @@ impl AgentsPage {
                 }
                 for (ix, day) in waiting {
                     body = body.child(self.render_past(&self.past[*ix], *day, false, cx));
+                }
+                if !slot.is_empty() {
+                    body = body.child(waiting_head(slot.len(), cx));
+                }
+                for card in slot.iter() {
+                    body = body.child(self.render_card(card, cx));
                 }
                 body
             };
@@ -559,7 +568,9 @@ impl AgentsPage {
             .aria_label("Columns")
             .children(Column::ALL.into_iter().enumerate().map(|(ix, column)| {
                 let on = column == picked;
-                let count = columns[ix].len()
+                // Working counts the tasks at work, not those waiting for a
+                // free slot (#350).
+                let count = columns[ix].iter().filter(|ix| column != Column::Working || !cards[**ix].task.queued).count()
                     + match column {
                         Column::Done => past.len(),
                         Column::NeedsYou => cut.len(),
@@ -616,27 +627,20 @@ impl AgentsPage {
                     )
             }));
         let shown: Vec<&Card> = columns[picked_ix].iter().map(|ix| &cards[*ix]).collect();
+        let (shown, slot) = super::waiting_group(picked, shown);
         let waiting: &[(usize, Day)] = if picked == Column::NeedsYou { &cut } else { &[] };
         let body = if picked == Column::Done {
             self.render_done_column(&shown, &past, earlier, searching, cx).into_any_element()
-        } else if shown.is_empty() && waiting.is_empty() && searching {
+        } else if shown.is_empty() && slot.is_empty() && waiting.is_empty() && searching {
             no_matches(cx).into_any_element()
         } else {
             let mut tiles: Vec<AnyElement> = shown.iter().map(|card| self.render_card(card, cx)).collect();
             tiles.extend(waiting.iter().map(|(ix, day)| self.render_past(&self.past[*ix], *day, false, cx)));
-            let mut grid = div().flex().flex_col().gap(px(10.));
-            let mut tiles = tiles.into_iter();
-            while let Some(first) = tiles.next() {
-                // Two to a row; an odd last one keeps its half.
-                let second = tiles.next();
-                grid = grid.child(
-                    div()
-                        .flex()
-                        .w_full()
-                        .gap(px(10.))
-                        .child(div().flex_1().min_w_0().child(first))
-                        .child(div().flex_1().min_w_0().children(second)),
-                );
+            let mut grid = pairs(div().flex().flex_col().gap(px(10.)), tiles);
+            // Waiting for a free slot: a group of their own (#350).
+            if !slot.is_empty() {
+                grid = grid.child(waiting_head(slot.len(), cx));
+                grid = pairs(grid, slot.iter().map(|card| self.render_card(card, cx)).collect());
             }
             grid.into_any_element()
         };
@@ -805,6 +809,39 @@ fn no_matches(cx: &App) -> Div {
         .border_1()
         .border_color(t.veil(0x12))
         .child(div().text_size(px(12.)).text_color(t.text_faint).child("No matches"))
+}
+
+/// The Working column's head for the tasks waiting for a free slot
+/// (Settings › Agents › Tasks at once): "Waiting for a free slot  1".
+fn waiting_head(count: usize, cx: &App) -> Div {
+    let t = tokens(cx);
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(6.))
+        .pt(px(6.))
+        .px(px(4.))
+        .child(Icon::new(IconName::Clock).size(px(12.)).text_color(t.text_muted))
+        .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text_secondary).child("Waiting for a free slot"))
+        .child(div().text_size(px(12.)).text_color(t.text_muted).child(count.to_string()))
+}
+
+/// `tiles` added to `grid` two to a row; an odd last one keeps its half.
+fn pairs(mut grid: Div, tiles: Vec<AnyElement>) -> Div {
+    let mut tiles = tiles.into_iter();
+    while let Some(first) = tiles.next() {
+        let second = tiles.next();
+        grid = grid.child(
+            div()
+                .flex()
+                .w_full()
+                .gap(px(10.))
+                .child(div().flex_1().min_w_0().child(first))
+                .child(div().flex_1().min_w_0().children(second)),
+        );
+    }
+    grid
 }
 
 /// A blue text link ("Clear", "Show 6 earlier tasks").
