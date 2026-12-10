@@ -62,6 +62,20 @@ fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+/// What the fuzz targets in `fuzz/` call.
+#[cfg(fuzzing)]
+pub mod fuzz {
+    use std::io::{self, BufRead, Write};
+
+    pub fn read_message(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
+        super::read_message(reader)
+    }
+
+    pub fn write_message(writer: &mut impl Write, body: &[u8]) -> io::Result<()> {
+        super::write_message(writer, body)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

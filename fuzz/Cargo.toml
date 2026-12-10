@@ -1,0 +1,86 @@
+[package]
+name = "dove-fuzz"
+description = "cargo-fuzz targets for the code that reads bytes dove didn't write"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# A workspace of its own: it builds with nightly and cargo-fuzz's flags, and
+# the root workspace excludes it.
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+serde_json = "1"
+dove-agent = { path = "../crates/dove-agent" }
+dove-dap = { path = "../crates/dove-dap" }
+dove-diff = { path = "../crates/dove-diff" }
+dove-lsp = { path = "../crates/dove-lsp" }
+dove-remote = { path = "../crates/dove-remote" }
+dove-share = { path = "../crates/dove-share" }
+
+# Line tables, so a crash's backtrace names files and lines.
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "share_frame"
+path = "fuzz_targets/share_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "share_link"
+path = "fuzz_targets/share_link.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "agent_team_payload"
+path = "fuzz_targets/agent_team_payload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "agent_team_predict"
+path = "fuzz_targets/agent_team_predict.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "remote_daemon_frame"
+path = "fuzz_targets/remote_daemon_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dap_message"
+path = "fuzz_targets/dap_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lsp_message"
+path = "fuzz_targets/lsp_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "diff_round_trip"
+path = "fuzz_targets/diff_round_trip.rs"
+test = false
+doc = false
+bench = false

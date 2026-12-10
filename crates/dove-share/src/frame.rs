@@ -134,3 +134,42 @@ pub(crate) fn hello(body: &[u8]) -> Result<PeerInfo, String> {
         _ => Err("That isn't a Live Share dove.".to_owned()),
     }
 }
+
+/// What the fuzz targets in `fuzz/` call.
+#[cfg(fuzzing)]
+pub mod fuzz {
+    use super::*;
+
+    /// A frame's body from a peer, read as the host reads the first one on
+    /// a connection and as either side reads every later one. A frame that
+    /// reads encodes to one that reads back the same, and a payload encodes
+    /// the same whether it is forwarded or sent.
+    pub fn frame(body: &[u8]) {
+        let _ = hello(body);
+        let Ok(frame) = serde_json::from_slice::<Frame>(body) else { return };
+        let Some(bytes) = encode(&frame) else { return };
+        let len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        assert_eq!(len, bytes.len() - 4, "the length prefix is the body's");
+        let _ = is_bulk(&bytes);
+        let again: Frame = serde_json::from_slice(&bytes[4..]).expect("an encoded frame reads back");
+        let (before, after) = (serde_json::to_value(&frame).ok(), serde_json::to_value(&again).ok());
+        // serde_json (without `float_roundtrip`) can read a float back one
+        // bit off (#408); no payload dove sends has floats.
+        if !before.as_ref().is_some_and(has_float) {
+            assert_eq!(before, after, "a frame changed on the way through");
+        }
+        if let Frame::Payload { from, to, payload } = &frame {
+            let sent = encode_payload(from.as_ref(), to.as_ref(), payload).expect("a payload that encoded once encodes");
+            assert_eq!(*sent, *bytes, "a payload by reference encodes like the frame");
+        }
+    }
+
+    fn has_float(value: &Value) -> bool {
+        match value {
+            Value::Number(number) => number.is_f64(),
+            Value::Array(items) => items.iter().any(has_float),
+            Value::Object(fields) => fields.values().any(has_float),
+            _ => false,
+        }
+    }
+}

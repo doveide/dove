@@ -1,0 +1,11 @@
+# iroh-relay (under dove-share) is also built as a cdylib, which nothing here
+# loads. With libFuzzer's coverage instrumentation that dylib has undefined
+# symbols, and Apple's linker refuses it where GNU ld lets a shared library
+# leave symbols undefined. macos-link.sh lets dylibs do the same on macOS.
+# (RUSTFLAGS, which cargo-fuzz sets, would override rustflags here; a linker
+# setting stays.)
+[target.aarch64-apple-darwin]
+linker = "./macos-link.sh"
+
+[target.x86_64-apple-darwin]
+linker = "./macos-link.sh"

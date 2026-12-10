@@ -1,0 +1,7 @@
+Content-Length: 53
+Content-Type: application/vscode-jsonrpc; charset=utf-8
+
+{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}
+Content-Length: 81
+
+{"jsonrpc":"2.0","method":"window/logMessage","params":{"type":3,"message":"é"}}
