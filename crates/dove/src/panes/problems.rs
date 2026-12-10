@@ -169,27 +169,66 @@ pub struct Problems {
     revision: u64,
 }
 
-struct ProblemsStore(Entity<Problems>);
+struct ProblemsStore {
+    by_root: HashMap<String, Entity<Problems>>,
+    fallback: Entity<Problems>,
+}
 
 impl Global for ProblemsStore {}
 
-/// The app's problem store (created on first use).
-pub fn store(cx: &mut App) -> Entity<Problems> {
-    if let Some(store) = cx.try_global::<ProblemsStore>() {
-        return store.0.clone();
+fn registry_mut(cx: &mut App) -> &mut ProblemsStore {
+    if !cx.has_global::<ProblemsStore>() {
+        let fallback = cx.new(|_| Problems::default());
+        cx.set_global(ProblemsStore { by_root: HashMap::new(), fallback });
     }
-    let store = cx.new(|_| Problems::default());
-    cx.set_global(ProblemsStore(store.clone()));
-    store
+    cx.global_mut::<ProblemsStore>()
 }
 
-/// How many errors and warnings the store holds (for the status bar and the
-/// bottom panel's Problems tab count).
-pub fn counts(cx: &App) -> (usize, usize) {
-    cx.try_global::<ProblemsStore>().map_or((0, 0), |store| {
-        let store = store.0.read(cx);
+/// The active project's root, when a workspace is open.
+fn current_root(cx: &App) -> Option<PathBuf> {
+    cx.try_global::<PaneDeps>().map(|deps| deps.project.read(cx).root().to_path_buf())
+}
+
+/// The problem store for `root` (created on first use), so diagnostics from
+/// one project never leak into another after switching projects.
+pub fn store_for(root: &Path, cx: &mut App) -> Entity<Problems> {
+    let key = path_key(root);
+    if let Some(existing) = cx.try_global::<ProblemsStore>().and_then(|stores| stores.by_root.get(&key).cloned()) {
+        return existing;
+    }
+    let entity = cx.new(|_| Problems::default());
+    registry_mut(cx).by_root.insert(key, entity.clone());
+    entity
+}
+
+/// The active project's problem store (or a fallback store when no project is
+/// open). Prefer [`store_for`] whenever a project root is in hand.
+pub fn store(cx: &mut App) -> Entity<Problems> {
+    match current_root(cx) {
+        Some(root) => store_for(&root, cx),
+        None => registry_mut(cx).fallback.clone(),
+    }
+}
+
+/// How many errors and warnings `root`'s problem store holds.
+pub fn counts_for(root: &Path, cx: &App) -> (usize, usize) {
+    let key = path_key(root);
+    cx.try_global::<ProblemsStore>().and_then(|stores| stores.by_root.get(&key)).map_or((0, 0), |store| {
+        let store = store.read(cx);
         (store.errors(), store.warnings())
     })
+}
+
+/// How many errors and warnings the active project's store holds (for the
+/// status bar and the bottom panel's Problems tab count).
+pub fn counts(cx: &App) -> (usize, usize) {
+    match current_root(cx) {
+        Some(root) => counts_for(&root, cx),
+        None => cx.try_global::<ProblemsStore>().map_or((0, 0), |stores| {
+            let store = stores.fallback.read(cx);
+            (store.errors(), store.warnings())
+        }),
+    }
 }
 
 /// How files are told apart: as the file system does ([`dove_os::paths::path_key`]).
@@ -469,20 +508,21 @@ pub(crate) fn tile(icon: IconName, color: Hsla) -> Div {
 /// right place while the file is being fixed (until the next build says
 /// otherwise).
 pub struct EditorProblems {
+    store: Entity<Problems>,
     revision: u64,
     squiggles: TextDecorationCollection,
 }
 
 impl EditorProblems {
-    pub fn new(editor: &Entity<EditorState>, cx: &mut App) -> Self {
+    pub fn new(store: Entity<Problems>, editor: &Entity<EditorState>, cx: &mut App) -> Self {
         let squiggles = editor.update(cx, |editor, cx| editor.create_decorations_collection(Vec::new(), cx));
-        Self { revision: 0, squiggles }
+        Self { store, revision: 0, squiggles }
     }
 
     /// Show `path`'s problems in `editor` if they changed since last time.
     /// Cheap when nothing did.
     pub fn sync(&mut self, path: &Path, editor: &Entity<EditorState>, cx: &mut App) {
-        let revision = store(cx).read(cx).file_revision(path);
+        let revision = self.store.read(cx).file_revision(path);
         if revision == self.revision {
             return;
         }
@@ -492,7 +532,7 @@ impl EditorProblems {
 
     fn apply(&self, path: &Path, editor: &Entity<EditorState>, cx: &mut App) {
         let t = tokens(cx);
-        let store = store(cx);
+        let store = self.store.clone();
         let rope = editor.read(cx).text().clone();
         let lines = rope.lines_len().max(1);
         let mut diagnostics = Vec::new();
@@ -618,15 +658,32 @@ pub struct ProblemsPanel {
     selected: Option<(String, u32, u32)>,
     /// The error and warning counts the header last drew, and their labels.
     count_labels: [(usize, SharedString); 2],
+    _store_subscription: Subscription,
     _subscriptions: Vec<Subscription>,
 }
 
 impl ProblemsPanel {
     pub fn new(deps: PaneDeps, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let store = store(cx);
+        let root = deps.project.read(cx).root().to_path_buf();
+        let store = store_for(&root, cx);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search problems…"));
+        let store_subscription = cx.observe(&store, |this, _, cx| this.rebuild(cx));
+        let project = deps.project.clone();
         let subscriptions = vec![
-            cx.observe(&store, |this, _, cx| this.rebuild(cx)),
+            cx.subscribe(&project, |this, project, event: &crate::project::ProjectEvent, cx| {
+                if matches!(event, crate::project::ProjectEvent::RootChanged) {
+                    let root = project.read(cx).root().to_path_buf();
+                    let next = store_for(&root, cx);
+                    if this.store != next {
+                        this.store = next.clone();
+                        this._store_subscription = cx.observe(&next, |this, _, cx| this.rebuild(cx));
+                        this.collapsed.clear();
+                        this.selected = None;
+                        this.hovered = None;
+                        this.rebuild(cx);
+                    }
+                }
+            }),
             cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.rebuild(cx);
@@ -646,6 +703,7 @@ impl ProblemsPanel {
             hovered: None,
             selected: None,
             count_labels: [(0, "0".into()), (0, "0".into())],
+            _store_subscription: store_subscription,
             _subscriptions: subscriptions,
         };
         this.rebuild(cx);
@@ -1270,5 +1328,26 @@ mod tests {
         assert_eq!(same_key("Use of undeclared identifier 'x' (fix available)"), "use of undeclared identifier 'x'");
         assert_eq!(same_key("unused variable 'x'.  "), "unused variable 'x'");
         assert_ne!(same_key("unused variable 'x'"), same_key("unused variable 'y'"));
+    }
+
+    #[test]
+    fn projects_keep_separate_problem_stores() {
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            let rust_root = Path::new("/tmp/feat-rust");
+            let ts_root = Path::new("/tmp/feat-ts");
+            let rust_file = rust_root.join("crates/calc/src/lib.rs");
+            let rust_store = store_for(rust_root, cx);
+            let ts_store = store_for(ts_root, cx);
+            assert_ne!(rust_store, ts_store);
+
+            let mut diag = report(331, 5, Severity::Error, "mismatched types", "rustc");
+            diag.path = Some(rust_file.clone());
+            rust_store.update(cx, |problems, cx| problems.replace_file("lsp:rust", &rust_file, vec![diag], rust_root, cx));
+
+            assert_eq!(counts_for(rust_root, cx), (1, 0));
+            assert_eq!(counts_for(ts_root, cx), (0, 0));
+            assert!(ts_store.read(cx).is_empty(), "other project must not see feat-rust's diagnostics");
+        });
     }
 }

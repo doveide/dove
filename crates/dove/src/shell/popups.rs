@@ -317,9 +317,9 @@ pub struct ShellPopups {
 }
 
 impl ShellPopups {
-    pub fn new(workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(workspace: WeakEntity<Workspace>, root: &std::path::Path, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx));
-        let store = problems::store(cx);
+        let store = problems::store_for(root, cx);
         let subscriptions = vec![
             cx.subscribe_in(&input, window, Self::on_input_event),
             cx.observe(&store, |this, _, cx| {
@@ -1612,7 +1612,10 @@ impl ShellPopups {
         // The rows the keys walk (`targets`): a problem without a file has
         // none, so the footer's links come after the rows drawn.
         let count = rows.len();
-        let (errors, warnings) = problems::counts(cx);
+        let (errors, warnings) = {
+            let store = self.problems.read(cx);
+            (store.errors(), store.warnings())
+        };
         let total = errors + warnings;
         let sources = self.problems.read(cx).sources().join(", ");
         let age = crate::tasks::age(self.problems_changed.elapsed(), false);

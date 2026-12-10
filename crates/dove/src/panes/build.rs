@@ -879,7 +879,7 @@ impl Builds {
     /// A new run of `job` in `root`: its problems cleared, the header
     /// ticking while it runs.
     fn begin_run(&mut self, job: Job, root: PathBuf, cx: &mut Context<Self>) {
-        problems::store(cx).update(cx, |problems, cx| problems.clear(BUILD_ORIGIN, cx));
+        problems::store_for(&root, cx).update(cx, |problems, cx| problems.clear(BUILD_ORIGIN, cx));
         self.runs += 1;
         self.run = Some(Run::new(self.runs, job, root));
         cx.notify();
@@ -960,7 +960,7 @@ impl Builds {
             finished.filter(|_| !run.stopped).map(|success| BuildsEvent::Finished { run: run.id, success, diagnostics: run.diagnostics });
         let root = run.root.clone();
         if !diagnostics.is_empty() {
-            problems::store(cx).update(cx, |problems, cx| problems.extend(BUILD_ORIGIN, diagnostics, &root, cx));
+            problems::store_for(&root, cx).update(cx, |problems, cx| problems.extend(BUILD_ORIGIN, diagnostics, &root, cx));
         }
         // A build may have configured the project: read its targets again,
         // when they are the ones shown (another project's build doesn't

@@ -539,14 +539,15 @@ impl Workspace {
         let code = Self::view_slot(ViewKind::Code, window, cx);
         let dock_area = code.dock.clone();
         let weak = cx.weak_entity();
+        let project_root = project.read(cx).root().to_path_buf();
         let palette = cx.new(|cx| Palette::new(weak.clone(), window, cx));
-        let shell_popups = cx.new(|cx| ShellPopups::new(weak.clone(), window, cx));
+        let shell_popups = cx.new(|cx| ShellPopups::new(weak.clone(), &project_root, window, cx));
         let nest = cx.new(NestView::new);
         let agents_manager = cx.new(AgentsManager::new);
         let flow_editor = cx.new(|cx| FlowEditor::new(window, cx));
         let agent_store = AgentStore::global(cx);
         let builds = build::builds(cx);
-        let problem_store = problems::store(cx);
+        let problem_store = problems::store_for(&project_root, cx);
         let test_store = test_panes::store(cx);
         let debug_store = crate::panes::debug::store(cx);
         let service_tabs = crate::tool_watch::service_tabs(cx);
@@ -1300,7 +1301,7 @@ impl Workspace {
     /// runs).
     fn refresh_bar_signals(&mut self, cx: &mut Context<Self>) {
         let tests = test_panes::signals(cx);
-        let signals = (build::is_running(cx), build::progress(cx), problems::counts(cx), tests);
+        let signals = (build::is_running(cx), build::progress(cx), problems::counts_for(self.project.read(cx).root(), cx), tests);
         if signals != self.bar_signals {
             self.bar_signals = signals;
             cx.notify();
@@ -1891,7 +1892,7 @@ impl Workspace {
                         (home_relative(project.root()), build::is_running(cx).then(|| (SharedString::new_static("building"), t.accent)))
                     }
                     NestKind::Problems => {
-                        let (errors, warnings) = problems::counts(cx);
+                        let (errors, warnings) = problems::counts_for(project.root(), cx);
                         (
                             project.name(),
                             match (errors, warnings) {
@@ -2848,7 +2849,9 @@ impl Workspace {
             let file = file.read(cx);
             (file.path().to_path_buf(), file.cursor(cx))
         });
-        let target = problems::store(cx).read(cx).next(from.as_ref().map(|(path, (line, col))| (path.as_path(), *line, *col)), forward);
+        let root = self.project.read(cx).root().to_path_buf();
+        let target =
+            problems::store_for(&root, cx).read(cx).next(from.as_ref().map(|(path, (line, col))| (path.as_path(), *line, *col)), forward);
         if let Some((path, line, col)) = target {
             self.open_file_at(path, line, col, window, cx);
         }
@@ -3108,7 +3111,7 @@ impl Workspace {
         };
         StatusInfo {
             branch,
-            problems: Some(problems::counts(cx)),
+            problems: Some(problems::counts_for(project.root(), cx)),
             working,
             paused,
             waiting: tasks::waiting_of(Some(project.root()), cx),

@@ -654,7 +654,11 @@ impl FlowStore {
             })
         } else {
             let root = self.root.clone();
-            problems::store(cx)
+            let store = match &root {
+                Some(root) => problems::store_for(root, cx),
+                None => problems::store(cx),
+            };
+            store
                 .read(cx)
                 .next(None, true)
                 .map(|(path, line, _)| {

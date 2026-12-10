@@ -566,7 +566,8 @@ impl TestStore {
                     entry.units = Some(entry.compiled);
                 }
                 if !discovery.diagnostics.is_empty() {
-                    problems::store(cx).update(cx, |problems, cx| problems.extend(TESTS_ORIGIN, discovery.diagnostics, &root, cx));
+                    problems::store_for(&root, cx)
+                        .update(cx, |problems, cx| problems.extend(TESTS_ORIGIN, discovery.diagnostics, &root, cx));
                 }
             }
             Err(message) => {
@@ -632,7 +633,10 @@ impl TestStore {
                 }
             }
         }
-        problems::store(cx).update(cx, |problems, cx| problems.clear(TESTS_ORIGIN, cx));
+        for &(ix, _) in &targets {
+            let root = self.projects[ix].project.root.clone();
+            problems::store_for(&root, cx).update(cx, |problems, cx| problems.clear(TESTS_ORIGIN, cx));
+        }
         self.started = Some(Instant::now());
         self.planned = 0;
         self.done = 0;
@@ -859,7 +863,7 @@ impl TestStore {
             self.projects[ix].packages = tree::build(&self.projects[ix].cases);
         }
         if !diagnostics.is_empty() {
-            problems::store(cx).update(cx, |problems, cx| problems.extend(TESTS_ORIGIN, diagnostics, &root, cx));
+            problems::store_for(&root, cx).update(cx, |problems, cx| problems.extend(TESTS_ORIGIN, diagnostics, &root, cx));
         }
         if let Some((_, duration)) = done {
             self.finish_run(key, Some(duration), cx);
