@@ -88,9 +88,9 @@ impl Scratch {
 
     /// Whether `path` (absolute, folded) is the folder or inside it.
     pub fn holds(&self, path: &Path) -> bool {
-        let key = |path: &Path| {
-            let text = util::slash(path).trim_end_matches('/').to_owned();
-            dove_os::paths::fold_ascii_case(text)
+        let key = |p: &Path| {
+            let text = util::slash(p).trim_end_matches('/').to_owned();
+            dove_os::paths::fold_ascii_case_for(&self.dir, text)
         };
         let (path, dir) = (key(path), key(&self.dir));
         path.strip_prefix(&dir).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))

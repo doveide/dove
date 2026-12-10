@@ -902,7 +902,7 @@ mod tests {
     #[test]
     fn a_folder_spelled_in_other_letters_is_outside_where_case_counts() {
         let cwd = if cfg!(windows) { Path::new("C:/code/dove") } else { Path::new("/code/dove") };
-        assert_eq!(is_outside("../Dove/x.rs", cwd), !dove_os::paths::CASE_INSENSITIVE);
+        assert_eq!(is_outside("../Dove/x.rs", cwd), !dove_os::paths::is_case_insensitive(cwd));
         assert!(!is_outside("../dove/x.rs", cwd));
         assert!(is_outside("../dove2/x.rs", cwd), "a folder whose name starts the same");
     }

@@ -162,12 +162,13 @@ impl PathMap {
 }
 
 /// `text` with every occurrence of `from` that ends at a path boundary
-/// replaced by `to` (case-insensitively on Windows).
+/// replaced by `to` (case-insensitively on case-insensitive volumes).
 fn replace_prefixes(text: &str, from: &str, to: &str) -> String {
     if from.is_empty() {
         return text.to_owned();
     }
-    let fold = |s: &str| dove_os::paths::fold_ascii_case(s);
+    let from_path = Path::new(from);
+    let fold = |s: &str| dove_os::paths::fold_ascii_case_for(from_path, s);
     let (haystack, needle) = (fold(text), fold(from));
     let mut out = String::with_capacity(text.len());
     let mut at = 0;

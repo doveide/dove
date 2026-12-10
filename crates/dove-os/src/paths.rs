@@ -18,9 +18,17 @@ use unix as imp;
 #[cfg(windows)]
 use windows as imp;
 
-/// Whether the file system ignores letter case in names (Windows). macOS
-/// volumes can go either way, so paths compare exactly there, as on Linux.
+/// Whether the file system is always case-insensitive at compile time
+/// (Windows). On macOS, case sensitivity varies per volume — use
+/// [`is_case_insensitive`] when a path is available.
 pub const CASE_INSENSITIVE: bool = cfg!(windows);
+
+/// Whether the volume holding `path` ignores letter case in names: always
+/// `true` on Windows, queried from the volume via `pathconf(_PC_CASE_SENSITIVE)`
+/// on macOS (cached per device), and `false` elsewhere.
+pub fn is_case_insensitive(path: &Path) -> bool {
+    imp::is_case_insensitive(path)
+}
 
 /// Whether paths are spelled the Windows way: a drive (`C:`) or a
 /// `\\server\share` first, `\` separating as well as `/`. The bash there
@@ -34,11 +42,27 @@ pub fn fold_case(text: impl Into<String>) -> String {
     if CASE_INSENSITIVE { text.to_lowercase() } else { text }
 }
 
+/// `text` folded according to whether the volume holding `path` ignores case.
+pub fn fold_case_for(path: &Path, text: impl Into<String>) -> String {
+    let text = text.into();
+    if is_case_insensitive(path) { text.to_lowercase() } else { text }
+}
+
 /// [`fold_case`] for ASCII letters only, so byte offsets into the folded
 /// text are offsets into the original.
 pub fn fold_ascii_case(text: impl Into<String>) -> String {
     let mut text = text.into();
     if CASE_INSENSITIVE {
+        text.make_ascii_lowercase();
+    }
+    text
+}
+
+/// [`fold_case_for`] for ASCII letters only, so byte offsets into the folded
+/// text are offsets into the original.
+pub fn fold_ascii_case_for(path: &Path, text: impl Into<String>) -> String {
+    let mut text = text.into();
+    if is_case_insensitive(path) {
         text.make_ascii_lowercase();
     }
     text
@@ -51,15 +75,22 @@ pub fn same_text(a: impl AsRef<[u8]>, b: impl AsRef<[u8]>) -> bool {
     if CASE_INSENSITIVE { a.eq_ignore_ascii_case(b) } else { a == b }
 }
 
+/// Whether two spellings are the same name on the volume holding `path`.
+pub fn same_text_for(path: &Path, a: impl AsRef<[u8]>, b: impl AsRef<[u8]>) -> bool {
+    let (a, b) = (a.as_ref(), b.as_ref());
+    if is_case_insensitive(path) { a.eq_ignore_ascii_case(b) } else { a == b }
+}
+
 /// `path` as the file system tells paths apart: this OS's separators, no
-/// trailing separator, lower case where case doesn't count. Equal keys name
-/// the same item (apart from links and `..`).
+/// trailing separator, lower case where the volume ignores case. Equal keys
+/// name the same item (apart from links and `..`).
 pub fn path_key(path: &Path) -> PathBuf {
-    if !DRIVES {
-        // Components drop a trailing `/`, doubled ones and `.`.
-        return path.components().collect();
+    if DRIVES {
+        return PathBuf::from(text_key(path));
     }
-    PathBuf::from(text_key(path))
+    // Components drop a trailing `/`, doubled ones and `.`.
+    let normalized: PathBuf = path.components().collect();
+    if is_case_insensitive(path) { PathBuf::from(normalized.to_string_lossy().to_lowercase()) } else { normalized }
 }
 
 /// [`path_key`] as text, on Windows.
@@ -72,19 +103,21 @@ fn text_key(path: &Path) -> String {
 }
 
 /// Whether `a` and `b` name the same item, spelled as they are: separators,
-/// a trailing separator and (where the file system ignores it) case don't
-/// matter. Nothing is looked up on disk.
+/// a trailing separator and (where the volume ignores it) case don't matter.
 pub fn same_path(a: &Path, b: &Path) -> bool {
-    if DRIVES { text_key(a) == text_key(b) } else { a == b }
+    if DRIVES {
+        return text_key(a) == text_key(b);
+    }
+    a == b || (is_case_insensitive(a) && is_case_insensitive(b) && path_key(a) == path_key(b))
 }
 
 /// Whether `path` is `root` or inside it, compared as [`same_path`] does.
 pub fn within(root: &Path, path: &Path) -> bool {
-    if !DRIVES {
-        return path.starts_with(root);
+    if DRIVES {
+        let (root, path) = (text_key(root), text_key(path));
+        return path.strip_prefix(&root).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\') || root.ends_with('\\'));
     }
-    let (root, path) = (text_key(root), text_key(path));
-    path.strip_prefix(&root).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\') || root.ends_with('\\'))
+    path.starts_with(root) || (is_case_insensitive(root) && is_case_insensitive(path) && path_key(path).starts_with(path_key(root)))
 }
 
 /// `text` with `\` turned into `/` where `\` separates (Windows); unchanged
@@ -390,7 +423,8 @@ mod tests {
 
     #[test]
     fn path_keys_fold_where_the_file_system_does() {
-        if CASE_INSENSITIVE {
+        if DRIVES {
+            assert!(is_case_insensitive(Path::new("C:/Work")));
             assert_eq!(path_key(Path::new("C:/Work/Kestrel/")), Path::new(r"c:\work\kestrel"));
             assert_eq!(path_key(Path::new(r"C:\")), Path::new(r"c:\"));
             assert!(same_path(Path::new(r"C:\A\B"), Path::new("c:/a/b/")));
@@ -400,16 +434,36 @@ mod tests {
             assert!(within(Path::new("C:/work"), Path::new(r"c:\WORK\a.rs")));
             assert!(within(Path::new(r"C:\"), Path::new(r"c:\work")));
         } else {
-            assert_eq!(path_key(Path::new("/Work//Kestrel/")), Path::new("/Work/Kestrel"));
+            let root_insensitive = is_case_insensitive(Path::new("/"));
+            assert_eq!(path_key(Path::new("/Work//Kestrel/")), Path::new(if root_insensitive { "/work/kestrel" } else { "/Work/Kestrel" }));
             assert_eq!(path_key(Path::new("/")), Path::new("/"));
             assert!(same_path(Path::new("/a/b/"), Path::new("/a/b")));
-            assert!(!same_path(Path::new("/A/b"), Path::new("/a/b")));
+            assert_eq!(same_path(Path::new("/A/b"), Path::new("/a/b")), root_insensitive);
             assert!(!same_text("AB", "Ab"));
             assert_eq!(fold_case("ÄB"), "ÄB");
+            assert_eq!(same_text_for(Path::new("/"), "AB", "Ab"), root_insensitive);
+            assert_eq!(fold_case_for(Path::new("/"), "ÄB"), if root_insensitive { "äb" } else { "ÄB" });
+            assert_eq!(fold_ascii_case_for(Path::new("/"), "ÄB"), if root_insensitive { "Äb" } else { "ÄB" });
             assert!(within(Path::new("/work"), Path::new("/work/a.rs")));
-            assert!(!within(Path::new("/work"), Path::new("/WORK/a.rs")));
+            assert_eq!(within(Path::new("/work"), Path::new("/WORK/a.rs")), root_insensitive);
         }
         assert!(!within(Path::new("/work"), Path::new("/workshop")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_path_comparisons_match_the_temp_volume_case_sensitivity() {
+        let root = scratch("macos-case");
+        let lower = root.join("hello.txt");
+        let upper = root.join("HELLO.TXT");
+        std::fs::write(&lower, "x").unwrap();
+        let disk_ignores_case = std::fs::metadata(&upper).is_ok();
+        assert_eq!(is_case_insensitive(&root), disk_ignores_case);
+        assert_eq!(same_path(&lower, &upper), disk_ignores_case);
+        assert!(within(&root, &root.join("SUB").join("file.rs")));
+        let upper_root = PathBuf::from(root.to_string_lossy().to_uppercase());
+        assert_eq!(within(&root, &upper_root.join("file.rs")), disk_ignores_case);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

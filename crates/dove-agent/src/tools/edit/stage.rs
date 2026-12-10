@@ -130,7 +130,7 @@ fn real_case(abs: &Path) -> PathBuf {
 }
 
 fn same_key(a: &Path, b: &Path) -> bool {
-    dove_os::paths::same_text(util::slash(a), util::slash(b))
+    dove_os::paths::same_text_for(a, util::slash(a), util::slash(b))
 }
 
 /// Group the entries' changes by file, in the order files first appear.
