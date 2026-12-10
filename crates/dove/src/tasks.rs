@@ -489,7 +489,7 @@ fn agent_line(agent: &Subagent, all: &[Subagent], to_keep: usize) -> AgentLine {
         Status::Done | Status::Exited if to_keep == 1 => "1 line to keep".into(),
         Status::Done | Status::Exited if to_keep > 1 => format!("{to_keep} lines to keep"),
         Status::Done | Status::Exited => "done".into(),
-        Status::Interrupted => "stopped".into(),
+        Status::Interrupted => "interrupted".into(),
         // Idle beside a working agent: it waits for that one.
         Status::Idle => match all.iter().find(|other| other.id != agent.id && matches!(other.status, Status::Working)) {
             Some(other) => format!("waits for {}", other.name),
@@ -2492,6 +2492,12 @@ mod tests {
         assert_eq!(super::agent_line(&stopped, std::slice::from_ref(&stopped), 0).activity.as_ref(), "stopped");
         let failed = agent("Tester1", "runner", "b", Status::Failed("out of credits".into()));
         assert_eq!(failure(&Status::Idle, &[stopped, failed]).unwrap().agent.as_deref(), Some("Tester1"));
+    }
+
+    #[test]
+    fn an_agent_cut_off_by_doves_closing_reads_interrupted_as_in_its_chat() {
+        let cut = agent("Reviewer1", "reviewer", "a", Status::Interrupted);
+        assert_eq!(super::agent_line(&cut, std::slice::from_ref(&cut), 0).activity.as_ref(), "interrupted");
     }
 
     #[test]

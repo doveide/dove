@@ -749,9 +749,11 @@ A reference of what dove does, block by block. The [README](../README.md) has th
 - **Interrupted sessions** — a session that was working when dove closed or crashed is not a
   failure: reopened, it and the agents it had started show as **interrupted** (an amber pill
   in the Flock card, the Agents manager and the Orchestration
-  view, whose counts read "2 interrupted"; the desktop dock says "N interrupted · Resume in
+  view, whose counts read "2 interrupted"; the task's board card and the team card in its chat
+  say it too; the desktop dock says "N interrupted · Resume in
   Dove"; never "failed" or "done", and no failure notification). **Resume** is one action on the
-  session, offered in a line over its composer and in the manager's
+  session, offered in a line over its chat's box ("Interrupted when dove closed, with 1 agent at
+  work  Resume"), on its board card and in the manager's
   details (on a worker's too, where it resumes the lead): the lead's turn goes on from its
   saved transcript with nothing new asked, and every agent that was running goes on from its
   own transcript with the assignment it had and the tasks it held, each bringing back the

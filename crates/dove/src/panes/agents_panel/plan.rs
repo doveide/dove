@@ -46,6 +46,8 @@ pub(super) enum Standing {
     After(Role),
     Failed,
     Paused,
+    /// Cut off when dove closed, waiting for Resume.
+    Interrupted,
 }
 
 impl Standing {
@@ -61,6 +63,7 @@ impl Standing {
             Standing::After(role) => format!("after {}", role.label()),
             Standing::Failed => "failed".into(),
             Standing::Paused => "paused".into(),
+            Standing::Interrupted => "interrupted".into(),
         }
     }
 }
@@ -107,7 +110,7 @@ pub(super) fn standing(
         Status::Done | Status::Exited if changed != (0, 0) => Standing::DoneChanged(changed.0, changed.1),
         Status::Done | Status::Exited => Standing::Done,
         Status::Failed(_) => Standing::Failed,
-        Status::Interrupted => Standing::Paused,
+        Status::Interrupted => Standing::Interrupted,
         Status::Idle | Status::Starting => match waits_on {
             Some(role) => Standing::After(role),
             None if agents.iter().any(|other| other.id != agent.id && matches!(other.status, Status::Working | Status::NeedsYou)) => {
@@ -788,7 +791,7 @@ impl TaskView {
                     .on_select(move |window, cx| crate::pages::changes::review_task(review.clone(), Some(changes.clone()), window, cx)),
             );
             items.push(MenuItem::separator());
-            let paused = step.standing == Standing::Paused;
+            let paused = matches!(step.standing, Standing::Paused | Standing::Interrupted);
             let pause = (session.clone(), agent.clone());
             items.push(
                 MenuItem::new(if paused { format!("Resume {label}") } else { format!("Pause {label}") })
@@ -992,6 +995,12 @@ mod tests {
         assert_eq!(standing(&reviewer, &all, false, true, 0, (0, 0), None).label(), "paused");
         assert_eq!(standing(&reviewer, &all, true, true, 0, (0, 0), None), Standing::NeedsYou, "a paused agent's request still needs you");
         assert_eq!(standing(&tester, &all, false, false, 0, (0, 0), Some(Role::Worker)).label(), "after Worker");
+        let cut = agent("Reviewer1", "reviewer", Status::Interrupted);
+        assert_eq!(
+            standing(&cut, &all, false, false, 0, (0, 0), None).label(),
+            "interrupted",
+            "cut off by dove's closing, as the board says"
+        );
         let done = agent("Worker1", "worker", Status::Done);
         assert_eq!(standing(&done, &all, false, true, 0, (18, 2), None).label(), "done · +18 −2", "a finished step isn't paused");
     }
