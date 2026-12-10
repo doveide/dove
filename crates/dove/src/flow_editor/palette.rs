@@ -90,7 +90,7 @@ pub fn new_kind(id: &str) -> Option<NodeKind> {
         "check" => NodeKind::Branch { condition: Condition::Judge { question: String::new(), model: String::new() } },
         "askMe" => NodeKind::ask_me_first("Go on?"),
         "command" => NodeKind::RunCommand { title: "Command".to_owned(), command: String::new(), timeout_secs: None },
-        "runTests" => NodeKind::RunTests { title: "Run tests".to_owned(), filter: None },
+        "runTests" => NodeKind::RunTests { title: "Run tests".to_owned(), filter: None, command: None },
         "build" => NodeKind::Build { title: "Build".to_owned(), check_only: false },
         "onTask" => NodeKind::OnPrompt,
         "onPrComment" => NodeKind::OnPrComment { filter: PrCommentFilter::Mentions },

@@ -176,7 +176,7 @@ fn f03_one_on_prompt_per_graph() {
 #[test]
 fn f04_every_node_runs() {
     let flow = grow(
-        vec![n("docs", agent("Docs reader")), n("tests", NodeKind::RunTests { title: "Tests".into(), filter: None })],
+        vec![n("docs", agent("Docs reader")), n("tests", NodeKind::RunTests { title: "Tests".into(), filter: None, command: None })],
         &[("docs.then", "tests.check")],
     );
     let problems: Vec<Problem> = validate(&flow).into_iter().filter(|problem| problem.code == "F04").collect();
@@ -340,7 +340,7 @@ fn f07_counts_in_range_and_retries_only_back_into_an_agent() {
     forward.graph.wires[0].retry = Some(2);
     assert_problem(&one(&forward, "F07"), Severity::Error, &[wire_at("w1")], "Only a wire back into an agent's ‘start’ can retry.");
     // Nor is one into a tool node.
-    let tests = NodeKind::RunTests { title: "Tests".into(), filter: None };
+    let tests = NodeKind::RunTests { title: "Tests".into(), filter: None, command: None };
     let mut tool = grow(vec![n("t", tests)], &[("lead.then", "t.check"), ("t.no", "t.check"), ("t.yes", "r.report")]);
     tool.graph.wires[4].retry = Some(1);
     assert!(validate(&tool).iter().any(|problem| problem.message == "Only a wire back into an agent's ‘start’ can retry."));
@@ -770,7 +770,7 @@ fn f18_wait_for_all_joins_two_paths() {
 
 #[test]
 fn w01_unwired_outcomes_end_the_run() {
-    let tests = NodeKind::RunTests { title: "Tests pass?".into(), filter: None };
+    let tests = NodeKind::RunTests { title: "Tests pass?".into(), filter: None, command: None };
     let flow = grow(vec![n("t", tests)], &[("lead.then", "t.check"), ("t.yes", "r.report")]);
     assert_problem(&one(&flow, "W01"), Severity::Warning, &[node_at("t")], "‘no’ goes nowhere: when tests fail, the run ends there.");
     let command = NodeKind::RunCommand { title: "Deploy".into(), command: "make deploy".into(), timeout_secs: None };
@@ -1014,7 +1014,7 @@ fn random_kind(rng: &mut Rng, swarms: &[SwarmId]) -> NodeKind {
         8 => NodeKind::LoopUntil { condition: Condition::Contains { text: "ok".into() }, max_rounds: rng.below(25) as u8 },
         9 => NodeKind::ask_me_first("Go?"),
         10 => NodeKind::RunCommand { title: "Run".into(), command: ["", "make"][rng.below(2)].into(), timeout_secs: None },
-        11 => NodeKind::RunTests { title: "Tests".into(), filter: None },
+        11 => NodeKind::RunTests { title: "Tests".into(), filter: None, command: None },
         12 => NodeKind::Build { title: String::new(), check_only: false },
         13 => NodeKind::Commit { message: crate::model::CommitMessage::Written, push: false },
         14 => NodeKind::McpTool { title: String::new(), server: "slack".into(), tool: "post".into(), args: Map::new() },

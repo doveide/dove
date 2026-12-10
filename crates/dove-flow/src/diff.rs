@@ -229,6 +229,7 @@ fn what_it_does(node: &Node) -> String {
     match &node.kind {
         NodeKind::Agent(agent) | NodeKind::TeamLead(agent) => sentence_case_off(&agent.purpose),
         NodeKind::RunCommand { command, .. } => format!("ran {command}"),
+        NodeKind::RunTests { command: Some(command), .. } => format!("ran {command}"),
         NodeKind::RunTests { filter: Some(filter), .. } => format!("ran the tests matching {filter}"),
         NodeKind::RunTests { .. } => "ran the tests".into(),
         NodeKind::AskMeFirst { question, .. } => format!("asked “{question}”"),
@@ -458,11 +459,19 @@ fn node_changes(old: &Node, new: &Node, model_name: &dyn Fn(&str) -> String) -> 
         (NodeKind::RunCommand { command: a, .. }, NodeKind::RunCommand { command: b, .. }) if a != b => {
             out.push(changed(format!("{name} runs {b}"), format!("was {a}")));
         }
-        (NodeKind::RunTests { filter: a, .. }, NodeKind::RunTests { filter: b, .. }) if a != b => {
-            let says = |filter: &Option<String>| {
-                filter.as_deref().map_or_else(|| "every test".to_owned(), |filter| format!("tests matching {filter}"))
-            };
-            out.push(changed(format!("{name} runs {}", says(b)), format!("was {}", says(a))));
+        (NodeKind::RunTests { filter: fa, command: ca, .. }, NodeKind::RunTests { filter: fb, command: cb, .. })
+            if (fa, ca) != (fb, cb) =>
+        {
+            if fa != fb {
+                let says = |filter: &Option<String>| {
+                    filter.as_deref().map_or_else(|| "every test".to_owned(), |filter| format!("tests matching {filter}"))
+                };
+                out.push(changed(format!("{name} runs {}", says(fb)), format!("was {}", says(fa))));
+            }
+            if ca != cb {
+                let says = |command: &Option<String>| command.clone().unwrap_or_else(|| "the detected test command".to_owned());
+                out.push(changed(format!("{name} runs {}", says(cb)), format!("was {}", says(ca))));
+            }
         }
         (
             NodeKind::Branch { condition: Condition::Judge { question: qa, model: ma } },

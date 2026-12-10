@@ -46,7 +46,7 @@ fn random_kind(rng: &mut Rng, n: usize) -> NodeKind {
         2 => NodeKind::Branch { condition: Condition::Passed },
         3 => NodeKind::Parallel { lanes: 2 + rng.below(2) as u8 },
         4 => NodeKind::WaitForAll { inputs: 2 },
-        5 => NodeKind::RunTests { title: format!("Tests {n}"), filter: None },
+        5 => NodeKind::RunTests { title: format!("Tests {n}"), filter: None, command: None },
         6 => NodeKind::RunCommand { title: format!("Run {n}"), command: "make".into(), timeout_secs: None },
         7 => NodeKind::OnPrompt,
         _ => NodeKind::ReportToYou(ReportNode { chat: true, destinations: Vec::new(), when: Default::default() }),

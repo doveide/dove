@@ -1,6 +1,7 @@
 //! pytest: projects are folders with pytest configuration (`pytest.ini`,
 //! `[tool.pytest…]` in `pyproject.toml`, `[tool:pytest]` in `setup.cfg`,
-//! `[pytest]` in `tox.ini`), a `conftest.py`, or a `tests` / `test` folder
+//! `[pytest]` in `tox.ini`), a `pyproject.toml` that depends on pytest, a
+//! `conftest.py`, or a `tests` / `test` folder
 //! of `test_*.py` / `*_test.py` files, run with the project's virtualenv
 //! Python when it has one (else a real `python` / `python3` / `py` on
 //! `PATH`, never the Microsoft Store alias).
@@ -15,7 +16,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::LazyLock,
 };
 
@@ -135,16 +136,25 @@ fn folder_name(dir: &Path) -> String {
 
 /// Whether `dir` holds pytest configuration or tests.
 fn is_project(dir: &Path) -> bool {
-    let contains = |file: &str, section: &str| {
-        let path = dir.join(file);
-        path.is_file() && std::fs::read_to_string(path).is_ok_and(|text| text.contains(section))
-    };
+    let read = |file: &str| std::fs::read_to_string(dir.join(file)).ok();
+    let contains = |file: &str, section: &str| read(file).is_some_and(|text| text.contains(section));
     dir.join("pytest.ini").is_file()
         || dir.join("conftest.py").is_file()
-        || contains("pyproject.toml", "[tool.pytest")
+        || read("pyproject.toml").is_some_and(|text| text.contains("[tool.pytest") || depends_on_pytest(&text))
         || contains("setup.cfg", "[tool:pytest]")
         || contains("tox.ini", "[pytest]")
         || ["tests", "test"].iter().any(|folder| has_test_files(&dir.join(folder), 1))
+}
+
+/// Whether a `pyproject.toml` lists pytest (or a pytest plugin) as a
+/// dependency: a `"pytest…"` requirement (PEP 621, dependency groups) or a
+/// `pytest = …` key (Poetry).
+fn depends_on_pytest(pyproject: &str) -> bool {
+    pyproject
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .any(|line| line.starts_with("pytest ") || line.starts_with("pytest=") || line.contains("\"pytest") || line.contains("'pytest"))
 }
 
 /// Whether `dir` (or a folder `depth` levels below it) has `test_*.py` or
@@ -162,16 +172,47 @@ fn has_test_files(dir: &Path, depth: u32) -> bool {
     })
 }
 
-/// The Python to run pytest with: the project's virtualenv, else a real
-/// `python`, `python3` or `py` on `PATH` (not the Microsoft Store alias in
+/// The Python to run pytest with: the project's virtualenv (in a linked git
+/// worktree, such as a flow's or an agent's copy of the project, the main
+/// working tree's: a gitignored `.venv` isn't copied), else a real `python`,
+/// `python3` or `py` on `PATH` (not the Microsoft Store alias in
 /// `WindowsApps`, which only offers to install Python).
 fn python(dir: &Path) -> Option<PathBuf> {
     const VENV_PYTHONS: [&str; 3] = ["Scripts/python.exe", "bin/python", "bin/python3"];
-    [".venv", "venv", "env"]
-        .iter()
-        .flat_map(|venv| VENV_PYTHONS.iter().map(move |python| dir.join(venv).join(python)))
-        .find(|path| path.is_file())
+    let venv_python = |dir: &Path| {
+        [".venv", "venv", "env"]
+            .iter()
+            .flat_map(|venv| VENV_PYTHONS.iter().map(move |python| dir.join(venv).join(python)))
+            .find(|path| path.is_file())
+    };
+    venv_python(dir)
+        .or_else(|| main_tree_dir(dir).and_then(|main| venv_python(&main)))
         .or_else(|| ["python", "python3", "py"].into_iter().filter_map(dove_os::paths::find_program).find(|path| !is_store_alias(path)))
+}
+
+/// The folder of the main working tree that `dir` is a copy of, when `dir`
+/// is in a linked git worktree (its `.git` file says `gitdir:
+/// <repo>/.git/worktrees/<name>`, whose `commondir` leads to the main
+/// `.git`).
+fn main_tree_dir(dir: &Path) -> Option<PathBuf> {
+    let top = dir.ancestors().find(|folder| folder.join(".git").exists())?;
+    let text = std::fs::read_to_string(top.join(".git")).ok()?;
+    let git_dir = top.join(text.lines().find_map(|line| line.trim().strip_prefix("gitdir:"))?.trim());
+    let common = std::fs::read_to_string(git_dir.join("commondir")).ok()?;
+    // `<repo>/.git/worktrees/<name>/../..`, folded without resolving links
+    // (a canonical Windows path takes no `/` separators).
+    let mut main = PathBuf::new();
+    for part in git_dir.join(common.trim()).components() {
+        match part {
+            Component::ParentDir => {
+                main.pop();
+            }
+            Component::CurDir => {}
+            part => main.push(part),
+        }
+    }
+    main.pop();
+    Some(main.join(dir.strip_prefix(top).ok()?))
 }
 
 fn is_store_alias(path: &Path) -> bool {
@@ -544,6 +585,36 @@ mod tests {
         );
         assert_eq!((cases[7].package.as_str(), cases[7].module.as_str()), ("tests/unit", "test_api.py"));
         assert_eq!((cases[8].package.as_str(), cases[8].name.as_str()), ("shop", "test_smoke"));
+    }
+
+    #[test]
+    fn pyproject_dependencies_name_pytest() {
+        assert!(depends_on_pytest("[project.optional-dependencies]\ntest = [\"pytest>=8\", \"httpx\"]\n"));
+        assert!(depends_on_pytest("[dependency-groups]\ndev = [\n    'pytest-asyncio',\n]\n"));
+        assert!(depends_on_pytest("[tool.poetry.group.dev.dependencies]\npytest = \"^8.2\"\n"));
+        assert!(!depends_on_pytest("[project]\ndependencies = [\"fastapi\"]\n# pytest = later\n"));
+        let dir = std::env::temp_dir().join(format!("dove-pytest-deps-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pyproject.toml"), "[project]\nname = \"wiki\"\ndependencies = [\"pytest\"]\n").unwrap();
+        let found = is_project(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(found, "a pyproject that depends on pytest is a pytest project");
+    }
+
+    #[test]
+    fn a_worktree_runs_the_main_trees_virtualenv() {
+        let base = std::env::temp_dir().join(format!("dove-pytest-worktree-{}", std::process::id()));
+        let (main, copy) = (base.join("main"), base.join("copy"));
+        std::fs::create_dir_all(main.join(".git/worktrees/copy")).unwrap();
+        std::fs::create_dir_all(main.join("app/.venv/bin")).unwrap();
+        std::fs::create_dir_all(copy.join("app")).unwrap();
+        std::fs::write(main.join(".git/worktrees/copy/commondir"), "../..\n").unwrap();
+        std::fs::write(main.join("app/.venv/bin/python"), "").unwrap();
+        std::fs::write(copy.join(".git"), format!("gitdir: {}\n", main.join(".git/worktrees/copy").display())).unwrap();
+        let found = python(&copy.join("app"));
+        let expected = main.join("app/.venv/bin/python");
+        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!(found, Some(expected));
     }
 
     #[test]

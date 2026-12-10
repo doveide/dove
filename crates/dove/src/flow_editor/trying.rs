@@ -1075,7 +1075,7 @@ mod tests {
         let graph = Graph {
             nodes: vec![
                 node("report", NodeKind::OnPrompt),
-                node("b", NodeKind::RunTests { title: "Run tests".into(), filter: None }),
+                node("b", NodeKind::RunTests { title: "Run tests".into(), filter: None, command: None }),
                 node("start", NodeKind::OnPrompt),
                 node("a", NodeKind::Build { title: "Build".into(), check_only: false }),
             ],
