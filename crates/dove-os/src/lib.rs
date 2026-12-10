@@ -17,6 +17,7 @@ pub mod ipc;
 pub mod notify;
 pub mod open;
 pub mod paths;
+pub mod privacy;
 pub mod process;
 pub mod secrets;
 pub mod shells;

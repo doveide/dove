@@ -3,7 +3,7 @@
 //! launch · every step and what can go wrong").
 //!
 //! It fills the window between the top bar and the status bar, in three
-//! steps:
+//! steps (four on macOS):
 //!
 //! 1. **Project**: open a folder, clone one from GitHub, or make a new one
 //!    (or drop a folder anywhere on the window); a folder without git is
@@ -11,6 +11,9 @@
 //!    too.
 //! 2. **Connect a model** ([`connect`]).
 //! 3. **Who does what** ([`roles`]).
+//! 4. **Permissions** (macOS): what macOS lets Dove use, each with its
+//!    status and the button that asks for it
+//!    ([`crate::system_permissions`]). Every row may be skipped.
 //!
 //! "Open dove" opens the project (a clone still running opens when it is
 //! done); "Set this up later" leaves the window as it is. Either way
@@ -44,8 +47,9 @@ pub use self::bring::{BringDialog, BringEvent};
 pub use self::migrate::first_run_done;
 use self::{connect::Connect, roles::Lean};
 use crate::{
-    pages::settings::about,
+    pages::settings::{about, kit},
     projects::ui,
+    system_permissions::Permissions,
     theme::{Tokens, tokens, with_alpha},
 };
 
@@ -67,6 +71,27 @@ enum Step {
     Project,
     Connect,
     Roles,
+    Permissions,
+}
+
+impl Step {
+    /// The steps this Dove shows, in order: Permissions only on macOS.
+    fn shown() -> &'static [Step] {
+        if dove_os::privacy::supported() {
+            &[Step::Project, Step::Connect, Step::Roles, Step::Permissions]
+        } else {
+            &[Step::Project, Step::Connect, Step::Roles]
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Step::Project => "Project",
+            Step::Connect => "Connect a model",
+            Step::Roles => "Who does what",
+            Step::Permissions => "Permissions",
+        }
+    }
 }
 
 /// The project the first launch picked.
@@ -157,7 +182,7 @@ impl FirstRun {
         let count = dove_llm::catalog::spec::providers().login_roster().count();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(format!("Search {count} providers")));
         let key = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("Paste a key"));
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
                 if let InputEvent::Change = event {
                     cx.notify();
@@ -169,6 +194,10 @@ impl FirstRun {
                 _ => {}
             }),
         ];
+        // The Permissions step's rows turn on as macOS reports them.
+        if let Some(permissions) = Permissions::global(cx) {
+            subscriptions.push(cx.observe(&permissions, |_, _, cx| cx.notify()));
+        }
         Self {
             step: Step::Project,
             pending: None,
@@ -234,6 +263,7 @@ impl FirstRun {
         match step {
             Step::Connect => self.start_probing(cx),
             Step::Roles => self.enter_roles(cx),
+            Step::Permissions => Permissions::refresh_global(cx),
             Step::Project => {}
         }
         cx.notify();
@@ -277,44 +307,34 @@ impl FirstRun {
 
     // ----- Drawing -----
 
-    /// The three steps across the top.
-    fn steps(&self, t: &Tokens) -> Div {
-        let at = match self.step {
-            Step::Project => 0,
-            Step::Connect => 1,
-            Step::Roles => 2,
-        };
-        ["Project", "Connect a model", "Who does what"].iter().enumerate().fold(
-            div().flex().items_center().gap(px(10.)),
-            |row, (ix, label)| {
-                let badge = div().flex().flex_none().items_center().justify_center().size(px(20.)).rounded(px(10.));
-                let badge = match ix.cmp(&at) {
-                    std::cmp::Ordering::Less => {
-                        badge.bg(with_alpha(t.green, 0x2e)).child(Icon::new(IconName::Check).size(px(14.)).text_color(t.green))
-                    }
-                    std::cmp::Ordering::Equal => badge.bg(t.blue).child(
-                        div()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(gpui_kit::white())
-                            .child((ix + 1).to_string()),
-                    ),
-                    std::cmp::Ordering::Greater => badge.bg(t.veil(0x14)).child(
-                        div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_muted).child((ix + 1).to_string()),
-                    ),
-                };
-                row.when(ix > 0, |row| row.child(div().w(px(28.)).h(px(1.)).bg(t.veil(0x29)))).child(
-                    div().flex().items_center().gap(px(7.)).child(badge).child(
-                        div()
-                            .text_size(px(12.5))
-                            .line_height(px(15.))
-                            .when(ix == at, |this| this.font_weight(FontWeight::MEDIUM))
-                            .text_color(if ix <= at { t.text } else { t.text_muted })
-                            .child(*label),
-                    ),
-                )
-            },
-        )
+    /// The steps across the top. A step before the current one, and the
+    /// Permissions step once it is answered, shows a check.
+    fn steps(&self, t: &Tokens, cx: &App) -> Div {
+        let answered = Permissions::global(cx).is_some_and(|permissions| permissions.read(cx).answered());
+        let shown = Step::shown();
+        let at = shown.iter().position(|step| *step == self.step).unwrap_or(0);
+        shown.iter().enumerate().fold(div().flex().items_center().gap(px(10.)), |row, (ix, step)| {
+            let badge = div().flex().flex_none().items_center().justify_center().size(px(20.)).rounded(px(10.));
+            let number =
+                |color: Hsla| div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(color).child((ix + 1).to_string());
+            let badge = if ix < at || (*step == Step::Permissions && answered) {
+                badge.bg(with_alpha(t.green, 0x2e)).child(Icon::new(IconName::Check).size(px(14.)).text_color(t.green))
+            } else if ix == at {
+                badge.bg(t.blue).child(number(gpui_kit::white()))
+            } else {
+                badge.bg(t.veil(0x14)).child(number(t.text_muted))
+            };
+            row.when(ix > 0, |row| row.child(div().w(px(28.)).h(px(1.)).bg(t.veil(0x29)))).child(
+                div().flex().items_center().gap(px(7.)).child(badge).child(
+                    div()
+                        .text_size(px(12.5))
+                        .line_height(px(15.))
+                        .when(ix == at, |this| this.font_weight(FontWeight::MEDIUM))
+                        .text_color(if ix <= at { t.text } else { t.text_muted })
+                        .child(step.label()),
+                ),
+            )
+        })
     }
 
     fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -369,7 +389,7 @@ impl FirstRun {
                             .child("An open-source code editor with AI agents built in. There's no account: your code and your API keys stay on this computer."),
                     )
                     .child(div().h(px(30.)))
-                    .child(self.steps(&t))
+                    .child(self.steps(&t, cx))
                     .child(div().h(px(34.)))
                     .child(div().w_full().text_size(px(13.)).line_height(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_secondary).child("Start with a project"))
                     .child(div().h(px(12.)))
@@ -472,6 +492,14 @@ impl FirstRun {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = tokens(cx);
+        let project_line = self.pending.as_ref().map(|pending| {
+            let name = crate::projects::start::name_of(&pending.root);
+            match (pending.clone, pending.files) {
+                (Some(id), _) => format!("Cloning {name} · {}%", crate::projects::clone_lines(id, cx).map_or(0, |lines| lines.2)),
+                (None, Some(files)) => format!("{name} is ready · {} files", thousands(files)),
+                (None, None) => format!("{name} is ready"),
+            }
+        });
         let (status, next): (Option<String>, AnyElement) = match self.step {
             Step::Connect => {
                 let any = connect::any_connected(cx);
@@ -505,15 +533,14 @@ impl FirstRun {
                         .into_any_element(),
                 )
             }
+            Step::Roles if Step::shown().contains(&Step::Permissions) => (
+                project_line,
+                ui::blue_btn("roles-continue", "Continue", None, &t)
+                    .on_click(cx.listener(|this, _, _, cx| this.go(Step::Permissions, cx)))
+                    .into_any_element(),
+            ),
             _ => {
-                let status = self.pending.as_ref().map(|pending| {
-                    let name = crate::projects::start::name_of(&pending.root);
-                    match (pending.clone, pending.files) {
-                        (Some(id), _) => format!("Cloning {name} · {}%", crate::projects::clone_lines(id, cx).map_or(0, |lines| lines.2)),
-                        (None, Some(files)) => format!("{name} is ready · {} files", thousands(files)),
-                        (None, None) => format!("{name} is ready"),
-                    }
-                });
+                let status = project_line;
                 let label = self
                     .pending
                     .as_ref()
@@ -527,6 +554,7 @@ impl FirstRun {
             }
         };
         let back = match self.step {
+            Step::Permissions => Step::Roles,
             Step::Roles => Step::Connect,
             _ => Step::Project,
         };
@@ -545,7 +573,7 @@ impl FirstRun {
                     .items_center()
                     .pt(px(36.))
                     .pb(px(24.))
-                    .child(self.steps(&t))
+                    .child(self.steps(&t, cx))
                     .child(div().h(px(26.)))
                     .child(div().text_size(px(24.)).line_height(px(29.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title))
                     .child(div().h(px(8.)))
@@ -579,6 +607,24 @@ impl FirstRun {
                     .children(status.map(|status| div().text_size(px(12.5)).text_color(t.text_secondary).child(status)))
                     .child(next),
             )
+            .into_any_element()
+    }
+
+    /// Step 4 (macOS): the permissions' rows, by section, as Settings ›
+    /// Permissions has them.
+    fn render_permissions(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let Some(permissions) = Permissions::global(cx) else { return div().into_any_element() };
+        let permissions = permissions.read(cx);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            .w(px(680.))
+            .children(crate::system_permissions::model::SECTIONS.iter().map(|(title, listed)| {
+                let rows = listed.iter().map(|permission| crate::system_permissions::view::row(*permission, permissions, &t)).collect();
+                kit::section(*title, kit::card(rows, &t), &t)
+            }))
             .into_any_element()
     }
 
@@ -680,6 +726,16 @@ impl Render for FirstRun {
                     "Who does what",
                     "Picked from what you connected. Change any of them now, later in Settings, or per flow.",
                     640.,
+                    content,
+                    cx,
+                )
+            }
+            Step::Permissions => {
+                let content = self.render_permissions(cx);
+                self.render_page(
+                    "Let Dove use your Mac",
+                    "macOS asks you for each of these. All can wait until a feature needs them, and Settings › Permissions has the same rows.",
+                    560.,
                     content,
                     cx,
                 )

@@ -539,6 +539,8 @@ pub fn open_window(
         // Until the projects name it.
         window.set_window_title("dove");
         opened(window, cx);
+        // Coming back from System Settings, macOS's permissions are checked again.
+        crate::system_permissions::Permissions::attach(window, cx);
         let shell = cx.new(|cx| ProjectShell::new(set, persist, window, cx));
         let shown = shell.read(cx).shown_workspace().clone();
         extra(window, &shown, cx);

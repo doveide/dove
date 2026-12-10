@@ -56,6 +56,9 @@ crates/
                    commands, asking AI)
     first_run/     the first run: Flock's card and sign-in, MCP sharing, languages, theme,
                    pace, keymap presets, VS Code import, cloning; its step state machine
+    system_permissions/  the macOS permissions Dove uses: their live statuses (checked as a
+                   window becomes active), each row's chip and button, Settings › Permissions'
+                   and the first launch's rows, and the toasts that point at one
     desktop_dock/  the desktop dock: its window and drag (view.rs), snap geometry (snap.rs),
                    rows and toast events (model.rs), snap guides (overlay.rs), the Win32 side
                    (platform.rs) and Settings → Desktop dock (page.rs)
@@ -111,7 +114,7 @@ crates/
   dove-flow/       Flock flows: the node graph a user designs for Flock (types and .dove-flow format,
                    ports and wires, validation, the built-in default flow, templates, the per-user store)
   dove-os/         every operating-system primitive dove uses (processes, windows, the desktop,
-                   notifications, tray, badge, trash, open, shells, IPC): one API, with a
+                   notifications, tray, badge, trash, open, shells, IPC, privacy permissions): one API, with a
                    Windows, a macOS and a Linux implementation of each
 assets/            brand images and .ico, bundled Inter + JetBrains Mono, file-type SVGs, provider marks
 ```
