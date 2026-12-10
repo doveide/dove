@@ -110,6 +110,8 @@ jobs:
             exit 1
           fi
 
+      # --workspace, not -p dove-llm: the same feature set as the Tests step, so nothing is compiled
+      # again (#201). The other crates' lib tests run nothing; only this one is selected.
       - name: Linux legacy credential migration
         if: ${{ !cancelled() && runner.os == 'Linux' }}
-        run: keyctl session - cargo test -p dove-llm --locked --lib linux_recovers_the_real_keyutils_entry -- --ignored
+        run: keyctl session - cargo test --workspace --locked --lib linux_recovers_the_real_keyutils_entry -- --ignored
