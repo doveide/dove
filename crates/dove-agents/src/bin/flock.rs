@@ -44,7 +44,7 @@ options:
                          off, or an effort (low, medium, high, xhigh, max); default: `thinking` in config.json
   --role-map R=SEL,...   assign roles for this run (lead, worker, runner, reviewer)
   --flow FLOW            the Flock flow to run: a .dove-flow file, a saved flow's id or name, or
-                         `flock` for the built-in (default: the project's)
+                         `flock` (\"Default team\") for the built-in (default: the project's)
   --routing MODE         inherit (agents use the lead's model) or mixed (tiers by role)
   --approve MODE         yolo (default), write (ask before commands), ask (ask before edits and commands);
                          with no input a paused guard continues under yolo and stops the run otherwise
@@ -550,28 +550,36 @@ fn session_args(cli: &Cli) -> anyhow::Result<(PathBuf, Overrides, StartOptions)>
         cwd: cwd.clone(),
         model: cli.model.as_deref().map(Arc::from),
         resume: cli.resume.as_deref().map(Arc::from),
-        flow: cli.flow.as_deref().map(flow_choice).transpose()?,
+        flow: match cli.flow.as_deref() {
+            Some(arg) => Some(flow_choice(arg, &native::agent_dir().context("no configuration directory")?)?),
+            None => None,
+        },
     };
     Ok((cwd, overrides, options))
 }
 
+/// What the Flows page calls the built-in flow.
+const DEFAULT_TEAM: &str = "Default team";
+
 /// `--flow`: a `.dove-flow` file, a saved flow (by id, or by name in any
-/// case), or `flock` / `default` for the built-in Flock.
-fn flow_choice(arg: &str) -> anyhow::Result<FlowChoice> {
+/// case), or the built-in Flock (`flock`, `default`, or its names in the
+/// app: "Default team", "Flock (default)").
+fn flow_choice(arg: &str, agent_dir: &Path) -> anyhow::Result<FlowChoice> {
     let path = Path::new(arg);
     if path.is_file() {
         return Ok(FlowChoice::File(std::path::absolute(path)?));
     }
-    if matches!(arg.to_lowercase().as_str(), "flock" | "default") {
+    let builtin = [dove_flow::BUILTIN_ID, "default", DEFAULT_TEAM, dove_flow::default::NAME];
+    if builtin.iter().any(|name| name.eq_ignore_ascii_case(arg.trim())) {
         return Ok(FlowChoice::Builtin);
     }
-    let dir = native::agent_dir().context("no configuration directory")?;
-    let saved = dove_flow::FlowStore::open(&dir)
-        .list()
-        .into_iter()
-        .find(|flow| flow.id.as_str() == arg || flow.name.eq_ignore_ascii_case(arg))
-        .with_context(|| format!("no Flock flow `{arg}`: not a .dove-flow file, nor a saved flow's id or name"))?;
-    Ok(FlowChoice::Saved(saved.id.as_str().into()))
+    let saved: Vec<_> =
+        dove_flow::FlowStore::open(agent_dir).list().into_iter().filter(|flow| flow.id.as_str() != dove_flow::BUILTIN_ID).collect();
+    if let Some(flow) = saved.iter().find(|flow| flow.id.as_str() == arg || flow.name.eq_ignore_ascii_case(arg.trim())) {
+        return Ok(FlowChoice::Saved(flow.id.as_str().into()));
+    }
+    let names: Vec<&str> = std::iter::once(DEFAULT_TEAM).chain(saved.iter().map(|flow| flow.name.as_str())).collect();
+    anyhow::bail!("no Flock flow `{arg}`: not a .dove-flow file, nor a saved flow's id or name. Flows: {}", names.join(", "))
 }
 
 /// Estimated tokens (characters / 4, the context estimate's rule).
@@ -1735,10 +1743,21 @@ mod tests {
     fn the_flow_flag_takes_a_file_or_the_builtin() {
         let Ok(Parsed::Run(cli)) = args(&["--flow", "x.dove-flow", "go"]) else { panic!("parses") };
         assert_eq!(cli.flow.as_deref(), Some("x.dove-flow"));
-        assert_eq!(flow_choice("flock").unwrap(), FlowChoice::Builtin);
-        assert_eq!(flow_choice("Default").unwrap(), FlowChoice::Builtin);
+        let agent_dir = tempfile::tempdir().unwrap();
+        let choice = |arg: &str| flow_choice(arg, agent_dir.path());
+        assert_eq!(choice("flock").unwrap(), FlowChoice::Builtin);
+        assert_eq!(choice("Default").unwrap(), FlowChoice::Builtin);
+        // The Flows page's name for the built-in.
+        assert_eq!(choice("Default team").unwrap(), FlowChoice::Builtin);
+        assert_eq!(choice("flock (default)").unwrap(), FlowChoice::Builtin);
         let file = fixture("reverse-engineering.dove-flow");
-        assert!(matches!(flow_choice(file.to_str().unwrap()).unwrap(), FlowChoice::File(path) if path.is_absolute()));
+        assert!(matches!(choice(file.to_str().unwrap()).unwrap(), FlowChoice::File(path) if path.is_absolute()));
+        // A saved flow by name; an unknown one lists the flows there are.
+        let flow = dove_flow::parse(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let saved = dove_flow::FlowStore::open(agent_dir.path()).create(flow).unwrap();
+        assert_eq!(choice(&saved.name.to_uppercase()).unwrap(), FlowChoice::Saved(saved.id.as_str().into()));
+        let error = choice("Planner fan-out").unwrap_err().to_string();
+        assert!(error.contains(&format!("Flows: Default team, {}", saved.name)), "{error}");
         // A flow's events print as `{"flow": …}`.
         let event = Event::Flow(FlowEvent::Node { run: "r1".into(), node: "n4".into(), state: NodeState::Done, detail: None });
         let line: Value = serde_json::from_str(&json_line(&event).unwrap()).unwrap();
