@@ -36,6 +36,7 @@ use dove_llm::{
 mod arguments;
 pub(crate) mod auto_effort;
 mod batching;
+mod boundary;
 mod drift;
 mod guarding;
 mod learning;
@@ -624,6 +625,8 @@ pub(crate) struct Agent {
     /// Steps since the last change to the project (a reminder to reply, or
     /// make the change, when they drift into scratch work after green checks).
     drift: drift::Drift,
+    /// Unmentioned sibling folders accessed outside the task's project.
+    boundary: boundary::Boundary,
     /// The same failure again and again while it changes the same file.
     stuck: stalling::Stuck,
     approvals_requested: u64,
@@ -828,6 +831,7 @@ impl Agent {
             batches: 0,
             settled: Default::default(),
             drift: Default::default(),
+            boundary: Default::default(),
             stuck: Default::default(),
             approvals_requested: 0,
             items: 0,
@@ -998,6 +1002,7 @@ impl Agent {
             batches: 0,
             settled: Default::default(),
             drift: Default::default(),
+            boundary: Default::default(),
             stuck: Default::default(),
             approvals_requested: 0,
             items: 0,
@@ -2719,6 +2724,7 @@ impl Agent {
         self.guards.new_turn();
         self.settled.new_turn();
         self.drift.new_turn();
+        self.boundary.new_turn();
         if let Some(briefing) = self.flock_briefing() {
             self.add_user(briefing);
         }
@@ -2792,6 +2798,28 @@ impl Agent {
                 }
                 // Steps drifting from the deliverable: one reminder rides on the step.
                 self.drift.observe(&self.cwd, &self.run_ctx.scratch, &ran_calls, &mut results, settled.is_some());
+                // Reads or shell commands that wander into an unmentioned sibling folder.
+                let boundary_roots: Vec<PathBuf> = self
+                    .run_ctx
+                    .paths
+                    .iter()
+                    .flat_map(|paths| [Some(&paths.main), paths.given.as_ref(), Some(&paths.copy)].into_iter().flatten().cloned())
+                    .collect();
+                let user_prompts: Vec<String> = self
+                    .log
+                    .branch()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|entry| match &entry.body {
+                        EntryBody::Message { message: Message::User(user) } => Some(split_user_content(&user.content).0),
+                        _ => None,
+                    })
+                    .collect();
+                for notice in
+                    self.boundary.observe(&self.cwd, &boundary_roots, &self.run_ctx.scratch, &user_prompts, &ran_calls, &mut results)
+                {
+                    self.saved_notice(NoticeLevel::Warning, notice);
+                }
                 waiting::note(&ran_calls, &mut results);
                 // A tool that stopped answering, or an agent that looks stuck, waits for you.
                 let stalled = self.stalls(&ran_calls, &mut results);
