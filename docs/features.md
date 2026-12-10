@@ -712,8 +712,10 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   see exactly what an agent sent. `--stats` (without a prompt) prints the estimated token size of
   the first request by part and exits; a prompt with `--stats` is refused (exit 2) rather than
   skipped. `--flow` runs a Flock flow instead of the project's: a
-  `.dove-flow` file, a saved flow's id or name, or the built-in (`flock`, or "Default team" as
-  the Flows page calls it); a name it doesn't know lists the flows it does. The transcript
+  `.dove-flow` file, a saved flow's id or name, a flow in the project's `.dove/flows` (by name or
+  file name), or the built-in (`flock`, or "Default team" as the Flows page calls it); a name it
+  doesn't know lists the flows it does and where it looked (another project's flow is passed as
+  its file). The transcript
   shows its nodes, reports and outcome, `--json` prints its events as `{"flow": …}` lines, and
   the CLI waits for the run (not only the lead's turn); a failed or stopped run exits 1. A
   `--flow` that can't run (an unknown model, a graph that doesn't compile) exits 1 before the
