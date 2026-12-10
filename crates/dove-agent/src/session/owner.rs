@@ -90,7 +90,15 @@ impl Drop for Owned {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::{BufRead as _, BufReader, Read as _},
+        process::{Child, Command, Stdio},
+    };
+
     use super::*;
+
+    /// Set in [`AnotherProcess`]: the lock file it holds.
+    const HOLD: &str = "DOVE_OWNER_TEST_HOLD";
 
     fn scratch() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("dove-owner-{}", uuid::Uuid::now_v7()));
@@ -98,20 +106,58 @@ mod tests {
         dir
     }
 
-    /// What another process does to hold a session: its own handle on the
-    /// file, locked.
-    fn another_process(agent_dir: &Path, session: &str) -> File {
-        let path = lock_path(agent_dir, session);
+    /// Another process holding a session: this test binary run again, which
+    /// locks the file until its stdin closes. A handle in the test process
+    /// can't stand in for one: a process another test starts at that moment
+    /// gets a copy of every handle until it has started, and the lock lasts
+    /// until the last copy closes, after the test has let go of its own.
+    struct AnotherProcess(Child);
+
+    impl AnotherProcess {
+        fn holding(agent_dir: &Path, session: &str) -> Self {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "session::owner::tests::a_session_is_one_processs_at_a_time_and_free_once_that_process_lets_go",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env(HOLD, lock_path(agent_dir, session))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut said = String::new();
+            BufReader::new(child.stderr.take().unwrap()).read_line(&mut said).unwrap();
+            assert_eq!(said, "held\n", "the other process holds the session");
+            Self(child)
+        }
+
+        /// It closes the file and exits.
+        fn let_go(mut self) {
+            drop(self.0.stdin.take());
+            assert!(self.0.wait().unwrap().success());
+        }
+    }
+
+    /// [`AnotherProcess`]'s side.
+    fn hold(path: &Path) -> ! {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let file = OpenOptions::new().create(true).truncate(false).write(true).open(path).unwrap();
         file.try_lock().expect("nobody holds it yet");
-        file
+        eprintln!("held");
+        let _ = std::io::stdin().read_to_end(&mut Vec::new());
+        drop(file);
+        std::process::exit(0)
     }
 
     #[test]
     fn a_session_is_one_processs_at_a_time_and_free_once_that_process_lets_go() {
+        if let Some(path) = std::env::var_os(HOLD) {
+            hold(Path::new(&path));
+        }
         let dir = scratch();
-        let other = another_process(&dir, "s1");
+        let other = AnotherProcess::holding(&dir, "s1");
         assert_eq!(own(&dir, "s1").map(|_| ()), Err(Elsewhere), "held by a live process");
         // Other sessions are nobody's.
         let mine = own(&dir, "s2").expect("free");
@@ -121,7 +167,7 @@ mod tests {
         assert!(another_process_would_fail(&dir, "s2"), "still held through the second");
         drop(again);
         // Gone (it closed, or died: the system drops the lock with it).
-        drop(other);
+        other.let_go();
         let taken = own(&dir, "s1").expect("free again");
         drop(taken);
         assert!(!lock_path(&dir, "s1").exists(), "nothing is left behind");
