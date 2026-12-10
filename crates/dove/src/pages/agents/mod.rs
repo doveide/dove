@@ -442,6 +442,8 @@ impl AgentsPage {
     /// The board's columns: the cards shown in each, by [`Column::ALL`].
     /// The Done column is today's (or, with the history open, every done
     /// task); a search shows every task that matches, cleared ones too.
+    /// Working lists the tasks at work, then those waiting for a free slot
+    /// ([`waiting_group`]).
     fn columns(&self, cards: &[card::Card], cx: &App) -> [Vec<usize>; 4] {
         let searching = !self.query.trim().is_empty();
         let mut columns: [Vec<usize>; 4] = Default::default();
@@ -457,6 +459,7 @@ impl AgentsPage {
                 columns[column_ix(card.task.column)].push(ix);
             }
         }
+        columns[column_ix(Column::Working)].sort_by_key(|ix| cards[*ix].task.queued);
         columns
     }
 
@@ -1341,6 +1344,16 @@ fn column_ix(column: Column) -> usize {
     Column::ALL.iter().position(|c| *c == column).unwrap_or(0)
 }
 
+/// `column`'s cards split in two: those at work, which its count counts,
+/// then, in Working, those waiting for a free slot (Settings › Agents ›
+/// Tasks at once), its "Waiting for a free slot" group (#350).
+fn waiting_group(column: Column, shown: Vec<&card::Card>) -> (Vec<&card::Card>, Vec<&card::Card>) {
+    if column != Column::Working {
+        return (shown, Vec::new());
+    }
+    shown.into_iter().partition(|card| !card.task.queued)
+}
+
 /// "settings.rs and gutter.rs".
 fn names(paths: &[PathBuf]) -> String {
     let names: Vec<String> = paths
@@ -1612,6 +1625,43 @@ mod tests {
             let cards: Vec<EntityId> = page.cards(cx).iter().map(|card| card.task.session.entity_id()).collect();
             assert_eq!(cards, vec![ours.entity_id()], "its own project's task, not the front one's");
             assert_eq!(page.new_task.read(cx).project_dir(cx), PathBuf::from("/work/markdown-editor"));
+        });
+    }
+
+    /// #350: a task waiting for a free slot sits under those at work, in
+    /// Working's "Waiting for a free slot" group, which the column's count
+    /// leaves out.
+    #[test]
+    fn a_task_waiting_for_a_free_slot_has_a_group_of_its_own_under_working() {
+        let cx = gpui_test::TestAppContext::single();
+        let (window, at_work, waiting) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
+            let waiting = cx.new(|_| crate::agents::tests::session_in("/work/c-httpd"));
+            let at_work = cx.new(|_| crate::agents::tests::session_in("/work/c-httpd"));
+            let working = vec![dove_agents::Event::Status(dove_agents::Status::Working)];
+            at_work.update(cx, |session, _| crate::agents::tests::apply(session, working));
+            crate::agents::tests::install_store_with(vec![waiting.clone(), at_work.clone()], cx);
+            crate::ai::queue::tests::wait_for_a_slot(&waiting, "add a REST API", cx);
+            let project = cx.new(|cx| crate::project::Project::new(PathBuf::from("/work/c-httpd"), cx));
+            cx.set_global(PaneDeps { project: project.clone(), workspace: WeakEntity::new_invalid() });
+            let window = cx
+                .open_window(WindowOptions::default(), |window, cx| {
+                    cx.new(|cx| AgentsPage::new(PaneDeps { project, workspace: WeakEntity::new_invalid() }, window, cx))
+                })
+                .expect("the test platform opens windows");
+            (window, at_work, waiting)
+        });
+        cx.update(|cx| {
+            let page = window.read(cx).expect("the window is open");
+            let cards = page.cards(cx);
+            let columns = page.columns(&cards, cx);
+            let ids = |shown: &[&card::Card]| shown.iter().map(|card| card.task.session.entity_id()).collect::<Vec<_>>();
+            let shown: Vec<&card::Card> = columns[column_ix(Column::Working)].iter().map(|ix| &cards[*ix]).collect();
+            assert_eq!(ids(&shown), [at_work.entity_id(), waiting.entity_id()], "the one waiting comes after the one at work");
+            let (counted, group) = waiting_group(Column::Working, shown);
+            assert_eq!(ids(&counted), [at_work.entity_id()], "Working counts the task at work only");
+            assert_eq!(ids(&group), [waiting.entity_id()], "the waiting one is in its group");
         });
     }
 }

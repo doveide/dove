@@ -302,8 +302,12 @@ pub fn counts(cx: &App) -> Counts {
 
 /// [`counts`] over the tasks of the project at `root` (see [`tasks_of`]).
 pub fn counts_of(root: Option<&std::path::Path>, cx: &App) -> Counts {
-    let ours = project_filter(root);
-    AgentStore::read_global(cx).sessions().iter().filter(|session| ours(session.read(cx))).fold(Counts::default(), |counts, session| {
+    counts_where(project_filter(root), cx)
+}
+
+/// [`Counts`] over the tasks `keep` picks.
+fn counts_where(keep: impl Fn(&AgentSession) -> bool, cx: &App) -> Counts {
+    AgentStore::read_global(cx).sessions().iter().filter(|session| keep(session.read(cx))).fold(Counts::default(), |counts, session| {
         let task = summarize(session, cx);
         let needs = counts.needs + crate::approvals::cards_or_one(session.read(cx), task.column);
         // A task the budget paused has none at work, like one waiting for
@@ -311,6 +315,15 @@ pub fn counts_of(root: Option<&std::path::Path>, cx: &App) -> Counts {
         let (working, paused) = if budget::holds(session, cx) { (0, 0) } else { task.at_work(|agent| held(session, agent, cx)) };
         Counts { working: counts.working + working, paused: counts.paused + paused, needs }
     })
+}
+
+/// Agents at work on the tasks of every project but the one at `root`, as
+/// [`counts_of`] counts them: the status bar's "3 working in other
+/// projects", so a window whose own project is idle doesn't look as if
+/// nothing runs (#350).
+pub fn working_elsewhere(root: &std::path::Path, cx: &App) -> usize {
+    let ours = project_filter(Some(root));
+    counts_where(|session| !ours(session), cx).working
 }
 
 /// Whether you paused `agent` of `session`'s task (the lead's line, an
@@ -2520,6 +2533,28 @@ mod tests {
             assert!(resumes(cx), "Resume all once paused");
             super::resume(&session, None, cx);
             assert_eq!(super::counts_of(root, cx), super::Counts { working: 1, paused: 0, needs: 0 }, "working again");
+        });
+    }
+
+    /// #350: a window counts its own project's agents; those at work in
+    /// other projects are its "2 working in other projects".
+    #[test]
+    fn agents_at_work_in_other_projects_count_elsewhere() {
+        use gpui_kit::AppContext as _;
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            let task_in = |cwd: &str, status: Status, cx: &mut gpui_kit::App| {
+                let mut session = crate::agents::tests::session_in(cwd);
+                crate::agents::tests::apply(&mut session, vec![dove_agents::Event::Status(status)]);
+                cx.new(|_| session)
+            };
+            let (first, second) = (task_in("/work/tetris-wasm", Status::Working, cx), task_in("/work/tetris-wasm", Status::Working, cx));
+            let idle = task_in("/work/c-httpd", Status::Idle, cx);
+            crate::agents::tests::install_store_with(vec![first, second, idle], cx);
+            let (c_httpd, tetris) = (std::path::Path::new("/work/c-httpd"), std::path::Path::new("/work/tetris-wasm"));
+            assert_eq!(super::counts_of(Some(c_httpd), cx).working, 0, "nothing at work in its own project");
+            assert_eq!(super::working_elsewhere(c_httpd, cx), 2, "both at work in tetris-wasm");
+            assert_eq!(super::working_elsewhere(tetris, cx), 0, "its own aren't elsewhere");
         });
     }
 

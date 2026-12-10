@@ -3114,6 +3114,7 @@ impl Workspace {
             waiting: tasks::waiting_of(Some(project.root()), cx),
             needs_you,
             needs_elsewhere: tasks::needs_elsewhere(project.root(), cx),
+            working_elsewhere: tasks::working_elsewhere(project.root(), cx),
             cursor,
             indent,
             encoding,

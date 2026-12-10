@@ -31,12 +31,14 @@ pub struct StatusInfo {
     pub problems: Option<(usize, usize)>,
     /// Agents working, agents you paused, tasks waiting for a free slot
     /// (Settings › Agents › Tasks at once), and tasks waiting on you; then
-    /// tasks of the other projects waiting on you.
+    /// tasks of the other projects waiting on you, and agents at work on
+    /// them.
     pub working: usize,
     pub paused: usize,
     pub waiting: usize,
     pub needs_you: usize,
     pub needs_elsewhere: usize,
+    pub working_elsewhere: usize,
     /// The active file's caret ("Ln 44, Col 17"), indentation ("Spaces: 4"),
     /// encoding and language.
     pub cursor: Option<SharedString>,
@@ -66,6 +68,7 @@ impl StatusInfo {
             waiting: 0,
             needs_you: 0,
             needs_elsewhere: 0,
+            working_elsewhere: 0,
             cursor: None,
             indent: None,
             encoding: None,
@@ -142,6 +145,25 @@ fn agents_parts(working: usize, paused: usize, waiting: usize, needs_you: usize,
     .collect()
 }
 
+/// What the other projects' item says, in order: "1 needs you in another
+/// project" ("1 elsewhere" in a compact bar), "3 working in other
+/// projects" ("3 working elsewhere"); none counted, no part.
+fn elsewhere_parts(needs: usize, working: usize, compact: bool) -> Vec<(AgentsPart, String)> {
+    let needs = match (needs, compact) {
+        (0, _) => None,
+        (count, true) => Some(format!("{count} elsewhere")),
+        (1, false) => Some("1 needs you in another project".to_owned()),
+        (count, false) => Some(format!("{count} need you in other projects")),
+    };
+    let working = match (working, compact) {
+        (0, _) => None,
+        (count, true) => Some(format!("{count} working elsewhere")),
+        (1, false) => Some("1 working in another project".to_owned()),
+        (count, false) => Some(format!("{count} working in other projects")),
+    };
+    [(AgentsPart::NeedsYou, needs), (AgentsPart::Working, working)].into_iter().filter_map(|(part, text)| Some((part, text?))).collect()
+}
+
 /// A clickable item: hover lifts it a little, its popup open presses it.
 /// The 6px either side is the pressed fill's, taken back by the margin so
 /// the text sits where the design puts it.
@@ -200,6 +222,7 @@ impl RenderOnce for StatusBar {
             waiting,
             needs_you,
             needs_elsewhere,
+            working_elsewhere,
             cursor,
             indent,
             encoding,
@@ -282,15 +305,13 @@ impl RenderOnce for StatusBar {
                         })),
                 )
         });
-        // Tasks of other projects waiting on you (#290): the bar says so
-        // whichever project is in front, and opens the projects list, which
-        // says which and goes there.
-        let elsewhere = (needs_elsewhere > 0).then(|| {
-            let text = match (needs_elsewhere, fit.compact_bar) {
-                (count, true) => format!("{count} elsewhere"),
-                (1, false) => "1 needs you in another project".to_owned(),
-                (count, false) => format!("{count} need you in other projects"),
-            };
+        // Tasks of other projects waiting on you (#290) and agents at work
+        // there (#350): the bar says so whichever project is in front, and
+        // opens the projects list, which says which and goes there.
+        let working_elsewhere = if fit.icon_tabs { 0 } else { working_elsewhere };
+        let parts = elsewhere_parts(needs_elsewhere, working_elsewhere, fit.compact_bar);
+        let elsewhere = (!parts.is_empty()).then(|| {
+            let label = parts.iter().map(|(_, text)| text.as_str()).collect::<Vec<_>>().join(", ");
             let (popups, hover) = (popups.clone(), t.veil(0x0d));
             div()
                 .id("status-elsewhere")
@@ -305,13 +326,18 @@ impl RenderOnce for StatusBar {
                 .cursor_pointer()
                 .hover(move |this| this.bg(hover))
                 .control(accesskit::Role::Button, "Projects", &t)
-                .aria_label(text.clone())
+                .aria_label(label)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, window, cx| {
                     let _ = popups.update(cx, |popups, cx| popups.toggle(Popup::ProjectPicker, window, cx));
                 })
-                .child(kit::dot(t.yellow))
-                .child(div().text_color(t.yellow).child(text))
+                .children(parts.into_iter().flat_map(|(part, text)| {
+                    let (dot, color) = match part {
+                        AgentsPart::NeedsYou => (t.yellow, t.yellow),
+                        _ => (t.green, t.text_muted),
+                    };
+                    [kit::dot(dot).into_any_element(), div().text_color(color).child(text).into_any_element()]
+                }))
         });
         div()
             .id("status-bar")
@@ -404,7 +430,7 @@ impl RenderOnce for StatusBar {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentsPart, agents_parts};
+    use super::{AgentsPart, agents_parts, elsewhere_parts};
 
     /// #349: a task you paused reads "1 paused", not "1 agent working".
     #[test]
@@ -415,5 +441,16 @@ mod tests {
         assert_eq!(texts(agents_parts(2, 3, 1, 1, false)), ["2 agents working", "3 paused", "1 waiting", "1 needs you"]);
         assert_eq!(texts(agents_parts(2, 1, 0, 2, true)), ["2 working", "1 paused", "2 need you"]);
         assert!(agents_parts(0, 0, 0, 0, false).is_empty(), "nothing to count: no item");
+    }
+
+    /// #350: a window whose project is idle says what works in the others.
+    #[test]
+    fn agents_at_work_in_other_projects_are_said() {
+        let texts = |parts: Vec<(AgentsPart, String)>| parts.into_iter().map(|(_, text)| text).collect::<Vec<_>>();
+        assert_eq!(texts(elsewhere_parts(0, 3, false)), ["3 working in other projects"]);
+        assert_eq!(texts(elsewhere_parts(0, 1, false)), ["1 working in another project"]);
+        assert_eq!(texts(elsewhere_parts(1, 2, false)), ["1 needs you in another project", "2 working in other projects"]);
+        assert_eq!(texts(elsewhere_parts(2, 3, true)), ["2 elsewhere", "3 working elsewhere"]);
+        assert!(elsewhere_parts(0, 0, false).is_empty(), "nothing elsewhere: no item");
     }
 }

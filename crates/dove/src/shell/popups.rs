@@ -777,6 +777,9 @@ impl ShellPopups {
                         activity: match task.column {
                             Column::NeedsYou => "needs you".into(),
                             _ if paused => "paused".into(),
+                            // Waiting for a free slot, nothing at work on it
+                            // yet: the status bar's "1 waiting" (#350).
+                            _ if task.queued => "waiting".into(),
                             _ => "working".into(),
                         },
                         paused,
@@ -1188,6 +1191,14 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+/// The agents popup's footer: it pauses (or resumes) the tasks of the
+/// project it lists, not every project's (the tray's Pause all agents
+/// does), and says which: "Pause all in tetris-wasm".
+fn pause_label(resume: bool, project: &str) -> String {
+    let what = if resume { "Resume all" } else { "Pause all" };
+    if project.is_empty() { what.to_owned() } else { format!("{what} in {project}") }
+}
+
 fn file_name(path: &std::path::Path) -> String {
     path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
 }
@@ -1565,14 +1576,17 @@ impl ShellPopups {
         }
         let (pause, open) = (self.this.clone(), self.this.clone());
         let pause_target = Self::pause_target(cx);
-        let (icon, label) =
-            if matches!(pause_target, Target::ResumeAll) { (IconName::Play, "Resume all") } else { (IconName::Pause, "Pause all") };
+        let resume = matches!(pause_target, Target::ResumeAll);
+        let icon = if resume { IconName::Play } else { IconName::Pause };
+        // It pauses the shown project's tasks, and says so (#350).
+        let label = pause_label(resume, &self.project_name(cx));
         let footer = footer(&t)
             .child(
                 div()
+                    .min_w_0()
                     .id("agents-popup-pause")
                     .role(accesskit::Role::Button)
-                    .aria_label(label)
+                    .aria_label(label.clone())
                     .aria_selected(selected == slot)
                     .flex()
                     .items_center()
@@ -1582,8 +1596,8 @@ impl ShellPopups {
                     .on_click(move |_, window, cx| {
                         let _ = pause.update(cx, |this, cx| this.run(pause_target.clone(), window, cx));
                     })
-                    .child(Icon::new(icon).size(px(14.)).text_color(t.text_secondary))
-                    .child(div().text_size(px(12.)).text_color(t.text_secondary).child(label)),
+                    .child(Icon::new(icon).flex_none().size(px(14.)).text_color(t.text_secondary))
+                    .child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.text_secondary).child(label)),
             )
             .child(div().flex_1())
             .child(link("agents-popup-open", "Open Agents", selected == slot + 1, t.blue, move |window, cx| {
@@ -2173,6 +2187,15 @@ mod tests {
     use super::*;
     // Not gpui's `test` (the glob brings it): the standard one.
     use std::prelude::rust_2024::test;
+
+    /// #350: the popup's Pause all names the project it pauses, the one
+    /// its title lists.
+    #[test]
+    fn pause_all_names_the_project_it_pauses() {
+        assert_eq!(pause_label(false, "tetris-wasm"), "Pause all in tetris-wasm");
+        assert_eq!(pause_label(true, "tetris-wasm"), "Resume all in tetris-wasm");
+        assert_eq!(pause_label(false, ""), "Pause all", "no project open: every task");
+    }
 
     #[test]
     fn keys_move_round_the_ends_and_start_from_nothing_picked() {

@@ -1,10 +1,11 @@
 //! Settings › Agents › Tasks at once: a task whose prompt would make more
-//! tasks work at once than the setting allows waits in Working, its prompt
-//! held here, and starts when one of the working tasks finishes, oldest
-//! first. That is a new task's first prompt, a finished task's follow-up
-//! and a Resume alike. The held new tasks are kept on disk as they change,
-//! so a quit or a crash doesn't lose them: each comes back waiting, in its
-//! order, when its project opens again.
+//! tasks work at once than the setting allows waits under Working (in its
+//! "Waiting for a free slot" group), its prompt held here, and starts when
+//! one of the working tasks finishes, oldest first, or when you press its
+//! Start now; its Stop drops it. That is a new task's first prompt, a
+//! finished task's follow-up and a Resume alike. The held new tasks are
+//! kept on disk as they change, so a quit or a crash doesn't lose them:
+//! each comes back waiting, in its order, when its project opens again.
 
 use std::{
     path::{Path, PathBuf},
@@ -342,21 +343,49 @@ fn drain(cx: &mut App) -> bool {
         }
         let queued = cx.default_global::<Waiting>().list.remove(at);
         save(cx);
-        if let Some(session) = queued.session.upgrade() {
-            crate::tasks::budget::hold_new(&session, cx);
-            if queued.resume {
-                session.update(cx, |session, cx| session.resume_once_reopened(cx));
-            } else {
-                session.update(cx, |session, cx| session.prompt(queued.prompt, queued.attachments, cx));
-            }
-            cx.refresh_windows();
-        }
+        launch(queued, cx);
     }
+}
+
+/// Send `queued` its prompt (or its Resume): it leaves the wait and works.
+fn launch(queued: Queued, cx: &mut App) {
+    let Some(session) = queued.session.upgrade() else { return };
+    crate::tasks::budget::hold_new(&session, cx);
+    if queued.resume {
+        session.update(cx, |session, cx| session.resume_once_reopened(cx));
+    } else {
+        session.update(cx, |session, cx| session.prompt(queued.prompt, queued.attachments, cx));
+    }
+    cx.refresh_windows();
+}
+
+/// Start now: the task waiting for a free slot starts at once, one past
+/// Tasks at once; the others keep waiting in their order (#350).
+pub fn start_now(session: &Entity<AgentSession>, cx: &mut App) {
+    let id = session.entity_id();
+    let waiting = cx.default_global::<Waiting>();
+    let Some(at) = waiting.list.iter().position(|queued| queued.session.entity_id() == id && !queued.parked) else { return };
+    let queued = waiting.list.remove(at);
+    save(cx);
+    launch(queued, cx);
+}
+
+/// Stop: the task waiting for a free slot (or for your Start) leaves the
+/// wait, its prompt never sent. One that never started goes, as a first
+/// run you dismiss does: nothing of it is left to keep. A follow-up's or a
+/// Resume's chat stays as it was.
+pub fn stop(session: &Entity<AgentSession>, cx: &mut App) {
+    forget(session.entity_id(), cx);
+    let started = session.read(cx).items().iter().any(|item| matches!(item, dove_agents::Item::User { .. }));
+    if !started {
+        AgentStore::global(cx).update(cx, |store, cx| store.close(session, cx));
+    }
+    cx.refresh_windows();
 }
 
 /// Start: the task kept from before dove closed waits for a free slot now,
 /// in its place, and starts as soon as there is one.
-pub fn start_now(session: &Entity<AgentSession>, cx: &mut App) {
+pub fn unpark(session: &Entity<AgentSession>, cx: &mut App) {
     let id = session.entity_id();
     let Some(queued) = cx.default_global::<Waiting>().list.iter_mut().find(|queued| queued.session.entity_id() == id && queued.parked)
     else {
@@ -527,10 +556,15 @@ pub fn waiting_count(cx: &App, keep: impl Fn(&AgentSession) -> bool) -> usize {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::prelude::rust_2024::test;
 
     use super::*;
+
+    /// Hold `session`'s `prompt` until a free slot, whatever works now.
+    pub(crate) fn wait_for_a_slot(session: &Entity<AgentSession>, prompt: &str, cx: &mut App) {
+        hold(session, prompt.into(), Vec::new(), None, false, cx);
+    }
 
     #[test]
     fn a_task_waits_while_the_limit_works_or_another_waits() {
@@ -694,9 +728,69 @@ mod tests {
             assert_eq!(label_of(&kept_one, cx), PARKED);
             assert_eq!(label_of(&new_one, cx), waiting_label());
             assert_eq!(waiting_count(cx, |_| true), 1, "it needs you: not counted as waiting for a slot");
-            start_now(&kept_one, cx);
+            unpark(&kept_one, cx);
             assert!(!parked(&kept_one, cx));
             assert_eq!(next(parked_flags(cx)), Some(0), "started, it goes first, in its place");
+        });
+    }
+
+    /// #350: a task waiting for a free slot has Start now, which starts it
+    /// at once past Tasks at once, and Stop, which takes it out of the wait:
+    /// one that never started goes, a follow-up's chat stays.
+    #[test]
+    fn start_now_starts_a_waiting_task_and_stop_takes_it_out_of_the_wait() {
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            let new = |cx: &mut App| cx.new(|_| crate::agents::tests::session());
+            // Wired to a fake backend: what they are sent reaches their chat.
+            let live = |cx: &mut App| {
+                let (session, sent) = crate::agents::tests::live_session();
+                (cx.new(|_| session), sent)
+            };
+            let (first, (second, _second_sent), (follow_up, _follow_up_sent)) = (new(cx), live(cx), live(cx));
+            crate::agents::tests::install_store_with(vec![first.clone(), second.clone(), follow_up.clone()], cx);
+            follow_up.update(cx, |session, cx| session.prompt("fix the gutter".into(), Vec::new(), cx));
+            hold(&first, "a first task".into(), Vec::new(), None, false, cx);
+            hold(&second, "a second task".into(), Vec::new(), None, false, cx);
+            // Its follow-up waits behind them, however its chat reads now.
+            let follow = Queued {
+                session: follow_up.downgrade(),
+                prompt: "and run the tests".into(),
+                attachments: Vec::new(),
+                resume: false,
+                kept: None,
+                parked: false,
+            };
+            cx.default_global::<Waiting>().list.push(follow);
+            let said = |session: &Entity<AgentSession>, cx: &App| {
+                session
+                    .read(cx)
+                    .items()
+                    .iter()
+                    .filter_map(|item| match item {
+                        dove_agents::Item::User { text, .. } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+
+            start_now(&second, cx);
+            assert_eq!(waiting_prompt(&second, cx), None, "it left the wait");
+            assert_eq!(said(&second, cx), ["a second task"], "its prompt went at once");
+            assert_eq!(waiting_prompt(&first, cx).as_deref(), Some("a first task"), "the one before it keeps waiting");
+
+            stop(&first, cx);
+            assert_eq!(waiting_prompt(&first, cx), None);
+            let open = |session: &Entity<AgentSession>, cx: &App| {
+                AgentStore::read_global(cx).sessions().iter().any(|open| open.entity_id() == session.entity_id())
+            };
+            assert!(!open(&first, cx), "never started: nothing of it is left");
+
+            stop(&follow_up, cx);
+            assert_eq!(waiting_prompt(&follow_up, cx), None);
+            assert!(open(&follow_up, cx), "a follow-up's chat stays");
+            assert_eq!(said(&follow_up, cx), ["fix the gutter"], "its follow-up is never sent");
+            assert_eq!(waiting_count(cx, |_| true), 0);
         });
     }
 }

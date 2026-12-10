@@ -2048,24 +2048,27 @@ fn interrupted_line(session: &Entity<AgentSession>, t: &Tokens, cx: &App) -> Opt
 }
 
 /// A task Tasks at once holds: the prompt it starts with, as your bubble,
-/// and why it waits ("5 tasks at once; 5 are working"). Kept from before
-/// dove closed, it waits for you: Start sends its prompt as soon as a slot
-/// is free.
+/// and why it waits ("5 tasks at once; 5 are working"), with Start now
+/// (past Tasks at once) and Stop. Kept from before dove closed, it waits
+/// for you: Start sends its prompt as soon as a slot is free.
 pub(crate) fn held_card(held: crate::ai::queue::Held, session: &Entity<AgentSession>, t: &Tokens) -> AnyElement {
     let (head, foot) = if held.parked {
         ("Waiting for you to start it", "Start sends its prompt once a slot is free.")
     } else {
-        ("Waiting for a free slot", "It starts when one of them finishes.")
+        ("Waiting for a free slot", "It starts when one of them finishes, or now with Start now.")
     };
     let note = v_flex()
         .min_w_0()
         .gap(px(2.))
         .child(div().text_size(px(12.5)).text_color(t.text).child(head))
         .child(div().text_size(px(12.)).text_color(t.text_muted).child(format!("{}. {foot}", held.reason)));
-    let start = held.parked.then(|| {
-        let session = session.clone();
-        Btn::new("held-task-start", "Start").small().primary().on_click(move |_, _, cx| crate::ai::queue::start_now(&session, cx))
-    });
+    let (start, stop) = (session.clone(), session.clone());
+    let start = if held.parked {
+        Btn::new("held-task-start", "Start").small().primary().on_click(move |_, _, cx| crate::ai::queue::unpark(&start, cx))
+    } else {
+        Btn::new("held-task-start", "Start now").small().on_click(move |_, _, cx| crate::ai::queue::start_now(&start, cx))
+    };
+    let stop = Btn::new("held-task-stop", "Stop").small().on_click(move |_, _, cx| crate::ai::queue::stop(&stop, cx));
     v_flex()
         .id("held-task")
         .flex_none()
@@ -2081,7 +2084,7 @@ pub(crate) fn held_card(held: crate::ai::queue::Held, session: &Entity<AgentSess
                 .gap(px(7.))
                 .child(Icon::new(IconName::Clock).flex_none().mt(px(2.)).size(px(13.)).text_color(t.text_muted))
                 .child(note)
-                .children(start.map(|start| div().flex_none().ml_auto().child(start))),
+                .child(h_flex().flex_none().ml_auto().gap(px(6.)).child(start).child(stop)),
         )
         .into_any_element()
 }

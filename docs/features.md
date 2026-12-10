@@ -61,8 +61,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   most, then (on Windows and Linux, where there's no menu bar) File … Help as submenus; an
   item shows its shortcut and is greyed where it doesn't apply.
 - **Status bar** — the branch and what isn't pushed, the problems, the agents working, paused
-  and waiting on you, then the active file's line and column, indentation, encoding and
-  language. Each item opens a popup upward from it.
+  and waiting on you, what needs you and the agents working in other projects ("3 working in
+  other projects", which opens the projects list), then the active file's line and column,
+  indentation, encoding and language. Each item opens a popup upward from it.
 - **Projects** — several projects open in one window, each a live workspace of its own: its
   dock layout, terminals, builds and agent blocks keep running while another project is shown,
   and switching is instant. The top bar's **project chip** opens the **project picker**
@@ -89,11 +90,12 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   them (or the requests waiting, when there are any); the **agents manager** shows every
   session as a tree with its workers, the selected agent's task, model, usage and lineage.
   **Pause all** (the popup's footer, a task's Plan card, ⋯ on its board card, the tray) holds
-  every agent of the tasks at work before its next step, until Resume: the status bar then
-  says "1 paused" rather than "1 agent working", the popup marks each paused agent and its
-  footer becomes **Resume all**, the task's board card stays in Working reading "Paused by
-  you" with Resume (its agents "paused · by you"), and its chat's log stops its clock
-  ("Paused after 13m 21s") over a "Paused by you" card with Resume.
+  every agent of the tasks at work before its next step, until Resume; the popup's footer
+  pauses the project it lists and says so ("Pause all in dove"), the tray's every project.
+  The status bar then says "1 paused" rather than "1 agent working", the popup marks each
+  paused agent and its footer becomes **Resume all in dove**, the task's board card stays in
+  Working reading "Paused by you" with Resume (its agents "paused · by you"), and its chat's
+  log stops its clock ("Paused after 13m 21s") over a "Paused by you" card with Resume.
 - **Flock** (`crates/dove-agent`, `crates/dove-llm`) — the lead agent works alone by default and
   starts agents with `task` only for independent parts worth running in parallel or a broad
   search: `worker` (implements, with the core tools: read, edit, shell, build, web; its listed
@@ -878,8 +880,11 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     too, becomes Edit files: Ask), allowed commands (`cargo test *`, the command as written: one
     with `$(…)` or backticks in it asks), the team's
     model per role and roles of your own, context warning level, tasks at once (more wait for a
-    free slot), telling you (a notice and/or a sound when a task needs you or is ready), resume
-    interrupted tasks, Guards, Flock flows and the desktop dock.
+    free slot: on the board under Working, in a "Waiting for a free slot" group that Working's
+    count leaves out, and in their chat, each with Start now, which starts it past the limit,
+    and Stop, which drops a task that never started), telling you (a notice and/or a sound
+    when a task needs you or is ready), resume interrupted tasks, Guards, Flock flows and the
+    desktop dock.
     **All permission rules ›** opens Permission rules: everything agents may do without asking,
     what always asks and what is never allowed, for this project (saved in
     `.dove/permissions.json`, to commit and share; until you say yes for the project, only its

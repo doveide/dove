@@ -207,16 +207,26 @@ impl AgentsPage {
         match card.phase {
             Phase::Queued => {
                 body = body.child(div().text_size(px(12.)).text_color(t.text_muted).child(crate::ai::queue::label_of(&session, cx)));
-                // Kept from before dove closed: it waits for you.
-                if crate::ai::queue::parked(&session, cx) {
-                    let start = session.clone();
-                    body = body.child(
-                        Btn::new(SharedString::from(format!("start-kept-{}", session.entity_id())), "Start")
-                            .small()
-                            .primary()
-                            .on_click(move |_, _, cx| crate::ai::queue::start_now(&start, cx)),
-                    );
-                }
+                let id = session.entity_id();
+                let (start, stop) = (session.clone(), session.clone());
+                let start = if crate::ai::queue::parked(&session, cx) {
+                    // Kept from before dove closed: it waits for you.
+                    Btn::new(SharedString::from(format!("start-kept-{id}")), "Start")
+                        .small()
+                        .primary()
+                        .on_click(move |_, _, cx| crate::ai::queue::unpark(&start, cx))
+                } else {
+                    // Waiting for a free slot: it starts past Tasks at once
+                    // (#350).
+                    Btn::new(SharedString::from(format!("start-now-{id}")), "Start now")
+                        .small()
+                        .on_click(move |_, _, cx| crate::ai::queue::start_now(&start, cx))
+                };
+                // Either way it can stop before it starts.
+                let stop = Btn::new(SharedString::from(format!("stop-waiting-{id}")), "Stop")
+                    .small()
+                    .on_click(move |_, _, cx| crate::ai::queue::stop(&stop, cx));
+                body = body.child(div().flex().gap(px(6.)).child(start).child(stop));
             }
             Phase::Planning if working && card.stall.is_some() => {
                 let line = card.stall.as_ref().map(|(stall, _)| format!("Paused · {}", stall.reason())).unwrap_or_default();
