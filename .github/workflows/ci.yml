@@ -81,7 +81,7 @@ jobs:
             pkg-config cmake clang libclang-dev \
             libasound2-dev libfontconfig-dev libfreetype-dev \
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libvulkan-dev \
-            keyutils
+            keyutils lld
 
       # LLVM's linker, which ships with Rust, instead of MSVC's link.exe, as release.yml does (#187):
       # the test build links dozens of large test binaries with their PDBs (#199). Before rust-cache:
@@ -92,6 +92,13 @@ jobs:
         if: matrix.os == 'windows-2022'
         shell: bash
         run: echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld.exe" >> "$GITHUB_ENV"
+
+      # lld instead of GNU ld on Linux arm64: Rust already links with lld on Linux x64, and GNU ld
+      # makes linking the large test binaries slow (#198). Before rust-cache, as above. No
+      # rustflags are set for this target in .cargo/config.toml, so this replaces nothing.
+      - name: lld for Linux arm64
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-Clink-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
 
       # Only main saves: a pull request restores main's cache and adds none of its own. One entry
       # per job is 1.2-1.6 GB and GitHub keeps 10 GB per repository, so entries saved by pull
