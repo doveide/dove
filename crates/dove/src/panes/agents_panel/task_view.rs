@@ -1910,6 +1910,7 @@ impl Render for TaskView {
         let follow_up = held.is_some() && self.session.read(cx).items().iter().any(|item| matches!(item, Item::User { .. }));
         let (held, held_follow_up) = if follow_up { (None, held) } else { (held, None) };
         let branch = self.render_branch(&t, cx);
+        let interrupted = interrupted_line(&self.session, &t, cx);
         let keyboard = window.last_input_was_keyboard();
         let loose = match self.agent.clone() {
             None => self.render_loose_requests(keyboard, &t, cx),
@@ -2006,6 +2007,7 @@ impl Render for TaskView {
             )
             .children(held_follow_up)
             .children(loose)
+            .children(interrupted)
             .children(if self.agent.is_none() { super::queued::queued_rows(&self.session, &self.composer, &t, cx) } else { None })
             .child(div().flex_none().w_full().px(px(10.)).pb(px(10.)).child(self.composer.clone()))
             .children(busy.then(|| super::queued::hint(&t)))
@@ -2014,6 +2016,35 @@ impl Render for TaskView {
             .children(card)
             .child(drop_target(&t))
     }
+}
+
+/// The line over the box of a chat that dove's closing cut off: what it
+/// cut off and Resume, which takes the task and every agent it had at work
+/// up again (as Tasks at once allows). In a worker's chat too, where it
+/// resumes the lead.
+fn interrupted_line(session: &Entity<AgentSession>, t: &Tokens, cx: &App) -> Option<AnyElement> {
+    let cut = session.read(cx).interruption()?;
+    let session = session.clone();
+    Some(
+        h_flex()
+            .id("task-interrupted")
+            .flex_none()
+            .w_full()
+            .px(px(14.))
+            .pb(px(8.))
+            .gap(px(7.))
+            .items_center()
+            .child(Icon::new(IconName::CirclePause).flex_none().size(px(13.)).text_color(t.warning))
+            .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.text_secondary).child(cut.line()))
+            .child(
+                Btn::new("task-interrupted-resume", "Resume")
+                    .small()
+                    .primary()
+                    .tooltip(cut.hint())
+                    .on_click(move |_, _, cx| crate::ai::queue::resume_or_wait(&session, cx)),
+            )
+            .into_any_element(),
+    )
 }
 
 /// A task Tasks at once holds: the prompt it starts with, as your bubble,

@@ -52,6 +52,7 @@ fn pill(standing: &Standing, role: Option<Role>, waits: bool, t: &Tokens) -> (&'
         Standing::Done | Standing::DoneChanged(..) | Standing::ToKeep(_) => ("done", t.green),
         Standing::Failed => ("failed", t.red),
         Standing::Paused => ("paused", t.text_muted),
+        Standing::Interrupted => ("interrupted", t.warning),
         Standing::After(_) | Standing::Quiet => ("waiting", t.text_muted),
     }
 }
@@ -68,6 +69,7 @@ fn tally<'a>(rows: impl IntoIterator<Item = (&'a Standing, bool)>) -> String {
             Standing::Done | Standing::DoneChanged(..) | Standing::ToKeep(_) => "done",
             Standing::Failed => "failed",
             Standing::Paused => "paused",
+            Standing::Interrupted => "interrupted",
             Standing::After(_) | Standing::Quiet => "waiting",
         };
         match counts.iter_mut().find(|(known, _)| *known == word) {
@@ -124,7 +126,7 @@ fn what(row: &StepView, worker: Option<&AgentSession>) -> (String, bool) {
         Standing::After(role) => format!("waiting for {}", role.label()),
         Standing::ToKeep(lines) => Standing::ToKeep(*lines).label(),
         Standing::DoneChanged(added, removed) => format!("+{added} −{removed}"),
-        Standing::Failed | Standing::Paused | Standing::Done | Standing::Quiet => String::new(),
+        Standing::Failed | Standing::Paused | Standing::Interrupted | Standing::Done | Standing::Quiet => String::new(),
     };
     (line, false)
 }
