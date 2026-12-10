@@ -865,6 +865,7 @@ impl TaskView {
         let hovered = self.hovered == Some(ix);
         let confirming = self.rewind.as_ref().is_some_and(|rewind| rewind.item == item);
         let failed = self.unsent == Some(item);
+        let files = self.user_files(item, t, cx);
         let images = self.user_images(item, t, cx);
         let width = if self.agent.is_some() { 240. } else { 250. };
         let bubble = v_flex()
@@ -892,6 +893,7 @@ impl TaskView {
             .when(!quotes.is_empty(), |this| {
                 this.child(h_flex().flex_wrap().gap(px(4.)).pt(px(2.)).children(quotes.iter().map(|quote| sent_chip(quote, t))))
             })
+            .children(files)
             .children(images);
         let mut column = v_flex().w_full().items_end().gap(px(12.)).child(bubble);
         if failed {
@@ -904,6 +906,39 @@ impl TaskView {
             column = column.child(self.render_rewind_confirm(t, window, cx));
         }
         self.hover_wrapper(ix, column, cx)
+    }
+
+    /// The non-image files and folders attached to message `item`, as chips
+    /// matching the code-quote chips in the sent bubble.
+    fn user_files(&self, item: usize, t: &Tokens, cx: &App) -> Option<AnyElement> {
+        let Some(Item::User { attachments, .. }) = self.shown_items(cx).get(item) else {
+            return None;
+        };
+        let files = attached_files(attachments);
+        if files.is_empty() {
+            return None;
+        }
+        let chips = files.into_iter().map(|attachment| {
+            let name = attachment
+                .path
+                .file_name()
+                .map_or_else(|| attachment.path.to_string_lossy().into_owned(), |name| name.to_string_lossy().into_owned());
+            let icon = if attachment.path.is_dir() { IconName::Folder } else { IconName::FileText };
+            h_flex()
+                .flex_none()
+                .max_w_full()
+                .gap(px(5.))
+                .py(px(2.))
+                .pr(px(7.))
+                .pl(px(5.))
+                .rounded(px(5.))
+                .bg(with_alpha(t.blue, 0x24))
+                .text_size(px(11.5))
+                .text_color(t.blue)
+                .child(Icon::new(icon).size(px(13.)).text_color(t.blue))
+                .child(div().min_w_0().truncate().child(SharedString::from(name)))
+        });
+        Some(h_flex().w_full().flex_wrap().gap(px(4.)).pt(px(2.)).children(chips).into_any_element())
     }
 
     /// The images you pasted or attached to message `item`, in its bubble:
@@ -1187,14 +1222,15 @@ impl TaskView {
             .into_any_element()
     }
 
-    /// "Copy  Reply  Rewind to here  Retry  ⋯".
+    /// "Copy  Reply  Rewind  Retry  ⋯".
     fn reply_actions(&self, item: usize, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let text = self.shown_items(cx).get(item).and_then(item_text).unwrap_or_default().to_string();
         let copy = text.clone();
         let quote = text.clone();
         let more_bounds = self.more_bounds.clone();
         h_flex()
-            .flex_none()
+            .flex_wrap()
+            .max_w_full()
             .gap(px(1.))
             .p(px(2.))
             .rounded(px(8.))
@@ -1212,11 +1248,14 @@ impl TaskView {
             // An agent's own chat: these would rewind the task, by the
             // agent's replies.
             .when(self.agent.is_none(), |this| {
-                this.child(action("reply-rewind", IconName::Undo2, "Rewind to here", false, t).on_click(cx.listener(
-                    move |this, _: &ClickEvent, window, cx| {
-                        this.rewind_after(item, window, cx);
-                    },
-                )))
+                this.child(
+                    action("reply-rewind", IconName::Undo2, "Rewind", false, t)
+                        .aria_label("Rewind to here")
+                        .managed_tooltip(|window, cx| Tooltip::new("Rewind to here").build(window, cx))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.rewind_after(item, window, cx);
+                        })),
+                )
                 .child(action("reply-retry", IconName::RotateCcw, "Retry", false, t).on_click(cx.listener(
                     move |this, _: &ClickEvent, window, cx| {
                         this.retry(item, window, cx);
@@ -1655,6 +1694,11 @@ fn code_line(text: &SharedString, highlights: &[(Range<usize>, HighlightStyle)],
 /// break would otherwise join the lines around it.
 fn typed_lines(text: &str) -> SharedString {
     text.replace('\n', "  \n").into()
+}
+
+/// Non-image attachments on a sent user message (files and folders).
+fn attached_files(attachments: &[dove_agents::Attachment]) -> Vec<&dove_agents::Attachment> {
+    attachments.iter().filter(|attachment| !attachment.is_image()).collect()
 }
 
 /// A quote a sent message carried, as the chat box's chip showed it: icon,
@@ -2178,6 +2222,41 @@ mod tests {
         assert_eq!(steps::span(&items, &times, 2..4, false, at(99)), Duration::from_secs(35));
         assert_eq!(steps::span(&items, &times, 2..3, false, at(99)), Duration::from_secs(30));
         assert_eq!(steps::span(&items, &times, 2..4, true, at(40)), Duration::from_secs(40));
+    }
+
+    #[test]
+    fn a_stopped_turn_that_waited_on_approvals_counts_until_it_stopped() {
+        let user = Item::User { id: "u".into(), text: "run it".into(), attachments: Vec::new() };
+        let waited = Item::Tool(call(ToolKind::Execute, "$ cargo test", None, ToolStatus::Failed));
+        let items = [user, waited];
+        let times = [at(0), at(2)];
+        // Stopped at t=62s after waiting a minute on an approval: reports 62s, not 2s.
+        let took = steps::span_until(&items, &times, 1..2, false, at(99), Some(at(62)));
+        assert_eq!(took, Duration::from_secs(62));
+        assert_eq!(steps::clock(took), "1m 2s");
+    }
+
+    #[test]
+    fn sent_message_file_attachments_are_kept_separate_from_images() {
+        let attachments = vec![
+            dove_agents::Attachment {
+                path: std::path::PathBuf::from("README.md"),
+                mime: "text/markdown".into(),
+                kind: dove_agents::AttachmentKind::File,
+            },
+            dove_agents::Attachment {
+                path: std::path::PathBuf::from("shot.png"),
+                mime: "image/png".into(),
+                kind: dove_agents::AttachmentKind::Image,
+            },
+            dove_agents::Attachment {
+                path: std::path::PathBuf::from("notes.py"),
+                mime: "text/plain".into(),
+                kind: dove_agents::AttachmentKind::File,
+            },
+        ];
+        let files: Vec<&str> = super::attached_files(&attachments).into_iter().filter_map(|a| a.path.to_str()).collect();
+        assert_eq!(files, ["README.md", "notes.py"]);
     }
 
     #[test]

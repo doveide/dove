@@ -538,7 +538,6 @@ impl ChatHistory {
     fn render_row(&self, ix: usize, chat: &Chat, now: i64, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let selected = self.selected == Some(ix);
         let current = self.current.as_ref() == Some(&chat.id);
-        let group: SharedString = format!("chat-row-{ix}").into();
         let mut meta: Vec<String> = Vec::with_capacity(3);
         if let Some(model) = &chat.model {
             meta.push(model.to_string());
@@ -563,31 +562,14 @@ impl ChatHistory {
                 .border_color(t.accent_border)
                 .child(Input::new(&renaming.input).appearance(false).px_0().py_0().text_size(px(13.)))
                 .into_any_element(),
-            None => h_flex()
+            None => div()
                 .min_w_0()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .text_size(px(13.))
-                        .text_color(t.text)
-                        .child(chat.title.clone()),
-                )
-                .when(current, |this| {
-                    this.child(
-                        div()
-                            .flex_none()
-                            .px(px(6.))
-                            .rounded(px(10.))
-                            .bg(t.accent_tint)
-                            .text_size(px(10.5))
-                            .text_color(t.accent)
-                            .child("open here"),
-                    )
-                })
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .text_size(px(13.))
+                .text_color(t.text)
+                .child(chat.title.clone())
                 .into_any_element(),
         };
         let action = |id: &'static str, icon: IconName, tip: &'static str| {
@@ -609,7 +591,6 @@ impl ChatHistory {
         let open_chat = chat.clone();
         h_flex()
             .id(("chat-row", ix))
-            .group(group.clone())
             .w_full()
             .h(px(ROW_H))
             .flex_none()
@@ -627,22 +608,37 @@ impl ChatHistory {
             }))
             .child(
                 v_flex().flex_1().min_w_0().gap(px(3.)).child(title).child(
-                    div()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .text_size(px(11.5))
-                        .text_color(t.text_muted)
-                        .child(meta.join(" · ")),
+                    h_flex()
+                        .min_w_0()
+                        .gap(px(6.))
+                        .when(current, |this| {
+                            this.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(5.))
+                                    .rounded(px(10.))
+                                    .bg(t.accent_tint)
+                                    .text_size(px(10.))
+                                    .text_color(t.accent)
+                                    .child("open here"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .text_size(px(11.5))
+                                .text_color(t.text_muted)
+                                .child(meta.join(" · ")),
+                        ),
                 ),
             )
-            .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(when(chat.updated_at, now)))
-            .child(
+            .child(if selected {
                 h_flex()
                     .flex_none()
                     .gap(px(2.))
-                    .opacity(if selected { 1. } else { 0. })
-                    .group_hover(group, |this| this.opacity(1.))
                     .child(action("chat-rename", IconName::Pencil, "Rename").on_click(cx.listener(
                         move |this, _: &ClickEvent, window, cx| {
                             cx.stop_propagation();
@@ -654,8 +650,11 @@ impl ChatHistory {
                             cx.stop_propagation();
                             this.confirm_delete(&delete_chat, window, cx);
                         },
-                    ))),
-            )
+                    )))
+                    .into_any_element()
+            } else {
+                div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(when(chat.updated_at, now)).into_any_element()
+            })
             .into_any_element()
     }
 

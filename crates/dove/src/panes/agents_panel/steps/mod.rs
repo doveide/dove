@@ -800,7 +800,22 @@ pub(super) fn header(steps: &[Step], items: &[Item], live: bool, open: bool, too
 /// When the work of `range` started and how long it took: from the
 /// message that set it off (else its first item) to the item after it
 /// (else its last item's end, or now while it is at work).
+#[cfg(test)]
 pub(super) fn span(items: &[Item], times: &[SystemTime], range: Range<usize>, live: bool, now: SystemTime) -> Duration {
+    span_until(items, times, range, live, now, None)
+}
+
+/// Like [`span`], taking the timestamp when the turn stopped or ended
+/// (`ended_at`) so a turn stopped after waiting on approvals reports the full
+/// time until it stopped instead of stopping at the last tool's creation time.
+pub(super) fn span_until(
+    items: &[Item],
+    times: &[SystemTime],
+    range: Range<usize>,
+    live: bool,
+    now: SystemTime,
+    ended_at: Option<SystemTime>,
+) -> Duration {
     let at = |ix: usize| times.get(ix).copied();
     // Over the blank answers models send before a call, to your message.
     let before = (0..range.start).rev().find(|ix| !matches!(&items[*ix], Item::Assistant { text, .. } if text.trim().is_empty()));
@@ -820,7 +835,11 @@ pub(super) fn span(items: &[Item], times: &[SystemTime], range: Range<usize>, li
         next.and_then(|_| at(range.end)).or_else(|| {
             let last = range.end.checked_sub(1)?;
             let took = call_at(items, last).and_then(|call| call.duration).unwrap_or_default();
-            at(last).map(|time| time + took)
+            let call_end = at(last).map(|time| time + took);
+            match (call_end, ended_at) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            }
         })
     };
     end.and_then(|end| end.duration_since(start).ok()).unwrap_or_default()

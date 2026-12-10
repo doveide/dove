@@ -620,10 +620,10 @@ impl TaskView {
             .or_else(|| crate::approvals::guard_pause(&approval.title).map(str::to_owned))
             .unwrap_or_else(|| approval.title.to_string());
         let why = firing.map(crate::panes::agent::guard_reason).filter(|why| !why.is_empty()).or_else(|| approval.detail.clone());
-        let who = tasks::request_parts(&approval.title, None)
+        let agent = tasks::request_parts(&approval.title, None)
             .agent
-            .and_then(|name| tasks::find_agent(session.subagents(), &name).map(|agent| agent.name.clone()))
-            .unwrap_or_else(|| tasks::LEAD_NAME.to_owned());
+            .and_then(|name| tasks::find_agent(session.subagents(), &name).map(|agent| agent.name.clone()));
+        let corner = guard_pause_corner(agent.as_deref());
         let button = |option: &str, label: &'static str, primary: bool| {
             approval.options.iter().any(|known| known.id.as_ref() == option).then(|| {
                 let (session, id, option): (Entity<AgentSession>, Arc<str>, Arc<str>) =
@@ -657,9 +657,7 @@ impl TaskView {
                             .child(SharedString::from(format!("Guard · {what}"))),
                     )
                     .child(div().flex_1())
-                    .child(
-                        div().flex_none().text_size(px(11.)).text_color(t.text_muted).child(SharedString::from(format!("paused {who}"))),
-                    ),
+                    .child(div().flex_none().text_size(px(11.)).text_color(t.text_muted).child(SharedString::from(corner))),
             )
             .children(
                 why.map(|why| div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(SharedString::from(why))),
@@ -958,6 +956,15 @@ pub(super) fn run_outcome(output: &str, status: ToolStatus) -> String {
     }
 }
 
+/// Corner label on a guard pause card: names the paused subagent, or just
+/// `"paused"` for the lead / solo task (never `"paused AI"`).
+fn guard_pause_corner(agent: Option<&str>) -> String {
+    match agent {
+        Some(name) => format!("paused {name}"),
+        None => "paused".to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use dove_agents::{Status, ToolStatus};
@@ -1015,5 +1022,11 @@ mod tests {
     fn a_test_run_says_how_many_passed() {
         assert_eq!(run_outcome("running 12 tests\ntest result: ok. 12 passed; 0 failed", ToolStatus::Done), "12 passed");
         assert_eq!(run_outcome("", ToolStatus::Failed), "failed");
+    }
+
+    #[test]
+    fn guard_pause_corner_names_subagents_without_saying_paused_ai() {
+        assert_eq!(super::guard_pause_corner(None), "paused");
+        assert_eq!(super::guard_pause_corner(Some("Worker")), "paused Worker");
     }
 }

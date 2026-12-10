@@ -752,6 +752,10 @@ pub struct AgentSession {
     /// When each thinking item got its last words: its thought ends there,
     /// not when the next item comes (after a stop that is your next message).
     thought_ends: HashMap<ItemId, SystemTime>,
+    /// When a working/waiting turn ended (idle, done, failed, stopped), keyed
+    /// by the last item in the transcript at that moment so stopped turns that
+    /// waited on approvals count their full wall time.
+    turn_ends: HashMap<ItemId, SystemTime>,
     /// When each call that waited (for your answer, or behind one asking
     /// you) started running: its live time counts from there.
     ran_from: HashMap<ItemId, SystemTime>,
@@ -923,6 +927,7 @@ impl AgentSession {
             outbox: Vec::new(),
             times: Vec::new(),
             thought_ends: HashMap::new(),
+            turn_ends: HashMap::new(),
             ran_from: HashMap::new(),
             pending_composer_text: None,
             pending_rewind: None,
@@ -1259,6 +1264,11 @@ impl AgentSession {
     /// When thinking item `id` streamed its last words, live.
     pub fn thought_end(&self, id: &ItemId) -> Option<SystemTime> {
         self.thought_ends.get(id).copied()
+    }
+
+    /// When a turn ended right after item `id`, live.
+    pub fn turn_end(&self, id: &ItemId) -> Option<SystemTime> {
+        self.turn_ends.get(id).copied()
     }
 
     /// When call `id` started running after it waited, live.
@@ -2334,6 +2344,9 @@ impl AgentSession {
         // it keeps is not on its way any more, and what a stopped or
         // failed turn took but never answered was not read.
         if !self.is_working() {
+            if was_working && let Some(last) = self.items.last() {
+                self.turn_ends.insert(last.id().clone(), SystemTime::now());
+            }
             applied.queue = self.deliveries.turn_ended(matches!(self.status, Status::Idle | Status::Failed(_)));
         }
         applied
