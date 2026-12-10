@@ -910,7 +910,7 @@ impl FilePanel {
             }
             return;
         };
-        let format = formatter.format(cx);
+        let format = formatter.format(crate::shell::indent::indent_of(self, cx), cx);
         let late = cx.background_executor().timer(FORMAT_ON_SAVE_WAIT);
         self.saving = cx.spawn_in(window, async move |this, cx| {
             let formatted = smol::future::or(format, async {
@@ -1356,7 +1356,7 @@ impl FilePanel {
         let Some(doc) = self.server_that(LspDocument::has_formatting, "format documents", window, cx) else {
             return;
         };
-        let format = doc.format(cx);
+        let format = doc.format(crate::shell::indent::indent_of(self, cx), cx);
         self.lsp_request = cx.spawn_in(window, async move |this, cx| {
             if let Err(err) = format.await {
                 let _ = this.update_in(cx, |this, window, cx| {
@@ -1381,7 +1381,7 @@ impl FilePanel {
             let last = rope.offset_to_point(selected.end).row;
             rope.line_start_offset(first)..rope.line_end_offset(last)
         };
-        let format = doc.format_range(range, cx);
+        let format = doc.format_range(range, crate::shell::indent::indent_of(self, cx), cx);
         self.lsp_request = cx.spawn_in(window, async move |this, cx| {
             if let Err(err) = format.await {
                 let _ = this.update_in(cx, |this, window, cx| {

@@ -72,6 +72,7 @@ use gpui_kit::*;
 use crate::{
     panes::{language_for, problems},
     settings::Settings,
+    shell::indent::Indent,
     toolchains,
     workspace::Workspace,
 };
@@ -678,8 +679,10 @@ impl LspDocument {
     /// Format the file as the server would (`textDocument/formatting`): its
     /// edits land in the editor as one undo step. Resolves with whether
     /// there was anything to change.
-    pub fn format(&self, cx: &mut App) -> Task<Result<bool>> {
-        self.provider.format(cx)
+    /// `indent` is the file pane's (`shell::indent::indent_of`): the server
+    /// is asked to keep it rather than impose its own default.
+    pub fn format(&self, indent: Indent, cx: &mut App) -> Task<Result<bool>> {
+        self.provider.formatting(None, indent, cx)
     }
 
     /// Whether the server can format a part of a file (Format Selection):
@@ -692,8 +695,8 @@ impl LspDocument {
     /// Format the bytes `range` of the file as the server would, one undo
     /// step like `format`. Resolves with whether there was anything to
     /// change.
-    pub fn format_range(&self, range: std::ops::Range<usize>, cx: &mut App) -> Task<Result<bool>> {
-        self.provider.format_range(range, cx)
+    pub fn format_range(&self, range: std::ops::Range<usize>, indent: Indent, cx: &mut App) -> Task<Result<bool>> {
+        self.provider.formatting(Some(range), indent, cx)
     }
 
     /// The characters that open signature help and those that ask again
@@ -1694,25 +1697,16 @@ impl DocProvider {
         cx.background_executor().spawn(async move { Ok(outline::of_response(request.await?, &rope, info.encoding)) })
     }
 
-    fn format(&self, cx: &mut App) -> Task<Result<bool>> {
-        self.formatting(None, cx)
-    }
-
-    fn format_range(&self, range: std::ops::Range<usize>, cx: &mut App) -> Task<Result<bool>> {
-        self.formatting(Some(range), cx)
-    }
-
     /// Ask the server to format the whole file, or the bytes `range` of it,
     /// and apply its edits if the file has not changed meanwhile.
-    fn formatting(&self, range: Option<std::ops::Range<usize>>, cx: &mut App) -> Task<Result<bool>> {
+    fn formatting(&self, range: Option<std::ops::Range<usize>>, indent: Indent, cx: &mut App) -> Task<Result<bool>> {
         let Some((client, info)) = self.running(cx) else {
             return Task::ready(Err(anyhow!("the language server is not running")));
         };
         let Some(rope) = self.synced(cx) else {
             return Task::ready(Err(anyhow!("the language server has not opened the file yet")));
         };
-        // The file panes' indent.
-        let options = lsp::FormattingOptions { tab_size: 4, insert_spaces: true, ..Default::default() };
+        let options = formatting_options(indent);
         type Edits = std::result::Result<Option<Vec<lsp::TextEdit>>, dove_lsp::Error>;
         // A server without range formatting formats the whole file: its
         // edits are made only when they change nothing outside the range's
@@ -1811,6 +1805,13 @@ impl DocProvider {
             Ok(())
         })
     }
+}
+
+/// The options a formatting request sends: the file's indent, so a server
+/// without its own config (`.clang-format`, `.editorconfig`, prettier's)
+/// keeps the indent the file has.
+fn formatting_options(indent: Indent) -> lsp::FormattingOptions {
+    lsp::FormattingOptions { tab_size: indent.size as u32, insert_spaces: !indent.tabs, ..Default::default() }
 }
 
 impl HoverProvider for DocProvider {
@@ -2531,6 +2532,14 @@ mod tests {
 
     fn range(a: (u32, u32), b: (u32, u32)) -> lsp::Range {
         lsp::Range::new(lsp::Position::new(a.0, a.1), lsp::Position::new(b.0, b.1))
+    }
+
+    #[test]
+    fn formatting_follows_the_files_indent() {
+        let two = formatting_options(Indent { tabs: false, size: 2 });
+        assert_eq!((two.tab_size, two.insert_spaces), (2, true));
+        let tabs = formatting_options(Indent { tabs: true, size: 8 });
+        assert_eq!((tabs.tab_size, tabs.insert_spaces), (8, false));
     }
 
     #[test]
