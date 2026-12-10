@@ -758,8 +758,12 @@ mod tests {
     }
 
     fn serve_on(address: &str, answers: Vec<(Vec<u8>, Duration)>) -> Option<(u16, std::sync::mpsc::Receiver<String>)> {
-        use std::io::{BufRead, BufReader};
         let listener = std::net::TcpListener::bind(address).ok()?;
+        Some(serve_listener(listener, answers))
+    }
+
+    fn serve_listener(listener: std::net::TcpListener, answers: Vec<(Vec<u8>, Duration)>) -> (u16, std::sync::mpsc::Receiver<String>) {
+        use std::io::{BufRead, BufReader};
         let port = listener.local_addr().unwrap().port();
         let (asked, requests) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -774,7 +778,39 @@ mod tests {
                 std::thread::sleep(hold);
             }
         });
-        Some((port, requests))
+        (port, requests)
+    }
+
+    /// Reserve `127.0.0.1:port` without calling `listen`, so connections to
+    /// IPv4 fail and no concurrent test or process can bind that port while
+    /// the returned socket is alive. Returns `None` if IPv4 already answers
+    /// or holds `port`.
+    fn reserve_ipv4_unlistening(port: u16) -> Option<tokio::net::TcpSocket> {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        let socket = tokio::net::TcpSocket::new_v4().ok()?;
+        socket.bind(addr).ok()?;
+        // Binding 127.0.0.1 can still succeed on Windows when another process
+        // listens on 0.0.0.0 without SO_EXCLUSIVEADDRUSE; confirm nothing answers.
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
+            return None;
+        }
+        Some(socket)
+    }
+
+    /// Bind `[::1]:0` on a port where `127.0.0.1` is free and reserved
+    /// against concurrent binds. Returns `None` when IPv6 loopback is
+    /// unavailable on this host.
+    fn bind_ipv6_only() -> Option<(std::net::TcpListener, tokio::net::TcpSocket)> {
+        let mut held = Vec::new();
+        for _ in 0..64 {
+            let listener = std::net::TcpListener::bind("[::1]:0").ok()?;
+            let port = listener.local_addr().unwrap().port();
+            if let Some(guard) = reserve_ipv4_unlistening(port) {
+                return Some((listener, guard));
+            }
+            held.push(listener);
+        }
+        panic!("could not find an IPv6 loopback port free on IPv4 after 64 tries");
     }
 
     fn once(bytes: &[u8]) -> (Vec<u8>, Duration) {
@@ -916,13 +952,24 @@ mod tests {
     /// on some systems) is asked there.
     #[test]
     fn a_server_on_ipv6_only_is_asked_there() {
-        let Some((port, requests)) = serve_on("[::1]:0", vec![once(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")]) else {
+        let Some((listener, _ipv4_guard)) = bind_ipv6_only() else {
             eprintln!("no IPv6 loopback here; skipped");
             return;
         };
+        let (port, requests) = serve_listener(listener, vec![once(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")]);
+        // While `_ipv4_guard` is held, nothing else can bind `127.0.0.1:port`
+        // and hijack the IPv4-first connect attempt.
+        assert!(reserve_ipv4_unlistening(port).is_none());
         let (page, _) = ask(port, &mut || false);
         assert_eq!(page, FirstPage::Answered(format!("GET http://localhost:{port}/ → 200 OK")));
         assert_eq!(requests.try_iter().collect::<Vec<_>>(), ["GET / HTTP/1.1"]);
+    }
+
+    #[test]
+    fn reserve_ipv4_unlistening_rejects_an_in_use_port() {
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = busy.local_addr().unwrap().port();
+        assert!(reserve_ipv4_unlistening(port).is_none());
     }
 
     #[test]
