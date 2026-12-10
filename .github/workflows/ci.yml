@@ -5,7 +5,11 @@
 name: CI
 
 on:
+  # Closing or merging a pull request starts a run in the same concurrency group, which
+  # cancels the pull request's queued or running run; that run then skips its jobs. Needs no
+  # token, so it works for forks too (#421).
   pull_request:
+    types: [opened, synchronize, reopened, closed]
   push:
     branches: [main]
 
@@ -22,6 +26,8 @@ env:
 jobs:
   check:
     name: ${{ matrix.name }}
+    # The closed event's run only cancels the earlier one (#421).
+    if: github.event.action != 'closed'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
