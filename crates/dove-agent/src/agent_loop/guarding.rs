@@ -14,7 +14,7 @@ use super::{Agent, Block, text_of, tool_calls};
 use crate::{
     guards::{
         behaviour::{self, Planned, Ran, Sighting},
-        engine::{Act, CORRECTION, FIRING_ENTRY, GuardBook, Guards, dropped, pause_question, user_direction},
+        engine::{Act, CORRECTION, FIRING_ENTRY, GuardBook, Guards, dropped, message_answer, pause_question, user_direction},
         judge,
     },
     session::{Entry, EntryBody},
@@ -276,14 +276,16 @@ impl Agent {
                 self.add_correction(correction);
                 Guarded::Retry
             }
-            Act::Pause { firing, sighting } => match self.guard_pause(firing, sighting) {
-                GuardAnswer::Continue => Guarded::Go,
-                GuardAnswer::ChangeApproach(text) => {
+            Act::Pause { firing, sighting } => match self.guard_pause(firing, sighting, true) {
+                Answered::Go => Guarded::Go,
+                Answered::Correct(text) => {
                     self.drop_step(model, message, &dropped_items, &mut []);
                     self.add_correction(text);
+                    // A message that answered the pause follows its correction.
+                    self.deliver_steering();
                     Guarded::Retry
                 }
-                GuardAnswer::Stop => Guarded::Stop,
+                Answered::Stop => Guarded::Stop,
             },
         }
     }
@@ -491,10 +493,10 @@ impl Agent {
             match stuck {
                 Some(_) if self.stuck.holding() => {}
                 Some((file, edits, line)) => stop = self.stuck_pause(&file, edits, &line),
-                None => match self.guard_pause(firing, sighting) {
-                    GuardAnswer::Continue => {}
-                    GuardAnswer::ChangeApproach(text) => correction.get_or_insert_with(String::new).push_str(&text),
-                    GuardAnswer::Stop => stop = true,
+                None => match self.guard_pause(firing, sighting, false) {
+                    Answered::Go => {}
+                    Answered::Correct(text) => correction.get_or_insert_with(String::new).push_str(&text),
+                    Answered::Stop => stop = true,
                 },
             }
         }
@@ -502,8 +504,8 @@ impl Agent {
     }
 
     /// Hold everything and ask the user: Continue / Change approach / Stop.
-    /// Returns the answer; for a change, the correction to add.
-    fn guard_pause(&mut self, mut firing: GuardFiring, sighting: Option<Sighting>) -> GuardAnswer {
+    /// `held`: the paused step hasn't run (it is dropped unless it goes on).
+    fn guard_pause(&mut self, mut firing: GuardFiring, sighting: Option<Sighting>, held: bool) -> Answered {
         self.approvals_requested += 1;
         let id: Arc<str> = match &self.agent_name {
             Some(name) => format!("{name}-guard-{}", self.approvals_requested).into(),
@@ -534,7 +536,7 @@ impl Agent {
             (None, true) => {
                 // Nobody can answer: never spend on silently.
                 self.notice(NoticeLevel::Warning, format!("Stopped by guard “{}”: {} (no one to ask).", firing.name, firing.summary));
-                return self.guard_answered(firing, sighting, GuardAnswer::Stop);
+                return self.guard_answered(firing, sighting, GuardAnswer::Stop, held);
             }
             _ => {
                 (self.emit)(Event::ApprovalRequested(approval));
@@ -557,9 +559,10 @@ impl Agent {
                     _ => GuardAnswer::Stop,
                 };
             }
-            // A steer is a change of approach; it is delivered as itself.
+            // A message sent meanwhile answers it, and is delivered as itself
+            // after the correction that says so.
             if !self.steering.is_empty() {
-                break GuardAnswer::ChangeApproach(String::new());
+                break GuardAnswer::Message;
             }
             if let Some(message) = self.next(None) {
                 self.background(message);
@@ -573,30 +576,39 @@ impl Agent {
         if !self.abort.is_aborted() {
             self.set_status(Status::Working);
         }
-        self.guard_answered(firing, sighting, answer)
+        self.guard_answered(firing, sighting, answer, held)
     }
 
     /// Record the answer on the firing (shown again, saved) and in the
-    /// guard's state; a change of approach becomes the correction text.
-    fn guard_answered(&mut self, mut firing: GuardFiring, sighting: Option<Sighting>, answer: GuardAnswer) -> GuardAnswer {
+    /// guard's state; a change of approach, or a message that answered it,
+    /// becomes the correction text.
+    fn guard_answered(&mut self, mut firing: GuardFiring, sighting: Option<Sighting>, answer: GuardAnswer, held: bool) -> Answered {
         self.guards.answered(&firing, sighting.as_ref(), &answer);
-        let answer = match answer {
-            GuardAnswer::ChangeApproach(text) => {
-                let direction = user_direction(&firing, &text);
-                firing.message = direction.clone();
-                firing.answer = Some(GuardAnswer::ChangeApproach(text));
-                GuardAnswer::ChangeApproach(direction)
-            }
-            other => {
-                firing.answer = Some(other.clone());
-                other
-            }
+        let answered = match &answer {
+            GuardAnswer::Continue => Answered::Go,
+            GuardAnswer::ChangeApproach(text) => Answered::Correct(user_direction(&firing, text)),
+            GuardAnswer::Message => Answered::Correct(message_answer(&firing, held)),
+            GuardAnswer::Stop => Answered::Stop,
         };
+        if let Answered::Correct(direction) = &answered {
+            firing.message = direction.clone();
+        }
+        firing.answer = Some(answer);
         if firing.response == GuardResponse::Pause {
             self.guard_emit(&firing);
         }
-        answer
+        answered
     }
+}
+
+/// What the turn does once a guard's pause is answered.
+enum Answered {
+    /// The step goes on as it was.
+    Go,
+    /// The correction to add (the held step is dropped).
+    Correct(String),
+    /// The turn ends.
+    Stop,
 }
 
 /// The guards of an agent before it is set up.

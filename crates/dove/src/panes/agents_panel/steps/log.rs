@@ -13,7 +13,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use dove_agents::{Item, ItemId};
+use dove_agents::{GuardFiring, Item, ItemId};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -39,6 +39,8 @@ use crate::{
 enum Chip {
     File(PathBuf, Option<(usize, usize)>),
     Command(SharedString, Option<Badge>, End),
+    /// A guard's pause, by its guard's name, and how it was answered.
+    Pause(SharedString, Badge),
 }
 
 /// A log's lines, read off its session.
@@ -120,7 +122,7 @@ impl TaskView {
                 {
                     set.read(cx).recount(&mut files, range.clone(), cx);
                 }
-                chips(files.into_iter().map(|file| (file.path, (file.added, file.removed))).collect(), &steps, items)
+                chips(files.into_iter().map(|file| (file.path, (file.added, file.removed))).collect(), &steps, items, session.guards())
             };
             let shown = |step: &Step| step.shows_body || (step.opens && self.open_steps.contains(&(from, step.item)));
             let bodies =
@@ -305,10 +307,14 @@ impl TaskView {
         div().w_full().py(px(4.)).child(row).into_any_element()
     }
 
-    /// The chips under a folded log: "gutter.rs +4 −1  cargo check passed".
+    /// The chips under a folded log: "gutter.rs +4 −1  cargo check passed",
+    /// and under them each guard's pause with how it was answered.
     fn render_chips(&self, key: (From, usize), chips: Vec<Chip>, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let mut row = h_flex().w_full().pl(px(21.)).gap(px(7.)).overflow_hidden();
+        let mut row_used = false;
+        let mut pauses: Vec<AnyElement> = Vec::new();
         for (ix, chip) in chips.into_iter().enumerate() {
+            row_used |= !matches!(chip, Chip::Pause(..));
             match chip {
                 Chip::File(path, counts) => {
                     let name = SharedString::from(super::file_name(&path));
@@ -339,9 +345,24 @@ impl TaskView {
                         .children(badge.map(|badge| badge_view(&badge, t)))
                         .children(end_view(&end, t).filter(|_| !matches!(end, End::Took(_))));
                 }
+                Chip::Pause(name, badge) => pauses.push(
+                    h_flex()
+                        .w_full()
+                        .pl(px(21.))
+                        .gap(px(7.))
+                        .overflow_hidden()
+                        .child(
+                            Icon::new(IconName::ShieldQuestionMark)
+                                .size(px(icon_size(IconName::ShieldQuestionMark)))
+                                .text_color(t.text_muted),
+                        )
+                        .child(div().flex_none().text_size(px(11.5)).text_color(t.text_secondary).child(name))
+                        .child(badge_view(&badge, t))
+                        .into_any_element(),
+                ),
             }
         }
-        row.into_any_element()
+        v_flex().w_full().gap(px(4.)).when(row_used, |this| this.child(row)).children(pauses).into_any_element()
     }
 
     pub(in crate::panes::agents_panel) fn toggle_log(&mut self, key: (From, usize), live: bool, cx: &mut Context<Self>) {
@@ -418,8 +439,8 @@ fn last_of_turn(items: &[Item], end: usize) -> bool {
 
 /// The chips of a folded log: the files it `changed` with their lines and
 /// its last command; a log that changed nothing and ran nothing, the files
-/// it read.
-fn chips(changed: Vec<(PathBuf, (usize, usize))>, steps: &[Step], items: &[Item]) -> Vec<Chip> {
+/// it read. After them, each guard's pause and how it was answered.
+fn chips(changed: Vec<(PathBuf, (usize, usize))>, steps: &[Step], items: &[Item], firings: &[GuardFiring]) -> Vec<Chip> {
     const FILES: usize = 4;
     let mut chips: Vec<Chip> = changed.into_iter().take(FILES).map(|(path, counts)| Chip::File(path, Some(counts))).collect();
     if let Some(step) = steps.iter().rev().find(|step| step.kind == console::ID) {
@@ -450,6 +471,7 @@ fn chips(changed: Vec<(PathBuf, (usize, usize))>, steps: &[Step], items: &[Item]
         }
         chips = read.into_iter().take(FILES).map(|path| Chip::File(path, None)).collect();
     }
+    chips.extend(guard::answered_pauses(steps, items, firings).into_iter().map(|(name, badge)| Chip::Pause(name, badge)));
     chips
 }
 

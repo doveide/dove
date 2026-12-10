@@ -60,6 +60,7 @@ pub(crate) fn outcome(firing: &GuardFiring, call: Option<&ToolCall>) -> String {
             None => "paused · needs you".into(),
             Some(GuardAnswer::Continue) => "paused · you let it go on".into(),
             Some(GuardAnswer::ChangeApproach(_)) => "paused · you changed its approach".into(),
+            Some(GuardAnswer::Message) => "paused · your message answered it".into(),
             Some(GuardAnswer::Stop) => "paused · you stopped it".into(),
         },
     }

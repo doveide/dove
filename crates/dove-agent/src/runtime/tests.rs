@@ -4787,6 +4787,71 @@ fn a_pattern_guard_rewinds_an_edit_before_it_runs() {
     assert_eq!(h.branch().iter().filter(|body| matches!(body, EntryBody::Message { message: Message::User(_) })).count(), 1);
 }
 
+/// A message sent now (a steer) while a project guard's pause holds a
+/// command answers the pause: the held command never runs, the correction
+/// says the user's message answered it (never a "different approach" they
+/// didn't pick), and the message follows it in the very next request, so
+/// no step is taken, and thrown away, without it.
+#[test]
+fn a_message_sent_during_a_guard_pause_answers_it_and_is_delivered_at_once() {
+    const FOLLOW_UP: &str = "Also print how many notes matched.";
+    let runs = Arc::new(AtomicUsize::new(0));
+    let tool_runs = runs.clone();
+    let mut setup = Setup::new(move |ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        let last = user_texts(ctx).pop().unwrap_or_default();
+        if last == FOLLOW_UP {
+            reply(sink, vec![text("2 notes matched.")], StopReason::Stop);
+        } else if last.starts_with("<dove-guard") {
+            reply(sink, vec![call("c2", "bash", json!({ "command": "echo another way" }))], StopReason::ToolUse);
+        } else if !results(ctx).is_empty() {
+            reply(sink, vec![text("Done.")], StopReason::Stop);
+        } else {
+            reply(sink, vec![call("c1", "bash", json!({ "command": "set -e; DEMO=$(mktemp -d); rm -rf \"$DEMO\"" }))], StopReason::ToolUse);
+        }
+    });
+    setup.tools = Some(Box::new(move || vec![Arc::new(RunTool { runs: tool_runs.clone() }) as Arc<dyn Tool>]));
+    let mut h = Harness::start_with_files(
+        setup,
+        &[(
+            ".dove/guards/no-rm-rf.md",
+            "---\ncondition: 'rm\\s+-rf'\nscope: tool:bash\nladder: [pause]\n---\nDon't delete with `rm -rf`.\n",
+        )],
+    );
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "run the search demo".into(), attachments: Vec::new() });
+    h.until("the guard's pause", |event| matches!(event, Event::ApprovalRequested(a) if a.id.starts_with("guard-")));
+    h.send(Command::Steer { text: FOLLOW_UP.into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+
+    assert_eq!(runs.load(Ordering::SeqCst), 0, "nothing ran: the held command was dropped");
+    let requests: Vec<Context> = h.requests().into_iter().filter(|ctx| !is_title(ctx)).collect();
+    assert_eq!(requests.len(), 2, "the step after the pause has the message");
+    let texts = user_texts(&requests[1]);
+    let [.., correction, message] = texts.as_slice() else { panic!("{texts:?}") };
+    assert_eq!(message, FOLLOW_UP, "the message follows the correction");
+    assert!(
+        correction.contains("guard=\"no-rm-rf\"")
+            && correction.contains("answered the pause")
+            && !correction.contains("different approach"),
+        "{correction}"
+    );
+    let skipped = requests.iter().flat_map(results).any(|(_, text, _)| text.starts_with("Not run: a message from the user"));
+    assert!(!skipped, "no step was taken without the message");
+    let firings: Vec<_> = h
+        .seen
+        .iter()
+        .filter_map(|event| match event {
+            Event::Guard(firing) => Some((firing.guard.to_string(), firing.response, firing.answer.clone())),
+            _ => None,
+        })
+        .collect();
+    use dove_agent_model::{GuardAnswer, GuardResponse::Pause};
+    assert_eq!(firings, [("no-rm-rf".to_owned(), Pause, None), ("no-rm-rf".to_owned(), Pause, Some(GuardAnswer::Message))]);
+}
+
 /// The light model's draft of a guard from the user's correction.
 const DRAFT: &str = r#"{"id": "no-rm-build", "name": "Keep the build folder", "description": "The user cleans with cargo clean",
  "kind": "pattern", "condition": ["rm\\s+-rf\\s+build"], "scope": ["tool:bash"], "ladder": ["rewind", "pause"],

@@ -145,6 +145,9 @@ pub enum GuardAnswer {
     Continue,
     /// Drop the held step; the text is the user's direction.
     ChangeApproach(String),
+    /// A message the user sent while it waited answered it: the correction
+    /// says so and the message follows as itself.
+    Message,
     /// End the turn.
     Stop,
 }
