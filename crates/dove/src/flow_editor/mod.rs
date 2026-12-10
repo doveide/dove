@@ -1148,8 +1148,9 @@ impl FlowEditor {
         self.show_menu(items, at, 260., window, cx);
     }
 
-    /// A node's problem Fix: use the same model through another provider,
-    /// connect its provider, pick another model, or turn the node off.
+    /// A node's problem Fix: rename an agent whose name won't do, use the
+    /// same model through another provider, connect its provider, pick
+    /// another model, or turn the node off.
     fn problem_menu(&mut self, node: NodeId, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = &self.session else { return };
         let doc = session.doc.clone();
@@ -1157,6 +1158,15 @@ impl FlowEditor {
         let this = cx.entity().downgrade();
         let catalog = models::catalog();
         let mut items = Vec::new();
+        // An agent with no name, a taken one or another's (F11).
+        if doc.read(cx).node_problems(&node).iter().any(|problem| problem.code == "F11") {
+            let (doc, inspector, node) = (doc.clone(), session.inspector.clone(), node.clone());
+            items.push(MenuItem::new("Rename").kbd("F2").icon(IconName::PencilLine).on_select(move |window, cx| {
+                doc.update(cx, |doc, cx| doc.select(Selection::node(node.clone()), cx));
+                let inspector = inspector.clone();
+                window.defer(cx, move |window, cx| inspector.update(cx, |inspector, cx| inspector.focus_name(window, cx)));
+            }));
+        }
         if let Some(selector) = models::node_model(&found.kind)
             && let Some(model) = catalog.find(&selector)
         {

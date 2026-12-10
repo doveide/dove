@@ -629,6 +629,7 @@ impl FlowDoc {
             }
         }
         let id = self.ids.node();
+        let kind = edit::with_free_role(&self.flow, kind);
         let node = Node { name: String::new(), color: None, off: false, id: id.clone(), at, kind };
         let wires = wires
             .into_iter()
