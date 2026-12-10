@@ -7,12 +7,15 @@
 //! Reads ([`get`], [`value`]) come from a cache that needs no `cx`; writes
 //! ([`set`]) go to the file, then bump [`Changed`] so whoever observes it
 //! redraws, and run the setting's `on_change`. The cache reloads when one of
-//! these files is saved in dove's editor ([`file_saved`]) or on [`reload`].
+//! these files is saved in dove's editor ([`file_saved`]), on [`reload`], and
+//! while the Settings page shows, when one was written outside dove
+//! ([`reload_if_moved`]).
 
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex},
+    time::SystemTime,
 };
 
 use anyhow::Result;
@@ -55,13 +58,26 @@ pub struct Changed {
 
 impl Global for Changed {}
 
+/// A settings file's modified time and length when dove read it (None:
+/// there was none), to tell a write from outside dove since.
+type Stamp = Option<(SystemTime, u64)>;
+
+fn stamp(path: &Path) -> Stamp {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.modified().ok()?, metadata.len()))
+}
+
 #[derive(Default)]
 struct Cache {
     /// The whole user settings.json, once read.
     user: Option<Values>,
+    /// The user file's stamp when [`Self::user`] was read.
+    user_stamp: Stamp,
     /// Each project's `.dove/settings.json` (empty when it has none, or
     /// when it can't be read).
     projects: HashMap<PathBuf, Values>,
+    /// Each project file's stamp when it was read or written.
+    project_stamps: HashMap<PathBuf, Stamp>,
     /// Why a project's file can't be read, while it can't.
     project_errors: HashMap<PathBuf, String>,
     /// What the user file and each project file held when dove first read
@@ -102,6 +118,8 @@ pub fn user_file() -> PathBuf {
 fn with_user<R>(f: impl FnOnce(&Values, &Values) -> R) -> R {
     let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if cache.user.is_none() {
+        // Taken before the read: a write in between shows as moved.
+        cache.user_stamp = stamp(&user_file());
         let read = super::user_values();
         cache.launch_user.get_or_insert_with(|| read.clone());
         cache.user = Some(read);
@@ -114,8 +132,14 @@ fn with_project<R>(root: &Path, f: impl FnOnce(&Values, &Values) -> R) -> R {
     let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let cache = &mut *cache;
     let errors = &mut cache.project_errors;
+    let stamps = &mut cache.project_stamps;
     let values = cache.projects.entry(root.to_path_buf()).or_insert_with(|| {
-        let read = if has_project_settings(root) { read_object(&project_file(root)) } else { Ok(Values::new()) };
+        let read = if has_project_settings(root) {
+            stamps.insert(root.to_path_buf(), stamp(&project_file(root)));
+            read_object(&project_file(root))
+        } else {
+            Ok(Values::new())
+        };
         read.unwrap_or_else(|why| {
             errors.insert(root.to_path_buf(), why);
             Values::new()
@@ -312,6 +336,7 @@ fn write_project(setting: &Setting, root: &Path, value: Option<Value>) -> Result
     }
     let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     cache.projects.insert(root.to_path_buf(), values);
+    cache.project_stamps.insert(root.to_path_buf(), stamp(&path));
     cache.project_errors.remove(root);
     Ok(())
 }
@@ -340,6 +365,7 @@ pub fn reload(cx: &mut App) {
         let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         cache.user = None;
         cache.projects.clear();
+        cache.project_stamps.clear();
         cache.project_errors.clear();
     }
     changed(cx);
@@ -347,6 +373,25 @@ pub fn reload(cx: &mut App) {
         if let Some(run) = setting.on_change {
             run(cx);
         }
+    }
+}
+
+/// Whether the project at `root`'s settings file was written since dove
+/// read it (or wrote it itself).
+fn project_moved(root: &Path, was: &Stamp) -> bool {
+    has_project_settings(root) && stamp(&project_file(root)) != *was
+}
+
+/// Read every settings file again when one dove read was written outside
+/// it since (another editor, a script, a pull): what is shown follows.
+pub fn reload_if_moved(cx: &mut App) {
+    let moved = {
+        let cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        (cache.user.is_some() && stamp(&user_file()) != cache.user_stamp)
+            || cache.project_stamps.iter().any(|(root, was)| project_moved(root, was))
+    };
+    if moved {
+        reload(cx);
     }
 }
 
@@ -579,5 +624,27 @@ mod tests {
         assert!(!Path::new("dove-ssh:box").exists(), "no folder made where dove runs");
         assert_eq!(with_project(root, |values, _| values.clone()), Values::new());
         assert_eq!(project_error(root), None);
+    }
+
+    #[test]
+    fn a_settings_file_written_outside_dove_is_noticed_and_doves_own_write_is_not() {
+        let root = std::env::temp_dir().join(format!("dove-project-settings-moved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".dove")).unwrap();
+        let file = project_file(&root);
+        std::fs::write(&file, "{\"editor.tab_size\": 2}").unwrap();
+        let moved = || {
+            let cache = CACHE.lock().unwrap();
+            project_moved(&root, cache.project_stamps.get(&root).unwrap())
+        };
+        assert_eq!(with_project(&root, |values, _| values.clone()), obj(json!({"editor.tab_size": 2})));
+        assert!(!moved(), "just read");
+        write_project(&TAB, &root, Some(json!(8))).unwrap();
+        assert!(!moved(), "dove wrote it itself");
+        // Another editor, a script: a different length is a different stamp
+        // whatever the clock's resolution.
+        std::fs::write(&file, "{\"editor.tab_size\": 16}").unwrap();
+        assert!(moved(), "written outside dove");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

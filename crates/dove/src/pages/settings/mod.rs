@@ -84,6 +84,9 @@ const CONTENT_PAD: (f32, f32, f32) = (28., 40., 56.);
 /// How long a jump to a setting (Board › Flows, "Raise the budget") keeps
 /// its section at the top while the page above it still fills in.
 const GOTO_HOLD: Duration = Duration::from_millis(1500);
+/// How often the page looks whether a settings file was written outside
+/// dove while it shows.
+const WATCH_EVERY: Duration = Duration::from_secs(1);
 
 /// Once at startup: settings.json's schema for the JSON server's hints, and
 /// General › Check for updates (the gear's Check for updates row and About
@@ -117,6 +120,9 @@ pub struct SettingsView {
     later: Vec<&'static str>,
     import: Option<Entity<import::ImportDialog>>,
     _subscriptions: Vec<Subscription>,
+    /// While the page shows, settings.json edited in another editor or by a
+    /// script shows here.
+    _watch: Task<()>,
 }
 
 impl SettingsView {
@@ -132,6 +138,19 @@ impl SettingsView {
             }),
             cx.observe_global::<store::Changed>(|_, cx| cx.notify()),
         ];
+        let watch = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(WATCH_EVERY).await;
+                let alive = this.update(cx, |this, cx| {
+                    if this.deps.workspace.upgrade().is_some_and(|workspace| workspace.read(cx).shown_view() == ViewKind::Settings) {
+                        store::reload_if_moved(cx);
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
         Self {
             deps,
             focus_handle: cx.focus_handle(),
@@ -146,6 +165,7 @@ impl SettingsView {
             later: Vec::new(),
             import: None,
             _subscriptions: subscriptions,
+            _watch: watch,
         }
     }
 

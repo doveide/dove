@@ -9,7 +9,7 @@ use chrono::{Datelike as _, Local, NaiveDate};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon,
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -490,24 +490,95 @@ fn kit_tag(text: impl Into<SharedString>, t: &Tokens) -> Div {
 
 // ----- The limits' steppers -----
 
-/// The next amount up or down from `value`: dollars by one up to $10,
-/// then by five; 0 is no limit.
+/// Below a dollar, a limit steps through these (in cents).
+const CENT_STEPS: [i64; 4] = [5, 10, 25, 50];
+
+/// The next amount up or down from `value`: $0.05, $0.10, $0.25 and $0.50
+/// below a dollar, then dollars by one up to $10, then by five; 0 is no
+/// limit.
 pub fn step(value: f64, up: bool) -> f64 {
-    let value = (value.max(0.) * 100.).round() / 100.;
-    if up {
-        if value < 10. { value.floor() + 1. } else { (value / 5.).floor() * 5. + 5. }
-    } else if value <= 10. {
-        (value.ceil() - 1.).max(0.)
+    let cents = (value.max(0.) * 100.).round() as i64;
+    let next = if up {
+        match CENT_STEPS.iter().find(|&&step| step > cents) {
+            Some(&step) => step,
+            None if cents < 1000 => (cents / 100 + 1) * 100,
+            None => (cents / 500 + 1) * 500,
+        }
+    } else if cents <= 100 {
+        CENT_STEPS.iter().rev().find(|&&step| step < cents).copied().unwrap_or(0)
+    } else if cents <= 1000 {
+        (cents - 1) / 100 * 100
     } else {
-        (value / 5.).ceil() * 5. - 5.
+        (cents - 1) / 500 * 500
+    };
+    next as f64 / 100.
+}
+
+/// A typed limit in dollars: "$0.05", "0.05", "1,000"; blank, "0" or "No
+/// limit" is no limit (0). Kept to the cent.
+pub fn parse_limit(text: &str) -> Result<f64, String> {
+    let cleaned = text.trim().trim_start_matches('$').trim().replace(',', "");
+    if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("no limit") {
+        return Ok(0.);
+    }
+    match cleaned.parse::<f64>() {
+        Ok(value) if value.is_finite() && (value == 0. || value >= 0.01) => Ok((value * 100.).round() / 100.),
+        _ => Err("Type an amount in dollars, like $0.05, or 0 for no limit.".into()),
     }
 }
 
-fn money_stepper(row: &RowCx, unit: &'static str, cx: &mut App) -> AnyElement {
+/// A limit's typed amount, kept between frames under its stepper's key.
+struct MoneyField {
+    input: Entity<InputState>,
+    _events: Subscription,
+    /// The stored value the field last showed, so a change from elsewhere
+    /// (the − and +, settings.json edited) replaces the text while the field
+    /// isn't being typed in.
+    shown: Option<f64>,
+}
+
+/// The field of the limit `id`: Enter or leaving it writes a valid amount
+/// in `scope`; while typing, the limit in use stays.
+fn money_field(id: &'static str, scope: Scope, window: &mut Window, cx: &mut App) -> Entity<MoneyField> {
+    window.use_keyed_state(SharedString::from(format!("money-field-{id}")), cx, move |window, cx| {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("No limit"));
+        let events = cx.subscribe_in(&input, window, move |this: &mut MoneyField, input, event: &InputEvent, _, cx| {
+            let enter = matches!(event, InputEvent::PressEnter { .. });
+            let blur = matches!(event, InputEvent::Blur);
+            if (enter || blur)
+                && let Ok(next) = parse_limit(&input.read(cx).value())
+                && store::shown(id, &scope).as_f64().unwrap_or(0.) != next
+            {
+                store::set(id, &scope, (next > 0.).then(|| json!(next)), cx);
+            }
+            if blur {
+                // The field shows the limit in use again (a refused amount
+                // goes, a valid one is written as stored: "$0.05").
+                this.shown = None;
+            }
+            if enter || blur || matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        MoneyField { input, _events: events, shown: None }
+    })
+}
+
+fn money_stepper(row: &RowCx, unit: &'static str, window: &mut Window, cx: &mut App) -> AnyElement {
     let t = tokens(cx);
     let id = row.setting.id;
     let value = row.value.as_f64().unwrap_or(0.);
     let scope = row.scope.clone();
+    let field = money_field(id, scope.clone(), window, cx);
+    let input = field.read(cx).input.clone();
+    let focused = input.read(cx).focus_handle(cx).is_focused(window);
+    if !focused && field.read(cx).shown != Some(value) {
+        let text = if value > 0. { super::usd_short(value) } else { String::new() };
+        input.update(cx, |input, cx| input.set_value(text, window, cx));
+        field.update(cx, |field, _| field.shown = Some(value));
+    }
+    let typed = input.read(cx).value().to_string();
+    let bad = focused && parse_limit(&typed).is_err();
     let bump = move |up: bool| {
         let scope = scope.clone();
         move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -527,6 +598,8 @@ fn money_stepper(row: &RowCx, unit: &'static str, cx: &mut App) -> AnyElement {
             .hover(|this| this.bg(t.veil(0x0a)))
             .child(Icon::new(icon).size(px(size)).text_color(t.text_secondary))
     };
+    // Room for the amount and the caret after it, or for "No limit".
+    let width = if typed.is_empty() { 46. } else { typed.chars().map(|c| if c.is_ascii_digit() { 8. } else { 4.5 }).sum::<f32>() + 8. };
     div()
         .id(SharedString::from(format!("money-{id}")))
         .flex()
@@ -535,23 +608,33 @@ fn money_stepper(row: &RowCx, unit: &'static str, cx: &mut App) -> AnyElement {
         .h(px(28.))
         .rounded(px(6.))
         .bg(t.veil(0x0a))
-        .border_1()
-        .border_color(t.veil(0x1a))
+        .when(bad, |this| this.border(px(1.5)).border_color(t.red))
+        .when(!bad, |this| this.border_1().border_color(t.veil(0x1a)))
         .child(
             button("minus", IconName::Minus, 16.)
                 .control(accesskit::Role::Button, format!("Lower the {}", limit_name(unit)), &t)
                 .on_click(bump(false)),
         )
-        .child(div().flex().items_center().gap(px(4.)).h(px(26.)).px(px(8.)).border_l_1().border_r_1().border_color(t.veil(0x14)).map(
-            |this| {
-                if value > 0. {
-                    this.child(div().text_size(px(12.5)).text_color(t.text).child(super::usd_short(value)))
-                        .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(unit))
-                } else {
-                    this.child(div().text_size(px(12.5)).text_color(t.text_muted).child("No limit"))
-                }
-            },
-        ))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .h(px(26.))
+                .px(px(8.))
+                .border_l_1()
+                .border_r_1()
+                .border_color(t.veil(0x14))
+                .child(
+                    div()
+                        .w(px(width))
+                        .text_color(if bad { t.red } else { t.text })
+                        .child(Input::new(&input).appearance(false).px_0().py_0().text_size(px(12.5))),
+                )
+                .when(!typed.is_empty(), |this| {
+                    this.child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(unit))
+                }),
+        )
         .child(
             button("plus", IconName::Plus, 15.)
                 .control(accesskit::Role::Button, format!("Raise the {}", limit_name(unit)), &t)
@@ -565,8 +648,8 @@ fn limit_name(unit: &str) -> &'static str {
     if unit == "a day" { "daily limit" } else { "limit per task" }
 }
 
-pub fn daily_stepper(row: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
-    money_stepper(row, "a day", cx)
+pub fn daily_stepper(row: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
+    money_stepper(row, "a day", window, cx)
 }
 
 /// Under the daily limit's description, once one is set: what it can't
@@ -577,8 +660,8 @@ pub fn daily_unpriced(_: &RowCx, cx: &mut App) -> Option<AnyElement> {
     unpriced_note("spend-limit-unpriced", cx, &tokens(cx)).map(IntoElement::into_any_element)
 }
 
-pub fn task_stepper(row: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
-    money_stepper(row, "a task", cx)
+pub fn task_stepper(row: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
+    money_stepper(row, "a task", window, cx)
 }
 
 // ----- Prices -----
@@ -855,15 +938,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn limits_step_by_a_dollar_then_by_five() {
-        assert_eq!(step(0., true), 1.);
+    fn limits_step_by_cents_below_a_dollar_then_by_a_dollar_then_by_five() {
+        assert_eq!(step(0., true), 0.05, "a cheap model's task costs cents");
+        assert_eq!(step(0.05, true), 0.1);
+        assert_eq!(step(0.1, true), 0.25);
+        assert_eq!(step(0.25, true), 0.5);
+        assert_eq!(step(0.5, true), 1.);
+        assert_eq!(step(0.03, true), 0.05, "a typed amount steps to the next step");
+        assert_eq!(step(0.75, true), 1.);
         assert_eq!(step(5., true), 6.);
         assert_eq!(step(10., true), 15.);
         assert_eq!(step(15., false), 10.);
         assert_eq!(step(10., false), 9.);
-        assert_eq!(step(1., false), 0., "down to no limit");
+        assert_eq!(step(1., false), 0.5);
+        assert_eq!(step(0.75, false), 0.5);
+        assert_eq!(step(0.1, false), 0.05);
+        assert_eq!(step(0.05, false), 0., "down to no limit");
+        assert_eq!(step(0.03, false), 0.);
         assert_eq!(step(2.5, true), 3.);
+        assert_eq!(step(1.5, false), 1.);
         assert_eq!(step(12., false), 10.);
+    }
+
+    #[test]
+    fn a_typed_limit_takes_cents() {
+        assert_eq!(parse_limit("0.05"), Ok(0.05));
+        assert_eq!(parse_limit(" $0.05 "), Ok(0.05));
+        assert_eq!(parse_limit("$1,000"), Ok(1000.));
+        assert_eq!(parse_limit("2.499"), Ok(2.5), "kept to the cent");
+        assert_eq!(parse_limit(""), Ok(0.), "blank is no limit");
+        assert_eq!(parse_limit("0"), Ok(0.));
+        assert_eq!(parse_limit("No limit"), Ok(0.));
+        for bad in ["cheap", "-1", "0.001", "inf", "NaN"] {
+            assert!(parse_limit(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
