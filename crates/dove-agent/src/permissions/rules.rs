@@ -494,22 +494,52 @@ pub fn allowing<'a>(mut patterns: impl Iterator<Item = &'a String>, line: &str) 
 /// The ways Always allow offers to allow `command` from now on, narrowest
 /// first: the exact command, the program and its subcommand with anything
 /// after it (`cargo bench *`), any command of the program (`cargo *`).
-/// Labels and patterns.
-pub fn command_widths(command: &str) -> Vec<(String, String)> {
-    let Some(segment) = segments(command).into_iter().find(|segment| command_category(&words(segment)).is_some()) else {
-        return Vec::new();
+/// Labels and the patterns of each: a chain (`a && b`) asks unless every
+/// command in it is allowed, so its widths name each of them.
+pub fn command_widths(command: &str) -> Vec<(String, Vec<String>)> {
+    let mut commands: Vec<Vec<String>> = Vec::new();
+    let mut exact: Vec<String> = Vec::new();
+    for segment in segments(command) {
+        let words = words(&segment);
+        let segment = normalize(&segment);
+        if command_category(&words).is_some() && !exact.contains(&segment) {
+            commands.push(words);
+            exact.push(segment);
+        }
+    }
+    let [words] = commands.as_slice() else {
+        if exact.is_empty() {
+            return Vec::new();
+        }
+        let mut names: Vec<String> = Vec::new();
+        for words in &commands {
+            let name = program(&words[0]);
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        let label = format!("Any {} command", list(&names));
+        return vec![("This exact command".to_owned(), exact), (label, names.iter().map(|name| format!("{name} *")).collect())];
     };
-    let words = words(&segment);
-    let mut out = vec![("This exact command".to_owned(), normalize(&segment))];
+    let mut out = vec![("This exact command".to_owned(), exact)];
     let Some(first) = words.first() else { return out };
     let name = program(first);
     if let Some(sub) = words.get(1).filter(|word| !word.starts_with('-') && words.len() > 2) {
-        out.push((format!("{name} {sub}, anything after it"), format!("{name} {sub} *")));
+        out.push((format!("{name} {sub}, anything after it"), vec![format!("{name} {sub} *")]));
     }
     if words.len() > 1 {
-        out.push((format!("Any {name} command"), format!("{name} *")));
+        out.push((format!("Any {name} command"), vec![format!("{name} *")]));
     }
     out
+}
+
+/// `a`, `a or b`, `a, b or c`.
+fn list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+    }
 }
 
 /// How many times each pattern let a call through, and what ran without
@@ -653,11 +683,20 @@ mod tests {
 
     #[test]
     fn always_allow_offers_three_widths() {
-        let widths: Vec<String> = command_widths("cargo bench -p dove-git gutter").into_iter().map(|(_, pattern)| pattern).collect();
-        assert_eq!(widths, ["cargo bench -p dove-git gutter", "cargo bench *", "cargo *"]);
-        assert_eq!(command_widths("cd crates && cargo test")[0].1, "cargo test");
+        let widths: Vec<Vec<String>> = command_widths("cargo bench -p dove-git gutter").into_iter().map(|(_, patterns)| patterns).collect();
+        assert_eq!(widths, [vec!["cargo bench -p dove-git gutter"], vec!["cargo bench *"], vec!["cargo *"]]);
+        assert_eq!(command_widths("cd crates && cargo test")[0].1, ["cargo test"]);
         assert_eq!(command_widths("ls").len(), 1);
         assert_eq!(command_widths("cargo bench -p dove-git gutter")[1].0, "cargo bench, anything after it");
+    }
+
+    #[test]
+    fn always_allow_on_a_chain_covers_every_command_in_it() {
+        let widths = command_widths("python3 -m py_compile notes.py && python3 notes.py add hi && echo ok && cat notes.json");
+        let labels: Vec<&str> = widths.iter().map(|(label, _)| label.as_str()).collect();
+        assert_eq!(labels, ["This exact command", "Any python3, echo or cat command"]);
+        assert_eq!(widths[0].1, ["python3 -m py_compile notes.py", "python3 notes.py add hi", "echo ok", "cat notes.json"]);
+        assert_eq!(widths[1].1, ["python3 *", "echo *", "cat *"]);
     }
 
     #[test]

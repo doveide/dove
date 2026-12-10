@@ -59,6 +59,21 @@ pub fn program(command: &str) -> String {
     }
 }
 
+/// What you said no to, for a sentence: a command's program and
+/// subcommand ("cargo bench"); a chain (`a && b`), its line, cut short.
+fn refused(command: &str) -> String {
+    /// Characters of a chain shown.
+    const CHARS: usize = 60;
+    if !command.contains(['&', '|', ';']) {
+        return program(command);
+    }
+    let line = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(CHARS) {
+        Some((at, _)) => format!("{}…", line[..at].trim_end()),
+        None => line,
+    }
+}
+
 /// What a rule names, for a sentence: `rm -rf *` → `rm -rf`.
 fn named(pattern: &str) -> &str {
     pattern.strip_suffix(" *").unwrap_or(pattern)
@@ -106,7 +121,7 @@ pub fn render_outcome(
                             .line_height(px(15.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.text)
-                            .child(format!("You said no to {}", program(&command))),
+                            .child(format!("You said no to {}", refused(&command))),
                     )
                     .children(reason.map(|reason| {
                         div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(format!("\u{201c}{reason}\u{201d}"))
@@ -289,5 +304,13 @@ mod tests {
         assert_eq!(program("rm -rf target/"), "rm");
         assert_eq!(program("python ./x.py"), "python");
         assert_eq!(named("rm -rf *"), "rm -rf");
+    }
+
+    #[test]
+    fn a_refused_chain_is_named_by_its_line() {
+        assert_eq!(refused("cargo bench -p dove-git"), "cargo bench");
+        assert_eq!(refused("python3 notes.py && cat notes.json"), "python3 notes.py && cat notes.json");
+        let long = "python3 -m py_compile notes.py && python3 notes.py add 'buy milk' && echo done && cat notes.json";
+        assert_eq!(refused(long), "python3 -m py_compile notes.py && python3 notes.py add 'buy…");
     }
 }
