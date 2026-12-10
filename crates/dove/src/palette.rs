@@ -2438,13 +2438,14 @@ fn task_state(task: &TaskSummary) -> String {
             if agents > 1 { format!("working · {agents} agents") } else { "working".into() }
         }
         Column::ReadyToReview => "ready to review".into(),
-        Column::Done => format!("done {}", when(task.last_activity.elapsed())),
+        Column::Done => format!("done {}", when(&chrono::Local::now(), task.last_activity.elapsed())),
     }
 }
 
-/// "today", "yesterday", "3 days ago", "last week", "3 weeks ago".
-fn when(elapsed: Duration) -> String {
-    let days = crate::pages::changes::gitkit::days_back(elapsed.as_secs() as i64);
+/// "today", "yesterday", "3 days ago", "last week", "3 weeks ago": how long
+/// before `now` something `elapsed` ago was, in calendar days.
+fn when<Tz: chrono::TimeZone>(now: &chrono::DateTime<Tz>, elapsed: Duration) -> String {
+    let days = crate::pages::changes::gitkit::days_back_from(now, elapsed.as_secs() as i64);
     match days {
         0 => "today".into(),
         1 => "yesterday".into(),
@@ -2787,9 +2788,14 @@ mod tests {
 
     #[test]
     fn done_tasks_say_when() {
-        assert_eq!(when(Duration::from_secs(3600)), "today");
-        assert_eq!(when(Duration::from_secs(9 * 86_400)), "last week");
-        assert_eq!(when(Duration::from_secs(22 * 86_400)), "3 weeks ago");
+        use chrono::TimeZone as _;
+        let noon = chrono::Utc.with_ymd_and_hms(2026, 3, 4, 12, 0, 0).unwrap();
+        assert_eq!(when(&noon, Duration::from_secs(3600)), "today");
+        assert_eq!(when(&noon, Duration::from_secs(9 * 86_400)), "last week");
+        assert_eq!(when(&noon, Duration::from_secs(22 * 86_400)), "3 weeks ago");
+        // Just after midnight an hour ago is yesterday, whatever the clock says.
+        let after_midnight = chrono::Utc.with_ymd_and_hms(2026, 3, 4, 0, 5, 0).unwrap();
+        assert_eq!(when(&after_midnight, Duration::from_secs(3600)), "yesterday");
     }
 
     #[test]

@@ -28,7 +28,8 @@ pub fn days_back(seconds: i64) -> i64 {
     days_back_from(&chrono::Local::now(), seconds)
 }
 
-fn days_back_from<Tz: chrono::TimeZone>(now: &chrono::DateTime<Tz>, seconds: i64) -> i64 {
+/// [`days_back`] counted from `now` rather than the clock.
+pub fn days_back_from<Tz: chrono::TimeZone>(now: &chrono::DateTime<Tz>, seconds: i64) -> i64 {
     let then = now.clone() - chrono::Duration::seconds(seconds.max(0));
     (now.date_naive() - then.date_naive()).num_days()
 }
