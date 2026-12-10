@@ -1092,7 +1092,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   - **Format document** (Shift+Alt+F): the server's formatting as one undo step, the
     cursor kept on its text. **Format when saving** (Settings › Editor, off by
     default) formats before every save; a server that fails or takes over 3 s is said and
-    the file is saved as it is.
+    the file is saved as it is. Formatting asks for the file's indent (the status bar's
+    "Spaces: 2" or "Tabs: 4"), so a server without its own config (`.clang-format`,
+    `.editorconfig`, prettier) keeps the file's indentation.
   - **Signature help**: typing one of the server's trigger characters (`(`, `,`) shows the
     call's signature above the cursor with the parameter being typed highlighted, and what
     the server documents about it. It follows the cursor through the arguments and goes
