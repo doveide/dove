@@ -391,9 +391,9 @@ impl Composer {
         self.focus(window, cx);
     }
 
-    /// Ask for files to attach (the file picker).
-    pub fn choose_files(&mut self, cx: &mut Context<Self>) {
-        self.pick_files(cx);
+    /// Ask for files (and optionally folders) to attach via the OS file picker.
+    pub fn choose_files(&mut self, allow_directories: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.pick_files(allow_directories, window, cx);
     }
 
     /// What is typed, as it stands.
@@ -898,13 +898,54 @@ impl Composer {
         .detach();
     }
 
-    /// The paperclip: pick files to attach.
-    fn pick_files(&mut self, cx: &mut Context<Self>) {
-        let picked =
-            cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Attach".into()) });
-        cx.spawn(async move |this, cx| match picked.await {
+    /// The paperclip / "+ Context › Files and folders…": pick files to attach,
+    /// starting in this session's project folder and blurring the chat box so
+    /// keyboard input cannot leak behind the OS panel.
+    fn pick_files(&mut self, allow_directories: bool, window: &mut Window, cx: &mut Context<Self>) {
+        window.blur(cx);
+        if dove_os::dialog::supported() {
+            let owner = raw_window_handle::HasWindowHandle::window_handle(window).ok().map(|handle| handle.as_raw());
+            let (tx, rx) = smol::channel::bounded(1);
+            dove_os::dialog::open_paths(
+                owner,
+                dove_os::dialog::OpenOptions {
+                    directory: Some(self.deps.cwd.clone()),
+                    files: true,
+                    directories: allow_directories,
+                    multiple: true,
+                    prompt: Some("Attach".into()),
+                },
+                move |result| {
+                    let _ = tx.send_blocking(result);
+                },
+            );
+            cx.spawn_in(window, async move |this, cx| match rx.recv().await {
+                Ok(Ok(Some(paths))) => {
+                    this.update_in(cx, |this, window, cx| {
+                        this.add_paths(paths, cx);
+                        this.focus(window, cx);
+                    })
+                    .ok();
+                }
+                Ok(Err(error)) => log::warn!("file picker: {error:#}"),
+                _ => {}
+            })
+            .detach();
+            return;
+        }
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: allow_directories,
+            multiple: true,
+            prompt: Some("Attach".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| match picked.await {
             Ok(Ok(Some(paths))) => {
-                this.update(cx, |this, cx| this.add_paths(paths, cx)).ok();
+                this.update_in(cx, |this, window, cx| {
+                    this.add_paths(paths, cx);
+                    this.focus(window, cx);
+                })
+                .ok();
             }
             Ok(Err(error)) => log::warn!("file picker: {error:#}"),
             _ => {}

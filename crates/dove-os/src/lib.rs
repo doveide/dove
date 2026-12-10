@@ -11,6 +11,7 @@ use std::{ffi::OsStr, fmt};
 pub mod badge;
 pub mod cli;
 pub mod desktop;
+pub mod dialog;
 #[cfg(all(unix, any(target_os = "linux", test)))]
 mod icon_file;
 pub mod ipc;

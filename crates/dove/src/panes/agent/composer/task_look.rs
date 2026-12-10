@@ -129,6 +129,7 @@ impl Composer {
             .child(Icon::new(IconName::Plus).size(px(15.)).text_color(t.text_muted))
             .child(div().text_size(px(11.5)).text_color(t.text_muted).child("Context"))
             .child(canvas(move |bounds, _, _| add_bounds.set(bounds), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                 cx.stop_propagation();
                 cx.emit(ComposerEvent::AddContext);
@@ -156,6 +157,7 @@ impl Composer {
                 )
                 .child(canvas(move |bounds, _, _| ring_bounds.set(bounds), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
                 .managed_tooltip(|window, cx| Tooltip::new("What fills the context").build(window, cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                     cx.stop_propagation();
                     cx.emit(ComposerEvent::ContextDetails);
@@ -238,10 +240,12 @@ impl Composer {
                 .when(!fixed, |this| this.child(Icon::new(IconName::ChevronDown).size(px(14.)).text_color(t.text_muted)))
                 .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
                 .when(!fixed, |this| {
-                    this.on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        cx.emit(ComposerEvent::ModelPicker);
-                    }))
+                    this.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).on_click(cx.listener(
+                        |_, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(ComposerEvent::ModelPicker);
+                        },
+                    ))
                 })
         });
         // The flow the task runs, on the Agents tab's box (39321's "flow
@@ -268,6 +272,7 @@ impl Composer {
                 .child(div().whitespace_nowrap().text_size(px(12.)).text_color(t.text).child(name))
                 .child(Icon::new(IconName::ChevronDown).size(px(14.)).text_color(t.text_muted))
                 .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                     cx.stop_propagation();
                     cx.emit(ComposerEvent::FlowPicker);
