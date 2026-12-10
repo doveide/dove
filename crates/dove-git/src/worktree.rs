@@ -3,7 +3,7 @@
 //! repository, while git commands of agents and of the user run in it.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError},
@@ -134,6 +134,33 @@ pub fn uncommitted_paths(dir: &Path) -> Vec<String> {
         }
     }
     paths
+}
+
+/// Stage `paths` (relative to the top of the worktree at `top`, with `/`)
+/// and nothing else, for a commit of exactly them: each as it is on disk,
+/// a deleted one deleted, and whatever else was staged unstaged (a merge
+/// under way stays one).
+pub fn stage_only(top: &Path, paths: &[String]) -> Result<()> {
+    let wanted: HashSet<&str> = paths.iter().map(String::as_str).collect();
+    let staged = git(top, &["diff", "--cached", "--name-only", "--no-renames", "-z"])?;
+    let others: Vec<&str> = staged.split('\0').filter(|path| !path.is_empty() && !wanted.contains(path)).collect();
+    let (here, gone): (Vec<&str>, Vec<&str>) =
+        paths.iter().map(String::as_str).partition(|path| fs::symlink_metadata(top.join(path)).is_ok());
+    let from_stdin = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+    let steps: [(&[&str], Vec<&str>); 3] = [
+        (&["--literal-pathspecs", "reset", "-q"], others),
+        (&["--literal-pathspecs", "add", "-A"], here),
+        (&["--literal-pathspecs", "rm", "--cached", "-q", "--ignore-unmatch"], gone),
+    ];
+    for (command, paths) in steps {
+        if paths.is_empty() {
+            continue;
+        }
+        let args: Vec<&str> = command.iter().chain(&from_stdin).copied().collect();
+        let list: Vec<u8> = paths.iter().flat_map(|path| path.bytes().chain([0])).collect();
+        crate::cli::git_stdin(top, &args, &list)?;
+    }
+    Ok(())
 }
 
 /// The worktree of the repository at `root` that branch `name` is checked
@@ -307,6 +334,31 @@ mod tests {
         let branch = task(&root);
         assert_eq!((branch.merged, branch.uncommitted, branch.ahead), (false, 2, 0));
         remove(&root, &tree);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Only the paths asked for are staged: a change, a new file and a
+    /// deletion; the build output beside them and a file staged before
+    /// are not.
+    #[test]
+    fn only_the_paths_asked_for_are_staged() {
+        let dir = std::env::temp_dir().join(format!("dove-git-worktree-stage-{}", std::process::id()));
+        let root = repo(&dir);
+        fs::write(root.join("b.txt"), "b\n").unwrap();
+        git(&root, &["add", "b.txt"]).unwrap();
+        git(&root, &["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q", "-m", "b"]).unwrap();
+        fs::write(root.join("a.txt"), "changed\n").unwrap();
+        fs::remove_file(root.join("b.txt")).unwrap();
+        fs::write(root.join("hello c.c"), "int main(void) { return 0; }\n").unwrap();
+        fs::create_dir_all(root.join("build")).unwrap();
+        fs::write(root.join("build/hello"), "binary").unwrap();
+        fs::write(root.join("staged.txt"), "s\n").unwrap();
+        git(&root, &["add", "staged.txt"]).unwrap();
+
+        let paths = ["a.txt", "b.txt", "hello c.c"].map(str::to_owned);
+        stage_only(&root, &paths).unwrap();
+        let staged = git(&root, &["diff", "--cached", "--name-status"]).unwrap();
+        assert_eq!(staged, "M\ta.txt\nD\tb.txt\nA\thello c.c\n");
         let _ = fs::remove_dir_all(&dir);
     }
 }

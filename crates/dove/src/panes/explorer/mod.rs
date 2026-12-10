@@ -423,7 +423,12 @@ impl FileTree {
                 this.compute_git(cx);
                 cx.notify();
             }
-            ProjectEvent::FilesChanged => this.rebuild(cx),
+            // The index was read again (a merge brought files in): the
+            // folders shown are read again too.
+            ProjectEvent::FilesChanged => {
+                this.rescan(cx);
+                this.rebuild(cx);
+            }
             ProjectEvent::Tick => {
                 this.rescan(cx);
                 this.refresh_marks(cx);

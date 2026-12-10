@@ -147,22 +147,61 @@ fn read(session: &Entity<AgentSession>, cx: &mut App) {
     .detach();
 }
 
-/// Merge `session`'s branch into the branch it started from (its uncommitted
-/// changes committed first, as the task's title), then remove its worktree
-/// and branch: the task is done, "Merged". When files of yours the merge
-/// would write over changed since the task started, it asks first whether
-/// to keep yours as `<file>.orig` and merge. When the merge stops on a
-/// conflict, it names the files and offers to ask the task to merge the
-/// branch it started from into its own.
+/// Merge `session`'s branch into the branch it started from, asking first
+/// with what lands (its files and lines, as Changes › Review shows them)
+/// and what is left out (build output, in a project with no `.gitignore`,
+/// unless you merge it too). Its uncommitted changes are committed first,
+/// as the task's title; then its worktree and branch are removed: the task
+/// is done, "Merged", and Files reads the project again. When files of
+/// yours the merge would write over changed since the task started, it
+/// asks whether to keep yours as `<file>.orig` and merge. When the merge
+/// stops on a conflict, it names the files and offers to ask the task to
+/// merge the branch it started from into its own.
 pub fn merge(session: &Entity<AgentSession>, window: &mut Window, cx: &mut App) {
-    merge_keeping(session, false, window, cx);
+    if unmerged(session, cx).is_none() {
+        return;
+    }
+    let tree = session.read(cx).cwd().to_path_buf();
+    let job = cx.background_executor().spawn(async move { branches::merge_preview(&tree) });
+    let session = session.clone();
+    window
+        .spawn(cx, async move |cx| {
+            let preview = job.await;
+            let _ = cx.update(|window, cx| match preview {
+                Ok(preview) => ask_to_merge(&session, &preview, window, cx),
+                Err(err) => crate::workspace::notify(window, cx, NoticeLevel::Error, format!("{err:#}")),
+            });
+        })
+        .detach();
 }
 
-fn merge_keeping(session: &Entity<AgentSession>, keep_mine: bool, window: &mut Window, cx: &mut App) {
+/// Merge: what lands and what is left out, and the choice to merge the
+/// build output too.
+fn ask_to_merge(session: &Entity<AgentSession>, preview: &branches::MergePreview, window: &mut Window, cx: &mut App) {
+    let mut question = crate::chrome::confirm::Confirm::new(preview.title()).detail(preview.detail()).choice("Merge");
+    let offers_build_output = !preview.build_output.is_empty();
+    if offers_build_output {
+        question = question.choice("Merge with build output");
+    }
+    let answer = question.cancel("Cancel").default_choice(0).ask(window, cx);
+    let session = session.clone();
+    window
+        .spawn(cx, async move |cx| {
+            let build_output = match answer.await {
+                Some(0) => false,
+                Some(1) if offers_build_output => true,
+                _ => return,
+            };
+            let _ = cx.update(|window, cx| merge_keeping(&session, false, build_output, window, cx));
+        })
+        .detach();
+}
+
+fn merge_keeping(session: &Entity<AgentSession>, keep_mine: bool, build_output: bool, window: &mut Window, cx: &mut App) {
     let Some(branch) = unmerged(session, cx) else { return };
     let tree = session.read(cx).cwd().to_path_buf();
     let message = super::title(session.read(cx)).to_string();
-    let job = cx.background_executor().spawn(async move { branches::merge_task_branch(&tree, &message, keep_mine) });
+    let job = cx.background_executor().spawn(async move { branches::merge_task_branch(&tree, &message, keep_mine, build_output) });
     let session = session.clone();
     window
         .spawn(cx, async move |cx| {
@@ -171,6 +210,15 @@ fn merge_keeping(session: &Entity<AgentSession>, keep_mine: bool, window: &mut W
                 Ok(merged) => {
                     cx.default_global::<Branched>().merged.insert(session.entity_id());
                     super::mark_reviewed(&session, cx);
+                    // The chat's branch bar goes, and Files shows what the
+                    // merge brought in.
+                    session.update(cx, |_, cx| cx.notify());
+                    if let Some(project) = cx.try_global::<crate::panes::PaneDeps>().map(|deps| deps.project.clone()) {
+                        project.update(cx, |project, cx| {
+                            project.reindex(cx);
+                            project.refresh_git(cx);
+                        });
+                    }
                     let kept = match merged.kept.as_slice() {
                         [] => String::new(),
                         [one] => format!("; yours is kept as {one}"),
@@ -187,7 +235,7 @@ fn merge_keeping(session: &Entity<AgentSession>, keep_mine: bool, window: &mut W
                     if let Some(changed) = err.downcast_ref::<crate::shell::task_start::ChangedSince>()
                         && !keep_mine
                     {
-                        ask_keep_mine(&session, changed, window, cx);
+                        ask_keep_mine(&session, changed, build_output, window, cx);
                     } else if let Some(conflict) = err.downcast_ref::<branches::Conflict>() {
                         ask_to_merge_base(&session, conflict, window, cx);
                     } else {
@@ -201,7 +249,13 @@ fn merge_keeping(session: &Entity<AgentSession>, keep_mine: bool, window: &mut W
 
 /// The merge would write over files of yours that changed since the task
 /// started: ask whether to keep yours as `<file>.orig` and merge.
-fn ask_keep_mine(session: &Entity<AgentSession>, changed: &crate::shell::task_start::ChangedSince, window: &mut Window, cx: &mut App) {
+fn ask_keep_mine(
+    session: &Entity<AgentSession>,
+    changed: &crate::shell::task_start::ChangedSince,
+    build_output: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let answer = crate::chrome::confirm::Confirm::new(format!("Merge into {}?", changed.base))
         .detail(format!("{changed}. Yours can be kept beside the merged ones, as <file>.orig."))
         .choice("Keep mine as .orig and merge")
@@ -211,7 +265,7 @@ fn ask_keep_mine(session: &Entity<AgentSession>, changed: &crate::shell::task_st
     window
         .spawn(cx, async move |cx| {
             if answer.await == Some(0) {
-                let _ = cx.update(|window, cx| merge_keeping(&session, true, window, cx));
+                let _ = cx.update(|window, cx| merge_keeping(&session, true, build_output, window, cx));
             }
         })
         .detach();

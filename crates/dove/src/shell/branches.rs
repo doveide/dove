@@ -7,6 +7,7 @@
 //! worktree (git won't check one branch out twice).
 
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -313,7 +314,7 @@ impl TaskBranch {
 /// project's own checkout). None when the folder isn't on a branch, or on
 /// the branch it would merge into.
 pub fn task_branch(tree: &Path) -> Result<Option<TaskBranch>> {
-    let Some((branch, base, comparison)) = task_comparison(tree)? else { return Ok(None) };
+    let Some(TaskWork { branch, base, comparison, .. }) = task_work(tree)? else { return Ok(None) };
     let caches = task_start::not_caches();
     let uncommitted =
         git(tree, &task_start::with_work_paths(&["status", "--porcelain"], &caches))?.lines().filter(|line| !line.is_empty()).count();
@@ -324,13 +325,87 @@ pub fn task_branch(tree: &Path) -> Result<Option<TaskBranch>> {
 
 /// What the task worktree at `tree` changed since it started: its
 /// commits and its files as they are now, committed or not, untracked ones
-/// too (what Merge brings in), against the branch it started from.
+/// too, against the branch it started from: what Merge brings in, build
+/// output aside ([`dove_git::build_output`]).
 pub fn task_changes(tree: &Path) -> Result<dove_git::branchwork::Comparison> {
-    task_comparison(tree)?.map(|(_, _, comparison)| comparison).ok_or_else(|| anyhow!("The task isn't on a branch of its own"))
+    task_work(tree)?.map(|work| work.comparison).ok_or_else(|| anyhow!("The task isn't on a branch of its own"))
 }
 
-/// The task worktree's branch, the branch it started from, and
-/// [`task_changes`].
+/// A task worktree's work, as its merge takes it.
+struct TaskWork {
+    branch: String,
+    /// The branch it started from.
+    base: String,
+    /// [`task_changes`].
+    comparison: dove_git::branchwork::Comparison,
+    /// The untracked build output it changed, in a project with no
+    /// `.gitignore`: left out of the merge unless asked for.
+    build_output: Vec<dove_git::branchwork::FileDiff>,
+}
+
+/// What Merge into the branch a task started from would bring in, shown
+/// before it runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergePreview {
+    pub branch: String,
+    pub base: String,
+    /// What lands, as Changes › Review shows it.
+    pub files: Vec<dove_git::branchwork::FileDiff>,
+    /// Build output left out (the project has no `.gitignore`).
+    pub build_output: Vec<String>,
+}
+
+/// The most files [`MergePreview::detail`] names.
+const PREVIEW_NAMES: usize = 5;
+
+impl MergePreview {
+    pub fn title(&self) -> String {
+        format!("Merge {} into {}?", self.branch, self.base)
+    }
+
+    /// What lands (files, lines, the first names) and what is left out.
+    pub fn detail(&self) -> String {
+        let count = if self.files.len() == 1 { "1 file".to_owned() } else { format!("{} files", self.files.len()) };
+        let (added, removed): (usize, usize) = self.files.iter().fold((0, 0), |(a, r), file| (a + file.added, r + file.removed));
+        let mut names = self.files.iter().take(PREVIEW_NAMES).map(|file| file.path.as_str()).collect::<Vec<_>>().join(", ");
+        if self.files.len() > PREVIEW_NAMES {
+            names.push_str(&format!(" and {} more", self.files.len() - PREVIEW_NAMES));
+        }
+        let mut detail = format!("Brings {count} (+{added} −{removed}) into {}: {names}.", self.base);
+        if !self.build_output.is_empty() {
+            detail.push_str(&format!(
+                "\n\nLeft out: {}. The project has no .gitignore, so this is taken for build output and deleted with the task's folder, unless you merge it too.",
+                dove_git::build_output::summary(&self.build_output)
+            ));
+        }
+        detail
+    }
+}
+
+/// [`MergePreview`] of the task worktree at `tree`.
+pub fn merge_preview(tree: &Path) -> Result<MergePreview> {
+    let work = task_work(tree)?.ok_or_else(|| anyhow!("The task isn't on a branch of its own"))?;
+    Ok(MergePreview {
+        branch: work.branch,
+        base: work.base,
+        files: work.comparison.files,
+        build_output: work.build_output.into_iter().map(|file| file.path).collect(),
+    })
+}
+
+/// [`TaskWork`] of the task worktree at `tree`; None as [`task_branch`].
+fn task_work(tree: &Path) -> Result<Option<TaskWork>> {
+    let Some((branch, base, mut comparison)) = task_comparison(tree)? else { return Ok(None) };
+    let top = top(tree)?;
+    let built: HashSet<String> =
+        dove_git::build_output::untracked(&top, comparison.files.iter().map(|file| file.path.as_str()))?.into_iter().collect();
+    let (build_output, files) = comparison.files.into_iter().partition(|file| built.contains(&file.path));
+    comparison.files = files;
+    Ok(Some(TaskWork { branch, base, comparison, build_output }))
+}
+
+/// The task worktree's branch, the branch it started from, and every file
+/// it changed.
 fn task_comparison(tree: &Path) -> Result<Option<(String, String, dove_git::branchwork::Comparison)>> {
     use dove_git::branchwork::{Comparison, FileDiff};
     let Some(branch) = current_branch(tree) else { return Ok(None) };
@@ -423,9 +498,11 @@ impl Conflict {
 }
 
 /// Merge the task worktree at `tree` into the branch it started from:
-/// what it left uncommitted is committed first (as `message`), the merge
-/// runs where that branch is checked out (else only a fast-forward is
-/// made), and then the worktree and its branch are removed.
+/// what it left uncommitted is committed first (as `message`): the files
+/// [`task_changes`] lists, and its build output only with `build_output`
+/// (nothing else it left there). The merge runs where that branch is
+/// checked out (else only a fast-forward is made), and then the worktree
+/// and its branch are removed.
 ///
 /// Files that checkout holds uncommitted and the merge would write over
 /// are set aside first when they are still as the task found them; when
@@ -434,12 +511,12 @@ impl Conflict {
 /// then yours are kept as `<file>.orig`. Nothing changes when the merge
 /// stops on a conflict ([`Conflict`], naming the files both changed):
 /// what was set aside is put back.
-pub fn merge_task_branch(tree: &Path, message: &str, keep_mine: bool) -> Result<Merged> {
+pub fn merge_task_branch(tree: &Path, message: &str, keep_mine: bool, build_output: bool) -> Result<Merged> {
     let tree = &top(tree)?;
-    let task = task_branch(tree)?.ok_or_else(|| anyhow!("The task isn't on a branch of its own"))?;
-    // What it left uncommitted is committed for the merge, caches aside.
-    let caches = task_start::not_caches();
-    git_checked(tree, &task_start::with_work_paths(&["add", "-A"], &caches))?;
+    let task = task_work(tree)?.ok_or_else(|| anyhow!("The task isn't on a branch of its own"))?;
+    let built = if build_output { &task.build_output[..] } else { &[] };
+    let paths: Vec<String> = task.comparison.files.iter().chain(built).map(|file| file.path.clone()).collect();
+    dove_git::worktree::stage_only(tree, &paths)?;
     if git(tree, &["diff", "--cached", "--quiet"]).is_err() {
         git_checked(tree, &["commit", "-q", "-m", message])?;
     }
@@ -859,7 +936,7 @@ mod tests {
         assert!(!repo.join("lib.rs").exists(), "the project folder doesn't have it yet");
         std::fs::write(tree.join("notes.txt"), "left uncommitted\n").unwrap();
 
-        assert_eq!(merge_task_branch(&tree, "Implement tiny", false).unwrap().base, "main");
+        assert_eq!(merge_task_branch(&tree, "Implement tiny", false, false).unwrap().base, "main");
         for file in ["lib.rs", "main.rs", "notes.txt"] {
             assert!(repo.join(file).exists(), "{file} reached main's checkout");
         }
@@ -890,7 +967,7 @@ mod tests {
         changed.sort();
         assert_eq!(changed, [("a.txt".to_owned(), 1), ("main.go".to_owned(), 3), ("testdata/hello.bf".to_owned(), 1)]);
 
-        assert_eq!(merge_task_branch(&tree, "Build bf", false).unwrap().base, "main");
+        assert_eq!(merge_task_branch(&tree, "Build bf", false, false).unwrap().base, "main");
         assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "a\nmore\n");
         assert!(repo.join("main.go").exists() && repo.join("testdata/hello.bf").exists());
         assert!(git(&repo, &["status", "--porcelain"]).unwrap().trim().is_empty(), "committed on main");
@@ -905,7 +982,7 @@ mod tests {
         let tree = create_worktree(&repo, "task/away", &trees).unwrap().path;
         git_checked(&repo, &["switch", "-q", "-c", "other"]).unwrap();
         commit(&tree, "b.txt", "b\n");
-        assert_eq!(merge_task_branch(&tree, "b", false).unwrap().base, "main");
+        assert_eq!(merge_task_branch(&tree, "b", false, false).unwrap().base, "main");
         assert_eq!(git(&repo, &["show", "main:b.txt"]).unwrap().trim(), "b");
         assert!(!tree.exists() && !branch_exists(&repo, "task/away"));
         let _ = std::fs::remove_dir_all(&base);
@@ -921,7 +998,7 @@ mod tests {
         commit(&tree, "a.txt", "task\n");
         commit(&repo, "a.txt", "main\n");
         let head = git(&repo, &["rev-parse", "HEAD"]).unwrap();
-        let err = merge_task_branch(&tree, "clash", false).unwrap_err();
+        let err = merge_task_branch(&tree, "clash", false, false).unwrap_err();
         let conflict = err.downcast_ref::<Conflict>().expect("a conflict");
         assert_eq!(conflict, &Conflict { branch: "task/clash".into(), base: "main".into(), files: vec!["a.txt".into()] });
         assert_eq!(err.to_string(), "task/clash wasn't merged into main: both changed a.txt. Nothing changed.");
@@ -959,9 +1036,10 @@ mod tests {
         (base, repo, tree)
     }
 
-    /// Only what the task changed counts, measured from where it started;
-    /// the project's own copies, as the task found them, are set aside so
-    /// the merge goes through, and end up merged.
+    /// Only what the task changed counts, measured from where it started,
+    /// and only that is merged; the project's own copies, as the task found
+    /// them, are set aside so the merge goes through, and your change the
+    /// task didn't touch stays yours, uncommitted.
     #[test]
     fn a_task_started_from_uncommitted_files_counts_its_own_change_and_merges() {
         let (base, repo, tree) = dirty_project_task("task-start-same");
@@ -971,12 +1049,12 @@ mod tests {
         changed.sort();
         assert_eq!(changed, ["test_word_freq.py", "word_freq.py"]);
 
-        let merged = merge_task_branch(&tree, "Min length 2", false).unwrap();
+        let merged = merge_task_branch(&tree, "Min length 2", false, false).unwrap();
         assert_eq!(merged, Merged { base: "main".into(), kept: Vec::new() });
         assert_eq!(std::fs::read_to_string(repo.join("word_freq.py")).unwrap(), "one\ntwo\nthree\n");
-        assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "readme\nmore\n", "your change is in the merge");
+        assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "readme\nmore\n", "your change stays");
         assert!(repo.join("test_word_freq.py").exists());
-        assert!(git(&repo, &["status", "--porcelain"]).unwrap().trim().is_empty());
+        assert_eq!(git(&repo, &["status", "--porcelain"]).unwrap(), " M README.md\n", "only what the task changed is committed");
         assert!(!tree.exists() && !branch_exists(&repo, "task/min-length"));
         assert!(task_start::start_of(&repo, "task/min-length").is_none(), "its starting state went with it");
         let _ = std::fs::remove_dir_all(&base);
@@ -988,13 +1066,13 @@ mod tests {
     fn a_file_you_changed_since_the_task_started_stops_the_merge_until_kept_as_orig() {
         let (base, repo, tree) = dirty_project_task("task-start-changed");
         std::fs::write(repo.join("word_freq.py"), "mine\n").unwrap();
-        let err = merge_task_branch(&tree, "Min length 2", false).unwrap_err();
+        let err = merge_task_branch(&tree, "Min length 2", false, false).unwrap_err();
         let changed = err.downcast_ref::<task_start::ChangedSince>().expect("a ChangedSince");
         assert_eq!(changed, &task_start::ChangedSince { base: "main".into(), files: vec!["word_freq.py".into()], recorded: true });
         assert_eq!(std::fs::read_to_string(repo.join("word_freq.py")).unwrap(), "mine\n", "nothing of yours changed");
         assert!(tree.exists());
 
-        let merged = merge_task_branch(&tree, "Min length 2", true).unwrap();
+        let merged = merge_task_branch(&tree, "Min length 2", true, false).unwrap();
         assert_eq!(merged.kept, ["word_freq.py.orig"]);
         assert_eq!(std::fs::read_to_string(repo.join("word_freq.py.orig")).unwrap(), "mine\n");
         assert_eq!(std::fs::read_to_string(repo.join("word_freq.py")).unwrap(), "one\ntwo\nthree\n");
@@ -1008,13 +1086,13 @@ mod tests {
     fn with_no_starting_state_kept_the_merge_stops_on_your_uncommitted_files() {
         let (base, repo, tree) = dirty_project_task("task-start-none");
         task_start::forget(&repo, "task/min-length");
-        let err = merge_task_branch(&tree, "Min length 2", false).unwrap_err();
+        let err = merge_task_branch(&tree, "Min length 2", false, false).unwrap_err();
         let changed = err.downcast_ref::<task_start::ChangedSince>().expect("a ChangedSince");
         assert!(!changed.recorded);
         assert_eq!(changed.files, ["README.md", "word_freq.py"]);
         assert!(changed.to_string().starts_with("2 files uncommitted in main would be written over by the merge"), "{changed}");
         assert_eq!(std::fs::read_to_string(repo.join("word_freq.py")).unwrap(), "one\ntwo\n");
-        let merged = merge_task_branch(&tree, "Min length 2", true).unwrap();
+        let merged = merge_task_branch(&tree, "Min length 2", true, false).unwrap();
         assert_eq!(merged.kept, ["README.md.orig", "word_freq.py.orig"]);
         assert_eq!(std::fs::read_to_string(repo.join("word_freq.py.orig")).unwrap(), "one\ntwo\n");
         let _ = std::fs::remove_dir_all(&base);
@@ -1029,7 +1107,7 @@ mod tests {
         // `main` moves on in a way the task's commit conflicts with.
         std::fs::write(repo.join("a.txt"), "main\n").unwrap();
         git_checked(&repo, &["commit", "-q", "-m", "main", "a.txt"]).unwrap();
-        let err = merge_task_branch(&tree, "Min length 2", false).unwrap_err();
+        let err = merge_task_branch(&tree, "Min length 2", false, false).unwrap_err();
         assert_eq!(err.downcast_ref::<Conflict>().map(|conflict| conflict.files.clone()), Some(vec!["a.txt".to_owned()]), "{err}");
         assert_eq!(std::fs::read_to_string(repo.join("word_freq.py")).unwrap(), "one\ntwo\n");
         assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "readme\nmore\n");
@@ -1110,7 +1188,7 @@ mod tests {
         let changed: Vec<String> = task_changes(&tree).unwrap().files.into_iter().map(|file| file.path).collect();
         assert_eq!(changed, ["word_freq.py"]);
 
-        merge_task_branch(&tree, "Two words", false).unwrap();
+        merge_task_branch(&tree, "Two words", false, false).unwrap();
         let committed = git(&repo, &["ls-files"]).unwrap();
         assert!(committed.lines().any(|path| path == "word_freq.py"), "{committed}");
         assert!(
@@ -1118,6 +1196,66 @@ mod tests {
             "{committed}"
         );
         assert_eq!(std::fs::read_to_string(repo.join("word_freq.py")).unwrap(), "one\ntwo\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// In a project with no `.gitignore`, the build output a task left
+    /// (`build/`, `*.o`) isn't its work: Review doesn't list it, the
+    /// merge's question says it's left out, and Merge brings in only the
+    /// task's own files, unless asked for the build output too.
+    #[test]
+    fn build_output_is_left_out_of_a_merge_without_a_gitignore() {
+        let (base, repo, trees) = task_repo("task-build-output");
+        let tree = create_worktree(&repo, "task/hello", &trees).unwrap().path;
+        std::fs::write(tree.join("hello.c"), "int main(void) {\n    return 0;\n}\n").unwrap();
+        std::fs::create_dir_all(tree.join("build/CMakeFiles")).unwrap();
+        std::fs::write(tree.join("build/hello"), "binary\n").unwrap();
+        std::fs::write(tree.join("build/CMakeFiles/CMakeCache.txt"), format!("HOME={}\n", tree.display())).unwrap();
+        std::fs::write(tree.join("hello.o"), "object\n").unwrap();
+
+        let read = task_branch(&tree).unwrap().unwrap();
+        assert_eq!((read.files, read.added, read.removed), (1, 3, 0), "only hello.c counts");
+        let changed: Vec<String> = task_changes(&tree).unwrap().files.into_iter().map(|file| file.path).collect();
+        assert_eq!(changed, ["hello.c"]);
+        let preview = merge_preview(&tree).unwrap();
+        assert_eq!(preview.build_output, ["build/CMakeFiles/CMakeCache.txt", "build/hello", "hello.o"]);
+        assert_eq!(preview.title(), "Merge task/hello into main?");
+        assert_eq!(
+            preview.detail(),
+            "Brings 1 file (+3 −0) into main: hello.c.\n\nLeft out: build/ (2 files), *.o (1 file). The project has no .gitignore, so this is \
+             taken for build output and deleted with the task's folder, unless you merge it too."
+        );
+
+        merge_task_branch(&tree, "Hello", false, false).unwrap();
+        let committed = git(&repo, &["ls-files"]).unwrap();
+        assert_eq!(committed, "a.txt\nhello.c\n", "no build output on main");
+        assert!(!repo.join("build").exists() && !repo.join("hello.o").exists());
+        assert!(git(&repo, &["status", "--porcelain"]).unwrap().trim().is_empty());
+        assert!(!tree.exists() && !branch_exists(&repo, "task/hello"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Build output git tracks already is the work; untracked, it comes in
+    /// when asked for; and with a `.gitignore` the project says itself
+    /// what isn't.
+    #[test]
+    fn build_output_is_merged_when_tracked_asked_for_or_not_ignored() {
+        let (base, repo, trees) = task_repo("task-build-output-in");
+        std::fs::create_dir_all(repo.join("build")).unwrap();
+        commit(&repo, "build/config.cmake", "set(A 1)\n");
+        let tree = create_worktree(&repo, "task/in", &trees).unwrap().path;
+        std::fs::write(tree.join("build/config.cmake"), "set(A 2)\n").unwrap();
+        std::fs::write(tree.join("build/hello"), "binary\n").unwrap();
+        let preview = merge_preview(&tree).unwrap();
+        assert_eq!(preview.files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>(), ["build/config.cmake"]);
+        assert_eq!(preview.build_output, ["build/hello"]);
+        merge_task_branch(&tree, "Both", false, true).unwrap();
+        assert_eq!(git(&repo, &["ls-files", "build"]).unwrap(), "build/config.cmake\nbuild/hello\n");
+
+        commit(&repo, ".gitignore", "*.log\n");
+        let tree = create_worktree(&repo, "task/ignored", &trees).unwrap().path;
+        std::fs::write(tree.join("build/more"), "binary\n").unwrap();
+        assert!(merge_preview(&tree).unwrap().build_output.is_empty(), "the .gitignore doesn't ignore it");
         let _ = std::fs::remove_dir_all(&base);
     }
 
