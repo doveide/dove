@@ -1333,7 +1333,10 @@ pub fn times(n: u32) -> String {
 
 /// "$0.71", "$12.40", "<$0.01".
 pub fn money(usd: f64) -> String {
-    if usd > 0. && usd < 0.005 {
+    if !usd.is_finite() || usd <= 0. {
+        return "$0.00".into();
+    }
+    if usd < 0.005 {
         return "<$0.01".into();
     }
     format!("${usd:.2}")

@@ -67,6 +67,7 @@ pub fn section(session: &Entity<AgentSession>, window: &mut Window, cx: &mut App
         step_chip(&name, look, &t)
     }));
     let id: dove_flow::FlowId = dove_flow::FlowId::new(flow.id.to_string());
+    let run_id = run_view.as_ref().map(|run| run.id.clone());
     let ran = graph.clone();
     let head = v_flex()
         .w_full()
@@ -79,15 +80,12 @@ pub fn section(session: &Entity<AgentSession>, window: &mut Window, cx: &mut App
                 .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(flow.name.clone()))
                 .child(div().text_size(px(11.5)).text_color(t.text_muted).child("flow"))
                 .child(div().flex_1())
-                .child(
-                    div()
-                        .id("task-open-flow")
-                        .text_size(px(11.5))
-                        .text_color(t.blue)
-                        .cursor_pointer()
-                        .child("Open flow ↗")
-                        .on_click(move |_, window, cx| super::open_flow(id.clone(), Some((*ran).clone()), window, cx)),
-                ),
+                .child(div().id("task-open-flow").text_size(px(11.5)).text_color(t.blue).cursor_pointer().child("Open flow ↗").on_click(
+                    move |_, window, cx| match &run_id {
+                        Some(run) => super::runs_view::open_run_with(id.clone(), run.to_string(), false, Some((*ran).clone()), window, cx),
+                        None => super::open_flow(id.clone(), Some((*ran).clone()), window, cx),
+                    },
+                )),
         )
         .child(chips);
 

@@ -224,6 +224,7 @@ pub fn run_cost(flow: &Flow) -> f64 {
 
 /// "$0.40", "$0.08", "$1.20".
 pub fn money(usd: f64) -> String {
+    let usd = if !usd.is_finite() || usd < 0.005 { 0.0 } else { usd };
     format!("${usd:.2}")
 }
 
@@ -285,5 +286,13 @@ mod tests {
         };
         let direct = catalog.find("deepseek/deepseek-v4").unwrap();
         assert_eq!(catalog.same_elsewhere(direct).map(|m| m.provider.as_str()), Some("openrouter"));
+    }
+
+    #[test]
+    fn money_never_formats_negative_zero() {
+        assert_eq!(money(-0.0), "$0.00");
+        assert_eq!(money(-0.001), "$0.00");
+        assert_eq!(money(0.0), "$0.00");
+        assert_eq!(money(0.4), "$0.40");
     }
 }

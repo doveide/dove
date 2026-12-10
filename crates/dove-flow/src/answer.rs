@@ -275,7 +275,10 @@ pub fn again(faults: &[Fault]) -> String {
     for fault in faults {
         text.push_str(&format!("- {}\n", fault.detail));
     }
-    text.push_str("Send the whole flow again, corrected, the same way: a sentence or two, then the flow in one ```json block. One line per node and wire; leave out fields at their defaults.");
+    text.push_str(
+        "Send the whole flow again, corrected, the same way: write one or two plain sentences for the user describing what the flow does \
+         (do not mention fixing errors or earlier drafts), then the flow in one ```json block. One line per node and wire; leave out fields at their defaults.",
+    );
     text
 }
 

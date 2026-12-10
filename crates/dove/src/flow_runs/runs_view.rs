@@ -94,7 +94,13 @@ pub fn wants_runs(flow: &FlowId, cx: &App) -> bool {
 /// Show run `run` of `flow` in its Runs tab: selected, or replaying. The
 /// flow opens where it is now, else as the run kept it ([`super::open_flow`]).
 pub fn open_run(flow: FlowId, run: String, replay: bool, window: &mut Window, cx: &mut App) {
-    let ran = super::record(&run, cx).and_then(|record| record.flow());
+    open_run_with(flow, run, replay, None, window, cx);
+}
+
+/// Like [`open_run`], with a fallback snapshot `fallback` of the flow when the
+/// run record has not finished loading yet.
+pub fn open_run_with(flow: FlowId, run: String, replay: bool, fallback: Option<dove_flow::Flow>, window: &mut Window, cx: &mut App) {
+    let ran = super::record(&run, cx).and_then(|record| record.flow()).or(fallback);
     cx.default_global::<OpenRequest>().0 = Some((flow.clone(), run, replay));
     super::open_flow(flow, ran, window, cx);
 }
@@ -548,7 +554,7 @@ impl RunsView {
                 ),
             )
             .child(
-                cell(330.).min_w_0().child(
+                div().flex_1().min_w(px(140.)).flex().items_center().child(
                     h_flex()
                         .min_w_0()
                         .gap(px(6.))
@@ -566,20 +572,25 @@ impl RunsView {
                         .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).child(run.head.asked.clone())),
                 ),
             )
-            .child(cell(118.).child(div().text_size(px(12.)).text_color(t.text_secondary).child(when(run.head.started_at))))
-            .child(right(72.).child(div().text_size(px(12.)).text_color(t.text_secondary).child(runs::took(run.took_ms(), live))))
-            .child(right(62.).child(div().text_size(px(12.)).text_color(t.text).child(runs::money(run.cost()))))
+            .child(cell(112.).child(div().text_size(px(12.)).text_color(t.text_secondary).child(when(run.head.started_at))))
+            .child(right(68.).child(div().text_size(px(12.)).text_color(t.text_secondary).child(runs::took(run.took_ms(), live))))
+            .child(right(58.).child(div().text_size(px(12.)).text_color(t.text).child(runs::money(run.cost()))))
             .child(
-                cell(268.)
-                    .min_w_0()
+                div()
+                    .flex_1()
+                    .min_w(px(110.))
+                    .max_w(px(240.))
+                    .flex()
+                    .items_center()
                     .child(div().min_w_0().truncate().text_size(px(12.)).text_color(tone_color(tone, status, t)).child(ended)),
             )
             .child(
                 cell(92.).child(
                     h_flex()
+                        .min_w_0()
                         .gap(px(5.))
-                        .child(Icon::new(by_icon).size(px(15.)).text_color(t.text_muted))
-                        .child(div().text_size(px(12.)).text_color(t.text_muted).child(by.label())),
+                        .child(Icon::new(by_icon).flex_none().size(px(15.)).text_color(t.text_muted))
+                        .child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.text_muted).child(by.label())),
                 ),
             )
             .into_any_element()
@@ -617,12 +628,31 @@ impl RunsView {
                     .border_color(t.veil(0x0f))
                     .child(head("", 22., false))
                     .child(head("Run", 40., false))
-                    .child(head("What it was asked", 330., false))
-                    .child(head("Started", 118., false))
-                    .child(head("Took", 72., true))
-                    .child(head("Cost", 62., true))
-                    .child(head("Ended", 268., false))
-                    .child(head("Started by", 92., false)),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(140.))
+                            .flex()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_muted)
+                            .child("What it was asked"),
+                    )
+                    .child(head("Started", 112., false))
+                    .child(head("Took", 68., true))
+                    .child(head("Cost", 58., true))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(110.))
+                            .max_w(px(240.))
+                            .flex()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_muted)
+                            .child("Ended"),
+                    )
+                    .child(head("Source", 92., false)),
             )
             .children(rows.iter().take(self.shown).map(|run| self.render_row(run, live.contains_key(&run.head.id), t, cx)))
     }
@@ -697,18 +727,18 @@ impl RunsView {
                         crate::kit::spinner(14., t.blue).into_any_element()
                     })
                     .child(crate::kit::dot(node_hue(flow.as_ref(), &step.node, t)).size(px(7.)))
-                    .child(div().text_size(px(12.5)).text_color(t.text).child(step.name.clone()))
+                    .child(div().flex_none().text_size(px(12.5)).text_color(t.text).child(step.name.clone()))
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .truncate()
                             .text_size(px(11.5))
                             .text_color(if bad { t.red } else { t.text_muted })
                             .child(step.note.clone()),
                     )
-                    .child(div().flex_1())
                     .when(step.cost > 0., |this| {
-                        this.child(div().text_size(px(11.5)).text_color(t.text_secondary).child(runs::money(step.cost)))
+                        this.child(div().flex_none().text_size(px(11.5)).text_color(t.text_secondary).child(runs::money(step.cost)))
                     })
             }));
         let what = (!story.is_empty()).then(|| {

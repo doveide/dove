@@ -630,6 +630,7 @@ impl FlowDoc {
         }
         let id = self.ids.node();
         let kind = edit::with_free_role(&self.flow, kind);
+        let at = free_position(self.graph(), at);
         let node = Node { name: String::new(), color: None, off: false, id: id.clone(), at, kind };
         let wires = wires
             .into_iter()
@@ -1162,4 +1163,41 @@ pub fn scope_path_to(flow: &Flow, swarm: &SwarmId) -> Option<ScopePath> {
     }
     let mut path = Vec::new();
     search(flow, &flow.graph, swarm, &mut path, 0).then_some(path)
+}
+
+/// Nudge `at` off any existing node in `graph` so a newly dropped node never
+/// stacks invisibly under another card.
+fn free_position(graph: &Graph, mut at: geometry::Pos) -> geometry::Pos {
+    const STEP: f32 = 40.;
+    const NEAR: f32 = 24.;
+    for _ in 0..32 {
+        let occupied = graph.nodes.iter().any(|node| (node.at[0] - at[0]).abs() < NEAR && (node.at[1] - at[1]).abs() < NEAR);
+        if !occupied {
+            break;
+        }
+        at = [at[0] + STEP, at[1] + STEP];
+    }
+    at
+}
+
+#[cfg(test)]
+mod tests {
+    use core::prelude::v1::test;
+
+    use super::*;
+
+    #[test]
+    fn dropping_a_node_on_an_existing_one_offsets_it_visibly() {
+        let mut graph = Graph::default();
+        graph.nodes.push(Node {
+            id: NodeId::new("n1"),
+            name: String::new(),
+            color: None,
+            off: false,
+            at: [160., 120.],
+            kind: NodeKind::OnPrompt,
+        });
+        assert_eq!(free_position(&graph, [160., 120.]), [200., 160.]);
+        assert_eq!(free_position(&graph, [300., 120.]), [300., 120.]);
+    }
 }
