@@ -683,6 +683,12 @@ pub struct AgentSession {
     info: AgentInfo,
     cwd: PathBuf,
     session: Option<dove_agents::Session>,
+    /// Backend startup (`start_watched`) is still running on the background
+    /// executor so the UI thread never blocks on SQLite or MCP startup.
+    starting: bool,
+    /// Commands issued while [`Self::starting`] is true, flushed once the
+    /// backend attaches.
+    pending_commands: Vec<Command>,
     title: Option<SharedString>,
     /// The user named it ([`Self::rename`]): the agent's titles don't
     /// replace that name.
@@ -843,44 +849,77 @@ impl AgentSession {
         }
         let owner = crate::browser_live::Owner { session: cx.entity_id(), cwd: this.cwd.clone() };
         let watch = crate::tool_watch::watch(owner, cx);
-        let started = dove_agents::native::start_watched(options, tools, watch);
-        match started {
-            Ok(session) => {
-                let events = session.events();
-                this.session = Some(session);
-                this.events_task = Some(cx.spawn(async move |this, cx| {
-                    let mut batch = Vec::new();
-                    while let Ok(first) = events.recv().await {
-                        batch.push(first);
-                        while batch.len() < MAX_BATCH
-                            && let Ok(next) = events.try_recv()
-                        {
-                            batch.push(next);
+        // Start Flock on the background executor so SQLite session loading
+        // (which can contend with startup history/spending queries on a large
+        // `dove.db`) and MCP server spawns never freeze the UI thread.
+        this.starting = true;
+        let start_job = cx.background_executor().spawn(async move { dove_agents::native::start_watched(options, tools, watch) });
+        this.events_task = Some(cx.spawn(async move |this, cx| {
+            let started = start_job.await;
+            let events = match started {
+                Ok(session) => {
+                    let events = session.events();
+                    let attached = this.update(cx, |this, cx| {
+                        if !this.starting {
+                            let _ = session.send(Command::Cancel);
+                            return false;
                         }
-                        if this.update(cx, |this, cx| this.apply_batch(&mut batch, cx)).is_err() {
+                        this.starting = false;
+                        this.session = Some(session);
+                        let queued = std::mem::take(&mut this.pending_commands);
+                        for command in queued {
+                            this.send_core(command);
+                        }
+                        this.flush(cx);
+                        true
+                    });
+                    match attached {
+                        Ok(true) => events,
+                        Ok(false) | Err(_) => return,
+                    }
+                }
+                Err(err) => {
+                    let message = format!("{err:#}");
+                    log::error!("starting Flock failed: {message}");
+                    let _ = this.update(cx, |this, cx| {
+                        if !this.starting {
                             return;
                         }
-                    }
-                    // The backend dropped its end without saying it exited.
-                    let _ = this.update(cx, |this, cx| {
-                        if !matches!(this.status, Status::Exited | Status::Failed(_)) {
-                            let mut batch = vec![Event::Exited { code: None, error: None }];
-                            this.apply_batch(&mut batch, cx);
-                        }
+                        this.starting = false;
+                        this.pending_commands.clear();
+                        let ix = this.push_item(Item::Notice {
+                            id: "start-error".into(),
+                            level: ItemNoticeLevel::Error,
+                            text: format!("{} could not be started: {message}", this.info.name),
+                        });
+                        this.status = Status::Failed(message.into());
+                        this.outbox.push(AgentSessionEvent::ItemsAdded(ix..ix + 1));
+                        this.outbox.push(AgentSessionEvent::StatusChanged);
+                        this.flush(cx);
                     });
-                }));
+                    return;
+                }
+            };
+            let mut batch = Vec::new();
+            while let Ok(first) = events.recv().await {
+                batch.push(first);
+                while batch.len() < MAX_BATCH
+                    && let Ok(next) = events.try_recv()
+                {
+                    batch.push(next);
+                }
+                if this.update(cx, |this, cx| this.apply_batch(&mut batch, cx)).is_err() {
+                    return;
+                }
             }
-            Err(err) => {
-                let message = format!("{err:#}");
-                log::error!("starting Flock failed: {message}");
-                this.push_item(Item::Notice {
-                    id: "start-error".into(),
-                    level: ItemNoticeLevel::Error,
-                    text: format!("{} could not be started: {message}", this.info.name),
-                });
-                this.status = Status::Failed(message.into());
-            }
-        }
+            // The backend dropped its end without saying it exited.
+            let _ = this.update(cx, |this, cx| {
+                if !matches!(this.status, Status::Exited | Status::Failed(_)) {
+                    let mut batch = vec![Event::Exited { code: None, error: None }];
+                    this.apply_batch(&mut batch, cx);
+                }
+            });
+        }));
         this
     }
 
@@ -891,6 +930,8 @@ impl AgentSession {
             info,
             cwd,
             session: None,
+            starting: false,
+            pending_commands: Vec::new(),
             title: None,
             renamed: false,
             status: Status::Starting,
@@ -1340,7 +1381,7 @@ impl AgentSession {
 
     /// Whether the backend is still there to take commands.
     pub fn is_live(&self) -> bool {
-        self.session.is_some()
+        self.session.is_some() || self.starting
     }
 
     /// Send `text` with `attachments` as a new prompt, or queue it while
@@ -1660,9 +1701,13 @@ impl AgentSession {
     /// taken for work dove's closing cut off (dropping the session alone is
     /// what dove quitting does). False when there was none.
     fn end_core(&mut self) -> bool {
-        let Some(session) = self.session.take() else { return false };
-        let _ = session.send(Command::Cancel);
-        true
+        self.pending_commands.clear();
+        if let Some(session) = self.session.take() {
+            self.starting = false;
+            let _ = session.send(Command::Cancel);
+            return true;
+        }
+        std::mem::take(&mut self.starting)
     }
 
     /// Emit what the outbox holds and redraw.
@@ -1744,6 +1789,10 @@ impl AgentSession {
     /// Queue `command`; when the backend is gone, say so in the transcript
     /// (reported through the outbox).
     fn send_core(&mut self, command: Command) -> bool {
+        if self.session.is_none() && self.starting {
+            self.pending_commands.push(command);
+            return true;
+        }
         let result = match &self.session {
             Some(session) => session.send(command),
             None => Err(anyhow::anyhow!("agent session has ended")),
@@ -4252,5 +4301,17 @@ pub(crate) mod tests {
             assert!(elapsed >= Duration::from_secs(600), "expected >= 10m, got {elapsed:?}");
             assert_eq!(crate::tasks::spent(elapsed, Some(0.29)), "10m · $0.29");
         });
+    }
+
+    #[test]
+    fn a_starting_session_is_live_queues_commands_and_closes_cleanly() {
+        let mut s = session();
+        s.starting = true;
+        assert!(s.is_live(), "a session starting on the background executor accepts commands");
+        assert!(s.send_core(Command::Cancel));
+        assert_eq!(s.pending_commands.len(), 1);
+        assert!(s.end_core(), "closing before startup finishes stops it cleanly");
+        assert!(!s.is_live());
+        assert!(s.pending_commands.is_empty());
     }
 }
