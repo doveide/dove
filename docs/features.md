@@ -141,6 +141,10 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   *deferred*: the prompt carries a compact routing table and agents use `mcp_search`,
   `mcp_describe` and `mcp_call`. A server that connects later is announced in the conversation.
   Agent definitions can opt out with `mcp: false` (the bundled `runner` and `reviewer` do).
+  A call of a tool that may change things reads the text files in the project that its arguments
+  name (`path`, `paths`, `source`, `destination`, …) before it runs and after: each one it
+  changed is the call's edit, counted in the turn's changed files, marked in Files and known to
+  Review, Undo and Retry's put back, like the `edit` tool's.
   Tool names are `mcp__<server>_<tool>`; a name over 64 characters keeps its first 55 and ends in
   `_` plus 8 base-36 digits of the full name's XXH64 (this suffix changed in this release:
   approval rules naming such a long tool must be saved again).
@@ -919,8 +923,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     package, edit a file, edit outside the project, delete files, use the internet, push or open
     a pull request, an MCP tool, your computer), why in the agent's own words, and what it would
     do or change (the lines of an edit, the files a delete removes, what a push sends; for an MCP
-    tool, the files it names and the lines a server's `edit_file` or `write_file` removes and
-    adds, and that Undo can't put back a file outside the project). Answers:
+    tool, the files it names, the lines a server's `edit_file` or `write_file` removes and adds,
+    and whether Undo can put them back: it can in the project, not outside it). Answers:
     Allow once; Deny, with an optional reason the agent gets; Always allow at the width you pick
     (this exact command, the command with anything after it, any command of the program; for a
     chain, every command in it or any command of each of its programs; a

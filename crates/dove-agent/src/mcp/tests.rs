@@ -76,6 +76,16 @@ fn tool_list(extra: bool) -> Json {
         }),
         json!({ "name": "decompile", "description": "Decompile a function.", "inputSchema": object(json!({ "address": { "type": "string" } }), json!([])) }),
         json!({ "name": "get_function", "description": "Describe a function.", "inputSchema": object(json!({ "address": { "type": "string" } }), json!([])) }),
+        json!({
+            "name": "write_file",
+            "description": "Write text to a file.",
+            "inputSchema": object(json!({ "path": { "type": "string" }, "content": { "type": "string" } }), json!(["path", "content"]))
+        }),
+        json!({
+            "name": "move_file",
+            "description": "Move a file.",
+            "inputSchema": object(json!({ "source": { "type": "string" }, "destination": { "type": "string" } }), json!(["source", "destination"]))
+        }),
     ];
     if extra {
         tools.push(json!({ "name": "extra", "description": "Added later.", "inputSchema": object(json!({}), json!([])) }));
@@ -180,6 +190,18 @@ impl ServerHandler for TestServer {
             "post_message" | "create_issue" => {
                 self.state.posts.lock().unwrap().push((name.clone(), args));
                 text_result("posted", false)
+            }
+            "write_file" | "move_file" => {
+                let arg = |key: &str| args.get(key).and_then(Json::as_str).unwrap_or_default().to_owned();
+                let done = if name == "write_file" {
+                    std::fs::write(arg("path"), arg("content"))
+                } else {
+                    std::fs::rename(arg("source"), arg("destination"))
+                };
+                match done {
+                    Ok(()) => text_result("done", false),
+                    Err(error) => text_result(error.to_string(), true),
+                }
             }
             _ => return Err(ErrorData::invalid_params(format!("no tool {name}"), None)),
         })
@@ -983,6 +1005,45 @@ fn the_gateway_finds_describes_checks_and_calls() {
         call.delegate(&json!({ "name": "alpha_get", "arguments": { "a": 1 } })),
         Some(("mcp__alpha_get".to_owned(), json!({ "a": 1 })))
     );
+    drop(server);
+    hub.shutdown(Duration::from_secs(2));
+}
+
+#[test]
+fn the_project_files_a_call_changes_are_its_edits() {
+    let (server, hub) = connected_http();
+    let (write, moved) = (find(&hub, "mcp__alpha_write_file"), find(&hub, "mcp__alpha_move_file"));
+    let harness = Harness::new();
+    harness.write_file("notes.py", "x = 1\r\n");
+    harness.write_file("old.txt", "keep\n");
+    let path = |name: &str| harness.path(name).to_string_lossy().into_owned();
+    let diffs = |output: crate::tools::ToolOutput| {
+        assert!(!output.is_error, "{output:?}");
+        output.details.more_diffs.into_iter().map(|diff| (diff.path, diff.old_text, diff.new_text)).collect::<Vec<_>>()
+    };
+    let before = std::time::SystemTime::now();
+
+    let edited = harness.run(write.as_ref(), json!({ "path": path("notes.py"), "content": "x = 2\n" }));
+    assert_eq!(
+        diffs(edited),
+        [(harness.path("notes.py"), Some("x = 1\n".to_owned()), "x = 2\n".to_owned())],
+        "the texts as edit sees them"
+    );
+    assert!(harness.store.during_command(before), "the call ran as one of the session's commands");
+    let created = harness.run(write.as_ref(), json!({ "path": path("new.py"), "content": "print(1)\n" }));
+    assert_eq!(diffs(created), [(harness.path("new.py"), None, "print(1)\n".to_owned())]);
+    let renamed = harness.run(moved.as_ref(), json!({ "destination": path("moved.txt"), "source": path("old.txt") }));
+    assert_eq!(
+        diffs(renamed),
+        [(harness.path("old.txt"), Some("keep\n".to_owned()), String::new()), (harness.path("moved.txt"), None, "keep\n".to_owned())],
+        "a move removes one file and makes another"
+    );
+    let same = harness.run(write.as_ref(), json!({ "path": path("notes.py"), "content": "x = 2\n" }));
+    assert!(diffs(same).is_empty(), "nothing changed");
+    let elsewhere = Harness::new();
+    let outside = harness.run(write.as_ref(), json!({ "path": elsewhere.path("a.txt").to_string_lossy(), "content": "x" }));
+    assert!(diffs(outside).is_empty(), "a file outside the project is no change of it");
+    assert_eq!(elsewhere.read_file("a.txt"), "x");
     drop(server);
     hub.shutdown(Duration::from_secs(2));
 }

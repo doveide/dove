@@ -1,6 +1,7 @@
 //! MCP client (§6): configs and the hub. The only module using Tokio.
 //! Slice 6.
 
+mod changes;
 pub mod config;
 mod connect;
 pub(crate) mod deferred;
