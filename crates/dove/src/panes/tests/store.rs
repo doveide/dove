@@ -65,6 +65,9 @@ pub struct ProjectEntry {
     pub running: bool,
     /// The last run's time, once it ended.
     pub duration: Option<Duration>,
+    /// The last run's build failed, so its tests didn't run (CTest builds
+    /// first).
+    pub build_failed: bool,
     /// While discovery compiles the tests: the build units done so far.
     pub compiled: u32,
     /// How many units the last discovery built in all (fresh ones count):
@@ -102,6 +105,7 @@ impl ProjectEntry {
             command: None,
             running: false,
             duration: None,
+            build_failed: false,
             compiled: 0,
             units: None,
             bar: None,
@@ -691,6 +695,7 @@ impl TestStore {
         entry.running = true;
         entry.log.clear();
         entry.duration = None;
+        entry.build_failed = false;
         let project = entry.project.clone();
         let selection: Option<Vec<TestCase>> = match &cover {
             Cover::Cases(cases) => Some(cases.iter().map(|&case| entry.cases[case].clone()).collect()),
@@ -846,6 +851,7 @@ impl TestStore {
                 }
                 TestEvent::Line(line) => entry.push_log(line),
                 TestEvent::Diagnostic(diagnostic) => diagnostics.push(diagnostic),
+                TestEvent::BuildFailed => entry.build_failed = true,
                 TestEvent::Done { success, duration } => done = Some((success, duration)),
             }
         }

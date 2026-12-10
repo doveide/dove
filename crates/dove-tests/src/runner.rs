@@ -102,6 +102,10 @@ pub struct RunPlan {
     /// Run in order; the run stops at a step that fails to start (a step
     /// whose tests fail still lets the next one run).
     pub steps: Vec<Command>,
+    /// How many of the first steps build what the others run (`cmake
+    /// --build` before `ctest`): when one fails, the run stops there with
+    /// [`crate::TestEvent::BuildFailed`] rather than run stale binaries.
+    pub builds: usize,
     pub parser: Box<dyn OutputParser>,
 }
 

@@ -211,14 +211,14 @@ impl TestRunner for CargoRunner {
                 steps.extend(libtest);
             }
         }
-        Ok(RunPlan { steps, parser: Box::new(CargoParser::new(root, modes)) })
+        Ok(RunPlan { steps, builds: 0, parser: Box::new(CargoParser::new(root, modes)) })
     }
 
     fn plan_package(&self, project: &Project, package: &str) -> Result<RunPlan, String> {
         // libtest for one package, doc tests included: its output reads the
         // same whether or not nextest is installed.
         let step = cargo_test(project).args(["-p", package, "--no-fail-fast", MESSAGE_FORMAT]);
-        Ok(RunPlan { steps: vec![step], parser: Box::new(CargoParser::new(&project.root, vec![Mode::Libtest])) })
+        Ok(RunPlan { steps: vec![step], builds: 0, parser: Box::new(CargoParser::new(&project.root, vec![Mode::Libtest])) })
     }
 
     fn package_of(&self, project: &Project, file: &Path) -> Option<String> {

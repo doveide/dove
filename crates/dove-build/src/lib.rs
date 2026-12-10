@@ -19,7 +19,7 @@ mod targets;
 
 use std::{path::PathBuf, time::Duration};
 
-pub use detect::{CARGO_PROGRESS, Job, Plan, Project, Step, System, detect};
+pub use detect::{CARGO_PROGRESS, Job, Plan, Project, Step, System, cmake_build, detect};
 pub use parse::{Parser, Tool, cargo_progress_bar};
 pub use paths::RootTrimmer;
 pub use run::{BuildHandle, read_lines, spawn};

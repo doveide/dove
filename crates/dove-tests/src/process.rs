@@ -143,9 +143,10 @@ pub fn spawn(plan: RunPlan) -> RunHandle {
 
 fn run(plan: RunPlan, sender: &Sender<TestEvent>, control: &Control) {
     let started = Instant::now();
-    let RunPlan { steps, mut parser } = plan;
+    let RunPlan { steps, builds, mut parser } = plan;
     let mut events = Vec::new();
     let mut success = true;
+    let mut build_failed = false;
     for (index, step) in steps.iter().enumerate() {
         if control.stopped.load(Ordering::SeqCst) {
             success = false;
@@ -155,7 +156,13 @@ fn run(plan: RunPlan, sender: &Sender<TestEvent>, control: &Control) {
         parser.step(index, &mut events);
         forward(&mut events, sender);
         match run_step(step, parser.as_mut(), sender, control) {
-            Ok(passed) => success &= passed,
+            Ok(passed) => {
+                success &= passed;
+                if !passed && index < builds && !control.stopped.load(Ordering::SeqCst) {
+                    build_failed = true;
+                    break;
+                }
+            }
             Err(err) => {
                 let _ = sender.send_blocking(TestEvent::Line(format!("error: could not start {}: {err}", step.display())));
                 success = false;
@@ -164,6 +171,10 @@ fn run(plan: RunPlan, sender: &Sender<TestEvent>, control: &Control) {
         }
     }
     parser.finish(&mut events);
+    if build_failed {
+        events.push(TestEvent::Line("error: the build failed, so the tests didn't run".into()));
+        events.push(TestEvent::BuildFailed);
+    }
     forward(&mut events, sender);
     let _ =
         sender.send_blocking(TestEvent::Done { success: success && !control.stopped.load(Ordering::SeqCst), duration: started.elapsed() });
@@ -206,7 +217,38 @@ fn wait(child: &mut Child) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::read_lines;
+    use super::{read_lines, spawn};
+    use crate::{Command, OutputParser, RunPlan, TestEvent};
+
+    struct Echo;
+
+    impl OutputParser for Echo {
+        fn line(&mut self, line: &str, out: &mut Vec<TestEvent>) {
+            out.push(TestEvent::Line(line.to_owned()));
+        }
+
+        fn finish(&mut self, _out: &mut Vec<TestEvent>) {}
+    }
+
+    fn events(builds: usize) -> Vec<TestEvent> {
+        let git = |arg: &str| Command::new("git", std::env::temp_dir()).arg(arg);
+        let plan = RunPlan { steps: vec![git("--no-such-option"), git("--version")], builds, parser: Box::new(Echo) };
+        let handle = spawn(plan);
+        std::iter::from_fn(|| handle.events.recv_blocking().ok()).collect()
+    }
+
+    #[test]
+    fn a_failed_build_step_stops_the_run() {
+        let ran =
+            |events: &[TestEvent]| events.iter().any(|event| matches!(event, TestEvent::Line(line) if line.starts_with("git version")));
+        let built = |events: &[TestEvent]| !events.iter().any(|event| matches!(event, TestEvent::BuildFailed));
+        let gated = events(1);
+        assert!(!ran(&gated) && !built(&gated));
+        assert!(matches!(gated.last(), Some(TestEvent::Done { success: false, .. })));
+        // A step that isn't a build failing (its tests did) lets the next one run.
+        let ungated = events(0);
+        assert!(ran(&ungated) && built(&ungated));
+    }
 
     #[test]
     fn a_bar_drawn_over_a_line_comes_ahead_of_it_and_stays_out_of_the_output() {

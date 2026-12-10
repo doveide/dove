@@ -63,6 +63,7 @@ impl TestRunner for CustomRunner {
         };
         Ok(RunPlan {
             steps: vec![command],
+            builds: 0,
             parser: Box::new(CustomParser {
                 root: project.root.clone(),
                 package: project.name.clone(),

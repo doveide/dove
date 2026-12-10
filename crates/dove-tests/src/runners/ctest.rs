@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 
+use dove_build::{BuildEvent, Tool};
 use regex::Regex;
 use serde::Deserialize;
 
@@ -77,32 +78,8 @@ impl TestRunner for CTestRunner {
     }
 
     fn plan(&self, project: &Project, selection: Selection<'_>) -> Result<RunPlan, String> {
-        let base = Command::new(&project.program, &project.root).args(project.base_args.iter().cloned()).arg("--output-on-failure");
-        let (steps, planned) = match selection {
-            Selection::All => (vec![base], None),
-            Selection::Cases(cases) => {
-                let used: usize = base.args.iter().map(String::len).sum();
-                let mut steps = Vec::new();
-                let mut names: Vec<String> = Vec::new();
-                let mut len = used;
-                for case in cases {
-                    let name = escape(&case.id);
-                    if len + name.len() + 1 > MAX_COMMAND_LEN && !names.is_empty() {
-                        steps.push(base.clone().args(["-R".to_owned(), format!("^({})$", names.join("|"))]));
-                        names.clear();
-                        len = used;
-                    }
-                    len += name.len() + 1;
-                    names.push(name);
-                }
-                if !names.is_empty() {
-                    steps.push(base.clone().args(["-R".to_owned(), format!("^({})$", names.join("|"))]));
-                }
-                (steps, u32::try_from(cases.len()).ok())
-            }
-        };
-        let build = build_of(project);
-        Ok(RunPlan { steps, parser: Box::new(CTestParser::new(build, planned)) })
+        let cmake = find_cmake(&project.program).ok_or("cmake was not found next to ctest or on PATH, so the tests can't be built")?;
+        Ok(run_plan(project, selection, cmake))
     }
 
     fn debug(&self, project: &Project, case: &TestCase) -> Result<Command, String> {
@@ -120,6 +97,43 @@ impl TestRunner for CTestRunner {
             list(project)?.into_iter().find(|test| test.name == case.id).ok_or_else(|| format!("CTest no longer lists {}", case.id))?;
         native_target(test, &build_of(project))
     }
+}
+
+/// Build the project with `cmake` (as the Run view's Test job does), then
+/// run `selection` with CTest: the tests run what their sources say now,
+/// and a failed build stops the run before stale binaries run.
+fn run_plan(project: &Project, selection: Selection<'_>, cmake: PathBuf) -> RunPlan {
+    let build = build_of(project);
+    let config = project.base_args.iter().position(|arg| arg == "-C").and_then(|at| project.base_args.get(at + 1));
+    let compile = dove_build::cmake_build(cmake, &project.root, &build, config.map(String::as_str), None);
+    let mut steps = vec![Command { program: compile.program, args: compile.args, cwd: compile.cwd, env: compile.env }];
+    let base = Command::new(&project.program, &project.root).args(project.base_args.iter().cloned()).arg("--output-on-failure");
+    let planned = match selection {
+        Selection::All => {
+            steps.push(base);
+            None
+        }
+        Selection::Cases(cases) => {
+            let used: usize = base.args.iter().map(String::len).sum();
+            let mut names: Vec<String> = Vec::new();
+            let mut len = used;
+            for case in cases {
+                let name = escape(&case.id);
+                if len + name.len() + 1 > MAX_COMMAND_LEN && !names.is_empty() {
+                    steps.push(base.clone().args(["-R".to_owned(), format!("^({})$", names.join("|"))]));
+                    names.clear();
+                    len = used;
+                }
+                len += name.len() + 1;
+                names.push(name);
+            }
+            if !names.is_empty() {
+                steps.push(base.clone().args(["-R".to_owned(), format!("^({})$", names.join("|"))]));
+            }
+            u32::try_from(cases.len()).ok()
+        }
+    };
+    RunPlan { steps, builds: 1, parser: Box::new(CTestParser::new(&project.root, build, 1, planned)) }
 }
 
 /// A test's command for a debug adapter: in its working folder (or the
@@ -142,6 +156,12 @@ fn find_ctest() -> Option<PathBuf> {
         let ctest = cmake.with_file_name(dove_os::paths::exe("ctest"));
         ctest.is_file().then_some(ctest)
     })
+}
+
+/// `cmake`: next to `ctest` (they ship together), or on `PATH`.
+fn find_cmake(ctest: &Path) -> Option<PathBuf> {
+    let sibling = ctest.with_file_name(dove_os::paths::exe("cmake"));
+    if sibling.is_file() { Some(sibling) } else { dove_os::paths::find_program("cmake") }
 }
 
 /// The configured build folder of the CMake project in `dir`: the folder
@@ -335,10 +355,17 @@ static ASSERT_GLIBC: LazyLock<Regex> =
 static FAILURE_AT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(.+?)(?:\((\d+)\)|:(\d+)(?::\d+)?): (?:(Failure)\s*$|(?:fatal )?error: (.*)$)").expect("valid regex"));
 
-/// Turns CTest's output into events.
+/// Turns the build's and CTest's output into events.
 struct CTestParser {
+    /// Where relative paths in compiler output start.
+    root: PathBuf,
     /// Where relative paths in test output start.
     build: PathBuf,
+    /// How many of the plan's first steps build the tests.
+    builds: usize,
+    /// Reads the compiler's errors while a build step runs.
+    compiler: Option<dove_build::Parser>,
+    compiled: Vec<BuildEvent>,
     planned: Option<u32>,
     announced: bool,
     /// The test that just ended, with the status CTest gave it and the
@@ -347,8 +374,27 @@ struct CTestParser {
 }
 
 impl CTestParser {
-    fn new(build: PathBuf, planned: Option<u32>) -> Self {
-        Self { build, planned, announced: false, pending: None }
+    fn new(root: &Path, build: PathBuf, builds: usize, planned: Option<u32>) -> Self {
+        Self { root: root.to_path_buf(), build, builds, compiler: None, compiled: Vec::new(), planned, announced: false, pending: None }
+    }
+
+    /// Hand a build step's `line` (or with `None`, its end) to the compiler
+    /// output parser, passing on its lines and diagnostics.
+    fn compile(&mut self, line: Option<&str>, out: &mut Vec<TestEvent>) {
+        let Some(compiler) = &mut self.compiler else {
+            return;
+        };
+        match line {
+            Some(line) => compiler.line(line, &mut self.compiled),
+            None => compiler.finish(&mut self.compiled),
+        }
+        for event in self.compiled.drain(..) {
+            match event {
+                BuildEvent::Line(text) => out.push(TestEvent::Line(text)),
+                BuildEvent::Diagnostic(diagnostic) => out.push(TestEvent::Diagnostic(diagnostic)),
+                _ => {}
+            }
+        }
     }
 
     fn flush(&mut self, out: &mut Vec<TestEvent>) {
@@ -377,7 +423,9 @@ impl CTestParser {
 }
 
 impl OutputParser for CTestParser {
-    fn step(&mut self, _index: usize, out: &mut Vec<TestEvent>) {
+    fn step(&mut self, index: usize, out: &mut Vec<TestEvent>) {
+        self.compile(None, out);
+        self.compiler = (index < self.builds).then(|| dove_build::Parser::new(Tool::CFamily, &self.root));
         self.flush(out);
         if !self.announced
             && let Some(count) = self.planned
@@ -388,6 +436,10 @@ impl OutputParser for CTestParser {
     }
 
     fn line(&mut self, line: &str, out: &mut Vec<TestEvent>) {
+        if self.compiler.is_some() {
+            self.compile(Some(line), out);
+            return;
+        }
         out.push(TestEvent::Line(line.to_owned()));
         let plain = dove_build::ansi::strip(line);
         if let Some(start) = START.captures(&plain) {
@@ -432,6 +484,8 @@ impl OutputParser for CTestParser {
     }
 
     fn finish(&mut self, out: &mut Vec<TestEvent>) {
+        self.compile(None, out);
+        self.compiler = None;
         self.flush(out);
     }
 }
@@ -537,7 +591,7 @@ mod tests {
     }
 
     fn run(text: &str, planned: Option<u32>) -> Vec<TestEvent> {
-        let mut parser = CTestParser::new(PathBuf::from(BUILD), planned);
+        let mut parser = CTestParser::new(Path::new(SOURCE), PathBuf::from(BUILD), 0, planned);
         let mut out = Vec::new();
         parser.step(0, &mut out);
         for line in text.lines() {
@@ -650,15 +704,56 @@ mod tests {
     }
 
     #[test]
-    fn plans() {
-        let all = CTestRunner.plan(&project(), Selection::All).expect("plan");
-        assert_eq!(all.steps.len(), 1);
-        assert_eq!(all.steps[0].args, ["--test-dir", BUILD, "--output-on-failure"]);
+    fn plans_build_first() {
+        let cmake = PathBuf::from("cmake");
+        let all = run_plan(&project(), Selection::All, cmake.clone());
+        assert_eq!((all.steps.len(), all.builds), (2, 1));
+        let build = &all.steps[0];
+        assert_eq!((build.program.as_path(), build.cwd.as_path()), (cmake.as_path(), Path::new(SOURCE)));
+        assert_eq!((build.args[0].as_str(), build.args[2].as_str()), ("--build", "-j"));
+        // The build folder, relative to the project: `C:/…` is only absolute on Windows.
+        #[cfg(windows)]
+        assert_eq!(build.args[1], "build");
+        assert_eq!(build.args.len(), 4);
+        assert_eq!(all.steps[1].args, ["--test-dir", BUILD, "--output-on-failure"]);
         let case =
             |name: &str| TestCase { id: name.into(), package: "calc".into(), module: String::new(), name: name.into(), location: None };
         let cases = [case("adds"), case("math.pow works"), case("Calc.Divides")];
-        let plan = CTestRunner.plan(&project(), Selection::Cases(&cases)).expect("plan");
-        assert_eq!(plan.steps[0].args, ["--test-dir", BUILD, "--output-on-failure", "-R", r"^(adds|math\.pow works|Calc\.Divides)$"]);
+        let plan = run_plan(&project(), Selection::Cases(&cases), cmake.clone());
+        assert_eq!((plan.steps.len(), plan.steps[0].args[0].as_str()), (2, "--build"));
+        assert_eq!(plan.steps[1].args, ["--test-dir", BUILD, "--output-on-failure", "-R", r"^(adds|math\.pow works|Calc\.Divides)$"]);
+        // A multi-config folder builds the configuration CTest runs.
+        let mut multi = project();
+        multi.base_args.extend(["-C".into(), "Debug".into()]);
+        let plan = run_plan(&multi, Selection::All, cmake);
+        assert_eq!(plan.steps[0].args[4..], ["--config", "Debug"]);
+    }
+
+    #[test]
+    fn build_errors_are_diagnostics_not_tests() {
+        let mut parser = CTestParser::new(Path::new(SOURCE), PathBuf::from(BUILD), 1, None);
+        let mut events = Vec::new();
+        parser.step(0, &mut events);
+        for line in [
+            "[1/2] Building C object CMakeFiles/calc_tests.dir/tests/calc_tests.c.o",
+            "tests/calc_tests.c:17:5: error: use of undeclared identifier 'x'",
+            "ninja: build stopped: subcommand failed.",
+        ] {
+            parser.line(line, &mut events);
+        }
+        parser.finish(&mut events);
+        let diagnostics: Vec<&dove_build::Diagnostic> = events
+            .iter()
+            .filter_map(|event| match event {
+                TestEvent::Diagnostic(diagnostic) => Some(diagnostic),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!((diagnostics[0].line, diagnostics[0].message.as_str()), (17, "use of undeclared identifier 'x'"));
+        assert_eq!(diagnostics[0].path, Some(Path::new(SOURCE).join("tests/calc_tests.c")));
+        assert!(!events.iter().any(|event| matches!(event, TestEvent::Finished(_) | TestEvent::Started { .. })));
+        assert_eq!(events.iter().filter(|event| matches!(event, TestEvent::Line(_))).count(), 3);
     }
 
     #[test]

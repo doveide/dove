@@ -188,6 +188,9 @@ pub enum TestEvent {
     Line(String),
     /// A compile error or warning from building the tests.
     Diagnostic(dove_build::Diagnostic),
+    /// A build step of the plan failed, so the tests didn't run. Sent by
+    /// [`crate::spawn`], never by parsers.
+    BuildFailed,
     /// Every step ran (or one failed to start, or the run was stopped).
     /// Sent by [`crate::spawn`], never by parsers.
     Done { success: bool, duration: Duration },

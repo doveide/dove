@@ -104,7 +104,7 @@ impl TestRunner for GoRunner {
             }
         };
         let module = Module::of(root);
-        Ok(RunPlan { steps, parser: Box::new(GoParser::new(module, planned)) })
+        Ok(RunPlan { steps, builds: 0, parser: Box::new(GoParser::new(module, planned)) })
     }
 
     fn debug(&self, project: &Project, case: &TestCase) -> Result<Command, String> {

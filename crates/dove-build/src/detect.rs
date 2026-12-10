@@ -293,17 +293,10 @@ impl Project {
                     }
                 };
                 let dir = relative(root, &build_dir);
-                let jobs = jobs();
                 let multi_config = multi_config(&build_dir);
                 let config_name = config.filter(|config| config.multi_config).map_or("Debug", |config| config.name.as_str());
-                let mut args = vec!["--build", dir.as_str(), "-j", jobs.as_str()];
-                if multi_config {
-                    args.extend(["--config", config_name]);
-                }
-                if let Some(target) = target {
-                    args.extend(["--target", target.name.as_str()]);
-                }
-                steps.push(step(cmake, "cmake", &args, root, Tool::CFamily));
+                let target = target.map(|target| target.name.as_str());
+                steps.push(cmake_build(cmake, root, &build_dir, multi_config.then_some(config_name), target));
                 if job == Job::Test {
                     let ctest = cmake_sibling("ctest").map_or_else(|| find_program(&["ctest"]), Ok)?;
                     let mut args = vec!["--test-dir", dir.as_str(), "--output-on-failure"];
@@ -437,6 +430,22 @@ fn cmake_sibling(name: &str) -> Option<PathBuf> {
     let file = dove_os::paths::exe(name);
     let sibling = cmake.parent()?.join(file);
     sibling.is_file().then_some(sibling)
+}
+
+/// `cmake --build <build_dir> -j <cores>` run in `root`, with `--config`
+/// for a multi-config build folder and `--target` for one target: the
+/// build the Run view's jobs and the Tests panel's CTest runs start with.
+pub fn cmake_build(cmake: PathBuf, root: &Path, build_dir: &Path, config: Option<&str>, target: Option<&str>) -> Step {
+    let dir = relative(root, build_dir);
+    let jobs = jobs();
+    let mut args = vec!["--build", dir.as_str(), "-j", jobs.as_str()];
+    if let Some(config) = config {
+        args.extend(["--config", config]);
+    }
+    if let Some(target) = target {
+        args.extend(["--target", target]);
+    }
+    step(cmake, "cmake", &args, root, Tool::CFamily)
 }
 
 /// A package script that serves the app while it runs (the Run menu
