@@ -54,7 +54,8 @@ whisper.cpp is compiled for your CPU and can crash on another one
 ## Check a change before you send it
 
 CI checks formatting on Linux x64 and runs Clippy and tests on Windows, macOS and Linux,
-x64 and arm64. A pull request is merged when all six jobs pass. Run these first:
+x64 and arm64. A pull request that changes only documentation or release tooling runs the
+clean-room test instead. A pull request is merged when its `CI` check passes. Run these first:
 
 ```sh
 cargo fmt --all --check
@@ -150,8 +151,8 @@ A crash the fuzzer finds becomes a fix and a regression test in the crate it was
 
 ## Pull requests
 
-`main` is protected: every change lands through a pull request, rebase-merged once the six CI
-checks pass. [AGENTS.md](AGENTS.md) has the branch, commit and pull request workflow step by step;
+`main` is protected: every change lands through a pull request, rebase-merged once its `CI`
+check passes. [AGENTS.md](AGENTS.md) has the branch, commit and pull request workflow step by step;
 AI agents follow it, and so can you.
 
 - **One issue per pull request.** Open an issue first for anything large, so the approach is
