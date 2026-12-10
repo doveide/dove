@@ -24,8 +24,8 @@ use anyhow::Context as _;
 use dove_agent::{ApprovalMode, Overrides, Routing, Thinking, approval::REJECT_ONCE, tools::task::format_duration};
 use dove_agents::{
     model::{
-        Approval, ApprovalKind, Command, Event, FlowChoice, FlowEvent, Item, NodeState, NoticeLevel, RunOutcome, Session, StartOptions,
-        Status, Subagent, ToolCall, ToolKind, ToolStatus, Usage, ask_reply,
+        Approval, ApprovalKind, ApprovalOption, Command, Event, FlowChoice, FlowEvent, GUARD_CONTINUE, GUARD_STOP, Item, NodeState,
+        NoticeLevel, RunOutcome, Session, StartOptions, Status, Subagent, ToolCall, ToolKind, ToolStatus, Usage, ask_reply,
     },
     native,
 };
@@ -46,7 +46,8 @@ options:
   --flow FLOW            the Flock flow to run: a .dove-flow file, a saved flow's id or name, or
                          `flock` for the built-in (default: the project's)
   --routing MODE         inherit (agents use the lead's model) or mixed (tiers by role)
-  --approve MODE         yolo (default), write (ask before commands), ask (ask before edits and commands)
+  --approve MODE         yolo (default), write (ask before commands), ask (ask before edits and commands);
+                         with no input a paused guard continues under yolo and stops the run otherwise
   --allow-push           pushes and publishing (git push, gh pr create, npm publish, …) go by --approve
                          like any command; without it they always ask, and a run without input refuses them
   --json                 print every event as one JSON object per line (a flow's as {\"flow\": …})
@@ -622,7 +623,9 @@ fn run(cli: Cli) -> anyhow::Result<bool> {
     let session = native::start_overridden(options, overrides)?;
     let events = session.events();
     let mut out = Transcript::new(cli.json);
-    let mut answers = Answers::new(std::io::stdin().lock());
+    // What a paused guard nobody answers takes: --approve, else the config's.
+    let mode = cli.approve.or_else(|| native::agent_dir().map(|dir| dove_agent::load_defaults(&dir).approval));
+    let mut answers = Answers::new(std::io::stdin().lock(), mode.unwrap_or(ApprovalMode::Yolo));
     let mut outcome = drive(&session, &cli.prompt, true, &mut out, &mut answers)?;
     for (pause, prompt) in &cli.then {
         if !matches!(outcome, Some(Ok(()))) {
@@ -714,6 +717,8 @@ fn drive(
                 lead = Some(status.clone());
             }
             Event::Subagents(list) => agents = list.clone(),
+            // A resumed session runs on the mode it kept, over --approve.
+            Event::ApprovalMode(Some(mode)) => answers.mode = ApprovalMode::parse(mode).unwrap_or(answers.mode),
             // One at a time, in the order they come: workers' requests
             // queue behind each other. A provider that asked to slow down
             // is waited out by itself: nothing to answer.
@@ -768,16 +773,19 @@ fn settled(lead: Option<&Status>, worked: bool, agents: &[Subagent]) -> Option<R
 }
 
 /// Answers dialogs from a line reader (stdin). Once it hits EOF every
-/// dialog, now and later, is refused at once: approvals are denied and
-/// `ask` questions come back unanswered, so the run carries on.
+/// dialog, now and later, is answered at once: approvals are denied, `ask`
+/// questions come back unanswered, and a paused guard takes the run's
+/// unattended answer ([`unattended_guard`]), so the run carries on.
 struct Answers<R> {
     input: R,
     closed: bool,
+    /// The session's approval mode: what a paused guard nobody answers takes.
+    mode: ApprovalMode,
 }
 
 impl<R: BufRead> Answers<R> {
-    fn new(input: R) -> Self {
-        Self { input, closed: false }
+    fn new(input: R, mode: ApprovalMode) -> Self {
+        Self { input, closed: false, mode }
     }
 
     /// The chosen option's id; never blocks once the input is closed.
@@ -829,6 +837,10 @@ impl<R: BufRead> Answers<R> {
                     let _ = writeln!(err, "(no answer: {})", more.label);
                     return more.id.clone();
                 }
+                if let Some((option, why)) = unattended_guard(approval, self.mode) {
+                    let _ = writeln!(err, "(no answer: {}. {why})", option.label);
+                    return option.id.clone();
+                }
                 let _ = writeln!(err, "(no answer: refused)");
                 return refuse;
             }
@@ -845,6 +857,19 @@ impl<R: BufRead> Answers<R> {
             }
         }
     }
+}
+
+/// A paused guard's answer when no one can give it (no terminal input):
+/// under yolo the run asks for nothing, so it goes on (Continue), as it
+/// would in the IDE after nobody answered; a run that asks before acting
+/// stops there (Stop). `None` for any other dialog. Each with why, to print.
+fn unattended_guard(approval: &Approval, mode: ApprovalMode) -> Option<(&ApprovalOption, String)> {
+    let option = |id: &str| approval.options.iter().find(|option| &*option.id == id);
+    let (go, stop) = (option(GUARD_CONTINUE)?, option(GUARD_STOP)?);
+    Some(match mode {
+        ApprovalMode::Yolo => (go, "No one can answer and the run asks for nothing (--approve yolo): it goes on".to_owned()),
+        mode => (stop, format!("No one can answer and the run asks before acting (--approve {}): the guard stops it", mode.name())),
+    })
 }
 
 /// `2`, an option's label, or y/yes (approve), a/always (approve for the
@@ -1460,11 +1485,11 @@ mod tests {
         }
         assert_eq!(pick(&approval, "maybe"), None);
         // Invalid lines are asked again; EOF then refuses, and every later dialog at once.
-        let mut answers = Answers::new(std::io::Cursor::new("x\nmaybe\n"));
+        let mut answers = Answers::new(std::io::Cursor::new("x\nmaybe\n"), ApprovalMode::Yolo);
         assert_eq!(&*answers.answer(&approval), "deny");
         let question = dialog(&[("0", ApprovalKind::Choice), ("1", ApprovalKind::Choice), ("dismiss", ApprovalKind::RejectOnce)]);
         assert_eq!(&*answers.answer(&question), "dismiss", "a question is dismissed");
-        let mut answers = Answers::new(std::io::Cursor::new("y\n"));
+        let mut answers = Answers::new(std::io::Cursor::new("y\n"), ApprovalMode::Yolo);
         assert_eq!(&*answers.answer(&approval), "allow");
     }
 
@@ -1487,16 +1512,26 @@ mod tests {
         assert_eq!(pick(&closed, "anything"), None, "no Other…: words are asked again");
     }
 
-    /// Regression: an `ask` answered by a closed stdin used to leave the
-    /// session waiting forever.
-    #[test]
-    fn a_closed_stdin_never_hangs_the_run() {
+    /// A session whose model calls `tool` with `arguments` `times` times,
+    /// then says "done", in a project holding `files`, driven with stdin
+    /// closed under `mode`: how the run ended.
+    fn run_with_stdin_closed(
+        tool: &str,
+        arguments: Value,
+        times: usize,
+        mode: ApprovalMode,
+        files: &[(&str, &str)],
+    ) -> Result<Option<Result<(), String>>, String> {
         use dove_llm::{
             Api, AssistantMessage, AuthKind, Catalog, Compat, Content, Context, CredentialSource, ErrorClass, Message, Model, Pricing,
             Provider, Providers, ResolvedAuth, StopReason, StreamEvent, StreamOptions,
         };
 
-        struct Fake;
+        struct Fake {
+            tool: String,
+            arguments: Value,
+            times: usize,
+        }
         impl Provider for Fake {
             fn api(&self) -> Api {
                 Api::AnthropicMessages
@@ -1510,13 +1545,16 @@ mod tests {
                 _auth: &ResolvedAuth,
                 sink: &mut dyn FnMut(StreamEvent) -> std::ops::ControlFlow<()>,
             ) {
-                let asked = ctx.messages.iter().any(|m| matches!(m, Message::ToolResult(_)));
-                let (content, stop_reason) = if ctx.tools.is_empty() || asked {
+                let called = ctx.messages.iter().filter(|m| matches!(m, Message::ToolResult(_))).count();
+                let (content, stop_reason) = if ctx.tools.is_empty() || called >= self.times {
                     (vec![Content::Text { text: "done".into(), text_signature: None }], StopReason::Stop)
                 } else {
-                    let questions = serde_json::json!({ "questions": [{ "id": "q", "text": "Pick one",
-                        "options": [{ "label": "a" }, { "label": "b" }, { "label": "c" }] }] });
-                    let call = Content::ToolCall { id: "c1".into(), name: "ask".into(), arguments: questions, thought_signature: None };
+                    let call = Content::ToolCall {
+                        id: "c1".into(),
+                        name: self.tool.clone(),
+                        arguments: self.arguments.clone(),
+                        thought_signature: None,
+                    };
                     (vec![call], StopReason::ToolUse)
                 };
                 let _ = sink(StreamEvent::Done(AssistantMessage {
@@ -1541,8 +1579,13 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
+        for (path, text) in files {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
         let mut providers = Providers::default();
-        providers.register(Arc::new(Fake));
+        providers.register(Arc::new(Fake { tool: tool.to_owned(), arguments, times }));
         let model = Model {
             provider: "fake".into(),
             id: "m1".into(),
@@ -1564,20 +1607,57 @@ mod tests {
             sessions: Arc::new(dove_agent::SessionStore::open(dir.path()).unwrap()),
             mcp: None,
             agent_dir: dir.path().to_path_buf(),
-            overrides: Overrides::default(),
+            overrides: Overrides { approval: Some(mode), ..Overrides::default() },
         };
         let options = StartOptions { cwd: dir.path().to_path_buf(), model: None, resume: None, flow: None };
         let session = dove_agent::start(deps, options).unwrap();
         let (done, finished) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut out = Transcript::new(true);
-            let mut answers = Answers::new(std::io::empty());
-            let outcome = drive(&session, "pick something", true, &mut out, &mut answers);
+            let mut answers = Answers::new(std::io::empty(), mode);
+            let outcome = drive(&session, "do it", true, &mut out, &mut answers);
             let _ = session.send(Command::Close);
             let _ = done.send(outcome.map_err(|error| error.to_string()));
         });
-        let outcome = finished.recv_timeout(Duration::from_secs(10)).expect("the run finished with stdin closed");
-        assert_eq!(outcome, Ok(Some(Ok(()))));
+        finished.recv_timeout(Duration::from_secs(10)).expect("the run finished with stdin closed")
+    }
+
+    /// Regression: an `ask` answered by a closed stdin used to leave the
+    /// session waiting forever.
+    #[test]
+    fn a_closed_stdin_never_hangs_the_run() {
+        let questions = serde_json::json!({ "questions": [{ "id": "q", "text": "Pick one",
+            "options": [{ "label": "a" }, { "label": "b" }, { "label": "c" }] }] });
+        assert_eq!(run_with_stdin_closed("ask", questions, 1, ApprovalMode::Yolo, &[]), Ok(Some(Ok(()))));
+    }
+
+    /// Regression (#363): a guard's pause nobody could answer was refused,
+    /// which stopped the agent and failed the run. The fourth read of the
+    /// same range pauses (`builtin/reread`): under yolo the run continues
+    /// and the turn finishes; a run that asks before acting stops there.
+    #[test]
+    fn a_paused_guard_with_nobody_to_answer_continues_under_yolo_and_stops_otherwise() {
+        let files = [("a.txt", "one line\n")];
+        let read = || serde_json::json!({ "path": "a.txt" });
+        assert_eq!(run_with_stdin_closed("read", read(), 4, ApprovalMode::Yolo, &files), Ok(Some(Ok(()))));
+        let stopped = run_with_stdin_closed("read", read(), 4, ApprovalMode::Write, &files);
+        assert!(matches!(stopped, Ok(Some(Err(_)))), "the guard paused, and Stop ended the turn: {stopped:?}");
+    }
+
+    #[test]
+    fn a_paused_guard_with_nobody_to_answer_takes_the_runs_unattended_answer() {
+        let pause = dialog(&[
+            (GUARD_CONTINUE, ApprovalKind::AllowOnce),
+            ("guard-change", ApprovalKind::Choice),
+            (GUARD_STOP, ApprovalKind::RejectOnce),
+        ]);
+        let mut yolo = Answers::new(std::io::empty(), ApprovalMode::Yolo);
+        assert_eq!(&*yolo.answer(&pause), GUARD_CONTINUE, "a run that asks for nothing goes on");
+        let mut write = Answers::new(std::io::empty(), ApprovalMode::Write);
+        assert_eq!(&*write.answer(&pause), GUARD_STOP, "a run that asks before acting stops");
+        // Any other dialog is still refused.
+        let approval = dialog(&[("allow", ApprovalKind::AllowOnce), ("deny", ApprovalKind::RejectOnce)]);
+        assert_eq!(&*yolo.answer(&approval), "deny");
     }
 
     #[test]
@@ -1743,7 +1823,7 @@ mod tests {
         let (done, finished) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut out = Transcript::new(true);
-            let mut answers = Answers::new(std::io::empty());
+            let mut answers = Answers::new(std::io::empty(), ApprovalMode::Yolo);
             let outcome = drive(&session, &cli.prompt, true, &mut out, &mut answers);
             let _ = session.send(Command::Close);
             let _ = done.send(outcome.map_err(|error| error.to_string()));
@@ -1788,7 +1868,7 @@ mod tests {
     #[test]
     fn looks_stuck_with_nobody_to_answer_goes_on_with_more_tries() {
         let stuck = dialog(&[("hint", ApprovalKind::Typed), ("more", ApprovalKind::Choice), ("stop", ApprovalKind::RejectOnce)]);
-        let mut answers = Answers::new(std::io::Cursor::new(""));
+        let mut answers = Answers::new(std::io::Cursor::new(""), ApprovalMode::Yolo);
         assert_eq!(&*answers.answer(&stuck), "more");
     }
 }

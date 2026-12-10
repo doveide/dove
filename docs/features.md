@@ -702,7 +702,10 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   finishes, 1 when it fails. In `ask`/`write` mode approvals are asked on stdin. A push or
   publish (`git push`, `gh pr create`, `npm publish`) always asks, and a run without input
   refuses it, unless `--allow-push` lets it go by `--approve` like any command (so `yolo` runs
-  it). A provider that asks Flock to slow down is waited out without asking. `--then 400
+  it). A guard's pause (Continue, change approach, or stop?) that a run without input can't
+  answer takes its unattended answer and the transcript says which: Continue under `yolo`,
+  which asks for nothing, Stop under `write` and `ask`. A provider that asks Flock to slow
+  down is waited out without asking. `--then 400
   "next"` keeps the session open once the run has settled, waits that long and sends the next
   prompt in it (repeatable), so a conversation with pauses can be run and measured. With
   `DOVE_LLM_DUMP_DIR` set, every request body is also written to that folder (no headers), to
