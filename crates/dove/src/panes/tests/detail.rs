@@ -193,7 +193,8 @@ impl TestDetailPanel {
                     body = body.child(value_boxes(expected, actual, &t));
                 }
                 if let Some(location) = &failure.location {
-                    body = body.child(self.location_row("tests-detail-fail-at", location, root, "panicked here", cx));
+                    let note = if kind == Kind::Cargo { "panicked here" } else { "failed here" };
+                    body = body.child(self.location_row("tests-detail-fail-at", location, root, note, cx));
                 }
             }
             (State::Failed, None) => {

@@ -481,10 +481,16 @@ pub struct Reference {
 }
 
 impl LspDocument {
-    /// "clangd 22" while the server runs.
+    /// "clangd 22" while the server runs, with active indexing/loading status
+    /// ("rust-analyzer · Indexing: 33%") when the server is still busy.
     pub fn status_label(&self, cx: &App) -> Option<SharedString> {
         let store = cx.try_global::<LspGlobal>()?.0.read(cx);
-        store.entries.get(self.provider.key)?.label.clone()
+        let entry = store.entries.get(self.provider.key)?;
+        let base = entry.label.as_deref()?;
+        let client = entry.server.as_ref().and_then(LanguageServer::client);
+        let work = client.as_ref().map(Client::progress).unwrap_or_default();
+        let loading = client.as_ref().and_then(Client::quiescent) == Some(false);
+        Some(format_status_label(base, &work, loading))
     }
 
     /// The server's name, running or not.
@@ -1100,6 +1106,7 @@ impl LspStore {
                 self.open_all(key, cx);
             }
             Event::Diagnostics(params) => self.publish(key, params, cx),
+            Event::Progress => {}
             Event::ApplyEdit(mut request) => {
                 // An agent running a code action's command writes the edits itself.
                 if let Some(agent) = self.agent_edits.get(&key) {
@@ -2468,8 +2475,84 @@ fn look_up(language: &'static Language, root: &Path, settings: &crate::settings:
     let compile_commands = server
         .filter(|server| server.compile_commands)
         .and_then(|_| compile_commands_dir(root).or_else(|| dove_lsp::compile_db::synthesize(root)));
-    let settings = server.and_then(|server| server.workspace_settings(machine.servers_dir.as_deref()));
+    let base_settings = server.and_then(|server| server.workspace_settings(machine.servers_dir.as_deref()));
+    let settings = python_workspace_settings(&found.server, root, base_settings);
     Lookup::Found { found, compile_commands, settings }
+}
+
+/// Format the editor status bar's LSP pill, appending the server's active
+/// `$/progress` headline or `"loading"` while `quiescent` is false.
+fn format_status_label(base: &str, work: &[String], loading: bool) -> SharedString {
+    if let Some(first) = work.first().map(|item| item.trim()).filter(|item| !item.is_empty()) {
+        SharedString::from(format!("{base} · {first}"))
+    } else if loading {
+        SharedString::from(format!("{base} · loading"))
+    } else {
+        SharedString::from(base.to_owned())
+    }
+}
+
+/// Find the project's virtual-environment Python interpreter from
+/// `pyrightconfig.json` (`venvPath` + `venv`) or a standard local folder
+/// (`.venv`, `venv`, `.env`).
+fn project_venv_python(root: &Path) -> Option<PathBuf> {
+    if let Ok(text) = std::fs::read_to_string(root.join("pyrightconfig.json"))
+        && let Ok(config) = serde_json::from_str::<serde_json::Value>(&text)
+        && let Some(venv) = config.get("venv").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty())
+    {
+        let base = config
+            .get("venvPath")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|path| root.join(path))
+            .unwrap_or_else(|| root.to_path_buf());
+        let python = dove_lsp::locate::venv_python(&base.join(venv));
+        if python.is_file() {
+            return Some(python);
+        }
+    }
+    for dir in [".venv", "venv", ".env"] {
+        let python = dove_lsp::locate::venv_python(&root.join(dir));
+        if python.is_file() {
+            return Some(python);
+        }
+    }
+    None
+}
+
+/// Merge the project's `.venv` interpreter into `pyright` or `pylsp`
+/// (including `pylsp_mypy`) workspace settings so imports from the project's
+/// virtual environment resolve.
+fn python_workspace_settings(server: &str, root: &Path, base: Option<serde_json::Value>) -> Option<serde_json::Value> {
+    if !matches!(server, "pyright" | "pylsp") {
+        return base;
+    }
+    let Some(python) = project_venv_python(root) else {
+        return base;
+    };
+    let python = python.to_string_lossy().into_owned();
+    let mut settings = match base {
+        Some(serde_json::Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    match server {
+        "pyright" => {
+            settings.insert("python".into(), serde_json::json!({ "pythonPath": python }));
+        }
+        "pylsp" => {
+            settings.insert(
+                "pylsp".into(),
+                serde_json::json!({
+                    "plugins": {
+                        "jedi": { "environment": python },
+                        "pylsp_mypy": { "overrides": ["--python-executable", python, true] }
+                    }
+                }),
+            );
+        }
+        _ => {}
+    }
+    Some(serde_json::Value::Object(settings))
 }
 
 /// The server dove offers to install for `language`: the first it can
@@ -2742,5 +2825,33 @@ mod tests {
         let other_root = Path::new("/tmp/other-rust");
         let other_file = Path::new("/tmp/other-rust/src/lib.rs");
         assert_eq!(store.find_entry(rust, other_root, Some(other_file)), None);
+    }
+
+    #[test]
+    fn status_label_shows_indexing_or_loading_while_server_is_busy() {
+        assert_eq!(format_status_label("rust-analyzer", &[], false).as_ref(), "rust-analyzer");
+        assert_eq!(format_status_label("rust-analyzer", &[], true).as_ref(), "rust-analyzer · loading");
+        assert_eq!(
+            format_status_label("rust-analyzer", &["Indexing: 3/9 (core) 33%".into()], true).as_ref(),
+            "rust-analyzer · Indexing: 3/9 (core) 33%"
+        );
+    }
+
+    #[test]
+    fn python_servers_pick_up_the_projects_venv() {
+        let dir = std::env::temp_dir().join(format!("dove-py-venv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let python = dove_lsp::locate::venv_python(&dir.join(".venv"));
+        std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+        std::fs::write(&python, "").unwrap();
+
+        let pyright = python_workspace_settings("pyright", &dir, None).unwrap();
+        assert_eq!(pyright["python"]["pythonPath"], python.to_string_lossy().as_ref());
+
+        let pylsp = python_workspace_settings("pylsp", &dir, None).unwrap();
+        assert_eq!(pylsp["pylsp"]["plugins"]["jedi"]["environment"], python.to_string_lossy().as_ref());
+        assert_eq!(pylsp["pylsp"]["plugins"]["pylsp_mypy"]["overrides"][1], python.to_string_lossy().as_ref());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
