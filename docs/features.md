@@ -80,7 +80,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   commands, under a first row that asks AI about it (Tab); a sentence offers to start a task
   with it or to ask in the chat you're in. A first character narrows it down: `?` lists
   them, `>` the commands, `@` the symbols of this file or the whole project, `:` goes to a
-  line, `#` lists tasks, flows and runs.
+  line, `#` lists tasks, flows and runs. Files an agent, the terminal or git makes or removes
+  are found (or no longer listed) a moment later, without opening the project again.
 - **Agents** (`crates/dove-agents`) — dove runs one agent, **Flock**, its own. Each session is
   an agent block (transcript, tool cards with the first rows of each edit's change and Show
   full, plan, inline approvals, a composer to prompt, steer or stop). The status bar's
