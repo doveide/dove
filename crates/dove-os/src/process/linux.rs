@@ -55,8 +55,15 @@ pub(super) fn census(pgid: libc::pid_t, group: &Group) -> Option<Census> {
     Some(census_of(&members))
 }
 
-pub(super) fn count_group(pgid: libc::pid_t) -> Option<usize> {
+pub(super) fn count_group(pgid: libc::pid_t, _group: &Group) -> Option<usize> {
     members(pgid).map(|members| members.len())
+}
+
+pub(super) fn kill_group(pgid: libc::pid_t, _group: &Group) {
+    // SAFETY: signalling a process group this tree owns.
+    unsafe {
+        libc::kill(-pgid, libc::SIGKILL);
+    }
 }
 
 /// The live members of group `pgid` among `known` and everything they

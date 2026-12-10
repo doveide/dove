@@ -802,6 +802,38 @@ Active Connections
         let _ = child.wait();
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_tree_kills_a_daemonized_child_that_left_the_process_group() {
+        use std::{process::Stdio, time::Instant};
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "perl -MPOSIX -e 'POSIX::setsid(); sleep 60' & wait"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = ProcessTree::prepare(&mut command).spawn().unwrap();
+        let tree = ProcessTree::adopt(&child).unwrap();
+        let leader = child.id();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let daemon_pid = loop {
+            if let Some(census) = tree.census()
+                && let Some(&other) = census.pids.iter().find(|&&pid| pid != leader)
+            {
+                break other;
+            }
+            assert!(Instant::now() < deadline, "the setsid child was not observed");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        tree.kill();
+        let _ = child.wait();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while tree.live_count() != Some(0) || alive(daemon_pid) {
+            assert!(Instant::now() < deadline, "the setsid child {daemon_pid} survived tree.kill()");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// The shell leads its group: `kill_tree` ends it and the `sleep` it
     /// started. A process that leads no group is ended alone.
     #[cfg(unix)]

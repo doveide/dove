@@ -38,14 +38,11 @@ impl Tree {
     }
 
     pub(super) fn kill(&self) {
-        // SAFETY: signalling a process group this tree owns.
-        unsafe {
-            libc::kill(-self.pgid, libc::SIGKILL);
-        }
+        os::kill_group(self.pgid, &self.group);
     }
 
     pub(super) fn live_count(&self) -> Option<usize> {
-        if let Some(count) = os::count_group(self.pgid) {
+        if let Some(count) = os::count_group(self.pgid, &self.group) {
             return Some(count);
         }
         // SAFETY: signal 0 only checks that the group exists.
@@ -250,8 +247,15 @@ mod other {
         Group
     }
 
-    pub(super) fn count_group(_pgid: libc::pid_t) -> Option<usize> {
+    pub(super) fn count_group(_pgid: libc::pid_t, _group: &Group) -> Option<usize> {
         None
+    }
+
+    pub(super) fn kill_group(pgid: libc::pid_t, _group: &Group) {
+        // SAFETY: signalling a process group this tree owns.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
     }
 
     pub(super) fn census(_pgid: libc::pid_t, _group: &Group) -> Option<super::Census> {
