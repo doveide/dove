@@ -431,7 +431,7 @@ impl FlowEditor {
     pub fn build_with_ai(&mut self, prompt: String, cwd: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         let mut flow = dove_flow::templates::template("blank").unwrap_or_else(|| dove_flow::default_flow(&[], false));
         flow.id = dove_flow::store::new_id();
-        flow.name = prompt.split_whitespace().take(5).collect::<Vec<_>>().join(" ");
+        flow.name = flow_name_from_prompt(&prompt);
         flow.summary = prompt.clone();
         self.leave_then(window, cx, move |this, window, cx| {
             this.open_now(flow, None, None, cwd, window, cx);
@@ -2336,5 +2336,33 @@ impl Render for FlowEditor {
             .children(self.search.as_ref().map(|open| open.popover.clone()))
             .children(self.menu.as_ref().map(|(menu, _)| menu_overlay(menu, cx)))
             .into_any_element()
+    }
+}
+
+/// Derive a clean initial flow name from a Describe-a-flow prompt: up to five
+/// words, capitalized, with trailing punctuation removed.
+fn flow_name_from_prompt(prompt: &str) -> String {
+    let raw = prompt.split_whitespace().take(5).collect::<Vec<_>>().join(" ");
+    let trimmed = raw.trim_end_matches([',', '.', ';', ':', '!', '?', '-', '—', '–']).trim();
+    let mut chars = trimmed.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => "New flow".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::prelude::v1::test;
+
+    use super::flow_name_from_prompt;
+
+    #[test]
+    fn flow_name_from_prompt_strips_trailing_punctuation_and_capitalizes() {
+        assert_eq!(
+            flow_name_from_prompt("plan, two workers in parallel, then a reviewer, then run the tests"),
+            "Plan, two workers in parallel"
+        );
+        assert_eq!(flow_name_from_prompt("   "), "New flow");
     }
 }

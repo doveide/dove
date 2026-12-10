@@ -204,6 +204,7 @@ impl AgentsPage {
                 )
             })
             .child(self.render_top(card, hovered, &t, cx));
+        let has_flow_line = flow_line.is_some();
         match card.phase {
             Phase::Queued => {
                 body = body.child(div().text_size(px(12.)).text_color(t.text_muted).child(crate::ai::queue::label_of(&session, cx)));
@@ -280,7 +281,7 @@ impl AgentsPage {
             body = body.children(section);
             match flow_section {
                 Some(flow_section) => body = body.child(flow_section),
-                None => body = body.child(render_foot(card, &t)),
+                None => body = body.child(render_foot(card, has_flow_line, &t)),
             }
         }
         body.into_any_element()
@@ -1069,8 +1070,9 @@ impl AgentsPage {
     }
 }
 
-/// The plan's steps, "2 of 4", and how full the context is.
-fn render_foot(card: &Card, t: &Tokens) -> Div {
+/// The plan's steps, "2 of 4" (omitted when the card already shows a flow's
+/// "step X of Y" line), and how full the context is.
+fn render_foot(card: &Card, has_flow_line: bool, t: &Tokens) -> Div {
     let task = &card.task;
     let (done, all) = task.progress();
     let full = task.context >= board::almost_full();
@@ -1080,7 +1082,7 @@ fn render_foot(card: &Card, t: &Tokens) -> Div {
         .w_full()
         .items_center()
         .gap(px(8.))
-        .when(all > 0, |this| {
+        .when(all > 0 && !has_flow_line, |this| {
             // A failed task's step in progress is where it stopped.
             let states: Vec<StepState> = task
                 .steps

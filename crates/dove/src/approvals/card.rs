@@ -58,10 +58,30 @@ pub fn code_chip(text: impl Into<SharedString>, t: &Tokens) -> Div {
         .child(text.into())
 }
 
+/// Cap long multi-line commands (such as heredocs) so Deny and Allow stay
+/// visible without scrolling past dozens of lines.
+fn truncate_subject(text: &str) -> String {
+    const MAX_LINES: usize = 6;
+    const MAX_CHARS: usize = 420;
+    let lines: Vec<&str> = text.lines().collect();
+    let extra_lines = lines.len().saturating_sub(MAX_LINES);
+    let mut shown = if extra_lines > 0 { lines[..MAX_LINES].join("\n") } else { text.to_owned() };
+    if let Some((cut, _)) = shown.char_indices().nth(MAX_CHARS) {
+        shown.truncate(cut);
+        shown = format!("{}…", shown.trim_end());
+    }
+    if extra_lines > 0 {
+        shown.push_str(&format!("\n… (+{extra_lines} more {})", if extra_lines == 1 { "line" } else { "lines" }));
+    }
+    shown
+}
+
 /// The command, address or path the request names.
 fn subject(text: String, t: &Tokens) -> Div {
     div()
         .w_full()
+        .max_h(px(130.))
+        .overflow_hidden()
         .py(px(5.))
         .px(px(8.))
         .rounded(px(6.))
@@ -70,7 +90,7 @@ fn subject(text: String, t: &Tokens) -> Div {
         .text_size(px(11.5))
         .line_height(px(16.))
         .text_color(t.text)
-        .child(text)
+        .child(truncate_subject(&text))
 }
 
 /// A dark box for what the call would change.
@@ -804,5 +824,15 @@ mod tests {
         assert_eq!(access_letter("Push", "Alt A"), None);
         assert_eq!(access_letter("Deny", "Ctrl D"), None);
         assert_eq!(access_letter("Deny", "Alt Enter"), None);
+    }
+
+    #[test]
+    fn long_heredoc_subjects_are_capped_so_actions_stay_visible() {
+        let short = "rm -f tmp.txt";
+        assert_eq!(truncate_subject(short), short);
+        let heredoc = (1..=100).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let capped = truncate_subject(&heredoc);
+        assert!(capped.starts_with("line 1\nline 2\nline 3\nline 4\nline 5\nline 6\n"), "{capped}");
+        assert!(capped.ends_with("… (+94 more lines)"), "{capped}");
     }
 }

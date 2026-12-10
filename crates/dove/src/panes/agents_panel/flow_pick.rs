@@ -192,25 +192,57 @@ pub(super) fn flow_name(picked: Option<&FlowChoice>, cwd: &Path, cx: &App) -> Sh
         Some(choice) => id_of(choice),
         None => library.and_then(|library| library.resolved(cwd)).map(|id| id.as_str().to_string()),
     };
-    let root = project_root(cx);
-    let own = match (root.as_deref(), library) {
-        (Some(root), Some(library)) => library.project_flows(root),
-        _ => &[],
-    };
+    let own = library.map_or(&[][..], |library| {
+        let by_cwd = library.project_flows(cwd);
+        if !by_cwd.is_empty() { by_cwd } else { project_root(cx).as_deref().map_or(&[][..], |root| library.project_flows(root)) }
+    });
     let flows = library.map_or(&[][..], |library| library.flows());
-    named(id.as_deref(), own, flows).into()
+    let file_fallback = match picked {
+        Some(FlowChoice::File(path)) => dove_flow::project::read(path).ok().map(|flow| flow.name),
+        _ => None,
+    };
+    named_with_disk(id.as_deref(), own, flows, Some(cwd), file_fallback).into()
 }
 
 /// What flow `id` is called (`None` or the built-in: "Default team"; a
-/// flow no longer listed: its id).
-fn named(id: Option<&str>, own: &[LibraryFlow], library: &[LibraryFlow]) -> String {
+/// project flow not yet in `own`: read from `cwd` or `file_fallback`; else
+/// its id).
+fn named_with_disk(
+    id: Option<&str>,
+    own: &[LibraryFlow],
+    library: &[LibraryFlow],
+    cwd: Option<&Path>,
+    file_fallback: Option<String>,
+) -> String {
     match id {
         None => DEFAULT.into(),
         Some(id) if id == BUILTIN_ID => DEFAULT.into(),
         Some(id) => {
-            own.iter().chain(library).find(|saved| saved.id.as_str() == id).map_or_else(|| id.to_string(), |saved| saved.name.clone())
+            if let Some(saved) = own.iter().chain(library).find(|saved| saved.id.as_str() == id) {
+                return saved.name.clone();
+            }
+            if let Some(name) = file_fallback.filter(|name| !name.trim().is_empty()) {
+                return name;
+            }
+            if let Some(root) = cwd {
+                let flow_id = dove_flow::model::FlowId::new(id);
+                if let Some(path) = dove_flow::project::mapped_file(root, &flow_id).or_else(|| dove_flow::project::find(root, &flow_id))
+                    && let Ok(flow) = dove_flow::project::read(&path)
+                    && !flow.name.trim().is_empty()
+                {
+                    return flow.name;
+                }
+            }
+            id.to_string()
         }
     }
+}
+
+/// What flow `id` is called (`None` or the built-in: "Default team"; a
+/// flow no longer listed: its id).
+#[cfg(test)]
+fn named(id: Option<&str>, own: &[LibraryFlow], library: &[LibraryFlow]) -> String {
+    named_with_disk(id, own, library, None, None)
 }
 
 #[cfg(test)]
@@ -295,5 +327,21 @@ mod tests {
         assert_eq!(checked(Some("review")), [("Review first".to_string(), None)]);
         // A task's own box lists no project row.
         assert!(rows(choices(&library, &[]), None, None).iter().all(|row| row.id.is_some() && !row.checked));
+    }
+
+    /// When a project flow isn't yet cached in `own` (for example right after
+    /// switching projects), its name is read from the project's `.dove/flows`
+    /// file rather than falling back to the raw `project:<slug>` id.
+    #[test]
+    fn project_flow_chip_reads_name_from_disk_before_library_refreshes() {
+        let uniq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let root = std::env::temp_dir().join(format!("dove-flow-pick-{}-{uniq}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut flow = dove_flow::default_flow(&[], false);
+        flow.name = "Planner fan-out".into();
+        let path = dove_flow::project::create(&root, &flow).unwrap();
+        let id = dove_flow::project::reference(&path);
+        assert_eq!(named_with_disk(Some(id.as_str()), &[], &[], Some(&root), None), "Planner fan-out");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

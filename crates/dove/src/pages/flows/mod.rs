@@ -576,40 +576,23 @@ impl FlowsPage {
             )
             .child(
                 div()
+                    .id("flows-new")
                     .flex()
                     .items_center()
+                    .gap(px(6.))
                     .h(px(28.))
+                    .pl(px(10.))
+                    .pr(px(8.))
                     .rounded(px(7.))
                     .bg(t.text)
-                    .child(
-                        div()
-                            .id("flows-new")
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .h(px(25.))
-                            .px(px(10.))
-                            .cursor_pointer()
-                            .child(Icon::new(IconName::Plus).size(px(15.)).text_color(t.chrome_bg))
-                            .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.chrome_bg).child("New flow"))
-                            .on_click(cx.listener(|this, _, window, cx| this.new_empty(window, cx))),
-                    )
-                    .child(div().w(px(1.)).h(px(28.)).bg(gpui_kit::black().opacity(0x26 as f32 / 255.)))
-                    .child(
-                        div()
-                            .id("flows-new-menu")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(28.))
-                            .h(px(24.))
-                            .cursor_pointer()
-                            .child(Icon::new(IconName::ChevronDown).size(px(14.)).text_color(t.chrome_bg))
-                            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                                let at = event.position();
-                                this.new_menu(point(at.x + px(14.), at.y + px(16.)), window, cx);
-                            })),
-                    ),
+                    .cursor_pointer()
+                    .child(Icon::new(IconName::Plus).size(px(15.)).text_color(t.chrome_bg))
+                    .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.chrome_bg).child("New flow"))
+                    .child(Icon::new(IconName::ChevronDown).size(px(14.)).text_color(t.chrome_bg))
+                    .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                        let at = event.position();
+                        this.new_menu(point(at.x + px(14.), at.y + px(16.)), window, cx);
+                    })),
             )
             .into_any_element()
     }

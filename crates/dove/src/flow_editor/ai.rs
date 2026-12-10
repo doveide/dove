@@ -121,7 +121,9 @@ fields at their defaults may be left out. Keep every node and wire you don't cha
 (same ids, places and fields); give new nodes and wires new ids; place new nodes on a 40px grid near the nodes they connect to, \
 left to right in the order they run.\n\n\
 Nodes, each kind as a new node of it (a node is one flat object: its id, its place \"at\", \"kind\", an optional \"name\", and its kind's fields):\n{kinds}\n\
-An agent's \"role\" is its name. Its \"tools\": \"builtin\" lists what it gets besides reading and searching the project: {}; \
+An agent's \"role\" is its name. Always write clear, concrete \"instructions\" for every agent (never leave \"instructions\" empty). \
+Its \"tools\": \"builtin\" lists what it gets besides reading and searching the project: {}; give agents that write code or run commands \
+[\"editFiles\", \"terminal\"], and leave \"builtin\" empty only for read-only planners or reviewers. \
 \"mcp\" is \"all\" (every MCP server) or per server, as below. \"noProjectFiles\": true leaves it without the project's files: \
 it sees only what it is given.\n\n\
 {}\n\
@@ -129,6 +131,8 @@ A wire: {}\n\
 Wire kinds: runsNext (then → start/check, what runs next), results (a data pin → inputs, what it gets), handsWorkTo (hands → task, \
 a lead handing work to an agent), canTalk (talk → talk, between two agents: the first can ask the second while it works; \
 add \"ask\": {{\"purpose\", \"max\", \"bothWays\"}}: what for, at most how many times a run, whether the second may ask back). \
+When a node should run after multiple parallel branches finish (for example a Reviewer after Worker A and Worker B), \
+wire runsNext from EVERY parallel branch's \"then\" port to that node's \"start\" port (it waits for all incoming runsNext wires). \
 A wire back to an earlier node is a loop: give it \"retry\": the most times it goes back.\n\
 Agents' \"model\" is a selector from the models above (blank: the parent's); a check asks a model \"question\" and answers yes or no.",
         builtins.join(", "),

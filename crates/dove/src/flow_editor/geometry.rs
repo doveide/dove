@@ -1021,8 +1021,8 @@ fn body_lines(cx: &CardCx, node: &Node) -> Vec<Line> {
             }
             if !chips.is_empty() {
                 lines.push(Line::Tools(chips));
-            } else if !cx.in_team {
-                lines.push(Line::Muted("no tools".to_owned()));
+            } else {
+                lines.push(Line::Muted("read-only · no tools".to_owned()));
             }
         }
         NodeKind::Swarm { swarm } => match swarms.get(swarm) {
