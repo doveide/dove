@@ -62,6 +62,15 @@ if [[ ! -d "$dsym" ]]; then
     exit 1
 fi
 
+# Every library dove loads comes with macOS: one the build machine has from Homebrew or elsewhere
+# (libgit2 could be, #342) isn't on users' Macs, and dove wouldn't start there.
+foreign="$(otool -L "$binary" | tail -n +2 | awk '{print $1}' | grep -Ev '^(/usr/lib/|/System/Library/)' || true)"
+if [[ -n "$foreign" ]]; then
+    echo "dove links libraries macOS doesn't ship:" >&2
+    echo "$foreign" >&2
+    exit 1
+fi
+
 echo "Assembling $app"
 rm -rf "$out"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"

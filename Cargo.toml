@@ -116,7 +116,9 @@ gpui-kit = { git = "https://github.com/longbridge/gpui-component", rev = "39ab84
 ] }
 
 alacritty_terminal = "0.26"
-git2 = { version = "0.21", default-features = false }
+# libgit2 built from source into dove, never a copy the build machine has (Homebrew's): a
+# Mac without that copy couldn't start dove (#342).
+git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
 anyhow = "1"
 # Local wall-clock times (an agent message's "02:01 PM").
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
