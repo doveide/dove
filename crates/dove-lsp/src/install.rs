@@ -562,9 +562,10 @@ fn npm_install(
         }
         None => Command::new(locate::sibling_npm(node).ok_or_else(|| anyhow!("Node.js at {} has no npm", node.display()))?),
     };
+    let prefix = real_prefix(dest);
     command
         .args(["install", "--no-fund", "--no-audit", "--no-save", "--loglevel=warn", "--prefix"])
-        .arg(dest)
+        .arg(&prefix)
         .args(packages)
         .env("npm_config_cache", servers.join(CACHE_DIR).join("npm"))
         .env("npm_config_update_notifier", "false");
@@ -577,6 +578,38 @@ fn npm_install(
     run(command, on_progress, cancel)
 }
 
+/// `path` with symlinks resolved, without Windows's verbatim `\\?\` prefix
+/// (npm writes relative lockfile keys when `--prefix` passes through a
+/// symlink, and doesn't accept `\\?\` prefixes).
+fn real_prefix(path: &Path) -> PathBuf {
+    let Ok(real) = fs::canonicalize(path) else {
+        return path.to_path_buf();
+    };
+    #[cfg(windows)]
+    if let Some(stripped) = real.to_str().and_then(|text| text.strip_prefix(r"\\?\"))
+        && !stripped.starts_with(r"UNC\")
+    {
+        return PathBuf::from(stripped);
+    }
+    real
+}
+
+/// Find `package`'s entry in `node_modules/.package-lock.json`'s `packages`
+/// map. npm 11 writes relative keys (`../../../real/path/node_modules/<pkg>`)
+/// when `--prefix` passed through a symlink.
+fn lock_package<'a>(packages: &'a serde_json::Map<String, serde_json::Value>, package: &str) -> Option<&'a serde_json::Value> {
+    let direct = format!("node_modules/{package}");
+    if let Some(entry) = packages.get(&direct) {
+        return Some(entry);
+    }
+    let suffix = format!("/node_modules/{package}");
+    packages.iter().find_map(|(key, value)| {
+        let normalized = key.replace('\\', "/");
+        let before = normalized.strip_suffix(&suffix)?;
+        (before.starts_with("..") && !before.contains("/node_modules/")).then_some(value)
+    })
+}
+
 /// What npm installed for `package` is what the registry pins.
 fn check_integrity(dest: &Path, package: &str, integrity: &str) -> Result<()> {
     let lock = dest.join("node_modules").join(".package-lock.json");
@@ -584,7 +617,8 @@ fn check_integrity(dest: &Path, package: &str, integrity: &str) -> Result<()> {
     let lock: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("parsing {}", lock.display()))?;
     let installed = lock
         .get("packages")
-        .and_then(|packages| packages.get(format!("node_modules/{package}")))
+        .and_then(serde_json::Value::as_object)
+        .and_then(|packages| lock_package(packages, package))
         .and_then(|entry| entry.get("integrity"))
         .and_then(serde_json::Value::as_str);
     match installed {
@@ -939,6 +973,27 @@ mod tests {
         let err = check_integrity(dir.path(), "yaml-language-server", "sha512-pinned").unwrap_err().to_string();
         assert!(err.contains("doesn't match its checksum"), "{err}");
         assert!(check_integrity(dir.path(), "taplo", "sha512-x").is_err());
+
+        // npm 11 writes a relative path when `--prefix` passes through a symlink.
+        fs::write(
+            modules.join(".package-lock.json"),
+            r#"{"packages": {
+                "../../../private/tmp/dove/servers/tsserver/5.1.3.partial/node_modules/typescript-language-server": {
+                    "version": "5.1.3",
+                    "integrity": "sha512-ts"
+                },
+                "node_modules/other/node_modules/nested-pkg": {
+                    "version": "1.0.0",
+                    "integrity": "sha512-nested"
+                }
+            }}"#,
+        )
+        .unwrap();
+        check_integrity(dir.path(), "typescript-language-server", "sha512-ts").unwrap();
+        assert!(
+            check_integrity(dir.path(), "nested-pkg", "sha512-nested").is_err(),
+            "nested transitive dependencies must not match top-level packages"
+        );
     }
 
     #[test]
