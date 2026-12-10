@@ -63,10 +63,13 @@ pub(super) fn run(
                 Err(error) => (false, error, None),
             }
         }
-        NodeKind::RunTests { filter, .. } => {
+        NodeKind::RunTests { filter, command, .. } => {
             let mut args = json!({ "op": "test" });
             if let Some(filter) = filter.as_deref().filter(|filter| !filter.trim().is_empty()) {
                 args["filter"] = json!(filter);
+            }
+            if let Some(command) = command.as_deref().filter(|command| !command.trim().is_empty()) {
+                args["command"] = json!(command);
             }
             call(run, &title, "build", args, cwd, abort)
         }

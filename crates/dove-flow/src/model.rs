@@ -290,6 +290,10 @@ pub enum NodeKind {
         title: String,
         #[serde(default)]
         filter: Option<String>,
+        /// The command that runs the tests; `None`: the one dove detects
+        /// (cargo test, pytest, npm test, …).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
     },
     Build {
         title: String,

@@ -329,7 +329,7 @@ impl Inspector {
                 let state = self.line(&owner, "command", command, "cargo test -p dove", write, window, cx);
                 body = body.child(ui::section("Command", None, &t).child(mono_box(&state, &t)));
             }
-            NodeKind::RunTests { filter, .. } => {
+            NodeKind::RunTests { filter, command, .. } => {
                 let write = self.kind_writer(&id, "filter", |kind, text| {
                     if let NodeKind::RunTests { filter, .. } = kind {
                         *filter = (!text.trim().is_empty()).then_some(text);
@@ -340,6 +340,25 @@ impl Inspector {
                     ui::section("Which tests", None, &t)
                         .child(mono_box(&state, &t))
                         .child(note("passed is yes when every test passed.", &t)),
+                );
+                let write = self.kind_writer(&id, "test-command", |kind, text| {
+                    if let NodeKind::RunTests { command, .. } = kind {
+                        *command = (!text.trim().is_empty()).then_some(text);
+                    }
+                });
+                let state = self.line(
+                    &owner,
+                    "test-command",
+                    command.as_deref().unwrap_or(""),
+                    "detected (cargo test, pytest, npm test…)",
+                    write,
+                    window,
+                    cx,
+                );
+                body = body.child(
+                    ui::section("Command", None, &t)
+                        .child(mono_box(&state, &t))
+                        .child(note("Runs instead of the detected test command, in the project folder.", &t)),
                 );
             }
             NodeKind::Build { check_only, .. } => {

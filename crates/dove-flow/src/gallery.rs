@@ -179,7 +179,7 @@ fn fix_failing_tests() -> Flow {
     g.node("trigger", 0., NodeKind::OnPrompt);
     g.agent("tester", 1., agent("Tester", "@runner", "Runs the tests and works out why one fails.", &[Builtin::Terminal]));
     g.agent("worker", 2., agent("Worker", "@worker", "Fixes the code, not the test.", &[Builtin::EditFiles, Builtin::Terminal]));
-    g.node("tests", 3., NodeKind::RunTests { title: "Run tests".into(), filter: None });
+    g.node("tests", 3., NodeKind::RunTests { title: "Run tests".into(), filter: None, command: None });
     g.node("report", 4., g.report());
     g.starts("trigger", "tester");
     g.next("tester.then", "worker.start");
@@ -226,7 +226,7 @@ fn port_a_file() -> Flow {
         2.,
         agent("Porter", "@worker", "Writes the file in the other language, its tests too.", &[Builtin::EditFiles, Builtin::Terminal]),
     );
-    g.node("tests", 3., NodeKind::RunTests { title: "Run tests".into(), filter: None });
+    g.node("tests", 3., NodeKind::RunTests { title: "Run tests".into(), filter: None, command: None });
     g.node("report", 4., g.report());
     g.starts("trigger", "reader");
     g.next("reader.then", "porter.start");

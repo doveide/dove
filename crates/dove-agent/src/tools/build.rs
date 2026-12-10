@@ -4,11 +4,13 @@
 //! they failed, and the raw tail of the output when nothing could be parsed.
 //!
 //! The project is the nearest folder up from `path` that `dove_build`
-//! recognises (Cargo, CMake, ninja, make, go, package.json scripts). Build
-//! and check run its [`dove_build::Plan`]; test goes through `dove_tests`
-//! (libtest, CTest, go test, vitest, jest, `node --test`, pytest, dotnet),
-//! after a build for CMake (CTest runs what is built), else the build
-//! system's own test command. `command` runs a command of the model's
+//! recognises (Cargo, CMake, ninja, make, go, package.json scripts), or for
+//! test one a `dove_tests` runner serves without a build system (pytest's
+//! configuration or `tests` folder, .NET test projects). Build and check run
+//! its [`dove_build::Plan`]; test goes through `dove_tests` (libtest, CTest,
+//! go test, vitest, jest, `node --test`, pytest, dotnet), after a build for
+//! CMake (CTest runs what is built), else the build system's own test
+//! command. `command` runs a command of the model's
 //! instead, read by the parser of the tool it names. The whole output goes
 //! to a log file under the session's artifacts.
 //!
@@ -153,12 +155,20 @@ impl Tool for BuildTool {
             return run.finish(cx);
         }
 
-        let Some(project) = find_project(&start) else {
-            return util::err(format!(
-                "No build system found in {} or above it: dove looks for Cargo.toml, CMakeLists.txt, build.ninja, a \
-                 Makefile, go.mod or package.json scripts. Pass `command` to run one yourself.",
-                util::display_path(cx.cwd, &start)
-            ));
+        let project = match find_project(&start, job) {
+            Some(Found::Build(project)) => project,
+            Some(Found::Tests(tests)) => {
+                run.tests(&tests, filter);
+                return run.finish(cx);
+            }
+            None => {
+                let tests = if job == Job::Test { ", pytest configuration or a tests folder with test_*.py files" } else { "" };
+                return util::err(format!(
+                    "No build system found in {} or above it: dove looks for Cargo.toml, CMakeLists.txt, build.ninja, a \
+                     Makefile, go.mod or package.json scripts{tests}. Pass `command` to run one yourself.",
+                    util::display_path(cx.cwd, &start)
+                ));
+            }
         };
         let scope = self.watch.as_ref().map(|watch| watch.scope(&project.root)).unwrap_or_default();
         if job != Job::Test {
@@ -204,10 +214,27 @@ impl Tool for BuildTool {
     }
 }
 
-/// The nearest folder at or above `start` with a build system.
-fn find_project(start: &Path) -> Option<dove_build::Project> {
+/// What runs a job: a build system, or for tests a test runner's project
+/// that has none (pytest, dotnet).
+enum Found {
+    Build(dove_build::Project),
+    Tests(dove_tests::Project),
+}
+
+/// The nearest folder at or above `start` with a build system, or for
+/// [`Job::Test`] tests a runner serves.
+fn find_project(start: &Path, job: Job) -> Option<Found> {
     let start = if start.is_file() { start.parent()? } else { start };
-    start.ancestors().find_map(dove_build::detect)
+    start.ancestors().find_map(|dir| {
+        if let Some(project) = dove_build::detect(dir) {
+            return Some(Found::Build(project));
+        }
+        if job != Job::Test {
+            return None;
+        }
+        let dirs = [dir.to_path_buf()];
+        dove_tests::all().into_iter().find_map(|runner| runner.detect(&dirs).into_iter().next()).map(Found::Tests)
+    })
 }
 
 /// The `dove_tests` project of `root`: the one in `root` itself, else the
@@ -304,7 +331,11 @@ struct Run<'a> {
     seen: HashSet<(Option<PathBuf>, u32, u32, Severity, String)>,
     /// Test names by id, from discovery and the run.
     names: HashMap<String, (String, Option<dove_tests::Location>)>,
+    /// One per test: a runner may report a test again with more detail
+    /// (pytest's verbose line, then its summary, then its JUnit report).
     results: Vec<TestResult>,
+    /// Where each test's result is in `results`, by id.
+    result_ix: HashMap<String, usize>,
     tail: VecDeque<String>,
     lines: usize,
     notes: Vec<String>,
@@ -339,6 +370,7 @@ impl<'a> Run<'a> {
             seen: HashSet::new(),
             names: HashMap::new(),
             results: Vec::new(),
+            result_ix: HashMap::new(),
             tail: VecDeque::new(),
             lines: 0,
             notes: Vec::new(),
@@ -355,6 +387,17 @@ impl<'a> Run<'a> {
 
     fn note(&mut self, note: String) {
         self.notes.push(note);
+    }
+
+    /// A test's result; a later one for the same test replaces it.
+    fn finished(&mut self, result: TestResult) {
+        match self.result_ix.get(&result.id) {
+            Some(&ix) => self.results[ix] = result,
+            None => {
+                self.result_ix.insert(result.id.clone(), self.results.len());
+                self.results.push(result);
+            }
+        }
     }
 
     fn line(&mut self, line: &str) {
@@ -602,7 +645,7 @@ impl<'a> Run<'a> {
                         TestEvent::Discovered(case) => {
                             self.names.insert(case.id, (case.name, case.location));
                         }
-                        TestEvent::Finished(result) => self.results.push(result),
+                        TestEvent::Finished(result) => self.finished(result),
                         TestEvent::Done { success: done, .. } => {
                             success = done;
                             break;
@@ -900,11 +943,55 @@ mod tests {
         let h = Harness::new();
         h.write_file("Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\n");
         h.write_file("src/deep/x.rs", "");
-        let project = find_project(&h.path("src/deep")).unwrap();
+        let Some(Found::Build(project)) = find_project(&h.path("src/deep"), Job::Build) else { panic!("no build system found") };
         assert_eq!(project.system, dove_build::System::Cargo);
         assert!(same_dir(&project.root, &h.root));
         let tool = BuildTool::new(None);
         let out = h.run(&tool, json!({"op": "lint"}));
         assert!(out.is_error && h.text(&out).contains("Unknown op `lint`"));
+    }
+
+    #[test]
+    fn python_tests_are_found_without_a_build_system() {
+        let h = Harness::new();
+        h.write_file("pyproject.toml", "[project]\nname = \"wiki\"\n\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n");
+        h.write_file("wiki/app.py", "");
+        // The project's virtualenv runs pytest (an empty stand-in: nothing runs).
+        h.write_file(".venv/bin/python", "");
+        let Some(Found::Tests(tests)) = find_project(&h.path("wiki"), Job::Test) else { panic!("no pytest project found") };
+        assert_eq!(tests.kind, dove_tests::Kind::Pytest);
+        assert!(same_dir(&tests.root, &h.root));
+        assert_eq!(tests.program, h.path(".venv/bin/python"));
+        assert_eq!(tests.base_args, ["-m", "pytest"]);
+        assert!(find_project(&h.path("wiki"), Job::Build).is_none(), "pytest is no build system");
+        let tool = BuildTool::new(None);
+        let out = h.run(&tool, json!({"op": "build"}));
+        assert!(out.is_error && h.text(&out).contains("No build system found"), "{}", h.text(&out));
+
+        // Only a tests folder.
+        let h = Harness::new();
+        h.write_file("tests/test_pages.py", "def test_ok():\n    pass\n");
+        h.write_file(".venv/bin/python", "");
+        let Some(Found::Tests(tests)) = find_project(&h.root, Job::Test) else { panic!("no pytest project found") };
+        assert_eq!(tests.kind, dove_tests::Kind::Pytest);
+    }
+
+    #[test]
+    fn a_test_reported_again_counts_once() {
+        let h = Harness::new();
+        let cx = h.cx();
+        let mut run = Run::new(&cx, Job::Test, Instant::now() + Duration::from_secs(60), 60, None);
+        run.commands.push("python -m pytest".into());
+        // pytest's verbose line, its summary line, then its JUnit report.
+        for _ in 0..3 {
+            run.finished(TestResult::new("tests/test_calc.py::test_add", Outcome::Passed));
+        }
+        run.finished(TestResult::new("tests/test_calc.py::test_sub", Outcome::Passed));
+        let mut failed = TestResult::new("tests/test_calc.py::test_sub", Outcome::Failed);
+        failed.output = vec!["assert 1 == 2".into()];
+        run.finished(failed);
+        run.success = false;
+        let text = h.text(&run.finish(&cx));
+        assert!(text.contains("tests: 1 passed, 1 failed, 0 skipped\n"), "{text}");
     }
 }

@@ -231,7 +231,7 @@ fn every_kind() -> (Vec<Node>, BTreeMap<SwarmId, Swarm>) {
         NodeKind::LoopUntil { condition: Condition::Passed, max_rounds: 3 },
         NodeKind::ask_me_first("Go?"),
         NodeKind::RunCommand { title: "Run".into(), command: "make".into(), timeout_secs: None },
-        NodeKind::RunTests { title: "Tests".into(), filter: None },
+        NodeKind::RunTests { title: "Tests".into(), filter: None, command: None },
         NodeKind::Build { title: "Build".into(), check_only: false },
         NodeKind::Commit { message: CommitMessage::Written, push: false },
         NodeKind::McpTool { title: "Post".into(), server: "slack".into(), tool: "post_message".into(), args: Default::default() },

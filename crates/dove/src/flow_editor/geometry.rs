@@ -1059,9 +1059,9 @@ fn body_lines(cx: &CardCx, node: &Node) -> Vec<Line> {
         NodeKind::RunCommand { command, .. } => {
             lines.push(Line::Mono(if command.trim().is_empty() { "no command yet".to_owned() } else { command.clone() }));
         }
-        NodeKind::RunTests { filter, .. } => {
-            let filter = filter.as_deref().map(str::trim).filter(|filter| !filter.is_empty());
-            lines.push(Line::Mono(filter.map_or_else(|| "every test".to_owned(), str::to_owned)));
+        NodeKind::RunTests { filter, command, .. } => {
+            let set = |text: &Option<String>| text.as_deref().map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned);
+            lines.push(Line::Mono(set(command).or_else(|| set(filter)).unwrap_or_else(|| "every test".to_owned())));
         }
         NodeKind::Build { check_only, .. } => lines.push(Line::Mono(if *check_only { "check" } else { "build" }.to_owned())),
         NodeKind::Commit { message, push } => {

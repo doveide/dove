@@ -88,7 +88,7 @@ fn reverse_engineering() -> Flow {
                 ..agent("C++ Agent", "openai/gpt-6-astra", "Writes and fixes the engine's C++ code; builds and debugs it.")
             }),
         ),
-        node("n4", [610.0, 148.0], NodeKind::RunTests { title: "Tests pass?".into(), filter: None }),
+        node("n4", [610.0, 148.0], NodeKind::RunTests { title: "Tests pass?".into(), filter: None, command: None }),
         node(
             "n5",
             [412.0, 550.0],
