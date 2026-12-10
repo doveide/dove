@@ -638,6 +638,7 @@ fn run(cli: Cli) -> anyhow::Result<bool> {
     let _ = session.send(Command::Close);
     let drain = async {
         while let Ok(event) = events.recv().await {
+            let event = if cli.json { exit_event(event, outcome.as_ref()) } else { event };
             out.event(&event);
             if matches!(event, Event::Exited { .. }) {
                 break;
@@ -654,6 +655,19 @@ fn run(cli: Cli) -> anyhow::Result<bool> {
     };
     out.summary(session_id.as_deref(), outcome.as_ref());
     Ok(matches!(outcome, Some(Ok(()))))
+}
+
+/// The session's `Exited` as the process ends: a run that didn't finish
+/// exits 1 with why, so `--json` readers see what the shell sees.
+fn exit_event(event: Event, outcome: Option<&Result<(), String>>) -> Event {
+    match (event, outcome) {
+        (Event::Exited { code, error }, Some(Ok(()))) => Event::Exited { code, error },
+        (Event::Exited { error, .. }, Some(Err(why))) => Event::Exited { code: Some(1), error: Some(error.unwrap_or_else(|| why.clone())) },
+        (Event::Exited { error, .. }, None) => {
+            Event::Exited { code: Some(1), error: Some(error.unwrap_or_else(|| "the session ended before the run finished".to_owned())) }
+        }
+        (event, _) => event,
+    }
 }
 
 /// Show what the open session does for `pause` (it keeps its cached
@@ -1705,6 +1719,17 @@ mod tests {
         assert_eq!(names["n3"], "Research swarm");
         assert_eq!(names["n3/s2"], "Research lead");
         assert_eq!(names["n5"], "waitForAll");
+    }
+
+    #[test]
+    fn a_failed_run_exits_1_in_json_too() {
+        let exited = Event::Exited { code: Some(0), error: None };
+        let failed = Err("the flow run failed: no report".to_owned());
+        let line: Value = serde_json::from_str(&json_line(&exit_event(exited.clone(), Some(&failed))).unwrap()).unwrap();
+        assert_eq!(line["Exited"]["code"], 1, "{line}");
+        assert_eq!(line["Exited"]["error"], "the flow run failed: no report");
+        assert!(matches!(exit_event(exited.clone(), Some(&Ok(()))), Event::Exited { code: Some(0), error: None }));
+        assert!(matches!(exit_event(exited, None), Event::Exited { code: Some(1), error: Some(_) }));
     }
 
     fn fixture(name: &str) -> PathBuf {

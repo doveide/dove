@@ -699,7 +699,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   streams the transcript: assistant text, tool calls with status and duration, subagent spawns
   with role and model, their progress and results, agent messages, per-agent and total usage
   and cost, and the session id. `--json` prints one event per line; exit code 0 when the turn
-  finishes, 1 when it fails. In `ask`/`write` mode approvals are asked on stdin. A push or
+  finishes, 1 when it fails, and with `--json` the last line's `Exited` carries that code and why. In `ask`/`write` mode approvals are asked on stdin. A push or
   publish (`git push`, `gh pr create`, `npm publish`) always asks, and a run without input
   refuses it, unless `--allow-push` lets it go by `--approve` like any command (so `yolo` runs
   it). A guard's pause (Continue, change approach, or stop?) that a run without input can't
