@@ -61,7 +61,7 @@ cargo test --workspace --locked
 ```
 
 You can't build code behind `cfg(windows)` or `cfg(target_os = …)` for other platforms. Say which
-platforms you didn't check in the pull request, and let CI check them.
+platforms you didn't check in the pull request, and let CI check them once it's ready.
 
 ## Open the pull request
 
@@ -74,7 +74,10 @@ gh pr create --draft --base main --title "<the user-facing sentence>" --body-fil
 - **The body is [the template](.github/pull_request_template.md), filled in completely**:
   `Fixes #<issue>`, What, Checked (the commands you ran and the OS you ran them on, plus a
   screenshot or a short clip for anything visible), and Not checked.
-- **Leave it a draft until CI passes and the body is complete**, then run `gh pr ready`.
+- **A draft runs no CI.** Keep the pull request a draft while you work; its `CI` check fails with a
+  note that CI runs once it's ready. When the checks above pass and the body is complete, run
+  `gh pr ready`, then `gh pr checks <number> --watch`. Fix what CI finds by pushing to the ready
+  pull request; don't turn it back into a draft.
 - **One pull request per change.** When `main` moves and your branch conflicts, run
   `git rebase origin/main`, run the checks again and push with `--force-with-lease`. Don't open a
   second pull request with the same change.

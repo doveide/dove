@@ -1,4 +1,4 @@
-<!-- One issue per pull request. Keep it a draft until CI passes and this is filled in. -->
+<!-- One issue per pull request. Keep it a draft while you work; CI runs once it's marked ready, after the local checks pass and this is filled in. -->
 
 Fixes #
 

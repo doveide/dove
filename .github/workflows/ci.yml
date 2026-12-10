@@ -1,17 +1,19 @@
-# Every pull request, every merge queue entry and every push to main: formatting on
-# Linux x64, and clippy (warnings are errors) and tests on the six targets dove
-# supports, macOS x64 only in the queue and on main (#424). Code behind cfg(windows)
-# or cfg(target_os = …) only compiles where it runs, so each target is checked on its
-# own runner. A pull request that changes no code runs only the clean-room test
-# (#423). `CI` is the one check main's ruleset requires.
+# Every pull request once it is ready for review, every merge queue entry and every push to
+# main: formatting on Linux x64, and clippy (warnings are errors) and tests on the six targets
+# dove supports, macOS x64 only in the queue and on main (#424). Code behind cfg(windows) or
+# cfg(target_os = …) only compiles where it runs, so each target is checked on its own runner.
+# A pull request that changes no code runs only the clean-room test (#423). A draft runs
+# nothing (#428). `CI` is the one check main's ruleset requires.
 name: CI
 
 on:
   # Closing or merging a pull request starts a run in the same concurrency group, which
   # cancels the pull request's queued or running run; that run then skips its jobs. Needs no
   # token, so it works for forks too (#421).
+  # A draft runs no CI; marking it ready starts the run (#428). Turning a pull request back into
+  # a draft starts a run in the same concurrency group, which cancels the running one.
   pull_request:
-    types: [opened, synchronize, reopened, closed]
+    types: [opened, synchronize, reopened, closed, ready_for_review, converted_to_draft]
   # The merge queue tests each pull request on top of main and the ones ahead of it, and lands it
   # only if that passes (#426).
   merge_group:
@@ -41,9 +43,10 @@ jobs:
   # list of paths that are safe to skip, so a new kind of file runs every target by default (#423).
   # Never on that list: tools/dev/macos-run.sh is cargo's runner on macOS, crates/dove/build.rs
   # reads assets/, and crates/ and vendor/ hold fixtures and include_str! files.
-  # The closed event's run only cancels the earlier one: this skips, and every job but `CI` with it (#421).
+  # Skipped for the closed event's run, which only cancels the earlier one (#421), and on a draft
+  # (#428); every job but `CI` skips with it.
   changes:
-    if: github.event.action != 'closed'
+    if: github.event.action != 'closed' && github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -238,6 +241,9 @@ jobs:
   # The one check main's ruleset requires (#423). A skipped job posts a check that counts as passed,
   # and a skipped matrix job posts one under the job's name instead of each target's, so the ruleset
   # can't require the targets themselves. always(): a cancelled run fails here instead of skipping.
+  # On a draft it fails instead of passing: marking the pull request ready starts a new run, but its
+  # `CI` check appears only once the other jobs finish, and until then the draft run's `CI` is the
+  # latest one on the commit. Passing there would let the pull request merge untested (#428).
   ci:
     name: CI
     needs: [changes, check, clean-room]
@@ -245,7 +251,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      - name: A draft runs no CI
+        if: github.event.pull_request.draft == true
+        run: |
+          echo "::error::CI doesn't run on a draft. Mark the pull request ready (gh pr ready) to run it."
+          exit 1
+
       - name: Every job passed or was skipped
+        if: github.event.pull_request.draft != true
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
