@@ -25,6 +25,9 @@ env:
   # Line tables only: a failing test's backtrace still names file and line, and builds, links and
   # the cache are much smaller than with Cargo.toml's `limited`, which no one reads on CI (#197).
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  # gpui-pre unoptimized: it starts the longest build chain, and Cargo.toml's opt-level 3 made the
+  # rebuild ~60 s longer on Windows and ~15 s on Linux, with dove's tests no faster (#226).
+  CARGO_PROFILE_DEV_PACKAGE_GPUI_PRE_OPT_LEVEL: "0"
 
 jobs:
   check:
