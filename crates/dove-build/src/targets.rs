@@ -523,9 +523,12 @@ fn go_options(root: &Path) -> RunOptions {
         return options;
     };
     if let Some(dirs) = output(&go, &["list", "-f", r#"{{if eq .Name "main"}}{{.Dir}}{{end}}"#, "./..."], root) {
+        // go prints package dirs with symlinks resolved, so compare against
+        // the root resolved the same way.
+        let root_dir = crate::paths::canonical(root);
         for dir in dirs.lines().map(str::trim).filter(|dir| !dir.is_empty()) {
             let dir = Path::new(dir);
-            let rel = relative(root, dir);
+            let rel = relative(&root_dir, &crate::paths::canonical(dir));
             let (name, package) =
                 if rel.is_empty() || rel == "." { (options.name.clone(), ".".to_owned()) } else { (folder_name(dir), format!("./{rel}")) };
             if name.is_empty() || options.targets.iter().any(|target| target.name == name) {
@@ -611,5 +614,26 @@ mod tests {
         let run = options.run_command(&project, &selection).expect("a run command");
         assert_eq!(run.program, PathBuf::from(&top).join(exe));
         assert_eq!(run.cwd, root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn names_go_packages_of_a_project_behind_a_symlink() {
+        if dove_os::paths::find_program("go").is_none() {
+            return;
+        }
+        let base = std::env::temp_dir().join("dove-build-targets").join("go-symlink");
+        let _ = std::fs::remove_dir_all(&base);
+        let real = base.join("real");
+        let api = real.join("cmd").join("api");
+        std::fs::create_dir_all(&api).expect("temp dir");
+        std::fs::write(real.join("go.mod"), "module example.com/shop\n\ngo 1.21\n").expect("temp file");
+        std::fs::write(api.join("main.go"), "package main\n\nfunc main() {}\n").expect("temp file");
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+        let options = go_options(&link);
+        let packages: Vec<_> = options.targets.iter().map(|target| (target.name.as_str(), target.go_package())).collect();
+        assert_eq!(packages, [("api", Some("./cmd/api"))]);
     }
 }
