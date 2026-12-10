@@ -162,6 +162,9 @@ AI agents follow it, and so can you.
   ready then; a draft is not reviewed.
 - **Commit subjects say what changes for the user**, as a sentence: `macOS: dove stays in the Dock
   when its last window closes`. Not `fix bug` or `update workspace.rs`.
+- **Changes that build on each other go in a stack** made with
+  [`gh stack`](https://gh.io/stacks), never in a pull request whose base is another branch: that
+  one merges into the other branch instead of `main`. [AGENTS.md](AGENTS.md) has the commands.
 - **One pull request per change, whoever rebases it.** When `main` moves and your branch
   conflicts, rebase it, or ask a maintainer to: maintainers push to your branch (leave "Allow
   edits by maintainers" on) instead of opening a second pull request with the same change.
