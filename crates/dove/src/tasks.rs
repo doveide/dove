@@ -1059,8 +1059,9 @@ fn first_permission(session: &Entity<AgentSession>, cx: &mut App) {
 
 /// Run `session`'s agents on `permission` from now on: a call waiting on
 /// the task runs if `permission` allows it (the runtime judges it again),
-/// and the chat keeps it for when it is reopened. Always allow keeps every
-/// edit of the task as it lands.
+/// and the chat keeps it for when it is reopened. Always allow keeps a solo
+/// task's edits as they land; a team task's edits stay grouped under the task
+/// with per-agent attribution until the user reviews and keeps them.
 pub fn set_permission(session: &Entity<AgentSession>, permission: Permission, cx: &mut App) {
     let id = session.entity_id();
     let mode: Arc<str> = permission.mode().into();
@@ -1069,8 +1070,17 @@ pub fn set_permission(session: &Entity<AgentSession>, permission: Permission, cx
     });
     let keeper = (permission == Permission::AlwaysAllow).then(|| {
         let set = change_set(session, cx);
-        keep_settled(&set, cx);
-        cx.observe(&set, |set, cx| keep_settled(&set, cx))
+        let watched = session.downgrade();
+        if should_auto_keep(permission, !session.read(cx).subagents().is_empty()) {
+            keep_settled(&set, cx);
+        }
+        cx.observe(&set, move |set, cx| {
+            if let Some(session) = watched.upgrade()
+                && should_auto_keep(permission, !session.read(cx).subagents().is_empty())
+            {
+                keep_settled(&set, cx);
+            }
+        })
     });
     let permissions = cx.default_global::<Permissions>();
     permissions.modes.insert(id, permission);
@@ -1080,6 +1090,13 @@ pub fn set_permission(session: &Entity<AgentSession>, permission: Permission, cx
         None => permissions.keepers.remove(&id),
     };
     cx.refresh_windows();
+}
+
+/// Whether settled edits should be auto-kept as they land: only for solo
+/// tasks on Always allow. Team tasks keep their changes grouped under the
+/// task with per-agent attribution so the user can review and keep them.
+fn should_auto_keep(permission: Permission, has_team: bool) -> bool {
+    permission == Permission::AlwaysAllow && !has_team
 }
 
 /// Keep the files of `set` no agent is editing now.
@@ -2633,6 +2650,15 @@ mod tests {
         assert_eq!(Permission::of_kept(Some("ask")), Permission::Ask);
         assert_eq!(Permission::of_kept(None), Permission::Ask, "kept none: Ask, not the default");
         assert_eq!(Permission::of_kept(Some("sometimes")), Permission::Ask);
+    }
+
+    #[test]
+    fn always_allow_does_not_auto_keep_team_task_changes() {
+        use super::{Permission, should_auto_keep};
+        assert!(should_auto_keep(Permission::AlwaysAllow, false), "solo task on Always allow auto-keeps edits");
+        assert!(!should_auto_keep(Permission::AlwaysAllow, true), "team task on Always allow keeps changes grouped for review");
+        assert!(!should_auto_keep(Permission::Ask, false));
+        assert!(!should_auto_keep(Permission::Ask, true));
     }
 
     #[test]
