@@ -146,7 +146,13 @@ impl Language {
     /// The adapters that debug it, the preferred first.
     pub fn adapters(self) -> &'static [AdapterId] {
         match self {
-            Language::C | Language::Cpp | Language::Rust | Language::Zig | Language::Swift => &[AdapterId::LldbDap, AdapterId::CodeLldb],
+            Language::Rust => {
+                // Apple's lldb-dap has no Rust language plugin and misreads
+                // `&str` / `Vec` / structs: offer CodeLLDB on macOS instead of
+                // silently picking Apple's lldb-dap.
+                if cfg!(target_os = "macos") { &[AdapterId::CodeLldb] } else { &[AdapterId::CodeLldb, AdapterId::LldbDap] }
+            }
+            Language::C | Language::Cpp | Language::Zig | Language::Swift => &[AdapterId::LldbDap, AdapterId::CodeLldb],
             Language::Go => &[AdapterId::Delve],
             Language::Python => &[AdapterId::Debugpy],
             Language::JavaScript | Language::TypeScript => &[AdapterId::JsDebug],
@@ -381,6 +387,7 @@ fn find_file(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
 /// output on the same `console` channel), and its warning that it has no
 /// Rust plugin (dove reads the variables either way; nothing to act on).
 pub fn is_chatter(line: &str) -> bool {
+    let line = strip_leading_ansi(line.trim());
     line.starts_with("To get started with the debug console")
         || line.starts_with("For more information visit https://lldb.llvm.org")
         || (line.starts_with("Running ") && line.ends_with("Commands:"))
@@ -388,6 +395,20 @@ pub fn is_chatter(line: &str) -> bool {
         || line.starts_with("Executable binary set to ")
         || line.starts_with("Attached to process ")
         || line.starts_with("warning: This version of LLDB has no plugin for the language")
+}
+
+/// Drop leading ANSI CSI color/style codes (e.g. `\x1b[33m`) and whitespace.
+fn strip_leading_ansi(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start();
+        let Some(rest) = text.strip_prefix("\x1b[") else {
+            return text;
+        };
+        let Some(end) = rest.bytes().position(|b| (0x40..=0x7e).contains(&b)) else {
+            return text;
+        };
+        text = &rest[end + 1..];
+    }
 }
 
 #[cfg(test)]
@@ -412,6 +433,7 @@ mod tests {
             "Executable binary set to 'C:\\x\\crash.exe' (x86_64-pc-windows-gnu).",
             "Attached to process 64476.",
             "warning: This version of LLDB has no plugin for the language \"rust\". Inspection of frame variables will be limited.",
+            "  \x1b[33mwarning: This version of LLDB has no plugin for the language \"rust\".\x1b[0m",
         ] {
             assert!(is_chatter(line), "{line}");
         }
@@ -446,6 +468,8 @@ mod tests {
         assert_eq!(Language::from_path(Path::new("app.mjs")), Some(Language::JavaScript));
         assert_eq!(Language::from_path(Path::new("Program.fs")), Some(Language::FSharp));
         assert_eq!(Language::from_path(Path::new("README")), None);
+        assert_eq!(Language::Rust.adapters()[0], AdapterId::CodeLldb);
+        assert_eq!(Language::Rust.adapters().contains(&AdapterId::LldbDap), !cfg!(target_os = "macos"));
         assert_eq!(Language::Zig.adapters(), &[AdapterId::LldbDap, AdapterId::CodeLldb]);
         assert_eq!(Language::TypeScript.adapters(), &[AdapterId::JsDebug]);
     }

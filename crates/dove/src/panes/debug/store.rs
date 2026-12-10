@@ -502,6 +502,9 @@ impl DebugStore {
         self.persisted =
             std::fs::read_to_string(state_path(root)).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
         self.statuses.clear();
+        if self.live().is_none() {
+            self.filters = None;
+        }
         self.revision += 1;
         cx.notify();
     }
@@ -976,6 +979,9 @@ impl DebugStore {
             self.stop(cx);
         }
         self.ensure_current_root(cx);
+        if self.filters.as_ref().is_some_and(|(adapter, _)| *adapter != config.adapter) {
+            self.filters = None;
+        }
         self.clear_console(cx);
         self.driver = None;
         self.window = window.or(self.window).or_else(|| cx.active_window());
@@ -1179,6 +1185,9 @@ impl DebugStore {
     fn launch(&mut self, config: LaunchConfig, command: AdapterCommand, cx: &mut Context<Self>) {
         self.phase = Phase::Starting { config: config.clone() };
         self.statuses.clear();
+        if self.filters.as_ref().is_some_and(|(adapter, _)| *adapter != config.adapter) {
+            self.filters = None;
+        }
         self.toolbar_path = None;
         self.revision += 1;
         let verb = match config.request {
@@ -1189,13 +1198,18 @@ impl DebugStore {
         self.push_console(LineKind::Info, format!("{verb} {what} …"), cx);
         cx.notify();
         // A Rust program under lldb-dap (which has no panic filter of its
-        // own) pauses on a panic instead of ending.
+        // own) pauses on a panic instead of ending, and loads rustc's LLDB
+        // formatters so `&str` / `Vec` / structs display as values.
         let mut config = config;
-        if config.adapter == AdapterId::LldbDap && self.root.as_deref().is_some_and(|root| root.join("Cargo.toml").is_file()) {
+        let rust_lldb = config.adapter == AdapterId::LldbDap && self.root.as_deref().is_some_and(|root| root.join("Cargo.toml").is_file());
+        if rust_lldb {
             stop_on_panics(&mut config);
         }
         let options = self.start_options(config.adapter);
         let started = cx.background_executor().spawn(async move {
+            if rust_lldb && let Some(etc) = rust_lldb_etc() {
+                add_rust_formatters(&mut config, &etc);
+            }
             let started = Session::start(&command, config, &options).await;
             (started, options)
         });
@@ -1381,7 +1395,9 @@ impl DebugStore {
             SessionEvent::Invalidated if active => self.reload_frame(cx),
             // Delve and CodeLLDB run the program with their own stdio, so its
             // output is theirs; their own startup line is not the program's.
-            SessionEvent::Log(line) if !line.starts_with("DAP server listening at") => self.push_console(LineKind::Stdout, line, cx),
+            SessionEvent::Log(line) if !line.starts_with("DAP server listening at") && !dove_dap::adapter::is_chatter(&line) => {
+                self.push_console(LineKind::Stdout, line, cx)
+            }
             _ => {}
         }
     }
@@ -1424,7 +1440,10 @@ impl DebugStore {
     /// Show the output line not ended yet (the program stopped or ended).
     fn flush_output(&mut self, cx: &mut Context<Self>) {
         if let Some((kind, text)) = self.partial.take() {
-            self.push_console(kind, text.trim_end_matches('\r').to_owned(), cx);
+            let line = text.trim_end_matches('\r');
+            if !dove_dap::adapter::is_chatter(line) {
+                self.push_console(kind, line.to_owned(), cx);
+            }
         }
     }
 
@@ -2433,6 +2452,46 @@ fn stop_on_panics(config: &mut LaunchConfig) {
     config.extra.insert("preRunCommands".to_owned(), serde_json::Value::Array(commands));
 }
 
+/// Rust's `lib/rustlib/etc` directory (holding `lldb_lookup.py` and
+/// `lldb_commands`) from the active `rustc` sysroot, if installed.
+fn rust_lldb_etc() -> Option<PathBuf> {
+    let rustc = dove_os::paths::find_program("rustc")?;
+    let mut command = std::process::Command::new(rustc);
+    command.args(["--print", "sysroot"]);
+    dove_os::spawn::quiet(&mut command);
+    let output = command.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let etc = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()).join("lib").join("rustlib").join("etc");
+    (etc.join("lldb_lookup.py").is_file() && etc.join("lldb_commands").is_file()).then_some(etc)
+}
+
+/// Add `rustc`'s LLDB pretty-printers to `initCommands` so `lldb-dap` formats
+/// Rust `&str`, `Vec`, and structs as values when used as a fallback.
+fn add_rust_formatters(config: &mut LaunchConfig, etc: &Path) {
+    let quote = |path: &Path| {
+        let escaped = path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    };
+    let mut added = vec![
+        serde_json::Value::from(format!("?command script import {}", quote(&etc.join("lldb_lookup.py")))),
+        serde_json::Value::from(format!("?command source -s 0 {}", quote(&etc.join("lldb_commands")))),
+    ];
+    let commands = match config.extra.remove("initCommands") {
+        Some(serde_json::Value::Array(own)) => {
+            added.extend(own);
+            added
+        }
+        Some(own) => {
+            added.push(own);
+            added
+        }
+        None => added,
+    };
+    config.extra.insert("initCommands".to_owned(), serde_json::Value::Array(commands));
+}
+
 /// The frame at the place the panic hook printed, of `(file, line)` frames
 /// top first. A `#[track_caller]` function (`unwrap`, an index, or the
 /// project's own) panics in the name of its caller, and the caller's line is
@@ -2665,5 +2724,32 @@ mod tests {
         assert_eq!(printed_frame(frames, &place), Some(3));
         // A place no frame is at picks none, and the first own frame is used.
         assert_eq!(printed_frame([(Some(gutter), 93)], &place), None);
+    }
+
+    #[test]
+    fn rust_formatters_prepend_to_lldb_init_commands() {
+        let mut config = LaunchConfig {
+            name: "calc".into(),
+            adapter: AdapterId::LldbDap,
+            request: RequestKind::Launch,
+            program: None,
+            args: Vec::new(),
+            cwd: None,
+            env: Default::default(),
+            stop_on_entry: false,
+            pid: None,
+            mode: None,
+            description: String::new(),
+            extra: Default::default(),
+            build_first: false,
+            lldb_vscode: false,
+        };
+        config.extra.insert("initCommands".into(), serde_json::json!(["settings set target.x true"]));
+        add_rust_formatters(&mut config, Path::new("/rust/lib/rustlib/etc"));
+        let init = config.extra["initCommands"].as_array().expect("initCommands array");
+        assert_eq!(init.len(), 3);
+        assert!(init[0].as_str().unwrap().contains("lldb_lookup.py"));
+        assert!(init[1].as_str().unwrap().contains("lldb_commands"));
+        assert_eq!(init[2], serde_json::json!("settings set target.x true"));
     }
 }

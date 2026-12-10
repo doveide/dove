@@ -86,7 +86,9 @@ fn plan(name: &str, target: DebugTarget) -> Launch {
     let (adapter, program, args, cwd, env, mode, description) = match target {
         DebugTarget::Native { program, args, cwd, env } => {
             let description = describe(&program.to_string_lossy(), &args);
-            (AdapterId::LldbDap, Some(program), args, Some(cwd), env, None, description)
+            let is_rust = env.iter().any(|(key, _)| key.starts_with("CARGO_")) || cwd.join("Cargo.toml").is_file();
+            let adapter = if is_rust { AdapterId::CodeLldb } else { AdapterId::LldbDap };
+            (adapter, Some(program), args, Some(cwd), env, None, description)
         }
         DebugTarget::GoTest { package_dir, args } => {
             let description = describe(&format!("go test {}", package_dir.display()), &args);
@@ -215,7 +217,7 @@ mod tests {
 
     #[test]
     fn targets_pick_their_adapters() {
-        let native = ready(plan(
+        let rust = ready(plan(
             "grid::resize",
             DebugTarget::Native {
                 program: PathBuf::from("/t/deps/dove_terminal-1.exe"),
@@ -224,9 +226,20 @@ mod tests {
                 env: vec![("CARGO_PKG_NAME".into(), "dove-terminal".into())],
             },
         ));
-        assert_eq!(native.adapter, AdapterId::LldbDap);
-        assert_eq!(native.env.get("CARGO_PKG_NAME").map(String::as_str), Some("dove-terminal"));
-        assert!(!native.build_first);
+        assert_eq!(rust.adapter, AdapterId::CodeLldb);
+        assert_eq!(rust.env.get("CARGO_PKG_NAME").map(String::as_str), Some("dove-terminal"));
+        assert!(!rust.build_first);
+
+        let cpp = ready(plan(
+            "math.add",
+            DebugTarget::Native {
+                program: PathBuf::from("/p/build/tests"),
+                args: vec!["--gtest_filter=math.add".into()],
+                cwd: PathBuf::from("/p"),
+                env: Vec::new(),
+            },
+        ));
+        assert_eq!(cpp.adapter, AdapterId::LldbDap);
 
         let go = ready(plan(
             "TestGetOrder",
