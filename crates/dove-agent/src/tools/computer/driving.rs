@@ -2,7 +2,9 @@
 //! clicks, types, focuses or touches the clipboard holds a [`DriveGuard`]
 //! for as long as it runs. The IDE watches it ([`watch`]) to show that an
 //! agent is driving and offers Stop ([`stop`]), which makes every guard
-//! held at that moment fail its next [`DriveGuard::check`].
+//! held at that moment fail its next [`DriveGuard::check`]. Esc is that
+//! Stop only while an op drives input ([`esc_stops`]): between ops it goes
+//! wherever the user presses it.
 //!
 //! Before an agent first acts on a window, the op asks for a heads-up
 //! ([`heads_up`]): while an IDE shows them ([`set_host`]) it waits for the
@@ -99,10 +101,22 @@ struct State {
     latest: Option<Driving>,
     answers: Vec<(u64, Result<(), &'static str>)>,
     watchers: Vec<smol::channel::Sender<()>>,
+    /// The IDE wants Esc as Stop ([`esc_stops`]).
+    esc_wanted: bool,
+    /// The OS holds Esc as Stop now ([`esc_held`]).
+    esc_held: bool,
 }
 
-static STATE: Mutex<State> =
-    Mutex::new(State { next: 0, active: Vec::new(), heads_up: Vec::new(), latest: None, answers: Vec::new(), watchers: Vec::new() });
+static STATE: Mutex<State> = Mutex::new(State {
+    next: 0,
+    active: Vec::new(),
+    heads_up: Vec::new(),
+    latest: None,
+    answers: Vec::new(),
+    watchers: Vec::new(),
+    esc_wanted: false,
+    esc_held: false,
+});
 /// Bumped by [`stop`]; a guard taken before the bump is stopped.
 static STOPS: AtomicU64 = AtomicU64::new(0);
 /// An IDE shows heads-ups ([`set_host`]).
@@ -172,6 +186,7 @@ impl<'a> DriveGuard<'a> {
         state.next += 1;
         let id = state.next;
         state.active.push((id, driving));
+        hold_esc(&mut state);
         notify(&mut state);
         Self { id, stops, abort }
     }
@@ -212,6 +227,7 @@ impl Drop for DriveGuard<'_> {
     fn drop(&mut self) {
         let mut state = state();
         state.active.retain(|(id, _)| *id != self.id);
+        hold_esc(&mut state);
         notify(&mut state);
     }
 }
@@ -292,11 +308,34 @@ static PRESSES: LazyLock<smol::channel::Receiver<()>> = LazyLock::new(|| {
     presses
 });
 
-/// While on, Esc pressed anywhere (a global hotkey) signals [`esc_presses`];
-/// the `key` op's own Esc goes through to its window.
+/// While on, Esc pressed anywhere (a global hotkey) signals [`esc_presses`]
+/// as long as an op drives input; the `key` op's own Esc goes through to
+/// its window.
 pub fn esc_stops(on: bool) {
     LazyLock::force(&PRESSES);
-    dove_os::desktop::stop_key(on);
+    let mut state = state();
+    state.esc_wanted = on;
+    hold_esc(&mut state);
+}
+
+/// Whether Esc stops the drive now: [`esc_stops`] is on and an op drives
+/// input.
+pub fn esc_held() -> bool {
+    state().esc_held
+}
+
+/// Have the OS take Esc while it is wanted and an op drives input, and
+/// only then: an Esc pressed after an op ended (into dove's own window, a
+/// moment after an agent focused its game's) is the user's, for whatever
+/// has the focus, never a Stop of that agent.
+fn hold_esc(state: &mut State) {
+    let hold = state.esc_wanted && !state.active.is_empty();
+    if hold != state.esc_held {
+        state.esc_held = hold;
+        // Tests never take the machine's Esc.
+        #[cfg(not(test))]
+        dove_os::desktop::stop_key(hold);
+    }
 }
 
 /// A signal for every Esc while [`esc_stops`] is on (coalesced).
@@ -361,6 +400,27 @@ mod tests {
         assert!(!active().iter().any(|driving| driving.item_id.starts_with("call-drive-")));
         abort.abort();
         assert_eq!(DriveGuard::new(driving("call-drive-3", "key"), &abort).check(), Err(ABORTED.to_owned()));
+    }
+
+    /// #357: a lead focused its game's window; 0.7 s later the user pressed
+    /// Esc in dove, in another project, and the lead's turn was stopped.
+    #[test]
+    fn esc_stops_only_while_an_op_drives_input() {
+        let _alone = alone();
+        let abort = AbortSignal::default();
+        esc_stops(true);
+        assert!(!esc_held(), "the bar shows, nothing drives: Esc is the user's");
+        let focus = DriveGuard::new(driving("call-esc-1", "focus"), &abort);
+        assert!(esc_held(), "an op drives: Esc stops it");
+        let typing = DriveGuard::new(driving("call-esc-2", "type"), &abort);
+        drop(focus);
+        assert!(esc_held(), "another op still drives");
+        drop(typing);
+        assert!(!esc_held(), "the ops ended: the bar lingers, Esc goes where it is pressed");
+        esc_stops(false);
+        let guard = DriveGuard::new(driving("call-esc-3", "click"), &abort);
+        assert!(!esc_held(), "no bar (or automation's screen): Stop alone stops");
+        drop(guard);
     }
 
     #[test]

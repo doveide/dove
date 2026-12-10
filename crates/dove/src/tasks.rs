@@ -386,7 +386,8 @@ pub fn summarize(session: &Entity<AgentSession>, cx: &App) -> TaskSummary {
     let pending = pending_files(set.as_ref().map(|set| set.read(cx).files().len()), files, on_branch.as_ref());
     // A run that was stopped failed nothing, whatever its lead's last turn
     // said: it reads Stopped, with Resume, in its column.
-    let failure = if was_stopped(s) { None } else { failure(s.status(), s.subagents()) };
+    let stopped = was_stopped(s);
+    let failure = if stopped { None } else { failure(s.status(), s.subagents()) };
     // A task held by Settings › Agents › Tasks at once waits in Working;
     // one kept from before dove closed, waiting for Start, needs you.
     let waiting = crate::ai::queue::waiting_prompt(session, cx);
@@ -395,7 +396,9 @@ pub fn summarize(session: &Entity<AgentSession>, cx: &App) -> TaskSummary {
     } else if waiting.is_some() {
         Column::Working
     } else {
-        until_read(column(s.status(), s.needs_you(), working, pending, reviewed(session, cx)), branch::unread(session, cx))
+        let reviewed = reviewed(session, cx);
+        let column = until_stopped_seen(column(s.status(), s.needs_you(), working, pending, reviewed), stopped && !reviewed);
+        until_read(column, branch::unread(session, cx))
     };
     // A wait that retries by itself (sheet 151912) is nothing to answer.
     let request = s.approvals().find(|approval| !crate::flow_runs::trouble::waits_by_itself(&approval.id)).map(|approval| Request {
@@ -1285,6 +1288,14 @@ fn outcome_files(lead: usize, run: Option<usize>, branch: Option<usize>) -> usiz
     branch.filter(|files| *files > 0).unwrap_or_else(|| run.map_or(lead, |run| run.max(lead)))
 }
 
+/// A stopped task (`stopped`, and you haven't marked it reviewed) that
+/// would be done waits in Needs you with its Resume, as one dove's closing
+/// cut off does: it never ended, so it isn't done. Stop, keep changes (or
+/// reviewing what it left) files it under Done.
+fn until_stopped_seen(column: Column, stopped: bool) -> Column {
+    if column == Column::Done && stopped { Column::NeedsYou } else { column }
+}
+
 /// A task that would be done while its branch isn't read yet (`unread`)
 /// stays in Working: it may have work there to review, and moving to Done
 /// first would keep its Ready to review from being announced.
@@ -2063,7 +2074,7 @@ mod tests {
     use super::{
         Answer, Column, Outcome, Pause, PlanRow, Role, WORKING_ALONE, aborted, age, alone_line, belongs, column, failure, file_request,
         first_in, matches_words, model_note, option_for, outcome_files, pending_files, pending_lines, plan_rows, plan_steps, planned,
-        provider_group, request_parts, shared_folder_note, spent, stopped, until_read, works_alone,
+        provider_group, request_parts, shared_folder_note, spent, stopped, until_read, until_stopped_seen, works_alone,
     };
     use crate::changes::LineCounts;
     use crate::kit::StepState;
@@ -2452,6 +2463,21 @@ mod tests {
         assert_eq!(until_read(Column::Done, false), Column::Done);
         assert_eq!(until_read(Column::NeedsYou, true), Column::NeedsYou);
         assert_eq!(until_read(Column::ReadyToReview, true), Column::ReadyToReview);
+    }
+
+    /// #357: a stopped team task sat under Done today as "Stopped · 8
+    /// files · Resume", though it never finished.
+    #[test]
+    fn a_stopped_task_waits_in_needs_you_not_done() {
+        let idle = |pending, reviewed| column(&Status::Idle, false, false, pending, reviewed);
+        assert_eq!(until_stopped_seen(idle(0, false), true), Column::NeedsYou, "stopped with nothing to review: waits for Resume");
+        assert_eq!(until_stopped_seen(idle(8, false), true), Column::ReadyToReview, "what it left is to review first");
+        // Stop, keep changes, or its changes reviewed: you called it done.
+        assert_eq!(until_stopped_seen(idle(0, true), false), Column::Done);
+        assert_eq!(until_stopped_seen(idle(0, false), false), Column::Done, "it ran to its end");
+        // Going on after Resume, it works.
+        let working = column(&Status::Working, false, true, 0, false);
+        assert_eq!(until_stopped_seen(working, true), Column::Working);
     }
 
     #[test]
