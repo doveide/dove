@@ -962,7 +962,7 @@ fn folder_place(path: &str, dirs: Dirs) -> Option<(Place, Option<String>)> {
     let key = |path: &Path| {
         let text = util::slash(path);
         let text = text.trim_end_matches('/').to_owned();
-        dove_os::paths::fold_ascii_case(text)
+        dove_os::paths::fold_ascii_case_for(&target, text)
     };
     let target_key = key(&target);
     // `Some(true)`: `dir` itself; `Some(false)`: a folder containing it.
@@ -987,6 +987,6 @@ fn folder_place(path: &str, dirs: Dirs) -> Option<(Place, Option<String>)> {
     };
     let written = base.replace('\\', "/");
     let written = written.trim_end_matches('/');
-    let spelled_out = dove_os::paths::same_text(written, &target_key);
+    let spelled_out = dove_os::paths::same_text_for(&target, written, &target_key);
     Some((place, (!spelled_out).then(|| util::slash(&target))))
 }

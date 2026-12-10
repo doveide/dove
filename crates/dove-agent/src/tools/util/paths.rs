@@ -101,7 +101,7 @@ pub fn display_path(cwd: &Path, path: &Path) -> String {
     if base.is_empty() {
         return full;
     }
-    let same = |a: &str, b: &str| dove_os::paths::same_text(a, b);
+    let same = |a: &str, b: &str| dove_os::paths::same_text_for(cwd, a, b);
     if full.len() == base.len() && same(&full, base) {
         return ".".to_owned();
     }

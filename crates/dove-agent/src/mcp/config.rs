@@ -384,12 +384,13 @@ impl Trust {
 }
 
 /// A project directory as the trust file keys it: absolute, forward
-/// slashes, no trailing slash, no `\\?\` prefix; lowercase on Windows.
+/// slashes, no trailing slash, no `\\?\` prefix; lowercase on case-insensitive
+/// volumes.
 fn project_key(cwd: &Path) -> String {
     let path = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
     let text = path.to_string_lossy().replace('\\', "/");
     let text = text.strip_prefix("//?/").unwrap_or(&text).trim_end_matches('/').to_owned();
-    dove_os::paths::fold_case(text)
+    dove_os::paths::fold_case_for(&path, text)
 }
 
 /// How a server the user adds starts (Settings › Tools and MCP servers ›

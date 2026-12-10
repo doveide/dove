@@ -30,6 +30,10 @@ pub(super) fn program_names(name: &str, pathext: Option<&OsStr>) -> Vec<String> 
     names
 }
 
+pub(super) fn is_case_insensitive(_path: &Path) -> bool {
+    true
+}
+
 pub(super) fn is_executable(path: &Path) -> bool {
     path.is_file()
 }

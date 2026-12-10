@@ -282,12 +282,13 @@ fn strip_trailing_commas(text: &str) -> String {
 }
 
 /// Paths as Claude Code keys them in `projects`: forward slashes, no
-/// trailing slash, no `\\?\` prefix, case-insensitive on Windows.
+/// trailing slash, no `\\?\` prefix, case-insensitive where the volume ignores
+/// case.
 fn normalize(path: &str) -> String {
     let path = path.replace('\\', "/");
     let path = path.strip_prefix("//?/").unwrap_or(&path);
     let path = path.trim_end_matches('/');
-    dove_os::paths::fold_case(path)
+    dove_os::paths::fold_case_for(Path::new(path), path)
 }
 
 #[cfg(test)]

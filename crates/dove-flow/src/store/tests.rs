@@ -301,6 +301,8 @@ fn a_project_key_is_its_repository_root_from_a_subfolder_or_another_worktree() {
         assert_eq!(key, expected.to_lowercase());
         assert_eq!(project_key(Path::new("C:\\Users\\Me\\Plain\\")), "c:/users/me/plain");
         assert_eq!(project_key(Path::new("C:\\")), "c:/");
+    } else if dove_os::paths::is_case_insensitive(&main) {
+        assert_eq!(key, expected.to_lowercase());
     } else {
         assert_eq!(key, expected);
     }

@@ -51,12 +51,17 @@ fn the_store_keeps_shown_versions_within_its_limits() {
     assert!(store.text_of(Path::new("/w/b.bin"), &binary).is_none(), "non-UTF-8 is versioned, not kept");
 }
 
-#[cfg(windows)]
 #[test]
-fn store_keys_fold_case_on_windows() {
+fn store_keys_fold_case_on_case_insensitive_volumes() {
     let store = EditStore::new();
-    let version = store.seen(Path::new("C:/Work/New.rs"), b"x\n");
-    assert!(store.text_of(Path::new(r"c:/work/new.rs"), &version).is_some());
+    if cfg!(windows) {
+        let version = store.seen(Path::new("C:/Work/New.rs"), b"x\n");
+        assert!(store.text_of(Path::new(r"c:/work/new.rs"), &version).is_some());
+    } else {
+        let path = Path::new("/Work/New.rs");
+        let version = store.seen(path, b"x\n");
+        assert_eq!(store.text_of(Path::new("/work/new.rs"), &version).is_some(), dove_os::paths::is_case_insensitive(path));
+    }
 }
 
 #[test]

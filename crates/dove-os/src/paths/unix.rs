@@ -9,6 +9,50 @@ pub(super) fn program_names(name: &str, _: Option<&OsStr>) -> Vec<String> {
     vec![name.to_owned()]
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn is_case_insensitive(path: &Path) -> bool {
+    use std::{
+        collections::HashMap,
+        ffi::CString,
+        os::unix::ffi::OsStrExt as _,
+        sync::{Mutex, OnceLock},
+    };
+
+    static CACHE: OnceLock<Mutex<HashMap<u64, bool>>> = OnceLock::new();
+
+    let meta_of = |candidate: &Path| std::fs::metadata(candidate).or_else(|_| std::fs::symlink_metadata(candidate)).ok();
+    let existing = path
+        .ancestors()
+        .filter(|ancestor| !ancestor.as_os_str().is_empty())
+        .find_map(|ancestor| meta_of(ancestor).map(|meta| (ancestor, meta.dev())))
+        .or_else(|| {
+            let fallback = if path.is_absolute() { Path::new("/") } else { Path::new(".") };
+            meta_of(fallback).map(|meta| (fallback, meta.dev()))
+        });
+    let Some((existing, dev)) = existing else {
+        return false;
+    };
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&insensitive) = guard.get(&dev)
+    {
+        return insensitive;
+    }
+    let insensitive = CString::new(existing.as_os_str().as_bytes()).ok().is_some_and(|c_path| {
+        // SAFETY: `c_path` is a valid NUL-terminated path passed to `pathconf`.
+        unsafe { libc::pathconf(c_path.as_ptr(), libc::_PC_CASE_SENSITIVE) == 0 }
+    });
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(dev, insensitive);
+    }
+    insensitive
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn is_case_insensitive(_path: &Path) -> bool {
+    false
+}
+
 pub(super) fn is_executable(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }

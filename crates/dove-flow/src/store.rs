@@ -615,7 +615,7 @@ fn key_text(path: &Path) -> String {
     let text = path.to_string_lossy().replace('\\', "/");
     let text = text.strip_prefix("//?/UNC/").map(|rest| format!("//{rest}")).unwrap_or(text);
     let text = text.strip_prefix("//?/").map(str::to_owned).unwrap_or(text);
-    let mut text = dove_os::paths::fold_case(text);
+    let mut text = dove_os::paths::fold_case_for(path, text);
     while text.len() > 1 && text.ends_with('/') && !text.ends_with(":/") {
         text.pop();
     }
