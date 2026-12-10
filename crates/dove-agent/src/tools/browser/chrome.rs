@@ -50,6 +50,13 @@ const FLAGS: &[&str] = &[
     "--mute-audio",
 ];
 
+/// Headless shows nothing on a screen, so it draws on the CPU: while the
+/// browser starts, it waits on its GPU process, and one that is slow to
+/// start (a virtual machine's GPU can hold it up for minutes) leaves every
+/// DevTools call unanswered meanwhile (#440). WebGL keeps working, on
+/// SwiftShader, which Chrome no longer falls back to unasked.
+const HEADLESS: &[&str] = &["--headless=new", "--disable-gpu", "--enable-unsafe-swiftshader"];
+
 #[derive(Clone, Debug)]
 pub(super) struct Tab {
     pub id: String,
@@ -221,7 +228,7 @@ fn start(exe: &Path, profile: PathBuf, headed: bool, abort: &AbortSignal) -> Res
     command.args(FLAGS).arg(format!("--window-size={},{}", VIEWPORT.0, VIEWPORT.1));
     command.arg(format!("--user-data-dir={}", profile.display()));
     if !headed {
-        command.arg("--headless=new");
+        command.args(HEADLESS);
     } else if let Some(position) = window_position() {
         command.arg(position);
     }
