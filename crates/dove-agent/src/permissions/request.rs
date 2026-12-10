@@ -584,7 +584,8 @@ const MCP_QUOTE: usize = 48;
 /// only reads or acts there, and the login it uses. A tool that names local
 /// files (`args`, as sent; relative paths are under `cwd`) shows them: "edit
 /// file notes.py", the lines a file tool's edit or write adds and removes,
-/// and that Undo can't put back a file outside the project.
+/// and whether Undo can put them back: the files it changes in the project
+/// are the call's edits, outside it they aren't.
 pub fn of_mcp_server(request: &mut PermissionRequest, card: &McpCard, args: &Value, cwd: Option<&Path>) {
     let McpCard::Call { server, mcp_name, arguments, signed_in } = card else { return };
     let title = server_title(server);
@@ -616,13 +617,22 @@ pub fn of_mcp_server(request: &mut PermissionRequest, card: &McpCard, args: &Val
     } else {
         fact(FactMark::Outside, format!("Can change things in {title}"))
     }];
-    if !reads
-        && let Some(cwd) = cwd
-        && let Some(outside) = paths.iter().find(|path| is_outside(path, cwd))
-    {
+    if !reads && let Some(cwd) = cwd {
         let project = request.project.as_deref().unwrap_or("the project");
-        let full = crate::tools::util::resolve_path(cwd, outside);
-        request.facts.push(fact(FactMark::Warn, format!("Can't be undone: {} is outside {project}", full.display())));
+        // Where it leads, as the call's edits are found (`/private/tmp` is `/tmp`).
+        let root = crate::tools::util::canonical_key(cwd);
+        let leads_out = |path: &str| {
+            let key = crate::tools::util::canonical_key(&crate::tools::util::resolve_path(cwd, path));
+            !dove_os::paths::within(&root, &key)
+        };
+        match paths.iter().find(|path| leads_out(path)) {
+            Some(outside) => {
+                let full = crate::tools::util::resolve_path(cwd, outside);
+                request.facts.push(fact(FactMark::Warn, format!("Can't be undone: {} is outside {project}", full.display())));
+            }
+            None if !paths.is_empty() => request.facts.push(fact(FactMark::Undo, "Undo works from the task")),
+            None => {}
+        }
     }
     if *signed_in {
         request.facts.push(fact(FactMark::Key, format!("Uses your {title} sign-in")));
@@ -859,7 +869,7 @@ mod tests {
         );
         assert_eq!((edit.server.as_deref(), edit.subject.as_str()), (Some("FS"), "edit file notes.py"));
         assert_eq!(edit.diff, ["- x = 1", "+ x = 2", "+ y = 3"]);
-        assert_eq!(marks(&edit), [(FactMark::Outside, "Can change things in FS")]);
+        assert_eq!(marks(&edit), [(FactMark::Outside, "Can change things in FS"), (FactMark::Undo, "Undo works from the task")]);
         assert!(edit.files.is_empty(), "the subject names its one file");
         let write = asked("write_file", json!({ "path": "src/new.py", "content": "print(1)" }));
         assert_eq!((write.subject.as_str(), write.diff.as_slice()), ("write file src/new.py", ["+ print(1)".to_owned()].as_slice()));

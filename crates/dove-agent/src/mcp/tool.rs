@@ -14,7 +14,7 @@ use dove_agent_model::{McpArgument, McpCard, ToolCard};
 use dove_llm::{Content, Json, ToolSpec};
 use serde_json::{Map, json};
 
-use super::{deferred::validate_result, hub::Caller, naming::mcp_tool_name};
+use super::{changes::Watched, deferred::validate_result, hub::Caller, naming::mcp_tool_name};
 use crate::tools::{Tier, Tool, ToolCx, ToolDetails, ToolOutput, ToolTier, util};
 
 /// Characters of text kept as the summary beside a structured result.
@@ -89,8 +89,21 @@ impl Tool for McpTool {
         ToolTier { tier: if self.read_only { Tier::Read } else { Tier::Write }, override_reason: None }
     }
 
+    /// A call that may change things reads the project files it names first
+    /// and after: each one it changed is reported as the call's edit
+    /// ([`Watched`]), and while it runs it counts as one of the session's
+    /// commands, so `write` takes what it changed as the session's own.
     fn run(&self, args: Json, cx: &ToolCx) -> ToolOutput {
-        self.caller.call(self, prepare_args(args, &self.schema), cx)
+        let args = prepare_args(args, &self.schema);
+        if self.read_only {
+            return self.caller.call(self, args, cx);
+        }
+        let watched = Watched::before(&args, cx);
+        let running = cx.snapshots.command_started();
+        let mut output = self.caller.call(self, args, cx);
+        drop(running);
+        output.details.more_diffs.extend(watched.changes());
+        output
     }
 
     /// Its server, its own name there and what it is sent, for the chat.
