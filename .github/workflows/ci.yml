@@ -1,7 +1,8 @@
 # Every pull request and every push to main: formatting on Linux x64, and clippy
 # (warnings are errors) and tests on the six targets dove supports. Code behind
 # cfg(windows) or cfg(target_os = …) only compiles where it runs, so each target
-# is checked on its own runner.
+# is checked on its own runner. A pull request that changes no code runs only the
+# clean-room test (#423). `CI` is the one check main's ruleset requires.
 name: CI
 
 on:
@@ -30,10 +31,50 @@ env:
   CARGO_PROFILE_DEV_PACKAGE_GPUI_PRE_OPT_LEVEL: "0"
 
 jobs:
+  # Whether the pull request changes anything CI compiles or runs. Its files are listed against a
+  # list of paths that are safe to skip, so a new kind of file runs every target by default (#423).
+  # Never on that list: tools/dev/macos-run.sh is cargo's runner on macOS, crates/dove/build.rs
+  # reads assets/, and crates/ and vendor/ hold fixtures and include_str! files.
+  # The closed event's run only cancels the earlier one: this skips, and every job but `CI` with it (#421).
+  changes:
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      code: ${{ steps.files.outputs.code }}
+    steps:
+      - id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          CHANGED: ${{ github.event.pull_request.changed_files }}
+        run: |
+          code=false
+          # The API lists at most 3,000 files; a longer pull request isn't checked file by file.
+          if [[ "$EVENT" != pull_request || "$CHANGED" -ge 3000 ]]; then
+            code=true
+          else
+            # A renamed file counts under its old name too: moving code to docs/ still changes code.
+            files="$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[] | .filename, (.previous_filename // empty)')"
+            while IFS= read -r file; do
+              case "$file" in
+                docs/* | tools/release/* | tools/reel/* | tools/shots/* | .github/ISSUE_TEMPLATE/* | \
+                  install.sh | .github/pull_request_template.md | .github/CODEOWNERS | .github/workflows/release.yml) ;;
+                */*) echo "code: $file"; code=true ;;
+                *.md) ;;
+                *) echo "code: $file"; code=true ;;
+              esac
+            done <<<"$files"
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
   check:
     name: ${{ matrix.name }}
-    # The closed event's run only cancels the earlier one (#421).
-    if: github.event.action != 'closed'
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
@@ -156,3 +197,45 @@ jobs:
       - name: Linux legacy credential migration
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: keyctl session - cargo test --workspace --locked --lib linux_recovers_the_real_keyutils_entry -- --ignored
+
+  # A pull request that changes no code still runs the clean-room test: it reads every tracked file,
+  # so a docs change can break it (#161). Its dependencies need no system packages on Linux.
+  clean-room:
+    name: Clean room
+    needs: changes
+    if: needs.changes.outputs.code == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Restores the cache main saves for Linux x64 (the `check` job's key on the same runner), and
+      # saves none: this job never runs on main, and an entry of its own would push main's out (#175).
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: check
+          save-if: false
+
+      - name: Clean room
+        run: cargo test -p dove-tests --locked --test clean_room
+
+  # The one check main's ruleset requires (#423). A skipped job posts a check that counts as passed,
+  # and a skipped matrix job posts one under the job's name instead of each target's, so the ruleset
+  # can't require the targets themselves. always(): a cancelled run fails here instead of skipping.
+  ci:
+    name: CI
+    needs: [changes, check, clean-room]
+    if: always() && github.event.action != 'closed'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every job passed or was skipped
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          if [[ " $RESULTS " == *" failure "* || " $RESULTS " == *" cancelled "* ]]; then
+            exit 1
+          fi
