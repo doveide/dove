@@ -264,7 +264,7 @@ impl Registry {
         node: Option<&NodePath>,
     ) -> Arc<str> {
         let mut list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(known) = list.iter_mut().find(|known| *known.id == *name) else {
+        let Some(known) = list.iter_mut().find(|known| known.id.eq_ignore_ascii_case(name)) else {
             drop(list);
             return self.add(name, agent, task, role, model, parent, node);
         };
@@ -274,6 +274,7 @@ impl Registry {
         known.model = model.map(model_id);
         known.activity = None;
         known.isolated = false;
+        known.ran_ms = None;
         known.parent = parent.cloned();
         known.agent = Some(agent.into());
         known.node = node.cloned();
@@ -308,10 +309,10 @@ impl Registry {
         list.iter().find(|subagent| &*subagent.id == id).map(|subagent| subagent.usage.clone()).unwrap_or_default()
     }
 
-    /// Agent `id` as listed.
+    /// Agent matching `id` (or name, case-insensitively) as listed.
     pub fn get(&self, id: &str) -> Option<Subagent> {
         let list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
-        list.iter().find(|subagent| &*subagent.id == id).cloned()
+        list.iter().find(|subagent| subagent.id.eq_ignore_ascii_case(id) || subagent.name.eq_ignore_ascii_case(id)).cloned()
     }
 
     /// Pass an event to the session's UI.
@@ -867,6 +868,7 @@ impl Spawner {
     /// from its own transcript in the background with `text` as its next
     /// instruction, its result going to its parent as before.
     pub fn send_on(&self, name: &str, node: Option<&NodePath>, text: String) -> Started {
+        let name = name.trim_start_matches('@');
         // Its list row keeps the assignment it was started with.
         let assignment = self.registry.get(name).map(|agent| agent.task);
         let spec = TaskSpec {

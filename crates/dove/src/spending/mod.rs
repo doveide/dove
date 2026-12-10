@@ -564,6 +564,51 @@ pub fn tasks_today(uses: &[Use], today: NaiveDate) -> Vec<(String, String, bool,
     tasks
 }
 
+/// Today's tasks with live unread spend from currently working sessions merged
+/// in, so the spending popover's rows and total agree with [`today`].
+pub fn tasks_today_live(cx: &App) -> Vec<(String, String, bool, f64)> {
+    let today = Local::now().date_naive();
+    let tasks = tasks_today(uses(cx), today);
+    let Some(spend) = cx.try_global::<Spend>().filter(|spend| spend.read) else {
+        return tasks;
+    };
+    let live: Vec<(String, String, bool, f64)> = crate::agents::AgentStore::read_global(cx)
+        .sessions()
+        .iter()
+        .filter_map(|entity| {
+            let session = entity.read(cx);
+            if !session.is_working() || !crate::tasks::budget::paid(session, cx) {
+                return None;
+            }
+            let delta = since_read(live_cost(session), spend.marks.get(&entity.entity_id()).copied());
+            (delta > 0.).then(|| {
+                let id = session.session_id().map(|id| id.to_string()).unwrap_or_else(|| format!("live:{}", entity.entity_id().as_u64()));
+                let title = crate::tasks::title_of(entity, cx).to_string();
+                let flow = session.flow().is_some_and(|flow| flow.name != DEFAULT_TEAM);
+                (id, title, flow, delta)
+            })
+        })
+        .collect();
+    merge_live_tasks(tasks, live)
+}
+
+fn merge_live_tasks(
+    mut tasks: Vec<(String, String, bool, f64)>,
+    live: impl IntoIterator<Item = (String, String, bool, f64)>,
+) -> Vec<(String, String, bool, f64)> {
+    for (id, title, flow, delta) in live {
+        if delta <= 0. {
+            continue;
+        }
+        match tasks.iter_mut().find(|(task, ..)| *task == id) {
+            Some(task) => task.3 += delta,
+            None => tasks.push((id, title, flow, delta)),
+        }
+    }
+    tasks.sort_by(|a, b| b.3.total_cmp(&a.3));
+    tasks
+}
+
 /// Dollars with cents: "$3.12".
 pub fn usd(amount: f64) -> String {
     format!("${:.2}", amount + 0.)
@@ -815,6 +860,23 @@ mod tests {
         assert_eq!(since_read(6.5, Some(6.)), 0.5);
         assert_eq!(since_read(0.4, None), 0.4, "started after the read");
         assert_eq!(since_read(1., Some(2.)), 0.);
+    }
+
+    /// Merging live unread spend into today's tasks keeps the popover's rows
+    /// and header in agreement with the status bar's `today()` total.
+    #[test]
+    fn merging_live_unread_spend_keeps_popover_tasks_in_sync_with_today() {
+        let uses = [used(10, "a", None, "opus", 2.00), used(10, "b", Some("f"), "opus", 0.66)];
+        let today = NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
+        let merged = merge_live_tasks(
+            tasks_today(&uses, today),
+            vec![("b".into(), "b".into(), true, 0.03), ("c".into(), "new task".into(), false, 0.10)],
+        );
+        let sum: f64 = merged.iter().map(|(.., cost)| cost).sum();
+        assert!((sum - 2.79).abs() < 1e-9, "got {sum}");
+        assert_eq!(merged[1].0, "b");
+        assert!((merged[1].3 - 0.69).abs() < 1e-9);
+        assert_eq!(merged[2].0, "c");
     }
 
     /// A limit given to a task, "Let it go on" and the notice are kept

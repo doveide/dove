@@ -1245,6 +1245,11 @@ impl FlowRun {
         if session.is_some() {
             self.save_end(&saved);
         }
+        if self.base.get().is_some()
+            && let Some(change) = self.measure().change()
+        {
+            self.note_changed(change.files);
+        }
         let files = self.lock().files_changed;
         self.event(FlowEvent::RunFinished {
             run: self.id.clone(),

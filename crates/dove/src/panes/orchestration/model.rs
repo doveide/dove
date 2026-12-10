@@ -234,9 +234,10 @@ pub(crate) struct PlanRow {
 }
 
 /// The lead's plan: the Flock board's tasks; without a board, the latest
-/// plan (todo list) the lead keeps; without either, a row per worker with
-/// the task it was given.
-pub(crate) fn plan_rows(board: &[BoardTask], plan: Option<&[PlanEntry]>, subagents: &[Subagent]) -> Vec<PlanRow> {
+/// plan (todo list) the lead keeps (enriched with live worker/reviewer
+/// progress when the lead hasn't ticked steps yet); without either, a row per
+/// worker with the task it was given.
+pub(crate) fn plan_rows(board: &[BoardTask], plan: Option<&[PlanEntry]>, subagents: &[Subagent], lead_done: bool) -> Vec<PlanRow> {
     if !board.is_empty() {
         return board
             .iter()
@@ -253,7 +254,7 @@ pub(crate) fn plan_rows(board: &[BoardTask], plan: Option<&[PlanEntry]>, subagen
             .collect();
     }
     if let Some(entries) = plan.filter(|entries| !entries.is_empty()) {
-        return entries
+        let mut rows: Vec<PlanRow> = entries
             .iter()
             .map(|entry| PlanRow {
                 title: first_line(&entry.text).to_string(),
@@ -265,6 +266,8 @@ pub(crate) fn plan_rows(board: &[BoardTask], plan: Option<&[PlanEntry]>, subagen
                 worker: None,
             })
             .collect();
+        apply_subagent_progress(&mut rows, subagents, lead_done);
+        return rows;
     }
     subagents
         .iter()
@@ -279,6 +282,74 @@ pub(crate) fn plan_rows(board: &[BoardTask], plan: Option<&[PlanEntry]>, subagen
             worker: Some(agent.name.as_str().into()),
         })
         .collect()
+}
+
+fn is_reviewer_agent(agent: &Subagent) -> bool {
+    agent.agent.as_deref().is_some_and(|a| a.eq_ignore_ascii_case("reviewer")) || agent.name.to_ascii_lowercase().contains("review")
+}
+
+fn mentions_delegation(lower: &str) -> bool {
+    ["delegate", "delegating", "spawn", "dispatch", "fan out", "fan-out", "split work", "split the work"]
+        .iter()
+        .any(|word| lower.contains(word))
+}
+
+fn mentions_review(lower: &str) -> bool {
+    lower.contains("review") || lower.contains("audit")
+}
+
+fn mentions_fix_findings(lower: &str) -> bool {
+    lower.contains("fix") || lower.contains("finding") || lower.contains("address") || lower.contains("apply")
+}
+
+fn mentions_post_delegate(lower: &str) -> bool {
+    ["integrat", "merge", "verify", "test", "review", "audit", "polish", "finish"].iter().any(|word| lower.contains(word))
+}
+
+/// Reflect live worker and reviewer progress on `Item::Plan` rows when the
+/// lead hasn't manually ticked them off yet.
+fn apply_subagent_progress(rows: &mut [PlanRow], subagents: &[Subagent], lead_done: bool) {
+    if subagents.is_empty() || rows.is_empty() {
+        return;
+    }
+    let has_workers = subagents.iter().any(|agent| !is_reviewer_agent(agent));
+    let reviewers: Vec<&Subagent> = subagents.iter().filter(|agent| is_reviewer_agent(agent)).collect();
+    let mut done_before: Option<usize> = None;
+
+    if has_workers && let Some(ix) = rows.iter().position(|row| mentions_delegation(&row.title.to_ascii_lowercase())) {
+        done_before = Some(done_before.map_or(ix, |prev| prev.max(ix)));
+        let lower = rows[ix].title.to_ascii_lowercase();
+        if rows[ix].step != Step::Done && !mentions_post_delegate(&lower) {
+            rows[ix].step = Step::Done;
+        }
+    }
+
+    if !reviewers.is_empty()
+        && let Some(ix) = rows.iter().rposition(|row| mentions_review(&row.title.to_ascii_lowercase()))
+    {
+        done_before = Some(done_before.map_or(ix, |prev| prev.max(ix)));
+        let any_running = reviewers.iter().any(|agent| phase(agent).running());
+        let all_done = reviewers.iter().all(|agent| phase(agent) == Phase::Done);
+        if rows[ix].worker.is_none() {
+            rows[ix].worker = reviewers.last().map(|agent| agent.name.as_str().into());
+        }
+        let lower = rows[ix].title.to_ascii_lowercase();
+        if any_running {
+            if rows[ix].step == Step::Open {
+                rows[ix].step = Step::Doing;
+            }
+        } else if all_done && rows[ix].step != Step::Done {
+            rows[ix].step = if mentions_fix_findings(&lower) && !lead_done { Step::Doing } else { Step::Done };
+        }
+    }
+
+    if let Some(upto) = done_before {
+        for row in &mut rows[..upto] {
+            if matches!(row.step, Step::Open | Step::Doing) {
+                row.step = Step::Done;
+            }
+        }
+    }
 }
 
 /// An isolated worker's change kept for the user, as the queue orders it.
@@ -678,14 +749,40 @@ mod tests {
     #[test]
     fn the_plan_is_the_board_else_the_todo_list_else_the_workers() {
         let board = vec![task("T-1", TaskState::Claimed, Some("queue")), task("T-2", TaskState::Done, None)];
-        let rows = plan_rows(&board, None, &[]);
+        let rows = plan_rows(&board, None, &[], false);
         assert_eq!(rows[0], PlanRow { title: "T-1 title".into(), step: Step::Doing, worker: Some("queue".into()) });
         assert_eq!(rows[1].step, Step::Done);
         let todo = vec![PlanEntry { text: "Write it".into(), status: PlanStatus::InProgress }];
-        assert_eq!(plan_rows(&[], Some(&todo), &[])[0].step, Step::Doing);
+        assert_eq!(plan_rows(&[], Some(&todo), &[], false)[0].step, Step::Doing);
         let agents = vec![agent("queue", Status::Done, None)];
-        let rows = plan_rows(&[], Some(&[]), &agents);
+        let rows = plan_rows(&[], Some(&[]), &agents, false);
         assert_eq!(rows[0], PlanRow { title: "do the queue part".into(), step: Step::Done, worker: Some("queue".into()) });
+    }
+
+    #[test]
+    fn plan_rows_tick_scaffold_delegate_and_reviewer_steps_from_live_subagents() {
+        let plan = [
+            PlanEntry { text: "Scaffold workspace and crate layout".into(), status: PlanStatus::InProgress },
+            PlanEntry { text: "Delegate subsystems to parallel workers".into(), status: PlanStatus::Pending },
+            PlanEntry { text: "Integrate modules and run full tests".into(), status: PlanStatus::Pending },
+            PlanEntry { text: "Reviewer pass, fix findings".into(), status: PlanStatus::Pending },
+        ];
+        // Once workers are spawned, Scaffold and Delegate are already done.
+        let workers = [agent("HudWorker", Status::Done, None), agent("PhysicsWorker", Status::Working, None)];
+        let rows = plan_rows(&[], Some(&plan), &workers, false);
+        assert_eq!(rows.iter().map(|r| r.step).collect::<Vec<_>>(), [Step::Done, Step::Done, Step::Open, Step::Open]);
+
+        // Once the reviewer has finished and the lead is still applying findings,
+        // steps 1-3 are done and step 4 shows in-progress (not empty).
+        let mut with_reviewer = workers.to_vec();
+        with_reviewer.push(Subagent { agent: Some("reviewer".into()), ..agent("Reviewer1", Status::Done, None) });
+        let applying = plan_rows(&[], Some(&plan), &with_reviewer, false);
+        assert_eq!(applying.iter().map(|r| r.step).collect::<Vec<_>>(), [Step::Done, Step::Done, Step::Done, Step::Doing]);
+        assert_eq!(applying[3].worker.as_deref(), Some("Reviewer1"));
+
+        // Once the lead finishes too, step 4 ticks to Done.
+        let finished = plan_rows(&[], Some(&plan), &with_reviewer, true);
+        assert_eq!(finished.iter().map(|r| r.step).collect::<Vec<_>>(), [Step::Done, Step::Done, Step::Done, Step::Done]);
     }
 
     #[test]

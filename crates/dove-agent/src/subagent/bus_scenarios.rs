@@ -1136,11 +1136,20 @@ fn a_message_to_a_finished_worker_starts_it_again_with_the_message() {
     h.until_status(Status::Idle);
     h.send(Command::Prompt { text: "go".into(), attachments: Vec::new() });
     h.until_status(Status::Done);
+    let before_steer = h.seen.len();
     h.send(Command::Message { to: "Quick".into(), text: "add a doc comment too".into(), attachments: Vec::new() });
     h.until("its second result", |e| {
         matches!(e, Event::AgentMessage { kind: MessageKind::Result, from, body, .. }
             if &**from == "Quick" && body.contains("answered: add a doc comment too"))
     });
+    let woke_up = h.seen[before_steer..].iter().any(|e| {
+        matches!(
+            e,
+            Event::Subagents(list)
+                if list.iter().any(|s| s.name == "Quick" && matches!(s.status, Status::Starting | Status::Working))
+        )
+    });
+    assert!(woke_up, "steering a finished worker must mark it running again in Event::Subagents");
     let quick = h.requests_of("Quick");
     assert_eq!(quick.len(), 2, "its first run and the one the message started");
     let (first, resumed) = (user_texts(&quick[0]), user_texts(&quick[1]));

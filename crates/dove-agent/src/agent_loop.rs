@@ -4852,12 +4852,12 @@ impl Agent {
             Command::Message { to, text, attachments } => match self.ended_child(&to) {
                 // Its turn is over, so nothing would read the message: it
                 // goes on with it instead.
-                Some(node) => match self.spawner() {
-                    Some(spawner) => match spawner.send_on(&to, node.as_ref(), bus_body(&text, &attachments)).error {
-                        Some(error) => Err(format!("@{to} could not be started again: {error}")),
+                Some((id, node)) => match self.spawner() {
+                    Some(spawner) => match spawner.send_on(&id, node.as_ref(), bus_body(&text, &attachments)).error {
+                        Some(error) => Err(format!("@{id} could not be started again: {error}")),
                         None => Ok(()),
                     },
-                    None => Err(format!("@{to} has finished and can't be started again here.")),
+                    None => Err(format!("@{id} has finished and can't be started again here.")),
                 },
                 None => flock.send_as_user(&to, &bus_body(&text, &attachments)).map(drop),
             },
@@ -4868,12 +4868,12 @@ impl Agent {
         }
     }
 
-    /// `name`'s flow node when it is an agent this one started whose turn
-    /// is over (it finished, failed or was stopped).
-    fn ended_child(&self, name: &str) -> Option<Option<NodePath>> {
+    /// `name`'s canonical id and flow node when it is an agent this one started
+    /// whose turn is over (it finished, failed or was stopped).
+    fn ended_child(&self, name: &str) -> Option<(Arc<str>, Option<NodePath>)> {
         let agent = self.registry.get(name.trim_start_matches('@'))?;
         let ended = matches!(agent.status, Status::Done | Status::Failed(_) | Status::Idle);
-        (ended && agent.parent.as_deref() == self.agent_name.as_deref()).then_some(agent.node)
+        (ended && agent.parent.as_deref() == self.agent_name.as_deref()).then_some((agent.id, agent.node))
     }
 
     /// Paused by the user ([`Command::Hold`]): wait here, before the next

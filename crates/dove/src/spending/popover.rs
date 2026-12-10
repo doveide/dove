@@ -41,8 +41,8 @@ pub fn render_today(popups: WeakEntity<ShellPopups>, cx: &mut App) -> AnyElement
     let t = tokens(cx);
     let today = Local::now().date_naive();
     let uses = super::uses(cx);
-    let spent = super::total(uses, today, today);
-    let tasks = super::tasks_today(uses, today);
+    let spent = super::today(cx);
+    let tasks = super::tasks_today_live(cx);
     let unpriced = super::unpriced(uses, today);
     let limit = super::daily_limit(cx);
     let share = limit.map_or(0., |limit| (spent / limit).min(1.)) as f32;

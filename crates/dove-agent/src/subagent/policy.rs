@@ -81,11 +81,23 @@ impl Change {
     /// What changed in `cwd` from `before` to `now`.
     fn between(cwd: &Path, before: &Snapshot, now: &Snapshot) -> Option<Self> {
         let args = ["diff", "--numstat", "--no-renames", "--no-textconv", "--no-ext-diff", &before.tree, &now.tree];
-        let mut change = Self::parse(&git(cwd, &args).ok()?);
+        let numstat = git(cwd, &args).ok()?;
+        let mut candidates: BTreeSet<String> = numstat.lines().filter_map(|line| line.splitn(3, '\t').nth(2).map(str::to_owned)).collect();
+        for path in before.big.keys().chain(now.big.keys()) {
+            if before.big.get(path) != now.big.get(path) {
+                candidates.insert(path.clone());
+            }
+        }
+        // Files created before `.gitignore` was added (for example CMake build
+        // output) can appear in `before` and vanish from `now` once ignored:
+        // exclude untracked paths currently ignored by git so the count matches
+        // `git status` / Changes.
+        let ignored = ignored_untracked(cwd, &candidates);
+        let mut change = Self::parse_excluding(&numstat, &ignored);
         // Big untracked files, by size and time.
         let big: BTreeSet<&String> = before.big.keys().chain(now.big.keys()).collect();
         for path in big {
-            if before.big.get(path) != now.big.get(path) && !change.paths.contains(path) {
+            if !ignored.contains(path) && before.big.get(path) != now.big.get(path) && !change.paths.contains(path) {
                 change.files += 1;
                 change.sensitive |= SENSITIVE.is_match(path);
                 change.paths.push(path.clone());
@@ -96,11 +108,19 @@ impl Change {
 
     /// From `git diff --numstat` (`added<TAB>removed<TAB>path`, `-` for a
     /// binary file).
+    #[cfg_attr(not(test), allow(dead_code))] // Kept as the convenience wrapper used by tests.
     fn parse(numstat: &str) -> Self {
+        Self::parse_excluding(numstat, &BTreeSet::new())
+    }
+
+    fn parse_excluding(numstat: &str, ignored: &BTreeSet<String>) -> Self {
         let mut change = Self::default();
         for line in numstat.lines() {
             let mut fields = line.splitn(3, '\t');
             let (Some(added), Some(removed), Some(path)) = (fields.next(), fields.next(), fields.next()) else { continue };
+            if ignored.contains(path) {
+                continue;
+            }
             change.files += 1;
             change.added += added.parse::<u64>().unwrap_or(0);
             change.removed += removed.parse::<u64>().unwrap_or(0);
@@ -141,6 +161,45 @@ impl Change {
 /// `n` `one` or `many`: "1 file", "2 files".
 fn count(n: u64, one: &str, many: &str) -> String {
     if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
+}
+
+/// Which of `paths` are currently untracked and matched by git's ignore rules
+/// (`git check-ignore` skips tracked paths by default).
+fn ignored_untracked(cwd: &Path, paths: &BTreeSet<String>) -> BTreeSet<String> {
+    if paths.is_empty() {
+        return BTreeSet::new();
+    }
+    let Ok(top) = git(cwd, &["rev-parse", "--show-toplevel"]) else {
+        return BTreeSet::new();
+    };
+    let top = PathBuf::from(top.trim());
+    let mut cmd = std::process::Command::new("git");
+    dove_os::spawn::quiet(&mut cmd);
+    let mut child = match cmd
+        .args(["check-ignore", "-z", "--stdin"])
+        .current_dir(&top)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return BTreeSet::new(),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write as _;
+        for path in paths {
+            let _ = stdin.write_all(path.as_bytes());
+            let _ = stdin.write_all(b"\0");
+        }
+    }
+    let Ok(output) = child.wait_with_output() else {
+        return BTreeSet::new();
+    };
+    if !output.status.success() {
+        return BTreeSet::new();
+    }
+    String::from_utf8_lossy(&output.stdout).split('\0').filter(|path| !path.is_empty()).map(str::to_owned).collect()
 }
 
 /// The project's tree at one moment: tracked files as they are and
@@ -596,5 +655,23 @@ mod tests {
             review_notice(&large),
             "The lead changed 9 files, 551 lines without a review: Default team's reviewer checks it, and the lead gets its findings."
         );
+    }
+
+    /// Build files present before `.gitignore` was added are excluded once
+    /// ignored, so the measured file count matches `git status` / Changes.
+    #[test]
+    fn untracked_files_ignored_after_base_are_not_counted_as_changed() {
+        let dir = repo("gitignore-build");
+        std::fs::create_dir_all(dir.join("build")).unwrap();
+        for n in 0..6 {
+            std::fs::write(dir.join("build").join(format!("cmake_{n}.txt")), "generated\n").unwrap();
+        }
+        let base = Base::take(&dir).expect("a repository");
+        std::fs::write(dir.join(".gitignore"), "build/\n").unwrap();
+        std::fs::write(dir.join("src").join("main.cpp"), "int main() { return 0; }\n").unwrap();
+        let change = changed(&dir, &base);
+        assert_eq!(change.files, 2, "{change:?}");
+        assert_eq!(change.paths, vec![".gitignore".to_owned(), "src/main.cpp".to_owned()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -36,7 +36,8 @@ One item is `doing` at a time: starting another puts the old one back to `todo`.
 `[-]` dropped.\n\n\
 Example: {\"update\": [{\"id\": 2, \"status\": \"done\"}, {\"id\": 3, \"status\": \"doing\"}]}\n\n\
 Send `plan` in the same step as the work it describes: a new plan with its first action, a tick with the \
-calls that finish the item or start the next. A step that only updates the plan costs a whole model call. \
+calls that finish the item or start the next (for example, mark scaffolding or delegation steps `done` in the \
+same step you call `task`). A step that only updates the plan costs a whole model call. \
 Close the plan with your final reply: its text and the `update` that marks the last items done go in one \
 message, and the turn ends there. Avoid re-sending the whole plan with `set` to tick one item: use `update`.";
 

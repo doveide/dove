@@ -161,13 +161,7 @@ impl LeadPanel {
 
     fn render_body(&self, session: &AgentSession, t: &Tokens, window: &mut Window, cx: &Context<Self>) -> Div {
         let items = session.items();
-        // The prompt that started the run: the last one before the latest
-        // `task` call, else the latest; the lead's answer follows it. The
-        // runtime's own messages (`<system-reminder>`, briefings) are not
-        // prompts.
-        let task_at = items.iter().rposition(|item| matches!(item, Item::Tool(call) if call.kind == ToolKind::Task));
-        let typed = |item: &Item| matches!(item, Item::User { text, .. } if !crate::panes::agent::turns::is_injected(text));
-        let prompt_at = items[..task_at.unwrap_or(items.len())].iter().rposition(typed).or_else(|| items.iter().rposition(typed));
+        let prompt_at = prompt_index(items);
         let prompt = prompt_at.and_then(|ix| match &items[ix] {
             Item::User { text, .. } => Some(clip(text, PROMPT_CHARS)),
             _ => None,
@@ -183,7 +177,7 @@ impl LeadPanel {
             _ => None,
         });
         let subagents = session.subagents();
-        let rows = model::plan_rows(session.board(), plan, subagents);
+        let rows = model::plan_rows(session.board(), plan, subagents, !session.is_working());
 
         let mut body = v_flex().w_full().gap(px(12.));
         if prompt.is_none() && rows.is_empty() {
@@ -236,7 +230,11 @@ impl LeadPanel {
         }
         if let Some(orchestration) = &self.orchestration {
             for (ix, steered) in orchestration.read(cx).steered().iter().enumerate() {
-                body = body.child(render_steered(ix, steered, t));
+                let running = steered.revives
+                    && subagents
+                        .iter()
+                        .any(|agent| agent.name.eq_ignore_ascii_case(&steered.to) && crate::agents::is_running(&agent.status));
+                body = body.child(render_steered(ix, steered, running, t));
             }
         }
         body
@@ -422,11 +420,38 @@ impl LeadPanel {
     }
 }
 
+/// The prompt that started the run: the last user-written prompt before the
+/// latest `task` call, else the latest; runtime-injected reminders and dove's
+/// own Resume prompt (`GO_ON`) are skipped so resuming never hides the real
+/// task prompt.
+fn prompt_index(items: &[Item]) -> Option<usize> {
+    let task_at = items.iter().rposition(|item| matches!(item, Item::Tool(call) if call.kind == ToolKind::Task));
+    let typed = |item: &Item| matches!(item, Item::User { text, .. } if !crate::panes::agent::turns::is_injected(text));
+    let substantive = |item: &Item| {
+        matches!(
+            item,
+            Item::User { text, .. } if !crate::panes::agent::turns::is_injected(text) && text.trim() != crate::tasks::GO_ON
+        )
+    };
+    let head = &items[..task_at.unwrap_or(items.len())];
+    head.iter()
+        .rposition(substantive)
+        .or_else(|| items.iter().rposition(substantive))
+        .or_else(|| head.iter().rposition(typed))
+        .or_else(|| items.iter().rposition(typed))
+}
+
 /// `text` trimmed and cut to `max` characters, with an ellipsis when cut.
 /// A message sent from the steer box: "You → @worker", its text, and
-/// whether it reached the worker yet.
-fn render_steered(ix: usize, steered: &model::Steered, t: &Tokens) -> Stateful<Div> {
-    let state = if steered.delivered { "Delivered" } else { "Sending…" };
+/// whether it reached the worker yet (or is currently running again).
+fn render_steered(ix: usize, steered: &model::Steered, running: bool, t: &Tokens) -> Stateful<Div> {
+    let (state, color) = if running {
+        ("Running…", t.accent)
+    } else if steered.delivered {
+        ("Delivered", t.status_done)
+    } else {
+        ("Sending…", t.text_muted)
+    };
     v_flex()
         .id(("orchestration-steered", ix))
         .w_full()
@@ -442,7 +467,7 @@ fn render_steered(ix: usize, steered: &model::Steered, t: &Tokens) -> Stateful<D
                 .gap(px(8.))
                 .text_size(px(12.))
                 .child(div().flex_1().min_w_0().text_color(t.text_secondary).child(steered.heading()))
-                .child(div().flex_none().text_color(if steered.delivered { t.status_done } else { t.text_muted }).child(state)),
+                .child(div().flex_none().text_color(color).child(state)),
         )
         .child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text).child(clip(&steered.text, PROMPT_CHARS)))
 }
@@ -658,11 +683,37 @@ impl Render for LeadPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::steer_placeholder;
+    use dove_agents::{Item, ToolCall, ToolKind, ToolStatus};
+
+    use super::{prompt_index, steer_placeholder};
 
     #[test]
     fn a_held_tasks_steer_box_does_not_invite_a_second_task() {
         assert_eq!(steer_placeholder(true), "Starts when a slot frees up");
         assert!(steer_placeholder(false).starts_with("Steer all workers"));
+    }
+
+    #[test]
+    fn resume_go_on_does_not_replace_the_original_task_prompt() {
+        let task_call = Item::Tool(ToolCall {
+            id: "t1".into(),
+            title: "task".into(),
+            kind: ToolKind::Task,
+            status: ToolStatus::Done,
+            input: None,
+            output: String::new(),
+            exit: None,
+            duration: None,
+            diff: None,
+            locations: Vec::new(),
+            card: None,
+        });
+        let items = vec![
+            Item::User { id: "u1".into(), text: "Build gta6-rs with 4 workers".into(), attachments: Vec::new() },
+            task_call.clone(),
+            Item::User { id: "u2".into(), text: crate::tasks::GO_ON.into(), attachments: Vec::new() },
+            task_call,
+        ];
+        assert_eq!(prompt_index(&items), Some(0));
     }
 }
