@@ -95,6 +95,10 @@ also writes `Casks/dove.rb` (from `homebrew-cask.sh`) to
 [doveide/homebrew-tap](https://github.com/doveide/homebrew-tap). A tag with a `-` (`v0.2.0-beta.1`)
 is a pre-release and leaves the cask alone.
 
+Main builds one push at a time and only the newest push waits: a push replaced by a newer one
+while waiting is cancelled, not built. Tag the newest commit of main; to release an older,
+replaced commit, first build it with `gh run rerun <run-id>`, and the tag's run waits for that.
+
 A tag on a commit main's workflow never built, or whose artifacts have expired, fails with that
 error; tag a commit of main that has a Release run. When main's run of the commit failed, re-run
 its failed jobs, then the tag's run.

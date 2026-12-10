@@ -27,10 +27,13 @@ on:
 permissions:
   contents: read
 
-# A newer push to a pull request supersedes its run. Every run on main finishes, one per commit:
-# a tag publishes what main's run of its commit built.
+# A newer push to a pull request supersedes its run. Pushes to main share one group without
+# cancelling: the running build finishes and only the newest push waits, so a push replaced while
+# waiting is cancelled instead of built in full (#422). A tag publishes what main's run of its
+# commit built, so tag main's newest commit, or re-run a replaced commit's run first. Tags each
+# get their own group.
 concurrency:
-  group: release-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: release-${{ github.event_name == 'pull_request' && github.ref || github.ref_type == 'tag' && github.run_id || 'main' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -261,12 +264,17 @@ jobs:
             sleep 10
           done
           if [[ -z "$run" ]]; then
-            echo "::error::main has no Release run of $GITHUB_SHA. A tag publishes what main built: tag a commit of main."
+            echo "::error::main has no Release run of $GITHUB_SHA: it is not a commit of main, or a newer push replaced its build (#422). A tag publishes what main built: tag the newest commit of main."
             exit 1
           fi
           url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
           echo "Main's run of $GITHUB_SHA: $url"
           if ! gh run watch "$run" --interval 30 --exit-status >/dev/null; then
+            # A run replaced by a newer push while it waited is cancelled, not failed (#422).
+            if [[ "$(gh run view "$run" --json conclusion --jq .conclusion)" == cancelled ]]; then
+              echo "::error::main's Release run of $GITHUB_SHA was cancelled: a newer push to main replaced it ($url). Build it with gh run rerun $run, then re-run this run, or tag the newest commit of main."
+              exit 1
+            fi
             echo "::error::main's Release run of $GITHUB_SHA failed ($url). Re-run its failed jobs (gh run rerun $run --failed), then this run."
             exit 1
           fi
