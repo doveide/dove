@@ -97,7 +97,22 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # Clippy's lints come from the test build itself: clippy-driver compiles the workspace's crates
+      # in place of rustc, so the jobs don't build everything a second time for `cargo clippy` (#196).
+      # CLIPPY_ARGS is how `cargo clippy` passes `-- -D warnings` to clippy-driver; it isn't a
+      # documented interface, and its arguments are joined by the separator __CLIPPY_HACKERY__.
+      # Dependencies are built by plain rustc either way, so rust-cache's entries still match. In
+      # GITHUB_ENV, so the later steps' builds are the same build and compile nothing again.
+      - name: Clippy in the test build
+        shell: bash
+        run: |
+          echo "RUSTC_WORKSPACE_WRAPPER=$(rustup which clippy-driver)" >> "$GITHUB_ENV"
+          echo "CLIPPY_ARGS=-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__" >> "$GITHUB_ENV"
+
+      # `cargo test` doesn't build the binaries' non-test cfg (`not(test)` in dove's changes/mod.rs):
+      # one job still runs all of clippy (#196). `cargo clippy` sets both variables above itself.
       - name: Clippy
+        if: matrix.os == 'ubuntu-24.04'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Tests
