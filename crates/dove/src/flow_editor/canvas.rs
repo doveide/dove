@@ -1108,8 +1108,10 @@ impl FlowCanvas {
         if out.side == Side::Helper || into.side == Side::Helper {
             return Err(["Can't connect".to_owned(), "Drop “can ask” on an agent.".to_owned()]);
         }
-        // A plugged data row takes another wire of its type in its place.
-        let mut replaces = into.wire.clone();
+        // A wire dropped on a single data input takes the place of the one
+        // there; one dropped on an input that takes several (even on a row
+        // already plugged) is one more input beside it.
+        let mut replaces = into.wire.clone().filter(|_| into.ty != PortType::Data);
         if into.ty == PortType::Data {
             let given = geometry::source_pin(graph.node(&out.port.node), &flow.swarms, &out.port.port);
             let taken = match into.pin {
@@ -1135,17 +1137,12 @@ impl FlowCanvas {
                     return Err(refusal);
                 }
             }
-            if replaces.is_none()
-                && let Some(port) = graph.node(&into.port.node).and_then(|node| ports::find(&node.kind, &flow.swarms, &into.port.port))
-                && !port.multi
-            {
-                replaces = graph.wires.iter().find(|wire| wire.to == into.port).map(|wire| wire.id.clone());
-            }
+            replaces = geometry::replaced_by_drop(&graph, &flow.swarms, &into.port);
         }
         if let Some(old) = &replaces {
             graph.wires.retain(|wire| &wire.id != old);
         }
-        if graph.wires.iter().any(|wire| wire.from == out.port && wire.to == into.port && into.wire.is_none() && replaces.is_none()) {
+        if graph.wires.iter().any(|wire| wire.from == out.port && wire.to == into.port && replaces.is_none()) {
             return Err(["Already connected".to_owned(), "These two are wired already.".to_owned()]);
         }
         let kind = ports::connect(&graph, &flow.swarms, &out.port, &into.port)
