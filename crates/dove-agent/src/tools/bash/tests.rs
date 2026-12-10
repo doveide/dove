@@ -437,31 +437,36 @@ fn commands_keep_scratch_files_in_the_sessions_own_folder() {
 #[test]
 fn a_git_bash_started_for_a_session_leaves_tmp_to_the_others() {
     // A copy of Git Bash's runtime is an installation of its own, with
-    // nothing running in it: the command below is its first process.
+    // nothing running in it: the command below is its first process. Only
+    // the copy's own programs run: the ones on `PATH` are the installed
+    // Git's, and the copy's bash starting one of those can fail before it
+    // prints anything (exit 127, on CI).
     let harness = Harness::new();
     let Some(root) = shell().program.ancestors().find(|dir| dir.join("usr/bin/msys-2.0.dll").is_file()) else { return };
     let copy = harness.root.join("git");
     std::fs::create_dir_all(copy.join("usr/bin")).unwrap();
     std::fs::create_dir_all(copy.join("etc")).unwrap();
-    for file in ["usr/bin/bash.exe", "usr/bin/msys-2.0.dll", "usr/bin/sleep.exe", "usr/bin/cygpath.exe", "etc/fstab"] {
+    for file in ["usr/bin/bash.exe", "usr/bin/msys-2.0.dll", "usr/bin/cygpath.exe", "etc/fstab"] {
         if std::fs::copy(root.join(file), copy.join(file)).is_err() {
             return;
         }
     }
     let bash = Shell { program: copy.join("usr/bin/bash.exe"), kind: ShellKind::Bash };
     let scratch = Scratch::new(&harness.root, "session-1");
-    let mut first = super::session_command(&bash, "echo up; sleep 30", Some(&scratch));
-    first.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    // Running until its input closes.
+    let mut first = super::session_command(&bash, "echo up; read -r", Some(&scratch));
+    first.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
     let mut first = first.spawn().unwrap();
     let mut up = [0u8; 2];
     std::io::Read::read_exact(first.stdout.as_mut().unwrap(), &mut up).unwrap();
     // Another Git Bash of the user, meanwhile: its `/tmp`.
-    let other = std::process::Command::new(&bash.program).args(["-c", "cygpath -m /tmp"]).output().unwrap();
-    let _ = first.kill();
+    let other = std::process::Command::new(&bash.program).args(["-c", "/usr/bin/cygpath -m /tmp"]).output().unwrap();
+    drop(first.stdin.take());
     let _ = first.wait();
     let tmp = String::from_utf8_lossy(&other.stdout).trim().to_lowercase();
+    assert!(!tmp.is_empty(), "another Git Bash printed no /tmp: {}, stderr {:?}", other.status, String::from_utf8_lossy(&other.stderr));
     let scratch = scratch.dir().to_string_lossy().replace('\\', "/").to_lowercase();
-    assert!(!tmp.is_empty() && !tmp.starts_with(&scratch), "the session's folder {scratch} became every Git Bash's /tmp: {tmp}");
+    assert!(!tmp.starts_with(&scratch), "the session's folder {scratch} became every Git Bash's /tmp: {tmp}");
 }
 
 #[test]
