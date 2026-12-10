@@ -794,10 +794,22 @@ pub struct MissingServer {
 }
 
 impl LspStore {
-    /// The server for `language` at `root`, looked for and started the first
-    /// time.
-    fn entry_for(&mut self, language: &'static Language, root: &Path, cx: &mut Context<Self>) -> usize {
-        if let Some(key) = self.entries.iter().position(|entry| std::ptr::eq(entry.language, language) && same_path(&entry.root, root)) {
+    /// An existing server entry for `language` matching `root` exactly, or
+    /// covering `path` (so opening a file inside an already-open workspace's
+    /// member crate reuses that server instead of starting a second one).
+    fn find_entry(&self, language: &'static Language, root: &Path, path: Option<&Path>) -> Option<usize> {
+        self.entries.iter().position(|entry| std::ptr::eq(entry.language, language) && same_path(&entry.root, root)).or_else(|| {
+            let path = path?;
+            self.entries.iter().position(|entry| std::ptr::eq(entry.language, language) && dove_os::paths::within(&entry.root, path))
+        })
+    }
+
+    /// The server for `language` at `root` (or an existing server for
+    /// `language` whose root already covers `path`, so opening a file in a
+    /// member crate never starts a second server), looked for and started the
+    /// first time.
+    fn entry_for(&mut self, language: &'static Language, root: &Path, path: Option<&Path>, cx: &mut Context<Self>) -> usize {
+        if let Some(key) = self.find_entry(language, root, path) {
             return key;
         }
         self.entries.push(Entry {
@@ -834,7 +846,7 @@ impl LspStore {
         text: Rope,
         cx: &mut Context<Self>,
     ) -> usize {
-        let key = self.entry_for(language, root, cx);
+        let key = self.entry_for(language, root, Some(path), cx);
         let entry = &mut self.entries[key];
         let running = entry.running();
         let doc = entry.docs.entry(uri.as_str().to_owned()).or_insert_with(|| Doc {
@@ -902,9 +914,12 @@ impl LspStore {
             return;
         }
         entry.diagnostics.remove(uri_key);
+        // Cancel any in-flight disk-read publish for this file so it cannot
+        // write stale diagnostics back after the file closed.
+        *entry.published.entry(uri_key.to_owned()).or_default() += 1;
         // A closed file's diagnostics are no longer kept up to date.
         let (origin, root) = (entry.origin(), entry.root.clone());
-        problems::store(cx).update(cx, |problems, cx| problems.replace_file(origin, &doc.path, Vec::new(), &root, cx));
+        problems::store_for(&root, cx).update(cx, |problems, cx| problems.replace_file(origin, &doc.path, Vec::new(), &root, cx));
     }
 
     /// Register an editor for `path`, starting the server it needs.
@@ -919,7 +934,7 @@ impl LspStore {
         editor: DocEditor,
         cx: &mut Context<Self>,
     ) -> usize {
-        let key = self.entry_for(language, root, cx);
+        let key = self.entry_for(language, root, Some(path), cx);
         let uri_key = uri.as_str().to_owned();
         let entry = &mut self.entries[key];
         let running = entry.running();
@@ -1159,8 +1174,11 @@ impl LspStore {
                 }
             }
         }
+        for count in entry.published.values_mut() {
+            *count += 1;
+        }
         let (origin, root) = (entry.origin(), entry.root.clone());
-        problems::store(cx).update(cx, |problems, cx| {
+        problems::store_for(&root, cx).update(cx, |problems, cx| {
             for path in &reported {
                 problems.replace_file(origin, path, Vec::new(), &root, cx);
             }
@@ -1288,7 +1306,7 @@ impl LspStore {
                 let rope = editor.read(cx).text().clone();
                 let converted = to_problems(&path, &diagnostics, &|row| rope.slice_line(row as usize).to_string(), encoding, server);
                 entry.diagnostics.insert(uri_key, diagnostics);
-                problems::store(cx).update(cx, |problems, cx| problems.replace_file(origin, &path, converted, &root, cx));
+                problems::store_for(&root, cx).update(cx, |problems, cx| problems.replace_file(origin, &path, converted, &root, cx));
             }
             None => {
                 // A file no editor shows (rust-analyzer checks the whole
@@ -1313,7 +1331,8 @@ impl LspStore {
                     let _ = this.update(cx, |store, cx| {
                         let current = store.entries[key].published.get(&uri_key).copied();
                         if current == Some(generation) {
-                            problems::store(cx).update(cx, |problems, cx| problems.replace_file(origin, &path, converted, &root, cx));
+                            problems::store_for(&root, cx)
+                                .update(cx, |problems, cx| problems.replace_file(origin, &path, converted, &root, cx));
                         }
                     });
                 })
@@ -2692,5 +2711,36 @@ mod tests {
         assert_eq!(source_name("clangd", Some("clang")), "clangd");
         assert_eq!(source_name("rust-analyzer", Some("rustc")), "rustc");
         assert_eq!(source_name("gopls", None), "gopls");
+    }
+
+    #[test]
+    fn opening_a_member_crate_file_reuses_the_workspace_server() {
+        let rust = registry().language("rust").unwrap();
+        let store = LspStore {
+            entries: vec![Entry {
+                language: rust,
+                root: PathBuf::from("/tmp/feat-rust"),
+                spec: None,
+                found: None,
+                offer: None,
+                status: ServerStatus::Running,
+                server: None,
+                info: None,
+                label: None,
+                docs: HashMap::new(),
+                diagnostics: HashMap::new(),
+                published: HashMap::new(),
+                _detect: None,
+                _events: None,
+            }],
+            agent_edits: HashMap::new(),
+            plain: HashMap::new(),
+        };
+        let member_root = Path::new("/tmp/feat-rust/crates/calc");
+        let member_file = Path::new("/tmp/feat-rust/crates/calc/src/lib.rs");
+        assert_eq!(store.find_entry(rust, member_root, Some(member_file)), Some(0));
+        let other_root = Path::new("/tmp/other-rust");
+        let other_file = Path::new("/tmp/other-rust/src/lib.rs");
+        assert_eq!(store.find_entry(rust, other_root, Some(other_file)), None);
     }
 }

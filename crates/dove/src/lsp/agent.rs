@@ -194,7 +194,7 @@ impl LspBackend for EditorServers {
                     .ok_or_else(|| format!("No language server covers {}.", path.display()))?;
                 let root = server_root(language, &path, &root);
                 store(cx).update(cx, |store, cx| {
-                    let key = store.entry_for(language, &root, cx);
+                    let key = store.entry_for(language, &root, Some(&path), cx);
                     let server = match entry_server(&store.entries[key], key)? {
                         Ready::Ready(server) => server,
                         Ready::Starting(status) => return Ok(Ready::Starting(status)),
@@ -241,7 +241,7 @@ impl LspBackend for EditorServers {
         let root = root.to_path_buf();
         self.call(move |cx| {
             store(cx).update(cx, |store, cx| {
-                let key = store.entry_for(language, &root, cx);
+                let key = store.entry_for(language, &root, None, cx);
                 entry_server(&store.entries[key], key)
             })
         })?

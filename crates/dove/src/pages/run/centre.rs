@@ -347,7 +347,7 @@ impl RunPage {
 
     fn render_tab_bar(&self, tabs: &[BottomTab], full: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let failed = self.tests.read(cx).counts().failed;
-        let (errors, warnings) = crate::panes::problems::counts(cx);
+        let (errors, warnings) = crate::panes::problems::counts_for(self.deps.project.read(cx).root(), cx);
         let output_label = self.output_label(self.program.read(cx), cx);
         let items = tabs
             .iter()

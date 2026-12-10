@@ -329,7 +329,7 @@ impl RunPage {
             cx.observe(&builds, |_, _, cx| cx.notify()),
             cx.observe(&background, |_, _, cx| cx.notify()),
             {
-                let problems = crate::panes::problems::store(cx);
+                let problems = crate::panes::problems::store_for(&root, cx);
                 cx.observe(&problems, |_, _, cx| cx.notify())
             },
             cx.subscribe_in(&console_input, window, |this, input, event: &InputEvent, window, cx| {

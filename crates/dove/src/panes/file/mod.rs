@@ -345,8 +345,9 @@ impl FilePanel {
                 editor.create_overview_ruler_decorations_collection(Vec::new(), cx),
             )
         });
-        let problem_store = problems::store(cx);
-        let problems = EditorProblems::new(&editor, cx);
+        let root = deps.project.read(cx).root().to_path_buf();
+        let problem_store = problems::store_for(&root, cx);
+        let problems = EditorProblems::new(problem_store.clone(), &editor, cx);
         let debug_store = debugger::store(cx);
         let debug = EditorDebug::new(&path, &editor, cx.weak_entity().into(), cx);
         gutter::install(&editor, cx);
@@ -355,7 +356,6 @@ impl FilePanel {
         let disk = disk::DiskWatch::new(&editor, &path, cx);
         let is_markdown = language == "markdown";
         let rendered_view = is_markdown.then(|| cx.new(|cx| TextViewState::markdown(&text, cx)));
-        let root = deps.project.read(cx).root().to_path_buf();
         let lsp = match load_error {
             // A file this large has no language server.
             None if large.is_some() => None,
