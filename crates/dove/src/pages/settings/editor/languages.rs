@@ -221,21 +221,55 @@ impl LanguageServersPage {
         };
         let path = self.path_field.read(cx).value().trim().to_owned();
         let args = self.args_field.read(cx).value().trim().to_owned();
+        if !path.is_empty() {
+            self.clear_failed_install(&language, cx);
+        }
         self.update_settings(&language, cx, |settings| {
             settings.path = (!path.is_empty()).then(|| PathBuf::from(path.trim_matches('"')));
             settings.args = (!args.is_empty()).then(|| args.split_whitespace().map(str::to_owned).collect());
         });
     }
 
-    /// The row's status pill: what its server is doing.
-    fn status(&self, row: &LanguageRow, cx: &App) -> (&'static str, Tone) {
+    /// Clear a stale managed-install failure for `language` when the user
+    /// supplies their own server program.
+    fn clear_failed_install(&self, language: &str, cx: &mut Context<Self>) {
+        let Some(lang) = dove_lsp::registry::registry().language(language) else {
+            return;
+        };
+        let folders: Vec<&str> = dove_lsp::registry::registry().servers_of(lang).map(installs::folder).collect();
+        self.installs.update(cx, |installs, cx| {
+            for folder in folders {
+                if matches!(installs.job(folder), Some(Job::Failed { .. })) {
+                    installs.clear(folder, cx);
+                }
+            }
+        });
+    }
+
+    /// The install job relevant to `row`: a running job always shows, while a
+    /// stale failed managed-install attempt is ignored once a custom or system
+    /// server is found or the language server is already running.
+    fn active_job<'a>(&self, row: &LanguageRow, installs: &'a Installs, cx: &App) -> Option<&'a Job> {
         let folder = row.offer.as_ref().map(|(server, _)| installs::folder(server)).or_else(|| {
             row.found
                 .as_ref()
                 .filter(|(_, found, _)| matches!(found.origin, Origin::Managed { .. }))
                 .map(|(server, _, _)| installs::folder(server))
         });
-        if let Some(job) = folder.and_then(|folder| self.installs.read(cx).job(folder)) {
+        let job = folder.and_then(|folder| installs.job(folder))?;
+        let found_origin = row.found.as_ref().map(|(_, found, _)| &found.origin);
+        let running = matches!(lsp::language_status(&row.language.id, cx), Some(ServerStatus::Running));
+        let kind = match job {
+            Job::Running { .. } => JobKind::Running,
+            Job::Failed { .. } => JobKind::Failed,
+        };
+        install_job_applies(found_origin, running, kind).then_some(job)
+    }
+
+    /// The row's status pill: what its server is doing.
+    fn status(&self, row: &LanguageRow, cx: &App) -> (&'static str, Tone) {
+        let installs = self.installs.read(cx);
+        if let Some(job) = self.active_job(row, installs, cx) {
             return match job {
                 Job::Running { verb: "Removing", .. } => ("removing", Tone::Busy),
                 Job::Running { verb: "Updating", .. } => ("updating", Tone::Busy),
@@ -298,12 +332,8 @@ impl LanguageServersPage {
             },
             None => location,
         };
-        let job = row
-            .offer
-            .as_ref()
-            .map(|(server, _)| installs::folder(server))
-            .or_else(|| row.found.as_ref().map(|(server, _, _)| installs::folder(server)))
-            .and_then(|folder| self.installs.read(cx).job(folder));
+        let installs = self.installs.read(cx);
+        let job = self.active_job(row, installs, cx);
         let (job, progress) = match job {
             Some(Job::Running { progress, .. }) => (Some(JobKind::Running), Some(progress.message.clone())),
             Some(Job::Failed { reason, .. }) => (Some(JobKind::Failed), Some(reason.lines().next().unwrap_or_default().to_owned())),
@@ -635,6 +665,16 @@ fn switch(id: impl Into<ElementId>, on: bool, t: &Tokens) -> Stateful<Div> {
         .child(div().absolute().top(px(2.)).left(px(2. + if on { travel } else { 0. })).size(px(KNOB)).rounded_full().bg(gpui_kit::white()))
 }
 
+/// Whether an install job should override a language row's status and message.
+/// A failed managed-install attempt no longer applies once a custom or system
+/// server is configured/found or the language server is already running.
+fn install_job_applies(found_origin: Option<&Origin>, server_running: bool, job: JobKind) -> bool {
+    match job {
+        JobKind::Running => true,
+        JobKind::Failed => !server_running && !matches!(found_origin, Some(Origin::Custom | Origin::System)),
+    }
+}
+
 /// What a row's install, update or removal is doing.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum JobKind {
@@ -719,4 +759,22 @@ fn accent_button(id: impl Into<ElementId>, label: impl Into<SharedString>, enabl
         .text_color(t.chrome_bg)
         .child(label.into())
         .map(|button| if enabled { button.cursor_pointer().hover(|this| this.opacity(0.9)) } else { button.opacity(0.45) })
+}
+
+#[cfg(test)]
+mod tests {
+    use core::prelude::v1::test;
+    use dove_lsp::locate::Origin;
+
+    use super::{JobKind, install_job_applies};
+
+    #[test]
+    fn a_working_custom_or_system_server_hides_an_earlier_install_failure() {
+        assert!(install_job_applies(None, false, JobKind::Failed));
+        assert!(!install_job_applies(Some(&Origin::Custom), false, JobKind::Failed));
+        assert!(!install_job_applies(Some(&Origin::Custom), true, JobKind::Failed));
+        assert!(!install_job_applies(Some(&Origin::System), false, JobKind::Failed));
+        assert!(!install_job_applies(Some(&Origin::Managed { version: "1.0".into() }), true, JobKind::Failed));
+        assert!(install_job_applies(Some(&Origin::Custom), true, JobKind::Running));
+    }
 }
