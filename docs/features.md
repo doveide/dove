@@ -918,7 +918,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   - **An agent asks permission:** each request says what it wants (run a command, install a
     package, edit a file, edit outside the project, delete files, use the internet, push or open
     a pull request, an MCP tool, your computer), why in the agent's own words, and what it would
-    do or change (the lines of an edit, the files a delete removes, what a push sends). Answers:
+    do or change (the lines of an edit, the files a delete removes, what a push sends; for an MCP
+    tool, the files it names and the lines a server's `edit_file` or `write_file` removes and
+    adds, and that Undo can't put back a file outside the project). Answers:
     Allow once; Deny, with an optional reason the agent gets; Always allow at the width you pick
     (this exact command, the command with anything after it, any command of the program; for a
     chain, every command in it or any command of each of its programs; a

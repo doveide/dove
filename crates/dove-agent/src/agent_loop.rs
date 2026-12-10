@@ -4351,7 +4351,7 @@ impl Agent {
                     let mut request =
                         crate::permissions::request::describe(&target, &target_args, tier.tier, Some(&self.cwd), batch.why.clone());
                     if let Some(ToolCard::Mcp(card)) = &batch.calls[at].item.card {
-                        crate::permissions::request::of_mcp_server(&mut request, card);
+                        crate::permissions::request::of_mcp_server(&mut request, card, &target_args, Some(&self.cwd));
                     }
                     let request = Box::new(request);
                     let call = &batch.calls[at];

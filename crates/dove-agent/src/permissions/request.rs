@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use dove_agent_model::{FactMark, McpCard, PermissionRequest, PushInfo, RequestFact, RequestKind};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::{Category, command_category, deletes_a_file, is_local_url, program, rules, segments, shell_command, words};
 use crate::{
@@ -581,8 +581,11 @@ const MCP_QUOTE: usize = 48;
 
 /// A request for a call of an MCP server's tool, as the call's card names
 /// them: "Wants to use GitHub", "create issue in doveide/dove", whether it
-/// only reads or acts there, and the login it uses.
-pub fn of_mcp_server(request: &mut PermissionRequest, card: &McpCard) {
+/// only reads or acts there, and the login it uses. A tool that names local
+/// files (`args`, as sent; relative paths are under `cwd`) shows them: "edit
+/// file notes.py", the lines a file tool's edit or write adds and removes,
+/// and that Undo can't put back a file outside the project.
+pub fn of_mcp_server(request: &mut PermissionRequest, card: &McpCard, args: &Value, cwd: Option<&Path>) {
     let McpCard::Call { server, mcp_name, arguments, signed_in } = card else { return };
     let title = server_title(server);
     let words = tool_words(mcp_name);
@@ -590,23 +593,97 @@ pub fn of_mcp_server(request: &mut PermissionRequest, card: &McpCard) {
     let quote = arguments
         .iter()
         .find(|argument| !argument.value.is_empty() && argument.value.chars().count() <= MCP_QUOTE && !argument.value.contains('\n'));
-    request.subject = match (place, quote) {
-        (Some(place), _) => format!("{words} in {}", place.value),
-        (None, Some(quote)) => format!("{words} \"{}\"", quote.value),
-        (None, None) => words,
+    // A tool that acts in a place (a repository) names its files there.
+    let paths = match args.as_object() {
+        Some(args) if place.is_none() => mcp_paths(args),
+        _ => Vec::new(),
     };
+    let shown: Vec<String> = paths.iter().map(|path| shown_path(path, cwd)).collect();
+    let moved = [args.get("source"), args.get("destination")].map(|path| path.and_then(Value::as_str).map(|path| shown_path(path, cwd)));
+    request.subject = match (moved, shown.first(), place, quote) {
+        ([Some(from), Some(to)], ..) => format!("{words} {from} → {to}"),
+        (_, Some(path), ..) => format!("{words} {path}"),
+        (_, None, Some(place), _) => format!("{words} in {}", place.value),
+        (_, None, None, Some(quote)) => format!("{words} \"{}\"", quote.value),
+        (_, None, None, None) => words,
+    };
+    request.diff = mcp_diff(mcp_name, args);
+    // More files than the subject names are listed under it.
+    request.files = if shown.len() > 1 && request.subject.ends_with(&shown[0]) { shown } else { Vec::new() };
     let reads = request.facts.iter().any(|fact| fact.mark == FactMark::Check);
     request.facts = vec![if reads {
         fact(FactMark::Check, format!("Only reads from {title}"))
     } else {
         fact(FactMark::Outside, format!("Can change things in {title}"))
     }];
+    if !reads
+        && let Some(cwd) = cwd
+        && let Some(outside) = paths.iter().find(|path| is_outside(path, cwd))
+    {
+        let project = request.project.as_deref().unwrap_or("the project");
+        let full = crate::tools::util::resolve_path(cwd, outside);
+        request.facts.push(fact(FactMark::Warn, format!("Can't be undone: {} is outside {project}", full.display())));
+    }
     if *signed_in {
         request.facts.push(fact(FactMark::Key, format!("Uses your {title} sign-in")));
     }
     // Whatever its arguments look like (a `command` reads as a shell's).
     request.kind = RequestKind::Mcp;
     request.server = Some(title);
+}
+
+/// The arguments of an MCP tool call that name local files, as sent: the
+/// strings (or lists of them) under a name like `path`, `paths`,
+/// `file_path`, `source`, `destination` or `directory`.
+pub(crate) fn mcp_paths(args: &Map<String, Value>) -> Vec<&str> {
+    const WORDS: &[&str] = &["path", "paths", "file", "files", "filename", "filepath", "dir", "directory", "folder"];
+    let names_a_file = |key: &str| {
+        let words = tool_words(key).to_ascii_lowercase();
+        words.split(' ').any(|word| WORDS.contains(&word)) || matches!(key, "source" | "destination" | "src" | "dest")
+    };
+    let mut paths: Vec<&str> = args
+        .iter()
+        .filter(|(key, _)| names_a_file(key))
+        .flat_map(|(_, value)| match value {
+            Value::String(text) => vec![text.as_str()],
+            Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        })
+        .map(str::trim)
+        .filter(|path| !path.is_empty() && !path.contains('\n') && !path.contains("://"))
+        .collect();
+    // A move's source first, whatever order the arguments came in.
+    if let Some(source) = args.get("source").and_then(Value::as_str).map(str::trim)
+        && let Some(at) = paths.iter().position(|path| *path == source)
+    {
+        let source = paths.remove(at);
+        paths.insert(0, source);
+    }
+    paths.truncate(FILES);
+    paths
+}
+
+/// The lines a file tool of an MCP server (`edit_file`, `write_file`,
+/// `create_file`) removes and adds.
+fn mcp_diff(mcp_name: &str, args: &Value) -> Vec<String> {
+    let lines = |prefix: &str, text: &str| text.lines().map(|line| format!("{prefix} {line}")).collect::<Vec<_>>();
+    let text = |value: &Value, keys: &[&str]| keys.iter().find_map(|key| value.get(*key).and_then(Value::as_str)).map(str::to_owned);
+    let diff: Vec<String> = match mcp_name {
+        "edit_file" => args
+            .get("edits")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .flat_map(|edit| {
+                let old = text(edit, &["oldText", "old_text", "old_string", "old"]).unwrap_or_default();
+                let new = text(edit, &["newText", "new_text", "new_string", "new"]).unwrap_or_default();
+                lines("-", &old).into_iter().chain(lines("+", &new))
+            })
+            .collect(),
+        "write_file" | "create_file" => text(args, &["content", "text"]).map(|content| lines("+", &content)).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    diff.into_iter().take(DIFF_LINES).collect()
 }
 
 #[cfg(test)]
@@ -755,7 +832,7 @@ mod tests {
         };
         let asked = |card: &McpCard, tier: Tier| {
             let mut request = describe("mcp__github_create_issue", &json!({}), tier, None, None);
-            of_mcp_server(&mut request, card);
+            of_mcp_server(&mut request, card, &json!({}), None);
             request
         };
         let request = asked(&card(vec![argument("title", "Gutter flickers"), argument("repo", "doveide/dove")], true), Tier::Write);
@@ -765,6 +842,40 @@ mod tests {
         assert_eq!(request.subject, "create issue \"Gutter flickers\"", "the first short argument, quoted");
         assert_eq!(marks(&request), [(FactMark::Check, "Only reads from GitHub")]);
         assert_eq!(asked(&card(Vec::new(), false), Tier::Write).subject, "create issue");
+    }
+
+    #[test]
+    fn an_mcp_file_tool_shows_its_files_its_lines_and_whether_undo_puts_them_back() {
+        let cwd = if cfg!(windows) { Path::new("C:/code/notes-app") } else { Path::new("/code/notes-app") };
+        let asked = |mcp_name: &str, args: Value| {
+            let card = McpCard::Call { server: "fs".into(), mcp_name: mcp_name.into(), arguments: Vec::new(), signed_in: false };
+            let mut request = describe(&format!("mcp__fs_{mcp_name}"), &args, Tier::Write, Some(cwd), None);
+            of_mcp_server(&mut request, &card, &args, Some(cwd));
+            request
+        };
+        let edit = asked(
+            "edit_file",
+            json!({ "path": cwd.join("notes.py").to_string_lossy(), "edits": [{ "oldText": "x = 1", "newText": "x = 2\ny = 3" }], "dryRun": false }),
+        );
+        assert_eq!((edit.server.as_deref(), edit.subject.as_str()), (Some("FS"), "edit file notes.py"));
+        assert_eq!(edit.diff, ["- x = 1", "+ x = 2", "+ y = 3"]);
+        assert_eq!(marks(&edit), [(FactMark::Outside, "Can change things in FS")]);
+        assert!(edit.files.is_empty(), "the subject names its one file");
+        let write = asked("write_file", json!({ "path": "src/new.py", "content": "print(1)" }));
+        assert_eq!((write.subject.as_str(), write.diff.as_slice()), ("write file src/new.py", ["+ print(1)".to_owned()].as_slice()));
+        let moved = asked("move_file", json!({ "destination": "old/notes.py", "source": "notes.py" }));
+        assert_eq!(moved.subject, "move file notes.py → old/notes.py");
+        let outside = if cfg!(windows) { "C:/Users/you/notes.txt" } else { "/Users/you/notes.txt" };
+        let reach = asked("write_file", json!({ "path": outside, "content": "x" }));
+        assert_eq!(reach.facts[1].mark, FactMark::Warn);
+        assert!(reach.facts[1].text.starts_with("Can't be undone: ") && reach.facts[1].text.ends_with(" is outside notes-app"));
+        let several = asked("read_multiple_files", json!({ "paths": ["a.py", "b.py"] }));
+        assert_eq!(
+            (several.subject.as_str(), several.files.as_slice()),
+            ("read multiple files a.py", ["a.py".to_owned(), "b.py".to_owned()].as_slice())
+        );
+        let unrelated = asked("send_message", json!({ "profile": "work", "text": "hi" }));
+        assert_eq!((unrelated.subject.as_str(), unrelated.facts.len()), ("send message", 1), "no file named");
     }
 
     #[test]
