@@ -9,8 +9,10 @@
 //! through `go list` and `go env`.
 
 use std::{
+    io::Read as _,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -197,13 +199,44 @@ fn folder_name(root: &Path) -> String {
     root.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| root.to_string_lossy().into_owned())
 }
 
-/// The output of a tool, when it ran and succeeded.
+/// How long a build-system probe (`cmake`, `cargo metadata`, `go list`) may
+/// run before dove kills it so a stalled configure never leaves child
+/// processes behind.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The output of a tool, when it ran and succeeded within [`PROBE_TIMEOUT`].
 fn output(program: &Path, args: &[&str], cwd: &Path) -> Option<String> {
     let mut command = Command::new(program);
     command.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     dove_os::spawn::quiet(&mut command);
-    let output = command.output().ok()?;
-    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    let mut child = command.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    // Drain stdout on a helper thread so a verbose tool never blocks on a full
+    // pipe while we poll `try_wait` with a deadline.
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let bytes = reader.join().ok()?;
+    status.filter(|status| status.success()).map(|_| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// "x64", "arm64" or "x86" for the ways compilers and systems spell them.

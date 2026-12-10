@@ -890,13 +890,17 @@ impl Inner {
                 let text = params.get("message").and_then(Value::as_str).unwrap_or_default();
                 log::debug!("{}: {text}", self.name);
             }
-            notification::Progress::METHOD => self.progressed(&params),
+            notification::Progress::METHOD => {
+                self.progressed(&params);
+                let _ = events.try_send(Event::Progress);
+            }
             "experimental/serverStatus" => {
                 let quiescent = params.get("quiescent").and_then(Value::as_bool);
                 *self.quiescent.lock().unwrap_or_else(|poison| poison.into_inner()) = quiescent;
                 let healthy = params.get("health").and_then(Value::as_str).is_none_or(|health| health == "ok");
                 let message = params.get("message").and_then(Value::as_str).map(str::trim).filter(|message| !message.is_empty());
                 *self.trouble.lock().unwrap_or_else(|poison| poison.into_inner()) = message.filter(|_| !healthy).map(str::to_owned);
+                let _ = events.try_send(Event::Progress);
             }
             // Telemetry and server extensions (clangd's file status).
             _ => {}
@@ -1338,7 +1342,15 @@ mod tests {
         // A publish after the notifications says they were read.
         let flush = |server: &mut Peer| {
             server.notify("textDocument/publishDiagnostics", json!({ "uri": uri, "diagnostics": [] }));
-            assert!(matches!(events.recv_blocking().unwrap(), Event::Diagnostics(_)));
+            let mut saw_progress = false;
+            loop {
+                match events.recv_blocking().unwrap() {
+                    Event::Progress => saw_progress = true,
+                    Event::Diagnostics(_) => break,
+                    other => panic!("unexpected event: {other:?}"),
+                }
+            }
+            assert!(saw_progress, "progress / serverStatus emits Event::Progress");
         };
         assert_eq!(client.quiescent(), None);
         server.notify("experimental/serverStatus", json!({ "health": "ok", "quiescent": false }));

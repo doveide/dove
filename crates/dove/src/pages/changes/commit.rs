@@ -82,6 +82,13 @@ impl ChangesPage {
             })
             // Cmd+Enter (Ctrl+Enter off macOS) commits, with Shift and
             // pushes: bound in this context over the message's own keys.
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.commit.focus(window, cx);
+                }),
+            )
             .key_context(crate::actions::COMMIT_CONTEXT)
             .on_action(cx.listener(|this, _: &crate::actions::CommitStaged, window, cx| this.commit(Then::Nothing, window, cx)))
             .on_action(cx.listener(|this, _: &crate::actions::CommitAndPush, window, cx| this.commit(Then::Push, window, cx)));
@@ -115,6 +122,7 @@ impl ChangesPage {
                             .items_center()
                             .gap(px(3.))
                             .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|this, _, window, cx| this.write_message(window, cx)))
                             .child(div().text_size(px(11.5)).text_color(t.purple).child(if writing {
                                 "Writing\u{2026}"
@@ -302,6 +310,7 @@ impl ChangesPage {
             .border_color(with_alpha(t.purple, 0x66))
             .cursor_pointer()
             .hover(|this| this.bg(with_alpha(t.purple, 0x14)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| this.write_message(window, cx)))
             .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple))
             .child(div().text_size(px(11.5)).text_color(t.purple).child(if self.commit.writing { "Writing\u{2026}" } else { "Write it" }))

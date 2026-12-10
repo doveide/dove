@@ -60,6 +60,9 @@ pub enum Event {
     Started(Arc<ServerInfo>),
     /// `textDocument/publishDiagnostics`: the full set for one document.
     Diagnostics(lsp_types::PublishDiagnosticsParams),
+    /// `$/progress` or `experimental/serverStatus` updated the server's
+    /// indexing / loading status.
+    Progress,
     /// `workspace/applyEdit`: apply the edit, then answer through the request.
     ApplyEdit(ApplyEditRequest),
     /// The server exited unexpectedly (or failed to start) and starts again

@@ -196,13 +196,35 @@ pub fn install_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// `PATH`, then [`install_dirs`], each folder once.
+/// `PATH`, with missing [`install_dirs`] inserted before `/usr/bin` (so
+/// Homebrew LLVM etc. beat Apple's `/usr/bin` shims when `PATH` starts with
+/// `/usr/bin`), each folder once.
 pub fn program_dirs() -> Vec<PathBuf> {
+    merge_program_dirs(path_dirs(), install_dirs())
+}
+
+fn merge_program_dirs(path: Vec<PathBuf>, install: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut unique: Vec<PathBuf> = Vec::new();
-    for dir in path_dirs().into_iter().chain(install_dirs()) {
-        if !unique.iter().any(|seen| same_path(seen, &dir)) {
-            unique.push(dir);
+    let push_unique = |list: &mut Vec<PathBuf>, dir: PathBuf| {
+        if !list.iter().any(|seen| same_path(seen, &dir)) {
+            list.push(dir);
         }
+    };
+    let usr_bin = Path::new("/usr/bin");
+    let mut inserted_install = false;
+    for dir in path {
+        if !inserted_install && same_path(&dir, usr_bin) {
+            inserted_install = true;
+            for extra in &install {
+                if !same_path(extra, usr_bin) {
+                    push_unique(&mut unique, extra.clone());
+                }
+            }
+        }
+        push_unique(&mut unique, dir);
+    }
+    for extra in install {
+        push_unique(&mut unique, extra);
     }
     unique
 }
@@ -411,5 +433,20 @@ mod tests {
             assert_eq!(long_path(Path::new(&format!("/{}", "a".repeat(300)))), None);
         }
         assert_eq!(reserved_name("main.rs"), None);
+    }
+
+    #[test]
+    fn missing_install_dirs_precede_usr_bin_without_reordering_explicit_path() {
+        let merged = merge_program_dirs(
+            vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin")],
+            vec![PathBuf::from("/opt/homebrew/opt/llvm/bin"), PathBuf::from("/usr/bin")],
+        );
+        assert_eq!(merged, [PathBuf::from("/opt/homebrew/opt/llvm/bin"), PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
+
+        let custom = merge_program_dirs(
+            vec![PathBuf::from("/my/bin"), PathBuf::from("/usr/bin")],
+            vec![PathBuf::from("/opt/homebrew/opt/llvm/bin")],
+        );
+        assert_eq!(custom, [PathBuf::from("/my/bin"), PathBuf::from("/opt/homebrew/opt/llvm/bin"), PathBuf::from("/usr/bin")]);
     }
 }

@@ -99,7 +99,7 @@ impl TestsPanel {
             status: StatusFilter::All,
             hide_passed: false,
             group_projects: false,
-            group_modules: false,
+            group_modules: true,
             expanded: HashSet::new(),
             rows: Vec::new(),
             scroll: UniformListScrollHandle::new(),

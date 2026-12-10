@@ -415,6 +415,7 @@ impl Running {
                     state.diagnostics.insert(params.uri.as_str().to_owned(), (path, diagnostics));
                 }
             }
+            Event::Progress => {}
             Event::ApplyEdit(request) => {
                 let capture = self.lock().capture.clone();
                 match capture {

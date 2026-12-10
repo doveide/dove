@@ -186,7 +186,11 @@ impl SettingsView {
         self.goto.set(at.map(|at| (at, Instant::now() + GOTO_HOLD)));
         // Files edited elsewhere (a pull, another editor) apply now.
         store::reload(cx);
-        self.focus_handle.focus(window, cx);
+        if at.is_none() {
+            self.search.update(cx, |input, cx| input.focus(window, cx));
+        } else {
+            self.focus_handle.focus(window, cx);
+        }
         cx.notify();
     }
 
