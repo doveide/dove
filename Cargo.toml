@@ -133,7 +133,9 @@ log = "0.4"
 nucleo-matcher = "0.3"
 ignore = "0.4"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# float_roundtrip: floats read back exactly as written, so a payload crosses
+# Live Share unchanged (#408); without it the parser can be one bit off.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 smol = "2"
 ureq = "3"
 sha2 = "0.10"

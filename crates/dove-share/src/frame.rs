@@ -152,24 +152,30 @@ pub mod fuzz {
         assert_eq!(len, bytes.len() - 4, "the length prefix is the body's");
         let _ = is_bulk(&bytes);
         let again: Frame = serde_json::from_slice(&bytes[4..]).expect("an encoded frame reads back");
-        let (before, after) = (serde_json::to_value(&frame).ok(), serde_json::to_value(&again).ok());
-        // serde_json (without `float_roundtrip`) can read a float back one
-        // bit off (#408); no payload dove sends has floats.
-        if !before.as_ref().is_some_and(has_float) {
-            assert_eq!(before, after, "a frame changed on the way through");
-        }
+        assert_eq!(serde_json::to_value(&frame).ok(), serde_json::to_value(&again).ok(), "a frame changed on the way through");
         if let Frame::Payload { from, to, payload } = &frame {
             let sent = encode_payload(from.as_ref(), to.as_ref(), payload).expect("a payload that encoded once encodes");
             assert_eq!(*sent, *bytes, "a payload by reference encodes like the frame");
         }
     }
+}
 
-    fn has_float(value: &Value) -> bool {
-        match value {
-            Value::Number(number) => number.is_f64(),
-            Value::Array(items) => items.iter().any(has_float),
-            Value::Object(fields) => fields.values().any(has_float),
-            _ => false,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A float in a payload reads exactly as sent, and the host forwards it
+    /// unchanged (#408). The first is the fuzzer's input.
+    #[test]
+    fn floats_cross_unchanged() {
+        for sent in ["-92233722368547758092", "-9.223372236854775e19", "0.30000000000000004", "2.2250738585072014e-308", "0.1"] {
+            let expected: f64 = sent.parse().unwrap();
+            let body = format!(r#"{{"t":"payload","payload":[{sent}]}}"#);
+            let Frame::Payload { payload, .. } = serde_json::from_slice(body.as_bytes()).unwrap() else { panic!("not a payload") };
+            assert_eq!(payload[0].as_f64(), Some(expected), "{sent} read as");
+            let forwarded = encode_payload(None, None, &payload).unwrap();
+            let Frame::Payload { payload, .. } = serde_json::from_slice(&forwarded[4..]).unwrap() else { panic!("not a payload") };
+            assert_eq!(payload[0].as_f64(), Some(expected), "{sent} forwarded as");
         }
     }
 }
