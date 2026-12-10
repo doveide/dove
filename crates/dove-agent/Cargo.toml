@@ -90,6 +90,9 @@ markup5ever_rcdom = "0.3"
 rmcp = { workspace = true, features = ["server", "transport-io", "transport-streamable-http-server"] }
 axum.workspace = true
 tokio = { workspace = true, features = ["net", "macros", "rt-multi-thread", "io-std"] }
+# The service tool's tests hold a server's port, bound and not listening,
+# until the server opens it.
+socket2 = "0.6"
 
 # The waits' tests show real windows and dialogs.
 [target.'cfg(windows)'.dev-dependencies]
