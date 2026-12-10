@@ -931,7 +931,9 @@ impl Permission {
     pub fn about(self) -> &'static str {
         match self {
             Permission::Ask => "Agents stop and ask before running a command or keeping an edit.",
-            Permission::AlwaysAllow => "They don't stop. Everything runs and is kept; you can still Undo.",
+            Permission::AlwaysAllow => {
+                "Commands run and edits are kept; you can still Undo. Still asks for pushes, rule changes, and risky internet or shell commands."
+            }
         }
     }
 
@@ -2672,6 +2674,13 @@ mod tests {
         assert!(!should_auto_keep(Permission::AlwaysAllow, true), "team task on Always allow keeps changes grouped for review");
         assert!(!should_auto_keep(Permission::Ask, false));
         assert!(!should_auto_keep(Permission::Ask, true));
+    }
+
+    #[test]
+    fn always_allow_tooltip_mentions_what_it_still_asks_about() {
+        let about = super::Permission::AlwaysAllow.about().to_lowercase();
+        assert!(about.contains("push"), "should mention pushes: {about}");
+        assert!(about.contains("internet"), "should mention internet commands: {about}");
     }
 
     #[test]

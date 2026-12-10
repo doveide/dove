@@ -48,11 +48,33 @@ pub fn open_past(chat: Arc<str>, window: &mut Window, cx: &mut App) {
 }
 
 /// Show the Agents view with `session`'s task open in its right column
-/// (the notice's Open task, the agents panel's "Open in Agents").
+/// (the notice's Open task, the agents panel's "Open in Agents"). Switches to
+/// `session`'s project first when it belongs to another project.
 pub fn open_task(session: Entity<AgentSession>, window: &mut Window, cx: &mut App) {
+    let cwd = session.read(cx).cwd().to_path_buf();
+    let in_current = crate::projects::window_root(window, cx).is_none_or(|root| tasks::in_project(&root)(&cwd));
+    if !in_current {
+        let target = crate::projects::open_roots(cx).into_iter().find(|root| tasks::in_project(root)(&cwd)).unwrap_or(cwd);
+        crate::projects::open_project(target, window, cx);
+    }
     cx.default_global::<OpenRequest>().0 = Some(session);
     window.dispatch_action(Box::new(ShowAgentsView), cx);
     cx.refresh_windows();
+}
+
+/// Whether a waiting task should raise the corner notice: tasks in another
+/// project always raise it (the current project's board never shows them);
+/// tasks in the current project raise it while `away` from the Agents board.
+fn show_for_project(same_project: bool, away: bool) -> bool {
+    !same_project || away
+}
+
+/// The notice's heading: names the project when the task is in another one.
+fn notice_heading(task_title: &str, other_project: Option<&str>) -> String {
+    match other_project.filter(|name| !name.is_empty()) {
+        Some(project) => format!("{project} · {task_title} needs you"),
+        None => format!("{task_title} needs you"),
+    }
 }
 
 /// The request whose notice the pointer is over.
@@ -61,20 +83,18 @@ struct UnderPointer(Option<Arc<str>>);
 
 impl Global for UnderPointer {}
 
-/// The notice of the newest request waiting on you in the project at
-/// `root` (its window's, in front or not), drawn over the window while
-/// `away` (any view but the Agents board). `shown`: the task the open
-/// agents panel shows, whose request it answers itself. `beside`: how much
-/// of the window's right edge the agents panel (or its rail) takes, which
-/// the notice keeps clear of.
+/// The notice of the newest request waiting on you — in the project at `root`
+/// while `away` (any view but the Agents board), or in any other project from
+/// any view. `shown`: the task the open agents panel shows, whose request it
+/// answers itself. `beside`: how much of the window's right edge the agents
+/// panel (or its rail) takes, which the notice keeps clear of.
 pub fn needs_you_notice(root: &std::path::Path, away: bool, shown: Option<EntityId>, beside: Pixels, cx: &mut App) -> Option<AnyElement> {
-    if !away {
-        return None;
-    }
     let dismissed = cx.try_global::<Dismissed>();
-    let waiting: Vec<_> = tasks::tasks_of(Some(root), cx)
+    let here = tasks::in_project(root);
+    let waiting: Vec<_> = tasks::all_tasks(cx)
         .into_iter()
         .filter(|task| task.column == Column::NeedsYou && Some(task.session.entity_id()) != shown)
+        .filter(|task| show_for_project(here(task.session.read(cx).cwd()), away))
         .filter(|task| task.request.as_ref().is_some_and(|request| !dismissed.is_some_and(|dismissed| dismissed.0.contains(&request.id))))
         .collect();
     // Under the pointer the notice keeps the request it shows: a newer one
@@ -83,6 +103,15 @@ pub fn needs_you_notice(root: &std::path::Path, away: bool, shown: Option<Entity
     let at = waiting.iter().position(|task| task.request.as_ref().map(|request| &request.id) == held.as_ref()).unwrap_or(0);
     let task = waiting.into_iter().nth(at)?;
     let session = task.session.clone();
+    let other_project = {
+        let cwd = session.read(cx).cwd();
+        (!here(cwd)).then(|| {
+            let owner = crate::projects::open_roots(cx).into_iter().find(|project| tasks::in_project(project)(cwd));
+            let path = owner.as_deref().unwrap_or(cwd);
+            path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
+        })
+    };
+    let heading = notice_heading(&task.title, other_project.as_deref());
     let named = task.request.as_ref()?;
     let approval: Approval = session.read(cx).approvals().find(|approval| approval.id == named.id)?.clone();
     let t = tokens(cx);
@@ -164,7 +193,7 @@ pub fn needs_you_notice(root: &std::path::Path, away: bool, shown: Option<Entity
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.text)
-                                    .child(format!("{} needs you", task.title)),
+                                    .child(heading),
                             )
                             .child(IconBtn::new("close-notice", IconName::X).name("Dismiss").size(18., 16.).radius(4.).on_click(
                                 move |_, _, cx| {
@@ -209,4 +238,23 @@ pub fn needs_you_notice(root: &std::path::Path, away: bool, shown: Option<Entity
             )
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{notice_heading, show_for_project};
+
+    #[test]
+    fn other_projects_always_raise_a_needs_you_notice() {
+        assert!(show_for_project(false, false), "another project's request shows even on Agents board");
+        assert!(show_for_project(false, true), "another project's request shows away from Agents board");
+        assert!(!show_for_project(true, false), "current project's Agents board already shows its own");
+        assert!(show_for_project(true, true), "current project's request shows when away from board");
+    }
+
+    #[test]
+    fn heading_names_other_project_when_cross_project() {
+        assert_eq!(notice_heading("build tetris", Some("tetris-wasm")), "tetris-wasm · build tetris needs you");
+        assert_eq!(notice_heading("build tetris", None), "build tetris needs you");
+    }
 }

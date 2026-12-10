@@ -53,6 +53,17 @@ pub fn hide(id: u64, cx: &mut App) {
     }
 }
 
+/// Subtitle for the corner banner: prefixes the project name when the notice
+/// belongs to a project so cross-project requests are immediately recognizable.
+fn banner_sub(project: Option<&str>, note: Option<&str>, detail: &str) -> SharedString {
+    let base = note.unwrap_or(detail);
+    match project.filter(|project| !project.is_empty()) {
+        Some(project) if base.is_empty() => SharedString::from(project.to_owned()),
+        Some(project) if !base.starts_with(project) => SharedString::from(format!("{project} · {base}")),
+        _ => SharedString::from(base.to_owned()),
+    }
+}
+
 /// The banner, for the workspace to draw over everything (only in the
 /// window in front).
 pub fn overlay(window: &Window, cx: &App) -> Option<AnyElement> {
@@ -80,7 +91,7 @@ pub fn overlay(window: &Window, cx: &App) -> Option<AnyElement> {
         .position(|action| action.primary)
         .or_else(|| entry.notice.actions.iter().position(|action| action.label.as_ref() != "Deny"));
     let label = action.and_then(|ix| entry.notice.actions.get(ix)).map(|action| (action.label.clone(), action.primary));
-    let sub = entry.notice.note.clone().unwrap_or_else(|| entry.notice.detail.clone());
+    let sub = banner_sub(entry.notice.project.as_deref(), entry.notice.note.as_deref(), &entry.notice.detail);
     Some(
         div()
             .absolute()
@@ -179,4 +190,16 @@ pub fn overlay(window: &Window, cx: &App) -> Option<AnyElement> {
             )
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::banner_sub;
+
+    #[test]
+    fn banner_subtitle_names_the_project_when_present() {
+        assert_eq!(banner_sub(Some("tetris-wasm"), None, "build game").as_ref(), "tetris-wasm · build game");
+        assert_eq!(banner_sub(Some("tetris-wasm"), None, "").as_ref(), "tetris-wasm");
+        assert_eq!(banner_sub(None, None, "build game").as_ref(), "build game");
+    }
 }
