@@ -624,19 +624,20 @@ fn stats(cli: &Cli) -> anyhow::Result<()> {
 /// finished.
 fn run(cli: Cli) -> anyhow::Result<bool> {
     let (cwd, overrides, options) = session_args(&cli)?;
+    let strict_flow = named_flow(&options);
     let session = native::start_overridden(options, overrides)?;
     let events = session.events();
     let mut out = Transcript::new(cli.json);
     // What a paused guard nobody answers takes: --approve, else the config's.
     let mode = cli.approve.or_else(|| native::agent_dir().map(|dir| dove_agent::load_defaults(&dir).approval));
     let mut answers = Answers::new(std::io::stdin().lock(), mode.unwrap_or(ApprovalMode::Yolo));
-    let mut outcome = drive(&session, &cli.prompt, true, &mut out, &mut answers)?;
+    let mut outcome = drive(&session, &cli.prompt, true, strict_flow, &mut out, &mut answers)?;
     for (pause, prompt) in &cli.then {
         if !matches!(outcome, Some(Ok(()))) {
             break;
         }
         idle(&session, *pause, &mut out);
-        outcome = drive(&session, prompt, false, &mut out, &mut answers)?;
+        outcome = drive(&session, prompt, false, false, &mut out, &mut answers)?;
     }
     // Let the session save and finish (titles, MCP) before reporting.
     let _ = session.send(Command::Close);
@@ -697,13 +698,21 @@ fn idle(session: &Session, pause: Duration, out: &mut Transcript) {
     });
 }
 
+/// Whether `--flow` named a flow of the user's: one that can't run is
+/// refused rather than swapped for the built-in.
+fn named_flow(options: &StartOptions) -> bool {
+    !matches!(options.flow, None | Some(FlowChoice::Builtin))
+}
+
 /// Send `prompt` (the `first` one once the session is idle), answer its
 /// dialogs from `answers`, and return once the flock has settled (`None`:
-/// the session ended first).
+/// the session ended first). With `strict_flow`, a session that loaded the
+/// built-in in place of the chosen flow ends before the prompt is sent.
 fn drive(
     session: &Session,
     prompt: &str,
     first: bool,
+    strict_flow: bool,
     out: &mut Transcript,
     answers: &mut Answers<impl BufRead>,
 ) -> anyhow::Result<Option<Result<(), String>>> {
@@ -721,9 +730,21 @@ fn drive(
     // a run goes on after its lead's turn (Report to you, the rest of the graph).
     let mut runs = 0usize;
     let mut ended: Option<RunOutcome> = None;
+    // The session's start warnings: why a chosen flow can't run.
+    let mut warnings: Vec<String> = Vec::new();
     while let Ok(event) = smol::block_on(events.recv()) {
         out.event(&event);
         match &event {
+            Event::ItemAdded(Item::Notice { level: NoticeLevel::Warning, text, .. }) if !prompted => warnings.push(text.clone()),
+            // A fallback always comes with its warning (a flow file of the
+            // built-in itself loads as the built-in, with none).
+            Event::Flow(FlowEvent::Loaded { flow, .. }) if strict_flow && !prompted && &**flow == dove_flow::BUILTIN_ID => {
+                let why = warnings.iter().flat_map(|text| text.split("\n\n")).find(|text| text.contains("can't run"));
+                if let Some(why) = why {
+                    let why = why.trim_end_matches(" This chat runs Flock (default) instead.");
+                    return Ok(Some(Err(format!("{why} Nothing ran: --flow names this flow, so flock doesn't run another one instead."))));
+                }
+            }
             // A session dove's closing cut off takes the prompt too: the
             // user goes on by hand, and the lead is told what was cut off.
             Event::Status(Status::Idle | Status::Interrupted) if !prompted => {
@@ -1636,7 +1657,7 @@ mod tests {
         std::thread::spawn(move || {
             let mut out = Transcript::new(true);
             let mut answers = Answers::new(std::io::empty(), mode);
-            let outcome = drive(&session, "do it", true, &mut out, &mut answers);
+            let outcome = drive(&session, "do it", true, false, &mut out, &mut answers);
             let _ = session.send(Command::Close);
             let _ = done.send(outcome.map_err(|error| error.to_string()));
         });
@@ -1856,7 +1877,7 @@ mod tests {
         std::thread::spawn(move || {
             let mut out = Transcript::new(true);
             let mut answers = Answers::new(std::io::empty(), ApprovalMode::Yolo);
-            let outcome = drive(&session, &cli.prompt, true, &mut out, &mut answers);
+            let outcome = drive(&session, &cli.prompt, true, true, &mut out, &mut answers);
             let _ = session.send(Command::Close);
             let _ = done.send(outcome.map_err(|error| error.to_string()));
         });
@@ -1869,6 +1890,51 @@ mod tests {
         let nodes: Value = serde_json::from_str(&saved.nodes).unwrap();
         assert_eq!(nodes["n2"], "Done", "{nodes}");
         assert_eq!(nodes["n7"], "Done", "{nodes}");
+    }
+
+    /// `flock --flow <file>` whose flow can't run (its models aren't known
+    /// here) ends before the prompt, saying why, rather than running the
+    /// built-in Flock in its place.
+    #[test]
+    fn a_named_flow_that_cant_run_is_refused() {
+        use dove_llm::{AuthKind, Catalog, CredentialSource, ErrorClass, Providers, ResolvedAuth};
+
+        struct Creds;
+        impl CredentialSource for Creds {
+            fn resolve(&self, _provider: &str) -> anyhow::Result<Option<ResolvedAuth>> {
+                Ok(Some(ResolvedAuth { kind: AuthKind::ApiKey, token: "k".into(), ..Default::default() }))
+            }
+            fn report_failure(&self, _credential_id: i64, _class: ErrorClass) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let deps = dove_agent::RuntimeDeps {
+            providers: Arc::new(Providers::default()),
+            catalog: Arc::new(Catalog::from_models(Vec::new())),
+            creds: Arc::new(Creds),
+            sessions: Arc::new(dove_agent::SessionStore::open(dir.path()).unwrap()),
+            mcp: None,
+            agent_dir: dir.path().to_path_buf(),
+            overrides: Overrides::default(),
+        };
+        let file = fixture("reverse-engineering.dove-flow");
+        let cli = Cli { prompt: "Reverse the parser.".into(), flow: Some(file.to_string_lossy().into_owned()), ..Cli::default() };
+        let (_, _, options) = session_args(&cli).unwrap();
+        assert!(named_flow(&options));
+        let options = StartOptions { cwd: dir.path().to_path_buf(), ..options };
+        let session = dove_agent::start(deps, options).unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut out = Transcript::new(true);
+            let mut answers = Answers::new(std::io::empty(), ApprovalMode::Yolo);
+            let outcome = drive(&session, &cli.prompt, true, true, &mut out, &mut answers);
+            let _ = session.send(Command::Close);
+            let _ = done.send(outcome.map_err(|error| error.to_string()));
+        });
+        let outcome = finished.recv_timeout(Duration::from_secs(30)).expect("the run ended");
+        let Ok(Some(Err(why))) = outcome else { panic!("refused, not {outcome:?}") };
+        assert!(why.contains("can't run") && why.contains("Nothing ran"), "{why}");
+        assert!(!why.contains("This chat runs"), "{why}");
     }
 
     /// Live: one real prompt through the IDE's session code.
