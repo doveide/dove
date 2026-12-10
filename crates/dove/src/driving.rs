@@ -16,10 +16,13 @@
 //! `dove_agent::tools::computer::driving`: they open with the first op,
 //! stay a few seconds after the last one (an agent drives in several
 //! calls) and close; nothing draws or ticks once they are gone. Stop, or
-//! Esc pressed anywhere while the bar shows, fails every op in flight
+//! Esc pressed anywhere while an op drives input, fails every op in flight
 //! ([`driving::stop`]) and stops the turn of the agent that drove: the
 //! session's own, or a Flock worker's alone (its lead reads that the user
-//! stopped it). Enter in dove's window while the heads-up shows starts it.
+//! stopped it). Between ops, while the bar lingers, Esc is the user's for
+//! whatever has the focus (dove's own window too): only Stop stops then,
+//! and the bar's "Esc to stop" shows only while Esc does.
+//! Enter in dove's window while the heads-up shows starts it.
 //! Under automation with `DOVE_AUTOMATION_SCREEN` (the windows off the
 //! monitors) Esc isn't taken globally: Stop alone stops ([`place`]).
 
@@ -413,6 +416,7 @@ impl DrivingIndicator {
             bar.update(cx, |bar, cx| {
                 bar.driving = last;
                 bar.live = live;
+                bar.esc = driving::esc_held();
                 cx.notify();
             });
         }
@@ -581,6 +585,7 @@ impl DrivingIndicator {
         if let Some(opened) = open_popup(rect, screen.scale, "Dove: an agent is driving input", false, cx, |_, _| DrivingBar {
             driving: Vec::new(),
             live: true,
+            esc: false,
         }) {
             self.bar = Some((opened.handle, opened.view));
             driving::esc_stops(place::esc_is_global());
@@ -771,6 +776,8 @@ pub struct DrivingBar {
     driving: Vec<Driving>,
     /// An op is running now (else the last one just ended).
     live: bool,
+    /// Esc stops now: an op drives input ([`driving::esc_held`]).
+    esc: bool,
 }
 
 /// One beat of the bar's dot.
@@ -846,7 +853,7 @@ impl Render for DrivingBar {
             .border_color(t.border_strong)
             .child(dot)
             .child(text)
-            .child(hint)
+            .when(self.esc, |this| this.child(hint))
             .child(stop)
     }
 }
@@ -940,7 +947,8 @@ mod tests {
 
     /// A bar window to hand the indicator, as `open_bar` would.
     fn open_bar(indicator: &Entity<DrivingIndicator>, cx: &mut App) -> WindowHandle<DrivingBar> {
-        let handle = cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| DrivingBar { driving: Vec::new(), live: true }));
+        let handle =
+            cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| DrivingBar { driving: Vec::new(), live: true, esc: false }));
         let handle = handle.expect("the test platform opens windows");
         let bar = handle.entity(cx).expect("the bar's view");
         indicator.update(cx, |indicator, _| indicator.bar = Some((handle.into(), bar)));
@@ -1012,6 +1020,7 @@ mod tests {
             let opened = open_popup(Rect::new(0., 0., 400., 200.), 1., "Dove: test", true, cx, |_, _| DrivingBar {
                 driving: Vec::new(),
                 live: true,
+                esc: false,
             })
             .expect("the test platform opens windows");
             let clear: Fill = transparent_black().into();

@@ -475,9 +475,11 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     off. While an agent drives input, the driven window has a clay outline (glowing on Windows) that follows
     it, labelled with what the agent does ("Flock is typing · Worker"), and Flock's cursor with
     its name glides to each point it acts on and ripples on a click; a bar at the top of the
-    primary screen says what it drives in which window, with Stop, and Esc pressed anywhere stops
-    it too (a global hotkey held only while the bar shows; the agent's own Esc still reaches its
-    window); a step list in the corner shows the steps done, now and next, with Open in chat.
+    primary screen says what it drives in which window, with Stop, and while an op drives input
+    ("Esc to stop" shows) Esc pressed anywhere stops it too (a global hotkey held only while an
+    op runs, not in the seconds the bar stays after it: an Esc pressed then, in dove or any
+    other app, goes where it was pressed; the agent's own Esc still reaches its window); a step
+    list in the corner shows the steps done, now and next, with Open in chat.
     These windows never take the focus (the outline takes no input at all), stay a few seconds
     after the last op and close. Stop and Esc fail the op and stop the turn of the agent that
     drove: the lead's, or a worker's alone, whose result then tells its lead that the user stopped
@@ -791,7 +793,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   can't go on from where it stopped; it says so, and the prompt runs it again. On the Agents
   board an interrupted task sits in **Needs you**, with the line and Resume on its card (and
   the line on its row in the Agents panel), counted in the header, the Agents badge and the
-  status bar (a lead waiting on its agents when one of them was cut off too). A project
+  status bar (a lead waiting on its agents when one of them was cut off too). A task you
+  stopped waits there too, as Stopped with Resume, never under Done (in Ready to review while
+  what it changed is still to review); Stop, keep changes on its ⋯ files it under Done. A project
   reopens every task dove's closing cut off in it as it opens, whether it was shown or not
   when dove closed and whether its board was ever opened; a card shown before that reopens
   the chat with its Resume. Before a project opens, what waits on you in it (tasks cut off,
