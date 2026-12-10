@@ -49,6 +49,9 @@ pub struct NewTask {
     flow: Option<dove_agents::FlowChoice>,
     /// Shows the flow as a chip in the box's bar (the Agents tab's box).
     flow_chip: bool,
+    /// Start the next task in its own git worktree branch (matching Ctrl+K's
+    /// "on new branch" option).
+    new_branch: bool,
     menu: Option<(Entity<Menu>, Subscription)>,
     symbol_picker: Option<(Entity<SymbolPicker>, Subscription)>,
     /// What a follow-up or branched task carries from the task it came
@@ -82,6 +85,7 @@ impl NewTask {
             effort: None,
             flow: None,
             flow_chip: false,
+            new_branch: false,
             menu: None,
             symbol_picker: None,
             carried: None,
@@ -203,11 +207,67 @@ impl NewTask {
             ComposerEvent::Submit { text, attachments, .. } => {
                 let options = self.options(cx);
                 let effort = self.effort.clone();
+                let flow = self.flow.clone();
                 let prompt = match self.carried.take() {
                     Some(context) => format!("{context}\n\n{text}"),
                     None => text.clone(),
                 };
-                if let Some(session) = tasks::start_on_flow(prompt, attachments.clone(), options, self.flow.clone(), window, cx) {
+                if self.new_branch {
+                    let root = self.project_dir(cx);
+                    let branch = crate::palette::branch_name(&prompt);
+                    let attachments = attachments.clone();
+                    let this = cx.weak_entity();
+                    let made = cx.background_executor().spawn({
+                        let root = root.clone();
+                        async move {
+                            use crate::shell::branches;
+                            if !branches::has_commit(&root) {
+                                return Ok(None);
+                            }
+                            let trees = branches::task_trees(&root);
+                            let name = branches::unused_branch(&root, &branch, &trees);
+                            branches::create_worktree(&root, &name, &trees).map(Some)
+                        }
+                    });
+                    window
+                        .spawn(cx, async move |cx| {
+                            let made = made.await;
+                            let _ = cx.update(|window, cx| {
+                                let target = match made {
+                                    Ok(Some(tree)) => {
+                                        if let Some(left_out) = tree.left_out {
+                                            crate::workspace::notify(
+                                                window,
+                                                cx,
+                                                crate::project::NoticeLevel::Info,
+                                                left_out.to_string(),
+                                            );
+                                        }
+                                        tree.path
+                                    }
+                                    Ok(None) => {
+                                        let said = "Nothing is committed here yet, so the task works in the project folder, not on a branch of its own";
+                                        crate::workspace::notify(window, cx, crate::project::NoticeLevel::Info, said);
+                                        root
+                                    }
+                                    Err(err) => {
+                                        let said = format!("Couldn't make a branch for the task, so it works on the current branch: {err}");
+                                        crate::workspace::notify(window, cx, crate::project::NoticeLevel::Error, said);
+                                        root
+                                    }
+                                };
+                                if let Some(session) = tasks::start_in_on_flow(target, prompt, attachments, options, flow, window, cx) {
+                                    if effort.is_some() {
+                                        session.update(cx, |session, cx| {
+                                            session.command(dove_agents::Command::SetThinking { level: effort }, cx);
+                                        });
+                                    }
+                                    let _ = this.update(cx, |_, cx| cx.emit(NewTaskEvent::Started(session)));
+                                }
+                            });
+                        })
+                        .detach();
+                } else if let Some(session) = tasks::start_on_flow(prompt, attachments.clone(), options, flow, window, cx) {
                     if effort.is_some() {
                         session.update(cx, |session, cx| {
                             session.command(dove_agents::Command::SetThinking { level: effort }, cx);
@@ -234,6 +294,19 @@ impl NewTask {
                     });
                 });
                 items.push(MenuItem::separator());
+                let branch_this = cx.weak_entity();
+                items.push(
+                    MenuItem::new("Run on new branch")
+                        .icon(gpui_kit::assets::IconName::GitBranch)
+                        .checked(self.new_branch)
+                        .detail(if self.new_branch { "own worktree" } else { "current branch" })
+                        .on_select(move |_, cx| {
+                            let _ = branch_this.update(cx, |this, cx| {
+                                this.new_branch = !this.new_branch;
+                                cx.notify();
+                            });
+                        }),
+                );
                 let project = super::flow_pick::flow_name(None, &self.project_dir(cx), cx);
                 items.push(super::flow_pick::flow_row(
                     self.flow.as_ref().and_then(super::flow_pick::id_of).as_deref(),

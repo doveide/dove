@@ -11,7 +11,7 @@ use std::{
     sync::Arc,
 };
 
-use dove_agents::{Item, ToolCall, ToolKind, ToolStatus};
+use dove_agents::{Item, ToolCall, ToolCard, ToolKind, ToolStatus};
 use dove_diff::{Diff, DiffOptions};
 
 use crate::agents::WorkerEdit;
@@ -136,36 +136,104 @@ pub(crate) fn edited_path(call: &ToolCall, cwd: &Path) -> Option<PathBuf> {
 pub(crate) fn folded_edits(edits: &[Edit<'_>], cwd: &Path) -> Vec<FileChanges> {
     let mut files: Vec<FileChanges> = Vec::new();
     for Edit { agent, call, .. } in edits {
-        let Some(path) = edited_path(call, cwd) else {
-            continue;
-        };
-        let file = match files.iter_mut().position(|file| file.path == path) {
-            Some(ix) => &mut files[ix],
-            None => {
-                files.push(FileChanges {
-                    path,
-                    before: call.diff.as_ref().and_then(|diff| diff.old_text.clone()),
-                    restorable: call.diff.is_some(),
-                    after: call.diff.as_ref().and_then(|diff| diff.old_text.clone()),
-                    added: 0,
-                    removed: 0,
-                    agents: Vec::new(),
-                });
-                files.last_mut().expect("just pushed")
+        let diff_path = call.diff.as_ref().map(|diff| resolve_path(&diff.path, cwd));
+        if let Some(path) = diff_path.clone() {
+            let file = match files.iter_mut().position(|file| file.path == path) {
+                Some(ix) => &mut files[ix],
+                None => {
+                    files.push(FileChanges {
+                        path,
+                        before: call.diff.as_ref().and_then(|diff| diff.old_text.clone()),
+                        restorable: true,
+                        after: call.diff.as_ref().and_then(|diff| diff.old_text.clone()),
+                        added: 0,
+                        removed: 0,
+                        agents: Vec::new(),
+                    });
+                    files.last_mut().expect("just pushed")
+                }
+            };
+            if call.kind == ToolKind::Delete {
+                file.after = None;
+            } else if let Some(diff) = &call.diff {
+                file.after = Some(diff.new_text.clone());
             }
-        };
-        if call.kind == ToolKind::Delete {
-            file.after = None;
-        } else if let Some(diff) = &call.diff {
-            file.after = Some(diff.new_text.clone());
+            if let Some(agent) = agent
+                && !file.agents.contains(agent)
+            {
+                file.agents.push((*agent).clone());
+            }
         }
-        if let Some(agent) = agent
-            && !file.agents.contains(agent)
+        let mut from_card = false;
+        if let Some(ToolCard::Edit(card)) = &call.card {
+            for card_file in &card.files {
+                let path = resolve_path(Path::new(&card_file.path), cwd);
+                from_card = true;
+                if diff_path.as_ref() == Some(&path) {
+                    continue;
+                }
+                let file = match files.iter_mut().position(|file| file.path == path) {
+                    Some(ix) => &mut files[ix],
+                    None => {
+                        files.push(FileChanges {
+                            path,
+                            before: None,
+                            restorable: false,
+                            after: None,
+                            added: 0,
+                            removed: 0,
+                            agents: Vec::new(),
+                        });
+                        files.last_mut().expect("just pushed")
+                    }
+                };
+                if file.before.is_none() && file.after.is_none() {
+                    let added: usize = card_file.hunks.iter().map(|hunk| hunk.added.len()).sum();
+                    let removed: usize = card_file.hunks.iter().map(|hunk| hunk.removed.len()).sum();
+                    file.added += added;
+                    file.removed += removed;
+                }
+                if let Some(agent) = agent
+                    && !file.agents.contains(agent)
+                {
+                    file.agents.push((*agent).clone());
+                }
+            }
+        }
+        if diff_path.is_none()
+            && !from_card
+            && let Some(path) = edited_path(call, cwd)
         {
-            file.agents.push((*agent).clone());
+            let file = match files.iter_mut().position(|file| file.path == path) {
+                Some(ix) => &mut files[ix],
+                None => {
+                    files.push(FileChanges {
+                        path,
+                        before: None,
+                        restorable: false,
+                        after: None,
+                        added: 0,
+                        removed: 0,
+                        agents: Vec::new(),
+                    });
+                    files.last_mut().expect("just pushed")
+                }
+            };
+            if call.kind == ToolKind::Delete {
+                file.after = None;
+            }
+            if let Some(agent) = agent
+                && !file.agents.contains(agent)
+            {
+                file.agents.push((*agent).clone());
+            }
         }
     }
     files
+}
+
+fn resolve_path(path: &Path, cwd: &Path) -> PathBuf {
+    if path.is_absolute() { path.to_path_buf() } else { cwd.join(path) }
 }
 
 /// The files turn `range` changed, in the order first changed, with the
@@ -173,7 +241,9 @@ pub(crate) fn folded_edits(edits: &[Edit<'_>], cwd: &Path) -> Vec<FileChanges> {
 pub(crate) fn turn_changes(items: &[Item], range: Range<usize>, workers: &[WorkerEdit], cwd: &Path) -> Vec<FileChanges> {
     let mut files = folded_edits(&turn_edits(items, range, workers), cwd);
     for file in &mut files {
-        (file.added, file.removed) = line_counts(file.before.as_deref(), file.after.as_deref().unwrap_or_default());
+        if file.before.is_some() || file.after.is_some() {
+            (file.added, file.removed) = line_counts(file.before.as_deref(), file.after.as_deref().unwrap_or_default());
+        }
     }
     files
 }
@@ -552,5 +622,44 @@ pub(crate) mod tests {
         }
         assert_eq!(DIFFED.with(std::cell::Cell::get) - before, 1);
         assert_eq!(line_counts(None, &new), (20_001, 0), "another pair of texts is diffed");
+    }
+
+    #[test]
+    fn created_files_in_edit_card_count_their_added_lines_without_diff() {
+        use dove_agents::{EditCard, EditCardFile, EditHunk, ToolCard};
+
+        let call = ToolCall {
+            id: "w1".into(),
+            title: "Wrote 2 files".into(),
+            kind: ToolKind::Edit,
+            status: ToolStatus::Done,
+            input: None,
+            output: String::new(),
+            exit: None,
+            duration: None,
+            diff: None,
+            locations: vec![PathBuf::from("main.cpp"), PathBuf::from("enemies.cpp")],
+            card: Some(ToolCard::Edit(EditCard {
+                legacy: false,
+                files: vec![
+                    EditCardFile {
+                        path: "main.cpp".into(),
+                        action: "write".into(),
+                        hunks: vec![EditHunk { removed: Vec::new(), added: vec!["int main() {".into(), "  return 0;".into(), "}".into()] }],
+                    },
+                    EditCardFile {
+                        path: "enemies.cpp".into(),
+                        action: "write".into(),
+                        hunks: vec![EditHunk { removed: Vec::new(), added: vec!["void spawn() {}".into()] }],
+                    },
+                ],
+            })),
+        };
+        let items = vec![Item::Tool(call)];
+        let files = turn_changes(&items, 0..1, &[], Path::new("/repo"));
+        assert_eq!(
+            files.iter().map(|f| (f.path.clone(), f.added, f.removed)).collect::<Vec<_>>(),
+            [(PathBuf::from("/repo/main.cpp"), 3, 0), (PathBuf::from("/repo/enemies.cpp"), 1, 0)]
+        );
     }
 }

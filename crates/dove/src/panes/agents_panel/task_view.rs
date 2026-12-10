@@ -1442,65 +1442,96 @@ impl TaskView {
 
     /// "task/tiny · 12 files not in main yet  Review  Merge into main
     /// Discard": the task's work, all on a branch of its own, as the board's
-    /// card offers it.
+    /// card offers it. While the task is still working (or has no unmerged
+    /// files yet), shows the branch it is running on so it doesn't look like
+    /// it runs on `main`.
     fn render_branch(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.agent.is_some() || self.session.read(cx).is_working() {
+        if self.agent.is_some() {
             return None;
         }
-        let branch = tasks::branch::unmerged(&self.session, cx)?;
-        let action = |id: &'static str, label: SharedString, color: Hsla, run: Box<dyn Fn(&mut Window, &mut App)>| {
-            div()
-                .id(id)
-                .control(accesskit::Role::Button, label.clone(), t)
-                .flex_none()
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(color)
-                .cursor_pointer()
-                .hover(|this| this.underline())
-                .child(label)
-                .on_click(move |_, window, cx| run(window, cx))
-        };
-        let (review, merge, discard) = (self.session.clone(), self.session.clone(), self.session.clone());
-        let files = if branch.files == 1 { "1 file".to_owned() } else { format!("{} files", branch.files) };
+        let working = self.session.read(cx).is_working();
+        if !working && let Some(branch) = tasks::branch::unmerged(&self.session, cx) {
+            let action = |id: &'static str, label: SharedString, color: Hsla, run: Box<dyn Fn(&mut Window, &mut App)>| {
+                div()
+                    .id(id)
+                    .control(accesskit::Role::Button, label.clone(), t)
+                    .flex_none()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(color)
+                    .cursor_pointer()
+                    .hover(|this| this.underline())
+                    .child(label)
+                    .on_click(move |_, window, cx| run(window, cx))
+            };
+            let (review, merge, discard) = (self.session.clone(), self.session.clone(), self.session.clone());
+            let files = if branch.files == 1 { "1 file".to_owned() } else { format!("{} files", branch.files) };
+            return Some(
+                h_flex()
+                    .w_full()
+                    .flex_none()
+                    .gap(px(10.))
+                    .py(px(7.))
+                    .px(px(12.))
+                    .bg(with_alpha(t.green, 0x0f))
+                    .border_b_1()
+                    .border_color(t.veil(0x0f))
+                    .child(Icon::new(IconName::GitBranch).size(px(12.)).text_color(t.green))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(t.text_secondary)
+                            .child(SharedString::from(format!("{} · {files} not in {} yet", branch.branch, branch.base))),
+                    )
+                    .child(action(
+                        "task-branch-review",
+                        "Review".into(),
+                        t.text_secondary,
+                        Box::new(move |window, cx| crate::pages::changes::review_task(review.clone(), None, window, cx)),
+                    ))
+                    .child(action(
+                        "task-branch-merge",
+                        format!("Merge into {}", branch.base).into(),
+                        t.green,
+                        Box::new(move |window, cx| tasks::branch::merge(&merge, window, cx)),
+                    ))
+                    .child(action(
+                        "task-branch-discard",
+                        "Discard".into(),
+                        t.red,
+                        Box::new(move |window, cx| tasks::branch::discard(&discard, window, cx)),
+                    ))
+                    .into_any_element(),
+            );
+        }
+        if tasks::branch::merged(&self.session, cx) {
+            return None;
+        }
+        let branch = tasks::branch::of(&self.session, cx)?;
         Some(
             h_flex()
                 .w_full()
                 .flex_none()
-                .gap(px(10.))
-                .py(px(7.))
+                .gap(px(8.))
+                .py(px(6.))
                 .px(px(12.))
-                .bg(with_alpha(t.green, 0x0f))
+                .bg(t.veil(0x08))
                 .border_b_1()
                 .border_color(t.veil(0x0f))
-                .child(Icon::new(IconName::GitBranch).size(px(12.)).text_color(t.green))
+                .child(Icon::new(IconName::GitBranch).size(px(12.)).text_color(t.blue))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(12.))
+                        .font_family(t.mono_font.clone())
+                        .text_size(px(11.5))
                         .text_color(t.text_secondary)
-                        .child(SharedString::from(format!("{} · {files} not in {} yet", branch.branch, branch.base))),
+                        .child(SharedString::from(format!("{} · off {}", branch.branch, branch.base))),
                 )
-                .child(action(
-                    "task-branch-review",
-                    "Review".into(),
-                    t.text_secondary,
-                    Box::new(move |window, cx| crate::pages::changes::review_task(review.clone(), None, window, cx)),
-                ))
-                .child(action(
-                    "task-branch-merge",
-                    format!("Merge into {}", branch.base).into(),
-                    t.green,
-                    Box::new(move |window, cx| tasks::branch::merge(&merge, window, cx)),
-                ))
-                .child(action(
-                    "task-branch-discard",
-                    "Discard".into(),
-                    t.red,
-                    Box::new(move |window, cx| tasks::branch::discard(&discard, window, cx)),
-                ))
                 .into_any_element(),
         )
     }

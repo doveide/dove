@@ -457,7 +457,8 @@ fn last_of_turn(items: &[Item], end: usize) -> bool {
 /// it read. After them, each guard's pause and how it was answered.
 fn chips(changed: Vec<(PathBuf, (usize, usize))>, steps: &[Step], items: &[Item], firings: &[GuardFiring]) -> Vec<Chip> {
     const FILES: usize = 4;
-    let mut chips: Vec<Chip> = changed.into_iter().take(FILES).map(|(path, counts)| Chip::File(path, Some(counts))).collect();
+    let mut chips: Vec<Chip> =
+        changed.into_iter().take(FILES).map(|(path, counts)| Chip::File(path, (counts != (0, 0)).then_some(counts))).collect();
     if let Some(step) = steps.iter().rev().find(|step| step.kind == console::ID) {
         let command = match &step.object {
             Object::Code(command) => command.clone(),
