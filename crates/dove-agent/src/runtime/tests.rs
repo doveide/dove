@@ -2972,6 +2972,49 @@ fn a_server_that_stops_answering_is_said_once_until_it_answers_again() {
 }
 
 #[test]
+fn an_untrusted_project_mcp_server_holds_the_turn_until_answered() {
+    use crate::mcp::{
+        McpHub,
+        tests::{Scratch, stdio},
+    };
+    let scratch = Scratch::new("untrusted-hold");
+    let mut config = stdio("test", &scratch, "normal");
+    config.needs_approval = true;
+    let hub = McpHub::start(vec![config], vec![], None);
+    let model_calls = Arc::new(AtomicUsize::new(0));
+    let seen_tools = Arc::new(Mutex::new(Vec::<String>::new()));
+    let calls_ref = model_calls.clone();
+    let tools_ref = seen_tools.clone();
+    let mut setup = Setup::new(move |ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        calls_ref.fetch_add(1, Ordering::SeqCst);
+        *tools_ref.lock().unwrap() = ctx.tools.iter().map(|t| t.name.clone()).collect();
+        reply(sink, vec![text("ok")], StopReason::Stop);
+    });
+    setup.mcp = Some(hub.clone());
+    let mut h = Harness::start(setup);
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "use the test mcp tool".into(), attachments: Vec::new() });
+    let Event::ApprovalRequested(approval) =
+        h.until("mcp approval", |e| matches!(e, Event::ApprovalRequested(a) if a.title.contains("test")))
+    else {
+        unreachable!()
+    };
+    h.until_status(Status::NeedsYou);
+    // The model must NOT have been called while the project server awaits approval.
+    assert_eq!(model_calls.load(Ordering::SeqCst), 0);
+    h.send(Command::Respond { approval: approval.id, option: crate::approval::ALLOW_ONCE.into() });
+    h.until_status(Status::Done);
+    assert_eq!(model_calls.load(Ordering::SeqCst), 1);
+    let tools = seen_tools.lock().unwrap();
+    assert!(tools.iter().any(|name| name.starts_with("mcp__test_")), "expected test server tools in first request: {tools:?}");
+    drop(h);
+    hub.shutdown(Duration::from_secs(3));
+}
+
+#[test]
 fn config_changes_apply_to_the_running_session_at_the_next_turn() {
     let efforts = Arc::new(Mutex::new(Vec::new()));
     let seen_efforts = efforts.clone();
