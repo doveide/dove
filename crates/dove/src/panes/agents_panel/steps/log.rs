@@ -21,7 +21,7 @@ use gpui_kit::*;
 
 use super::{
     At, Badge, Body, End, Facts, GroupLine, LONG, Object, Step, Tone, agents, console, group_line, groups, guard, header, icon_size, kind,
-    paused_header, span, steps, thought, took_label,
+    paused_header, span_until, steps, thought, took_label,
 };
 use crate::{
     kit::{Control as _, role_icon},
@@ -109,7 +109,8 @@ impl TaskView {
                 && last_of_turn(items, range.end);
             let stopped = run_stopped || (!live && !waiting && super::turn_stopped(&steps, items));
             let open = toggled.unwrap_or(live || stopped || waiting);
-            let took = span(items, session.times(), range.clone(), live, paused_since.unwrap_or_else(SystemTime::now));
+            let turn_end = range.end.checked_sub(1).and_then(|last| items.get(last)).and_then(|item| session.turn_end(item.id()));
+            let took = span_until(items, session.times(), range.clone(), live, paused_since.unwrap_or_else(SystemTime::now), turn_end);
             let (title, rest) =
                 if paused_since.is_some() { paused_header(&steps, items, open, took) } else { header(&steps, items, live, open, took) };
             let folded = (open && steps.len() >= LONG && !all).then(|| {
@@ -520,6 +521,9 @@ fn step_line(step: &Step, object: &Object, chevrons: bool, chevron: Option<Icon>
         .w_full()
         .min_h(px(16.))
         .gap(px(7.))
+        // Guard rows carry a full outcome pill ("paused · you changed its
+        // approach"); wrap before crushing the guard's name down to two letters.
+        .when(step.kind == guard::ID, |this| this.flex_wrap().gap_y(px(2.)))
         .when(chevrons, |this| this.child(div().flex_none().w(px(14.)).flex().justify_center().children(chevron)))
         // A guard's shield is yellow while its pause waits for you.
         .child(Icon::new(step.icon).size(px(icon_size(step.icon))).text_color(

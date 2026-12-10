@@ -9,7 +9,7 @@
 //! "Couldn't reach Anthropic after 5 tries · Your work is saved" with Try
 //! again and Switch model once it gave up.
 
-use std::{collections::HashSet, ops::Range, time::Duration};
+use std::{collections::HashMap, ops::Range, path::PathBuf, time::Duration};
 
 use dove_agent::isolation::{self, SavedChange};
 use dove_agents::{Item, NoticeLevel, ToolCall};
@@ -85,11 +85,37 @@ fn kept(files: &[FileChanges]) -> Option<String> {
     }
 }
 
-/// The logs whose changes Undo them put back, by session and first item.
+/// The logs whose changes Undo them put back, by session and first item,
+/// holding each file's pre-undo snapshot so "Put them back" can undo the undo.
 #[derive(Default)]
-struct Undone(HashSet<(EntityId, usize)>);
+struct Undone(HashMap<(EntityId, usize), Vec<(PathBuf, Option<String>)>>);
 
 impl Global for Undone {}
+
+/// Restore a pre-undo file snapshot (writing back text or removing files that
+/// did not exist before the undo), returning any errors.
+fn restore_snapshot(snapshot: &[(PathBuf, Option<String>)]) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (path, content) in snapshot {
+        let result = match content {
+            Some(text) => {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::write(path, text)
+            }
+            None => match std::fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            },
+        };
+        if let Err(error) = result {
+            errors.push(format!("{}: {error}", file_name(path)));
+        }
+    }
+    errors
+}
 
 /// A retry's notice read: why, its wait, and which attempt of how many
 /// ("overloaded. Retrying in 4 s (attempt 2 of 5).").
@@ -203,7 +229,8 @@ impl TaskView {
             turn_changes(items, changed, session.worker_edits(), session.cwd())
         };
         let key = (shown.entity_id(), range.start);
-        let undone = cx.try_global::<Undone>().is_some_and(|undone| undone.0.contains(&key));
+        let undone_snapshot = cx.try_global::<Undone>().and_then(|undone| undone.0.get(&key).cloned());
+        let undone = undone_snapshot.is_some();
         let saved = if run { self.saved_changes(key, &shown, cx) } else { Vec::new() };
         let mut lines: Vec<String> = Vec::new();
         if undone {
@@ -226,14 +253,28 @@ impl TaskView {
             buttons.push(Btn::new(SharedString::from(format!("chat-stopped-undo-{}", range.start)), "Undo them").on_click(cx.listener(
                 move |_, _, window, cx| {
                     let view = cx.entity().downgrade();
-                    undo_files(&files, window, cx, move |_, all, _, cx| {
+                    undo_files(&files, window, cx, move |snapshot, all, _, cx| {
                         if all {
-                            cx.default_global::<Undone>().0.insert(key);
+                            cx.default_global::<Undone>().0.insert(key, snapshot);
                         }
                         let _ = view.update(cx, |_, cx| cx.notify());
                     });
                 },
             )));
+        } else if let Some(snapshot) = undone_snapshot
+            && !snapshot.is_empty()
+        {
+            buttons.push(Btn::new(SharedString::from(format!("chat-stopped-redo-{}", range.start)), "Put them back").on_click(
+                cx.listener(move |_, _, window, cx| {
+                    let errors = restore_snapshot(&snapshot);
+                    if !errors.is_empty() {
+                        notify(window, cx, Level::Error, format!("Couldn't restore {}", errors.join("; ")));
+                    } else {
+                        cx.default_global::<Undone>().0.remove(&key);
+                    }
+                    cx.notify();
+                }),
+            ));
         }
         for change in saved {
             let id = SharedString::from(format!("chat-stopped-apply-{}-{}", range.start, change.worker));
@@ -561,5 +602,23 @@ mod tests {
         assert_eq!((waiting.verb.to_string(), waiting.object), ("Asking you".into(), Object::Nothing));
         let answered = Asks.step(&call(ToolStatus::Done, "zero: Yes, 0 means off\nstore: SQLite"), step(End::Took(None)));
         assert_eq!((answered.verb.to_string(), answered.object), ("Asked you".into(), Object::Note("Yes, 0 means off · SQLite".into())));
+    }
+
+    #[test]
+    fn restore_snapshot_puts_undone_files_back() {
+        let dir = std::env::temp_dir().join(format!("dove-undo-redo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let edited = dir.join("notes.py");
+        let removed = dir.join("created.txt");
+        std::fs::write(&edited, "before").unwrap();
+        std::fs::write(&removed, "temporary").unwrap();
+
+        let errors = restore_snapshot(&[(edited.clone(), Some("agent edit".into())), (removed.clone(), None)]);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(std::fs::read_to_string(&edited).unwrap(), "agent edit");
+        assert!(!removed.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
