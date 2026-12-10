@@ -2369,7 +2369,7 @@ fn start_in(root: PathBuf, prompt: String, options: StartOptions, open: bool, wi
 /// staying with the word before it. "make tabs remember their scroll
 /// position" → "task/tabs-scroll", "write the PR #42 review notes" →
 /// "task/pr-42-notes".
-fn branch_name(prompt: &str) -> String {
+pub(crate) fn branch_name(prompt: &str) -> String {
     const SKIP: [&str; 44] = [
         "a", "an", "the", "to", "of", "in", "on", "for", "and", "or", "it", "its", "my", "our", "your", "their", "them", "this", "that",
         "with", "from", "into", "about", "so", "be", "is", "are", "make", "write", "add", "fix", "remove", "update", "change", "remember",

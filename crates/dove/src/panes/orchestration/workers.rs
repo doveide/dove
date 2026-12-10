@@ -104,6 +104,7 @@ impl WorkersPanel {
     /// The cards in list order.
     fn cards(&self, orchestration: &Orchestration, session: &AgentSession, t: &Tokens, cx: &App) -> Vec<Card> {
         let subagents = session.subagents();
+        let task_branch = crate::tasks::branch::of(orchestration.session(), cx).map(|branch| branch.branch);
         let order = model::list_order(subagents, |id| session.subagent_span(id).map(|(start, _)| start));
         order
             .into_iter()
@@ -153,7 +154,7 @@ impl WorkersPanel {
                     phase,
                     task: SharedString::from(model::first_line(&agent.task).to_string()),
                     pill,
-                    place: place(&agent.name, orchestration.is_isolated(&agent.name), agent.isolated),
+                    place: place(&agent.name, orchestration.is_isolated(&agent.name), agent.isolated, task_branch.as_deref()),
                     progress: model::progress(agent, session.board()),
                     footer: footer.into(),
                     span: session.subagent_span(&agent.id),
@@ -478,14 +479,14 @@ struct GraphInfo {
 
 /// Plan: "<lead> · lead"; Judge: the reviewer role's model; Merge: the
 /// branch changes land on, or how many wait for review.
-fn graph_info(orchestration: &Orchestration, session: &AgentSession, t: &Tokens) -> GraphInfo {
+fn graph_info(orchestration: &Orchestration, session: &AgentSession, task_branch: Option<&str>, t: &Tokens) -> GraphInfo {
     let reviewer = session.subagents().iter().find(|agent| agent.agent.as_deref() == Some("reviewer"));
     let held = orchestration.held().len();
     GraphInfo {
         plan_sub: format!("{} · lead", session.info().name).into(),
         judge_sub: orchestration.judge().cloned().unwrap_or_else(|| SharedString::new_static("reviewer")),
         judge_color: reviewer.map(|agent| phase_color(model::phase(agent), t)),
-        merge_sub: match (held, orchestration.branch()) {
+        merge_sub: match (held, task_branch.or_else(|| orchestration.branch().map(SharedString::as_ref))) {
             (0, Some(branch)) => format!("into {branch}").into(),
             (0, None) => SharedString::new_static("into your tree"),
             (1, _) => SharedString::new_static("1 change to review"),
@@ -511,12 +512,15 @@ fn edited_files(session: &AgentSession, name: &str) -> usize {
 
 /// Where worker `name` works, for its card: the branch of its copy while
 /// the copy is there, "in its own copy" once a copy it had is gone (merged,
-/// discarded or stopped), else the lead's tree.
-fn place(name: &str, has_copy: bool, isolated: bool) -> (IconName, SharedString) {
+/// discarded or stopped), the lead's task branch when the task runs on one,
+/// else the user's tree.
+fn place(name: &str, has_copy: bool, isolated: bool, task_branch: Option<&str>) -> (IconName, SharedString) {
     if has_copy {
         (IconName::GitBranch, format!("w/{name}").into())
     } else if isolated {
         (IconName::GitBranch, SharedString::new_static("in its own copy"))
+    } else if let Some(branch) = task_branch {
+        (IconName::GitBranch, SharedString::from(branch.to_owned()))
     } else {
         (IconName::Folder, SharedString::new_static("in your tree"))
     }
@@ -723,7 +727,12 @@ impl Render for WorkersPanel {
         let (cards, info, view) = {
             let orchestration = orchestration.read(cx);
             let session = orchestration.session().read(cx);
-            (self.cards(orchestration, session, &t, cx), graph_info(orchestration, session, &t), orchestration.view())
+            let task_branch = crate::tasks::branch::of(orchestration.session(), cx).map(|branch| branch.branch);
+            (
+                self.cards(orchestration, session, &t, cx),
+                graph_info(orchestration, session, task_branch.as_deref(), &t),
+                orchestration.view(),
+            )
         };
         if cards.is_empty() {
             // Its lead changing files or running commands itself.
@@ -786,9 +795,10 @@ mod tests {
 
     #[test]
     fn an_isolated_worker_is_never_in_your_tree() {
-        assert_eq!(place("Scout", true, true).1.as_ref(), "w/Scout");
+        assert_eq!(place("Scout", true, true, None).1.as_ref(), "w/Scout");
         // Its copy is gone once it stopped or merged: still not the tree.
-        assert_eq!(place("Scout", false, true).1.as_ref(), "in its own copy");
-        assert_eq!(place("Scout", false, false).1.as_ref(), "in your tree");
+        assert_eq!(place("Scout", false, true, None).1.as_ref(), "in its own copy");
+        assert_eq!(place("Scout", false, false, Some("task/build-bodycam")).1.as_ref(), "task/build-bodycam");
+        assert_eq!(place("Scout", false, false, None).1.as_ref(), "in your tree");
     }
 }

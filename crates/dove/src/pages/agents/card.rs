@@ -205,6 +205,21 @@ impl AgentsPage {
             })
             .child(self.render_top(card, hovered, &t, cx));
         let has_flow_line = flow_line.is_some();
+        if let Some(branch) = crate::tasks::branch::of(&session, cx)
+            && !crate::tasks::branch::merged(&session, cx)
+        {
+            body = body.child(
+                div().flex().items_center().gap(px(5.)).child(Icon::new(IconName::GitBranch).size(px(11.)).text_color(t.blue)).child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(t.mono_font.clone())
+                        .text_size(px(11.))
+                        .text_color(t.text_muted)
+                        .child(SharedString::from(branch.branch)),
+                ),
+            );
+        }
         match card.phase {
             Phase::Queued => {
                 body = body.child(div().text_size(px(12.)).text_color(t.text_muted).child(crate::ai::queue::label_of(&session, cx)));

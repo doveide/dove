@@ -94,9 +94,9 @@ fn watch_sessions(cx: &mut App) {
         let state = |session: &AgentSession| (session.is_working(), session.last_activity());
         let now = state(session.read(cx));
         cx.default_global::<Branched>().seen.insert(id, now);
-        if !now.0 {
-            read(&session, cx);
-        }
+        // Read the branch right away even while the task is working so the
+        // chat header, board card and worker cards can name it immediately.
+        read(&session, cx);
         let watch = cx.observe(&session, move |session, cx| {
             let now = state(session.read(cx));
             let before = cx.default_global::<Branched>().seen.insert(id, now);

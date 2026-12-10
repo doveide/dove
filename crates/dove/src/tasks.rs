@@ -1470,6 +1470,19 @@ pub fn start_in(
 }
 
 /// [`start_in`] on `flow`, else on the project's flow.
+pub fn start_in_on_flow(
+    root: std::path::PathBuf,
+    prompt: String,
+    attachments: Vec<dove_agents::Attachment>,
+    options: StartOptions,
+    flow: Option<dove_agents::FlowChoice>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Entity<AgentSession>> {
+    start_with(root, prompt, attachments, options, flow, window, cx)
+}
+
+/// [`start_in`] on `flow`, else on the project's flow.
 fn start_with(
     root: std::path::PathBuf,
     prompt: String,
