@@ -1722,6 +1722,105 @@ document.getElementById('f').addEventListener('submit', (event) => {
         assert!(harness.run(&tool, json!({ "op": "snapshot" })).is_error);
     }
 
+    /// A GPU process that hangs as it starts, as a virtual machine's GPU
+    /// can make it, holds up no headless browser: it draws on the CPU, so
+    /// it starts, loads and reads pages all the same (#440). WebGL works,
+    /// on SwiftShader.
+    #[test]
+    fn a_headless_browser_works_while_its_gpu_process_hangs() {
+        let Some(_browser) = real_browser() else { return };
+        let harness = crate::tools::testing::Harness::new();
+        harness.write_file("site/index.html", "<!doctype html><title>Tea</title><p>Green tea</p>");
+        let tool = BrowserTool::new();
+        #[cfg(unix)]
+        let mut hung = HungGpu::start();
+        let opened = harness.run(&tool, json!({ "op": "open", "url": "site/index.html" }));
+        let text = harness.run(&tool, json!({ "op": "text" }));
+        #[cfg(unix)]
+        let stopped = hung.release();
+        assert!(!opened.is_error && harness.text(&opened).contains("Tea"), "{}", harness.text(&opened));
+        assert!(harness.text(&text).ends_with("Green tea"), "{}", harness.text(&text));
+        #[cfg(unix)]
+        assert!(stopped > 0, "the browser's GPU process was hung as it started");
+
+        let renderer = harness.run(
+            &tool,
+            json!({ "op": "eval", "js": "(() => { const gl = document.createElement('canvas').getContext('webgl'); \
+                const info = gl && gl.getExtension('WEBGL_debug_renderer_info'); \
+                return info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : 'no WebGL' })()" }),
+        );
+        assert!(harness.text(&renderer).contains("SwiftShader"), "{}", harness.text(&renderer));
+        harness.run(&tool, json!({ "op": "close" }));
+    }
+
+    /// Hangs (SIGSTOP) the GPU process of every browser this test process
+    /// starts, as soon as it shows, until released or dropped.
+    #[cfg(unix)]
+    struct HungGpu {
+        done: Arc<std::sync::atomic::AtomicBool>,
+        stopper: Option<thread::JoinHandle<Vec<i32>>>,
+    }
+
+    #[cfg(unix)]
+    impl HungGpu {
+        fn start() -> Self {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let done = Arc::new(AtomicBool::new(false));
+            let stopping = done.clone();
+            let stopper = thread::spawn(move || {
+                let mut stopped = Vec::new();
+                while !stopping.load(Ordering::SeqCst) {
+                    for pid in gpu_processes() {
+                        if !stopped.contains(&pid) {
+                            // SAFETY: a plain signal to a process of a browser this test started.
+                            unsafe { libc::kill(pid, libc::SIGSTOP) };
+                            stopped.push(pid);
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                stopped
+            });
+            Self { done, stopper: Some(stopper) }
+        }
+
+        /// Lets the hung processes go on; how many there were.
+        fn release(&mut self) -> usize {
+            self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+            let stopped = self.stopper.take().map(|stopper| stopper.join().unwrap_or_default()).unwrap_or_default();
+            for &pid in &stopped {
+                // SAFETY: as above.
+                unsafe { libc::kill(pid, libc::SIGCONT) };
+            }
+            stopped.len()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for HungGpu {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    /// The GPU processes of the browsers this test process started, each
+    /// in the process group its browser leads.
+    #[cfg(unix)]
+    fn gpu_processes() -> Vec<i32> {
+        let Ok(listed) = std::process::Command::new("ps").args(["-A", "-ww", "-o", "pid=,ppid=,pgid=,command="]).output() else {
+            return Vec::new();
+        };
+        let listed = String::from_utf8_lossy(&listed.stdout);
+        let rows: Vec<Vec<&str>> =
+            listed.lines().map(|line| line.split_whitespace().collect()).filter(|row: &Vec<&str>| row.len() > 3).collect();
+        let me = std::process::id().to_string();
+        let children: Vec<&str> = rows.iter().filter(|row| row[1] == me).map(|row| row[0]).collect();
+        rows.iter()
+            .filter(|row| children.contains(&row[2]) && row[3..].contains(&"--type=gpu-process"))
+            .filter_map(|row| row[0].parse().ok())
+            .collect()
+    }
+
     /// A whole UI check in one call: open, wait for text, type, click,
     /// read the text, the console, a screenshot; one result. A failing
     /// step stops the rest and shows the page as it was.

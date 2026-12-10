@@ -229,7 +229,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   - **A real browser** — `browser` drives Chrome or Edge (else `DOVE_BROWSER`) over the DevTools
     protocol with a throwaway profile in the temp folder (never the user's; removed when the
     browser quits, or by the next start after dove exited without closing it; the browser's
-    processes die with dove's), headless unless `open` asks for `headed`. One tool with an `op`: `open`
+    processes die with dove's), headless unless `open` asks for `headed` (headless draws on the
+    CPU, WebGL too, so a GPU that is slow to start never holds the browser up). One tool with an `op`: `open`
     (a URL or a local file), `navigate`, `back`, `reload`, `snapshot` (the accessibility tree with
     `[ref=eN]` refs that stay valid while the document lives), `screenshot` (viewport, full page
     or one element, shown in the chat and seen by the model), `click`/`type`/`press`/`select`
