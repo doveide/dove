@@ -105,6 +105,9 @@ actions!(
         /// Close the window, as its title bar's close button does.
         CloseWindow,
         CommitStaged,
+        /// In the Changes page's commit box: commit what is staged, then
+        /// push it.
+        CommitAndPush,
         ToggleMarkdownMode,
         /// The settings sheet, on Appearance.
         OpenSettings,
@@ -484,6 +487,10 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(secondary!("-"), FlowZoomOut, Some(FLOW_CANVAS_CONTEXT)),
         KeyBinding::new("f", FlowFrameSelection, Some(FLOW_CANVAS_CONTEXT)),
         KeyBinding::new(secondary!("enter"), CommitStaged, Some(COMMIT_CONTEXT)),
+        // In the message too: over the field's own Ctrl+Enter (a line
+        // break), which its deeper context would win otherwise.
+        KeyBinding::new(secondary!("enter"), CommitStaged, Some("DoveCommit > Input")),
+        KeyBinding::new(secondary!("shift-enter"), CommitAndPush, Some(COMMIT_CONTEXT)),
         KeyBinding::new(secondary!("shift-b"), NewBranch, None),
         KeyBinding::new(secondary!("n"), NewTask, None),
         // After NewTask: a binding without a context ties with the innermost
@@ -1008,6 +1015,36 @@ mod tests {
         assert_eq!(action_for("alt-w", &card), Some(AlwaysAllowRequest.name()));
         assert_eq!(action_for("alt-a", &needs_you), Some(AllowRequest.name()));
         assert_eq!(action_for("alt-d", &needs_you), None);
+    }
+
+    #[test]
+    fn ctrl_enter_in_the_commit_message_commits_instead_of_breaking_the_line() {
+        use gpui_kit::component::input::Enter;
+        // The message field's own Enter keys, as gpui-component binds them
+        // (before dove's).
+        let mut bindings = vec![
+            KeyBinding::new("enter", Enter { secondary: false, shift: false }, Some("Input")),
+            KeyBinding::new("shift-enter", Enter { secondary: false, shift: true }, Some("Input")),
+            KeyBinding::new(secondary!("enter"), Enter { secondary: true, shift: false }, Some("Input")),
+        ];
+        bindings.extend(default_bindings());
+        let keymap = Keymap::new(bindings);
+        let action = |keys, contexts: &[&str]| {
+            let stack: Vec<KeyContext> = contexts.iter().map(|context| KeyContext::parse(context).unwrap()).collect();
+            keymap.bindings_for_input(&[Keystroke::parse(keys).unwrap()], &stack).0.first().map(|binding| binding.action().name())
+        };
+        let message = ["Root", "DoveWorkspace", COMMIT_CONTEXT, "Input"];
+        assert_eq!(action(secondary!("enter"), &message), Some(CommitStaged.name()));
+        assert_eq!(action(secondary!("shift-enter"), &message), Some(CommitAndPush.name()));
+        // Enter and Shift+Enter still break the message's lines.
+        let line_break = Enter { secondary: false, shift: false }.name();
+        assert_eq!(action("enter", &message), Some(line_break));
+        assert_eq!(action("shift-enter", &message), Some(line_break));
+        // Outside the commit box the field keeps its Ctrl+Enter (the chat
+        // box steers with it).
+        let composer = ["Root", "DoveWorkspace", "DoveComposer", "Input"];
+        assert_eq!(action(secondary!("enter"), &composer), Some(line_break));
+        assert_eq!(action(secondary!("shift-enter"), &composer), None);
     }
 
     #[test]

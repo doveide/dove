@@ -80,13 +80,11 @@ impl ChangesPage {
                     this.border_1().border_color(t.veil(0x1a))
                 }
             })
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                let keys = &event.keystroke;
-                if keys.key == "enter" && (keys.modifiers.control || keys.modifiers.platform) {
-                    cx.stop_propagation();
-                    this.commit(if keys.modifiers.shift { Then::Push } else { Then::Nothing }, window, cx);
-                }
-            }));
+            // Cmd+Enter (Ctrl+Enter off macOS) commits, with Shift and
+            // pushes: bound in this context over the message's own keys.
+            .key_context(crate::actions::COMMIT_CONTEXT)
+            .on_action(cx.listener(|this, _: &crate::actions::CommitStaged, window, cx| this.commit(Then::Nothing, window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::CommitAndPush, window, cx| this.commit(Then::Push, window, cx)));
         if empty {
             message = message.child(
                 div()
@@ -374,7 +372,7 @@ impl ChangesPage {
             ),
             Row::Item(
                 Item::new("Commit and push", |this, _, window, cx| this.commit(Then::Push, window, cx))
-                    .keys(crate::actions::keys_name(crate::actions::secondary!("shift-enter"))),
+                    .keys(crate::palette::keys_for(&crate::actions::CommitAndPush, cx).unwrap_or_default()),
             ),
             Row::Item(Item::new("Commit to a new branch\u{2026}", |this, _, window, cx| this.start_branch_commit(window, cx))),
         ];
