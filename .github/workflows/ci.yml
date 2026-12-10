@@ -22,6 +22,9 @@ env:
   CARGO_INCREMENTAL: 0
   # whisper.cpp built for the runner's CPU can use instructions others lack (#59).
   GGML_NATIVE: "OFF"
+  # Line tables only: a failing test's backtrace still names file and line, and builds, links and
+  # the cache are much smaller than with Cargo.toml's `limited`, which no one reads on CI (#197).
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   check:
