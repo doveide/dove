@@ -47,7 +47,7 @@ pub(crate) fn resolve_name(typed: &str, parent: &Path, current: Option<&Path>) -
         }
     }
     if let Some(current) = current
-        && dove_os::paths::same_path(&path, current)
+        && same_entry(&path, current)
     {
         return Ok(path);
     }
@@ -55,6 +55,32 @@ pub(crate) fn resolve_name(typed: &str, parent: &Path, current: Option<&Path>) -
         return Err(format!("“{}” already exists here", shown(parent, &path)));
     }
     Ok(path)
+}
+
+/// Whether `path` and `current` refer to the same directory entry: matches by
+/// OS path rules, and on Unix also checks whether a case-only rename resolves
+/// to the same inode (e.g. macOS case-insensitive APFS volumes).
+fn same_entry(path: &Path, current: &Path) -> bool {
+    dove_os::paths::same_path(path, current) || same_case_folded_inode(path, current)
+}
+
+#[cfg(unix)]
+fn same_case_folded_inode(path: &Path, current: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let same_case_folded_name = path
+        .file_name()
+        .zip(current.file_name())
+        .is_some_and(|(a, b)| a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase());
+    same_case_folded_name
+        && matches!(
+            (fs::symlink_metadata(path), fs::symlink_metadata(current)),
+            (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino()
+        )
+}
+
+#[cfg(not(unix))]
+fn same_case_folded_inode(_path: &Path, _current: &Path) -> bool {
+    false
 }
 
 /// Why one name of a path can't be used.
@@ -322,7 +348,6 @@ mod tests {
         assert_eq!(resolve_name("main.rs", &dir, Some(&file)), Ok(file.clone()), "unchanged");
         assert_eq!(resolve_name("lib.rs", &dir, Some(&file)), Err("“lib.rs” already exists here".into()));
         assert_eq!(resolve_name("src/main.rs", &dir, Some(&file)), Err("A name can't contain / or \\".into()));
-        #[cfg(windows)]
         assert_eq!(resolve_name("Main.rs", &dir, Some(&file)), Ok(dir.join("Main.rs")), "a case-only rename");
         let _ = fs::remove_dir_all(&dir);
     }
