@@ -10,7 +10,7 @@ agent reads the same one.
 ## Never
 
 - **Never commit on `main` or push to it.** `main` is protected: a change lands only through a
-  pull request whose six CI checks passed. A rejected push to `main` means the rules worked.
+  pull request whose `CI` check passed. A rejected push to `main` means the rules worked.
   Move the commits to a branch; don't try to get around it.
 - **Never merge with `gh pr merge --admin`**, never tick "bypass rules" in the browser, and never
   change the ruleset or the repository's settings. Bypassing is a maintainer's call, made by a
@@ -103,7 +103,7 @@ git push origin --delete <branch>
 | Rule | Effect |
 | --- | --- |
 | Pull request required | No one can push to `main` directly, including admins |
-| Required checks | `Windows x64`, `Windows arm64`, `Linux x64`, `Linux arm64`, `macOS x64` and `macOS arm64` from GitHub Actions must pass. The branch doesn't need to be up to date with `main` |
+| Required checks | `CI` from GitHub Actions must pass. It passes when every job of the CI workflow passed or was skipped: the six targets' builds and tests, or for a pull request that changes no code, only the clean-room test. The branch doesn't need to be up to date with `main` |
 | Rebase merge only, linear history | Every commit in the pull request lands on `main` as it is |
 | No force-push, no deletion | `main`'s history is never rewritten |
 | Approvals | None required. Code owners are asked to review automatically |
