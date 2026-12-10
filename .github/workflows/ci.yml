@@ -1,9 +1,9 @@
-# Every pull request and every push to main: formatting on Linux x64, and clippy
-# (warnings are errors) and tests on the six targets dove supports, macOS x64 only
-# on main (#424). Code behind cfg(windows) or cfg(target_os = …) only compiles where
-# it runs, so each target is checked on its own runner. A pull request that changes
-# no code runs only the clean-room test (#423). `CI` is the one check main's ruleset
-# requires.
+# Every pull request, every merge queue entry and every push to main: formatting on
+# Linux x64, and clippy (warnings are errors) and tests on the six targets dove
+# supports, macOS x64 only in the queue and on main (#424). Code behind cfg(windows)
+# or cfg(target_os = …) only compiles where it runs, so each target is checked on its
+# own runner. A pull request that changes no code runs only the clean-room test
+# (#423). `CI` is the one check main's ruleset requires.
 name: CI
 
 on:
@@ -12,11 +12,16 @@ on:
   # token, so it works for forks too (#421).
   pull_request:
     types: [opened, synchronize, reopened, closed]
+  # The merge queue tests each pull request on top of main and the ones ahead of it, and lands it
+  # only if that passes (#426).
+  merge_group:
   push:
     branches: [main]
 
+# A queue run has a group of its own and is never cancelled: cancelling it would drop the pull
+# request from the queue (#426). A push to a pull request cancels its previous run.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'merge_group' && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -54,7 +59,8 @@ jobs:
           CHANGED: ${{ github.event.pull_request.changed_files }}
         run: |
           code=false
-          # The API lists at most 3,000 files; a longer pull request isn't checked file by file.
+          # A merge queue run checks everything: it is the last check before main (#426). The API
+          # lists at most 3,000 files; a longer pull request isn't checked file by file.
           if [[ "$EVENT" != pull_request || "$CHANGED" -ge 3000 ]]; then
             code=true
           else
@@ -80,11 +86,12 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: false
-      # macOS x64 runs on main, not on pull requests (#424): dove ships no Intel Mac build (#64), and
-      # its runner is the slowest (27 min against 14 for arm64) and waits longest for one of the 5
-      # macOS slots. An Intel-only break (#342, #387) shows up in main's run. The list is an
-      # expression because `exclude` can't remove an `include` entry; `CI`, not the target names, is
-      # what the ruleset requires, so a target missing from the matrix blocks nothing.
+      # macOS x64 runs in the merge queue and on main, not on pull requests (#424): dove ships no
+      # Intel Mac build (#64), and its runner is the slowest (27 min against 14 for arm64) and waits
+      # longest for one of the 5 macOS slots. The queue catches an Intel-only break (#342, #387)
+      # before it lands. The list is an expression because `exclude` can't remove an `include`
+      # entry; `CI`, not the target names, is what the ruleset requires, so a target missing from
+      # the matrix blocks nothing.
       matrix:
         include: >-
           ${{ fromJSON(format('[{0}{1}]',
