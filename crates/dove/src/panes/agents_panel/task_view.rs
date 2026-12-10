@@ -658,11 +658,14 @@ impl TaskView {
     /// Send `text` to the task, making a pending rewind final first.
     pub fn send(&mut self, text: String, attachments: Vec<Attachment>, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(rewind) = self.session.update(cx, |session, cx| session.set_pending_rewind(None, cx)) {
-            self.queued = Some((text, attachments));
-            self.session.update(cx, |session, cx| session.rewind(rewind.user, rewind.files_undone, cx));
+            if pending_rewind_valid(self.session.read(cx).items(), &rewind) {
+                self.queued = Some((text, attachments));
+                self.session.update(cx, |session, cx| session.rewind(rewind.user, rewind.files_undone, cx));
+                self.rebuild(cx);
+                cx.notify();
+                return;
+            }
             self.rebuild(cx);
-            cx.notify();
-            return;
         }
         crate::ai::queue::send_or_wait(&self.session, text, attachments, cx);
         self.list.scroll_to(ListOffset { item_ix: self.rows.len(), offset_in_item: px(0.) });
@@ -1112,6 +1115,7 @@ impl TaskView {
         undo_files(&files, window, cx, move |_, files_undone, _, cx| {
             let _ = view.update(cx, |this, cx| {
                 this.cancel_if_working(cx);
+                this.session.update(cx, |session, cx| session.set_pending_rewind(None, cx));
                 this.queued = Some((text, attachments));
                 this.session.update(cx, |session, cx| session.rewind(user, files_undone, cx));
             });
@@ -2157,14 +2161,21 @@ fn chat_scrollbar(list: &ListState, t: &Tokens) -> impl IntoElement {
     }))
 }
 
+/// Whether a pending rewind still points at an existing user message in
+/// `items`, so sending a replacement message won't fail with a missing index.
+fn pending_rewind_valid(items: &[Item], rewind: &PendingRewind) -> bool {
+    items.get(rewind.item).is_some_and(|item| matches!(item, Item::User { .. }))
+        && items.iter().filter(|item| matches!(item, Item::User { .. })).count() > rewind.user
+}
+
 #[cfg(test)]
 mod tests {
     use core::prelude::v1::test;
     use dove_agents::{Attachment, Item};
     use gpui_kit::*;
 
-    use super::{context_after, draft_of, edited_since, join_and, pretty_model, replying, stop_question, undo_files};
-    use crate::changes::edits::FileChanges;
+    use super::{context_after, draft_of, edited_since, join_and, pending_rewind_valid, pretty_model, replying, stop_question, undo_files};
+    use crate::{agents::PendingRewind, changes::edits::FileChanges};
 
     #[test]
     fn stopping_a_team_at_work_or_by_escape_asks_first() {
@@ -2264,5 +2275,15 @@ mod tests {
         assert_eq!(cx.update(|cx| *chat.read(cx)), (1, true), "the chat heard once that every file is back");
         assert!(!made.exists(), "the file the agent made is gone");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_pending_rewind_is_not_sent_to_the_backend() {
+        let user = |id: &str| Item::User { id: id.into(), text: id.into(), attachments: Vec::new() };
+        let reply = |id: &str| Item::Assistant { id: id.into(), text: id.into() };
+        let rewind = PendingRewind { item: 2, user: 1, restored: Vec::new(), files_undone: false };
+        assert!(pending_rewind_valid(&[user("u1"), reply("a1"), user("u2"), reply("a2")], &rewind));
+        // After Retry rewinds turn 1, only one user turn remains.
+        assert!(!pending_rewind_valid(&[user("u1"), reply("a1")], &rewind));
     }
 }

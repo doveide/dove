@@ -1475,6 +1475,7 @@ impl AgentSession {
     /// `files_undone`: the files that part changed were put back, so the
     /// agent isn't told they stay changed.
     pub fn rewind(&mut self, user_index: usize, files_undone: bool, cx: &mut Context<Self>) {
+        self.pending_rewind = None;
         self.send_core(Command::Rewind { user_index, files_undone });
         self.flush(cx);
     }
@@ -1654,6 +1655,7 @@ impl AgentSession {
         if text.trim().is_empty() && attachments.is_empty() {
             return;
         }
+        self.pending_rewind = None;
         if self.is_busy() && self.is_live() {
             self.queue.push(QueuedPrompt { text, attachments });
             self.outbox.push(AgentSessionEvent::QueueChanged);
@@ -1669,6 +1671,7 @@ impl AgentSession {
         if text.trim().is_empty() && attachments.is_empty() {
             return;
         }
+        self.pending_rewind = None;
         if self.is_working() && !self.held {
             self.dispatch(text, attachments, Route::Steer);
         } else if self.is_busy() && self.is_live() {
@@ -1756,6 +1759,7 @@ impl AgentSession {
 
     /// Drop item `ix` and everything after it.
     fn truncate_items(&mut self, ix: usize) {
+        self.pending_rewind = None;
         self.items.truncate(ix);
         self.times.truncate(ix);
         // Echo aliases point into the dropped range too.
@@ -4154,5 +4158,35 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(&edited).unwrap(), "fn after() {}");
         assert!(!deleted.exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rewinding_or_truncating_drops_an_earlier_pending_rewind() {
+        let rewind = PendingRewind { item: 2, user: 1, restored: Vec::new(), files_undone: false };
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            let task = cx.new(|_| session());
+            // Retry (which calls `rewind`) drops any pending rewind left from
+            // an earlier "Rewind to here".
+            task.update(cx, |task, cx| {
+                task.set_pending_rewind(Some(rewind.clone()), cx);
+                task.rewind(0, true, cx);
+            });
+            assert_eq!(task.read(cx).pending_rewind(), None);
+
+            // A backend rewind event truncating the transcript drops it too.
+            feed(
+                &task,
+                vec![
+                    Event::ItemAdded(Item::User { id: "u1".into(), text: "first".into(), attachments: Vec::new() }),
+                    Event::ItemAdded(Item::Assistant { id: "a1".into(), text: "reply".into() }),
+                    Event::ItemAdded(Item::User { id: "u2".into(), text: "second".into(), attachments: Vec::new() }),
+                ],
+                cx,
+            );
+            task.update(cx, |task, cx| task.set_pending_rewind(Some(rewind.clone()), cx));
+            feed(&task, vec![Event::Rewound { user_index: 0, text: "first".into() }], cx);
+            assert_eq!(task.read(cx).pending_rewind(), None);
+        });
     }
 }
