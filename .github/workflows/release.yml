@@ -13,6 +13,10 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+    # Closing or merging a pull request starts a run in the same concurrency group, which
+    # cancels the pull request's queued or running run; that run then skips its jobs. Needs no
+    # token, so it works for forks too (#421).
+    types: [opened, synchronize, reopened, closed]
     # What changes how dove is built and packed: the release tooling and the build settings
     # (static C runtime, dove.pdb, the exe's resources). Changes to the parts of dove the smoke
     # tests talk to (--version, the automation pipe, the crash log, the Restart Manager) are
@@ -37,6 +41,9 @@ jobs:
   # The workspace version every job names its packages with. On a tag it must match: this
   # fails in seconds on Ubuntu, before any build or macOS runner (#184).
   version:
+    # The closed event's run only cancels the earlier one; every other job needs this one, so
+    # it skips too (#421).
+    if: github.event.action != 'closed'
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
