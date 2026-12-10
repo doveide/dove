@@ -58,7 +58,8 @@ options:
   --then SECONDS PROMPT  once the run has settled, wait that long with the session open, then send
                          PROMPT in it (repeatable: a conversation with pauses)
   --flock-thinking LEVEL the effort a lead that hands work out thinks with (default medium; off: its own)
-  --stats                print the estimated token size of the first request (no prompt needed)
+  --stats                print the estimated token size of the first request and exit; runs nothing,
+                         so it takes no prompt
   -h, --help             show this help
 
 environment:
@@ -205,6 +206,9 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
         }
     }
     match prompt.filter(|prompt| !prompt.trim().is_empty()) {
+        Some(_) if cli.stats => {
+            return Err("--stats only estimates the first request and doesn't run a prompt; drop the prompt or --stats".into());
+        }
         Some(prompt) => cli.prompt = prompt,
         None if cli.stats => {}
         None => return Err("a prompt is required".into()),
@@ -1425,6 +1429,9 @@ mod tests {
     #[test]
     fn rejects_bad_arguments() {
         assert_eq!(args(&[]).unwrap_err(), "a prompt is required");
+        assert!(
+            args(&["fix the bug", "--stats"]).unwrap_err().contains("--stats only estimates the first request and doesn't run a prompt")
+        );
         assert_eq!(args(&["a", "b"]).unwrap_err(), "only one prompt; quote it");
         assert_eq!(args(&["x", "--approve", "always"]).unwrap_err(), "--approve is yolo, write or ask, not `always`");
         assert_eq!(args(&["x", "--routing", "cheap"]).unwrap_err(), "--routing is inherit or mixed, not `cheap`");

@@ -709,7 +709,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   "next"` keeps the session open once the run has settled, waits that long and sends the next
   prompt in it (repeatable), so a conversation with pauses can be run and measured. With
   `DOVE_LLM_DUMP_DIR` set, every request body is also written to that folder (no headers), to
-  see exactly what an agent sent. `--flow` runs a Flock flow instead of the project's: a
+  see exactly what an agent sent. `--stats` (without a prompt) prints the estimated token size of
+  the first request by part and exits; a prompt with `--stats` is refused (exit 2) rather than
+  skipped. `--flow` runs a Flock flow instead of the project's: a
   `.dove-flow` file, a saved flow's id or name, or `flock` for the built-in; the transcript
   shows its nodes, reports and outcome, `--json` prints its events as `{"flow": …}` lines, and
   the CLI waits for the run (not only the lead's turn); a failed or stopped run exits 1.
