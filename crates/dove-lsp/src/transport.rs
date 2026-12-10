@@ -9,7 +9,8 @@ const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 /// 30 bytes (`Content-Length: 123`).
 const MAX_HEADER_LINE: u64 = 8 * 1024;
 
-/// Read one message body. `None` at a clean end of stream.
+/// Read one message body. `None` at a clean end of stream (before any
+/// header of a next message).
 pub(crate) fn read_message(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
     let mut length: Option<usize> = None;
     let mut line = String::new();
@@ -17,7 +18,10 @@ pub(crate) fn read_message(reader: &mut impl BufRead) -> io::Result<Option<Vec<u
         line.clear();
         let read = reader.by_ref().take(MAX_HEADER_LINE).read_line(&mut line)?;
         if read == 0 {
-            return Ok(None);
+            return match length {
+                None => Ok(None),
+                Some(_) => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "stream ended in a header")),
+            };
         }
         if read as u64 == MAX_HEADER_LINE && !line.ends_with('\n') {
             return Err(invalid(format!("a header line over {MAX_HEADER_LINE} bytes")));
@@ -90,6 +94,9 @@ mod tests {
         assert_eq!(read_message(&mut reader).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
         let mut reader = Cursor::new(&b"garbage\r\n"[..]);
         assert_eq!(read_message(&mut reader).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        // The server stopped in the middle of a header: not a clean end.
+        let mut reader = Cursor::new(&b"Content-Length: 2\r\n"[..]);
+        assert_eq!(read_message(&mut reader).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]
