@@ -37,6 +37,7 @@ mod fuzzy;
 mod github;
 mod guards;
 mod history;
+mod http_client;
 mod keys;
 mod kit;
 mod lean;
@@ -192,7 +193,8 @@ fn main() {
     // A settings.json dove can't read, said in the first window too.
     let settings_error = crate::settings::user_file_error();
 
-    let app = gpui_kit::application().with_assets(assets::DoveAssets);
+    let app =
+        gpui_kit::application().with_assets(assets::DoveAssets).with_http_client(std::sync::Arc::new(http_client::DoveHttpClient::new()));
     // macOS: a click on the Dock icon while no window is open opens one
     // (and takes the menu bar's item away, as the tray's Open Dove does).
     app.on_reopen(move |cx| {

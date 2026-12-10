@@ -66,6 +66,7 @@ mod find;
 mod gutter;
 mod inline_edit;
 mod lightbulb;
+mod markdown_images;
 mod menus;
 mod minimap;
 mod peek;
@@ -1675,12 +1676,13 @@ impl Render for FilePanel {
         } else if self.rendered
             && let Some(view) = &self.rendered_view
         {
-            div()
-                .id("file-rendered")
-                .track_focus(&self.focus_handle)
-                .size_full()
-                .child(TextView::new(view).px(px(20.)).py(px(16.)).scrollable(true).selectable(true))
-                .into_any_element()
+            let mut text_view = TextView::new(view).px(px(20.)).py(px(16.)).scrollable(true).selectable(true);
+            if !crate::remote::fs::is_ssh_path(&self.path)
+                && let Some(base_dir) = self.path.parent().map(Path::to_path_buf)
+            {
+                text_view = text_view.image_source(move |uri| markdown_images::resolve_image_source(&base_dir, uri));
+            }
+            div().id("file-rendered").track_focus(&self.focus_handle).size_full().child(text_view).into_any_element()
         } else {
             // The gutter, the code and the scrollbar are laid out by
             // `gutter::install` from the editor's left and right edges.
