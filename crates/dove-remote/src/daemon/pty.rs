@@ -300,15 +300,18 @@ impl Session {
         }
     }
 
-    /// Kills the child, closes the PTY and ends the attachment.
+    /// Ends the attachment, kills the child and closes the PTY. The
+    /// attachment ends first, so the client sees `Closed` and never the exit
+    /// the kill itself causes: the waiter can collect that exit before this
+    /// returns.
     pub(crate) fn kill(&self) {
-        // Fails when the child already exited, which is fine.
-        let _ = lock(&self.killer).kill();
-        drop(lock(&self.master).take());
         let slot = lock(&self.state).slot.take();
         if let Some(slot) = slot {
             slot.close();
         }
+        // Fails when the child already exited, which is fine.
+        let _ = lock(&self.killer).kill();
+        drop(lock(&self.master).take());
     }
 
     /// Whether the program in the session has exited (its exit is known).
@@ -335,6 +338,79 @@ impl Session {
             detached_ms: st.detached_ms,
             exit_code: st.exit_code,
             scrollback_bytes: st.scrollback.len() as u64,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::sync::Weak;
+    use std::time::Instant;
+
+    use super::super::protocol::{Frame, parse_control, read_frame};
+    use super::*;
+
+    const WAIT: Duration = Duration::from_secs(20);
+
+    /// Signals the child, then returns only once the session has collected
+    /// its exit: the order a busy machine can produce on its own.
+    #[derive(Debug)]
+    struct KillerThatWaits {
+        inner: Box<dyn ChildKiller + Send + Sync>,
+        session: Weak<Session>,
+    }
+
+    impl ChildKiller for KillerThatWaits {
+        fn kill(&mut self) -> io::Result<()> {
+            // Not `?`: portable-pty's Windows killer reports a kill that
+            // worked as an error. A kill that failed shows as the timeout.
+            let killed = self.inner.kill();
+            let deadline = Instant::now() + WAIT;
+            while self.session.upgrade().is_some_and(|session| !session.exited()) {
+                assert!(Instant::now() < deadline, "the session never collected the exit");
+                thread::sleep(Duration::from_millis(10));
+            }
+            killed
+        }
+
+        fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+            Box::new(KillerThatWaits { inner: self.inner.clone_killer(), session: self.session.clone() })
+        }
+    }
+
+    #[test]
+    fn a_killed_session_closes_without_reporting_the_exit_it_caused() {
+        let (program, args): (&str, &[&str]) = if cfg!(windows) { ("cmd.exe", &["/q", "/k"]) } else { ("sh", &["-c", "exec cat"]) };
+        let spec = SpawnSpec {
+            program: program.into(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            cwd: Some(std::env::temp_dir()),
+            env: Vec::new(),
+            cols: 80,
+            rows: 24,
+            host: "local".into(),
+            group: "tests".into(),
+            title: "shell".into(),
+        };
+        let session = Session::spawn(1, &spec).unwrap();
+        let inner = lock(&session.killer).clone_killer();
+        *lock(&session.killer) = Box::new(KillerThatWaits { inner, session: Arc::downgrade(&session) });
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(WAIT)).unwrap();
+        let (daemon_side, _) = listener.accept().unwrap();
+        session.attach(&Slot::new(1, daemon_side), 80, 24).unwrap();
+
+        session.kill();
+        assert!(session.exited(), "the exit is collected while the kill runs");
+        let mut client = &client;
+        while let Some(frame) = read_frame(&mut client).expect("the attachment ends with the connection closing") {
+            if let Frame::Control(json) = frame {
+                let msg: ServerMsg = parse_control(&json).unwrap();
+                assert!(!matches!(msg, ServerMsg::Exited { .. }), "the killed session reported {msg:?}");
+            }
         }
     }
 }
