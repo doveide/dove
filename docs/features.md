@@ -714,7 +714,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   skipped. `--flow` runs a Flock flow instead of the project's: a
   `.dove-flow` file, a saved flow's id or name, or `flock` for the built-in; the transcript
   shows its nodes, reports and outcome, `--json` prints its events as `{"flow": …}` lines, and
-  the CLI waits for the run (not only the lead's turn); a failed or stopped run exits 1.
+  the CLI waits for the run (not only the lead's turn); a failed or stopped run exits 1. A
+  `--flow` that can't run (an unknown model, a graph that doesn't compile) exits 1 before the
+  prompt is sent, with its problem, instead of running the built-in Flock as a chat would.
 - **Flock flows at run time** (`crates/dove-agent/src/flow/`) — every prompt is a run of the
   session's flow (the built-in one is today's Flock). When On prompt reaches one agent first,
   that agent is the chat's own (entry mode): nodes before it run first and their outputs reach
