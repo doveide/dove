@@ -88,7 +88,8 @@ impl InterruptMode {
 pub enum Repeat {
     /// Spent after the turn it fired in (`repeat: once`).
     Once,
-    /// Fires again in later turns, from the bottom of its ladder.
+    /// Fires again in later turns (behaviour guards restart their ladder each
+    /// turn; pattern and judge guards carry their rung across turns).
     Turn,
     /// Fires again once this many steps passed since it last fired.
     Gap(u32),

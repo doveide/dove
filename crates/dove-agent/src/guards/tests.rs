@@ -858,10 +858,13 @@ fn a_pause_on_a_command_sits_on_its_call() {
 }
 
 #[test]
-fn repeat_once_is_spent_after_its_turn_and_turn_starts_over() {
-    let once = parse_guard("once", "---\ncondition: bad\nrepeat: once\nladder: nudge\n---\nNo.\n", source(GuardOrigin::Project)).unwrap();
-    let turn = parse_guard("turn", "---\ncondition: worse\nladder: [nudge, pause]\n---\nNo.\n", source(GuardOrigin::Project)).unwrap();
-    let mut guards = engine(vec![once, turn]);
+fn repeat_once_is_spent_after_its_turn_and_pattern_ladder_carries_across_turns() {
+    let once =
+        parse_guard("once", "---\ncondition: bad\nrepeat: once\nladder: [nudge, pause]\n---\nNo.\n", source(GuardOrigin::Project)).unwrap();
+    let pattern =
+        parse_guard("no-rm-rf", "---\ncondition: 'rm -rf'\nladder: [nudge, pause]\n---\nDon't run rm -rf.\n", source(GuardOrigin::Project))
+            .unwrap();
+    let mut guards = engine(vec![once, pattern]);
     let fire = |guards: &mut Guards, text: &str| -> Option<GuardResponse> {
         let mut scan = guards.scan("fake/m1")?;
         let hit = scan.text(0, text, false)?;
@@ -874,11 +877,57 @@ fn repeat_once_is_spent_after_its_turn_and_turn_starts_over() {
     };
     guards.new_turn();
     assert_eq!(fire(&mut guards, "bad."), Some(GuardResponse::Nudge));
-    assert_eq!(fire(&mut guards, "worse."), Some(GuardResponse::Nudge));
-    assert_eq!(fire(&mut guards, "worse."), Some(GuardResponse::Pause));
+    assert_eq!(fire(&mut guards, "rm -rf tmp_build"), Some(GuardResponse::Nudge));
+
     guards.new_turn();
-    assert_eq!(fire(&mut guards, "bad."), None, "`once` is spent");
-    assert_eq!(fire(&mut guards, "worse."), Some(GuardResponse::Nudge), "a new turn starts at the bottom");
+    assert_eq!(fire(&mut guards, "bad."), None, "`once` is spent even with a multi-step ladder");
+    assert_eq!(fire(&mut guards, "rm -rf tmp_build"), Some(GuardResponse::Pause), "pattern guard climbs to pause on the second turn");
+
+    // Continuing a pause resets the pattern guard's rung back to the bottom.
+    let mut scan = guards.scan("fake/m1").expect("scan");
+    let hit = scan.text(0, "rm -rf tmp_build", false).expect("hit");
+    guards.on_hit(&scan, hit);
+    let Act::Pause { firing, sighting } = guards.decide(false, &no_items) else {
+        panic!("still pauses before Continue");
+    };
+    guards.answered(&firing, sighting.as_ref(), &GuardAnswer::Continue);
+    guards.new_turn();
+    assert_eq!(fire(&mut guards, "rm -rf tmp_build"), Some(GuardResponse::Nudge), "Continue resets the ladder");
+}
+
+#[test]
+fn resumed_conversation_restores_pattern_guard_ladder_rung() {
+    let pattern =
+        parse_guard("no-rm-rf", "---\ncondition: 'rm -rf'\nladder: [nudge, pause]\n---\nDon't run rm -rf.\n", source(GuardOrigin::Project))
+            .unwrap();
+    let mut guards = engine(vec![pattern]);
+    let firing = dove_agent_model::GuardFiring {
+        id: "f1".into(),
+        guard: "no-rm-rf".into(),
+        name: "no-rm-rf".into(),
+        kind: GuardKind::Pattern,
+        source: source(GuardOrigin::Project),
+        trigger: GuardTrigger::Pattern { stream: GuardStream::Text, excerpt: "rm -rf".into(), tool: None, path: None },
+        summary: String::new(),
+        response: GuardResponse::Nudge,
+        message: String::new(),
+        why: String::new(),
+        tool: None,
+        dropped: None,
+        pause: None,
+        answer: None,
+        agent: None,
+        tokens_saved: None,
+        tokens_wasted: 0,
+        at: 0,
+        also: Vec::new(),
+    };
+    guards.restore(&[firing], 4);
+    guards.new_turn();
+    let mut scan = guards.scan("fake/m1").expect("scan");
+    let hit = scan.text(0, "rm -rf tmp_build", false).expect("hit");
+    guards.on_hit(&scan, hit);
+    assert!(matches!(guards.decide(false, &no_items), Act::Pause { .. }), "resumed turn climbs from nudge to pause");
 }
 
 #[test]
