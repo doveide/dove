@@ -7,6 +7,7 @@ use std::{cell::Cell, rc::Rc};
 use dove_agents::{Approval, FactMark, PermissionRequest, RequestKind};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Textarea;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -501,17 +502,45 @@ fn answers(
         let label = SharedString::from("Deny");
         let words = words(&label, deny_keys.as_ref(), shown.hints);
         keyed(outline_of(format!("deny-{id}").into(), label, words, false, t), deny_keys, shown.hints, None, t).on_click(
-            move |event, window, cx| {
+            move |event, _, cx| {
                 cx.stop_propagation();
                 // A double-click's second press lands on the request drawn
                 // after the first one's answer: it answers nothing.
                 if event.click_count() > 1 {
                     return;
                 }
-                super::ask_why(&session, &approval, shown.board, window, cx);
+                super::deny(&session, &approval, None, cx);
             },
         )
     };
+    let deny_why = {
+        let (session, approval) = (session.clone(), approval.clone());
+        let hover = t.veil(0x0d);
+        div()
+            .id(SharedString::from(format!("deny-why-{id}")))
+            .control(accesskit::Role::Button, "Deny and tell why", t)
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .py(px(4.))
+            .px(px(6.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(t.veil(0x24))
+            .cursor_pointer()
+            .hover(move |this| this.bg(hover))
+            .tooltip(|window, cx| Tooltip::new("Deny and tell why (optional)").build(window, cx))
+            .on_click(move |event, window, cx| {
+                cx.stop_propagation();
+                if event.click_count() > 1 {
+                    return;
+                }
+                super::ask_why(&session, &approval, shown.board, window, cx);
+            })
+            .child(Icon::new(IconName::MessageSquare).size(px(12.)).text_color(t.text_secondary))
+    };
+    let deny_group = h_flex().flex_none().items_center().gap(px(4.)).child(deny).child(deny_why);
     let middle: Option<AnyElement> = match request.kind {
         RequestKind::Install => request.safer.clone().map(|safer| {
             let (session, approval) = (session.clone(), approval.clone());
@@ -571,7 +600,7 @@ fn answers(
             .w_full()
             .flex_wrap()
             .gap(px(6.))
-            .child(deny)
+            .child(deny_group)
             .child(h_flex().ml_auto().flex_wrap().justify_end().gap(px(6.)).children(middle).child(allow))
             .into_any_element();
     }
@@ -608,7 +637,7 @@ fn answers(
     h_flex()
         .w_full()
         .gap(px(6.))
-        .child(deny.child(width(&deny_width)))
+        .child(deny_group.relative().child(width(&deny_width)))
         .child(h_flex().flex_none().ml_auto().gap(px(6.)).children(middle).child(allow).child(width(&rest_width)))
         .child(room)
         .into_any_element()
