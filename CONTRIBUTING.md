@@ -57,7 +57,8 @@ CI checks formatting on Linux x64 and runs Clippy and tests on Windows, macOS an
 x64 and arm64; on pull requests macOS x64 is left out and runs in the merge queue. A pull
 request that changes only documentation or release tooling runs the clean-room test instead.
 A pull request goes into the merge queue once its `CI` check passes, and is merged when the
-queue's run, on top of the latest `main`, passes too. Run these first:
+queue's run, on top of the latest `main`, passes too. CI runs once a pull request is marked
+ready for review, not while it is a draft. Run these first:
 
 ```sh
 cargo fmt --all --check
@@ -164,8 +165,8 @@ you.
   agreed before the code is written. Write `Fixes #123` in the description.
 - **Say what you tested and on which OS**, and what you did not test. Add a screenshot or a short
   clip for anything that changes what the user sees.
-- **Draft until it is ready for review**: CI passes and the description is complete. Mark it
-  ready then; a draft is not reviewed.
+- **Draft until it is ready for review**: the checks above pass and the description is complete.
+  Mark it ready then; CI runs from that point, and a draft is not reviewed.
 - **Commit subjects say what changes for the user**, as a sentence: `macOS: dove stays in the Dock
   when its last window closes`. Not `fix bug` or `update workspace.rs`.
 - **One pull request per change, whoever rebases it.** When `main` moves and your branch

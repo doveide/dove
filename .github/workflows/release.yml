@@ -3,20 +3,22 @@
 # and dove.pdb once the setup made from them has passed the smoke test. A tag vX.Y.Z (matching the
 # workspace version) on such a commit publishes it: the tag's run waits for main's run of that
 # commit, signs the macOS app and the Windows setup made from its artifacts, smoke-tests the signed
-# setup and publishes, with no build of its own (#185). Pull requests that change the packaging
-# build and smoke-test the Linux x86-64 and the Windows packages; they publish nothing. Secrets and
-# the signing setup: tools/release/README.md.
+# setup and publishes, with no build of its own (#185). Pull requests that change the packaging,
+# once they're ready for review, build and smoke-test the Linux x86-64 and the Windows packages;
+# they publish nothing. Secrets and the signing setup: tools/release/README.md.
 name: Release
 
 on:
   push:
     branches: [main]
     tags: ["v*"]
+  # A draft builds nothing; marking it ready starts the run (#428). Turning a pull request back
+  # into a draft starts a run in the same concurrency group, which cancels the running one.
   pull_request:
     # Closing or merging a pull request starts a run in the same concurrency group, which
     # cancels the pull request's queued or running run; that run then skips its jobs. Needs no
     # token, so it works for forks too (#421).
-    types: [opened, synchronize, reopened, closed]
+    types: [opened, synchronize, reopened, closed, ready_for_review, converted_to_draft]
     # What changes how dove is built and packed: the release tooling and the build settings
     # (static C runtime, dove.pdb, the exe's resources). Changes to the parts of dove the smoke
     # tests talk to (--version, the automation pipe, the crash log, the Restart Manager) are
@@ -44,9 +46,9 @@ jobs:
   # The workspace version every job names its packages with. On a tag it must match: this
   # fails in seconds on Ubuntu, before any build or macOS runner (#184).
   version:
-    # The closed event's run only cancels the earlier one; every other job needs this one, so
-    # it skips too (#421).
-    if: github.event.action != 'closed'
+    # The closed event's run only cancels the earlier one (#421), and a draft builds nothing
+    # (#428): every other job needs this one, so it skips too.
+    if: github.event.action != 'closed' && github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
