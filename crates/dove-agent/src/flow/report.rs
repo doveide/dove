@@ -330,7 +330,9 @@ pub(super) fn report(run: &FlowRun, outcome: &RunOutcome) -> RunReport {
     let posts = reports.iter().any(|(_, node)| node.destinations.iter().any(|dest| dest.enabled));
     // The built-in flow reports nothing but its lead's answer: nothing to gather.
     let quiet = run.mode() == RunMode::Entry && run.compiled.is_builtin() && !posts;
-    let full = if quiet { String::new() } else { full_report(run, outcome) };
+    // What the run changed, measured once, only when something reports it.
+    let changes = std::cell::LazyCell::new(|| run_changes(run));
+    let full = if quiet { String::new() } else { full_report(run, outcome, changes.as_deref()) };
     let wanted = |when: ReportWhen| match when {
         ReportWhen::Always => true,
         ReportWhen::OnSuccess => *outcome == RunOutcome::Success,
@@ -363,7 +365,8 @@ pub(super) fn report(run: &FlowRun, outcome: &RunOutcome) -> RunReport {
         run.set_node(path, NodeState::Running, None);
         // The built-in flow is today's Flock: its lead's answer is the whole report.
         if node.chat && run.mode() == RunMode::Entry && !run.compiled.is_builtin() {
-            run.ui(Event::ItemAdded(Item::Notice { id: run.item_id(), level: NoticeLevel::Info, text: chat_report(run, path, outcome) }));
+            let text = chat_report(run, path, outcome, changes.as_deref());
+            run.ui(Event::ItemAdded(Item::Notice { id: run.item_id(), level: NoticeLevel::Info, text }));
         }
         for dest in &node.destinations {
             if !dest.enabled || !wanted(dest.when.unwrap_or(node.when)) {
@@ -382,8 +385,15 @@ pub(super) fn report(run: &FlowRun, outcome: &RunOutcome) -> RunReport {
     RunReport { outcome: outcome.clone(), summary, full }
 }
 
-/// Every result that reached Report, the change in the tree and the cost.
-fn full_report(run: &FlowRun, outcome: &RunOutcome) -> String {
+/// What the run changed since it began, as `git diff --shortstat` says it:
+/// its own work, new (untracked) files included, not what was uncommitted
+/// before. `None` when nothing changed or it can't be measured.
+fn run_changes(run: &FlowRun) -> Option<String> {
+    run.measure().into_change().filter(|change| change.files > 0).map(|change| change.stat())
+}
+
+/// Every result that reached Report, the run's change and the cost.
+fn full_report(run: &FlowRun, outcome: &RunOutcome, changes: Option<&str>) -> String {
     let mut out = format!("# {} — {}\n", run.compiled.flow.name, status(outcome));
     for (path, _) in run.report_nodes() {
         for payload in run.arrived(&path, "results") {
@@ -397,7 +407,7 @@ fn full_report(run: &FlowRun, outcome: &RunOutcome) -> String {
             out.push_str(&format!("\n## {entry}\n{}\n", answer.trim()));
         }
     }
-    if let Some(changes) = git(&run.cx.cwd, &["diff", "--shortstat"]).filter(|changes| !changes.is_empty()) {
+    if let Some(changes) = changes {
         out.push_str(&format!("\nChanges: {changes}\n"));
     }
     out.push_str(&format!("\nCost: {} · {}\n", usd(run.budget().spent()), duration(run.elapsed())));
@@ -405,13 +415,13 @@ fn full_report(run: &FlowRun, outcome: &RunOutcome) -> String {
 }
 
 /// The compact chat item of entry mode: results per node, changes, cost.
-fn chat_report(run: &FlowRun, path: &NodePath, outcome: &RunOutcome) -> String {
+fn chat_report(run: &FlowRun, path: &NodePath, outcome: &RunOutcome, changes: Option<&str>) -> String {
     let mut out = format!("Report · {} — {}", run.compiled.flow.name, status(outcome));
     for payload in run.arrived(path, "results") {
         let from = payload.from.as_ref().map_or_else(|| "Result".to_owned(), |from| run.title(from));
         out.push_str(&format!("\n• {from}: {}", super::run::first_line(&payload.text, "done")));
     }
-    if let Some(changes) = git(&run.cx.cwd, &["diff", "--shortstat"]).filter(|changes| !changes.is_empty()) {
+    if let Some(changes) = changes {
         out.push_str(&format!("\n• Changes: {changes}"));
     }
     out.push_str(&format!("\n• Cost: {} · {}", usd(run.budget().spent()), duration(run.elapsed())));
