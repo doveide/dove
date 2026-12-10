@@ -2832,6 +2832,8 @@ impl Agent {
                     && !self.abort.is_aborted()
                 {
                     self.add_correction(correction);
+                    // A message that answered a pause follows its correction.
+                    self.deliver_steering();
                     continue;
                 }
             }
@@ -5057,6 +5059,13 @@ impl Agent {
     /// Save a user message (its attachments read in) and show it.
     fn add_user_input(&mut self, input: UserInput) {
         self.add_user_input_with(input, None);
+    }
+
+    /// The messages the user sent mid-step, delivered now.
+    fn deliver_steering(&mut self) {
+        while let Some(input) = self.steering.pop_front() {
+            self.add_user_input(input);
+        }
     }
 
     /// [`Self::add_user_input`], the message opening with `digest` (the

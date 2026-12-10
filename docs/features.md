@@ -502,7 +502,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     runs as a turn of its own once the turn ends (after a stop or a failure it stays in the
     conversation without running). Ctrl+Enter steers
     instead: the message is delivered at the next step boundary, calls of the current batch
-    that haven't started are skipped, and a pending approval is declined. While a turn runs
+    that haven't started are skipped, a pending approval is declined, and a guard's pause is
+    answered by it (the held step never runs; the message comes next). While a turn runs
     the composer says which is which: its hint names the two keys as the keymap binds them
     ("Enter queues", "Ctrl+Enter steers"; ⌘⏎ on macOS), and the send button sits beside Stop
     as Queue, which is what Enter does then, with the key that steers in its tooltip. Esc asks
@@ -910,7 +911,10 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     Switching a task to Always allow while it waits lets the waiting call run when Always allow
     allows it (a push still asks); a guard's pause or a question keeps waiting for you. A
     guard's pause shows in the chat as "Paused: same failing command ×3" with who it paused,
-    what tripped it, and Stop, Change approach and Continue.
+    what tripped it, and Stop, Change approach and Continue. A message you steer (Ctrl+Enter,
+    ⌘⏎ on macOS) while it waits answers the pause: the held step never runs, the agent reads
+    your message next, and the folded work says "paused · your message answered it" beside the
+    guard's name, as it says how you answered with the buttons.
   - **Tools and MCP servers:** each server with on/off, Sign in (for a remote server that isn't
     signed in or connected), Manage (its tools, its own answer for tools that read or change
     things, Edit `mcp.json`), Add a server (tested before it is added; one that answers "sign in

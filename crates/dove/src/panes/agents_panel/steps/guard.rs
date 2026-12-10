@@ -67,6 +67,31 @@ fn waits(firing: &GuardFiring) -> bool {
     firing.response == GuardResponse::Pause && firing.answer.is_none()
 }
 
+/// The answered pauses on the calls of `steps` (a folded log's chips): each
+/// guard's name and how its pause was answered ("paused · your message
+/// answered it"), so the answer stays in the chat once its log folds.
+pub(super) fn answered_pauses(steps: &[Step], items: &[Item], firings: &[GuardFiring]) -> Vec<(SharedString, Badge)> {
+    let mut calls: Vec<&ToolCall> = Vec::new();
+    for step in steps.iter().filter(|step| step.kind == ID) {
+        if let Some(Item::Tool(call)) = items.get(step.item)
+            && !calls.iter().any(|known| known.id == call.id)
+        {
+            calls.push(call);
+        }
+    }
+    calls
+        .into_iter()
+        .flat_map(|call| {
+            firings
+                .iter()
+                .filter(move |firing| firing.response == GuardResponse::Pause && firing.answer.is_some() && acts_on(firing, call))
+                .map(move |firing| {
+                    (firing.name.clone().into(), Badge::pill(crate::panes::agent::guard_outcome(firing, Some(call)), Tone::Quiet))
+                })
+        })
+        .collect()
+}
+
 /// Why it stepped in: a judge's verdict, a teammate's overlap as the
 /// correction words it ("…would conflict with Alice's work"), else the
 /// reason every place gives ([`crate::panes::agent::guard_reason`]). A
@@ -296,5 +321,22 @@ mod tests {
         let steps = with_guards(vec![step(0, End::Took(None))], &items, &[firing(Some("c1"), GuardResponse::Nudge, None)]);
         assert_eq!(lines(&steps), vec![("Ran".into(), None, End::Took(None)), ("Guard".into(), Some("nudged".into()), End::Took(None))]);
         assert!(steps[1].shows_body, "why it nudged");
+    }
+
+    #[test]
+    fn a_pause_your_message_answered_stays_in_the_folded_log() {
+        let push = call("c1", ToolKind::Execute, "$ git push origin main", ToolStatus::Failed, "Dropped by a guard before it ran.");
+        let items = vec![Item::Tool(push)];
+        let waiting = [firing(Some("c1"), GuardResponse::Pause, None)];
+        let steps = with_guards(vec![step(0, End::NeedsYou)], &items, &waiting);
+        assert!(answered_pauses(&steps, &items, &waiting).is_empty(), "a pause still open shows on its card");
+        let answered = [firing(Some("c1"), GuardResponse::Pause, Some(GuardAnswer::Message))];
+        let steps = with_guards(vec![step(0, End::Failed(None))], &items, &answered);
+        assert_eq!(lines(&steps)[1].1.as_deref(), Some("paused · your message answered it"));
+        let chips: Vec<(String, String)> = answered_pauses(&steps, &items, &answered)
+            .into_iter()
+            .map(|(name, badge)| (name.to_string(), badge.label.to_string()))
+            .collect();
+        assert_eq!(chips, [("tests before push".to_owned(), "paused · your message answered it".to_owned())]);
     }
 }

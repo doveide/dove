@@ -685,6 +685,19 @@ pub(crate) fn user_direction(firing: &GuardFiring, text: &str) -> String {
     )
 }
 
+/// The correction after the user answered a guard's pause by sending a
+/// message, which follows it as itself; `held`: the paused step was
+/// discarded before it ran.
+pub(crate) fn message_answer(firing: &GuardFiring, held: bool) -> String {
+    let step = if held { ", and dove discarded the step; nothing in it ran" } else { "" };
+    format!(
+        "<{GUARD_TAG} guard=\"{guard}\" action=\"paused\">\nA guard paused your last step ({summary}). The user answered \
+         the pause with the message that follows{step}. Take their message as the direction.\n</{GUARD_TAG}>",
+        guard = firing.guard,
+        summary = firing.summary,
+    )
+}
+
 /// The question of a pause.
 pub(crate) fn pause_question(firing: &GuardFiring, agent: Option<&str>) -> (String, String) {
     let who = agent.unwrap_or("The agent");
