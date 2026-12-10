@@ -102,12 +102,12 @@ impl AgentsPage {
         let id = card.id;
         let hovered = self.hovered == Some(id);
         let working = task.column == Column::Working;
+        // Paused by you (Pause all from here, the status bar or the tray, or
+        // one agent by name): it says so, with Resume right on the card.
+        let resumable = mark != Mark::Allowed && !crate::tasks::paused(&session, cx).is_empty();
         let banner = match (mark, card.phase) {
             (Mark::Allowed, _) => Some((IconName::Check, t.green, "Allowed · moved from Needs you")),
-            // "Pause all agents" (or one paused by name) from its ⋯ menu.
-            _ if !crate::tasks::paused(&session, cx).is_empty() => {
-                Some((IconName::Pause, t.text_muted, "Paused by you · Resume agents in ⋯"))
-            }
+            _ if resumable => Some((IconName::Pause, t.text_secondary, "Paused by you")),
             // Held before it began (the budget), it isn't planning yet.
             (_, Phase::Planning) if working && card.stall.is_none() => {
                 Some((IconName::Sparkles, t.purple, "Planning · splitting it into steps"))
@@ -122,6 +122,14 @@ impl AgentsPage {
         let flow_section = crate::flow_runs::task::card_ask(&session, cx).or_else(|| crate::flow_runs::paused::card_foot(&session, cx));
         let section = if paused.is_some() || flow_section.is_some() { None } else { section };
         let ready = task.column == Column::ReadyToReview && section.is_none() && flow_section.is_none();
+        let resume = resumable.then(|| {
+            let s = session.clone();
+            div().flex_1().flex().justify_end().child(
+                Btn::new(SharedString::from(format!("resume-paused-{}", session.entity_id())), "Resume")
+                    .small()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.resume(&s, cx))),
+            )
+        });
         let mut body = div()
             .id(("task-card", id.as_u64()))
             .flex()
@@ -170,7 +178,8 @@ impl AgentsPage {
                         .items_center()
                         .gap(px(6.))
                         .child(Icon::new(icon).size(px(13.)).text_color(color))
-                        .child(div().text_size(px(11.5)).text_color(color).child(label)),
+                        .child(div().text_size(px(11.5)).text_color(color).child(label))
+                        .children(resume),
                 )
             })
             .when_some(paused, |this, line| {

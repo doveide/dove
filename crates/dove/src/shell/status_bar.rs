@@ -29,10 +29,11 @@ pub struct StatusInfo {
     pub branch: Option<(SharedString, usize, usize)>,
     /// Errors and warnings; `None` with no project open (no item at all).
     pub problems: Option<(usize, usize)>,
-    /// Agents working, tasks waiting for a free slot (Settings › Agents ›
-    /// Tasks at once), and tasks waiting on you; then tasks of the other
-    /// projects waiting on you.
+    /// Agents working, agents you paused, tasks waiting for a free slot
+    /// (Settings › Agents › Tasks at once), and tasks waiting on you; then
+    /// tasks of the other projects waiting on you.
     pub working: usize,
+    pub paused: usize,
     pub waiting: usize,
     pub needs_you: usize,
     pub needs_elsewhere: usize,
@@ -61,6 +62,7 @@ impl StatusInfo {
             branch: None,
             problems: None,
             working: 0,
+            paused: 0,
             waiting: 0,
             needs_you: 0,
             needs_elsewhere: 0,
@@ -102,6 +104,42 @@ fn popup_name(popup: Popup) -> &'static str {
         Popup::Servers => "Servers running",
         _ => "Status",
     }
+}
+
+/// What the agents item says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgentsPart {
+    Working,
+    /// Paused by you: on a task, not at work until you resume them.
+    Paused,
+    Waiting,
+    NeedsYou,
+}
+
+/// The agents item's parts, in order: "1 agent working" ("1 working" in a
+/// compact bar), "1 paused", "2 waiting", "1 needs you"; none counted, no
+/// part.
+fn agents_parts(working: usize, paused: usize, waiting: usize, needs_you: usize, compact: bool) -> Vec<(AgentsPart, String)> {
+    let working = match working {
+        0 => None,
+        count if compact => Some(format!("{count} working")),
+        1 => Some("1 agent working".to_string()),
+        count => Some(format!("{count} agents working")),
+    };
+    let needs_you = match needs_you {
+        0 => None,
+        1 => Some("1 needs you".to_string()),
+        count => Some(format!("{count} need you")),
+    };
+    [
+        (AgentsPart::Working, working),
+        (AgentsPart::Paused, (paused > 0).then(|| format!("{paused} paused"))),
+        (AgentsPart::Waiting, (waiting > 0).then(|| format!("{waiting} waiting"))),
+        (AgentsPart::NeedsYou, needs_you),
+    ]
+    .into_iter()
+    .filter_map(|(part, text)| Some((part, text?)))
+    .collect()
 }
 
 /// A clickable item: hover lifts it a little, its popup open presses it.
@@ -158,6 +196,7 @@ impl RenderOnce for StatusBar {
             branch,
             problems,
             working,
+            paused,
             waiting,
             needs_you,
             needs_elsewhere,
@@ -182,7 +221,7 @@ impl RenderOnce for StatusBar {
             cursor
         };
         let language = language.filter(|_| !fit.icon_tabs);
-        let (working, waiting) = if fit.icon_tabs { (0, 0) } else { (working, waiting) };
+        let (working, paused, waiting) = if fit.icon_tabs { (0, 0, 0) } else { (working, paused, waiting) };
         let info = (&popups, open);
         let problems = problems.map(|(errors, warnings)| {
             let name = match (errors, warnings) {
@@ -210,13 +249,10 @@ impl RenderOnce for StatusBar {
                     }
                 })
         });
-        let agents = (working > 0 || waiting > 0 || needs_you > 0).then(|| {
-            let label = [(working, "working"), (waiting, "waiting"), (needs_you, "need you")]
-                .iter()
-                .filter(|(count, _)| *count > 0)
-                .map(|(count, what)| format!("{count} {what}"))
-                .collect::<Vec<_>>()
-                .join(", ");
+        let parts = agents_parts(working, paused, waiting, needs_you, fit.compact_bar);
+        let agents = (!parts.is_empty()).then(|| {
+            let label =
+                agents_parts(working, paused, waiting, needs_you, true).into_iter().map(|(_, text)| text).collect::<Vec<_>>().join(", ");
             let hover = t.veil(0x14);
             item("status-agents", Popup::Agents, info, &anchors.agents, &t)
                 .aria_label(label)
@@ -233,25 +269,17 @@ impl RenderOnce for StatusBar {
                             this.py(px(2.)).px(px(8.)).rounded(px(6.)).bg(t.veil(0x0d)).hover(move |this| this.bg(hover))
                         })
                         .when(fit.compact_bar, |this| this.gap(px(5.)))
-                        .when(working > 0, |this| {
-                            this.child(kit::dot(t.green)).child(div().text_color(t.text_secondary).child(if fit.compact_bar {
-                                format!("{working} working")
-                            } else if working == 1 {
-                                "1 agent working".to_string()
-                            } else {
-                                format!("{working} agents working")
-                            }))
-                        })
-                        .when(waiting > 0, |this| {
-                            this.child(kit::dot(t.text_muted)).child(div().text_color(t.text_secondary).child(format!("{waiting} waiting")))
-                        })
-                        .when(needs_you > 0, |this| {
-                            this.child(kit::dot(t.yellow)).child(div().text_color(t.yellow).child(if needs_you == 1 {
-                                "1 needs you".to_string()
-                            } else {
-                                format!("{needs_you} need you")
-                            }))
-                        }),
+                        .children(parts.into_iter().flat_map(|(part, text)| {
+                            let (mark, color) = match part {
+                                AgentsPart::Working => (kit::dot(t.green).into_any_element(), t.text_secondary),
+                                AgentsPart::Paused => {
+                                    (Icon::new(IconName::Pause).size(px(11.)).text_color(t.text_muted).into_any_element(), t.text_secondary)
+                                }
+                                AgentsPart::Waiting => (kit::dot(t.text_muted).into_any_element(), t.text_secondary),
+                                AgentsPart::NeedsYou => (kit::dot(t.yellow).into_any_element(), t.yellow),
+                            };
+                            [mark, div().text_color(color).child(text).into_any_element()]
+                        })),
                 )
         });
         // Tasks of other projects waiting on you (#290): the bar says so
@@ -371,5 +399,21 @@ impl RenderOnce for StatusBar {
             .when_some(language, |this, language| {
                 this.child(plain("status-language", Popup::Language, language, info, &anchors.language, &t))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AgentsPart, agents_parts};
+
+    /// #349: a task you paused reads "1 paused", not "1 agent working".
+    #[test]
+    fn paused_agents_read_as_paused_not_working() {
+        let texts = |parts: Vec<(AgentsPart, String)>| parts.into_iter().map(|(_, text)| text).collect::<Vec<_>>();
+        assert_eq!(texts(agents_parts(1, 0, 0, 0, false)), ["1 agent working"]);
+        assert_eq!(agents_parts(0, 1, 0, 0, false), [(AgentsPart::Paused, "1 paused".to_string())]);
+        assert_eq!(texts(agents_parts(2, 3, 1, 1, false)), ["2 agents working", "3 paused", "1 waiting", "1 needs you"]);
+        assert_eq!(texts(agents_parts(2, 1, 0, 2, true)), ["2 working", "1 paused", "2 need you"]);
+        assert!(agents_parts(0, 0, 0, 0, false).is_empty(), "nothing to count: no item");
     }
 }

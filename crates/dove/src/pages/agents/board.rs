@@ -275,6 +275,9 @@ pub enum Stall {
     /// This month's spend reached the budget set in Settings
     /// ([`crate::tasks::budget`] holds the task).
     Budget,
+    /// You paused it (Pause all): its agents wait for your Resume
+    /// ([`crate::tasks::pause`]).
+    Paused,
 }
 
 impl Stall {
@@ -285,13 +288,14 @@ impl Stall {
     }
 
     /// "waiting for connection", "timed out after 300 s", "answer broke
-    /// off", "rate limited", "limit reached", "budget reached".
+    /// off", "rate limited", "limit reached", "budget reached", "by you".
     pub fn reason(self) -> String {
         match self {
             Self::Retrying(FailureKind::Connect) => "waiting for connection".into(),
             Self::Retrying(kind) => kind.to_string(),
             Self::Limit => "limit reached".into(),
             Self::Budget => "budget reached".into(),
+            Self::Paused => "by you".into(),
         }
     }
 }

@@ -1130,7 +1130,10 @@ fn card(task: TaskSummary, today: chrono::NaiveDate, now: SystemTime, times: &Ha
             _ => None,
         })
     });
-    let stall = budget.or(stall.flatten().flatten());
+    // You paused it: its agents wait for your Resume, whatever its lead
+    // last said (#349).
+    let paused = (session.is_working() && tasks::paused(&task.session, cx).all).then(|| (board::Stall::Paused, String::new()));
+    let stall = budget.or(paused).or(stall.flatten().flatten());
     // Its chat's creation and last change when it has one (a task dove
     // reopened keeps its age and day), else its events in this run.
     let at = |ms: i64| SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(u64::try_from(ms).unwrap_or(0));

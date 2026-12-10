@@ -36,18 +36,22 @@ impl AgentsPage {
         let t = tokens(cx);
         let narrow = crate::narrow::Fit::of(window).board_tabs;
         let project = self.deps.project.read(cx);
-        let (working, needs) = tasks::counts_of(Some(project.root()), cx);
+        let tasks::Counts { working, paused, needs } = tasks::counts_of(Some(project.root()), cx);
         // Tasks held by Tasks at once sit in Working but nothing works on them.
         let waiting = tasks::waiting_of(Some(project.root()), cx);
         let project = project.name();
+        // Agents you paused sit in Working too, not at work (#349).
+        let paused_note = if paused > 0 { format!(" · {paused} paused") } else { String::new() };
         let state = if loading {
             "loading tasks".to_string()
         } else if total == 0 {
             "no tasks yet".to_string()
         } else if working > 0 && waiting > 0 {
-            format!("{working} {} working · {waiting} waiting", if working == 1 { "agent" } else { "agents" })
+            format!("{working} {} working{paused_note} · {waiting} waiting", if working == 1 { "agent" } else { "agents" })
         } else if working > 0 {
-            format!("{working} {} working", if working == 1 { "agent" } else { "agents" })
+            format!("{working} {} working{paused_note}", if working == 1 { "agent" } else { "agents" })
+        } else if paused > 0 {
+            format!("{paused} paused")
         } else if needs > 0 {
             format!("{needs} {} you", if needs == 1 { "needs" } else { "need" })
         } else if waiting > 0 {
@@ -301,6 +305,10 @@ impl AgentsPage {
         let mut limited = false;
         for card in cards {
             let Some((stall, text)) = &card.stall else { continue };
+            // Paused by you: nothing failed, nothing to retry.
+            if *stall == board::Stall::Paused {
+                continue;
+            }
             // The agents on a working task wait on the provider; a task
             // that needs you waits on you first.
             if card.task.column == Column::Working {

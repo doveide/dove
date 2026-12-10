@@ -2116,6 +2116,21 @@ mod tests {
         assert_eq!(took_label(Duration::from_secs(100)), "1m 40s");
     }
 
+    /// #349: a log at work that you paused says so, and its time stops at
+    /// the pause.
+    #[test]
+    fn a_paused_log_says_paused_and_stops_its_clock() {
+        let read = |path: &str| Item::Tool(call(ToolKind::Read, &format!("read: {path}"), Some(path), ToolStatus::Done));
+        let items = [read("gutter.rs"), read("settings.rs")];
+        let times: Vec<SystemTime> = (0..items.len() as u64).map(at).collect();
+        let steps = steps_of(&items, &times, true, &[]);
+        // Paused at 13m 21s: later frames measure to the pause, not to now.
+        let paused_at = at(801);
+        let took = steps::span(&items, &times, 0..items.len(), true, paused_at);
+        assert_eq!(steps::paused_header(&steps, &items, true, took), ("Paused after 13m 21s".to_string(), " · 2 steps".to_string()));
+        assert_eq!(header(&steps, &items, true, true, took).0, "Working 13m 21s", "not paused: still working");
+    }
+
     #[test]
     fn a_call_behind_one_asking_you_waits_on_you_too() {
         let asking = call(ToolKind::Execute, "$ git push", None, ToolStatus::Pending);

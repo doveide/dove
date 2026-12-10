@@ -252,6 +252,24 @@ impl TaskView {
         Some(notice(t.text_secondary, IconName::CircleStop, 15., "Stopped by you".into(), line, buttons, t))
     }
 
+    /// The card under the lead's log at work while you paused the task
+    /// (#349): "Paused by you", what that means, and Resume.
+    pub(in crate::panes::agents_panel) fn paused_card(
+        &mut self,
+        from: From,
+        paused: bool,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !paused || from != From::Shown || self.agent.is_some() {
+            return None;
+        }
+        let resume =
+            Btn::new("chat-paused-resume", "Resume").primary().on_click(cx.listener(|this, _, window, cx| this.resume_all(window, cx)));
+        let line = "Its agents stop before their next step and go on from there when you resume.".to_string();
+        Some(notice(t.text_secondary, IconName::Pause, 15., "Paused by you".into(), Some(line), vec![resume], t))
+    }
+
     /// The unfinished changes `shown`'s stopped agents saved, read the
     /// first time the card of stop `key` asks.
     fn saved_changes(&mut self, key: (EntityId, usize), shown: &Entity<AgentSession>, cx: &App) -> Vec<SavedChange> {

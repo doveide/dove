@@ -3048,7 +3048,7 @@ impl Workspace {
             ViewKind::Run => Some(ViewTab::Run),
             ViewKind::Flow | ViewKind::Profiler | ViewKind::Settings => None,
         };
-        let (_, needs_you) = tasks::counts_of(Some(project.root()), cx);
+        let needs_you = tasks::counts_of(Some(project.root()), cx).needs;
         let branch = project.git().map(|git| SharedString::from(git.branch.name.clone()));
         TopBarInfo {
             project: Some((name, letter, color)),
@@ -3086,7 +3086,7 @@ impl Workspace {
         }
         let project = self.project.read(cx);
         let branch = project.git().map(|git| (SharedString::from(git.branch.name.clone()), git.branch.ahead, git.branch.behind));
-        let (working, needs_you) = tasks::counts_of(Some(project.root()), cx);
+        let tasks::Counts { working, paused, needs: needs_you } = tasks::counts_of(Some(project.root()), cx);
         // The file's items show in the views with an editor (the Code and
         // Changes views, as the design has it), not over Settings or Flows.
         let editor_shown = matches!(self.views.current(), ViewKind::Code | ViewKind::Changes);
@@ -3110,6 +3110,7 @@ impl Workspace {
             branch,
             problems: Some(problems::counts(cx)),
             working,
+            paused,
             waiting: tasks::waiting_of(Some(project.root()), cx),
             needs_you,
             needs_elsewhere: tasks::needs_elsewhere(project.root(), cx),

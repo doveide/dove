@@ -21,7 +21,7 @@ use gpui_kit::*;
 
 use super::{
     At, Badge, Body, End, Facts, GroupLine, LONG, Object, Step, Tone, agents, console, group_line, groups, guard, header, icon_size, kind,
-    span, steps, thought, took_label,
+    paused_header, span, steps, thought, took_label,
 };
 use crate::{
     kit::{Control as _, role_icon},
@@ -69,6 +69,18 @@ impl TaskView {
         let key = (from, range.start);
         let toggled = self.logs_toggled.get(&key).copied();
         let all = self.all_steps.contains(&key);
+        // You paused it (#349): its clock stops at the pause, and the
+        // lead's log says so, with Resume.
+        let paused_since = live
+            .then(|| {
+                let agent = match from {
+                    From::Shown => self.agent.as_deref().map(str::to_string),
+                    From::Agent(ix) => self.session.read(cx).subagents().get(ix).map(|agent| agent.name.clone()),
+                };
+                let since = crate::tasks::paused(&self.session, cx).since;
+                since.filter(|_| crate::tasks::held(&self.session, agent.as_deref().unwrap_or_default(), cx))
+            })
+            .flatten();
         let (model, open, stopped, run_stopped, waiting) = {
             let session = source.read(cx);
             let items = session.items();
@@ -97,8 +109,9 @@ impl TaskView {
                 && last_of_turn(items, range.end);
             let stopped = run_stopped || (!live && !waiting && super::turn_stopped(&steps, items));
             let open = toggled.unwrap_or(live || stopped || waiting);
-            let took = span(items, session.times(), range.clone(), live, SystemTime::now());
-            let (title, rest) = header(&steps, items, live, open, took);
+            let took = span(items, session.times(), range.clone(), live, paused_since.unwrap_or_else(SystemTime::now));
+            let (title, rest) =
+                if paused_since.is_some() { paused_header(&steps, items, open, took) } else { header(&steps, items, live, open, took) };
             let folded = (open && steps.len() >= LONG && !all).then(|| {
                 // By kind, thoughts stay out (frame cell 33): "Show all" has them.
                 groups(&steps, items)
@@ -130,7 +143,8 @@ impl TaskView {
             (Model { steps, title, rest, groups: folded, chips, bodies }, open, stopped, run_stopped, waiting)
         };
         let stop_card = if stopped { self.stopped_card(from, range.clone(), run_stopped, t, cx) } else { None };
-        if live {
+        let stop_card = stop_card.or_else(|| self.paused_card(from, paused_since.is_some(), t, cx));
+        if live && paused_since.is_none() {
             self.redraw_in(Duration::from_secs(1), cx);
         }
         let role = match from {
@@ -151,7 +165,8 @@ impl TaskView {
             .hover(move |this| this.bg(hover))
             .child(div().flex_none().w(px(14.)).flex().justify_center().child(chevron(open, t)))
             .children(role.map(|role| role_icon(role, 13., t)))
-            .when(live && !waiting, |this| this.child(crate::kit::spinner(13., t.blue)))
+            .when(live && !waiting && paused_since.is_none(), |this| this.child(crate::kit::spinner(13., t.blue)))
+            .when(paused_since.is_some() && !waiting, |this| this.child(Icon::new(IconName::Pause).size(px(13.)).text_color(t.text_muted)))
             .child(
                 div()
                     .flex_none()
