@@ -15,6 +15,9 @@ mod net;
 #[cfg(test)]
 mod tests;
 
+#[cfg(fuzzing)]
+pub use frame::fuzz;
+
 use std::fmt;
 use std::io::Write as _;
 use std::path::Path;

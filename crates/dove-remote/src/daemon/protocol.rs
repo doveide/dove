@@ -205,6 +205,47 @@ pub(crate) fn parse_control<T: DeserializeOwned>(json: &[u8]) -> io::Result<T> {
     serde_json::from_slice(json).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+/// What the fuzz targets in `fuzz/` call.
+#[cfg(fuzzing)]
+pub mod fuzz {
+    use std::fmt::Debug;
+
+    use super::*;
+
+    /// Bytes from the other end of a daemon connection, read frame by frame
+    /// as the daemon and the client read them. Every frame and message that
+    /// reads writes back to the same one.
+    pub fn stream(mut data: &[u8]) {
+        while let Ok(Some(frame)) = read_frame(&mut data) {
+            match frame {
+                Frame::Control(json) => {
+                    if let Ok(msg) = parse_control::<ClientMsg>(&json) {
+                        round_trip(&msg);
+                    }
+                    if let Ok(msg) = parse_control::<ServerMsg>(&json) {
+                        round_trip(&msg);
+                    }
+                }
+                Frame::Data(bytes) => {
+                    let mut wire = Vec::new();
+                    write_data(&mut wire, &bytes).expect("a data frame that was read can be written");
+                    assert_eq!(read_frame(&mut wire.as_slice()).unwrap(), Some(Frame::Data(bytes)));
+                }
+            }
+        }
+    }
+
+    fn round_trip<T: Serialize + DeserializeOwned + PartialEq + Debug>(msg: &T) {
+        let mut wire = Vec::new();
+        if write_control(&mut wire, msg).is_err() {
+            // Larger than a frame once written; the writer refuses it.
+            return;
+        }
+        let Some(Frame::Control(json)) = read_frame(&mut wire.as_slice()).unwrap() else { panic!("a control frame read back as data") };
+        assert_eq!(&parse_control::<T>(&json).expect("a written message reads back"), msg);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

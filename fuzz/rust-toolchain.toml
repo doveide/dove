@@ -1,0 +1,5 @@
+# cargo-fuzz needs nightly (sanitizer coverage). Pinned so a new nightly can't
+# break the fuzz job; bump the date on purpose.
+[toolchain]
+channel = "nightly-2026-12-08"
+profile = "minimal"

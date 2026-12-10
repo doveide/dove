@@ -1,0 +1,72 @@
+# Fuzzing (fuzz/, cargo-fuzz): every target for a minute on each pull request,
+# and for twenty minutes every night. Linux x64 only: libFuzzer under MSVC
+# isn't worth the upkeep. Not a required check; a crash it finds becomes a
+# fix and a regression test in the crate it was found in.
+name: Fuzz
+
+on:
+  pull_request:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds per target
+        default: "1200"
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  fuzz:
+    name: Fuzz
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v5
+
+      # The nightly pinned in fuzz/rust-toolchain.toml.
+      - name: Toolchain
+        working-directory: fuzz
+        run: rustup toolchain install
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+          save-if: ${{ github.event_name != 'pull_request' }}
+
+      # The corpus grows night by night; pull requests start from the latest
+      # one and don't save theirs.
+      - name: Restore the corpus
+        uses: actions/cache/restore@v4
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+
+      - name: Fuzz
+        run: fuzz/fuzz.sh "${{ github.event_name == 'pull_request' && '60' || inputs.seconds || '1200' }}"
+
+      - name: Save the corpus
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        uses: actions/cache/save@v4
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+
+      - name: Upload crashes
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+          if-no-files-found: ignore

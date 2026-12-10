@@ -35,6 +35,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 pub use client::{AttachEvent, AttachLink, Attachment, Client, DaemonInfo};
+#[cfg(fuzzing)]
+pub use protocol::fuzz;
 pub use protocol::{PROTOCOL_VERSION, SessionInfo, SpawnSpec};
 pub use server::ServerHandle;
 

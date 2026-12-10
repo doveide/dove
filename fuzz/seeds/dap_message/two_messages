@@ -1,0 +1,5 @@
+Content-Length: 46
+
+{"seq":1,"type":"event","event":"initialized"}Content-Length: 91
+
+{"seq":2,"type":"response","request_seq":1,"success":true,"command":"initialize","body":{}}

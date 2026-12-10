@@ -1,0 +1,1 @@
+{"t": "agents", "agents": [{"name": "Flock", "role": "lead", "lead": true, "status": "working", "task": "Fix the parser", "activity": "edit: src/a.rs", "files": ["src/a.rs"]}]}

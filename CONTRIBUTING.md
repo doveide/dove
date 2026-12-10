@@ -111,9 +111,42 @@ live in dove's own crates, and then:
   target/debug/dove-ctl auto '{"cmd":"action","name":"dove::OpenSettings"}' '{"cmd":"screenshot","path":"/tmp/dove.png"}'
   ```
 
-- Fuzzing of the parsers that read bytes from outside dove is tracked in
-  [#103](https://github.com/doveide/dove/issues/103); this section will say how to add a target
-  once the `fuzz/` crate exists.
+### Fuzzing
+
+`fuzz/` fuzzes the code that reads bytes dove didn't write: Live Share frames and invite links,
+teammates' payloads, the terminal daemon's protocol, debug adapters' and language servers' message
+framing, and diffs. It is a [cargo-fuzz](https://appsec.guide/docs/fuzzing/rust/cargo-fuzz/)
+workspace of its own, on the nightly pinned in `fuzz/rust-toolchain.toml`. CI runs every target
+for a minute on each pull request and for twenty minutes each night (`.github/workflows/fuzz.yml`,
+Linux x64).
+
+```sh
+cargo install cargo-fuzz
+fuzz/fuzz.sh 60                    # every target for a minute
+fuzz/fuzz.sh 600 share_frame       # one target for ten minutes
+cd fuzz && cargo fuzz run share_frame artifacts/share_frame/crash-…   # run a crash again
+```
+
+New inputs collect in `fuzz/corpus/<target>/` and crashes in `fuzz/artifacts/<target>/`, neither
+in git. `fuzz/seeds/<target>/` holds the inputs each run starts from.
+
+To add a target:
+
+1. Write `fuzz/fuzz_targets/<crate>_<what>.rs` and add a `[[bin]]` for it to `fuzz/Cargo.toml`.
+   Call the crate's public API. For code the crate doesn't export, add a `#[cfg(fuzzing)] pub mod
+   fuzz` next to it (`cargo fuzz` builds with `--cfg fuzzing`) and export that.
+2. Check answers, not only crashes: what is read writes back the same, a round trip gives back the
+   input. `Err` or `None` for bad input is correct; a panic, a hang, or an allocation out of
+   proportion to the input is a finding.
+3. Put a few real inputs in `fuzz/seeds/<target>/` (the crate's tests have them) and the format's
+   keywords in `fuzz/dicts/`.
+4. Add a line to the table in `fuzz/fuzz.sh`: AddressSanitizer (`address`) when the code reaches C
+   or `unsafe`, `none` otherwise.
+
+`fuzz/Cargo.lock` started as a copy of the root one, so the targets build against the versions dove
+ships. After a dependency change, copy the root lock file over it again.
+
+A crash the fuzzer finds becomes a fix and a regression test in the crate it was found in.
 
 ## Pull requests
 

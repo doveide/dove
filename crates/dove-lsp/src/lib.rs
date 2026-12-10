@@ -36,6 +36,8 @@ pub mod registry;
 mod server;
 mod transport;
 mod uri;
+#[cfg(fuzzing)]
+pub use transport::fuzz;
 
 #[cfg(test)]
 mod fake;

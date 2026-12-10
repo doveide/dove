@@ -25,8 +25,9 @@ members = [
     "crates/dove-os",
 ]
 default-members = ["crates/dove"]
-# The vendored crates are patches of dependencies, not workspace members.
-exclude = ["vendor"]
+# The vendored crates are patches of dependencies, not workspace members. The
+# fuzz targets are a workspace of their own, built with nightly (see fuzz/).
+exclude = ["vendor", "fuzz"]
 
 [workspace.package]
 version = "0.1.2"
@@ -41,6 +42,11 @@ publish = false
 type_complexity = "allow"
 too_many_arguments = "allow"
 large_enum_variant = "allow"
+
+# cargo-fuzz builds with `--cfg fuzzing`; the hooks the fuzz targets call are
+# behind it.
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [workspace.dependencies]
 # Every OS primitive (processes, notifications, tray, trash, windows, input...) behind one API.
