@@ -977,7 +977,10 @@ impl Composer {
             }
             VoiceEvent::Error(message) => {
                 self.dictation = None;
-                notify(window, cx, NoticeLevel::Error, message);
+                // Refused by macOS: the toast opens the microphone's pane.
+                if !crate::system_permissions::microphone_refused(message.clone().into(), window, cx) {
+                    notify(window, cx, NoticeLevel::Error, message);
+                }
                 self.focus(window, cx);
                 cx.notify();
             }

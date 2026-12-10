@@ -186,7 +186,7 @@ impl SettingsView {
                             cx,
                         )),
                 )
-                .children(PAGES.iter().map(|page| {
+                .children(PAGES.iter().filter(|page| page.id.shown()).map(|page| {
                     let id = page.id;
                     let selected = self.page == id;
                     let open = open.clone();

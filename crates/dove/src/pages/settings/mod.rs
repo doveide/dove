@@ -21,6 +21,7 @@ pub mod keys;
 pub mod kit;
 pub mod kit_more;
 pub mod notifications;
+pub mod permissions;
 mod picker;
 pub mod projects;
 pub mod restart;
@@ -63,6 +64,7 @@ pub const PANEL_NAME: &str = "dove.page.settings";
 pub const PAGES: &[&PageDef] = &[
     &general::PAGE,
     &notifications::PAGE,
+    &permissions::PAGE,
     &appearance::PAGE,
     &editor::PAGE,
     &terminal::PAGE,
@@ -128,7 +130,7 @@ pub struct SettingsView {
 impl SettingsView {
     pub fn new(deps: PaneDeps, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.subscribe_in(&search, window, |this, input, event: &InputEvent, _, cx| {
                 if let InputEvent::Change = event {
                     this.query = input.read(cx).value().trim().to_string();
@@ -138,6 +140,10 @@ impl SettingsView {
             }),
             cx.observe_global::<store::Changed>(|_, cx| cx.notify()),
         ];
+        // Settings › Permissions' rows turn on as macOS reports them.
+        if let Some(permissions) = crate::system_permissions::Permissions::global(cx) {
+            subscriptions.push(cx.observe(&permissions, |_, _, cx| cx.notify()));
+        }
         let watch = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(WATCH_EVERY).await;
@@ -175,7 +181,7 @@ impl SettingsView {
         if back != ViewKind::Settings {
             self.back = back;
         }
-        self.page = page;
+        self.set_page(page, cx);
         self.clear_search(window, cx);
         self.goto.set(at.map(|at| (at, Instant::now() + GOTO_HOLD)));
         // Files edited elsewhere (a pull, another editor) apply now.
@@ -223,11 +229,19 @@ impl SettingsView {
     }
 
     fn pick(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
-        self.page = page;
+        self.set_page(page, cx);
         rules::close(cx);
         self.clear_search(window, cx);
         kit::Popup::close(cx);
         cx.notify();
+    }
+
+    /// Settings › Permissions checks macOS again each time it is opened.
+    fn set_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.page = page;
+        if page == Page::Permissions {
+            crate::system_permissions::Permissions::refresh_global(cx);
+        }
     }
 
     /// The project whose own settings the page shows, if any: the one the
@@ -302,6 +316,7 @@ impl SettingsView {
     fn matches(&self, cx: &App) -> Vec<(&'static PageDef, Vec<&'static Setting>)> {
         PAGES
             .iter()
+            .filter(|page| page.id.shown())
             .map(|page| {
                 let found = Self::shown_settings(page, cx)
                     .filter(|setting| match setting.control {
@@ -422,53 +437,54 @@ impl SettingsView {
                         cx,
                     )),
             );
-        let pages = div().flex().flex_col().gap(px(1.)).px(px(8.)).py(px(4.)).children(PAGES.iter().map(|page| {
-            let id = page.id;
-            let count = counts.as_ref().and_then(|counts| counts.iter().find(|(page, _)| *page == id)).map(|(_, n)| *n);
-            let selected = counts.is_none() && self.page == id;
-            let dim = count == Some(0);
-            div()
-                .id(ElementId::Name(format!("settings-nav-{}", page.title).into()))
-                .control(
-                    gpui_kit::accesskit::Role::Tab,
-                    match count {
-                        Some(n) => format!("{}, {n} found", page.title),
-                        None => page.title.to_string(),
-                    },
-                    &t,
-                )
-                .aria_selected(selected)
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(9.))
-                .h(px(30.))
-                .px(px(10.))
-                .rounded(px(7.))
-                .cursor_pointer()
-                .when(selected, |this| this.bg(with_alpha(t.blue, 0x2e)))
-                .when(!selected, |this| this.hover(|this| this.bg(t.veil(0x0a))))
-                .on_click(cx.listener(move |this, _, window, cx| this.pick(id, window, cx)))
-                .child(nav_icon(id, page.icon, if dim { t.text_faint } else { t.text_secondary }))
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .line_height(px(16.))
-                        .when(selected, |this| this.font_weight(FontWeight::MEDIUM))
-                        .text_color(if dim { t.text_faint } else { t.text })
-                        .child(page.title),
-                )
-                .child(div().flex_1())
-                .when_some(count, |this, n| {
-                    this.child(
-                        div()
-                            .text_size(px(11.5))
-                            .line_height(px(14.))
-                            .text_color(if dim { t.text_faint } else { t.text_secondary })
-                            .child(n.to_string()),
+        let pages =
+            div().flex().flex_col().gap(px(1.)).px(px(8.)).py(px(4.)).children(PAGES.iter().filter(|page| page.id.shown()).map(|page| {
+                let id = page.id;
+                let count = counts.as_ref().and_then(|counts| counts.iter().find(|(page, _)| *page == id)).map(|(_, n)| *n);
+                let selected = counts.is_none() && self.page == id;
+                let dim = count == Some(0);
+                div()
+                    .id(ElementId::Name(format!("settings-nav-{}", page.title).into()))
+                    .control(
+                        gpui_kit::accesskit::Role::Tab,
+                        match count {
+                            Some(n) => format!("{}, {n} found", page.title),
+                            None => page.title.to_string(),
+                        },
+                        &t,
                     )
-                })
-        }));
+                    .aria_selected(selected)
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(9.))
+                    .h(px(30.))
+                    .px(px(10.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .when(selected, |this| this.bg(with_alpha(t.blue, 0x2e)))
+                    .when(!selected, |this| this.hover(|this| this.bg(t.veil(0x0a))))
+                    .on_click(cx.listener(move |this, _, window, cx| this.pick(id, window, cx)))
+                    .child(nav_icon(id, page.icon, if dim { t.text_faint } else { t.text_secondary }))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .line_height(px(16.))
+                            .when(selected, |this| this.font_weight(FontWeight::MEDIUM))
+                            .text_color(if dim { t.text_faint } else { t.text })
+                            .child(page.title),
+                    )
+                    .child(div().flex_1())
+                    .when_some(count, |this, n| {
+                        this.child(
+                            div()
+                                .text_size(px(11.5))
+                                .line_height(px(14.))
+                                .text_color(if dim { t.text_faint } else { t.text_secondary })
+                                .child(n.to_string()),
+                        )
+                    })
+            }));
         let foot_link = |id: &'static str, icon: IconName, text: &'static str| {
             div()
                 .id(id)
@@ -860,7 +876,7 @@ impl SettingsView {
 fn nav_icon_size(page: Page) -> f32 {
     match page {
         Page::General | Page::Agents | Page::Tools => 19.,
-        Page::Notifications => 16.,
+        Page::Notifications | Page::Permissions => 16.,
         Page::Appearance | Page::Keys | Page::Spending => 15.,
         Page::Git | Page::Projects | Page::About => 14.,
         Page::Terminal | Page::Ai => 13.,

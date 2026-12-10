@@ -56,6 +56,7 @@ mod servers;
 mod settings;
 mod shell;
 mod spending;
+mod system_permissions;
 mod tasks;
 mod theme;
 mod tool_watch;
@@ -251,6 +252,8 @@ fn main() {
         // agents spend.
         notify::init(cx);
         spending::init(cx);
+        // macOS's permissions: checked now and as windows become active.
+        system_permissions::Permissions::init(cx);
         // "Run #21 failed at Run tests".
         flow_runs::notices::init(cx);
         // Runs past 90 days, also of flows deleted since.

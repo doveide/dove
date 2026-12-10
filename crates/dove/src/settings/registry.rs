@@ -51,6 +51,8 @@ use crate::settings::store::RowCx;
 pub enum Page {
     General,
     Notifications,
+    /// macOS only ([`Page::shown`]).
+    Permissions,
     Appearance,
     Editor,
     Terminal,
@@ -68,6 +70,12 @@ impl Page {
     /// The page's declaration.
     pub fn def(self) -> &'static PageDef {
         pages().iter().find(|page| page.id == self).copied().expect("every page is declared")
+    }
+
+    /// Whether this Dove lists the page: Permissions only on macOS, where
+    /// the OS asks the user for them.
+    pub fn shown(self) -> bool {
+        self != Page::Permissions || dove_os::privacy::supported()
     }
 }
 
@@ -479,7 +487,8 @@ mod tests {
     #[test]
     fn pages_are_listed_once_in_the_navigations_order() {
         use Page::*;
-        let order = [General, Notifications, Appearance, Editor, Terminal, Ai, Agents, Spending, Tools, Git, Keys, Projects, About];
+        let order =
+            [General, Notifications, Permissions, Appearance, Editor, Terminal, Ai, Agents, Spending, Tools, Git, Keys, Projects, About];
         assert_eq!(pages().iter().map(|page| page.id).collect::<Vec<_>>(), order.to_vec());
     }
 

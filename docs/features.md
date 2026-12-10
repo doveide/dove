@@ -1025,6 +1025,17 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   until a task starts or New task;
   "Set this up later" or "Continue without AI" are fine too. Settings from before this first
   launch count as done.
+- **macOS permissions** — on a Mac, the first launch has a fourth step, **Permissions**, and
+  Settings has a **Permissions** page with the same rows: Notifications, Microphone (push-to-talk),
+  Accessibility and Screen Recording (agents using your Mac), Full Disk Access and Developer Tools
+  (both optional). Each row says what Dove does with it, whether it is on, and has one button:
+  **Allow** brings up macOS's own prompt, **Open Settings** opens the right pane of System
+  Settings (Full Disk Access and Developer Tools list Dove only once you add it with +, as their
+  rows say). Rows turn on when you come back to Dove, without a restart; Screen Recording offers
+  Restart Dove. The step shows a check once Notifications and the microphone are on, or every row
+  was answered; every row may be skipped. When push-to-talk is refused the microphone, its error
+  has Open Settings. If a permission Dove had is off at the next launch (macOS forgets them when a
+  new build is signed differently), Dove says so once, with the button that turns it on again.
 - **Closing while agents work** — closing the last window (×, Alt+F4, Ctrl+Shift+W), or the
   window's last project, while agents work in it asks once: keep them working (Dove stays in
   the tray), pause them (they go on when the project opens again) or stop them (their work
