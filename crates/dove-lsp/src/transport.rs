@@ -1,10 +1,13 @@
 //! LSP base-protocol framing: a `Content-Length` header block, a blank
 //! line, then that many bytes of JSON.
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 
 /// A message larger than this is a broken stream, not a real message.
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+/// A header line longer than this is a broken stream: real ones are about
+/// 30 bytes (`Content-Length: 123`).
+const MAX_HEADER_LINE: u64 = 8 * 1024;
 
 /// Read one message body. `None` at a clean end of stream.
 pub(crate) fn read_message(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
@@ -12,8 +15,12 @@ pub(crate) fn read_message(reader: &mut impl BufRead) -> io::Result<Option<Vec<u
     let mut line = String::new();
     loop {
         line.clear();
-        if reader.read_line(&mut line)? == 0 {
+        let read = reader.by_ref().take(MAX_HEADER_LINE).read_line(&mut line)?;
+        if read == 0 {
             return Ok(None);
+        }
+        if read as u64 == MAX_HEADER_LINE && !line.ends_with('\n') {
+            return Err(invalid(format!("a header line over {MAX_HEADER_LINE} bytes")));
         }
         let header = line.trim_end_matches(['\r', '\n']);
         if header.is_empty() {
@@ -83,5 +90,13 @@ mod tests {
         assert_eq!(read_message(&mut reader).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
         let mut reader = Cursor::new(&b"garbage\r\n"[..]);
         assert_eq!(read_message(&mut reader).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_header_line_without_an_end_is_refused_at_the_cap() {
+        let stream = vec![b'a'; MAX_HEADER_LINE as usize * 4];
+        let mut reader = Cursor::new(&stream[..]);
+        assert_eq!(read_message(&mut reader).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(reader.position(), MAX_HEADER_LINE, "read past the cap");
     }
 }
