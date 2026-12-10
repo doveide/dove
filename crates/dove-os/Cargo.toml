@@ -62,13 +62,14 @@ libc.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true
-# NSFileManager and NSURL: the Finder's Trash (trash).
-objc2-foundation = { workspace = true, features = ["NSBundle", "NSData", "NSError", "NSFileManager", "NSGeometry", "NSSet", "NSString", "NSArray", "NSDictionary", "NSURL", "NSValue"] }
+# NSFileManager and NSURL: the Finder's Trash (trash), open dialogs (dialog).
+objc2-foundation = { workspace = true, features = ["NSBundle", "NSData", "NSEnumerator", "NSError", "NSFileManager", "NSGeometry", "NSSet", "NSString", "NSArray", "NSDictionary", "NSURL", "NSValue"] }
 # The menu bar item, the Dock badge and NSSound (tray, badge, sound); the
-# clipboard, apps and their icons (desktop).
+# clipboard, apps and their icons (desktop); open dialogs (dialog).
 objc2-app-kit = { workspace = true, features = [
     "std",
     "libc",
+    "block2",
     "objc2-core-foundation",
     "NSApplication",
     "NSButton",
@@ -77,14 +78,18 @@ objc2-app-kit = { workspace = true, features = [
     "NSImage",
     "NSMenu",
     "NSMenuItem",
+    "NSOpenPanel",
+    "NSPanel",
     "NSPasteboard",
     "NSResponder",
     "NSRunningApplication",
+    "NSSavePanel",
     "NSSound",
     "NSStatusBar",
     "NSStatusBarButton",
     "NSStatusItem",
     "NSView",
+    "NSWindow",
     "NSWorkspace",
 ] }
 # Notifications inside the app bundle (notify).

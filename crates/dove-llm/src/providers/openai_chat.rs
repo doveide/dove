@@ -121,6 +121,10 @@ fn is_openrouter(model: &Model) -> bool {
     model.compat.reasoning_format == ReasoningFormat::OpenRouter || model.base_url.contains("openrouter.ai")
 }
 
+fn is_venice(model: &Model) -> bool {
+    model.provider.as_ref() == "venice" || model.base_url.contains("api.venice.ai")
+}
+
 fn is_deepseek(model: &Model) -> bool {
     model.id.to_lowercase().contains("deepseek")
 }
@@ -206,6 +210,11 @@ fn build_body(model: &Model, ctx: &Context, opts: &StreamOptions, effort: Option
     }
     if let Some(temperature) = opts.temperature.filter(|_| effort.is_none()) {
         body["temperature"] = json!(temperature);
+    }
+    if is_venice(model) {
+        // Venice injects its own default system prompt unless disabled; dove
+        // sends its own prompt and does not want Venice's prepended.
+        body["venice_parameters"] = json!({ "include_venice_system_prompt": false });
     }
     body
 }
@@ -1278,5 +1287,21 @@ mod tests {
             .collect();
         assert_eq!(calls, [("read", &json!({ "path": "src/main.rs", "limit": 40 }))]);
         assert!(matches!(&message.content[0], Content::Thinking { thinking, .. } if thinking == "Read main."));
+    }
+
+    #[test]
+    fn venice_requests_disable_venice_injected_system_prompt() {
+        let ctx = Context { system: vec!["You are dove.".into()], messages: vec![user("who are you?")], tools: vec![] };
+        let venice = chat("https://api.venice.ai/api/v1", "venice", "qwen-3-8-flash", Compat::default());
+        let body = build_body(&venice, &ctx, &StreamOptions::default(), None, false);
+        assert_eq!(body["venice_parameters"]["include_venice_system_prompt"], json!(false));
+
+        let custom_venice = chat("https://api.venice.ai/api/v1", "custom", "qwen-3-8-flash", Compat::default());
+        let custom_body = build_body(&custom_venice, &ctx, &StreamOptions::default(), None, false);
+        assert_eq!(custom_body["venice_parameters"]["include_venice_system_prompt"], json!(false));
+
+        let other = chat("https://api.openai.com/v1", "openai", "gpt-5", Compat::default());
+        let other_body = build_body(&other, &ctx, &StreamOptions::default(), None, false);
+        assert!(other_body.get("venice_parameters").is_none());
     }
 }

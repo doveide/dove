@@ -1778,7 +1778,7 @@ pub(super) fn context_items(composer: &Entity<Composer>, symbols: Rc<dyn Fn(&mut
         MenuItem::new("Files and folders…")
             .icon(IconName::FileText)
             .kbd("@")
-            .on_select(move |_, cx| files.update(cx, |composer, cx| composer.choose_files(cx))),
+            .on_select(move |window, cx| files.update(cx, |composer, cx| composer.choose_files(true, window, cx))),
         MenuItem::new("Symbols…").icon(IconName::Braces).kbd("#").on_select(move |window, cx| symbols(window, cx)),
         MenuItem::separator(),
         MenuItem::new("Open tabs").icon(IconName::Columns2).detail(open.len().to_string()).disabled(open.is_empty()).on_select(
@@ -1822,7 +1822,7 @@ pub(super) fn context_items(composer: &Entity<Composer>, symbols: Rc<dyn Fn(&mut
         MenuItem::new("An image or screenshot…")
             .icon(IconName::Paperclip)
             .kbd(crate::palette::keys_in(&gpui_kit::component::input::Paste, &["Input"], cx).unwrap_or_default())
-            .on_select(move |_, cx| image.update(cx, |composer, cx| composer.choose_files(cx))),
+            .on_select(move |window, cx| image.update(cx, |composer, cx| composer.choose_files(false, window, cx))),
     ]
 }
 

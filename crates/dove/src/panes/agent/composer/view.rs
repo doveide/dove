@@ -84,7 +84,7 @@ impl Composer {
                 .hover(move |this| this.bg(hover))
                 .child(Icon::new(IconName::Paperclip).size(px(14. * k)).text_color(t.text_secondary))
                 .managed_tooltip(|window, cx| Tooltip::new("Attach files").build(window, cx))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_files(cx)))
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.pick_files(false, window, cx)))
         });
         let danger = t.danger;
         let listening = dictating.is_some();
@@ -262,7 +262,7 @@ impl Composer {
             .hover(move |this| this.bg(hover))
             .child(Icon::new(IconName::Plus).size(px(12.)).text_color(t.text_muted))
             .managed_tooltip(|window, cx| Tooltip::new("Attach files").build(window, cx))
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_files(cx)));
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.pick_files(false, window, cx)));
         Some(h_flex().w_full().flex_wrap().gap(px(6.)).children(chips).child(add).into_any_element())
     }
 

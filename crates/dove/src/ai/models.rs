@@ -79,12 +79,21 @@ pub fn picker_models(cx: &App) -> Vec<(ModelChoice, bool)> {
     out
 }
 
-/// Remember `model` as picked last (settings' `recent_models`).
-pub fn note_recent(model: &str) {
+fn push_recent(recent: &mut Vec<String>, previous: Option<&str>, picked: &str) {
+    if let Some(previous) = previous.filter(|previous| *previous != picked) {
+        recent.retain(|known| known != previous);
+        recent.insert(0, previous.to_owned());
+    }
+    recent.retain(|known| known != picked);
+    recent.insert(0, picked.to_owned());
+    recent.truncate(RECENT_LIMIT);
+}
+
+/// Remember `picked` as picked last (settings' `recent_models`), keeping the
+/// `previous` model behind it so switching back takes one click.
+pub fn note_recent(previous: Option<&str>, picked: &str) {
     let mut settings = Settings::load();
-    settings.recent_models.retain(|known| known != model);
-    settings.recent_models.insert(0, model.to_owned());
-    settings.recent_models.truncate(RECENT_LIMIT);
+    push_recent(&mut settings.recent_models, previous, picked);
     if let Err(error) = settings.save() {
         log::warn!("saving the recent models: {error:#}");
     }
@@ -178,4 +187,24 @@ pub fn set_roles(roles: &'static [&'static str], model: Option<Arc<str>>, cx: &m
         });
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::push_recent;
+
+    #[test]
+    fn switching_models_keeps_the_previous_model_in_recent() {
+        let mut recent = Vec::new();
+        push_recent(&mut recent, Some("venice/deepseek-v4-1-flash-1017"), "venice/qwen-3-8-flash");
+        assert_eq!(recent, ["venice/qwen-3-8-flash", "venice/deepseek-v4-1-flash-1017"]);
+
+        // Picking the same model again does not duplicate it.
+        push_recent(&mut recent, Some("venice/qwen-3-8-flash"), "venice/qwen-3-8-flash");
+        assert_eq!(recent, ["venice/qwen-3-8-flash", "venice/deepseek-v4-1-flash-1017"]);
+
+        // Switching back puts the old model first and keeps the other right behind it.
+        push_recent(&mut recent, Some("venice/qwen-3-8-flash"), "venice/deepseek-v4-1-flash-1017");
+        assert_eq!(recent, ["venice/deepseek-v4-1-flash-1017", "venice/qwen-3-8-flash"]);
+    }
 }

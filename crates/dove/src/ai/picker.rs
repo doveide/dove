@@ -23,6 +23,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon,
     input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveLeft, MoveUp},
+    tooltip::{ManagedTooltipExt as _, Tooltip},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -126,9 +127,85 @@ fn passes(choice: &ModelChoice, filters: Filters) -> bool {
     (!filters.vision || choice.images) && (!filters.fast || is_fast(choice)) && (!filters.free || is_free(choice))
 }
 
+/// Collapse punctuation and whitespace runs into single spaces so queries like
+/// `"qwen 3 8"`, `"qwen-3-8"` and `"qwen 3.8"` match the same models.
+fn fold_separators(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut space = true;
+    for ch in text.chars().flat_map(char::to_lowercase) {
+        if ch.is_alphanumeric() {
+            out.push(ch);
+            space = false;
+        } else if !space {
+            out.push(' ');
+            space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
 fn matches(choice: &ModelChoice, query: &str) -> bool {
     let haystack = format!("{} {} {} {}", choice.name, choice.id, choice.group, choice.provider).to_lowercase();
-    query.split_whitespace().all(|word| haystack.contains(&word.to_lowercase()))
+    let folded = fold_separators(&haystack);
+    query.split_whitespace().all(|word| {
+        let lower = word.to_lowercase();
+        if haystack.contains(&lower) {
+            return true;
+        }
+        let folded_word = fold_separators(&lower);
+        !folded_word.is_empty() && folded.contains(&folded_word)
+    })
+}
+
+/// Model slug shown below a row's title when multiple visible rows share the
+/// same leading name prefix (e.g. five Venice DeepSeek V4.1 Flash variants) or
+/// the display name is long enough to truncate in the compact picker.
+fn model_subtitles(lines: &[Line]) -> Vec<Option<SharedString>> {
+    const PREFIX_CHARS: usize = 18;
+    const LONG_NAME_CHARS: usize = 24;
+
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for line in lines {
+        if let Line::Model { choice, .. } = line {
+            let key: String = choice.name.to_lowercase().chars().take(PREFIX_CHARS).collect();
+            *counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    lines
+        .iter()
+        .map(|line| match line {
+            Line::Model { choice, .. } => {
+                let key: String = choice.name.to_lowercase().chars().take(PREFIX_CHARS).collect();
+                let collides = counts.get(&key).copied().unwrap_or(0) > 1;
+                let long = choice.name.chars().count() > LONG_NAME_CHARS;
+                if collides || long {
+                    let slug = choice.id.split_once('/').map_or(&*choice.id, |(_, slug)| slug);
+                    Some(SharedString::from(slug.to_owned()))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether each line sits inside a single-provider section (not STARRED,
+/// RECENT, ALL MODELS, or NOT CONNECTED YET), where repeating the provider
+/// name on every row would be redundant.
+fn in_provider_sections(lines: &[Line]) -> Vec<bool> {
+    let mut grouped = false;
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        if let Line::Section(title) = line {
+            grouped = !matches!(&**title, "STARRED" | "RECENT" | "ALL MODELS" | "NOT CONNECTED YET");
+        }
+        out.push(grouped);
+    }
+    out
 }
 
 /// The list's lines.
@@ -336,7 +413,7 @@ impl ModelPicker {
             }
             Line::Model { choice, connected: false, .. } => cx.emit(ModelPickerEvent::Connect(choice.provider.clone())),
             Line::Model { choice, .. } => {
-                models::note_recent(&choice.id);
+                models::note_recent(self.current.as_deref(), &choice.id);
                 cx.emit(ModelPickerEvent::Picked(choice.id.clone()));
             }
         }
@@ -410,7 +487,15 @@ impl ModelPicker {
         }
     }
 
-    fn render_line(&self, ix: usize, line: &Line, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    fn render_line(
+        &self,
+        ix: usize,
+        line: &Line,
+        subtitle: Option<SharedString>,
+        in_provider_section: bool,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let selected = self.selected == Some(ix);
         match line {
             Line::Section(title) => div()
@@ -428,7 +513,7 @@ impl ModelPicker {
                 .into_any_element(),
             Line::Provider { provider, name, count } => {
                 let line = line.clone();
-                row_box(ix, selected, format!("{name}, {count} models"), t)
+                row_box(ix, selected, false, format!("{name}, {count} models"), t)
                     .child(ui::brand(provider, t))
                     .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child(name.clone()))
                     .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(count.clone()))
@@ -451,20 +536,24 @@ impl ModelPicker {
                 } else {
                     None
                 };
+                let show_provider = !connected || (!in_provider_section && ui::shows_provider(choice));
+                let has_subtitle = subtitle.is_some();
                 let label = match (*connected, current) {
                     (false, _) => format!("{}, {}: connect", choice.name, choice.group),
                     (true, true) => format!("{}, {}, in use", choice.name, choice.group),
                     (true, false) => format!("{}, {}", choice.name, choice.group),
                 };
-                row_box(ix, selected, label, t)
-                    .when(*hidden, |this| this.opacity(0.5))
-                    .child(ui::brand(&choice.provider, t))
-                    // A long name gives way (ellipsis) past 160 px, the
-                    // provider after it first: the price and Connect stay.
+                let tooltip_text = has_subtitle.then(|| format!("{} ({})", choice.name, choice.id));
+                let primary = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .min_w_0()
+                    .w_full()
                     .child(
                         div()
-                            .flex_shrink_0()
-                            .max_w(px(160.))
+                            .when(show_provider, |this| this.flex_shrink_0().max_w(px(160.)))
+                            .when(!show_provider, |this| this.min_w_0())
                             .truncate()
                             .text_size(px(12.5))
                             .line_height(px(15.))
@@ -475,7 +564,7 @@ impl ModelPicker {
                     // provider, by its full name: its twin may be connected
                     // through another of the same maker (Claude Pro/Max in,
                     // the Anthropic API not).
-                    .when(!connected || ui::shows_provider(choice), |this| {
+                    .when(show_provider, |this| {
                         let group = if *connected {
                             choice.group.clone()
                         } else {
@@ -487,8 +576,16 @@ impl ModelPicker {
                             div().min_w_0().truncate().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(group),
                         )
                     })
-                    .children(tag)
-                    .child(div().flex_1())
+                    .children(tag);
+                row_box(ix, selected, has_subtitle, label, t)
+                    .when(*hidden, |this| this.opacity(0.5))
+                    .when_some(tooltip_text, |this, text| {
+                        this.managed_tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+                    })
+                    .child(ui::brand(&choice.provider, t))
+                    .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.)).child(primary).when_some(subtitle, |this, slug| {
+                        this.child(div().w_full().truncate().text_size(px(10.5)).line_height(px(13.)).text_color(t.text_muted).child(slug))
+                    }))
                     .when(!compact, |this| {
                         this.child(
                             div()
@@ -545,7 +642,7 @@ impl ModelPicker {
     }
 }
 
-fn row_box(ix: usize, selected: bool, label: String, t: &Tokens) -> Stateful<Div> {
+fn row_box(ix: usize, selected: bool, tall: bool, label: String, t: &Tokens) -> Stateful<Div> {
     div()
         .id(("model-picker-row", ix))
         .role(accesskit::Role::ListBoxOption)
@@ -556,7 +653,8 @@ fn row_box(ix: usize, selected: bool, label: String, t: &Tokens) -> Stateful<Div
         .items_center()
         .gap(px(8.))
         .w_full()
-        .h(px(30.))
+        .when(tall, |this| this.min_h(px(38.)).py(px(4.)))
+        .when(!tall, |this| this.h(px(30.)))
         .pl(px(9.))
         .pr(px(8.))
         .rounded(px(6.))
@@ -646,7 +744,10 @@ impl Render for ModelPicker {
                 .child(Icon::new(IconName::ChevronLeft).size(px(12.)))
                 .child("All models")
         });
-        let rows: Vec<AnyElement> = lines.iter().enumerate().map(|(ix, line)| self.render_line(ix, line, &t, cx)).collect();
+        let subtitles = model_subtitles(&lines);
+        let grouped = in_provider_sections(&lines);
+        let rows: Vec<AnyElement> =
+            lines.iter().enumerate().map(|(ix, line)| self.render_line(ix, line, subtitles[ix].clone(), grouped[ix], &t, cx)).collect();
         let empty = rows.is_empty().then(|| {
             div().px(px(9.)).py(px(10.)).text_size(px(12.)).text_color(t.text_muted).child(if query.trim().is_empty() {
                 "No model is connected yet. Add a provider to pick one."
@@ -882,7 +983,8 @@ impl Request {
     /// model (`provider/id`) and the scope's index.
     pub fn open(self, window: &mut Window, cx: &mut App, picked: impl Fn(Arc<str>, usize, &mut Window, &mut App) + 'static) {
         if is_open(&self.key, cx) {
-            close(true, cx);
+            close(false, cx);
+            window.blur(cx);
             return;
         }
         close(false, cx);
@@ -1181,5 +1283,56 @@ mod tests {
         );
         assert!(is_fast(&unconnected[0]), "Groq is fast");
         assert!(is_free(&models[2].0));
+    }
+
+    #[test]
+    fn search_ignores_separators_like_dashes_and_dots() {
+        let qwen_flash = choice("venice", "qwen-3-8-flash", "Qwen 3.8 Flash", "Venice", Some(0.14));
+        let qwen_raw = choice("venice", "qwen-3-8-max", "qwen-3-8-max", "Venice", Some(2.5));
+        let deepseek = choice("venice", "deepseek-v4-1-flash-1017", "DeepSeek v4.1 Flash (1017)", "Venice", Some(0.3));
+        assert!(matches(&qwen_flash, "qwen 3 8"));
+        assert!(matches(&qwen_flash, "qwen-3-8"));
+        assert!(matches(&qwen_flash, "qwen 3.8"));
+        assert!(matches(&qwen_raw, "qwen 3 8"));
+        assert!(matches(&qwen_raw, "qwen 3.8"));
+        assert!(matches(&deepseek, "deepseek 4.1"));
+        assert!(matches(&deepseek, "deepseek-v4.1"));
+        assert!(matches(&deepseek, "deepseek v4 1"));
+    }
+
+    #[test]
+    fn colliding_or_long_model_names_show_their_model_id_subtitle() {
+        let models = vec![
+            (choice("venice", "deepseek-v4-1-flash", "DeepSeek V4.1 Flash", "Venice", Some(0.3)), true),
+            (choice("venice", "deepseek-v4-1-flash-1017", "DeepSeek v4.1 Flash (1017)", "Venice", Some(0.3)), true),
+            (choice("venice", "deepseek-v4-1-flash-1017-ultrafast", "DeepSeek V4.1 Flash 1017 Ultrafast", "Venice", Some(3.)), true),
+            (choice("venice", "deepseek-v4-1-flash-1017-uncensored", "DeepSeek V4.1 Flash 1017 Uncensored", "Venice", Some(0.33)), true),
+            (choice("venice", "deepseek-v4-1-flash-uncensored", "DeepSeek V4.1 Flash Uncensored", "Venice", Some(0.33)), true),
+            (choice("anthropic", "opus", "Opus 5.5", "Anthropic", Some(15.)), true),
+        ];
+        let input = Inputs {
+            models: &models,
+            unconnected: &[],
+            starred: &[],
+            recent: &[],
+            query: "deepseek",
+            filters: Filters::default(),
+            provider: None,
+            compact: true,
+        };
+        let list = lines(&input);
+        let subs = model_subtitles(&list);
+        assert_eq!(
+            subs,
+            vec![
+                None,
+                Some("deepseek-v4-1-flash".into()),
+                Some("deepseek-v4-1-flash-1017".into()),
+                Some("deepseek-v4-1-flash-1017-ultrafast".into()),
+                Some("deepseek-v4-1-flash-1017-uncensored".into()),
+                Some("deepseek-v4-1-flash-uncensored".into()),
+            ]
+        );
+        assert_eq!(in_provider_sections(&list), vec![true, true, true, true, true, true]);
     }
 }
