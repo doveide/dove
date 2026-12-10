@@ -371,3 +371,4 @@ It includes third-party work under its own licenses: Inter and JetBrains Mono (S
 `assets/fonts`), Simple Icons (CC0), Lucide (ISC), GPUI and gpui-component (Apache-2.0, in
 `vendor/`), and provider integrations adapted from MIT-licensed code (notice in
 [crates/dove-llm/THIRD_PARTY.md](crates/dove-llm/THIRD_PARTY.md)).
+<!-- probe for #428, closed unmerged -->
