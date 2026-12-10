@@ -18,7 +18,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::Path,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use dove_agents::{Item, PlanStatus, RunOutcome, Status, Subagent, TaskState, ToolKind, ToolStatus};
@@ -167,6 +167,25 @@ impl TaskSummary {
         let agents = self.agents.iter().filter(|agent| agent.working || agent.waiting).count();
         if agents == 0 && self.column == Column::Working && !self.queued { 1 } else { agents }
     }
+
+    /// The agents at work on it, split into those working and those you
+    /// paused (`held`, by their line's name; the lead alone by an empty
+    /// one): (working, paused). On a working task, [`Self::agents_on_it`];
+    /// on one waiting for you, those still at work but the one asking (the
+    /// gutter task's Worker while its Reviewer asks).
+    pub fn at_work(&self, held: impl Fn(&str) -> bool) -> (usize, usize) {
+        let on_it: Vec<&AgentLine> = match self.column {
+            Column::Working => self.agents.iter().filter(|agent| agent.working || agent.waiting).collect(),
+            Column::NeedsYou => self.agents.iter().filter(|agent| agent.working && !agent.needs_you).collect(),
+            Column::ReadyToReview | Column::Done => return (0, 0),
+        };
+        if on_it.is_empty() {
+            let lead = usize::from(self.column == Column::Working && !self.queued);
+            return if held("") { (0, lead) } else { (lead, 0) };
+        }
+        let paused = on_it.iter().filter(|agent| held(&agent.name)).count();
+        (on_it.len() - paused, paused)
+    }
 }
 
 /// Tasks you marked reviewed: they leave Ready to review for Done even
@@ -261,33 +280,54 @@ pub(crate) fn in_project(root: &std::path::Path) -> impl Fn(&std::path::Path) ->
     move |cwd| belongs(Some(&root), Some(&trees), cwd)
 }
 
-/// Agents working and what waits on you, over the project's tasks: the
-/// status bar's "5 agents working · 2 need you". A task counts its requests
-/// with a card, or one when it waits without one, as the "need you"
-/// popover lists them ([`crate::approvals::cards_or_one`]).
-pub fn counts(cx: &App) -> (usize, usize) {
+/// Agents at work, agents you paused and what waits on you, over the
+/// project's tasks: the status bar's "5 agents working · 1 paused · 2 need
+/// you".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub working: usize,
+    /// Agents you paused (Pause all, Pause Worker): on a task, not at work
+    /// until you resume them.
+    pub paused: usize,
+    /// A task counts its requests with a card, or one when it waits
+    /// without one, as the "need you" popover lists them
+    /// ([`crate::approvals::cards_or_one`]).
+    pub needs: usize,
+}
+
+/// [`Counts`] over the project's tasks.
+pub fn counts(cx: &App) -> Counts {
     counts_of(front_root(cx).as_deref(), cx)
 }
 
 /// [`counts`] over the tasks of the project at `root` (see [`tasks_of`]).
-pub fn counts_of(root: Option<&std::path::Path>, cx: &App) -> (usize, usize) {
+pub fn counts_of(root: Option<&std::path::Path>, cx: &App) -> Counts {
     let ours = project_filter(root);
-    AgentStore::read_global(cx).sessions().iter().filter(|session| ours(session.read(cx))).fold((0, 0), |(working, needs), session| {
+    AgentStore::read_global(cx).sessions().iter().filter(|session| ours(session.read(cx))).fold(Counts::default(), |counts, session| {
         let task = summarize(session, cx);
-        let needs = needs + crate::approvals::cards_or_one(session.read(cx), task.column);
-        // A task waiting for you can still have agents at work (the gutter
-        // task's Worker while its Reviewer asks): they count too, the one
-        // asking doesn't. A task the budget paused has none at work, like
-        // one waiting for a free slot.
-        let working = working
-            + match task.column {
-                _ if budget::holds(session, cx) => 0,
-                Column::Working => task.agents_on_it(),
-                Column::NeedsYou => task.agents.iter().filter(|agent| agent.working && !agent.needs_you).count(),
-                _ => 0,
-            };
-        (working, needs)
+        let needs = counts.needs + crate::approvals::cards_or_one(session.read(cx), task.column);
+        // A task the budget paused has none at work, like one waiting for
+        // a free slot.
+        let (working, paused) = if budget::holds(session, cx) { (0, 0) } else { task.at_work(|agent| held(session, agent, cx)) };
+        Counts { working: counts.working + working, paused: counts.paused + paused, needs }
     })
+}
+
+/// Whether you paused `agent` of `session`'s task (the lead's line, an
+/// empty name, only by Pause all).
+pub fn held(session: &Entity<AgentSession>, agent: &str, cx: &App) -> bool {
+    let pause = paused(session, cx);
+    pause.all
+        || (!agent.is_empty()
+            && find_agent(session.read(cx).subagents(), agent).map_or_else(|| pause.holds(agent), |found| pause.holds(&found.name)))
+}
+
+/// Whether every task at work or waiting on you is paused by you (Pause
+/// all), with at least one: the agents popup then offers Resume all
+/// rather than Pause all.
+pub fn all_paused<'a>(tasks: impl IntoIterator<Item = (Column, &'a Pause)>) -> bool {
+    let mut covered = tasks.into_iter().filter(|(column, _)| matches!(column, Column::Working | Column::NeedsYou)).peekable();
+    covered.peek().is_some() && covered.all(|(_, pause)| pause.all)
 }
 
 /// The project's tasks waiting for a free slot (Settings › Agents › Tasks
@@ -771,6 +811,9 @@ fn same_task(step: &str, task: &str) -> bool {
 pub struct Pause {
     pub all: bool,
     pub agents: Vec<Arc<str>>,
+    /// When it was last paused (nothing, then Pause all or a first agent):
+    /// the chat's "Paused after 4m 10s" stops counting there.
+    pub since: Option<SystemTime>,
 }
 
 impl Pause {
@@ -784,8 +827,11 @@ impl Pause {
         self.all || self.agents.iter().any(|agent| &**agent == name)
     }
 
-    /// Pause `agent`, or every agent (`None`).
-    fn hold(&mut self, agent: Option<&str>) {
+    /// Pause `agent`, or every agent (`None`), at `now`.
+    fn hold(&mut self, agent: Option<&str>, now: SystemTime) {
+        if self.is_empty() || (agent.is_none() && !self.all) {
+            self.since = Some(now);
+        }
         match agent {
             None => self.all = true,
             Some(agent) if !self.holds(agent) => self.agents.push(agent.into()),
@@ -816,7 +862,7 @@ pub fn pause(session: &Entity<AgentSession>, agent: Option<&str>, cx: &mut App) 
     let name: Option<Arc<str>> =
         agent.map(|agent| find_agent(session.read(cx).subagents(), agent).map_or_else(|| agent.into(), |found| found.name.as_str().into()));
     session.update(cx, |session, cx| session.command(dove_agents::Command::Hold { agent: name.clone(), held: true }, cx));
-    cx.default_global::<Paused>().0.entry(session.entity_id()).or_default().hold(name.as_deref());
+    cx.default_global::<Paused>().0.entry(session.entity_id()).or_default().hold(name.as_deref(), SystemTime::now());
     cx.refresh_windows();
 }
 
@@ -2433,17 +2479,60 @@ mod tests {
 
     #[test]
     fn resuming_all_resumes_agents_paused_one_by_one_as_the_runtime_does() {
+        let at = |secs: u64| std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
         let mut pause = Pause::default();
-        pause.hold(Some("Worker"));
-        pause.hold(Some("Worker"));
+        pause.hold(Some("Worker"), at(1));
+        pause.hold(Some("Worker"), at(2));
         assert_eq!(pause.agents.len(), 1);
+        assert_eq!(pause.since, Some(at(1)), "paused since the first hold");
         assert!(pause.holds("Worker") && !pause.holds("Tester"));
-        pause.hold(None);
+        pause.hold(None, at(3));
+        assert_eq!(pause.since, Some(at(3)), "the lead's pause starts at Pause all");
         assert!(pause.holds("Tester"));
         pause.release(Some("Worker"));
         assert!(pause.holds("Worker"), "one agent can't be resumed out of Pause all");
         pause.release(None);
         assert!(pause.is_empty());
+    }
+
+    /// #349: after Pause all, the task's agents count as paused, not
+    /// working (the status bar's "1 paused"), and the agents popup offers
+    /// Resume all once every task at work is paused.
+    #[test]
+    fn pause_all_counts_a_working_task_as_paused() {
+        use gpui_kit::AppContext as _;
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            let mut session = crate::agents::tests::session_in("/work/app");
+            crate::agents::tests::apply(&mut session, vec![dove_agents::Event::Status(Status::Working)]);
+            let session = cx.new(|_| session);
+            crate::agents::tests::install_store_with(vec![session.clone()], cx);
+            let root = Some(std::path::Path::new("/work/app"));
+            let resumes = |cx: &gpui_kit::App| {
+                let pauses: Vec<(super::Column, super::Pause)> =
+                    super::tasks_of(root, cx).iter().map(|task| (task.column, super::paused(&task.session, cx))).collect();
+                super::all_paused(pauses.iter().map(|(column, pause)| (*column, pause)))
+            };
+            assert_eq!(super::counts_of(root, cx), super::Counts { working: 1, paused: 0, needs: 0 });
+            assert!(!resumes(cx), "Pause all while it works");
+            super::pause(&session, None, cx);
+            assert_eq!(super::counts_of(root, cx), super::Counts { working: 0, paused: 1, needs: 0 }, "1 paused, none working");
+            assert!(resumes(cx), "Resume all once paused");
+            super::resume(&session, None, cx);
+            assert_eq!(super::counts_of(root, cx), super::Counts { working: 1, paused: 0, needs: 0 }, "working again");
+        });
+    }
+
+    #[test]
+    fn resume_all_is_offered_only_when_every_task_at_work_is_paused() {
+        use super::{Column, Pause};
+        let all = Pause { all: true, ..Pause::default() };
+        let worker = Pause { agents: vec!["Worker".into()], ..Pause::default() };
+        let none = Pause::default();
+        assert!(!super::all_paused([]), "nothing at work: Pause all");
+        assert!(super::all_paused([(Column::Working, &all), (Column::NeedsYou, &all), (Column::Done, &none)]));
+        assert!(!super::all_paused([(Column::Working, &all), (Column::Working, &none)]), "one still works");
+        assert!(!super::all_paused([(Column::Working, &worker)]), "only its Worker is paused");
     }
 
     #[test]

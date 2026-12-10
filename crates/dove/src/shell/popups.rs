@@ -140,6 +140,7 @@ enum Target {
     Allow(Entity<AgentSession>, Arc<str>),
     OpenTask(Entity<AgentSession>),
     PauseAll,
+    ResumeAll,
     OpenAgents,
     Problem(PathBuf, u32, u32),
     FixAll,
@@ -545,7 +546,7 @@ impl ShellPopups {
             Some(Popup::ProjectPicker) => picker::listing(&self.query(cx), window, cx).picks().into_iter().map(Target::Pick).collect(),
             // With a request waiting it shows the requests' popover, whose
             // buttons answer them: no row here for the keys to pick.
-            Some(Popup::Agents) if tasks::counts(cx).1 > 0 => Vec::new(),
+            Some(Popup::Agents) if tasks::counts(cx).needs > 0 => Vec::new(),
             Some(Popup::Agents) => self.agent_targets(cx),
             Some(Popup::Problems) => {
                 let mut targets: Vec<Target> =
@@ -736,8 +737,16 @@ impl ShellPopups {
         let (needs, lines) = self.agent_rows(cx);
         let mut targets: Vec<Target> = needs.iter().map(NeedRow::target).collect();
         targets.extend(lines.iter().take(AGENT_ROWS).map(|line| Target::OpenTask(line.session.clone())));
-        targets.extend([Target::PauseAll, Target::OpenAgents]);
+        targets.extend([Self::pause_target(cx), Target::OpenAgents]);
         targets
+    }
+
+    /// The footer's Pause all; Resume all once every task at work is paused
+    /// (#349), as the plan card's.
+    fn pause_target(cx: &App) -> Target {
+        let pauses: Vec<(Column, tasks::Pause)> =
+            tasks::tasks(cx).iter().map(|task| (task.column, tasks::paused(&task.session, cx))).collect();
+        if tasks::all_paused(pauses.iter().map(|(column, pause)| (*column, pause))) { Target::ResumeAll } else { Target::PauseAll }
     }
 
     /// The project's tasks: their requests, and each of their agents.
@@ -753,22 +762,36 @@ impl ShellPopups {
                 needs.push(NeedRow { session: task.session.clone(), id: request.id.clone(), role, title, allows });
             }
             if matches!(task.column, Column::NeedsYou | Column::Working) {
-                if task.agents.is_empty() {
+                // What you paused says so, not what it was doing (#349).
+                let held = |name: &str| tasks::held(&task.session, name, cx);
+                // The lead at work alone: no agents, or all of theirs done
+                // (as the status bar counts it).
+                let lead_alone =
+                    task.column == Column::Working && !task.queued && !task.agents.iter().any(|agent| agent.working || agent.waiting);
+                if task.agents.is_empty() || lead_alone {
+                    let paused = task.column == Column::Working && held("");
                     lines.push(AgentRow {
                         session: task.session.clone(),
                         role: Role::Ai,
                         name: "AI".into(),
-                        activity: if task.column == Column::NeedsYou { "needs you".into() } else { "working".into() },
+                        activity: match task.column {
+                            Column::NeedsYou => "needs you".into(),
+                            _ if paused => "paused".into(),
+                            _ => "working".into(),
+                        },
+                        paused,
                         task: task.title.clone(),
                     });
                 }
                 // One waiting on you is the request row above (29131).
                 for agent in task.agents.iter().filter(|agent| !(agent.needs_you && task.request.is_some())) {
+                    let paused = (agent.working || agent.waiting) && !agent.needs_you && held(&agent.name);
                     lines.push(AgentRow {
                         session: task.session.clone(),
                         role: agent.role,
                         name: agent.role.label().into(),
-                        activity: agent.activity.clone(),
+                        activity: if paused { "paused".into() } else { agent.activity.clone() },
+                        paused,
                         task: task.title.clone(),
                     });
                 }
@@ -1133,6 +1156,8 @@ struct AgentRow {
     role: Role,
     name: SharedString,
     activity: SharedString,
+    /// You paused it: a pause mark, "paused".
+    paused: bool,
     task: SharedString,
 }
 
@@ -1245,6 +1270,14 @@ fn run_closed(target: Target, workspace: WeakEntity<Workspace>, window: &mut Win
             for task in tasks::tasks(cx) {
                 if matches!(task.column, Column::Working | Column::NeedsYou) {
                     tasks::pause(&task.session, None, cx);
+                }
+            }
+        }
+        // Every task you paused goes on from where it stopped.
+        Target::ResumeAll => {
+            for task in tasks::tasks(cx) {
+                if matches!(task.column, Column::Working | Column::NeedsYou) && !tasks::paused(&task.session, cx).is_empty() {
+                    tasks::resume(&task.session, None, cx);
                 }
             }
         }
@@ -1514,18 +1547,32 @@ impl ShellPopups {
                     })
                     .child(kit::role_icon(line.role, if line.role == Role::Worker { 13. } else { 15. }, &t))
                     .child(div().flex_none().text_size(px(12.)).text_color(t.text).child(line.name))
-                    .child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.text_muted).child(line.activity))
+                    // Paused: a pause mark and "paused" that the task's title
+                    // doesn't squeeze out.
+                    .when(line.paused, |this| this.child(Icon::new(IconName::Pause).size(px(12.)).text_color(t.text_secondary)))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .when(line.paused, |this| this.flex_none())
+                            .text_size(px(12.))
+                            .text_color(if line.paused { t.text_secondary } else { t.text_muted })
+                            .child(line.activity),
+                    )
                     .child(div().flex_1())
                     .child(div().flex_none().text_size(px(11.5)).text_color(t.text_faint).child(line.task)),
             );
         }
         let (pause, open) = (self.this.clone(), self.this.clone());
+        let pause_target = Self::pause_target(cx);
+        let (icon, label) =
+            if matches!(pause_target, Target::ResumeAll) { (IconName::Play, "Resume all") } else { (IconName::Pause, "Pause all") };
         let footer = footer(&t)
             .child(
                 div()
                     .id("agents-popup-pause")
                     .role(accesskit::Role::Button)
-                    .aria_label("Pause all")
+                    .aria_label(label)
                     .aria_selected(selected == slot)
                     .flex()
                     .items_center()
@@ -1533,10 +1580,10 @@ impl ShellPopups {
                     .cursor_pointer()
                     .when(selected == slot, |this| this.text_color(t.text))
                     .on_click(move |_, window, cx| {
-                        let _ = pause.update(cx, |this, cx| this.run(Target::PauseAll, window, cx));
+                        let _ = pause.update(cx, |this, cx| this.run(pause_target.clone(), window, cx));
                     })
-                    .child(Icon::new(IconName::Pause).size(px(14.)).text_color(t.text_secondary))
-                    .child(div().text_size(px(12.)).text_color(t.text_secondary).child("Pause all")),
+                    .child(Icon::new(icon).size(px(14.)).text_color(t.text_secondary))
+                    .child(div().text_size(px(12.)).text_color(t.text_secondary).child(label)),
             )
             .child(div().flex_1())
             .child(link("agents-popup-open", "Open Agents", selected == slot + 1, t.blue, move |window, cx| {
@@ -2025,7 +2072,7 @@ impl Render for ShellPopups {
             // 149755 "Several requests waiting"): a row for each the status
             // bar counts.
             Popup::Agents => {
-                if tasks::counts(cx).1 == 0 {
+                if tasks::counts(cx).needs == 0 {
                     (340., self.render_agents(cx))
                 } else {
                     (380., crate::approvals::render_needs(cx))

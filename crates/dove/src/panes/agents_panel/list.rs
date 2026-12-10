@@ -147,6 +147,9 @@ impl TasksList {
             _ if tasks::budget::holds(&task.session, cx) => {
                 column = column.child(div().text_size(px(12.)).text_color(t.text_muted).child("Paused · budget reached"));
             }
+            _ if task.column == Column::Working && tasks::paused(&task.session, cx).all => {
+                column = column.child(div().text_size(px(12.)).text_color(t.text_muted).child("Paused by you"));
+            }
             // A request it waits on shows under the default arm.
             _ if task.alone && task.column == Column::Working && task.request.is_none() => {
                 let s = task.session.read(cx);
@@ -499,13 +502,15 @@ impl TasksList {
         let hover = t.veil(0x0a);
         let session = task.session.clone();
         // Held before it began: by Tasks at once, or by the budget. Or cut
-        // off when dove closed, waiting for Resume.
+        // off when dove closed, or paused by you, waiting for Resume.
         let held = if task.queued {
             Some(crate::ai::queue::label_of(&task.session, cx))
         } else if let Some(cut) = task.session.read(cx).interruption() {
             Some(cut.line())
+        } else if tasks::budget::holds(&task.session, cx) {
+            Some("Paused · budget reached".to_string())
         } else {
-            tasks::budget::holds(&task.session, cx).then(|| "Paused · budget reached".to_string())
+            (task.column == Column::Working && tasks::paused(&task.session, cx).all).then(|| "Paused by you".to_string())
         };
         v_flex()
             .id(SharedString::from(format!("task-card-{}", task.session.entity_id())))

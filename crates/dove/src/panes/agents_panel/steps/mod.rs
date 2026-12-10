@@ -746,6 +746,19 @@ fn stopped_alone(call: &ToolCall) -> bool {
         .is_some_and(|first| first.starts_with("Interrupted: the user stopped") && first.contains("your turn goes on"))
 }
 
+/// [`header`] of a log at work that you paused (#349): "Paused after 13m
+/// 21s", `took` up to the pause ("Paused" for a log begun since), and what
+/// it has done so far. A step waiting on you still says so.
+pub(super) fn paused_header(steps: &[Step], items: &[Item], open: bool, took: Duration) -> (String, String) {
+    let (title, rest) = header(steps, items, true, open, took);
+    let title = match took.as_secs() {
+        _ if steps.iter().any(waits_on_you) => title,
+        0 => "Paused".to_string(),
+        _ => format!("Paused after {}", clock(took)),
+    };
+    (title, rest)
+}
+
 /// The line over a log: "Working 24s" / "Worked 38s" ("Thought 4s" when
 /// it only thought; "Waiting for you" while a step waits on you;
 /// "Stopped after 21s" when you stopped its turn), and after it, opened, at work
