@@ -2059,7 +2059,12 @@ impl AgentSession {
                         let started = now.checked_sub(ran).unwrap_or(now);
                         let span = self.subagent_spans.entry(agent.id.clone()).or_insert((started, None));
                         if is_running(&agent.status) {
-                            span.1 = None;
+                            if let Some(ended) = span.1.take() {
+                                // Resumed after finishing: keep prior active time
+                                // without counting the idle gap in between.
+                                let prior = ended.saturating_duration_since(span.0);
+                                span.0 = now.checked_sub(prior).unwrap_or(now);
+                            }
                         } else if span.1.is_none() {
                             span.1 = Some(now);
                         }
@@ -3938,7 +3943,9 @@ pub(crate) mod tests {
         assert_eq!(again, start);
         assert!(end.is_some());
         apply(&mut lead, vec![Event::Subagents(vec![agent(Status::Working)])]);
-        assert_eq!(lead.subagent_span("Csv").unwrap().1, None, "working again");
+        let (restarted, end) = lead.subagent_span("Csv").unwrap();
+        assert_eq!(end, None, "working again");
+        assert!(restarted >= start, "restarted span shifts forward to exclude idle gap");
         assert_eq!(lead.subagent_span("Nobody"), None);
 
         // One a resumed session lists again keeps how long it had run.
