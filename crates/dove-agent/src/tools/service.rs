@@ -1791,15 +1791,13 @@ mod tests {
         }
         let h = Harness::new();
         let tool = ServiceTool::new(Services::new(None));
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
+        let (reserved, port) = reserved_port();
         // The service is `sleep`; a thread here opens the port a moment
         // later, and never takes a connection: a port that says nothing.
         let (opened, at) = mpsc::channel();
         let opener = thread::spawn(move || {
             thread::sleep(Duration::from_millis(700));
-            let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+            let listener = open(reserved);
             opened.send(Instant::now()).unwrap();
             thread::sleep(Duration::from_secs(3));
             drop(listener);
@@ -1818,19 +1816,49 @@ mod tests {
         opener.join().unwrap();
     }
 
+    /// A port of 127.0.0.1 held for a server of this test before it opens:
+    /// bound and not listening, so a connection is refused, as to a port
+    /// nobody holds, and no other socket is given the port in the meantime.
+    /// [`open`] starts listening on it. The socket, and its port.
+    fn reserved_port() -> (socket2::Socket, u16) {
+        let socket = reserve(0);
+        let port = socket.local_addr().unwrap().as_socket().unwrap().port();
+        (socket, port)
+    }
+
+    /// A socket bound to `port` of 127.0.0.1 (a free one for 0), not
+    /// listening yet.
+    fn reserve(port: u16) -> socket2::Socket {
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        // As `TcpListener::bind` does on Unix: the port can be bound again
+        // while the connections an earlier listener took are still closing
+        // (TIME_WAIT). Linux allows that only when the earlier socket had
+        // the flag too, and its connections inherit it, so every socket
+        // here sets it. Windows binds again without the flag, and there it
+        // would let another socket take the port from this one.
+        #[cfg(not(windows))]
+        socket.set_reuse_address(true).unwrap();
+        socket.bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)).into()).unwrap();
+        socket
+    }
+
+    /// The server's port opens: connections to it are taken from now on.
+    fn open(reserved: socket2::Socket) -> std::net::TcpListener {
+        reserved.listen(128).unwrap();
+        reserved.into()
+    }
+
     /// A server in this process whose port opens 500 ms from now, as a
     /// service's would a moment after its start (the service itself is
     /// `sleep`): each connection gets `answer` once it sent a request.
     /// The port, and when it opened.
     fn opens_soon(answer: Vec<u8>) -> (u16, mpsc::Receiver<Instant>) {
         use std::io::{BufRead, BufReader};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
+        let (reserved, port) = reserved_port();
         let (opened, at) = mpsc::channel();
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(500));
-            let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+            let listener = open(reserved);
             let _ = opened.send(Instant::now());
             for mut stream in listener.incoming().flatten() {
                 let answer = answer.clone();
@@ -1967,16 +1995,14 @@ mod tests {
     /// request with the next of `pages`. The port, and the request lines.
     fn serves_while_up(up: PathBuf, pages: Vec<Vec<u8>>) -> (u16, mpsc::Receiver<String>) {
         use std::io::{BufRead, BufReader};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
+        let (mut reserved, port) = reserved_port();
         let (asked, requests) = mpsc::channel();
         thread::spawn(move || {
             for page in pages {
                 while !up.exists() {
                     thread::sleep(Duration::from_millis(20));
                 }
-                let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+                let listener = open(reserved);
                 listener.set_nonblocking(true).unwrap();
                 while up.exists() {
                     let Ok((mut stream, _)) = listener.accept() else {
@@ -1994,6 +2020,10 @@ mod tests {
                     let _ = asked.send(request.trim().to_owned());
                     let _ = stream.write_all(&page);
                 }
+                // Down: the port closes, and is held again right away, until
+                // the next start opens it.
+                drop(listener);
+                reserved = reserve(port);
             }
         });
         (port, requests)
@@ -2063,16 +2093,14 @@ mod tests {
         }
         let h = Harness::new();
         let tool = ServiceTool::new(Services::new(None));
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
+        let (reserved, port) = reserved_port();
         // The service waits for this file and dies of it; the server here
         // writes it when a request comes, and lets go of the connection a
         // moment later, as the dying process would.
         let killed = h.path("killed");
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(500));
-            let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+            let listener = open(reserved);
             for stream in listener.incoming().flatten() {
                 if BufReader::new(&stream).read_line(&mut String::new()).unwrap_or_default() > 0 {
                     std::fs::write(&killed, "").unwrap();

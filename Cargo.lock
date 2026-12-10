@@ -2335,6 +2335,7 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "smol",
+ "socket2",
  "tokio",
  "tree-sitter",
  "tree-sitter-bash",
