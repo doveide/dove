@@ -127,6 +127,8 @@ pub(crate) struct Tool {
     pub icon: IconName,
     /// The menu item's label.
     pub label: &'static str,
+    /// For an on/off tool: whether it is on, read as the menu opens.
+    pub checked: Option<fn() -> bool>,
     pub run: Box<dyn Fn(&mut Window, &mut App)>,
 }
 
@@ -140,6 +142,12 @@ pub(crate) fn tools_of(view: &AnyView, cx: &App) -> Option<Tools> {
         Some(asm.read(cx).tools().clone())
     } else if let Ok(card) = view.clone().downcast::<flow::FlowCardPanel>() {
         Some(card.read(cx).tools().clone())
+    } else if let Ok(lead) = view.clone().downcast::<orchestration::lead::LeadPanel>() {
+        Some(lead.read(cx).tools().clone())
+    } else if let Ok(workers) = view.clone().downcast::<orchestration::workers::WorkersPanel>() {
+        Some(workers.read(cx).tools().clone())
+    } else if let Ok(needs) = view.clone().downcast::<orchestration::needs::NeedsPanel>() {
+        Some(needs.read(cx).tools().clone())
     } else {
         None
     }

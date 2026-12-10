@@ -814,7 +814,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     Changes view on the worker's copy against the tree it started from, where Keep merges it
     and Undo throws it away; Merge applies it); and workers' questions to the lead (Answer
     replies as the lead).
-  - Its ⋯ menu turns "Hold isolated changes for review" (`isolation.merge: review`) on or off.
+  - Each block's ⋯ menu turns "Hold isolated changes for review" (`isolation.merge: review`) on or
+    off, with or without a run; so does Settings › Agents › The team.
 - **Nest overview** (Ctrl+Tab) — every block as a card with a schematic of its contents. Hold
   Ctrl and press Tab to step, release to jump; or set it to toggle.
 - **Settings** (Ctrl+,, or All settings in the gear popover) — a page in the window like Agents and

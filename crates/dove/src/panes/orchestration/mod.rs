@@ -31,6 +31,7 @@ pub mod workers;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -48,7 +49,7 @@ use gpui_kit::*;
 use crate::{
     agents::{AgentSession, AgentSessionEvent, AgentStore, is_running},
     chrome::agent_stack::flock_logo,
-    panes::PaneDeps,
+    panes::{PaneDeps, Tool, Tools},
     project::NoticeLevel,
     theme::Tokens,
     workspace::notify,
@@ -677,6 +678,46 @@ pub(crate) fn action_button(id: impl Into<ElementId>, label: impl Into<SharedStr
 }
 
 /// Whether `status` is a finished one (done, idle, exited).
+/// The switch for Flock's `isolation.merge` setting.
+pub(crate) const HOLD_REVIEW: &str = "Hold isolated changes for review";
+
+/// Whether isolated workers' changes wait for review (`isolation.merge:
+/// review` in the agents' `config.json`).
+pub(crate) fn holding_for_review() -> bool {
+    dove_agents::native::agent_dir().is_some_and(|dir| isolation::default_merge(&dir) == MergeMode::Review)
+}
+
+/// Save whether isolated workers' changes wait for review, saying so when
+/// it can't be saved.
+pub(crate) fn save_hold_review(hold: bool, window: &mut Window, cx: &mut App) {
+    let Some(agent_dir) = dove_agents::native::agent_dir() else {
+        notify(window, cx, NoticeLevel::Error, "No configuration folder for Flock's review setting");
+        return;
+    };
+    let mode = if hold { MergeMode::Review } else { MergeMode::Patch };
+    if let Err(error) = isolation::set_default_merge(&agent_dir, mode) {
+        notify(window, cx, NoticeLevel::Error, format!("Couldn't save the review setting: {error:#}"));
+    }
+}
+
+/// The view's tools at the top of each block's ⋯ menu, run or no run:
+/// "Hold isolated changes for review".
+pub(crate) fn tools(orchestration: Option<&Entity<Orchestration>>) -> Tools {
+    let orchestration = orchestration.map(Entity::downgrade);
+    Rc::new([Tool {
+        icon: IconName::GitMerge,
+        label: HOLD_REVIEW,
+        checked: Some(holding_for_review),
+        run: Box::new(move |window, cx| {
+            let hold = !holding_for_review();
+            match orchestration.as_ref().and_then(WeakEntity::upgrade) {
+                Some(orchestration) => orchestration.update(cx, |orchestration, cx| orchestration.set_hold_review(hold, window, cx)),
+                None => save_hold_review(hold, window, cx),
+            }
+        }),
+    }])
+}
+
 pub(crate) fn finished(status: &Status) -> bool {
     matches!(status, Status::Done | Status::Idle | Status::Exited)
 }
@@ -684,6 +725,13 @@ pub(crate) fn finished(status: &Status) -> bool {
 #[cfg(test)]
 mod tests {
     use super::pick_run;
+
+    #[test]
+    fn the_review_switch_is_a_tool_with_no_run_open() {
+        let tools = super::tools(None);
+        let hold = tools.iter().find(|tool| tool.label == super::HOLD_REVIEW).expect("the review switch is in the ⋯ menu");
+        assert!(hold.checked.is_some(), "it shows whether it is on");
+    }
 
     #[test]
     fn steer_messages_are_kept_with_the_run_and_read_back() {

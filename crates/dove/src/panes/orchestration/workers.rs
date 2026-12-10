@@ -62,6 +62,8 @@ struct Card {
 pub struct WorkersPanel {
     deps: PaneDeps,
     orchestration: Option<Entity<Orchestration>>,
+    /// "Hold isolated changes for review", in the ⋯ menu.
+    tools: crate::panes::Tools,
     focus_handle: FocusHandle,
     scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
@@ -75,7 +77,18 @@ impl WorkersPanel {
             let session = orchestration.read(cx).session().clone();
             subscriptions.push(cx.observe(&session, |_, _, cx| cx.notify()));
         }
-        Self { deps, orchestration, focus_handle: cx.focus_handle(), scroll: ScrollHandle::new(), _subscriptions: subscriptions }
+        Self {
+            deps,
+            tools: super::tools(orchestration.as_ref()),
+            orchestration,
+            focus_handle: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+            _subscriptions: subscriptions,
+        }
+    }
+
+    pub(crate) fn tools(&self) -> &crate::panes::Tools {
+        &self.tools
     }
 
     fn open_worker(&self, name: Arc<str>, window: &mut Window, cx: &mut Context<Self>) {
