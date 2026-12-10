@@ -1543,3 +1543,49 @@ fn asking_the_entry_agent_after_it_finished_gets_its_answer() {
     assert!(user_texts(&lead).last().unwrap().contains("Question #"), "{:?}", user_texts(&lead));
     assert!(user_texts(&lead).iter().any(|text| text.contains("reverse sub_1")), "it answered from its own session");
 }
+
+/// Report counts what the run changed, the new files it wrote too: none of
+/// them is tracked, and a file left untracked before the run isn't its.
+#[test]
+fn the_report_counts_the_new_files_the_run_wrote() {
+    let dir = scratch();
+    allow_everything(&dir);
+    let project = dir.join("project");
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .current_dir(&project)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q"]);
+    std::fs::write(project.join("README.md"), "# wiki\n").unwrap();
+    git(&["add", "README.md"]);
+    git(&["commit", "-q", "-m", "start"]);
+    std::fs::write(project.join("notes.txt"), "mine\nnot the run's\n").unwrap();
+    let nodes = vec![on_prompt(), agent("lead", "teamLead", "Orchestrator", "Builds it.", &["editFiles"], 1, None), report()];
+    let wires = vec![
+        wire("w1", "runsNext", ("p", "then"), ("lead", "start")),
+        wire("w2", "handsWorkTo", ("p", "task"), ("lead", "task")),
+        wire("w3", "runsNext", ("lead", "then"), ("rep", "report")),
+    ];
+    let path = whole_flow_file(&dir, "Wiki", nodes, wires);
+    let script = |ctx: &Context| match me(ctx).as_str() {
+        "Flock" if results(ctx).is_empty() => tool(
+            "write",
+            json!({ "files": [
+                { "path": "app.py", "content": "import os\n\nprint(os.getcwd())\n" },
+                { "path": "tests/test_app.py", "content": "def test_app():\n    assert True\n" },
+            ] }),
+        ),
+        _ => say("built it"),
+    };
+    let mut h = Harness::start(dir, Some(FlowChoice::File(path)), None, script);
+    h.until_idle();
+    h.prompt("build the wiki");
+    h.until("the run's end", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+    let report = notices(&h).into_iter().find(|text| text.starts_with("Report · Wiki")).expect("the chat's report");
+    assert!(report.contains("\n• Changes: 2 files changed, 5 insertions(+)\n"), "{report}");
+}

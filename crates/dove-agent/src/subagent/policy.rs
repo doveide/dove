@@ -67,8 +67,10 @@ fn is_review(spec: &TaskSpec) -> bool {
 pub(crate) struct Change {
     /// Files changed, added or removed.
     pub files: usize,
-    /// Lines added and removed in them; a new file's lines all count.
-    pub lines: u64,
+    /// Lines added in them; a new file's lines all count.
+    pub added: u64,
+    /// Lines removed in them.
+    pub removed: u64,
     /// A changed path looks security-sensitive.
     pub sensitive: bool,
     /// The changed paths, from the repository's root.
@@ -100,20 +102,39 @@ impl Change {
             let mut fields = line.splitn(3, '\t');
             let (Some(added), Some(removed), Some(path)) = (fields.next(), fields.next(), fields.next()) else { continue };
             change.files += 1;
-            change.lines += added.parse::<u64>().unwrap_or(0) + removed.parse::<u64>().unwrap_or(0);
+            change.added += added.parse::<u64>().unwrap_or(0);
+            change.removed += removed.parse::<u64>().unwrap_or(0);
             change.sensitive |= SENSITIVE.is_match(path);
             change.paths.push(path.to_owned());
         }
         change
     }
 
+    /// Lines added and removed.
+    pub(crate) fn lines(&self) -> u64 {
+        self.added + self.removed
+    }
+
     pub(crate) fn calls_for_review(&self) -> bool {
-        self.files >= REVIEW_MIN_FILES || self.lines >= REVIEW_MIN_LINES || self.sensitive
+        self.files >= REVIEW_MIN_FILES || self.lines() >= REVIEW_MIN_LINES || self.sensitive
     }
 
     /// "1 file, 2 lines".
     pub(crate) fn size(&self) -> String {
-        format!("{}, {}", count(self.files as u64, "file", "files"), count(self.lines, "line", "lines"))
+        format!("{}, {}", count(self.files as u64, "file", "files"), count(self.lines(), "line", "lines"))
+    }
+
+    /// As `git diff --shortstat` says it: "2 files changed, 9 insertions(+),
+    /// 1 deletion(-)".
+    pub(crate) fn stat(&self) -> String {
+        let mut stat = format!("{} changed", count(self.files as u64, "file", "files"));
+        if self.added > 0 {
+            stat.push_str(&format!(", {}(+)", count(self.added, "insertion", "insertions")));
+        }
+        if self.removed > 0 {
+            stat.push_str(&format!(", {}(-)", count(self.removed, "deletion", "deletions")));
+        }
+        stat
     }
 }
 
@@ -381,7 +402,7 @@ mod tests {
 
     #[test]
     fn a_small_change_declines_review_agents_and_says_why() {
-        let small = || Some(Change { files: 2, lines: 40, ..Change::default() });
+        let small = || Some(Change { files: 2, added: 40, ..Change::default() });
         let reviewer = spec("Reviewer1", Some("reviewer"));
         let note = review_declined(std::slice::from_ref(&reviewer), false, small).expect("declined");
         assert!(note.starts_with("Nothing started: Reviewer1 would review"), "{note}");
@@ -405,7 +426,7 @@ mod tests {
         assert_eq!(review_declined(&reviewer, true, || panic!("asked: nothing to read")), None);
         for change in [
             Change { files: REVIEW_MIN_FILES, ..Change::default() },
-            Change { lines: REVIEW_MIN_LINES, ..Change::default() },
+            Change { added: REVIEW_MIN_LINES, ..Change::default() },
             Change { sensitive: true, ..Change::default() },
         ] {
             assert_eq!(review_declined(&reviewer, false, || Some(change.clone())), None, "{change:?}");
@@ -417,11 +438,14 @@ mod tests {
     #[test]
     fn the_change_is_read_from_numstat_and_said_in_words() {
         let change = Change::parse("3\t1\tsrc/lib.rs\n-\t-\tlogo.png\n10\t0\tsrc/main.rs\n");
-        assert_eq!((change.files, change.lines, change.sensitive), (3, 14, false));
+        assert_eq!((change.files, change.lines(), change.sensitive), (3, 14, false));
         assert_eq!(change.paths, ["src/lib.rs", "logo.png", "src/main.rs"]);
         assert!(Change::parse("1\t1\tsrc/auth/token.rs\n").sensitive);
-        assert_eq!(Change { files: 1, lines: 2, ..Change::default() }.size(), "1 file, 2 lines");
-        assert_eq!(Change { files: 2, lines: 1, ..Change::default() }.size(), "2 files, 1 line");
+        assert_eq!(Change { files: 1, added: 2, ..Change::default() }.size(), "1 file, 2 lines");
+        assert_eq!(Change { files: 2, added: 1, ..Change::default() }.size(), "2 files, 1 line");
+        assert_eq!(change.stat(), "3 files changed, 13 insertions(+), 1 deletion(-)");
+        assert_eq!(Change { files: 1, removed: 2, ..Change::default() }.stat(), "1 file changed, 2 deletions(-)");
+        assert_eq!(Change { files: 1, ..Change::default() }.stat(), "1 file changed");
         assert_eq!(Base::take(&std::env::temp_dir().join("dove-no-such-repo")), None);
     }
 
@@ -450,7 +474,7 @@ mod tests {
         }
         git(&dir, &["add", "src/part0.c"]).unwrap();
         let change = changed(&dir, &base);
-        assert_eq!((change.files, change.lines), (12, 900), "{change:?}");
+        assert_eq!((change.files, change.lines()), (12, 900), "{change:?}");
         assert!(reviews_on_its_own(&change, false), "Default team's reviewer starts on it by itself");
         let reviewer = [spec("Reviewer", Some("reviewer"))];
         assert_eq!(review_declined(&reviewer, false, || Some(changed(&dir, &base))), None, "a lead asking for a reviewer gets it");
@@ -504,7 +528,7 @@ mod tests {
         std::fs::write(dir.join("data.bin"), [big.as_slice(), b"more"].concat()).unwrap();
         std::fs::write(dir.join("model.onnx"), &big).unwrap();
         let change = changed(&dir, &base);
-        assert_eq!((change.files, change.lines, change.paths.clone()), (2, 0, vec!["data.bin".to_owned(), "model.onnx".to_owned()]));
+        assert_eq!((change.files, change.lines(), change.paths.clone()), (2, 0, vec!["data.bin".to_owned(), "model.onnx".to_owned()]));
         assert!(!stored("data.bin") && !stored("model.onnx"), "neither went into the object store");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -549,8 +573,8 @@ mod tests {
     /// it didn't, as it was.
     #[test]
     fn the_reviewer_starts_by_itself_past_the_bar_and_says_why_not_below_it() {
-        let small = Change { files: 2, lines: 40, ..Change::default() };
-        let large = Change { files: 9, lines: 551, ..Change::default() };
+        let small = Change { files: 2, added: 40, ..Change::default() };
+        let large = Change { files: 9, added: 551, ..Change::default() };
         assert!(!reviews_on_its_own(&small, false) && reviews_on_its_own(&small, true));
         assert!(!reviews_on_its_own(&Change::default(), true), "nothing changed: nothing to review");
         assert!(reviews_on_its_own(&large, false));

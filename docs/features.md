@@ -726,7 +726,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   and a retry wire revives the same copy with the failure as its instruction, so its parent
   reads one result. Swarms are scopes of the same run. Report to you runs once when the run
   settles, filtered by its outcome, and posts to MCP destinations (a Test run only shows what
-  it would post). Other triggers fire runs with `Command::Fire` (queued behind a running one).
+  it would post); its Changes line counts what the run changed since it began, the new files it
+  created too, not what was uncommitted before. Other triggers fire runs with `Command::Fire`
+  (queued behind a running one).
   The run's live state goes out as `Event::Flow` and its nodes' last states are kept with the
   chat, so a resumed chat draws its last run. **Flow per task**: the chat box's "+" menu ends
   with a Flow row (its detail names the flow in use) whose submenu lists the default flow and
