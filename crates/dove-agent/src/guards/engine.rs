@@ -98,9 +98,11 @@ impl GuardBook {
 struct Fired {
     /// Firings in all.
     total: u32,
-    /// Firings in the current turn by what they were about (a sighting's
-    /// key; `""` for pattern and judge hits): the rung each is on. The same
-    /// thing again climbs the ladder; something else starts at its foot.
+    /// Firings by what they were about (a sighting's key; `""` for pattern and
+    /// judge hits): the rung each is on. The same thing again climbs the
+    /// ladder; something else starts at its foot. Behaviour guards clear this
+    /// on each new turn; pattern and judge guards carry their rung across
+    /// turns until the user answers Continue.
     rungs: HashMap<String, u32>,
     last_turn: u64,
     last_step: u64,
@@ -249,14 +251,29 @@ impl Guards {
             let fired = self.fired.entry(firing.guard.clone()).or_default();
             fired.total += 1;
             fired.last_step = steps;
+            if firing.kind != GuardKind::Behaviour {
+                if firing.answer == Some(GuardAnswer::Continue) {
+                    fired.rungs.remove("");
+                } else {
+                    *fired.rungs.entry(String::new()).or_default() += 1;
+                }
+            }
             self.count += 1;
         }
     }
 
     pub fn new_turn(&mut self) {
         self.turn += 1;
-        for fired in self.fired.values_mut() {
-            fired.rungs.clear();
+        // Behaviour guards count per-turn loops (reset by `behaviour.new_turn`),
+        // and `repeat: once` guards spend their ladder within their single turn.
+        // Pattern and judge guards carry their rung across turns so e.g.
+        // `ladder: [nudge, pause]` pauses the second time it trips in a chat.
+        for compiled in self.guards.iter() {
+            if (compiled.guard.kind == GuardKind::Behaviour || compiled.guard.repeat == Repeat::Once)
+                && let Some(fired) = self.fired.get_mut(&compiled.guard.id)
+            {
+                fired.rungs.clear();
+            }
         }
         self.behaviour.new_turn();
         self.held.clear();
