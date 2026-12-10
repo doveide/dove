@@ -47,8 +47,13 @@ pub fn read_message(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
         }
         // Other headers (Content-Type) are ignored.
     }
-    let mut body = vec![0; length.unwrap_or_default()];
-    reader.read_exact(&mut body)?;
+    // Grow with the bytes that arrive, not the length the peer declares.
+    let length = length.unwrap_or_default();
+    let mut body = Vec::new();
+    reader.take(length as u64).read_to_end(&mut body)?;
+    if body.len() < length {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
     Ok(Some(body))
 }
 
@@ -71,6 +76,34 @@ fn invalid(message: String) -> io::Error {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// Hands out `data`, then end of stream, and remembers the largest
+    /// buffer a caller asked it to fill.
+    struct Recorder {
+        data: Vec<u8>,
+        pos: usize,
+        largest: usize,
+    }
+
+    impl std::io::Read for Recorder {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.largest = self.largest.max(buf.len());
+            let n = buf.len().min(self.data.len() - self.pos);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn declared_length_is_not_reserved_before_the_body_arrives() {
+        let mut data = format!("Content-Length: {MAX_MESSAGE}\r\n\r\n").into_bytes();
+        data.extend_from_slice(b"{}");
+        let mut reader = std::io::BufReader::with_capacity(64, Recorder { data, pos: 0, largest: 0 });
+        let err = read_message(&mut reader).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(reader.get_ref().largest < 1 << 20, "asked for {} bytes", reader.get_ref().largest);
+    }
 
     #[test]
     fn round_trip() {

@@ -192,8 +192,12 @@ pub(crate) fn read_frame(r: &mut impl Read) -> io::Result<Option<Frame>> {
     if len > MAX_FRAME {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too large"));
     }
-    let mut payload = vec![0u8; len];
-    r.read_exact(&mut payload)?;
+    // Grow with the bytes that arrive, not the length the peer declares.
+    let mut payload = Vec::new();
+    r.take(len as u64).read_to_end(&mut payload)?;
+    if payload.len() < len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
     match header[4] {
         KIND_CONTROL => Ok(Some(Frame::Control(payload))),
         KIND_DATA => Ok(Some(Frame::Data(payload))),
@@ -249,6 +253,35 @@ pub mod fuzz {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Hands out `data`, then end of stream, and remembers the largest
+    /// buffer a caller asked it to fill.
+    struct Recorder {
+        data: Vec<u8>,
+        pos: usize,
+        largest: usize,
+    }
+
+    impl std::io::Read for Recorder {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.largest = self.largest.max(buf.len());
+            let n = buf.len().min(self.data.len() - self.pos);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn declared_length_is_not_reserved_before_the_payload_arrives() {
+        let mut data = (MAX_FRAME as u32).to_le_bytes().to_vec();
+        data.push(KIND_DATA);
+        data.extend_from_slice(b"abc");
+        let mut reader = Recorder { data, pos: 0, largest: 0 };
+        let err = read_frame(&mut reader).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(reader.largest < 1 << 20, "asked for {} bytes", reader.largest);
+    }
 
     #[test]
     fn frames_roundtrip() {
