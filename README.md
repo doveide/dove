@@ -1,12 +1,14 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/brand/dove-mark-on-dark.svg">
-    <img src="assets/brand/dove-mark-on-light.svg" alt="dove" width="150">
+    <img src="assets/brand/dove-mark-on-light.svg" alt="dove" width="136">
   </picture>
 </p>
 
+<h1 align="center">dove</h1>
+
 <p align="center">
-  <strong>The code editor with an agent team built in.</strong>
+  <strong>The native GPU code editor with an agent team built in.</strong>
 </p>
 
 <p align="center">
@@ -18,67 +20,50 @@
 </p>
 
 <p align="center">
-  <img src="assets/readme/flow.webp" alt="A Flock run in dove: the lead hands a feature to three agents, they write the server, the page and the tests, check it in a real browser, the change is reviewed in Changes and committed.">
+  <a href="#install">Install</a> &nbsp;·&nbsp;
+  <a href="#features">Features</a> &nbsp;·&nbsp;
+  <a href="#build-from-source">Build</a> &nbsp;·&nbsp;
+  <a href="#repository">Repository</a> &nbsp;·&nbsp;
+  <a href="#community-and-contributing">Contributing</a> &nbsp;·&nbsp;
+  <a href="https://discord.gg/doveai">Discord</a>
 </p>
 
-dove is a native desktop IDE written in Rust and drawn on the GPU. Its agent, **Flock**, takes a
-task, splits it across a team when that helps, writes the code, runs your builds, tests and
-browser, and hands you a change to review like a pull request. You watch every step and can step
-in at any of them.
+<br>
 
-It uses the AI you already pay for. Sign in with Claude, ChatGPT, GitHub Copilot, Gemini or any of
-90+ providers, or bring an API key or a local model. No dove account, nothing between you and your
-provider. Free and open source.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/hero-dark.webp">
+    <img src="assets/readme/hero-light.webp" alt="dove Code view showing syntax-highlighted Rust, an integrated terminal, and a finished multi-agent Flock run." width="100%">
+  </picture>
+</p>
 
-**90+** providers · **15+** languages with language servers · **8** test runners · **6** debug adapters · **0** accounts
+<p align="center">
+  <strong>95+</strong> AI providers &nbsp;·&nbsp;
+  <strong>15+</strong> language servers &nbsp;·&nbsp;
+  <strong>8</strong> test runners &nbsp;·&nbsp;
+  <strong>6</strong> debug adapters &nbsp;·&nbsp;
+  <strong>0</strong> accounts
+</p>
 
-## Platform support
+<br>
+
+**dove** is a native desktop IDE written in Rust and rendered on the GPU. Four focused views — **Code**, **Agents**, **Changes**, and **Run** — keep editing, multi-agent orchestration, PR-style diff review, builds, tests, and debugging in one fast window.
+
+Its built-in agent system, **Flock**, plans a task, splits parallel work across specialist workers, runs your builds, tests, debugger, and browser, and hands you every edit to inspect hunk by hunk. Bring the AI you already pay for — sign in with Claude, ChatGPT, GitHub Copilot, Gemini, or any of 95+ providers, plug in an API key, or point at a local server. No dove account, no middleman, free and open source.
+
+---
+
+## Install
 
 | OS | x86-64 (Intel/AMD) | ARM64 |
 | --- | --- | --- |
-| Windows 10 and 11 | [Release](#install-on-windows) | [Build from source](#build-on-windows) |
-| macOS 11 or newer | [Build from source](#build-on-macos) | [Release](#install-on-macos) (Apple Silicon) |
-| Linux | [Release](#install-on-linux) | [Release](#install-on-linux) |
+| **Windows 10 and 11** | [Installer & portable zip](#windows) | [Build from source](#build-from-source) |
+| **macOS 11 or newer** | [Build from source](#build-from-source) | [Homebrew & DMG](#macos) (Apple Silicon) |
+| **Linux** | [Install script & AppImage](#linux) | [Install script & AppImage](#linux) |
 
-The [latest release](https://github.com/doveide/dove/releases/latest) has packages for the
-"Release" platforms. CI builds and tests all six from source on every change.
+Pre-built packages are published on the [latest release](https://github.com/doveide/dove/releases/latest). CI builds and tests all six targets from source on every change.
 
-> [!NOTE]
-> **dove v2**, a rebuild on our own GPU renderer with a new design, is in the works
-> and will land in this repository when it's ready.
-
-## Contents
-
-- [Platform support](#platform-support)
-- [Install on macOS](#install-on-macos)
-- [Install on Windows](#install-on-windows)
-- [Install on Linux](#install-on-linux)
-- [Build and run](#build-and-run)
-  - [Build on macOS](#build-on-macos)
-  - [Build on Windows](#build-on-windows)
-  - [Build on Linux](#build-on-linux)
-- [First launch](#first-launch)
-- [What it does](#what-it-does)
-  - [01 · A team, not a chat box](#01--a-team-not-a-chat-box)
-  - [02 · Design your own team as a graph](#02--design-your-own-team-as-a-graph)
-  - [03 · Watch any agent work](#03--watch-any-agent-work)
-  - [04 · It checks its work in a real browser](#04--it-checks-its-work-in-a-real-browser)
-  - [05 · Review it like a pull request](#05--review-it-like-a-pull-request)
-  - [06 · It drives a real debugger](#06--it-drives-a-real-debugger)
-  - [07 · It can use your computer, in plain sight](#07--it-can-use-your-computer-in-plain-sight)
-  - [08 · An editor first](#08--an-editor-first)
-  - [09 · Git, all of it](#09--git-all-of-it)
-  - [10 · Every test, one explorer](#10--every-test-one-explorer)
-  - [11 · The models you already pay for](#11--the-models-you-already-pay-for)
-  - [12 · Every project, live](#12--every-project-live)
-  - [13 · Everything at Ctrl+K](#13--everything-at-ctrlk)
-  - [Dark and Light](#dark-and-light)
-- [Also in the box](#also-in-the-box)
-- [Repository](#repository)
-- [Community and contributing](#community-and-contributing)
-- [License](#license)
-
-## Install on macOS
+### macOS
 
 Apple Silicon Macs, macOS 11 or newer:
 
@@ -86,31 +71,18 @@ Apple Silicon Macs, macOS 11 or newer:
 brew install --cask doveide/tap/dove
 ```
 
-Or download `dove-<version>-arm64.dmg` from [Releases](https://github.com/doveide/dove/releases),
-drag dove to Applications, and choose **dove › Install "dove" Command…** once for the `dove`
-command. If macOS says dove can't be opened, allow it under **System Settings › Privacy &
-Security**.
+Or download `dove-<version>-arm64.dmg` from [Releases](https://github.com/doveide/dove/releases), drag **dove** to Applications, and choose **dove › Install "dove" Command…** once for the `dove` CLI. If macOS says dove can't be opened, allow it under **System Settings › Privacy & Security**. Then open any folder with `dove .`.
 
-Then open a folder from a terminal with `dove .`.
+### Windows
 
-## Install on Windows
+Windows 10 (1703 or newer) and 11, x64. Download `dove-<version>-x64-setup.exe` from [Releases](https://github.com/doveide/dove/releases) and run it. It installs dove for all users, puts `dove` on `PATH`, and upgrades older installs in place. Uninstall under **Settings › Apps › Installed apps**. On ARM64, [build from source](#build-from-source).
 
-Windows 10 (1703 or newer) and 11, x64. Download `dove-<version>-x64-setup.exe` from
-[Releases](https://github.com/doveide/dove/releases) and run it. It installs dove for all users,
-puts `dove` on the PATH, and upgrades an older install in place. Uninstall it under **Settings ›
-Apps › Installed apps**. On ARM64, [build from source](#build-on-windows).
+- **Save your work first:** the installer and uninstaller close a running dove without prompting to save.
+- **"Windows protected your PC":** the installer isn't signed yet — choose **More info**, then **Run anyway**.
+- **Silent install** (administrator prompt): `dove-<version>-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`
+- **Portable:** `dove-<version>-x64.zip` contains standalone `dove.exe`. Open any folder with `dove .`.
 
-- **Save your work first.** The setup and the uninstaller close a running dove without asking it
-  to save.
-- **"Windows protected your PC".** The setup isn't signed yet: choose **More info**, then **Run
-  anyway**.
-- **Silently**, from an administrator prompt:
-  `dove-<version>-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`.
-
-`dove-<version>-x64.zip` is `dove.exe` alone, to run without installing. Then open a folder from a
-terminal with `dove .`.
-
-## Install on Linux
+### Linux
 
 x86-64 (Ubuntu 22.04 or newer) and ARM64 (Ubuntu 24.04 or newer):
 
@@ -118,257 +90,202 @@ x86-64 (Ubuntu 22.04 or newer) and ARM64 (Ubuntu 24.04 or newer):
 curl -fsSL https://raw.githubusercontent.com/doveide/dove/main/install.sh | sh
 ```
 
-It installs the latest release under `~/.local` without sudo: `~/.local/bin/dove`, a menu entry
-and its icons, after checking the download against the release's `SHA256SUMS`. Run it again to
-upgrade, or end it with `| sh -s -- --uninstall` to remove dove, or `| DOVE_VERSION=0.1.2 sh` to
-install that version.
+Installs to `~/.local` without `sudo` (`~/.local/bin/dove`, desktop entry, and icons) after verifying against the release's `SHA256SUMS`. Re-run to upgrade, append `| sh -s -- --uninstall` to remove, or set `DOVE_VERSION=0.1.2` for a specific release. For a standalone binary, download `dove-<version>-linux-<arch>.AppImage`, `chmod +x` it, and run it. dove uses the system's Vulkan driver and audio (ALSA).
 
-To run dove without installing it, download `dove-<version>-linux-<arch>.AppImage` from
-[Releases](https://github.com/doveide/dove/releases), `chmod +x` it, and run it.
+> [!TIP]
+> **First launch:** dove detects installed toolchains and environment keys on startup. Open **Settings › AI and models** (`Ctrl+,`) to connect a provider — environment variables like `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, and `OPENROUTER_API_KEY` work automatically.
 
-Then open a folder with `dove .`. dove uses the system's Vulkan driver and audio (ALSA).
+---
 
-## Build and run
+## Features
 
-Use the current stable Rust toolchain and clone the repository:
+### 01 · Flock — An Agent Team, Not a Chat Box
+
+Ask for a feature and the lead plans it, splits parallel work across specialist workers (each with its own role and model), and tracks every task on the **Agents** board across **Needs you**, **Working**, **Ready to review**, and **Done today**. Open any card to inspect its live transcript, tool steps, and spend — or step in to steer an agent mid-run.
+
+Built-in **Guards** watch every run for stuck commands, oscillating edits, or weakened tests. Minimize dove while a team works and the floating desktop dock keeps each agent's progress ring, status, and cost at a glance.
+
+<p align="center">
+  <img src="assets/readme/agents.webp" alt="dove Agents view showing tasks across Working and Done today with the live multi-agent transcript drawer open on the right." width="100%">
+</p>
+
+### 02 · Flock Flows — Design Your Team as a Graph
+
+Switch the Agents view to **Flows** to visually compose custom multi-agent teams. Drop triggers (**On task**, **On PR comment**, **On file save**, **On schedule**), **Agent** and **Team** nodes, decision gates (**Check**, **Ask me**), build/test/command steps (**Command**, **Run tests**, **Build**), and outputs (**Report to you**, **Open a pull request**) onto the canvas.
+
+Assign a model, effort level, and tool set per node, draw `can ask` wires to control who can talk to whom, see an estimated cost per run in real time, or describe a workflow in plain English with **Build with AI**. Start from built-in templates and commit flows under `.dove/flows` to share them with your repo.
+
+<p align="center">
+  <img src="assets/readme/flows.webp" alt="Flock Flows visual editor displaying the Web app team graph with Lead, Server, Web, Tests, Reviewer, and Report nodes, model costs, and who-talks-to-whom wiring." width="100%">
+</p>
+
+### 03 · Changes — Review Every Edit Like a Pull Request
+
+Every edit — yours and Flock's — lands in the three-column **Changes** view. Your working-tree files sit beside agent changes grouped by task, with full unified or split diffs and word-level highlights. Keep, undo, stage, or unstage by file, hunk, or line, leave inline review comments for an agent to answer with a fix, generate a commit message with **Write it**, and browse commit history, branches, and GitHub pull requests via `gh` right in the sidebar.
+
+<p align="center">
+  <img src="assets/readme/changes.webp" alt="dove Changes view showing modified files, unified diff with hunk staging, AI commit message button, and branch commit history." width="100%">
+</p>
+
+### 04 · Run, Test & Debug in One View
+
+The **Run** view unifies detected build tasks (`cargo`, CMake, Ninja, Make, Go, npm), test execution, debugging, and background processes. Eight test runners (**cargo**, **go**, **pytest**, **jest**, **vitest**, **node**, **CTest**, and **dotnet**) report into one tree — click any failure to see **Expected** vs **Got**, jump straight to the failing line, or hand it off in one click with **Fix with AI**, **Give to Tester**, or **Debug this test**.
+
+Need to inspect a crash? Both you and Flock share the same integrated DAP debugger (**lldb**, **CodeLLDB**, **Delve**, **debugpy**, **js-debug**, and **netcoredbg**) with breakpoints, call stacks, watches, and variables.
+
+<p align="center">
+  <img src="assets/readme/run.webp" alt="dove Run view showing cargo build/test/clippy tasks, 17 passed and 1 failed test in the tree, Expected vs Got assertion diff, and Fix with AI, Give to Tester, and Debug this test actions." width="100%">
+</p>
+
+### 05 · 95+ AI Providers, Zero Lock-In
+
+Open **Settings › AI and models** (`Ctrl+,`) to connect any of **95+ providers** — Claude, ChatGPT, GitHub Copilot, Gemini, Cursor, OpenRouter, xAI, AWS Bedrock, Google Vertex, Ollama, LM Studio, llama.cpp, or any OpenAI-compatible endpoint. Star your go-to models, assign different models to Chat, Agents, inline Suggestions, and Titles, tune reasoning effort, set monthly spending budgets, and block sensitive files (`.env`, `*.pem`, `secrets/`) under **Never send these files**. Credentials stay encrypted locally on your machine.
+
+<p align="center">
+  <img src="assets/readme/providers.webp" alt="Settings › AI and models showing connected providers, 95-provider catalog note, starred models, per-role model pickers, and effort selector." width="100%">
+</p>
+
+### 06 · Native GPU Editor, Instant Navigation & Dark / Light Themes
+
+Under the hood, dove is an editor first: Tree-sitter syntax highlighting, language servers for Rust, C/C++, Go, TypeScript, Python, and more (missing servers install in one click), completion, hover, go-to-definition, quick fixes, integrated terminals, and `Ctrl+K` to jump across files, tasks, and commands — or press `Tab` to send your query straight to AI. Switch between **Dark**, **Light**, or your OS theme anytime.
+
+<table align="center" width="100%">
+  <tr>
+    <td width="50%" align="center">
+      <img src="assets/readme/palette.webp" alt="Command Palette (Ctrl+K) searching files, tasks, commands, and Ask AI over the Code view." width="100%">
+      <br>
+      <sub><strong>Command Palette (<code>Ctrl+K</code>)</strong> — files, tasks, commands, and Ask AI in one place</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="assets/readme/hero-light.webp" alt="dove Code view in the Light theme." width="100%">
+      <br>
+      <sub><strong>Light &amp; Dark themes</strong> — or match your system automatically</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Also in the Box
+
+| | |
+| --- | --- |
+| **Live Share** | Peer-to-peer collaboration over QUIC (`iroh`) with no central account — share a `dove://join/` link, see teammates' active files and agents, and spot predicted merge conflicts early. |
+| **Live Browser & Computer Use** | Agents drive a real Chromium with a live preview overlay (outlined targets, console, network) or drive native desktop apps with an explicit heads-up, visual outline, and instant `Esc` stop. |
+| **Remote Projects (SSH & WSL)** | Keep multiple local, SSH, and WSL projects open in one window, each with its own layout, persistent daemon terminals, builds, and running agents. |
+| **Profiler & Disassembly** | Record CPU profiles with `samply`, `pprof`, `py-spy`, and `dotnet-trace` into call trees and flame graphs; inspect source-mapped disassembly, loops, `llvm-mca`, and optimization remarks. |
+| **MCP Servers & Local Voice** | Connect local or remote MCP servers (with OAuth sign-in) and dictate prompts to Flock using on-device speech-to-text powered by `whisper.cpp`. |
+| **`flock` CLI** | Run the exact same Flock agent runtime and flows straight from your terminal: `cargo run -p dove-agents --bin flock -- "add a --verbose flag" --cwd path/to/project`. |
+
+Explore the full reference in [docs/features.md](docs/features.md) and shortcuts in [docs/features.md#keybindings](docs/features.md#keybindings).
+
+---
+
+## Build from Source
+
+Requires the current stable Rust toolchain:
 
 ```sh
 git clone https://github.com/doveide/dove
 cd dove
 ```
 
-### Build on macOS
+<details>
+<summary><strong>macOS</strong> — Xcode Command Line Tools + CMake</summary>
 
-Install the Xcode Command Line Tools (`xcode-select --install`) and CMake.
+<br>
+
+Install the Xcode Command Line Tools (`xcode-select --install`) and CMake, then run:
 
 ```sh
 cargo run --release --locked -p dove -- .
 ```
 
-The [macOS Cargo runner](tools/dev/macos-run.sh) launches `target/release/dove-dev.app`, a dev
-app bundle that lets macOS grant notification and microphone permissions. It signs the bundle with
-a self-signed certificate made for your Mac on the first run, so those permissions survive rebuilds.
+The [macOS Cargo runner](tools/dev/macos-run.sh) launches `target/release/dove-dev.app`, a dev app bundle that lets macOS grant notification and microphone permissions. It signs the bundle with a self-signed certificate made for your Mac on the first run, so those permissions survive rebuilds.
 
-### Build on Windows
+</details>
 
-Install Visual Studio's C++ workload (MSVC and the Windows SDK, for `fxc.exe` and `rc.exe`) and
-CMake. On ARM64, also install LLVM and Ninja and follow the
-[ARM64 setup](CONTRIBUTING.md#build) before running Cargo in the same shell.
+<details>
+<summary><strong>Windows</strong> — Visual Studio C++ workload + CMake</summary>
+
+<br>
+
+Install Visual Studio's C++ workload (MSVC and the Windows SDK, for `fxc.exe` and `rc.exe`) and CMake. On ARM64, also install LLVM and Ninja and follow the [ARM64 setup](CONTRIBUTING.md#build) before running Cargo in the same shell.
 
 ```powershell
 cargo run --release --locked -p dove -- .
 ```
 
-On x64, `target\release\dove.exe` needs no extra runtime. Copy it (and `dove.pdb`, for readable
-crash reports) anywhere, or [package it as an installer](tools/release/README.md#windows). Build
-with `GGML_NATIVE=OFF` in the environment before you copy it to another machine: otherwise
-whisper.cpp is compiled for your CPU and can crash on another one
-([#59](https://github.com/doveide/dove/issues/59)).
+On x64, `target\release\dove.exe` needs no extra runtime. Copy it (and `dove.pdb`, for readable crash reports) anywhere, or [package it as an installer](tools/release/README.md#windows). Set `GGML_NATIVE=OFF` in the environment before building a binary to copy to another machine: otherwise `whisper.cpp` is compiled for your CPU and can crash on another one ([#59](https://github.com/doveide/dove/issues/59)).
 
-### Build on Linux
+</details>
 
-Install the [Linux build dependencies](CONTRIBUTING.md#build) listed for Debian and Ubuntu.
+<details>
+<summary><strong>Linux</strong> — Vulkan, ALSA & system build dependencies</summary>
+
+<br>
+
+Install the [Linux build dependencies](CONTRIBUTING.md#build) listed for Debian and Ubuntu, then run:
 
 ```sh
 cargo run --release --locked -p dove -- .
 ```
 
-## First launch
+</details>
 
-On first launch dove shows what it found on your machine; pick a provider under
-**Settings › AI and models** (Ctrl+,) to give Flock a model. Environment variables such as
-`ANTHROPIC_API_KEY` and `OPENAI_API_KEY` work too.
-
-## What it does
-
-### 01 · A team, not a chat box
-
-Ask for a feature and the lead agent plans it. When parts can run in parallel it hands them to
-workers, each with a role and its own model, and shows the team live: who's reading, editing,
-messaging whom. A reviewer joins when the change is large or risky, or when you ask for one.
-**Guards** step in while it runs: the same failing command again and again, edits going back and
-forth, tests quietly weakened.
-
-<p align="center"><img src="assets/readme/flock.webp" alt="The Flock card: two workers on a task, a message passing between them, the change landing."></p>
-
-### 02 · Design your own team as a graph
-
-**Flock flows** turn orchestration into something you draw. Drag agents, team leads and swarms onto
-a canvas, give each its own model, effort, tools and budget, and wire them up: who hands work to
-whom, what runs in parallel, what waits for all, where results go, who can talk to whom. Add
-branches, loops, test gates and "ask me first" stops, and trigger a flow from a prompt, a PR
-comment, a file save or a schedule. The editor checks the graph as you build it.
-
-<p align="center"><img src="assets/readme/flows-build.webp" alt="The Flock flows editor: a Wait for all, a Synthesizer agent and a Report node dragged in and wired to two swarms, then the agent's model and purpose set in the inspector."></p>
-
-Then run it and watch the graph come alive: each node goes from queued to running to done, swarms
-fill their progress bars, messages travel along the wires, and the run's cost ticks against its
-budget.
-
-<p align="center"><img src="assets/readme/flows-run.webp" alt="A flow running live: a research swarm and a build swarm working in parallel, a message between them, results meeting at Wait for all, the Synthesizer running and the report done."></p>
-
-### 03 · Watch any agent work
-
-Click an agent in the task's team card to open its own chat: its assignment, its transcript and
-each step of its work as it happens. Steer it with a message of your own, or review its change in
-Changes and comment on a line of it like in a pull request.
-
-### 04 · Close it, and the dock keeps you posted
-
-Minimize dove while agents run and a small glass dock floats on your desktop: a progress ring
-for each agent, what needs you, and what the run has cost so far. Hover it to see every agent and
-what it's doing, steer one, or answer its question. When they finish, a toast says so. Drag it to any
-corner or edge; on the sides it turns vertical.
-
-<p align="center"><img src="assets/readme/dock.webp" alt="The desktop dock while Flock works: progress rings for four agents, the open panel with each agent's step and cost and a Steer field, then the finished toasts and All done."></p>
-
-### 05 · It checks its work in a real browser
-
-Agents drive a real Chromium: they load your page, type, click and read it back. A live view floats
-over your panes with the element each step acts on outlined, the pointer and every click, the
-console and network. Pause it, take it over, hand it back.
-
-<p align="center"><img src="assets/readme/browser.webp" alt="Flock's live browser view: typing a discount code into a checkout page, clicking Apply, the new total."></p>
-
-### 06 · Review it like a pull request
-
-Every change lands in **Changes**, the whole diff with word-level highlights. Keep or undo it by the
-file, the hunk or the line, and leave a comment on any line: the agent that wrote it answers with a
-fix. When it's right, commit it from the Git block or open a pull request.
-
-<p align="center"><img src="assets/readme/review.webp" alt="Changes: the team's diff, a hunk kept, a review comment and the agent's fix."></p>
-
-### 07 · It drives a real debugger
-
-A program crashes: Flock starts it under the debugger, stops where it fails and reads the frame
-and its variables, then tells you why. It's the Debug panel's own session, so you see its
-breakpoints, stack and console, and can take over. lldb, CodeLLDB, Delve, debugpy, js-debug and
-netcoredbg.
-
-<p align="center"><img src="assets/readme/debugger.webp" alt="Flock runs a crashing C++ program under the debugger and explains the null pointer."></p>
-
-### 08 · It can use your computer, in plain sight
-
-For apps with no API, agents can drive a window. First they ask, with a countdown and the steps
-they plan. Then the window is outlined in clay with Flock's cursor in it, a bar says what's being
-driven, and Esc anywhere stops it. They act on that window only, and never take the focus.
-
-<p align="center"><img src="assets/readme/computer.webp" alt="Flock asks to use a till app, then ticks two settings and saves, with its cursor, outline and step list on screen."></p>
-
-### 09 · An editor first
-
-Tree-sitter highlighting, language servers for Rust, C and C++, Go, TypeScript, Python and more
-(missing ones install in a click), completion, hover, go to definition, quick fixes. Every tool is a block you
-dock, tab, split and resize; each folder keeps its layout. Build, run and test with one key.
-
-<p align="center"><img src="assets/readme/hero.webp" alt="The code view: files, a Rust file with a language-server hover, the Git block, a terminal with a report and the flight bar."></p>
-
-### 10 · Git, all of it
-
-Gutter marks, staging down to single lines, pull requests and their review threads through `gh`.
-
-### 11 · Every test, one explorer
-
-cargo, go, pytest, jest, vitest, node, CTest and dotnet in one tree. A failure shows expected and
-actual, where it panicked and where the test is, with **Fix with agent** one click away.
-
-<p align="center"><img src="assets/readme/tests.webp" alt="The test explorer after a run: 17 passed, one failed, with expected and actual values."></p>
-
-### 12 · The models you already pay for
-
-Sign in with a subscription or add a key: Claude, ChatGPT, GitHub Copilot, Gemini, Cursor,
-OpenRouter, xAI, Bedrock, Vertex, LM Studio, Ollama and 80 more. Pick a model per role, see what
-each one cost this week. Logins are encrypted on your machine.
-
-<p align="center"><img src="assets/readme/providers.webp" alt="Settings, Providers: a searchable roster of 95 providers, three signed in."></p>
-
-### 13 · Every project, live
-
-Keep several projects open in one window. Each keeps its layout, terminals, builds and agents
-running while you look at another, and the project picker shows which one has an agent waiting on you.
-Projects can live on this PC, an SSH host or WSL.
-
-<p align="center"><img src="assets/readme/projects.webp" alt="The Projects sheet: five open projects with their branches and changes."></p>
-
-### 14 · Everything at Ctrl+K
-
-Commands, files and blocks in one fuzzy list. Type a question instead and it goes to Flock.
-
-<p align="center"><img src="assets/readme/palette.webp" alt="The flight sheet with the query test: test commands, test files and blocks."></p>
-
-### Dark and Light
-
-Two themes (or the system's), an accent colour, and motion at the pace you pick.
-
-<p align="center"><img src="assets/readme/ivory.webp" alt="The code view in the light Ivory theme."></p>
-
-## Also in the box
-
-- **Terminals** on ConPTY, with persistent sessions on SSH hosts and WSL.
-- **Profiler**: samply, pprof, py-spy and dotnet-trace into one call tree and flame graph.
-- **Disassembly** with source lines, loops, `llvm-mca` and the compiler's optimisation remarks.
-- **MCP**: local and remote servers, OAuth sign-in, and the servers your other tools already have.
-- **Voice**: dictate to Flock; speech-to-text runs locally with whisper.cpp.
-- **`flock`**, the same agent from a terminal:
-  `cargo run -p dove-agents --bin flock -- "add a --verbose flag" --cwd path/to/project`
-
-The full tour is in [docs/features.md](docs/features.md), the shortcuts in
-[docs/features.md#keybindings](docs/features.md#keybindings).
+---
 
 ## Repository
 
-```
+```text
 crates/
-  dove/              the app
-  dove-agent/        Flock's runtime: turn loop, tools, sessions, subagents, MCP client
-  dove-agents/       Flock as the app runs it, and the `flock` CLI
-  dove-agent-model/  Flock's session model
-  dove-llm/          model providers, the model catalog, sign-ins
-  dove-flow/         Flock flows: the node graph and its format
-  dove-terminal/     the terminal (alacritty_terminal on ConPTY)
-  dove-git/          git: status, staging, history, branches, sync
-  dove-lsp/          language-server client
-  dove-dap/          debug-adapter client
-  dove-build/        build-system detection and diagnostics
-  dove-tests/        test runners and their output parsers
-  dove-disasm/       disassembly, debug info, loop analysis
-  dove-profile/      profiles: recording, call trees, flame graphs
-  dove-remote/       SSH and WSL hosts, SFTP, the session daemon
-  dove-diff/         complete diffs with word-level changes
+  dove/              the desktop application (GPUI views, editor, shell, settings)
+  dove-agent/        Flock runtime: turn loop, tools, sessions, subagents, guards, MCP client
+  dove-agents/       Flock app integration and the `flock` CLI
+  dove-agent-model/  Flock session and event model
+  dove-llm/          95+ model providers, catalog, encrypted credential store
+  dove-flow/         Flock flows: visual node graph, validation, templates, storage
+  dove-terminal/     GPU terminal (alacritty_terminal + ConPTY / PTY)
+  dove-git/          git status, staging, history, branches, sync
+  dove-diff/         word-level unified and split diffs
   dove-review/       inline review threads
-  dove-voice/        voice input: microphone and local speech-to-text
-  dove-home/         where dove keeps its data
-  dove-os/           what dove asks of Windows, macOS and Linux, one API for each
-  dove-ctl/          drives a running dove for scripted tests
+  dove-share/        peer-to-peer Live Share networking over iroh (QUIC)
+  dove-lsp/          language-server client and one-click server installs
+  dove-dap/          debug-adapter protocol client
+  dove-build/        build-system detection and diagnostics
+  dove-tests/        test runners and output parsers
+  dove-disasm/       disassembly, debug info, loop analysis
+  dove-profile/      CPU profiling: recording, call trees, flame graphs
+  dove-remote/       SSH and WSL hosts, SFTP, persistent session daemon
+  dove-voice/        microphone capture and local whisper.cpp speech-to-text
+  dove-home/         platform config and data paths
+  dove-os/           unified OS abstractions for Windows, macOS, and Linux
+  dove-ctl/          automation client for driving a running dove
 vendor/              GPUI and gpui-component, patched for dove
-tools/               the README's clips and stills, recorded from the real app
+tools/               release packaging, dev runners, and scripted UI captures
 ```
 
-More in [docs/architecture.md](docs/architecture.md); scripted UI sessions in
-[docs/automation.md](docs/automation.md).
+Read [docs/architecture.md](docs/architecture.md) for the internals and [docs/automation.md](docs/automation.md) for scripted UI testing.
 
-## Community and contributing
+---
 
-Come say hi, ask questions and show what you've built on **[Discord](https://discord.gg/doveai)**.
+## Community and Contributing
 
-Pull requests are welcome from everyone, small fixes and big features alike. For something large,
-open an issue or ask on Discord first so we can talk it through. Bugs and ideas go in
-[issues](https://github.com/doveide/dove/issues); security problems through
-[a private report](https://github.com/doveide/dove/security/advisories/new).
+Say hi, ask questions, and share what you're building on **[Discord](https://discord.gg/doveai)**.
 
-[CONTRIBUTING.md](CONTRIBUTING.md) has how to build dove on each platform, the checks CI runs,
-where code goes, and how pull requests are handled. Before sending a change, run:
+Pull requests are welcome from everyone — small fixes and big features alike. For large changes, open an issue or chat on Discord first. Report bugs and ideas in [GitHub Issues](https://github.com/doveide/dove/issues), and send security vulnerabilities via [a private security advisory](https://github.com/doveide/dove/security/advisories/new).
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for platform build setups, CI checks, and PR guidelines. Before opening a pull request, run:
 
 ```sh
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
+---
+
 ## License
 
 dove is licensed under the [Apache License 2.0](LICENSE).
 
-It includes third-party work under its own licenses: Inter and JetBrains Mono (SIL OFL 1.1, in
-`assets/fonts`), Simple Icons (CC0), Lucide (ISC), GPUI and gpui-component (Apache-2.0, in
-`vendor/`), and provider integrations adapted from MIT-licensed code (notice in
-[crates/dove-llm/THIRD_PARTY.md](crates/dove-llm/THIRD_PARTY.md)).
+Third-party components retain their respective licenses: Inter and JetBrains Mono (SIL OFL 1.1, in `assets/fonts`), Simple Icons (CC0), Lucide (ISC), GPUI and gpui-component (Apache-2.0, in `vendor/`), and provider integrations adapted from MIT-licensed code (see [crates/dove-llm/THIRD_PARTY.md](crates/dove-llm/THIRD_PARTY.md)).
