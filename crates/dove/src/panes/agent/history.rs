@@ -127,6 +127,27 @@ pub(crate) fn first_pick(chats: &[Chat], shown: &[usize], current: Option<&Arc<s
     shown.iter().position(|ix| current != Some(&chats[*ix].id)).or_else(|| (!shown.is_empty()).then_some(0))
 }
 
+/// Drops chat `id` from `chats`, keeping `shown` (indexes into `chats`) and
+/// `selected` (an index into `shown`) pointing at the same chats; a deleted
+/// highlighted row hands the highlight to its neighbour, the one below it or
+/// else the one above.
+pub(crate) fn remove_chat(chats: &mut Vec<Chat>, shown: &mut Vec<usize>, selected: &mut Option<usize>, id: &str) {
+    let Some(at) = chats.iter().position(|chat| &*chat.id == id) else { return };
+    chats.remove(at);
+    let row = shown.iter().position(|ix| *ix == at);
+    shown.retain(|ix| *ix != at);
+    for ix in shown.iter_mut().filter(|ix| **ix > at) {
+        *ix -= 1;
+    }
+    if let Some(row) = row {
+        *selected = match *selected {
+            Some(sel) if sel == row => shown.len().checked_sub(1).map(|last| row.min(last)),
+            Some(sel) if sel > row => Some(sel - 1),
+            other => other,
+        };
+    }
+}
+
 /// When a chat was last active, as the list says it: `just now`, `12m
 /// ago`, `3h ago`, `yesterday`, `4d ago`, then the date (`3 Mar`, with the
 /// year when it isn't this one).
@@ -475,7 +496,7 @@ impl ChatHistory {
 
     fn delete(&mut self, id: Arc<str>, cx: &mut Context<Self>) {
         cx.emit(ChatHistoryEvent::Deleting(id.clone()));
-        self.chats.retain(|chat| chat.id != id);
+        remove_chat(&mut self.chats, &mut self.shown, &mut self.selected, &id);
         if self.current.as_ref() == Some(&id) {
             self.current = None;
         }
@@ -830,6 +851,26 @@ mod tests {
         let only = visible(&chats[1..], &roots, false, "");
         assert_eq!(first_pick(&chats[1..], &only, Some(&current)), Some(0), "only the block's own");
         assert_eq!(first_pick(&chats, &[], Some(&current)), None);
+    }
+
+    #[test]
+    fn deleting_a_highlighted_chat_moves_the_highlight_to_its_neighbour() {
+        let roots = [PathBuf::from("/work/a")];
+        let all = || vec![chat("a", "/work/a", 300, "A", None), chat("b", "/work/a", 200, "B", None), chat("c", "/work/a", 100, "C", None)];
+        let picked = |chats: &[Chat], shown: &[usize], sel: Option<usize>| sel.map(|row| chats[shown[row]].id.to_string());
+        for (sel, gone, want) in [(2, "c", Some("b")), (0, "a", Some("b")), (1, "b", Some("c")), (0, "c", Some("a")), (2, "a", Some("c"))] {
+            let mut chats = all();
+            let mut shown = visible(&chats, &roots, false, "");
+            let mut selected = Some(sel);
+            remove_chat(&mut chats, &mut shown, &mut selected, gone);
+            assert_eq!(shown, visible(&chats, &roots, false, ""), "deleting {gone}");
+            assert_eq!(picked(&chats, &shown, selected).as_deref(), want, "deleting {gone} with row {sel} highlighted");
+        }
+        let mut chats = vec![chat("only", "/work/a", 1, "Only", None)];
+        let (mut shown, mut selected) = (vec![0], Some(0));
+        remove_chat(&mut chats, &mut shown, &mut selected, "only");
+        assert!(chats.is_empty() && shown.is_empty());
+        assert_eq!(selected, None);
     }
 
     #[test]
