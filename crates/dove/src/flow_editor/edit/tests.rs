@@ -514,3 +514,49 @@ fn copies_and_taking_apart_keep_every_setting() {
         .and_then(|wire| wire.ask.clone());
     assert_eq!(asks, Some(Ask { purpose: "Check".into(), max: 2, both_ways: true }));
 }
+
+#[test]
+fn dropped_agents_get_names_of_their_own_and_the_name_field_renames_them() {
+    const BLANK: &str = include_str!("../../../../dove-flow/tests/fixtures/templates/blank.dove-flow");
+    let mut flow: Flow = dove_flow::parse(BLANK).unwrap();
+    let names = |flow: &Flow| -> Vec<String> {
+        dove_flow::validate(flow).into_iter().filter(|problem| problem.code == "F11").map(|problem| problem.message).collect()
+    };
+    assert!(names(&flow).is_empty(), "{:#?}", names(&flow));
+    // Three Agents dropped from Nodes.
+    let mut ids = Ids::for_flow(&flow);
+    let mut dropped = Vec::new();
+    for _ in 0..3 {
+        let kind = with_free_role(&flow, super::super::palette::new_kind("agent").unwrap());
+        let id = ids.node();
+        flow.graph.nodes.push(Node::new(id.clone(), [0., 0.], kind));
+        dropped.push(id);
+    }
+    let roles =
+        |flow: &Flow| -> Vec<String> { dropped.iter().map(|id| flow.graph.node(id).unwrap().kind.agent().unwrap().role.clone()).collect() };
+    assert_eq!(roles(&flow), ["Agent", "Agent 2", "Agent 3"]);
+    assert!(names(&flow).is_empty(), "{:#?}", names(&flow));
+
+    // Agents all called "Agent" (as a flow saved before could have them):
+    // naming them in the right panel names who they are.
+    for id in &dropped {
+        set_name(flow.graph.nodes.iter_mut().find(|node| node.id == *id).unwrap(), "Agent".into());
+    }
+    assert_eq!(names(&flow), ["Three agents are called ‘Agent’. Agents address each other by name."]);
+    for (id, name) in dropped.iter().zip(["Planner", "Worker A", "Reviewer"]) {
+        set_name(flow.graph.nodes.iter_mut().find(|node| node.id == *id).unwrap(), name.into());
+    }
+    assert!(names(&flow).is_empty(), "{:#?}", names(&flow));
+    assert_eq!(roles(&flow), ["Planner", "Worker A", "Reviewer"]);
+    // Saved and run as that name: the role, with no second name beside it.
+    let saved = dove_flow::parse(&dove_flow::to_json(&flow)).unwrap();
+    for (id, name) in dropped.iter().zip(["Planner", "Worker A", "Reviewer"]) {
+        let node = saved.graph.node(id).unwrap();
+        assert_eq!((node.name.as_str(), node.kind.agent().unwrap().role.as_str()), ("", name));
+    }
+
+    // Any other node's name stays its label.
+    let mut command = Node::new(ids.node(), [0., 0.], super::super::palette::new_kind("command").unwrap());
+    set_name(&mut command, "Lint".into());
+    assert_eq!(command.name, "Lint");
+}

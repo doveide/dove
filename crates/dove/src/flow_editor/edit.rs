@@ -320,6 +320,30 @@ pub fn node_name(flow: &Flow, node: &Node) -> String {
     super::geometry::node_title(&flow.swarms, node)
 }
 
+/// Name `node` as the right panel's Name does. An agent's name is its role,
+/// the name other agents address it by (and a run calls it), so it goes
+/// there; any other node's is the label its card shows.
+pub fn set_name(node: &mut Node, text: String) {
+    match &mut node.kind {
+        NodeKind::Agent(agent) | NodeKind::TeamLead(agent) => {
+            agent.role = text;
+            node.name.clear();
+        }
+        _ => node.name = text,
+    }
+}
+
+/// A new node's `kind` with its agent (if it is one) named apart from every
+/// agent in `flow`: the second Agent dropped is "Agent 2".
+pub fn with_free_role(flow: &Flow, mut kind: NodeKind) -> NodeKind {
+    if let NodeKind::Agent(agent) | NodeKind::TeamLead(agent) = &mut kind
+        && !agent.role.trim().is_empty()
+    {
+        agent.role = free_role(flow, agent.role.trim());
+    }
+    kind
+}
+
 /// `base` ("Lead"), numbered ("Lead 2") when an agent anywhere in the flow
 /// is already called that: agents address each other by name.
 pub fn free_role(flow: &Flow, base: &str) -> String {

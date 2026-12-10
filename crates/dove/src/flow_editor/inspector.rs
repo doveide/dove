@@ -78,6 +78,9 @@ pub struct Inspector {
     areas: HashMap<Key, (Entity<TextareaState>, Subscription)>,
     /// The model select's bounds, for the picker.
     model_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// Focus the name once it's shown: Rename asked for it with the node
+    /// just selected, before its fields were made.
+    name_wanted: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -133,7 +136,14 @@ impl Inspector {
             }
             cx.notify();
         })];
-        Self { doc, lines: HashMap::new(), areas: HashMap::new(), model_bounds: Rc::default(), _subscriptions: subscriptions }
+        Self {
+            doc,
+            lines: HashMap::new(),
+            areas: HashMap::new(),
+            model_bounds: Rc::default(),
+            name_wanted: false,
+            _subscriptions: subscriptions,
+        }
     }
 
     /// A one-line field for `key`, holding `value` unless it has the keys.
@@ -198,10 +208,16 @@ impl Inspector {
         state
     }
 
-    /// Focus the selected node's name (the node menu's Rename, F2).
-    pub fn focus_name(&self, window: &mut Window, cx: &mut App) {
-        if let Some((state, _)) = self.lines.iter().find(|(key, _)| key.field == "name" && key.owner != "flow").map(|(_, field)| field) {
-            state.update(cx, |state, cx| state.focus(window, cx));
+    /// Focus the selected node's name (the node menu's Rename, F2, a name
+    /// problem's Fix › Rename), now or when it's next drawn.
+    pub fn focus_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.lines.iter().find(|(key, _)| key.field == "name" && key.owner != "flow").map(|(_, field)| field) {
+            Some((state, _)) => state.update(cx, |state, cx| state.focus(window, cx)),
+            None if self.doc.read(cx).selection().single_node().is_some() => {
+                self.name_wanted = true;
+                cx.notify();
+            }
+            None => {}
         }
     }
 
@@ -227,6 +243,9 @@ impl Inspector {
     ) -> Div {
         let t = tokens(cx);
         let state = self.line(owner, "name", name, "Name", write, window, cx);
+        if std::mem::take(&mut self.name_wanted) {
+            state.update(cx, |state, cx| state.focus(window, cx));
+        }
         let shown = hue(color, &t);
         h_flex()
             .w_full()
@@ -289,7 +308,7 @@ impl Inspector {
             let doc = doc.clone();
             let id = id.clone();
             Rc::new(move |text, cx| {
-                let _ = doc.update(cx, |doc, cx| doc.update_whole(&id, Some("name"), |node| node.name = text, cx));
+                let _ = doc.update(cx, |doc, cx| doc.update_whole(&id, Some("name"), |node| edit::set_name(node, text), cx));
             })
         };
         let set_color: Rc<dyn Fn(NodeColor, &mut App)> = {
