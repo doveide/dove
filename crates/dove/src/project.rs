@@ -1,6 +1,9 @@
 //! The opened folder: its file index, its git state, and the notices listed
 //! under the top strip's bell. Panes observe the [`Project`] entity instead of each polling
-//! the disk on their own.
+//! the disk on their own. The index follows the disk: files an agent, the terminal or git
+//! adds or removes are listed a moment later ([`disk`]).
+
+mod disk;
 
 use std::{
     path::{Path, PathBuf},
@@ -15,6 +18,9 @@ use gpui_kit::*;
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Files indexed for the finder at most.
 const MAX_INDEXED_FILES: usize = 200_000;
+/// How long after a file appears or goes on disk the index is checked: an
+/// agent or a checkout writes many at once, and they are taken together.
+const SETTLE: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoticeLevel {
@@ -55,6 +61,14 @@ pub struct Project {
     unread: usize,
     git_task: Option<Task<()>>,
     index_task: Option<Task<()>>,
+    /// Files came or went while the index was read: read it again after.
+    stale: bool,
+    /// Watches the root for files that come and go ([`disk::watch`]).
+    _watcher: Option<notify::RecommendedWatcher>,
+    watch_task: Option<Task<()>>,
+    /// Where the watcher sends what it sees, to [`Self::listen`].
+    seen: smol::channel::Sender<disk::Seen>,
+    _listen: Task<()>,
     _poll: Task<()>,
     /// No folder: the window has no project open (crate::projects). The
     /// root is the home folder; nothing is indexed, watched or polled.
@@ -77,6 +91,7 @@ impl Project {
                 }
             }
         });
+        let (seen, heard) = smol::channel::unbounded();
         let mut this = Self {
             git_root: dove_git::discover_root(&root),
             root,
@@ -89,11 +104,17 @@ impl Project {
             unread: 0,
             git_task: None,
             index_task: None,
+            stale: false,
+            _watcher: None,
+            watch_task: None,
+            seen,
+            _listen: Self::listen(heard, cx),
             _poll: poll,
             none: false,
         };
         this.refresh_git(cx);
         this.reindex(cx);
+        this.watch(cx);
         this
     }
 
@@ -112,6 +133,11 @@ impl Project {
             unread: 0,
             git_task: None,
             index_task: None,
+            stale: false,
+            _watcher: None,
+            watch_task: None,
+            seen: smol::channel::unbounded().0,
+            _listen: Task::ready(()),
             _poll: Task::ready(()),
             none: true,
         }
@@ -189,7 +215,57 @@ impl Project {
         cx.emit(ProjectEvent::RootChanged);
         self.refresh_git(cx);
         self.reindex(cx);
+        self.watch(cx);
         cx.notify();
+    }
+
+    /// Watch the root for files that come and go, from the background:
+    /// watching a big folder on Linux reads all of it.
+    fn watch(&mut self, cx: &mut Context<Self>) {
+        self._watcher = None;
+        if crate::remote::fs::is_ssh_path(&self.root) {
+            self.watch_task = None;
+            return;
+        }
+        let (root, git_root, seen) = (self.root.clone(), self.git_root.clone(), self.seen.clone());
+        let start = cx.background_executor().spawn(async move { disk::watch(root, git_root, seen) });
+        self.watch_task = Some(cx.spawn(async move |this, cx| {
+            let watcher = start.await;
+            let _ = this.update(cx, |this, _| {
+                this._watcher = watcher;
+                this.watch_task = None;
+            });
+        }));
+    }
+
+    /// Take what the watcher sees a moment at a time, and read the index
+    /// again when any of it is a file the index doesn't list or a listed
+    /// one that is gone.
+    fn listen(heard: smol::channel::Receiver<disk::Seen>, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            while let Ok(first) = heard.recv().await {
+                cx.background_executor().timer(SETTLE).await;
+                let mut paths = Vec::new();
+                let mut everything = false;
+                for seen in std::iter::once(first).chain(std::iter::from_fn(|| heard.try_recv().ok())) {
+                    match seen {
+                        Some(path) => paths.push(path),
+                        None => everything = true,
+                    }
+                }
+                let Ok((root, files)) = this.read_with(cx, |this, _| (this.root.clone(), this.files.clone())) else {
+                    break;
+                };
+                let moved = everything
+                    || cx
+                        .background_executor()
+                        .spawn(async move { paths.iter().any(|path| disk::changes_listing(&root, &files, path)) })
+                        .await;
+                if moved && this.update(cx, |this, cx| this.files_moved(cx)).is_err() {
+                    break;
+                }
+            }
+        })
     }
 
     /// Re-read git status in the background.
@@ -234,24 +310,56 @@ impl Project {
         }));
     }
 
-    /// Rebuild the file index in the background.
+    /// Rebuild the file index in the background, saying how far it got
+    /// ([`Self::is_indexing`]).
     pub fn reindex(&mut self, cx: &mut Context<Self>) {
         if self.none {
             return;
         }
-        let root = self.root.clone();
         self.indexing = true;
         let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         self.read_so_far = read.clone();
-        let walk = cx.background_executor().spawn(async move { index_files(&root, &read) });
+        self.walk(read, cx);
+    }
+
+    /// Files came or went on disk: read the index again, keeping the one it
+    /// has until the new one is read.
+    fn files_moved(&mut self, cx: &mut Context<Self>) {
+        if self.none {
+            return;
+        }
+        if self.index_task.is_some() {
+            self.stale = true;
+            return;
+        }
+        self.walk(Arc::default(), cx);
+    }
+
+    fn walk(&mut self, read: Arc<std::sync::atomic::AtomicUsize>, cx: &mut Context<Self>) {
+        self.stale = false;
+        let root = self.root.clone();
+        let old = self.files.clone();
+        // Compared off the UI thread: most walks find the same files.
+        let walk = cx.background_executor().spawn(async move {
+            let files = index_files(&root, &read);
+            (files != *old).then_some(files)
+        });
         self.index_task = Some(cx.spawn(async move |this, cx| {
             let files = walk.await;
             let _ = this.update(cx, |this, cx| {
-                this.indexing = false;
+                let was_indexing = std::mem::replace(&mut this.indexing, false);
                 this.index_task = None;
-                this.files = Arc::new(files);
-                cx.emit(ProjectEvent::FilesChanged);
-                cx.notify();
+                let changed = files.is_some();
+                if let Some(files) = files {
+                    this.files = Arc::new(files);
+                }
+                if changed || was_indexing {
+                    cx.emit(ProjectEvent::FilesChanged);
+                    cx.notify();
+                }
+                if this.stale {
+                    this.files_moved(cx);
+                }
             });
         }));
     }
@@ -312,4 +420,54 @@ fn index_files(root: &Path, read: &std::sync::atomic::AtomicUsize) -> Vec<String
     }
     files.sort();
     files
+}
+
+#[cfg(test)]
+mod tests {
+    use std::prelude::rust_2024::test;
+
+    use gpui_test::TestAppContext;
+
+    use super::*;
+
+    fn files(project: &Entity<Project>, cx: &TestAppContext) -> Arc<Vec<String>> {
+        project.read_with(cx, |project, _| project.files().clone())
+    }
+
+    /// What the watcher sends when it sees `path`, and what follows it.
+    fn seen(project: &Entity<Project>, path: &str, cx: &TestAppContext) {
+        project.read_with(cx, |project, _| project.seen.try_send(Some(path.to_owned())).unwrap());
+        cx.executor().advance_clock(SETTLE * 2);
+        cx.run_until_parked();
+    }
+
+    #[test]
+    fn files_made_or_removed_after_the_index_was_read_follow_it() {
+        let root = std::env::temp_dir().join(format!("dove-project-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("README.md"), "").unwrap();
+        let cx = TestAppContext::single();
+        let project = cx.update(|cx| cx.new(|cx| Project::new(root.clone(), cx)));
+        cx.run_until_parked();
+        assert_eq!(*files(&project, &cx), ["README.md"]);
+
+        // The terminal makes a file.
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src").join("newfile.rs"), "").unwrap();
+        seen(&project, "src/newfile.rs", &cx);
+        assert_eq!(*files(&project, &cx), ["README.md", "src/newfile.rs"]);
+        assert!(!project.read_with(&cx, |project, _| project.is_indexing()), "read again without saying so");
+
+        // Saving a listed file keeps the index it has.
+        let before = files(&project, &cx);
+        std::fs::write(root.join("README.md"), "# Hello").unwrap();
+        seen(&project, "README.md", &cx);
+        assert!(Arc::ptr_eq(&before, &files(&project, &cx)));
+
+        std::fs::remove_dir_all(root.join("src")).unwrap();
+        seen(&project, "src", &cx);
+        assert_eq!(*files(&project, &cx), ["README.md"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

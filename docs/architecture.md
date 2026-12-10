@@ -66,7 +66,8 @@ crates/
     lsp.rs         language servers per language and project: document sync, editor providers,
                    diagnostics into the problems store, workspace edits
     win_icon.rs    taskbar icon that follows the Windows light/dark theme
-    project.rs     opened folder: file index, git state polling, notices
+    project.rs     opened folder: file index, git state polling, notices; the index follows files
+                   that come and go on disk (project/disk.rs: the watcher and what it reports)
     remote/        remote hosts in the UI: the host pill and switcher, daemon-backed terminals on
                    any host, SFTP file access for the explorer and file panes, the reconnect toast
     live_share/    Live Share, the app's side: the session service (one at a time, an app global:

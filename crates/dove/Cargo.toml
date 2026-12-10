@@ -55,6 +55,10 @@ ignore.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "bmp", "tiff", "ico", "pnm", "jpeg"] }
 log.workspace = true
 nucleo-matcher.workspace = true
+# The project's file index follows files that come and go on disk
+# (src/project/disk.rs). gpui-component already builds notify 8.2, so this
+# adds nothing new.
+notify = "8.2.0"
 # The sidebar's project search: case, whole word and regular expressions (src/panes/sidebar/find.rs).
 regex.workspace = true
 serde.workspace = true
