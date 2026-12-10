@@ -646,7 +646,19 @@ impl TestsPanel {
         let label = (matches!(row, Row::Project { .. })
             || (matches!(row, Row::Package { .. }) && entry.packages.len() == 1 && !self.group_projects))
             .then_some(entry.project.label);
-        let meta = SharedString::from(group_meta(label, &summary));
+        // A build that failed before the tests ran says so, not the stale counts.
+        let build_failed = entry.build_failed && !entry.running;
+        let meta = match label {
+            Some(label) if build_failed => SharedString::from(format!("{label} · build failed")),
+            _ => SharedString::from(group_meta(label, &summary)),
+        };
+        let meta_color = if build_failed && label.is_some() {
+            t.danger
+        } else if summary.running > 0 {
+            t.accent
+        } else {
+            t.text_muted
+        };
         let chevron_angle = if expanded { 0. } else { -std::f32::consts::FRAC_PI_2 };
         let run_row = row.clone();
         let action = hovered.then(|| {
@@ -681,9 +693,7 @@ impl TestsPanel {
             .child(div().flex_1())
             .map(|this| match action {
                 Some(action) => this.child(action),
-                None => this.child(
-                    div().flex_none().text_size(px(11.5)).text_color(if summary.running > 0 { t.accent } else { t.text_muted }).child(meta),
-                ),
+                None => this.child(div().flex_none().text_size(px(11.5)).text_color(meta_color).child(meta)),
             })
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if event.click_count() >= 2 && matches!(row, Row::Project { .. } | Row::Package { .. }) {

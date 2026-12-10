@@ -97,7 +97,7 @@ impl TestRunner for DotnetRunner {
                 }
             }
         }
-        Ok(RunPlan { steps, parser: Box::new(DotnetParser::new(&project.root, &project.name, trx)) })
+        Ok(RunPlan { steps, builds: 0, parser: Box::new(DotnetParser::new(&project.root, &project.name, trx)) })
     }
 
     fn debug(&self, project: &Project, case: &TestCase) -> Result<Command, String> {

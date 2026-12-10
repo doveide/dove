@@ -1432,7 +1432,10 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   regex lines, TAP or a JUnit XML report. Tests are listed project › package › file › test
   (⋯ groups by project or file), filtered by text and status, and run all, by group, one
   at a time, failed only or again; results stream in live with status icons, times,
-  pass/fail/skip totals and progress. Watch reruns a
+  pass/fail/skip totals and progress. Compiled tests are built before they run: cargo, go and
+  dotnet build as they test, and a CTest run starts with `cmake --build` on its build folder
+  (as the Run view's Test job does); when that build fails the tests don't run and the
+  project reads "ctest · build failed". Watch reruns a
   project's tests when one of its files is saved. The test result pane shows a failure's
   message, expected and actual values side by side (with the difference for numbers), where
   it failed as a link, the captured output and Fix with agent; Debug test starts dove's

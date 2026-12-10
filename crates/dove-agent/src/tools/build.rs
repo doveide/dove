@@ -650,7 +650,7 @@ impl<'a> Run<'a> {
                             success = done;
                             break;
                         }
-                        TestEvent::Plan { .. } | TestEvent::Started { .. } => {}
+                        TestEvent::Plan { .. } | TestEvent::Started { .. } | TestEvent::BuildFailed => {}
                     }
                 }
                 Err(smol::channel::TryRecvError::Empty) => {

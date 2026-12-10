@@ -188,6 +188,7 @@ impl TestRunner for NodeRunner {
                     .collect();
                 Ok(RunPlan {
                     steps,
+                    builds: 0,
                     parser: Box::new(NodeParser {
                         root: project.root.clone(),
                         package: project.name.clone(),
@@ -1016,6 +1017,7 @@ impl Reported {
 fn json_plan(project: &Project, live: Live, report: PathBuf, selection: Option<&[TestCase]>, command: Command) -> RunPlan {
     RunPlan {
         steps: vec![command],
+        builds: 0,
         parser: Box::new(JsonParser {
             root: project.root.clone(),
             package: project.name.clone(),

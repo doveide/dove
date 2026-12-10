@@ -82,7 +82,7 @@ impl TestRunner for PytestRunner {
             .arg(format!("--junitxml={}", report.display()));
         if let Selection::Cases(cases) = selection {
             if cases.is_empty() {
-                return Ok(RunPlan { steps: Vec::new(), parser: Box::new(parser) });
+                return Ok(RunPlan { steps: Vec::new(), builds: 0, parser: Box::new(parser) });
             }
             for case in cases {
                 parser.know(&case.id);
@@ -98,7 +98,7 @@ impl TestRunner for PytestRunner {
                 command = command.args(cases.iter().map(|case| case.id.as_str()));
             }
         }
-        Ok(RunPlan { steps: vec![command], parser: Box::new(parser) })
+        Ok(RunPlan { steps: vec![command], builds: 0, parser: Box::new(parser) })
     }
 
     fn debug(&self, project: &Project, case: &TestCase) -> Result<Command, String> {
