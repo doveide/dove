@@ -139,6 +139,7 @@ impl SettingsView {
                 }
             }),
             cx.observe_global::<store::Changed>(|_, cx| cx.notify()),
+            cx.observe_global::<crate::shell::updates::Updates>(|_, cx| cx.notify()),
         ];
         // Settings › Permissions' rows turn on as macOS reports them.
         if let Some(permissions) = crate::system_permissions::Permissions::global(cx) {
@@ -289,6 +290,8 @@ impl SettingsView {
                 cx.stop_propagation();
                 if kit::Popup::is_open(cx) {
                     kit::Popup::close(cx);
+                } else if crate::shell::updates::dialog_open(window, cx) {
+                    crate::shell::updates::close_dialog(cx);
                 } else if crate::ai::dismiss(cx) {
                 } else if self.import.is_some() {
                     self.import = None;

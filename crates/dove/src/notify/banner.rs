@@ -64,6 +64,12 @@ fn banner_sub(project: Option<&str>, note: Option<&str>, detail: &str) -> Shared
     }
 }
 
+/// Whether a notification banner is currently showing in `window`.
+pub fn is_open(window: &Window, cx: &App) -> bool {
+    window.is_window_active()
+        && cx.try_global::<Banner>().and_then(|banner| banner.shown).and_then(|(id, _)| super::entry(id, cx)).is_some()
+}
+
 /// The banner, for the workspace to draw over everything (only in the
 /// window in front).
 pub fn overlay(window: &Window, cx: &App) -> Option<AnyElement> {

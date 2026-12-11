@@ -156,11 +156,27 @@ fn hero(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
                 .gap(px(4.))
                 .child(
                     div()
-                        .text_size(px(17.))
-                        .line_height(px(21.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.text)
-                        .child(format!("Dove {}", updates::VERSION)),
+                        .flex()
+                        .items_baseline()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(17.))
+                                .line_height(px(21.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text)
+                                .child(format!("Dove {}", updates::VERSION)),
+                        )
+                        .when_some(updates::build_meta(), |this, meta| {
+                            this.child(
+                                div()
+                                    .font_family(t.mono_font.clone())
+                                    .text_size(px(11.5))
+                                    .line_height(px(15.))
+                                    .text_color(t.text_muted)
+                                    .child(meta),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -177,14 +193,21 @@ fn hero(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
                         .when_some(icon, |this, (icon, color)| this.child(Icon::new(icon).size(px(12.)).text_color(color)))
                         .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_muted).child(line))
                         .when(newer, |this| {
-                            this.child(kit::link("see-release", "See what's new", 12., &t, |_, cx| {
-                                cx.open_url(&format!("{GITHUB}/releases"))
+                            this.child(kit::link("see-release", "See what's new", 12., &t, |window, cx| {
+                                updates::open_available_update(window, cx);
                             }))
                         }),
                 ),
         )
         .child(div().flex_1())
-        .child(kit::outline_button("check-now", "Check now", &t, |_, cx| updates::check_now(cx)))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(kit::outline_button("about-whats-new", "What's new", &t, |window, cx| updates::open_whats_new(window, cx)))
+                .child(kit::outline_button("check-now", "Check now", &t, |_, cx| updates::check_now(cx))),
+        )
         .into_any_element()
 }
 

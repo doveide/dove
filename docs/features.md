@@ -981,9 +981,12 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     Reset and Open `.dove/settings.json`; Use ‹project›'s own flows and rules turns on or off
     whether its `.dove` flows may start on their own and its rules may let agents work without
     asking.
-  - **About Dove:** version and Check now, GitHub and Discord, Report a bug (an issue with the
+  - **About Dove:** version with build commit and date, What's new and Check now, GitHub and Discord, Report a bug (an issue with the
     version and system filled in), Suggest an idea, Contribute, Docs and the licenses of every
-    dependency.
+    dependency. When a newer GitHub release is found, an **Update** pill appears in the top bar
+    and a dot on the settings gear; clicking it (or Check for updates in the gear popover) opens
+    the release notes inside Dove. On the first launch after an upgrade or rebuild, a dismissible
+    **Updated to Dove** corner banner lets you open **What's new** directly.
 - **Gear popover** (the gear in the top bar; it turns a little on hover) — theme, text size (also
   Ctrl++ / Ctrl+− / Ctrl+0 anywhere: every project window and file window scales), Layout ›, model for new tasks ›
   (search, starred, recent), what new tasks start in, this month's spend, All settings,
