@@ -90,6 +90,9 @@ pub struct TaskLook {
     /// The flow the task runs ("Default team"), as a chip after the switch:
     /// the Agents tab's box only (39321).
     pub flow: Option<SharedString>,
+    /// The selected/active model is an external ACP CLI agent, which enforces
+    /// its own tool policy and does not run Dove's Guards or Hold.
+    pub external_cli: bool,
 }
 
 /// What the composer needs from its pane.

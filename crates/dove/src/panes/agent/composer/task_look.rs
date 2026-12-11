@@ -42,7 +42,7 @@ impl Composer {
             div().mx(px(-4.)).child(Textarea::new(&self.input).appearance(false).xsmall().text_size(px(13.))).into_any_element()
         };
         let bar = self.render_task_bar(&look, t, window, cx);
-        let tip = (self.permission_tip[0] || self.permission_tip[1]).then(|| render_permission_tip(t, cx));
+        let tip = (self.permission_tip[0] || self.permission_tip[1]).then(|| render_permission_tip(look.external_cli, t, cx));
         let border = t.veil(0x1a);
         // No drop target of its own: the chat around it takes drops anywhere.
         let card = v_flex()
@@ -475,7 +475,7 @@ fn task_chip(ix: usize, chip: &Chip, t: &Tokens, cx: &mut Context<Composer>) -> 
 
 /// What Ask and Always allow do, over the box while the switch is hovered,
 /// with "Applies to this task · Change the default" under them.
-fn render_permission_tip(t: &Tokens, cx: &mut Context<Composer>) -> AnyElement {
+fn render_permission_tip(external_cli: bool, t: &Tokens, cx: &mut Context<Composer>) -> AnyElement {
     let row = |option: Permission| {
         h_flex()
             .w_full()
@@ -504,7 +504,20 @@ fn render_permission_tip(t: &Tokens, cx: &mut Context<Composer>) -> AnyElement {
                 .px(px(12.))
                 .pb(px(11.))
                 .child(row(Permission::Ask))
-                .child(row(Permission::AlwaysAllow)),
+                .child(row(Permission::AlwaysAllow))
+                .when(external_cli, |this| {
+                    this.child(
+                        div()
+                            .w_full()
+                            .pt(px(6.))
+                            .border_t_1()
+                            .border_color(t.veil(0x14))
+                            .text_size(px(11.5))
+                            .line_height(px(16.))
+                            .text_color(t.text_muted)
+                            .child("External ACP CLIs enforce their own tool policy and don't run Dove's Guards or Hold."),
+                    )
+                }),
         )
         .child(
             h_flex()

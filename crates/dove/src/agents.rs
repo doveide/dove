@@ -107,6 +107,8 @@ pub enum AgentStoreEvent {
 pub struct AgentStore {
     /// Flock's entry; `None` until the first load finishes.
     flock: Option<AgentInfo>,
+    /// External ACP CLI agents discovered on this machine (e.g. `agy acp`).
+    acp_agents: Vec<dove_agents::acp::AcpAgent>,
     /// True until the first load (Flock's entry and the MCP servers) finishes.
     loading: bool,
     sessions: Vec<Entity<AgentSession>>,
@@ -145,9 +147,11 @@ impl AgentStore {
 
     fn new(cx: &mut Context<Self>) -> Self {
         let load = cx.spawn(async move |this, cx| {
-            let flock = cx.background_executor().spawn(async { dove_agents::native::info() }).await;
+            let (flock, acp_agents) =
+                cx.background_executor().spawn(async { (dove_agents::native::info(), dove_agents::acp::discover()) }).await;
             let Ok(root) = this.update(cx, |this, cx| {
                 this.flock = Some(flock);
+                this.acp_agents = acp_agents;
                 this.watch_project(cx);
                 this.project_root(cx)
             }) else {
@@ -192,6 +196,7 @@ impl AgentStore {
         ];
         Self {
             flock: None,
+            acp_agents: Vec::new(),
             loading: true,
             sessions: Vec::new(),
             session_subscriptions: HashMap::new(),
@@ -214,6 +219,36 @@ impl AgentStore {
     /// Flock's entry when it can start now.
     pub fn startable(&self) -> Option<&AgentInfo> {
         self.flock.as_ref().filter(|info| can_start(info))
+    }
+
+    /// Look up a discovered ACP CLI agent by id (e.g. `"antigravity"`).
+    pub fn acp_agent(&self, id: &str) -> Option<&dove_agents::acp::AcpAgent> {
+        self.acp_agents.iter().find(|agent| agent.id.as_ref() == id)
+    }
+
+    /// Start an external ACP CLI agent session (such as `agy acp`) in `cwd`.
+    pub fn start_acp(
+        &mut self,
+        agent: &dove_agents::acp::AcpAgent,
+        cwd: PathBuf,
+        model: Option<Arc<str>>,
+        cx: &mut Context<Self>,
+    ) -> Entity<AgentSession> {
+        let session = cx.new(|cx| AgentSession::new_acp(agent.clone(), cwd, model, cx));
+        let subscription = cx.subscribe(&session, |this, session, event: &AgentSessionEvent, cx| {
+            if matches!(event, AgentSessionEvent::Activity | AgentSessionEvent::NeedsYouChanged | AgentSessionEvent::StatusChanged) {
+                this.sort_sessions(cx);
+                cx.emit(AgentStoreEvent::Activity(session.entity_id()));
+                cx.notify();
+            }
+        });
+        let id = session.entity_id();
+        self.sessions.push(session.clone());
+        self.session_subscriptions.insert(id, subscription);
+        self.sort_sessions(cx);
+        cx.emit(AgentStoreEvent::Changed);
+        cx.notify();
+        session
     }
 
     /// True until the first load (Flock's entry and the MCP servers) finishes.
@@ -405,11 +440,12 @@ impl AgentStore {
     /// Read Flock's entry again after a sign-in, sign-out or key change:
     /// whether it can start depends on the credentials.
     pub fn refresh_flock(&mut self, cx: &mut Context<Self>) {
-        let info = cx.background_executor().spawn(async { dove_agents::native::info() });
+        let loaded = cx.background_executor().spawn(async { (dove_agents::native::info(), dove_agents::acp::discover()) });
         cx.spawn(async move |this, cx| {
-            let info = info.await;
+            let (info, acp_agents) = loaded.await;
             let _ = this.update(cx, |this, cx| {
                 this.flock = Some(info);
+                this.acp_agents = acp_agents;
                 cx.emit(AgentStoreEvent::Changed);
                 cx.notify();
             });
@@ -865,9 +901,32 @@ impl AgentSession {
         // Start Flock on the background executor so SQLite session loading
         // (which can contend with startup history/spending queries on a large
         // `dove.db`) and MCP server spawns never freeze the UI thread.
-        this.starting = true;
         let start_job = cx.background_executor().spawn(async move { dove_agents::native::start_watched(options, tools, watch) });
-        this.events_task = Some(cx.spawn(async move |this, cx| {
+        this.attach_backend(start_job, cx);
+        this
+    }
+
+    /// Start a session backed by an external ACP CLI agent (e.g. `agy acp`).
+    fn new_acp(agent: dove_agents::acp::AcpAgent, cwd: PathBuf, model: Option<Arc<str>>, cx: &mut Context<Self>) -> Self {
+        let mut this = Self::blank(agent.info(), cwd.clone());
+        this.model = model.clone().or_else(|| Some(agent.model_selector()));
+        this.push_item(Item::Notice {
+            id: "acp-policy".into(),
+            level: ItemNoticeLevel::Info,
+            text: format!(
+                "{} is an external ACP CLI agent: it enforces its own tool policy and doesn't run Dove's Guards or Hold.",
+                agent.name
+            ),
+        });
+        let options = StartOptions { cwd, model, resume: None, flow: None };
+        let start_job = cx.background_executor().spawn(async move { dove_agents::acp::start(&agent, options) });
+        this.attach_backend(start_job, cx);
+        this
+    }
+
+    fn attach_backend(&mut self, start_job: Task<anyhow::Result<dove_agents::Session>>, cx: &mut Context<Self>) {
+        self.starting = true;
+        self.events_task = Some(cx.spawn(async move |this, cx| {
             let started = start_job.await;
             let events = match started {
                 Ok(session) => {
@@ -893,7 +952,7 @@ impl AgentSession {
                 }
                 Err(err) => {
                     let message = format!("{err:#}");
-                    log::error!("starting Flock failed: {message}");
+                    log::error!("starting agent failed: {message}");
                     let _ = this.update(cx, |this, cx| {
                         if !this.starting {
                             return;
@@ -966,7 +1025,6 @@ impl AgentSession {
                 }
             });
         }));
-        this
     }
 
     /// A session in `Starting` with no backend attached.
@@ -2883,6 +2941,7 @@ pub(crate) mod tests {
     pub(crate) fn install_store_with(sessions: Vec<Entity<AgentSession>>, cx: &mut App) {
         let store = cx.new(|_| AgentStore {
             flock: None,
+            acp_agents: Vec::new(),
             loading: false,
             sessions,
             session_subscriptions: HashMap::new(),

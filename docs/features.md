@@ -996,6 +996,12 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     with *Open the page again*, a paste field and Cancel; a device login shows its code big with
     Copy and *Open page*; logins of their own ask first (GitHub Enterprise domain, Snowflake
     account URL); logins with an account risk (Google Antigravity's suspensions) say so first.
+    When an external Agent Client Protocol (ACP) CLI such as Google Antigravity CLI (`agy`) is
+    installed (on `PATH`, `/Applications/Gemini.app/Contents/Helpers/agy`, or `DOVE_AGY_PATH`),
+    Dove also lists it under **CLI Agents** in the model picker (and offers it for explicit opt-in
+    when no model is connected) and runs `agy acp` directly with your existing CLI sign-in,
+    streaming text, thoughts, tool calls, plans and permission prompts; external ACP CLIs enforce
+    their own tool policy and do not run Dove's Guards or Hold.
     Z.AI's redirect (`zcode://`) comes back to dove by itself while its login waits: on
     Windows dove is the link's handler for that long; on Linux dove becomes it for that long
     (a hidden `dove-url-zcode.desktop`, set with `xdg-mime`) unless another app already is; on

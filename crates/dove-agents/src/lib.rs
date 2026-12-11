@@ -8,6 +8,7 @@
 //! - [`auto_resume`]: sessions dove resumed by itself, until a turn of
 //!   theirs ends.
 
+pub mod acp;
 pub mod auto_resume;
 pub mod mcp;
 pub mod native;

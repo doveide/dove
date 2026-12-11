@@ -1498,6 +1498,40 @@ fn start_with(
     cx: &mut App,
 ) -> Option<Entity<AgentSession>> {
     let store = AgentStore::global(cx);
+    // Check if the chosen (or default) model selects an external ACP CLI agent
+    // such as Antigravity CLI (`acp/antigravity`). If a Flock flow was explicitly
+    // requested without explicitly picking an ACP model, run the flow on Flock.
+    let explicit_acp = options.model.as_deref().and_then(dove_agents::acp::parse_model_selector);
+    let selected_model =
+        if flow.is_some() && explicit_acp.is_none() { options.model.clone() } else { options.model.clone().or_else(|| default_model(cx)) };
+    if let Some((acp_id, _)) = selected_model.as_deref().and_then(dove_agents::acp::parse_model_selector) {
+        if flow.is_some() {
+            crate::workspace::notify(
+                window,
+                cx,
+                crate::project::NoticeLevel::Info,
+                "Flows run on Flock, not external ACP CLI agents — switch the model or clear the flow to run it.",
+            );
+            return None;
+        }
+        let Some(acp_agent) = store.read(cx).acp_agent(acp_id).cloned() else {
+            let text = if store.read(cx).loading() {
+                "The agents are still loading; try again in a moment"
+            } else {
+                "That external ACP CLI agent is no longer available on this machine"
+            };
+            crate::workspace::notify(window, cx, crate::project::NoticeLevel::Info, text);
+            return None;
+        };
+        init(cx);
+        let session = store.update(cx, |store, cx| store.start_acp(&acp_agent, root, selected_model, cx));
+        if let Some(other) = other_at_work_in(&session, cx) {
+            crate::workspace::notify(window, cx, crate::project::NoticeLevel::Info, shared_folder_note(&other));
+        }
+        set_permission(&session, options.permission, cx);
+        crate::ai::queue::prompt_or_wait(&session, prompt, attachments, cx);
+        return Some(session);
+    }
     let Some(info) = store.read(cx).startable().cloned() else {
         let text = if store.read(cx).flock().is_none() {
             "The agents are still loading; try again in a moment"
@@ -1696,8 +1730,9 @@ pub fn load_models(cx: &mut App) {
             .collect();
         let env_in_use = in_use(&env_only, &used);
         let lead = roles.into_iter().find(|role| role.role == "lead");
-        let picked = lead.as_ref().is_some_and(|lead| lead.configured.is_some());
-        let default = lead.and_then(|lead| lead.model).map(|model| Arc::<str>::from(format!("{}/{}", model.provider, model.id)));
+        let lead_configured = lead.as_ref().and_then(|lead| lead.configured.as_deref());
+        let lead_flock_model =
+            lead.as_ref().and_then(|lead| lead.model.as_ref()).map(|model| Arc::<str>::from(format!("{}/{}", model.provider, model.id)));
         let choice = |model: &dove_llm::Model| ModelChoice {
             id: format!("{}/{}", model.provider, model.id).into(),
             name: SharedString::from(model.name.to_string()),
@@ -1708,13 +1743,28 @@ pub fn load_models(cx: &mut App) {
             context: model.context_window,
             images: model.images,
         };
-        let choices = available.iter().map(choice).collect::<Vec<_>>();
+        let mut choices = available.iter().map(choice).collect::<Vec<_>>();
         let unconnected = unconnected.iter().map(choice).collect::<Vec<_>>();
-        // Found models of a local server are available unasked: connected
-        // is a cloud model or a picked lead.
-        let connected = picked || available.iter().any(|model| !is_local(&model.provider, &model.base_url));
-        // Nothing to run on: look for a model server on this machine.
-        let local = (!connected).then(local_model).flatten();
+        let acp_agents = dove_agents::acp::discover();
+        for agent in &acp_agents {
+            choices.push(ModelChoice {
+                id: agent.model_selector(),
+                name: SharedString::from(format!("{} (agy)", agent.name)),
+                provider: "acp".into(),
+                note: "External CLI · own tool policy".into(),
+                group: "CLI Agents".into(),
+                price: None,
+                context: 0,
+                images: true,
+            });
+        }
+        // Found local servers and external ACP CLIs are never auto-promoted:
+        // connected is a cloud model or a lead the user explicitly picked.
+        let has_cloud_model = available.iter().any(|model| !is_local(&model.provider, &model.base_url));
+        let (default, connected) = resolve_lead_state(lead_configured, lead_flock_model, has_cloud_model, &acp_agents);
+        // Nothing to run on: look for a local model server or an installed ACP
+        // CLI on this machine so the user can explicitly opt in with "Use".
+        let local = (!connected).then(|| local_model().or_else(|| local_acp_model(&acp_agents))).flatten();
         (choices, unconnected, env_only, env_in_use, default, connected, local)
     });
     let task = cx.spawn(async move |cx| {
@@ -1734,6 +1784,35 @@ pub fn load_models(cx: &mut App) {
         });
     });
     cx.default_global::<Models>().loading = Some(task);
+}
+
+/// Resolve `(default, connected)` from Flock's lead role, cloud models, and
+/// discovered ACP CLI agents. Discovered ACP CLIs are never auto-promoted to
+/// `default` or `connected`: they only become the default when the user
+/// explicitly opts in (setting `roles.lead` to an installed `acp/<id>` selector).
+fn resolve_lead_state(
+    lead_configured: Option<&str>,
+    lead_flock_model: Option<Arc<str>>,
+    has_cloud_model: bool,
+    acp_agents: &[dove_agents::acp::AcpAgent],
+) -> (Option<Arc<str>>, bool) {
+    let configured_acp = lead_configured.and_then(|sel| {
+        let (acp_id, _) = dove_agents::acp::parse_model_selector(sel)?;
+        acp_agents.iter().any(|agent| agent.id.as_ref() == acp_id).then(|| Arc::<str>::from(sel))
+    });
+    let picked = if lead_configured.and_then(dove_agents::acp::parse_model_selector).is_some() {
+        configured_acp.is_some()
+    } else {
+        lead_configured.is_some()
+    };
+    let default = configured_acp.or(lead_flock_model);
+    let connected = picked || has_cloud_model;
+    (default, connected)
+}
+
+fn local_acp_model(acp_agents: &[dove_agents::acp::AcpAgent]) -> Option<LocalModel> {
+    let agent = acp_agents.first()?;
+    Some(LocalModel { id: agent.model_selector(), found: format!("{} found · CLI agent", agent.name).into() })
 }
 
 /// Of `env_only` (providers whose key is only in the environment), those
@@ -2759,6 +2838,34 @@ mod tests {
         assert!(ours(&crate::shell::branches::task_trees(root).join("task-login-bug")), "on a branch of its own");
         assert!(!ours(std::path::Path::new("/work/other")));
         assert!(!ours(&crate::shell::branches::task_trees(std::path::Path::new("/work/other")).join("task-x")));
+    }
+
+    #[test]
+    fn discovered_acp_cli_requires_explicit_opt_in() {
+        let acp = vec![dove_agents::acp::AcpAgent {
+            id: "antigravity".into(),
+            name: "Antigravity CLI".into(),
+            description: "Test".into(),
+            program: std::path::PathBuf::from("agy"),
+            args: vec!["acp".into()],
+        }];
+        // Simply discovering `agy` on PATH must not auto-promote default or connected.
+        assert_eq!(super::resolve_lead_state(None, None, false, &acp), (None, false));
+        // Explicitly opting in via `roles.lead` promotes it to default and connected.
+        assert_eq!(
+            super::resolve_lead_state(Some("acp/antigravity"), None, false, &acp),
+            (Some(Arc::<str>::from("acp/antigravity")), true)
+        );
+        // If a previously opted-in ACP binary is later removed, it is not reported connected.
+        assert_eq!(super::resolve_lead_state(Some("acp/antigravity"), None, false, &[]), (None, false));
+        // With a cloud model available and no explicit opt-in, the cloud model stays default.
+        assert_eq!(
+            super::resolve_lead_state(None, Some(Arc::<str>::from("anthropic/claude")), true, &acp),
+            (Some(Arc::<str>::from("anthropic/claude")), true)
+        );
+        let local = super::local_acp_model(&acp).unwrap();
+        assert_eq!(local.id.as_ref(), "acp/antigravity");
+        assert!(local.found.contains("Antigravity CLI"));
     }
 
     #[test]

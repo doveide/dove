@@ -598,12 +598,15 @@ impl TaskView {
         let agent_model = agent.and_then(|agent| {
             agent.model.clone().or_else(|| session.worker_session(&agent.name).and_then(|worker| worker.read(cx).models().0.clone()))
         });
-        let model = model_label(agent_model.as_deref().or(session.models().0.as_deref()).or(tasks::default_model(cx).as_deref()), cx);
+        let default_model = tasks::default_model(cx);
+        let active_model = agent_model.as_deref().or(session.models().0.as_deref()).or(default_model.as_deref());
+        let external_cli = active_model.and_then(dove_agents::acp::parse_model_selector).is_some();
+        let model = model_label(active_model, cx);
         let permission = tasks::permission(&self.session, cx);
         let compacting = session.compacting().is_some();
         self.composer.update(cx, |composer, cx| {
             let reply = composer.task_look().and_then(|look| look.reply.clone());
-            composer.set_task_look(TaskLook { permission, model, model_fixed, reply, flow: None }, cx);
+            composer.set_task_look(TaskLook { permission, model, model_fixed, reply, flow: None, external_cli }, cx);
             composer.set_busy(busy, cx);
             composer.set_compacting(compacting, cx);
             composer.set_context(context, cx);
