@@ -1,0 +1,13 @@
+[package]
+name = "dove-scheduler"
+description = "UI-agnostic async executor and deterministic virtual-clock TestScheduler for dove"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+smol.workspace = true
+
+[lints]
+workspace = true

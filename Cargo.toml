@@ -23,6 +23,8 @@ members = [
     "crates/dove-flow",
     "crates/dove-share",
     "crates/dove-os",
+    "crates/dove-types",
+    "crates/dove-scheduler",
 ]
 default-members = ["crates/dove"]
 # The vendored crates are patches of dependencies, not workspace members. The
@@ -51,6 +53,9 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 [workspace.dependencies]
 # Every OS primitive (processes, notifications, tray, trash, windows, input...) behind one API.
 dove-os = { path = "crates/dove-os" }
+# UI-agnostic primitive value types and async/virtual-clock scheduler (100% GPUI-free).
+dove-types = { path = "crates/dove-types" }
+dove-scheduler = { path = "crates/dove-scheduler" }
 dove-terminal = { path = "crates/dove-terminal" }
 dove-git = { path = "crates/dove-git" }
 dove-agents = { path = "crates/dove-agents" }
