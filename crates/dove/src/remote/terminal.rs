@@ -247,13 +247,13 @@ mod tests {
     fn commands_follow_the_folder_host() {
         let (program, args, cwd) = command_for(&HostKey::Ssh("build-box".into()), &host::ssh_path("build-box", "/home/can/kestrel"));
         assert_eq!(program, "ssh");
-        assert_eq!(args[..2], ["-tt", "build-box"]);
-        assert!(args[2].starts_with("cd /home/can/kestrel "));
+        assert_eq!(args[..3], ["-tt", "--", "build-box"]);
+        assert!(args[3].starts_with("cd /home/can/kestrel "));
         assert_eq!(cwd, None);
 
         // The bare host: its login folder.
         let (_, args, _) = command_for(&HostKey::Ssh("b".into()), &host::ssh_path("b", "/"));
-        assert_eq!(args, ["-tt", "b"]);
+        assert_eq!(args, ["-tt", "--", "b"]);
 
         let (program, args, _) = command_for(&HostKey::Wsl("Ubuntu".into()), Path::new(r"\\wsl.localhost\Ubuntu\home\can"));
         assert_eq!(program, "wsl.exe");
