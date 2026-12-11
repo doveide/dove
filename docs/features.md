@@ -900,7 +900,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     command, and agents' terminals (as tabs or only under Run, and how long they stay after the
     task is done).
   - **AI and models:** your providers with this month's spend, Manage and a ⋯ menu (which models
-    show, refresh, change the key, a budget, hide from pickers, sign out or remove the key),
+    show, refresh — querying live model lists for signed-in providers including ChatGPT/Codex,
+    OpenAI, Anthropic and Google as well as local servers, and refreshing automatically after a
+    new sign-in or key — change the key, a budget, hide from pickers, sign out or remove the key),
     keys found in the environment (one a role already runs on shows without Connect), Add a
     provider (search, categories, sign in or paste a key checked as you type, any
     OpenAI-compatible server), starred models (first in every model picker), which model does

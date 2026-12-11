@@ -621,8 +621,11 @@ impl ProviderDialog {
                 self.busy = true;
                 let this = cx.entity().downgrade();
                 let connected = id.clone();
-                providers::run(
-                    move || auth.set_api_key(&credential, &key),
+                providers::save_api_key(
+                    auth,
+                    credential,
+                    key,
+                    true,
                     move |result, cx| {
                         providers::connect(&connected, cx);
                         let _ = this.update(cx, |this, cx| {
@@ -690,6 +693,7 @@ impl ProviderDialog {
                     Ok(()) => {
                         providers::connect(provider, cx);
                         providers::changed(cx);
+                        providers::refresh_catalog(cx);
                         self.reset(Dialog::Models(provider.clone()));
                     }
                     Err(error) => self.error = Some(format!("Signing in failed: {error}").into()),

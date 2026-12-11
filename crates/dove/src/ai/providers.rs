@@ -192,6 +192,49 @@ pub fn changed(cx: &mut App) {
     tasks::load_models(cx);
 }
 
+/// Rescan the model catalog off the UI thread (probing signed-in providers
+/// such as ChatGPT/Codex, OpenAI, Anthropic, and Google for newly released
+/// models) and reload the pickers once it finishes.
+pub fn refresh_catalog(cx: &mut App) {
+    let Some(catalog) = cx.try_global::<Providers>().and_then(|providers| providers.catalog.clone()) else { return };
+    run(
+        move || {
+            catalog.rescan();
+            Ok(())
+        },
+        |_, _| {},
+        cx,
+    );
+}
+
+/// Whether saving an API key should immediately trigger live catalog discovery.
+pub(crate) fn should_refresh_after_key_save(saved: bool, online: bool) -> bool {
+    saved && online
+}
+
+/// Store an API key off the UI thread, pass the save result to `done`, and
+/// trigger [`refresh_catalog`] when the key saved while `online`.
+pub fn save_api_key(
+    auth: Arc<AuthStore>,
+    credential: Arc<str>,
+    key: String,
+    online: bool,
+    done: impl FnOnce(Result<(), String>, &mut App) + 'static,
+    cx: &mut App,
+) {
+    run(
+        move || auth.set_api_key(&credential, &key),
+        move |result, cx| {
+            let saved = result.is_ok();
+            done(result, cx);
+            if should_refresh_after_key_save(saved, online) {
+                refresh_catalog(cx);
+            }
+        },
+        cx,
+    );
+}
+
 /// Run `work` off the UI thread, then [`changed`]; `done` gets its result.
 pub fn run(
     work: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
@@ -895,7 +938,7 @@ fn save_key_edit(_: &mut Window, cx: &mut App) {
     let Some(auth) = cx.try_global::<Providers>().and_then(|providers| providers.auth.clone()) else { return };
     let credential = provider.credential();
     cx.remove_global::<KeyEdit>();
-    run(move || auth.set_api_key(&credential, &key), |_, _| {}, cx);
+    save_api_key(auth, credential, key, true, |_, _| {}, cx);
 }
 
 /// The row of the provider getting a new key: its field (red while the
@@ -1056,5 +1099,13 @@ mod tests {
         let in_use: Vec<Arc<str>> = vec!["openai".into(), "groq".into()];
         assert_eq!(env_connected_with(Vec::new(), &["groq".to_string()], &in_use), Some(vec!["openai".to_string()]));
         assert_eq!(env_connected_with(vec!["openai".to_string()], &["groq".to_string()], &in_use), None, "nothing new");
+    }
+
+    #[test]
+    fn saving_a_key_refreshes_the_catalog_only_when_saved_online() {
+        assert!(should_refresh_after_key_save(true, true));
+        assert!(!should_refresh_after_key_save(true, false));
+        assert!(!should_refresh_after_key_save(false, true));
+        assert!(!should_refresh_after_key_save(false, false));
     }
 }

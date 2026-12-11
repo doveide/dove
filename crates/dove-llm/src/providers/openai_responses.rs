@@ -29,8 +29,8 @@ use crate::{
 
 const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 const CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
-/// Pinned Codex client version (`@openai/codex`), sent as `version`.
-const CODEX_CLIENT_VERSION: &str = "0.159.0";
+/// Pinned Codex client version (`@openai/codex`), sent as `version` and `client_version`.
+pub(crate) const CODEX_CLIENT_VERSION: &str = "0.177.1";
 const JWT_AUTH_CLAIM: &str = "https://api.openai.com/auth";
 const CODEX_INTERRUPTED_TOOL_OUTPUT: &str = "[No tool output recorded: the tool call was interrupted before it produced a result.]";
 const ORPHAN_OUTPUT_LIMIT: usize = 16_000;

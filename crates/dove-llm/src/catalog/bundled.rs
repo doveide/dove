@@ -396,7 +396,7 @@ mod tests {
         use sha2::{Digest as _, Sha256};
         let hash: String = Sha256::digest(BUNDLED.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
         assert_eq!(
-            hash, "66c7ba8ece4fc3e6d1b566cf177334af8e05fdec0e41a1591d7306fa7ff5e4f7",
+            hash, "cd8bc1f3aeff8a8442b46bc06b6158f476747eb782537253320f76e8f4d23560",
             "bundled.json changed: set bundled.date to the day it did, then this hash"
         );
         let date = include_str!("bundled.date").trim();
