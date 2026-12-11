@@ -223,7 +223,7 @@ impl Rules {
             "edit" | "write" if deletes_a_file(args) => one(Category::Delete, None),
             "edit" | "write" => one(Category::Edit, None),
             "web" => one(Category::Internet, None),
-            "browser" if args.get("url").and_then(Value::as_str).is_some_and(|url| !is_local_url(url)) => one(Category::Internet, None),
+            "browser" if browser_urls(args).into_iter().any(|url| !is_local_url(url)) => one(Category::Internet, None),
             _ => match tier {
                 Tier::Read => read,
                 Tier::Write => one(Category::Edit, None),
@@ -634,23 +634,58 @@ fn command_category(words: &[String]) -> Option<Category> {
 }
 
 /// Whether a call of `edit`/`write` deletes a file: anywhere in its
-/// arguments, `{"kind": "file", "op": "delete"}`.
+/// arguments, `{"kind": "file", "op": "delete"}` or a unified diff whose
+/// target is `/dev/null`.
 fn deletes_a_file(args: &Value) -> bool {
     match args {
         Value::Object(object) => {
-            (object.get("kind").and_then(Value::as_str) == Some("file") && object.get("op").and_then(Value::as_str) == Some("delete"))
-                || object.values().any(deletes_a_file)
+            if object.get("kind").and_then(Value::as_str) == Some("file") && object.get("op").and_then(Value::as_str) == Some("delete") {
+                return true;
+            }
+            if let Some(diff) = object.get("diff").and_then(Value::as_str) {
+                let fallback = object.get("path").and_then(Value::as_str);
+                if let Ok(files) = crate::tools::edit::udiff::parse(diff, fallback) {
+                    if files.iter().any(|file| file.old_path.is_some() && file.new_path.is_none()) {
+                        return true;
+                    }
+                } else if diff.lines().any(|line| line.trim() == "+++ /dev/null" || line.starts_with("+++ /dev/null\t")) {
+                    return true;
+                }
+            }
+            object.values().any(deletes_a_file)
         }
         Value::Array(items) => items.iter().any(deletes_a_file),
         _ => false,
     }
 }
 
-/// Whether `url` stays on this computer (localhost, 127.x, `file:`).
+/// Every URL a `browser` call navigates to: top-level `url` and any `url`
+/// inside its `steps` array.
+pub(crate) fn browser_urls(args: &Value) -> Vec<&str> {
+    let mut urls = Vec::new();
+    if let Some(url) = args.get("url").and_then(Value::as_str).map(str::trim).filter(|u| !u.is_empty()) {
+        urls.push(url);
+    }
+    if let Some(steps) = args.get("steps").and_then(Value::as_array) {
+        for step in steps {
+            if let Some(url) = step.get("url").and_then(Value::as_str).map(str::trim).filter(|u| !u.is_empty()) {
+                urls.push(url);
+            }
+        }
+    }
+    urls
+}
+
+/// Whether `url` stays on localhost (`localhost`, `127.x`, `::1`, `about:`,
+/// `data:`). `file:` URLs are NOT treated as unconditionally local because
+/// they can read arbitrary files outside the project.
 fn is_local_url(url: &str) -> bool {
     let url = url.trim().to_lowercase();
-    if url.starts_with("file:") || url.starts_with("about:") || url.starts_with("data:") {
+    if url.starts_with("about:") || url.starts_with("data:") {
         return true;
+    }
+    if url.starts_with("file:") {
+        return false;
     }
     let rest = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");

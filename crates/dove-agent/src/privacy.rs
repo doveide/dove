@@ -18,7 +18,45 @@ use std::{
 };
 
 /// What a new install never sends.
-pub const DEFAULT_NEVER_SEND: &[&str] = &[".env", "*.pem", "secrets/"];
+pub const DEFAULT_NEVER_SEND: &[&str] = &[".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa", "id_ed25519", "secrets/"];
+
+/// Example/template `.env.*` filenames that are safe to read even under `.env.*`.
+const SAFE_ENV_TEMPLATES: &[&str] = &[".env.example", ".env.sample", ".env.template"];
+
+/// Sensitive system/dove paths that are always blocked regardless of user patterns.
+fn always_blocked_path(path: &Path) -> bool {
+    let norm = path.to_string_lossy().replace('\\', "/").to_lowercase();
+    let parts: Vec<&str> = norm.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.contains(&".ssh") {
+        return true;
+    }
+    if parts.windows(2).any(|w| w == [".aws", "credentials"]) {
+        return true;
+    }
+    if let Some(config) = dove_home::config_dir() {
+        let agent = crate::tools::util::canonical_key(&config.join("dove").join("agent"));
+        let target = crate::tools::util::canonical_key(path);
+        if dove_os::paths::within(&agent, &target)
+            && let Some(name) = target.file_name().and_then(|n| n.to_str()).map(str::to_lowercase)
+            && matches!(
+                name.as_str(),
+                "auth.key"
+                    | "auth.db"
+                    | "auth.db-wal"
+                    | "auth.db-shm"
+                    | "dove.db"
+                    | "dove.db-wal"
+                    | "dove.db-shm"
+                    | "mcp.json"
+                    | ".mcp.json"
+                    | "mcp-trust.json"
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
 
 /// Why a file isn't read.
 pub const REFUSAL: &str = "This file matches \"Never send these files\" in Settings › AI and models, so it isn't read by AI. \
@@ -43,10 +81,13 @@ pub fn patterns() -> Arc<Vec<String>> {
 /// `cwd` must not reach a model, by its name or, through a link on the
 /// way, by where it leads. Paths outside the project match by name.
 pub fn blocked(cwd: &Path, path: &Path, is_dir: bool) -> bool {
-    if named_blocked(cwd, path, is_dir) {
+    if always_blocked_path(path) || named_blocked(cwd, path, is_dir) {
         return true;
     }
     let real = crate::tools::util::canonical_key(path);
+    if always_blocked_path(&real) {
+        return true;
+    }
     let real_cwd = if cwd.as_os_str().is_empty() { PathBuf::new() } else { crate::tools::util::canonical_key(cwd) };
     named_blocked(&real_cwd, &real, real.is_dir())
 }
@@ -77,7 +118,12 @@ pub fn matches(patterns: &[String], relative: &str, is_dir: bool) -> bool {
             return (1..=parts.len()).any(|end| (end < parts.len() || !folder_only || is_dir) && fits(end));
         }
         let names = if folder_only { folders } else { &parts[..] };
-        names.iter().any(|name| glob(pattern, name))
+        names.iter().any(|name| {
+            if pattern.eq_ignore_ascii_case(".env.*") && SAFE_ENV_TEMPLATES.iter().any(|safe| name.eq_ignore_ascii_case(safe)) {
+                return false;
+            }
+            glob(pattern, name)
+        })
     })
 }
 

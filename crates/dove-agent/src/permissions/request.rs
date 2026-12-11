@@ -5,7 +5,7 @@
 //! would change (an edit's lines, the files a delete removes, what a push
 //! sends) and a safer way to run it when there is one.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use dove_agent_model::{FactMark, McpCard, PermissionRequest, PushInfo, RequestFact, RequestKind};
 use serde_json::{Map, Value};
@@ -355,18 +355,24 @@ fn parse_shortstat(text: &str) -> (usize, usize, usize) {
 }
 
 fn edit(tool: &str, args: &Value, cwd: Option<&Path>, project: Option<&str>) -> PermissionRequest {
-    let entries: Vec<&Value> = match args.get("files").and_then(Value::as_array) {
-        Some(files) if !files.is_empty() => files.iter().collect(),
-        _ => vec![args],
-    };
-    let path_of =
-        |entry: &Value| entry.get("path").and_then(Value::as_str).map(str::trim).filter(|path| !path.is_empty()).map(str::to_owned);
-    let paths: Vec<String> = entries.iter().filter_map(|entry| path_of(entry)).collect();
+    let mut entries: Vec<&Value> = Vec::new();
+    if args.get("path").and_then(Value::as_str).is_some_and(|p| !p.trim().is_empty())
+        || args.get("diff").and_then(Value::as_str).is_some_and(|d| !d.trim().is_empty())
+    {
+        entries.push(args);
+    }
+    if let Some(files) = args.get("files").and_then(Value::as_array) {
+        entries.extend(files.iter());
+    }
+    if entries.is_empty() {
+        entries.push(args);
+    }
+    let paths: Vec<String> = paths(args);
     if deletes_a_file(args) {
         let files: Vec<String> = entries
             .iter()
             .filter(|entry| deletes_a_file(entry))
-            .filter_map(|entry| path_of(entry))
+            .flat_map(|entry| paths_of_entry(entry))
             .map(|path| shown_path(&path, cwd))
             .take(FILES)
             .collect();
@@ -407,45 +413,113 @@ fn edit(tool: &str, args: &Value, cwd: Option<&Path>, project: Option<&str>) -> 
     }
 }
 
-/// The files an `edit` or `write` call names (where a move goes too).
-pub fn paths(args: &Value) -> Vec<&str> {
-    let entries: Vec<&Value> = match args.get("files").and_then(Value::as_array) {
-        Some(files) if !files.is_empty() => files.iter().collect(),
-        _ => vec![args],
-    };
-    entries
-        .into_iter()
-        .flat_map(|entry| ["path", "to"].into_iter().filter_map(move |key| entry.get(key).and_then(Value::as_str)))
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
-        .collect()
+/// Paths touched by a single edit/write object: `path`, `to`, and any
+/// `---`/`+++` file headers inside a unified `diff`.
+fn paths_of_entry(entry: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in ["path", "to"] {
+        if let Some(path) = entry.get(key).and_then(Value::as_str).map(str::trim).filter(|path| !path.is_empty()) {
+            out.push(path.to_owned());
+        }
+    }
+    if let Some(diff) = entry.get("diff").and_then(Value::as_str) {
+        let fallback = entry.get("path").and_then(Value::as_str).map(str::trim).filter(|path| !path.is_empty());
+        if let Ok(files) = crate::tools::edit::udiff::parse(diff, fallback) {
+            for file in files {
+                if let Some(old) = file.old_path.filter(|p| !p.trim().is_empty()) {
+                    out.push(old);
+                }
+                if let Some(new) = file.new_path.filter(|p| !p.trim().is_empty()) {
+                    out.push(new);
+                }
+            }
+        } else {
+            // Even if a hunk fails strict parsing, still inspect any `---`/`+++`
+            // headers so malformed diffs cannot smuggle paths past checks.
+            for line in diff.lines() {
+                for (prefix, side) in [("--- ", "a/"), ("+++ ", "b/")] {
+                    if let Some(rest) = line.strip_prefix(prefix) {
+                        let raw = rest.split('\t').next().unwrap_or(rest).trim();
+                        let raw = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(raw);
+                        if !raw.is_empty() && raw != "/dev/null" {
+                            out.push(raw.strip_prefix(side).unwrap_or(raw).to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Every file an `edit` or `write` call names (including top-level `path`
+/// alongside `files`, move destinations `to`, and unified-diff headers).
+pub fn paths(args: &Value) -> Vec<String> {
+    let mut out = paths_of_entry(args);
+    if let Some(files) = args.get("files").and_then(Value::as_array) {
+        for entry in files {
+            out.extend(paths_of_entry(entry));
+        }
+    }
+    out
 }
 
 /// Whether an `edit` or `write` call changes a file outside `cwd`.
 pub fn reaches_outside(tool: &str, args: &Value, cwd: &Path) -> bool {
-    matches!(tool, "edit" | "write") && paths(args).into_iter().any(|path| is_outside(path, cwd))
+    matches!(tool, "edit" | "write") && paths(args).into_iter().any(|path| is_outside(&path, cwd))
 }
 
-/// Whether an `edit` or `write` call changes what agents may do: the
-/// project's or the user's permission rules, the project's settings, or
-/// which projects' own rules count.
+/// Whether an `edit` or `write` call changes what agents may do: permission
+/// rules, project/agent settings, MCP configs, trust files, project flows,
+/// git hooks, or credential stores (following symlinks as well as lexical paths).
 pub fn changes_rules(tool: &str, args: &Value, cwd: &Path, agent_dir: Option<&Path>) -> bool {
     if !matches!(tool, "edit" | "write") {
         return false;
     }
-    let key = |path: &Path| crate::tools::util::lexical_normalize(path).to_string_lossy().replace('\\', "/").to_lowercase();
-    let guarded: Vec<String> = [
+    let norm = |path: &Path| crate::tools::util::lexical_normalize(path).to_string_lossy().replace('\\', "/").to_lowercase();
+    let canon = |path: &Path| crate::tools::util::canonical_key(path).to_string_lossy().replace('\\', "/").to_lowercase();
+    let guarded_files: Vec<PathBuf> = [
         Some(rules::project_file(cwd)),
         Some(cwd.join(".dove").join("settings.json")),
+        Some(cwd.join(".mcp.json")),
+        Some(cwd.join("mcp.json")),
         agent_dir.map(rules::user_file),
         agent_dir.map(|dir| dir.join("config.json")),
         agent_dir.map(super::trust::file),
+        agent_dir.map(|dir| dir.join("mcp-trust.json")),
+        agent_dir.map(|dir| dir.join("mcp.json")),
+        agent_dir.map(|dir| dir.join(".mcp.json")),
+        agent_dir.map(|dir| dir.join("auth.db")),
+        agent_dir.map(|dir| dir.join("auth.key")),
     ]
     .into_iter()
     .flatten()
-    .map(|path| key(&path))
     .collect();
-    paths(args).into_iter().any(|path| guarded.contains(&key(&crate::tools::util::resolve_path(cwd, path))))
+    let guarded_dirs: Vec<PathBuf> = vec![cwd.join(".dove").join("flows"), cwd.join(".git").join("hooks")];
+
+    let matches_file = |target: &Path| {
+        let tn = norm(target);
+        let tc = canon(target);
+        guarded_files.iter().any(|g| {
+            let gn = norm(g);
+            let gc = canon(g);
+            tn == gn || tc == gc || tc == gn || tn == gc
+        })
+    };
+    let matches_dir = |target: &Path| {
+        let tn = crate::tools::util::lexical_normalize(target);
+        let tc = crate::tools::util::canonical_key(target);
+        guarded_dirs.iter().any(|dir| {
+            let dn = crate::tools::util::lexical_normalize(dir);
+            let dc = crate::tools::util::canonical_key(dir);
+            dove_os::paths::within(&dn, &tn) || dove_os::paths::within(&dc, &tc)
+        })
+    };
+
+    paths(args).into_iter().any(|path| {
+        let resolved = crate::tools::util::resolve_path(cwd, &path);
+        matches_file(&resolved) || matches_dir(&resolved)
+    })
 }
 
 /// Whether `path` (as the call names it) is outside `cwd`, compared the
@@ -528,7 +602,8 @@ fn web(args: &Value) -> PermissionRequest {
 }
 
 fn browser(args: &Value) -> PermissionRequest {
-    let url = args.get("url").and_then(Value::as_str).unwrap_or_default();
+    let urls = super::browser_urls(args);
+    let url = urls.iter().copied().find(|url| !is_local_url(url)).or_else(|| urls.first().copied()).unwrap_or_default();
     let mut facts = vec![fact(FactMark::Eye, "Opens the page in a browser it drives")];
     if !is_local_url(url) {
         facts.push(fact(FactMark::Warn, "Can click and fill in forms on the site"));

@@ -85,7 +85,15 @@ impl Listener {
     }
 
     pub fn accept(&mut self) -> io::Result<Stream> {
-        self.listener.accept().map(|(stream, _)| stream)
+        // SAFETY: `geteuid` only reads the process's credentials.
+        let ours = unsafe { libc::geteuid() };
+        loop {
+            let (stream, _) = self.listener.accept()?;
+            if super::same_user(peer_uid(&stream).ok(), Some(ours)) {
+                return Ok(stream);
+            }
+            log::warn!("socket {}: rejected client running as another user", self.path.display());
+        }
     }
 }
 

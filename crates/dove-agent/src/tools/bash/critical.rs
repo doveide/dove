@@ -656,8 +656,25 @@ fn is_raw_disk(name: &str) -> bool {
 /// partition (`\EFI\`) and a user's own hive, `NTUSER.DAT`.
 fn protected_file(path: &str) -> Option<(Risk, &'static str)> {
     let text = shown(path).replace('\\', "/").to_ascii_lowercase();
-    if text.ends_with("/.ssh/authorized_keys") || text.ends_with("/.ssh/authorized_keys2") {
-        return Some((Risk::Access, "the SSH keys allowed to log in"));
+    if text.ends_with("/.ssh/authorized_keys") || text.ends_with("/.ssh/authorized_keys2") || text.ends_with("/.ssh/config") {
+        return Some((Risk::Access, "the SSH keys or configuration"));
+    }
+    if text.ends_with("/.bashrc")
+        || text.ends_with("/.zshrc")
+        || text.ends_with("/.bash_profile")
+        || text.ends_with("/.zprofile")
+        || text.ends_with("/.profile")
+        || text.ends_with("/.gitconfig")
+    {
+        return Some((Risk::Access, "your shell or git startup configuration"));
+    }
+    if text.ends_with("/.dove/permissions.json")
+        || text.ends_with("/projects-trusted.json")
+        || text.ends_with("/mcp-trust.json")
+        || text.ends_with("/auth.key")
+        || text.ends_with("/auth.db")
+    {
+        return Some((Risk::Access, "dove's permission or credential files"));
     }
     if text == "ntuser.dat" || text.ends_with("/ntuser.dat") {
         return Some((Risk::BrokenSystem, "a user's registry hive"));

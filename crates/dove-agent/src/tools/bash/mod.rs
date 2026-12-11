@@ -12,7 +12,7 @@ mod cd;
 mod checks;
 mod critical;
 mod decode;
-mod env;
+pub(crate) mod env;
 mod render;
 mod run;
 mod serving;

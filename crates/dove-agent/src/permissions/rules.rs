@@ -416,51 +416,136 @@ pub fn host(url: &str) -> Option<String> {
     (!host.is_empty() && host.contains(|c: char| c.is_ascii_alphanumeric())).then(|| host.to_owned())
 }
 
-/// The web addresses among a command's words.
+/// The web addresses among a command's words (including schemeless hosts
+/// passed to download clients such as `curl example.com`).
 pub(super) fn urls(words: &[String]) -> Vec<String> {
-    words
-        .iter()
-        .filter_map(|word| {
-            let word = word.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
-            let lower = word.to_lowercase();
-            (lower.starts_with("http://") || lower.starts_with("https://")).then(|| word.to_owned())
-        })
-        .collect()
+    let prog = words.first().map(|word| program(word)).unwrap_or_default();
+    let web_client = matches!(prog.as_str(), "curl" | "wget" | "http" | "https");
+    let mut out = Vec::new();
+    let mut skip_next = false;
+    for word in words.iter().skip(1) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let cleaned = word.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+        let lower = cleaned.to_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            out.push(cleaned.to_owned());
+            continue;
+        }
+        if web_client {
+            if word.starts_with('-') {
+                // Flags that take a following argument (not a URL).
+                if matches!(
+                    word.as_str(),
+                    "-H" | "--header"
+                        | "-A"
+                        | "--user-agent"
+                        | "-o"
+                        | "--output"
+                        | "-O"
+                        | "-u"
+                        | "--user"
+                        | "-X"
+                        | "--request"
+                        | "-d"
+                        | "--data"
+                        | "-F"
+                        | "--form"
+                        | "-T"
+                        | "--upload-file"
+                        | "-K"
+                        | "--config"
+                        | "-e"
+                        | "--referer"
+                        | "-b"
+                        | "--cookie"
+                        | "-c"
+                        | "--cookie-jar"
+                        | "-m"
+                        | "--max-time"
+                        | "--connect-timeout"
+                ) {
+                    skip_next = true;
+                }
+                continue;
+            }
+            if !word.starts_with('/')
+                && !word.starts_with('.')
+                && word.contains('.')
+                && !word.contains('=')
+                && let Some(h) = host(word)
+                && h.contains('.')
+            {
+                out.push(word.clone());
+            }
+        }
+    }
+    out
 }
 
-/// Whether a download command only fetches: no data, form or upload, and
-/// no method but GET.
+/// Whether a download command only fetches: no data, form, upload, file write,
+/// config file, chaining (`--next`), or method other than GET/HEAD.
 pub(super) fn only_reads(words: &[String]) -> bool {
     let name = words.first().map(|word| program(word)).unwrap_or_default();
     if !matches!(name.as_str(), "curl" | "wget" | "invoke-webrequest" | "iwr" | "invoke-restmethod" | "irm" | "http" | "https") {
         return false;
     }
-    let mut args = words.iter().skip(1).map(|word| word.to_lowercase());
-    while let Some(arg) = args.next() {
-        let sends = matches!(
-            arg.as_str(),
-            "-d" | "--data"
+    let mut args = words.iter().skip(1);
+    while let Some(raw) = args.next() {
+        let lower = raw.to_lowercase();
+        let long_opt = lower.split('=').next().unwrap_or(&lower);
+        let sends_long = matches!(
+            long_opt,
+            "--data"
                 | "--data-raw"
                 | "--data-binary"
                 | "--data-urlencode"
+                | "--data-ascii"
                 | "--json"
-                | "-f"
                 | "--form"
-                | "-t"
+                | "--form-string"
                 | "--upload-file"
                 | "--post-data"
                 | "--post-file"
                 | "--body-data"
                 | "--body-file"
+                | "--output"
+                | "--output-document"
+                | "--remote-name"
+                | "--remote-name-all"
+                | "--config"
+                | "--next"
                 | "-body"
                 | "-infile"
-        ) || arg.starts_with("--data")
-            || arg.starts_with("-d") && arg.len() > 2 && !arg.starts_with("--");
-        if sends {
+                | "-outfile"
+        ) || long_opt.starts_with("--data");
+        // Single-dash short options (exact or attached argument, e.g. `-Ffile=@x`, `-o/tmp/a`).
+        let sends_short = raw.starts_with('-')
+            && !raw.starts_with("--")
+            && raw.len() >= 2
+            && matches!(raw.as_bytes()[1], b'd' | b'F' | b'T' | b'o' | b'O' | b'K');
+        if sends_long || sends_short {
             return false;
         }
-        if matches!(arg.as_str(), "-x" | "--request" | "--method" | "-method")
-            && args.next().is_some_and(|method| method != "get" && method != "head")
+        // Method flags: `-X POST`, `-XPOST`, `--request=POST`, `--method PUT`, `-Method POST`.
+        if raw.starts_with("-X") && raw.len() > 2 {
+            let method = raw[2..].to_lowercase();
+            if method != "get" && method != "head" {
+                return false;
+            }
+        } else if let Some(val) =
+            lower.strip_prefix("--request=").or_else(|| lower.strip_prefix("--method=")).or_else(|| lower.strip_prefix("-method="))
+        {
+            if val != "get" && val != "head" {
+                return false;
+            }
+        } else if (raw == "-X" || matches!(lower.as_str(), "--request" | "--method" | "-method"))
+            && args.next().is_none_or(|method| {
+                let m = method.to_lowercase();
+                m != "get" && m != "head"
+            })
         {
             return false;
         }

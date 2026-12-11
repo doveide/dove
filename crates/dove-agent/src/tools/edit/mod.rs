@@ -13,7 +13,7 @@ mod outcome;
 mod render;
 mod replace;
 mod stage;
-mod udiff;
+pub(crate) mod udiff;
 pub mod version;
 
 #[cfg(test)]

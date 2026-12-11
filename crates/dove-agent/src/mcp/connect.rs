@@ -306,6 +306,9 @@ fn spawn(
     cwd: &Path,
 ) -> std::io::Result<(TokioChildProcess, Option<tokio::process::ChildStderr>)> {
     let mut process = tokio::process::Command::new(program(command, env));
+    for key in crate::tools::bash::env::scrubbed_env_vars() {
+        process.env_remove(key);
+    }
     process.args(args).envs(env.iter().map(|(key, value)| (key, value))).current_dir(cwd);
     let mut wrapped = process_wrap::tokio::CommandWrap::from(process);
     wrapped.wrap(Tree);

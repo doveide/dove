@@ -204,7 +204,7 @@ pub(super) fn launch(headed: bool, abort: &AbortSignal) -> Result<Browser, Strin
     sweep_stale_profiles();
     let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos();
     let profile = std::env::temp_dir().join(format!("dove-browser-{}-{nanos}", std::process::id()));
-    fs::create_dir_all(&profile).map_err(|error| format!("Cannot create a browser profile: {error}"))?;
+    dove_os::paths::ensure_private_dir(&profile).map_err(|error| format!("Cannot create a browser profile: {error}"))?;
     start(&exe, profile, headed, abort)
 }
 
