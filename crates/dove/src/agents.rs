@@ -61,6 +61,19 @@ use crate::{
 /// Events applied in one update at most, so a flood of deltas still yields
 /// to rendering between batches.
 const MAX_BATCH: usize = 512;
+
+/// Frame-budget coalescing window for pure streaming deltas (`TextDelta` /
+/// `Usage`), capping redraw storms to ~40 Hz while flushing structural events
+/// immediately (#498).
+const STREAM_COALESCE: Duration = Duration::from_millis(24);
+
+fn is_stream_delta(event: &Event) -> bool {
+    match event {
+        Event::TextDelta { .. } | Event::Usage(_) => true,
+        Event::Worker { event, .. } => is_stream_delta(event),
+        _ => false,
+    }
+}
 /// A pane that has not reported its bounds for this long is gone (every
 /// visible pane reports in every frame).
 const PANE_STALE: Duration = Duration::from_millis(250);
@@ -907,6 +920,39 @@ impl AgentSession {
                     && let Ok(next) = events.try_recv()
                 {
                     batch.push(next);
+                }
+                // Coalesce pure streaming deltas (`TextDelta` / `Usage`) into a
+                // single ~24 ms timer window so token bursts don't trigger
+                // thousands of redundant GPUI redraws, while structural events
+                // flush immediately.
+                if batch.len() < MAX_BATCH && batch.iter().all(is_stream_delta) {
+                    let mut timer = std::pin::pin!(cx.background_executor().timer(STREAM_COALESCE));
+                    let mut hit_structural = false;
+                    while batch.len() < MAX_BATCH && !hit_structural {
+                        let next = smol::future::or(async { Some(events.recv().await) }, async {
+                            (&mut timer).await;
+                            None
+                        })
+                        .await;
+                        match next {
+                            Some(Ok(event)) => {
+                                if !is_stream_delta(&event) {
+                                    hit_structural = true;
+                                }
+                                batch.push(event);
+                                while batch.len() < MAX_BATCH
+                                    && !hit_structural
+                                    && let Ok(queued) = events.try_recv()
+                                {
+                                    if !is_stream_delta(&queued) {
+                                        hit_structural = true;
+                                    }
+                                    batch.push(queued);
+                                }
+                            }
+                            Some(Err(_)) | None => break,
+                        }
+                    }
                 }
                 if this.update(cx, |this, cx| this.apply_batch(&mut batch, cx)).is_err() {
                     return;
@@ -4313,5 +4359,18 @@ pub(crate) mod tests {
         assert!(s.end_core(), "closing before startup finishes stops it cleanly");
         assert!(!s.is_live());
         assert!(s.pending_commands.is_empty());
+    }
+
+    #[test]
+    fn stream_delta_classifier_coalesces_only_text_and_usage_deltas() {
+        assert!(is_stream_delta(&Event::TextDelta { id: "a1".into(), delta: "hi".into() }));
+        assert!(is_stream_delta(&Event::Usage(Usage::default())));
+        assert!(is_stream_delta(&Event::Worker {
+            agent: "worker".into(),
+            event: Box::new(Event::TextDelta { id: "w1".into(), delta: "tok".into() }),
+        }));
+        assert!(!is_stream_delta(&Event::Status(Status::Done)));
+        assert!(!is_stream_delta(&Event::Exited { code: Some(0), error: None }));
+        assert!(!is_stream_delta(&Event::Worker { agent: "worker".into(), event: Box::new(Event::Status(Status::NeedsYou)) }));
     }
 }
