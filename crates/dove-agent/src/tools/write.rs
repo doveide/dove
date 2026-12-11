@@ -26,7 +26,7 @@ Create a file, or replace a whole file.
 - `path`: the file; missing folders are created. `$TMPDIR/…` is the session's temp folder, for scratch files.
 - `content`: the complete new text.
 - `files`: several files in one call instead, each with these fields. Send every file whose content you already know together.
-- An existing file you created (with this tool or a command of yours), read or edited in this session is replaced as is. One you haven't seen, or that someone else changed since you last did, needs `version` (its current one, `v3K7Q9A`) or `overwrite: true`.
+- An existing file you created (with this tool or a command of yours), read or edited in this session is replaced as is — unless the replacement shrinks a substantial file by more than half with a continuation-like fragment, which requires `overwrite: true` or `version`. One you haven't seen, or that someone else changed since you last did, also needs `version` (its current one, `v3K7Q9A`) or `overwrite: true`.
 
 A replaced file keeps its BOM and line endings (CRLF stays CRLF). To change part of a file, use `edit`.
 
@@ -187,6 +187,16 @@ impl WriteTool {
                 match String::from_utf8(old.clone()) {
                     Ok(raw) => {
                         let file = util::TextFile::decode(raw);
+                        if cited.is_none()
+                            && !overwrite
+                            && let Some((old_lines, new_lines)) = detect_chunked_clobber(&file.text, &lf_content)
+                        {
+                            return refused_clobber(format!(
+                                "Refused: {display} would shrink from {} lines to {} lines, which looks like a truncated or continuation write rather than a complete file. Use `edit` for partial updates, or re-send `write` with `overwrite: true` (or `version: \"{current}\"`) if you intend to replace the whole file.",
+                                thousands(old_lines),
+                                thousands(new_lines),
+                            ));
+                        }
                         (file.persist(&lf_content).into_bytes(), Some(file.text))
                     }
                     // Not text dove can keep conventions of: the new text as sent.
@@ -204,19 +214,21 @@ impl WriteTool {
         }
         cx.snapshots.remember(&key, &version, &lf_content);
         let count = util::split_lines(&lf_content).len();
+        let (changed, added, removed) = diff_summary(old_text.as_deref().unwrap_or(""), &lf_content);
         let mut text = match (&existing, &old_text) {
             (None, _) => format!("Created {display}: {} {} · {version}", thousands(count), if count == 1 { "line" } else { "lines" }),
-            (Some(_), Some(old)) => format!(
-                "Replaced {display}: {} {} (was {}) · {version}",
-                thousands(count),
-                if count == 1 { "line" } else { "lines" },
-                thousands(util::split_lines(old).len())
-            ),
+            (Some(_), Some(old)) => {
+                format!(
+                    "Replaced {display}: {} {} (was {}, delta +{added}/-{removed}) · {version}",
+                    thousands(count),
+                    if count == 1 { "line" } else { "lines" },
+                    thousands(util::split_lines(old).len())
+                )
+            }
             (Some(_), None) => {
                 format!("Replaced {display}: {} {} · {version}", thousands(count), if count == 1 { "line" } else { "lines" })
             }
         };
-        let changed = super::edit::changed_lines(old_text.as_deref().unwrap_or(""), &lf_content);
         let mut output = util::ok(String::new());
         if let Some((note, card)) = diagnostics_after_edit(cx, &abs, old_text.as_deref(), &lf_content, &changed) {
             text.push_str("\n\n");
@@ -234,6 +246,73 @@ fn refused(message: String) -> ToolOutput {
     let mut output = util::err(message);
     output.details.error_kind = Some("version");
     output
+}
+
+fn refused_clobber(message: String) -> ToolOutput {
+    let mut output = util::err(message);
+    output.details.error_kind = Some("clobber");
+    output
+}
+
+/// Detect when a model unintentionally overwrites a substantial existing file
+/// with a much shorter continuation fragment (e.g. after hitting output limits).
+fn detect_chunked_clobber(old: &str, new: &str) -> Option<(usize, usize)> {
+    const MIN_OLD_LINES: usize = 60;
+    const MIN_OLD_BYTES: usize = 1_500;
+    let old_lines = util::split_lines(old);
+    let new_lines = util::split_lines(new);
+    if old_lines.len() < MIN_OLD_LINES || old.len() < MIN_OLD_BYTES {
+        return None;
+    }
+    if new_lines.is_empty() {
+        return None;
+    }
+    let shrunk_lines = new_lines.len() * 100 <= old_lines.len() * 45;
+    let shrunk_bytes = new.len() * 100 <= old.len() * 45;
+    if !(shrunk_lines && shrunk_bytes) {
+        return None;
+    }
+    let first_non_empty = new_lines.iter().find(|line| !line.trim().is_empty()).copied().unwrap_or("");
+    let starts_indented = first_non_empty.starts_with("    ") || first_non_empty.starts_with('\t');
+    let starts_closing = matches!(first_non_empty.trim_start().chars().next(), Some('}' | ']' | ')'));
+    let top_sample = old_lines.iter().take(12).map(|l| l.trim()).filter(|l| !l.is_empty()).collect::<Vec<_>>();
+    let overlap = top_sample.iter().filter(|line| new_lines.iter().take(20).any(|n| n.trim() == **line)).count();
+    let low_top_overlap = !top_sample.is_empty() && overlap * 4 < top_sample.len();
+    if starts_indented || starts_closing || low_top_overlap {
+        return Some((old_lines.len(), new_lines.len()));
+    }
+    None
+}
+
+/// Compute both changed line spans (for LSP diagnostics) and `(+added, -removed)`
+/// line counts in a single diff pass.
+fn diff_summary(old: &str, new: &str) -> (Vec<(u32, u32)>, u32, u32) {
+    let total = util::split_lines(new).len() as u32;
+    let mut spans: Vec<(u32, u32)> = Vec::new();
+    let mut line = 0u32;
+    let mut removed_at: Option<u32> = None;
+    let mut added = 0u32;
+    let mut removed = 0u32;
+    for run in super::edit::diff::line_runs(old, new) {
+        if run.removed {
+            removed = removed.saturating_add(run.count);
+            removed_at = Some((line + 1).min(total.max(1)));
+        } else if run.added {
+            added = added.saturating_add(run.count);
+            spans.push((line + 1, line + run.count));
+            line += run.count;
+            removed_at = None;
+        } else {
+            if let Some(at) = removed_at.take() {
+                spans.push((at, at));
+            }
+            line += run.count;
+        }
+    }
+    if let Some(at) = removed_at {
+        spans.push((at, at));
+    }
+    (spans, added, removed)
 }
 
 /// The file last changed while one of the session's commands ran, and it
@@ -514,5 +593,26 @@ mod tests {
         assert!(h.text(&out).starts_with("Created one.txt: 1 line"), "{}", h.text(&out));
         let out = h.run(&WriteTool, json!({ "files": [] }));
         assert!(out.is_error && h.text(&out).contains("`files` is a list"));
+    }
+
+    #[test]
+    fn chunked_write_clobber_guard_blocks_accidental_fragment_overwrite() {
+        let h = Harness::new();
+        let big: String = (0..120).map(|i| format!("pub fn step_{i}(x: i32) -> i32 {{ x + {i} }}\n")).collect();
+        let created = h.run(&WriteTool, json!({ "path": "src/big.rs", "content": big }));
+        assert!(!created.is_error);
+
+        // Consecutive continuation fragment without overwrite: refused.
+        let fragment = "    let tail = 99;\n    tail\n}\n";
+        let clobber = h.run(&WriteTool, json!({ "path": "src/big.rs", "content": fragment }));
+        assert!(clobber.is_error);
+        assert_eq!(clobber.details.error_kind, Some("clobber"));
+        assert!(h.text(&clobber).contains("shrink from 120 lines"), "{}", h.text(&clobber));
+        assert_eq!(h.read_file("src/big.rs"), big, "original file stays intact");
+
+        // Explicit overwrite: true allows intentional shrink and emits delta.
+        let allowed = h.run(&WriteTool, json!({ "path": "src/big.rs", "content": "pub fn fresh() {}\n", "overwrite": true }));
+        assert!(!allowed.is_error, "{}", h.text(&allowed));
+        assert!(h.text(&allowed).contains("delta +"), "{}", h.text(&allowed));
     }
 }

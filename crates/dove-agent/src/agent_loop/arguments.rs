@@ -23,11 +23,23 @@ pub(super) struct Repaired {
 /// `raw` as an object after the fixes it needs; `None` when it needs none
 /// that make it parse.
 pub(super) fn repair(raw: &str) -> Option<Repaired> {
+    let trimmed = raw.trim();
     // Arguments sent as a JSON string of the object.
-    if let Ok(value @ Json::Object(_)) = serde_json::from_str::<Json>(raw.trim()) {
+    if let Ok(value @ Json::Object(_)) = serde_json::from_str::<Json>(trimmed) {
         return Some(Repaired { value, fixes: vec!["decoded arguments sent as a string"] });
     }
-    let (text, fixes) = relax(raw.trim());
+    // Arguments wrapped in a markdown JSON code fence.
+    if let Some(inner) = strip_json_fence(trimmed) {
+        if let Ok(value @ Json::Object(_)) = serde_json::from_str::<Json>(inner) {
+            return Some(Repaired { value, fixes: vec!["unwrapped markdown JSON fence"] });
+        }
+        let (text, mut fixes) = relax(inner);
+        if let Ok(value @ Json::Object(_)) = serde_json::from_str::<Json>(&text) {
+            fixes.insert(0, "unwrapped markdown JSON fence");
+            return Some(Repaired { value, fixes });
+        }
+    }
+    let (text, fixes) = relax(trimmed);
     if fixes.is_empty() {
         return None;
     }
@@ -35,6 +47,284 @@ pub(super) fn repair(raw: &str) -> Option<Repaired> {
         Ok(value @ Json::Object(_)) => Some(Repaired { value, fixes }),
         _ => None,
     }
+}
+
+fn strip_json_fence(trimmed: &str) -> Option<&str> {
+    let rest = trimmed.strip_prefix("```")?;
+    let nl = rest.find('\n')?;
+    let lang = rest[..nl].trim();
+    if !lang.is_empty() && !lang.eq_ignore_ascii_case("json") {
+        return None;
+    }
+    let body = rest[nl + 1..].trim_end();
+    body.strip_suffix("```").map(str::trim)
+}
+
+/// A tool call recovered from provider markup leaked into assistant prose.
+#[derive(Debug, PartialEq)]
+pub(super) struct SalvagedCall {
+    pub name: String,
+    pub arguments: Json,
+    pub fix: &'static str,
+}
+
+/// Byte ranges of markdown fenced code blocks (```` ``` ```` / `~~~`) and
+/// inline backtick spans so prose examples of `<tool_call>` / `<invoke>`
+/// markup are never mistaken for live tool calls.
+fn quoted_code_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        if rest.starts_with("```") || rest.starts_with("~~~") {
+            let fence = &rest[..3];
+            let end = rest[3..].find(fence).map_or(text.len(), |at| i + 3 + at + 3);
+            spans.push((i, end));
+            i = end;
+            continue;
+        }
+        if let Some(inner) = rest.strip_prefix('`')
+            && let Some(stop) = inner.find(['`', '\n'])
+            && inner[stop..].starts_with('`')
+        {
+            let end = i + 1 + stop + 1;
+            spans.push((i, end));
+            i = end;
+            continue;
+        }
+        i += rest.chars().next().map_or(1, char::len_utf8);
+    }
+    spans
+}
+
+fn quoted_span_containing(pos: usize, spans: &[(usize, usize)]) -> Option<(usize, usize)> {
+    spans.iter().copied().find(|&(start, end)| pos >= start && pos < end)
+}
+
+/// Unambiguously salvage leaked `<tool_call>` / `<invoke>` markup from prose
+/// before falling back to a full rewind turn. Returns the remaining prose
+/// (with the salvaged markup blocks removed) and the recovered calls.
+/// Returns `None` if no supported markup is present or if any detected block
+/// is ambiguous or names an unknown tool. Markup inside markdown fenced code
+/// blocks or inline backticks is ignored.
+pub(super) fn salvage_markup(text: &str, callable: &[String]) -> Option<(String, Vec<SalvagedCall>)> {
+    let quoted = quoted_code_spans(text);
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut calls: Vec<SalvagedCall> = Vec::new();
+
+    // 1. `<tool_call> ... </tool_call>` (JSON payload or `<function=NAME>` XML).
+    if text.contains("<tool_call>") {
+        let mut cursor = 0;
+        while let Some(rel) = text[cursor..].find("<tool_call>") {
+            let start = cursor + rel;
+            if let Some((_, q_end)) = quoted_span_containing(start, &quoted) {
+                cursor = q_end;
+                continue;
+            }
+            let body_start = start + "<tool_call>".len();
+            let close_rel = text[body_start..].find("</tool_call>")?;
+            let body_end = body_start + close_rel;
+            let end = body_end + "</tool_call>".len();
+            let body = text[body_start..body_end].trim();
+            let call = parse_tool_call_body(body)?;
+            if !callable.iter().any(|known| known == &call.name) {
+                return None;
+            }
+            spans.push((start, end));
+            calls.push(call);
+            cursor = end;
+        }
+    } else if text.contains("<invoke name=\"") || text.contains("<｜DSML｜invoke name=\"") {
+        // 2. `<invoke name="...">` or `<｜DSML｜invoke name="...">` blocks.
+        let (outer_start, outer_end, inner) = extract_invoke_wrapper(text, &quoted)?;
+        let mut parsed = parse_invokes(inner)?;
+        if parsed.is_empty() || parsed.iter().any(|call| !callable.iter().any(|known| known == &call.name)) {
+            return None;
+        }
+        spans.push((outer_start, outer_end));
+        calls.append(&mut parsed);
+    } else {
+        return None;
+    }
+
+    if calls.is_empty() {
+        return None;
+    }
+    let mut cleaned = String::with_capacity(text.len());
+    let mut prev = 0;
+    for (start, end) in spans {
+        cleaned.push_str(&text[prev..start]);
+        prev = end;
+    }
+    cleaned.push_str(&text[prev..]);
+    Some((cleaned.trim().to_owned(), calls))
+}
+
+fn parse_tool_call_body(body: &str) -> Option<SalvagedCall> {
+    if let Some(rest) = body.strip_prefix("<function=") {
+        let inner_end = rest.rfind("</function>")?;
+        let gt = rest[..inner_end].find('>')?;
+        let name = rest[..gt].trim();
+        if name.is_empty() || name.contains('<') {
+            return None;
+        }
+        let inner_start = gt + 1;
+        let params_raw = &rest[inner_start..inner_end];
+        let args = parse_angle_parameters(params_raw)?;
+        return Some(SalvagedCall { name: name.to_owned(), arguments: args, fix: "salvaged leaked <tool_call><function=...> markup" });
+    }
+    let value = match serde_json::from_str::<Json>(body) {
+        Ok(value @ Json::Object(_)) => value,
+        _ => repair(body)?.value,
+    };
+    let obj = value.as_object()?;
+    let name = obj.get("name")?.as_str()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let raw_args = obj.get("arguments").or_else(|| obj.get("parameters")).or_else(|| obj.get("input"))?;
+    let arguments = match raw_args {
+        Json::Object(_) => raw_args.clone(),
+        Json::String(s) => match serde_json::from_str::<Json>(s) {
+            Ok(v @ Json::Object(_)) => v,
+            _ => repair(s)?.value,
+        },
+        _ => return None,
+    };
+    Some(SalvagedCall { name: name.to_owned(), arguments, fix: "salvaged leaked <tool_call> JSON markup" })
+}
+
+fn parse_angle_parameters(mut raw: &str) -> Option<Json> {
+    let mut map = Map::new();
+    while let Some(pos) = raw.find("<parameter=") {
+        let after = &raw[pos + "<parameter=".len()..];
+        let gt = after.find('>')?;
+        let key = after[..gt].trim();
+        if key.is_empty() {
+            return None;
+        }
+        let val_start = &after[gt + 1..];
+        let end = val_start.find("</parameter>")?;
+        let val_raw = val_start[..end].trim_matches(['\r', '\n']);
+        map.insert(key.to_owned(), parse_param_value(val_raw, None));
+        raw = &val_start[end + "</parameter>".len()..];
+    }
+    if !raw.trim().is_empty() {
+        return None;
+    }
+    Some(Json::Object(map))
+}
+
+fn find_unquoted(text: &str, needle: &str, quoted: &[(usize, usize)]) -> Option<usize> {
+    let mut cursor = 0;
+    while let Some(rel) = text[cursor..].find(needle) {
+        let pos = cursor + rel;
+        if let Some((_, q_end)) = quoted_span_containing(pos, quoted) {
+            cursor = q_end;
+            continue;
+        }
+        return Some(pos);
+    }
+    None
+}
+
+fn extract_invoke_wrapper<'a>(text: &'a str, quoted: &[(usize, usize)]) -> Option<(usize, usize, &'a str)> {
+    for (open, close) in [("<｜DSML｜tool_calls>", "</｜DSML｜tool_calls>"), ("<function_calls>", "</function_calls>")] {
+        if let Some(start) = find_unquoted(text, open, quoted)
+            && let Some(rel) = text[start + open.len()..].find(close)
+        {
+            let body_start = start + open.len();
+            let body_end = body_start + rel;
+            return Some((start, body_end + close.len(), &text[body_start..body_end]));
+        }
+    }
+    for (open, close) in [("<｜DSML｜invoke name=\"", "</｜DSML｜invoke>"), ("<invoke name=\"", "</invoke>")] {
+        if let Some(open_pos) = find_unquoted(text, open, quoted) {
+            let tail = &text[open_pos..];
+            let close_rel = tail.rfind(close)?;
+            let close_end = open_pos + close_rel + close.len();
+            return Some((open_pos, close_end, &text[open_pos..close_end]));
+        }
+    }
+    None
+}
+
+fn parse_invokes(mut raw: &str) -> Option<Vec<SalvagedCall>> {
+    let mut out = Vec::new();
+    loop {
+        raw = raw.trim_start();
+        if raw.is_empty() {
+            break;
+        }
+        let (dsml, rest) = if let Some(r) = raw.strip_prefix("<｜DSML｜invoke name=\"") {
+            (true, r)
+        } else {
+            (false, raw.strip_prefix("<invoke name=\"")?)
+        };
+        let name_end = rest.find('"')?;
+        let name = rest[..name_end].trim();
+        let after_name = &rest[name_end + 1..];
+        let gt = after_name.find('>')?;
+        let body = &after_name[gt + 1..];
+        let close_tag = if dsml { "</｜DSML｜invoke>" } else { "</invoke>" };
+        let body_end = body.find(close_tag)?;
+        let params_raw = &body[..body_end];
+        let args = parse_named_parameters(params_raw, dsml)?;
+        out.push(SalvagedCall {
+            name: name.to_owned(),
+            arguments: args,
+            fix: if dsml { "salvaged leaked DSML <invoke> markup" } else { "salvaged leaked <invoke> markup" },
+        });
+        raw = &body[body_end + close_tag.len()..];
+    }
+    Some(out)
+}
+
+fn parse_named_parameters(mut raw: &str, dsml: bool) -> Option<Json> {
+    let open_prefix = if dsml { "<｜DSML｜parameter " } else { "<parameter " };
+    let close_tag = if dsml { "</｜DSML｜parameter>" } else { "</parameter>" };
+    let mut map = Map::new();
+    loop {
+        raw = raw.trim_start();
+        if raw.is_empty() {
+            break;
+        }
+        let rest = raw.strip_prefix(open_prefix)?;
+        let gt = rest.find('>')?;
+        let attrs = &rest[..gt];
+        let name_at = attrs.find("name=\"")?;
+        let name_rest = &attrs[name_at + "name=\"".len()..];
+        let key = &name_rest[..name_rest.find('"')?];
+        let force_string = if attrs.contains("string=\"true\"") {
+            Some(true)
+        } else if attrs.contains("string=\"false\"") {
+            Some(false)
+        } else {
+            None
+        };
+        let val_start = &rest[gt + 1..];
+        let end = val_start.find(close_tag)?;
+        let val_raw = &val_start[..end];
+        map.insert(key.to_owned(), parse_param_value(val_raw, force_string));
+        raw = &val_start[end + close_tag.len()..];
+    }
+    Some(Json::Object(map))
+}
+
+fn parse_param_value(raw: &str, force_string: Option<bool>) -> Json {
+    if force_string == Some(true) {
+        return Json::String(raw.to_owned());
+    }
+    let trimmed = raw.trim();
+    let try_json = force_string == Some(false)
+        || matches!(trimmed, "true" | "false" | "null")
+        || trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+        || trimmed.parse::<i64>().is_ok();
+    if try_json && let Ok(parsed) = serde_json::from_str::<Json>(trimmed) {
+        return parsed;
+    }
+    Json::String(raw.to_owned())
 }
 
 /// Whether `value` fits `schema`: its type, required keys, declared
@@ -371,6 +661,11 @@ pub(super) fn record(id: &str, tool: &str, fixes: &[&str]) -> Json {
     json!({ "call": id, "tool": tool, "fixes": fixes })
 }
 
+/// Salvage record for leaked tool-call markup, including the model id.
+pub(super) fn salvage_record(id: &str, tool: &str, model: &str, fixes: &[&str]) -> Json {
+    json!({ "call": id, "tool": tool, "model": model, "fixes": fixes })
+}
+
 #[cfg(test)]
 mod tests {
     use core::prelude::v1::test;
@@ -479,5 +774,57 @@ mod tests {
         assert!(text.starts_with("Invalid arguments for `bash`: not valid JSON (expected `,` or `}`) at character 20 of 30: …"), "{text}");
         assert!(text.contains("⟨here⟩ \"hi\\\" there\\\"}\"…"), "{text}");
         assert_eq!(invalid("bash", &json!(1)), "Invalid arguments for `bash`: expected a JSON object.");
+    }
+
+    #[test]
+    fn markdown_fenced_json_arguments_are_repaired() {
+        let raw = "```json\n{\"command\": \"cargo test\",}\n```";
+        let repaired = repair(raw).expect("repaired fenced json");
+        assert_eq!(repaired.value, json!({ "command": "cargo test" }));
+        assert_eq!(repaired.fixes[0], "unwrapped markdown JSON fence");
+    }
+
+    #[test]
+    fn unambiguous_leaked_tool_call_markup_is_salvaged_in_flight() {
+        let callable: Vec<String> = ["read", "bash", "write"].into_iter().map(str::to_owned).collect();
+
+        // 1. JSON `<tool_call>` with trailing comma repair.
+        let text = "Let me check.\n<tool_call>\n{\"name\": \"read\", \"arguments\": {\"path\": \"src/main.rs\",}}\n</tool_call>";
+        let (prose, calls) = salvage_markup(text, &callable).expect("salvaged json tool_call");
+        assert_eq!(prose, "Let me check.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read");
+        assert_eq!(calls[0].arguments, json!({ "path": "src/main.rs" }));
+
+        // 2. `<tool_call><function=NAME>` XML style.
+        let xml =
+            "<tool_call><function=bash><parameter=command>cargo check</parameter><parameter=timeout>60</parameter></function></tool_call>";
+        let (prose, calls) = salvage_markup(xml, &callable).expect("salvaged xml function");
+        assert!(prose.is_empty());
+        assert_eq!(calls[0].name, "bash");
+        assert_eq!(calls[0].arguments, json!({ "command": "cargo check", "timeout": 60 }));
+
+        // 3. DeepSeek DSML `<invoke>` style.
+        let dsml = "Running tests.\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"bash\">\n<｜DSML｜parameter name=\"command\" string=\"true\">cargo test</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>";
+        let (prose, calls) = salvage_markup(dsml, &callable).expect("salvaged dsml");
+        assert_eq!(prose, "Running tests.");
+        assert_eq!(calls[0].name, "bash");
+        assert_eq!(calls[0].arguments, json!({ "command": "cargo test" }));
+
+        // 4. Unknown tool or unclosed markup is NOT salvaged (falls back safely to guard).
+        assert!(salvage_markup("<tool_call>{\"name\":\"unknown\",\"arguments\":{}}</tool_call>", &callable).is_none());
+        assert!(salvage_markup("<tool_call>{\"name\":\"read\"", &callable).is_none());
+
+        // 5. Malformed / inverted tags never panic.
+        assert!(salvage_markup("</invoke> prose <invoke name=\"read\">", &callable).is_none());
+        assert!(salvage_markup("<tool_call><function=read</function>></tool_call>", &callable).is_none());
+
+        // 6. Markup inside markdown fenced code blocks or inline backticks is ignored.
+        let fenced = "Example:\n```xml\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.rs\"}}</tool_call>\n```";
+        assert!(salvage_markup(fenced, &callable).is_none());
+        let tilde = "~~~\n<invoke name=\"read\"><parameter name=\"path\">a.rs</parameter></invoke>\n~~~";
+        assert!(salvage_markup(tilde, &callable).is_none());
+        let inline = "Format is `<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.rs\"}}</tool_call>` here.";
+        assert!(salvage_markup(inline, &callable).is_none());
     }
 }

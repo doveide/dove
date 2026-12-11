@@ -20,6 +20,10 @@ pub(crate) const REMINDER: &str = "<system-reminder reason=\"checks-passed\">You
      changed since. If the task is done, reply now: reading your own files back, running the checks again or waiting \
      on a background run proves nothing new.</system-reminder>";
 
+/// The note when the agent edited code and tries to finish without running
+/// any build or test check since its last edit.
+pub(crate) const UNCHECKED_REMINDER_PREFIX: &str = "<system-reminder reason=\"unchecked-edits\">";
+
 #[derive(Default)]
 pub(crate) struct Settled {
     /// The checks (a command line, or `build`'s arguments) that passed with
@@ -27,13 +31,42 @@ pub(crate) struct Settled {
     passed: HashSet<String>,
     /// Files this agent wrote or edited.
     own: HashSet<PathBuf>,
-    /// This turn's reminder went out.
+    /// Source-code files modified via `write`/`edit` since the last build/test
+    /// check ran in this session.
+    edited_code: Vec<PathBuf>,
+    /// Whether any build/test check has ever run in this session.
+    saw_check: bool,
+    /// This turn's settled reminder went out.
     reminded: bool,
+    /// This turn's pre-finish unchecked-edit reminder went out.
+    unchecked_reminded: bool,
 }
 
 impl Settled {
     pub(crate) fn new_turn(&mut self) {
         self.reminded = false;
+        self.unchecked_reminded = false;
+        self.edited_code.clear();
+    }
+
+    /// Pre-finish deterministic check gate: if this coding turn modified
+    /// source files in a buildable/testable project and the agent is about to
+    /// conclude without running any build/test check since its last edit,
+    /// return one concise reminder (at most once per turn, zero extra LLM calls).
+    pub(crate) fn unchecked_edit_reminder(&mut self, cwd: &Path) -> Option<String> {
+        if self.unchecked_reminded || self.edited_code.is_empty() {
+            return None;
+        }
+        if !self.saw_check && !has_project_manifest(cwd) {
+            return None;
+        }
+        self.unchecked_reminded = true;
+        let shown: Vec<String> = self.edited_code.iter().take(5).map(|path| util::display_path(cwd, path)).collect();
+        let more = self.edited_code.len().saturating_sub(shown.len());
+        let list = if more > 0 { format!("{} (+{more} more)", shown.join(", ")) } else { shown.join(", ") };
+        Some(format!(
+            "{UNCHECKED_REMINDER_PREFIX}You modified code ({list}) without running a build or test check since your last edit. Run the relevant build/test check to verify your changes before concluding, or explain briefly why checks cannot run here.</system-reminder>"
+        ))
     }
 
     /// Follow one step's calls (as they ran: `(id, tool, args)`) and their
@@ -53,14 +86,28 @@ impl Settled {
                 _ => None,
             };
             let rechecks = match (name.as_str(), check) {
-                (_, Some((check, true))) => !self.passed.insert(check),
+                (_, Some((check, true))) => {
+                    self.saw_check = true;
+                    self.edited_code.clear();
+                    !self.passed.insert(check)
+                }
                 (_, Some((_, false))) => {
+                    self.saw_check = true;
+                    self.edited_code.clear();
                     self.passed.clear();
                     false
                 }
                 ("write" | "edit", None) => {
                     if !result.is_error {
-                        self.own.extend(paths(args).into_iter().map(|path| key(cwd, &path)));
+                        let cwd_key = util::canonical_key(cwd);
+                        for path in paths(args) {
+                            let resolved = util::resolve_path(cwd, &path);
+                            let canon = util::canonical_key(&resolved);
+                            if is_code_file(&resolved) && canon.starts_with(&cwd_key) && !self.edited_code.contains(&canon) {
+                                self.edited_code.push(canon.clone());
+                            }
+                            self.own.insert(canon);
+                        }
                         self.passed.clear();
                     }
                     false
@@ -107,6 +154,64 @@ fn paths(args: &Json) -> Vec<String> {
 
 fn key(cwd: &Path, path: &str) -> PathBuf {
     util::canonical_key(&util::resolve_path(cwd, path))
+}
+
+/// Whether `cwd` looks like a project with a build or test runner so the
+/// pre-finish gate does not fire on scratch or single-file folders.
+fn has_project_manifest(cwd: &Path) -> bool {
+    const MANIFESTS: [&str; 14] = [
+        "Cargo.toml",
+        "package.json",
+        "pyproject.toml",
+        "setup.py",
+        "pytest.ini",
+        "go.mod",
+        "Makefile",
+        "CMakeLists.txt",
+        "build.zig",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "mix.exs",
+        "Package.swift",
+    ];
+    MANIFESTS.iter().any(|name| cwd.join(name).exists())
+}
+
+/// Source code extensions that warrant a pre-finish build/test verification
+/// gate (excludes docs, markdown, assets, and plain data files).
+fn is_code_file(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else { return false };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "rs" | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "py"
+            | "go"
+            | "c"
+            | "cc"
+            | "cpp"
+            | "cxx"
+            | "h"
+            | "hh"
+            | "hpp"
+            | "java"
+            | "kt"
+            | "kts"
+            | "swift"
+            | "cs"
+            | "rb"
+            | "zig"
+            | "gleam"
+            | "ex"
+            | "exs"
+            | "scala"
+            | "php"
+    )
 }
 
 fn text(result: &ToolResultMessage) -> String {
@@ -249,6 +354,58 @@ mod tests {
         let mut results = [result("bash", "waited", false)];
         settled.observe(cwd, &[call("bash", json!({ "command": "sleep 60" }))], &mut results);
         assert_eq!(reminded(&results), [false]);
+    }
+
+    #[test]
+    fn pre_finish_gate_catches_unchecked_code_edits_without_false_fires() {
+        let dir = crate::session::testing::TempDir::new();
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        let cwd = dir.path();
+
+        // Docs-only edit: zero false fire.
+        let mut settled = Settled::default();
+        let mut doc = [result("write", "Created README.md", false)];
+        settled.observe(cwd, &[call("write", json!({ "path": "README.md", "content": "# hi" }))], &mut doc);
+        assert!(settled.unchecked_edit_reminder(cwd).is_none());
+
+        // Code edit without check in a Cargo project: fires once per turn.
+        let mut code = [result("edit", "Edited src/lib.rs", false)];
+        settled.observe(cwd, &[call("edit", json!({ "path": "src/lib.rs" }))], &mut code);
+        let reminder = settled.unchecked_edit_reminder(cwd).expect("unchecked reminder");
+        assert!(reminder.contains(UNCHECKED_REMINDER_PREFIX));
+        assert!(reminder.contains("src/lib.rs"));
+        assert!(settled.unchecked_edit_reminder(cwd).is_none(), "fires at most once per turn");
+
+        // Starting a new turn clears stale unchecked edits from previous turns so
+        // follow-up Q&A turns are never nagged.
+        settled.new_turn();
+        assert!(settled.unchecked_edit_reminder(cwd).is_none());
+
+        // Edits outside cwd are not tracked for this project's check gate.
+        let outside = crate::session::testing::TempDir::new();
+        let outside_path = outside.path().join("scratch.rs");
+        let mut ext = [result("write", "Created scratch.rs", false)];
+        settled.observe(cwd, &[call("write", json!({ "path": outside_path.to_string_lossy() }))], &mut ext);
+        assert!(settled.unchecked_edit_reminder(cwd).is_none());
+
+        // Running a check clears pending unchecked edits.
+        let mut code_again = [result("edit", "Edited src/lib.rs", false)];
+        settled.observe(cwd, &[call("edit", json!({ "path": "src/lib.rs" }))], &mut code_again);
+        let mut check = [result("bash", "test result: ok. 5 passed; 0 failed", false)];
+        settled.observe(cwd, &[call("bash", json!({ "command": "cargo test" }))], &mut check);
+        assert!(settled.unchecked_edit_reminder(cwd).is_none());
+
+        // A subsequent edit after a check is caught again if no new check runs.
+        let mut code2 = [result("edit", "Edited src/main.rs", false)];
+        settled.observe(cwd, &[call("edit", json!({ "path": "src/main.rs" }))], &mut code2);
+        assert!(settled.unchecked_edit_reminder(cwd).is_some());
+
+        // Bare directory with no project manifest and no prior checks: zero false fire.
+        let bare = crate::session::testing::TempDir::new();
+        let mut bare_settled = Settled::default();
+        let mut edit = [result("edit", "Edited a.rs", false)];
+        bare_settled.observe(bare.path(), &[call("edit", json!({ "path": "a.rs" }))], &mut edit);
+        assert!(bare_settled.unchecked_edit_reminder(bare.path()).is_none());
     }
 
     /// A test run that went quiet and was handed over as a service is

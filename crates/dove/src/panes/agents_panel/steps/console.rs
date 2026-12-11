@@ -374,6 +374,7 @@ fn is_note(line: &str) -> bool {
         "Could not save the full output",
         "The command ended without an exit code",
         "[check:",
+        "[delta: ",
         "[Stopped at the ",
         "(no output)",
     ];

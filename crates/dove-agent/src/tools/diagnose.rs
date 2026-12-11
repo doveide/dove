@@ -74,16 +74,23 @@ fn check(backend: &dyn LspBackend, cx: &ToolCx, path: &Path, old: Option<&str>, 
         Some(old) => placed_errors(old, new, &earlier),
         None => Vec::new(),
     };
+    let before_count = before.len();
+    let after_errors = after.iter().filter(|diagnostic| is_error(diagnostic)).count();
     let fresh = new_errors(before, &after);
+    let fresh_count = fresh.len();
+    let fixed_count = before_count.saturating_sub(after_errors.saturating_sub(fresh_count));
     let (mut near, far): (Vec<&lsp::Diagnostic>, Vec<&lsp::Diagnostic>) =
         fresh.into_iter().partition(|diagnostic| is_near(diagnostic.range.start.line + 1, changed));
     near.sort_by_key(|diagnostic| (diagnostic.range.start.line, diagnostic.range.start.character));
     let more = near.len().saturating_sub(MAX_ROWS) + if whole_file { far.len() } else { 0 };
     near.truncate(MAX_ROWS);
     if near.is_empty() && more == 0 {
+        if fixed_count > 0 {
+            return Some(report_fixed(&server, path, fixed_count, after_errors));
+        }
         return None;
     }
-    Some(report(&server, path, &near, more))
+    Some(report(&server, path, &near, more, fixed_count))
 }
 
 /// Poll the server's reports on `path` until one newer than `from` comes
@@ -180,12 +187,26 @@ fn new_errors_text(count: usize) -> String {
     if count == 1 { "1 new error".to_owned() } else { format!("{count} new errors") }
 }
 
-fn report(server: &str, path: &Path, rows: &[&lsp::Diagnostic], more: usize) -> EditCheck {
+fn report_fixed(server: &str, path: &Path, fixed: usize, remaining: usize) -> EditCheck {
+    let plural = if fixed == 1 { "error" } else { "errors" };
+    let note = format!("{server}: resolved {fixed} {plural} ({remaining} remaining).\n[delta: diagnostics_delta=-{fixed} errors / +0 new]");
+    let card = LspCard::Diagnostics {
+        server: server.to_owned(),
+        path: Some(path.to_path_buf()),
+        errors: remaining as u32,
+        warnings: 0,
+        rows: Vec::new(),
+    };
+    EditCheck { note, card: ToolCard::Lsp(card) }
+}
+
+fn report(server: &str, path: &Path, rows: &[&lsp::Diagnostic], more: usize, fixed: usize) -> EditCheck {
     let shown: Vec<(u32, u32, String)> = rows
         .iter()
         .map(|diagnostic| (diagnostic.range.start.line + 1, diagnostic.range.start.character + 1, shorten(message(diagnostic))))
         .collect();
-    let note = if shown.is_empty() {
+    let new_total = shown.len() + more;
+    let mut note = if shown.is_empty() {
         format!("{server} reports {} in this file, away from the changed lines.", new_errors_text(more))
     } else {
         let mut note = format!("{server} reports new errors at the change:");
@@ -197,6 +218,7 @@ fn report(server: &str, path: &Path, rows: &[&lsp::Diagnostic], more: usize) -> 
         }
         note
     };
+    note.push_str(&format!("\n[delta: diagnostics_delta=-{fixed} errors / +{new_total} new]"));
     let card = LspCard::Diagnostics {
         server: server.to_owned(),
         path: Some(path.to_path_buf()),
@@ -311,7 +333,10 @@ mod tests {
         let harness = Harness::new();
         let fake = Fake::new(Vec::new(), Some(vec![error(2, "expected `;`, found `let`\nsecond line")]));
         let check = run(&harness, &fake, &[(2, 2)]).unwrap();
-        assert_eq!(check.note, "fake-ls reports new errors at the change:\nL2: expected `;`, found `let`");
+        assert_eq!(
+            check.note,
+            "fake-ls reports new errors at the change:\nL2: expected `;`, found `let`\n[delta: diagnostics_delta=-0 errors / +1 new]"
+        );
         assert_eq!(fake.pushed.lock().unwrap().as_slice(), [NEW.to_owned()]);
         let ToolCard::Lsp(LspCard::Diagnostics { server, path, errors, warnings, rows }) = check.card else { panic!("a diagnostics card") };
         assert_eq!((server.as_str(), errors, warnings), ("fake-ls", 1, 0));
@@ -340,7 +365,10 @@ mod tests {
         let harness = Harness::new();
         let fake = Fake::new(Vec::new(), Some(vec![error(40, "mismatched types"), error(50, "mismatched types")]));
         let check = run(&harness, &fake, &[(2, 2)]).unwrap();
-        assert_eq!(check.note, "fake-ls reports 2 new errors in this file, away from the changed lines.");
+        assert_eq!(
+            check.note,
+            "fake-ls reports 2 new errors in this file, away from the changed lines.\n[delta: diagnostics_delta=-0 errors / +2 new]"
+        );
         let ToolCard::Lsp(LspCard::Diagnostics { errors, rows, .. }) = check.card else { panic!("a diagnostics card") };
         assert_eq!((errors, rows.len()), (2, 0));
         // A server that had only part of the old text can't tell them from old ones.
@@ -358,7 +386,7 @@ mod tests {
         assert_eq!(
             check.note,
             "fake-ls reports new errors at the change:\nL1: problem 1\nL2: problem 2\nL3: problem 3\nL4: problem 4\nL5: problem 5\n\
-             +3 more new errors in this file."
+             +3 more new errors in this file.\n[delta: diagnostics_delta=-0 errors / +8 new]"
         );
     }
 
@@ -395,10 +423,18 @@ mod tests {
         let path = harness.root.join("src/lib.rs");
         let fake = Fake::new(vec![error(1, "stale")], Some(vec![error(1, "stale")]));
         let found = check(&fake, &harness.cx(), &path, None, "fn f( {}\n", &[(1, 1)]).unwrap();
-        assert_eq!(found.note, "fake-ls reports new errors at the change:\nL1: stale");
+        assert_eq!(found.note, "fake-ls reports new errors at the change:\nL1: stale\n[delta: diagnostics_delta=-0 errors / +1 new]");
         // Files no server covers are never pushed.
         let fake = Fake::new(Vec::new(), Some(vec![error(1, "x")]));
         assert!(check(&fake, &harness.cx(), &harness.root.join("notes.md"), None, "# x\n", &[(1, 1)]).is_none());
         assert!(fake.pushed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn resolving_errors_reports_causal_delta() {
+        let harness = Harness::new();
+        let fake = Fake::new(vec![error(2, "expected `;`"), error(4, "cannot find value `z`")], Some(Vec::new()));
+        let found = run(&harness, &fake, &[(2, 4)]).expect("fixed errors report delta");
+        assert!(found.note.contains("[delta: diagnostics_delta=-2 errors / +0 new]"), "{}", found.note);
     }
 }
