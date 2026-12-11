@@ -29,6 +29,27 @@ use std::{
 use anyhow::{Context as _, Result, anyhow};
 use git2::{BranchType, DiffOptions, ErrorCode, IndexAddOption, Patch, Repository, Status, StatusOptions};
 
+/// Git's standard blob SHA-1 hash for raw bytes (`sha1("blob <len>\0<bytes>")`),
+/// computed in-process via libgit2 without spawning a git subprocess.
+pub fn blob_sha(bytes: &[u8]) -> Option<String> {
+    git2::Oid::hash_object(git2::ObjectType::Blob, bytes).ok().map(|oid| oid.to_string())
+}
+
+/// Maximum file size hashed by [`file_blob_sha`] (16 MiB) so huge assets
+/// or generated binaries never exhaust memory during anchor checks.
+const MAX_BLOB_HASH_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Git blob SHA-1 hash of an on-disk file, or `None` if it cannot be read or
+/// exceeds [`MAX_BLOB_HASH_BYTES`].
+pub fn file_blob_sha(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_BLOB_HASH_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    blob_sha(&bytes)
+}
+
 /// How one side of a file changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ChangeKind {

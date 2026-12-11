@@ -123,6 +123,57 @@ CREATE TABLE IF NOT EXISTS session_grants (
     tool       TEXT NOT NULL,
     PRIMARY KEY (session_id, tool)
 );
+
+CREATE TABLE IF NOT EXISTS memories (
+    id                TEXT PRIMARY KEY,
+    project_key       TEXT NOT NULL,
+    scope             TEXT NOT NULL,
+    category          TEXT NOT NULL,
+    title             TEXT NOT NULL,
+    body              TEXT NOT NULL,
+    veracity          TEXT NOT NULL,
+    confidence        REAL NOT NULL DEFAULT 1.0,
+    source_session_id TEXT,
+    created_at        INTEGER NOT NULL,
+    updated_at        INTEGER NOT NULL,
+    superseded_by     TEXT
+);
+CREATE INDEX IF NOT EXISTS memories_project_updated ON memories(project_key, updated_at DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+    title,
+    body,
+    category,
+    memory_id UNINDEXED,
+    project_key UNINDEXED
+);
+
+CREATE TABLE IF NOT EXISTS memory_anchors (
+    memory_id    TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+    rel_path     TEXT NOT NULL,
+    symbol_hint  TEXT,
+    git_blob_sha TEXT NOT NULL,
+    PRIMARY KEY (memory_id, rel_path, git_blob_sha)
+);
+CREATE INDEX IF NOT EXISTS memory_anchors_path ON memory_anchors(rel_path);
+
+CREATE TABLE IF NOT EXISTS consolidation_jobs (
+    id          TEXT PRIMARY KEY,
+    project_key TEXT NOT NULL,
+    session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    status      TEXT NOT NULL,
+    lease_until INTEGER NOT NULL,
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    cost_usd    REAL NOT NULL DEFAULT 0.0,
+    error       TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS consolidation_jobs_session ON consolidation_jobs(session_id);
+
+CREATE TABLE IF NOT EXISTS consolidation_spend (
+    day       TEXT PRIMARY KEY,
+    spent_usd REAL NOT NULL DEFAULT 0.0
+);
 ";
 
 /// A `sessions` row.
@@ -931,20 +982,22 @@ fn answers(db: &Connection) -> rusqlite::Result<String> {
 }
 
 /// Each session's first prompt: the first message's first text that is the
-/// user's (the project digest opening it isn't).
+/// user's (injected project digest and project memory blocks aren't).
 fn first_prompts(db: &Connection) -> rusqlite::Result<HashMap<String, String>> {
     let mut statement = db.prepare(
         "SELECT opening.session_id,
                 (SELECT json_extract(part.value, '$.text') FROM json_each(opening.body, '$.message.content') part
                  WHERE json_extract(part.value, '$.type') = 'text'
                    AND substr(json_extract(part.value, '$.text'), 1, length(?1)) <> ?1
+                   AND substr(json_extract(part.value, '$.text'), 1, length(?2)) <> ?2
                  ORDER BY part.key LIMIT 1)
          FROM (SELECT session_id, body, MIN(seq) FROM entries
                WHERE kind = 'message' AND json_extract(body, '$.message.role') = 'user'
                GROUP BY session_id) opening",
     )?;
-    let rows =
-        statement.query_map([crate::prompt::digest::OPEN], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))?;
+    let rows = statement.query_map([crate::prompt::digest::OPEN, crate::memory::OPEN], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+    })?;
     let mut prompts = HashMap::new();
     for row in rows {
         if let (session, Some(text)) = row? {
@@ -988,8 +1041,8 @@ fn joined_text(content: &[Content]) -> String {
     let texts: Vec<&str> = content
         .iter()
         .filter_map(|block| match block {
-            // The project digest opening a first message isn't the user's.
-            Content::Text { text, .. } if !crate::prompt::digest::is_digest(text) => Some(text.as_str()),
+            // The project digest and project memory ledger opening a first message aren't the user's.
+            Content::Text { text, .. } if !crate::prompt::digest::is_digest(text) && !crate::memory::is_memory(text) => Some(text.as_str()),
             _ => None,
         })
         .collect();
@@ -1137,11 +1190,15 @@ mod tests {
         let store = memory();
         let s = store.create(Path::new("/work")).unwrap().id;
         let digest = format!("{}\nsrc/\n</project-digest>", crate::prompt::digest::OPEN);
-        let content =
-            [digest.as_str(), "Make the engine stronger"].map(|text| Content::Text { text: text.into(), text_signature: None }).to_vec();
+        let mem = format!("{}\n## Ledger\nfacts\n</project-memory>", crate::memory::OPEN);
+        let content = [digest.as_str(), mem.as_str(), "Make the engine stronger"]
+            .map(|text| Content::Text { text: text.into(), text_signature: None })
+            .to_vec();
         store.append(&s, message(Message::User(UserMessage { content, timestamp: 1 }))).unwrap();
         store.append(&s, message(user("and faster"))).unwrap();
         assert_eq!(store.chats(10).unwrap()[0].first_prompt.as_deref(), Some("Make the engine stronger"));
+        // Neither `<project-digest>` nor `<project-memory>` should be indexed in FTS.
+        assert!(store.search("Ledger", 10).unwrap().is_empty());
     }
 
     #[test]

@@ -18,6 +18,7 @@ pub(crate) mod flow;
 pub mod guards;
 mod hold;
 pub mod mcp;
+pub mod memory;
 pub mod permissions;
 pub mod privacy;
 pub mod prompt;

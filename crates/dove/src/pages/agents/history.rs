@@ -215,7 +215,9 @@ fn said(entries: &[Entry]) -> (Option<String>, Option<String>, Option<String>) {
         let text: String = content
             .iter()
             .filter_map(|part| match part {
-                Content::Text { text, .. } if !dove_agent::prompt::digest::is_digest(text) => Some(text.as_str()),
+                Content::Text { text, .. } if !dove_agent::prompt::digest::is_digest(text) && !dove_agent::memory::is_memory(text) => {
+                    Some(text.as_str())
+                }
                 _ => None,
             })
             .collect();

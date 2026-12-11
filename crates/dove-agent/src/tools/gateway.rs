@@ -452,7 +452,7 @@ mod tests {
     fn every_agent_lists_the_same_tools_and_reaches_the_rest_by_name() {
         let (direct, gateway) = lead();
         assert_eq!(names(&direct), ["read", "write", "edit", "bash", "search", "files", "plan", "ask", "task", "tools", "tool"]);
-        let mut expected = vec!["show_image", "lsp", "browser", "web", "service", "build"];
+        let mut expected = vec!["show_image", "lsp", "browser", "web", "service", "build", "memory_recall", "memory_read"];
         if dove_os::desktop::supported() {
             expected.push("computer");
         }

@@ -20,6 +20,7 @@ pub mod files;
 pub mod gateway;
 pub mod image;
 pub mod lsp;
+pub mod memory;
 pub(crate) mod message;
 pub(crate) mod numbered;
 pub mod plan;
@@ -347,6 +348,8 @@ pub fn builtin_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(web::WebTool::new(None)),
         Arc::new(service::ServiceTool::new(service::Services::new(None))),
         Arc::new(build::BuildTool::new(None)),
+        Arc::new(memory::MemoryRecallTool::default()),
+        Arc::new(memory::MemoryReadTool::default()),
     ];
     if dove_os::desktop::supported() {
         tools.push(Arc::new(computer::ComputerTool::new()));
@@ -391,6 +394,8 @@ mod tests {
             "web",
             "service",
             "build",
+            "memory_recall",
+            "memory_read",
         ];
         if dove_os::desktop::supported() {
             expected.push("computer");

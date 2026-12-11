@@ -329,7 +329,7 @@ fn entry_of(flow: &Flow) -> (RunMode, Option<NodePath>) {
 }
 
 /// The engine tools every agent has.
-const ALWAYS: [&str; 6] = ["read", "search", "files", "plan", "show_image", "lsp"];
+const ALWAYS: [&str; 8] = ["read", "search", "files", "plan", "show_image", "lsp", "memory_recall", "memory_read"];
 /// The always-on tools that read the project: dropped when a node has
 /// "Project files, read only" switched off.
 const PROJECT_TOOLS: [&str; 4] = ["read", "search", "files", "lsp"];
