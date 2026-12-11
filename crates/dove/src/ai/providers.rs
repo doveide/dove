@@ -77,6 +77,31 @@ impl Provider {
         })
     }
 
+    /// Whether this provider supports browser, device, or custom account sign-in.
+    pub fn signs_in(&self) -> bool {
+        self.entry.methods.iter().any(Method::signs_in)
+    }
+
+    /// Whether this provider supports connecting through a subscription/plan
+    /// sign-in (excludes local servers, pay-per-use gateways, big clouds,
+    /// API-key-minting OAuth flows like OpenRouter, and API-key-only custom
+    /// hooks like Xiaomi).
+    pub fn has_subscription(&self) -> bool {
+        if self.local || ui::is_gateway(&self.entry.id) || ui::is_big_cloud(&self.entry.id) {
+            return false;
+        }
+        if self.entry.login_subscription {
+            return true;
+        }
+        self.signs_in() && !self.entry.key_only_hook && !self.entry.result_api_key
+    }
+
+    /// Whether this provider connects exclusively by account/plan sign-in
+    /// rather than an API key.
+    pub fn is_subscription_only(&self) -> bool {
+        self.has_subscription() && self.key_help().is_none()
+    }
+
     /// The page its keys come from, else its API's site.
     pub fn site(&self) -> Option<String> {
         let url =
@@ -395,7 +420,13 @@ pub fn status_line(provider: Option<&Provider>, id: &str, count: usize, shown: u
         (count, shown) if shown < count => format!("{count} models, {shown} shown"),
         (count, _) => format!("{count} models"),
     };
-    let spend = if local { "free".to_string() } else { format!("${} this month", budget::money(budget::provider_spend(id, cx))) };
+    let spend = if local {
+        "free".to_string()
+    } else if provider.is_some_and(|provider| provider.login && provider.has_subscription()) {
+        "included in plan".to_string()
+    } else {
+        format!("${} this month", budget::money(budget::provider_spend(id, cx)))
+    };
     format!("{how} · {models} · {spend}")
 }
 
@@ -1107,5 +1138,48 @@ mod tests {
         assert!(!should_refresh_after_key_save(true, false));
         assert!(!should_refresh_after_key_save(false, true));
         assert!(!should_refresh_after_key_save(false, false));
+    }
+
+    #[test]
+    fn subscription_classification_excludes_pay_per_use_hooks_clouds_and_gateways() {
+        let specs = spec::providers();
+        let make = |id: &str| {
+            let entry = Entry::from_spec(specs.get(id).expect(id));
+            Provider {
+                local: super::super::is_local_provider(&entry.id),
+                entry,
+                models: 0,
+                base_url: String::new(),
+                key_hint: None,
+                login: false,
+                env_var: None,
+            }
+        };
+
+        for id in ["openai-codex", "anthropic", "github-copilot", "cursor", "kimi-code", "zai-coding-plan", "perplexity"] {
+            let provider = make(id);
+            assert!(provider.has_subscription(), "{id} should have a subscription");
+            assert!(provider.is_subscription_only(), "{id} should be subscription-only");
+        }
+
+        let mistral = make("mistral");
+        assert!(mistral.has_subscription(), "mistral supports Vibe subscription sign-in");
+        assert!(!mistral.is_subscription_only(), "mistral also accepts an API key");
+
+        for id in [
+            "snowflake",
+            "cloudflare-workers-ai",
+            "cloudflare-ai-gateway",
+            "kilo",
+            "xiaomi",
+            "openrouter",
+            "openai",
+            "anthropic-api",
+            "ollama",
+        ] {
+            let provider = make(id);
+            assert!(!provider.has_subscription(), "{id} should not be classified as a subscription");
+            assert!(!provider.is_subscription_only(), "{id} should not be subscription-only");
+        }
     }
 }

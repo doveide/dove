@@ -994,10 +994,14 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   (search, starred, recent), what new tasks start in, this month's spend, All settings,
   Keyboard shortcuts, Tools and MCP servers, Check for updates, Docs, GitHub, Discord and Quit.
   - **Add a provider** lists every provider of the catalog's sign-in roster (ChatGPT, Claude,
-    Z.AI, Kimi, OpenRouter, GitHub Copilot, Cursor, Gemini CLI, … ~100). A browser login waits
+    Z.AI, Kimi, OpenRouter, GitHub Copilot, Cursor, Gemini CLI, … ~100) with a dedicated
+    **Subscriptions** category, top subscriptions surfaced in **Popular**, and direct switches
+    inside Connect between paired API-key and subscription providers (Anthropic, OpenAI, Google,
+    xAI, Z.AI). A browser login waits
     with *Open the page again*, a paste field and Cancel; a device login shows its code big with
     Copy and *Open page*; logins of their own ask first (GitHub Enterprise domain, Snowflake
-    account URL); logins with an account risk (Google Antigravity's suspensions) say so first.
+    account URL); logins with an account risk (Google Antigravity's suspensions) display their
+    warning banner first.
     When an external Agent Client Protocol (ACP) CLI such as Google Antigravity CLI (`agy`) is
     installed (on `PATH`, `/Applications/Gemini.app/Contents/Helpers/agy`, or `DOVE_AGY_PATH`),
     Dove also lists it under **CLI Agents** in the model picker (and offers it for explicit opt-in
@@ -1026,9 +1030,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   comes over from VS Code or Cursor (theme, font, keys and the custom shortcuts Dove has a match
   for, editor settings, extensions Dove has built in) before anything changes; Settings' import
   brings the same shortcuts. A saved key shows in full with Show. **Connect a model**: a key found in the environment
-  offered, popular providers as tiles (or those on this computer, or all of them, searchable),
-  Anthropic and OpenAI also offer "Have Claude Pro or Max? Sign in with it instead" (ChatGPT Plus
-  or Pro), and every sign-in provider is under All;
+  offered, popular providers as tiles (or **Subscriptions**, or those on this computer, or all of them, searchable),
+  Anthropic, OpenAI, Google, xAI and Z.AI also offer "Have …? Sign in with it instead", and every sign-in provider is under Subscriptions and All;
   each key checked as it is typed (hidden, it shows its start and end, "sk-proj-•••7HcB", so a
   wrong paste can be told apart) and saved in the system's keychain (Windows Credential Manager, the macOS Keychain; on Linux an encrypted file in `~/.config/dove`); Ollama and LM Studio
   found installed or running (Get Ollama, Check again); offline, keys are saved and checked once

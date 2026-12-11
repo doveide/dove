@@ -41,6 +41,10 @@ pub(crate) struct KeyHelp {
     pub optional: bool,
 }
 
+/// Custom login hooks that collect a pay-per-use API key/token rather than
+/// signing in to a consumer subscription plan.
+const KEY_ONLY_HOOKS: &[&str] = &["xiaomi", "cloudflare-ai-gateway", "cloudflare-workers-ai"];
+
 /// One provider of the roster.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Entry {
@@ -54,6 +58,15 @@ pub(crate) struct Entry {
     pub warning: Option<String>,
     /// The environment variables a key may come from.
     pub env: Vec<String>,
+    /// Login-sourced credentials bill a subscription rather than metered usage
+    /// (for hybrid providers like Mistral that also accept an API key).
+    pub login_subscription: bool,
+    /// Login yields a metered API key rather than an OAuth subscription session
+    /// (OpenRouter).
+    pub result_api_key: bool,
+    /// Custom hook only prompts for a pay-per-use API key/token (Xiaomi,
+    /// Cloudflare).
+    pub key_only_hook: bool,
 }
 
 impl Entry {
@@ -79,6 +92,8 @@ impl Entry {
         if spec.env_hook.is_some() || (methods.is_empty() && !spec.env.is_empty()) {
             methods.push(Method::Environment);
         }
+        let key_only_hook =
+            spec.auth.iter().any(|login| matches!(login, Login::Custom { hook } if KEY_ONLY_HOOKS.contains(&hook.as_str())));
         Self {
             id: spec.id.as_str().into(),
             name: if spec.name.is_empty() { spec.id.clone() } else { spec.name.clone() },
@@ -86,6 +101,9 @@ impl Entry {
             store_as: spec.store_as.as_deref().map(Arc::from),
             warning: spec.login_warning.clone(),
             env: spec.env.clone(),
+            login_subscription: spec.login_subscription,
+            result_api_key: spec.result.as_deref() == Some("api-key"),
+            key_only_hook,
         }
     }
 
@@ -104,6 +122,9 @@ impl Entry {
             store_as: None,
             warning: None,
             env: Vec::new(),
+            login_subscription: false,
+            result_api_key: false,
+            key_only_hook: false,
         }
     }
 }
