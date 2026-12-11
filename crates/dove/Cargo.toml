@@ -13,6 +13,8 @@ path = "src/main.rs"
 [dependencies]
 # Every OS primitive (spawning, process trees, ...).
 dove-os.workspace = true
+dove-types.workspace = true
+dove-scheduler.workspace = true
 dove-terminal.workspace = true
 dove-git.workspace = true
 # Change sets (src/changes): file facts, rename pairing and per-file line counts.

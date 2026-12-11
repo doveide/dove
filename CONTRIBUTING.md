@@ -78,6 +78,11 @@ cargo test --workspace --locked
 
 - **Logic goes in a leaf crate** (`dove-git`, `dove-lsp`, `dove-diff`, `dove-agent`, …), with tests,
   and without a dependency on the UI.
+- **Core domain crates stay 100% GPUI-free.** Shared primitive value types live in `dove-types` and
+  UI-agnostic background scheduling/timers live in `dove-scheduler`. No new core crate
+  (`dove-config`, `dove-theme`, `dove-editor`, `dove-vim`, `dove-terminal-core`, `dove-app`,
+  `dove-layout`, …) may depend on `gpui`, `gpui-kit`, `gpui-base`, or `gpui-component`; renderer
+  adapters live strictly in `crates/dove` (`src/types_compat.rs`).
 - **Views go in `crates/dove`**: panes, chrome, settings. Keep what can be decided without a window
   in a plain function or model beside the view, so it has a test.
 - **Platform code sits behind `cfg`**, with every platform answering the same function. A feature

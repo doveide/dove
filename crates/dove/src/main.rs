@@ -62,6 +62,8 @@ mod tasks;
 mod theme;
 mod tool_watch;
 mod toolchains;
+#[allow(dead_code)] // Foundation GPUI <-> dove-types adapters used incrementally as domain crates migrate (#480).
+mod types_compat;
 mod user;
 mod viewport_math;
 mod views;
