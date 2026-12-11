@@ -5,7 +5,7 @@
 //!
 //! The command is dove's own binary, so it can't drift from the app:
 //! - Packages put it on the PATH: the Homebrew cask
-//!   (`tools/release/homebrew-cask.sh`), the Windows installer's PATH task.
+//!   (`Casks/dove.rb` in doveide/homebrew-tap), the Windows installer's PATH task.
 //!   Otherwise (a `.dmg`, an AppImage, a zip) Install "dove" Command in the
 //!   menus does ([`dove_os::cli::install`], `app_menu.rs`).
 //! - Starting apart is [`dove_os::spawn::start_apart`]: LaunchServices

@@ -301,8 +301,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-    outputs:
-      signing: ${{ steps.bundle.outputs.signing }}
     env:
       MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
       MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
@@ -378,16 +376,7 @@ jobs:
           echo "MACOS_SELF_SIGNED_IDENTITY=$identity" >>"$GITHUB_ENV"
 
       - name: Bundle and sign
-        id: bundle
-        run: |
-          tools/release/bundle-mac.sh --binary target/release/dove
-          signing=ad-hoc
-          if [[ -n "${MACOS_SIGNING_IDENTITY:-}" ]]; then
-            signing=notarized
-          elif [[ -n "${MACOS_SELF_SIGNED_IDENTITY:-}" ]]; then
-            signing=self-signed
-          fi
-          echo "signing=$signing" >>"$GITHUB_OUTPUT"
+        run: tools/release/bundle-mac.sh --binary target/release/dove
 
       - uses: actions/upload-artifact@v4
         with:
@@ -468,7 +457,6 @@ jobs:
       actions: read
     env:
       VERSION: ${{ needs.version.outputs.version }}
-      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
     steps:
       - uses: actions/checkout@v4
 
@@ -500,20 +488,29 @@ jobs:
             --title "dove $VERSION" --generate-notes --verify-tag \
             dove-* SHA256SUMS
 
-      - name: Update the Homebrew cask
-        # Stable releases only; a pre-release stays off `brew install`.
-        if: env.HOMEBREW_TAP_TOKEN != '' && !contains(env.VERSION, '-')
-        env:
-          SIGNING: ${{ needs.sign-macos.outputs.signing }}
+  # The tap keeps its own cask: every ten minutes its update-cask.yml writes the latest stable
+  # release's version and checksum to Casks/dove.rb. This repository's token can't push there,
+  # so this job only waits for that, and fails when brew is left on an older dove (#501).
+  # A pre-release stays off `brew install`; a fork has no tap.
+  homebrew:
+    name: Homebrew cask
+    if: github.repository == 'doveide/dove' && !contains(needs.version.outputs.version, '-')
+    needs: [version, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Wait for doveide/homebrew-tap to offer this version
         run: |
-          sha256="$(sha256sum "release-assets/dove-$VERSION-arm64.dmg" | cut -d' ' -f1)"
-          tap="$RUNNER_TEMP/homebrew-tap"
-          git clone "https://x-access-token:$HOMEBREW_TAP_TOKEN@github.com/doveide/homebrew-tap.git" "$tap"
-          mkdir -p "$tap/Casks"
-          tools/release/homebrew-cask.sh "$VERSION" "$sha256" "$SIGNING" >"$tap/Casks/dove.rb"
-          cd "$tap"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Casks/dove.rb
-          git commit -m "dove $VERSION"
-          git push
+          for _ in $(seq 120); do
+            cask="$(gh api repos/doveide/homebrew-tap/contents/Casks/dove.rb -H 'Accept: application/vnd.github.raw' || true)"
+            if grep -qxF "  version \"$VERSION\"" <<<"$cask"; then
+              echo "brew install --cask doveide/tap/dove gives dove $VERSION."
+              exit 0
+            fi
+            sleep 30
+          done
+          echo "::error::dove $VERSION is published, but brew still gives an older version: doveide/homebrew-tap has not updated Casks/dove.rb in an hour. See why at https://github.com/doveide/homebrew-tap/actions/workflows/update-cask.yml. GitHub pauses its schedule after 60 days without a commit there: gh workflow enable update-cask.yml -R doveide/homebrew-tap, then gh workflow run update-cask.yml -R doveide/homebrew-tap, then re-run this job."
+          exit 1

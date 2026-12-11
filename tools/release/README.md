@@ -96,10 +96,14 @@ builds nothing: it checks itself against the workspace version, waits for main's
 (which may still be going), signs the macOS app and the Windows exe, uninstaller and setup made
 from that run's builds, smoke-tests the signed setup, and publishes all packages and their
 checksums in one GitHub Release: the macOS `.dmg`, `.zip` and `.dSYM.zip`, the Linux tarballs and
-AppImages as main built them, and the Windows setup, `.zip` and `.pdb.zip`. For a stable tag, it
-also writes `Casks/dove.rb` (from `homebrew-cask.sh`) to
-[doveide/homebrew-tap](https://github.com/doveide/homebrew-tap). A tag with a `-` (`v0.2.0-beta.1`)
-is a pre-release and leaves the cask alone.
+AppImages as main built them, and the Windows setup, `.zip` and `.pdb.zip`.
+
+Homebrew follows on its own. [doveide/homebrew-tap](https://github.com/doveide/homebrew-tap) keeps
+`Casks/dove.rb`: every ten minutes its `update-cask.yml` workflow writes the latest stable
+release's version and the checksum of its `.dmg` there. A stable tag's run waits for that as its
+last job, after the release is out, and fails when the tap has not caught up in an hour; the error
+says how to start the tap's workflow, and re-running the failed job checks again. A tag with a `-`
+(`v0.2.0-beta.1`) is a pre-release and leaves the cask alone.
 
 Main builds one push at a time and only the newest push waits: a push replaced by a newer one
 while waiting is cancelled, not built. Tag the newest commit of main; to release an older,
@@ -125,7 +129,6 @@ never signed.
 
 | Secret | What |
 |---|---|
-| `HOMEBREW_TAP_TOKEN` | Fine-grained token with Contents read/write on `doveide/homebrew-tap`. Unset: no cask update. |
 | `MACOS_CERTIFICATE` | Base64 of the Developer ID Application certificate exported as `.p12`. Unset: self-signed, else ad-hoc signature. |
 | `MACOS_CERTIFICATE_PASSWORD` | The `.p12`'s password. |
 | `MACOS_SELF_SIGNED_CERTIFICATE` | Base64 of the `.p12` from `macos/self-signed-certificate.sh`, used when `MACOS_CERTIFICATE` is unset. Unset: ad-hoc signature. |
@@ -142,4 +145,4 @@ never signed.
 
 The four Apple secrets go together, and so do the six Azure ones. Ad-hoc releases open only after
 the user approves them (Homebrew installs clear the quarantine flag in the cask's `postflight`);
-notarized ones open normally, and the cask drops that step on its own.
+notarized ones open normally, and that step can then be deleted from the cask in the tap.
