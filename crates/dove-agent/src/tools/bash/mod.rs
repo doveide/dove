@@ -10,6 +10,7 @@
 
 mod cd;
 mod checks;
+pub mod classify;
 mod critical;
 mod decode;
 pub(crate) mod env;
@@ -366,7 +367,10 @@ impl Call {
             Some(summary) => {
                 View { body: format!("Passed. Its summary lines, of {} lines of output:\n{summary}", captured.lines), ..View::default() }
             }
-            None => render::view(&captured, if failed { FAILED } else { PASSED }),
+            None => {
+                let kind = classify::classify_kind(&self.line);
+                render::view_classified(&captured, if failed { FAILED } else { PASSED }, &kind)
+            }
         };
         if summarized || view.needs_artifact() {
             captured.save();

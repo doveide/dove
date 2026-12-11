@@ -50,6 +50,7 @@ pub mod isolation {
         set_default_merge,
     };
 }
+pub use tools::bash::classify::{Classification, OutputKind, classify_command, classify_kind};
 pub use tools::{
     AskAnswer, AskOption, AskQuestion, Concurrency, EditStore, PlanItem, PlanState, Tier, Tool, ToolCx, ToolDetails, ToolOutput, ToolTier,
     ToolUi, builtin_tools, file_version,

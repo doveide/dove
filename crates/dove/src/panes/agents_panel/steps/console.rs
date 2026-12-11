@@ -12,6 +12,7 @@
 
 use std::path::PathBuf;
 
+use dove_agent::{OutputKind, classify_kind};
 use dove_agents::{Command, Exit, ItemId, ToolCall, ToolKind};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_flex, v_flex};
@@ -87,7 +88,8 @@ impl Kind for Console {
 
     fn body(&self, call: &ToolCall, step: &Step, body: &Body, cx: &mut Context<TaskView>) -> Option<AnyElement> {
         let t = body.t;
-        let mut under = v_flex().w_full().pl(px(body.indent)).gap(px(5.)).child(command_block(call, t));
+        let kind = classify_kind(&command_line(call));
+        let mut under = v_flex().w_full().pl(px(body.indent)).gap(px(5.)).child(command_block(call, kind.badge().as_deref(), t));
         match step.end {
             End::NeedsYou => {}
             End::Running => {
@@ -98,7 +100,8 @@ impl Kind for Console {
                 if !lines.is_empty() {
                     let last = lines.len() - 1;
                     under = under.child(output_block(t).children(lines.into_iter().enumerate().map(|(ix, line)| {
-                        let (line, color) = if ix == last { (format!("{line}\u{258d}"), t.text) } else { (line, t.text_secondary) };
+                        let color = line_color(&line, &kind, t, if ix == last { t.text } else { t.text_secondary });
+                        let line = if ix == last { format!("{line}\u{258d}") } else { line };
                         div().whitespace_nowrap().overflow_hidden().text_color(color).child(SharedString::from(line))
                     })));
                 }
@@ -110,11 +113,8 @@ impl Kind for Console {
                 if !lines.is_empty() {
                     under = under.child(output_block(t).bg(crate::theme::with_alpha(t.red, 0x12)).children(lines.into_iter().map(
                         |(line, bad)| {
-                            div()
-                                .whitespace_nowrap()
-                                .overflow_hidden()
-                                .text_color(if bad { t.error_text } else { t.text_secondary })
-                                .child(SharedString::from(line))
+                            let color = if bad { t.error_text } else { line_color(&line, &kind, t, t.text_secondary) };
+                            div().whitespace_nowrap().overflow_hidden().text_color(color).child(SharedString::from(line))
                         },
                     )));
                 }
@@ -135,9 +135,10 @@ impl Kind for Console {
                             .text_size(px(11.))
                             .line_height(px(15.))
                             .text_color(t.text_muted)
-                            .children(
-                                lines.into_iter().map(|line| div().whitespace_nowrap().overflow_hidden().child(SharedString::from(line))),
-                            ),
+                            .children(lines.into_iter().map(|line| {
+                                let color = line_color(&line, &kind, t, t.text_muted);
+                                div().whitespace_nowrap().overflow_hidden().text_color(color).child(SharedString::from(line))
+                            })),
                     );
                 }
                 under = under.child(self.finished(call, body, cut, cx));
@@ -244,9 +245,10 @@ impl TaskView {
     }
 }
 
-/// `$ cargo test -p dove-git gutter::` in a dark box.
-fn command_block(call: &ToolCall, t: &Tokens) -> Div {
-    h_flex()
+/// `$ cargo test -p dove-git gutter::` in a dark box, with an optional
+/// fold-classified output format badge (`diff`, `json`, `tests`, `paths`, …).
+fn command_block(call: &ToolCall, badge: Option<&str>, t: &Tokens) -> Div {
+    let mut row = h_flex()
         .w_full()
         .gap(px(6.))
         .py(px(4.))
@@ -256,7 +258,147 @@ fn command_block(call: &ToolCall, t: &Tokens) -> Div {
         .font_family(t.mono_font.clone())
         .text_size(px(11.5))
         .child(div().flex_none().text_color(t.text_faint).child("$"))
-        .child(div().min_w_0().truncate().text_color(t.text).child(SharedString::from(command(call))))
+        .child(div().min_w_0().flex_1().truncate().text_color(t.text).child(SharedString::from(command(call))));
+    if let Some(label) = badge {
+        row = row.child(
+            div()
+                .flex_none()
+                .px(px(5.))
+                .py(px(1.))
+                .rounded(px(4.))
+                .bg(t.pill_bg)
+                .text_size(px(9.5))
+                .text_color(t.text_secondary)
+                .child(SharedString::from(label.to_owned())),
+        );
+    }
+    row
+}
+
+/// Whether `trimmed` reports a non-zero test failure (e.g. `2 failed, 10 passed`
+/// or `Tests: 1 failed, 8 passed`) while ignoring `0 failed`.
+fn has_nonzero_failure(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    for needle in ["failed", "failing"] {
+        let mut cursor = 0;
+        while let Some(rel) = lower[cursor..].find(needle) {
+            let at = cursor + rel;
+            let after_ok = lower.as_bytes().get(at + needle.len()).is_none_or(|b| !b.is_ascii_alphanumeric());
+            let before_ok = at == 0 || !lower.as_bytes()[at - 1].is_ascii_alphanumeric();
+            if before_ok && after_ok {
+                let prev = lower[..at].trim_end();
+                let count_token = prev.rsplit(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("");
+                if count_token != "0" {
+                    return true;
+                }
+            }
+            cursor = at + needle.len();
+        }
+    }
+    false
+}
+
+/// Strip a leading line number prefix (`42\t`, `42: `, `42 | `) from `Numbered` output
+/// so syntax highlighting sees the underlying source code.
+fn strip_line_number_prefix(trimmed: &str) -> &str {
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return trimmed;
+    }
+    let rest = &trimmed[digits..];
+    if let Some(after) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('|')).or_else(|| rest.strip_prefix('\t')) {
+        after.trim_start()
+    } else if rest.starts_with(' ') {
+        rest.trim_start()
+    } else {
+        trimmed
+    }
+}
+
+/// Format-aware semantic line color from the fold-structured shell classifier.
+fn line_color(line: &str, kind: &OutputKind, t: &Tokens, fallback: Hsla) -> Hsla {
+    let trimmed = line.trim_start();
+    match kind {
+        OutputKind::Diff => {
+            if trimmed.starts_with("+++") || trimmed.starts_with("---") || trimmed.starts_with("diff --git") {
+                t.accent
+            } else if trimmed.starts_with("@@") {
+                t.syntax.keyword
+            } else if line.starts_with('+') {
+                t.git_added
+            } else if line.starts_with('-') {
+                t.git_deleted
+            } else {
+                fallback
+            }
+        }
+        OutputKind::Json => {
+            if trimmed.starts_with('"') && trimmed.contains("\":") {
+                t.accent
+            } else if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.contains("json") {
+                t.syntax.type_
+            } else {
+                fallback
+            }
+        }
+        OutputKind::TestOutput => {
+            if trimmed.contains("FAILED")
+                || trimmed.starts_with("FAIL ")
+                || trimmed.contains(" FAIL ")
+                || trimmed.starts_with("error[")
+                || trimmed.starts_with("error:")
+                || has_nonzero_failure(trimmed)
+            {
+                t.error_text
+            } else if trimmed.ends_with("... ok")
+                || trimmed.starts_with("test result: ok")
+                || trimmed.contains("passed")
+                || trimmed.starts_with("Finished ")
+            {
+                t.status_done
+            } else if trimmed.starts_with("warning:") || trimmed.starts_with("warning[") {
+                t.warning
+            } else {
+                fallback
+            }
+        }
+        OutputKind::Paths | OutputKind::Matches => {
+            if trimmed.starts_with('[') && trimmed.contains("path groups") {
+                t.syntax.type_
+            } else if trimmed.contains(':') {
+                t.syntax.string
+            } else {
+                t.accent
+            }
+        }
+        OutputKind::Summary => {
+            if trimmed.starts_with("OK ") {
+                t.status_done
+            } else if trimmed.starts_with("M ") || trimmed.starts_with("?? ") {
+                t.git_modified
+            } else {
+                fallback
+            }
+        }
+        OutputKind::File(_) | OutputKind::Rows(_) | OutputKind::Numbered(_) => {
+            let code = if matches!(kind, OutputKind::Numbered(_)) { strip_line_number_prefix(trimmed) } else { trimmed };
+            if code.starts_with("//") || code.starts_with('#') {
+                t.syntax.comment
+            } else if code.starts_with("pub ") || code.starts_with("fn ") || code.starts_with("struct ") || code.starts_with("impl ") {
+                t.syntax.keyword
+            } else {
+                fallback
+            }
+        }
+        OutputKind::Markdown => {
+            if trimmed.starts_with('#') {
+                t.accent
+            } else {
+                fallback
+            }
+        }
+        OutputKind::Plain => fallback,
+    }
 }
 
 /// The dark box output lines go in.
@@ -546,5 +688,20 @@ mod tests {
         assert_eq!(ended(Some(Exit::Signal(9)), "").as_deref(), Some("killed"));
         assert_eq!(ended(Some(Exit::Timeout), "").as_deref(), Some("timed out"));
         assert_eq!(ended(None, CARGO_FAILED).as_deref(), Some("exit 101"));
+    }
+
+    #[test]
+    fn line_color_flags_pytest_and_jest_failures_red_and_highlights_numbered_code() {
+        let t = crate::theme::Tokens::dark();
+        let fb = t.text_muted;
+        // Failing pytest/Jest summaries containing `passed` must render as errors, not green.
+        assert_eq!(line_color("2 failed, 10 passed in 0.4s", &OutputKind::TestOutput, &t, fb), t.error_text);
+        assert_eq!(line_color("Tests: 2 failed, 8 passed, 10 total", &OutputKind::TestOutput, &t, fb), t.error_text);
+        assert_eq!(line_color("FAIL src/app.test.ts", &OutputKind::TestOutput, &t, fb), t.error_text);
+        // Zero failures + passed renders green.
+        assert_eq!(line_color("test result: ok. 10 passed; 0 failed", &OutputKind::TestOutput, &t, fb), t.status_done);
+        // Numbered code strips leading line numbers before syntax matching.
+        assert_eq!(line_color("   42\tpub fn main() {}", &OutputKind::Numbered(Some("rs".into())), &t, fb), t.syntax.keyword);
+        assert_eq!(line_color("12: // comment", &OutputKind::Numbered(Some("rs".into())), &t, fb), t.syntax.comment);
     }
 }

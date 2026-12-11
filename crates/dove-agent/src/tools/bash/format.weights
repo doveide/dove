@@ -1,0 +1,100 @@
+# Stage-1 source output weights for Dove's fold-structured shell classifier.
+# Format: <feature_token> <class_label> <signed_weight>
+# Strictly for UI highlighting and context truncation (never security gates).
+
+bias                          plain       1.0
+
+# Unified diffs
+sub=git:diff                  diff        8.0
+sub=git:show                  diff        5.0
+cmd=diff                      diff        8.0
+cmd=colordiff                 diff        8.0
+cmd=delta                     diff        8.0
+cmdflag=git:--stat            diff       -9.0
+cmdflag=git:--stat            summary    10.0
+cmdflag=git:--name-only       diff       -9.0
+cmdflag=git:--name-only       paths      10.0
+cmdflag=git:--name-status     diff       -9.0
+cmdflag=git:--name-status     paths       9.0
+cmdflag=git:--shortstat       diff       -9.0
+cmdflag=git:--shortstat       summary    10.0
+cmdflag=git:--oneline         summary     7.0
+
+# Git status / log / branch summaries
+sub=git:status                summary     6.0
+sub=git:log                   summary     5.0
+sub=git:branch                paths       5.0
+sub=git:ls-files              paths       8.0
+cmdflag=git:-s                summary     4.0
+cmdflag=git:--short           summary     4.0
+
+# Structured JSON
+cmd=jq                        json        9.0
+cmdflag=jq:-r                 json      -15.0
+cmdflag=jq:-r                 plain       9.0
+cmdflag=cargo:--message-format=json json 10.0
+cmdflag=gh:--json             json        9.0
+cmdflag=npm:--json            json        8.0
+cmdflag=pip:--format=json     json        8.0
+ext=json                      json        8.0
+ext=jsonl                     json        8.0
+
+# Markdown
+ext=md                        markdown    8.0
+ext=markdown                  markdown    8.0
+
+# Source file viewers
+cmd=cat                       file        4.0
+cmd=bat                       file        5.0
+cmd=head                      file        3.5
+cmd=tail                      file        3.5
+cmd=sed                       file        2.5
+cmd=nl                        numbered    6.5
+cmdflag=cat:-n                numbered    6.5
+cmdflag=cat:-n                file       -3.0
+has_ext=1                     file        2.5
+
+# Path listings
+cmd=find                      paths       8.0
+cmd=fd                        paths       8.0
+cmd=tree                      paths       7.0
+cmd=ls                        paths       5.5
+cmd=eza                       paths       5.5
+cmd=exa                       paths       5.5
+cmdflag=rg:--files            paths       9.5
+cmdflag=rg:-l                 paths       9.5
+cmdflag=rg:--files-with-matches paths     9.5
+cmdflag=grep:-l               paths       9.5
+
+# Search matches
+cmd=rg                        matches     7.5
+cmd=grep                      matches     7.0
+cmd=egrep                     matches     7.0
+cmd=fgrep                     matches     7.0
+cmd=ag                        matches     7.5
+sub=git:grep                  matches     8.0
+cmdflag=rg:-n                 matches     2.0
+cmdflag=grep:-n               matches     2.0
+cmdflag=rg:-c                 matches    -6.0
+cmdflag=rg:-c                 summary     7.0
+cmdflag=grep:-c               matches    -6.0
+cmdflag=grep:-c               summary     7.0
+
+# Build, check, and test runners
+sub=cargo:test                test-output 9.0
+sub=cargo:nextest             test-output 9.0
+sub=cargo:check               test-output 7.5
+sub=cargo:clippy              test-output 7.5
+sub=cargo:build               test-output 7.0
+cmd=pytest                    test-output 9.0
+cmd=jest                      test-output 9.0
+cmd=vitest                    test-output 9.0
+cmd=mocha                     test-output 8.5
+sub=go:test                   test-output 9.0
+sub=npm:test                  test-output 9.0
+sub=pnpm:test                 test-output 9.0
+sub=bun:test                  test-output 9.0
+sub=dotnet:test               test-output 9.0
+cmd=wc                        summary     6.0
+cmd=du                        summary     6.0
+cmd=df                        summary     6.0
