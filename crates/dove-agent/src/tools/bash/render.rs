@@ -7,7 +7,12 @@
 //! the artifact's (as `read` numbers it), so a footer's ranges can be read
 //! from there directly.
 
-use super::sink::{Body, Captured, HEAD_KEEP, TAIL_KEEP, TAIL_LINES, count_lines};
+use std::collections::BTreeMap;
+
+use super::{
+    classify::OutputKind,
+    sink::{Body, Captured, HEAD_KEEP, TAIL_KEEP, TAIL_LINES, count_lines},
+};
 use crate::tools::util::{format_bytes, truncate_bytes};
 
 /// Runs of at least this many identical lines fold into one.
@@ -104,6 +109,187 @@ impl View {
     pub(crate) fn needs_artifact(&self) -> bool {
         self.elided.is_some() || !self.cut.is_empty()
     }
+}
+
+/// The inline view of `captured` within `budget`, using shape-aware truncation
+/// when the classified output kind benefits from structural summaries (`Diff`,
+/// `Json`, `Paths`, `Matches`).
+pub(crate) fn view_classified(captured: &Captured, budget: Budget, kind: &OutputKind) -> View {
+    let mut base = view(captured, budget);
+    if base.elided.is_none() {
+        return base;
+    }
+    let (raw_sample, is_split) = match &captured.body {
+        Body::Whole(text) => (text.as_str(), false),
+        Body::Split { head, .. } => (head.as_str(), true),
+    };
+    // Strip ANSI escape sequences before parsing so colored output (`git -c color.ui=always`,
+    // `rg --color=always`, `jq -C`) parses cleanly and never leaks ANSI codes into summaries.
+    let cleaned = strip_ansi_lines(raw_sample);
+    let header_note = match kind {
+        OutputKind::Diff => summarize_diff_structure(&cleaned, is_split),
+        OutputKind::Json => summarize_json_structure(&cleaned, is_split),
+        OutputKind::Paths => summarize_path_groups(&cleaned, false, is_split),
+        OutputKind::Matches => summarize_path_groups(&cleaned, true, is_split),
+        _ => None,
+    };
+    if let Some(note) = header_note {
+        base.body = format!("{note}\n{}", base.body);
+    }
+    base
+}
+
+fn strip_ansi_lines(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for line in clean(raw, 1, false) {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&line.text);
+    }
+    out
+}
+
+fn summarize_diff_structure(text: &str, is_split: bool) -> Option<String> {
+    let mut files = Vec::new();
+    let mut total_files = 0usize;
+    let mut hunks = 0usize;
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            total_files += 1;
+            if let Some(b) = rest.split_whitespace().nth(1) {
+                let clean = b.strip_prefix("b/").unwrap_or(b);
+                if files.len() < 12 {
+                    files.push(clean.to_owned());
+                }
+            }
+        } else if line.starts_with("@@ ") {
+            hunks += 1;
+        } else if line.starts_with('+') && !line.starts_with("+++") {
+            added += 1;
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            removed += 1;
+        }
+    }
+    if total_files == 0 && hunks == 0 {
+        return None;
+    }
+    let more = total_files.saturating_sub(files.len());
+    let file_list = if files.is_empty() {
+        String::new()
+    } else if more > 0 {
+        format!(" ({}, +{more} more)", files.join(", "))
+    } else {
+        format!(" ({})", files.join(", "))
+    };
+    let label = if is_split { "diff head preview" } else { "diff summary" };
+    Some(format!("[{label}: {} file(s){file_list}, {hunks} hunk(s), +{added}/-{removed}]", total_files.max(1)))
+}
+
+fn summarize_json_structure(text: &str, is_split: bool) -> Option<String> {
+    let trimmed = text.trim();
+    if !is_split && let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        return match value {
+            serde_json::Value::Object(map) => {
+                let keys: Vec<&str> = map.keys().take(12).map(String::as_str).collect();
+                let more = map.len().saturating_sub(keys.len());
+                let suffix = if more > 0 { format!(", +{more} more") } else { String::new() };
+                Some(format!("[json object: {} key(s): {}{suffix}]", map.len(), keys.join(", ")))
+            }
+            serde_json::Value::Array(items) => {
+                let sample = items
+                    .first()
+                    .and_then(serde_json::Value::as_object)
+                    .map(|m| {
+                        let ks: Vec<&str> = m.keys().take(8).map(String::as_str).collect();
+                        format!("; item keys: {}", ks.join(", "))
+                    })
+                    .unwrap_or_default();
+                Some(format!("[json array: {} item(s){sample}]", items.len()))
+            }
+            _ => None,
+        };
+    }
+    // Fallback for truncated split JSON head: extract top-level quoted keys seen so far.
+    let mut keys = Vec::new();
+    for line in trimmed.lines().take(80) {
+        let t = line.trim_start();
+        if let Some(rest) = t.strip_prefix('"')
+            && let Some(end) = rest.find("\":")
+        {
+            let key = &rest[..end];
+            if !key.is_empty() && key.len() <= 40 && !keys.contains(&key) {
+                keys.push(key);
+                if keys.len() >= 10 {
+                    break;
+                }
+            }
+        }
+    }
+    let label = if is_split { "json head preview keys" } else { "json keys seen" };
+    (!keys.is_empty()).then(|| format!("[{label}: {}]", keys.join(", ")))
+}
+
+/// Extract the path prefix from a `Paths` or `Matches` line, preserving Windows
+/// drive letters (`C:\...`) and ignoring `ls -la` long-listing metadata/timestamps.
+fn extract_group_dir(line: &str, is_matches: bool) -> Option<String> {
+    let t = line.trim();
+    if t.is_empty() || t.starts_with("total ") {
+        return None;
+    }
+    // `ls -la` lines start with a 10-char Unix mode like `drwxr-xr-x` or `-rw-r--r--`;
+    // skip grouping those rather than mis-splitting timestamps (`12:34`) into `(root)`.
+    let bytes = t.as_bytes();
+    if !is_matches
+        && bytes.len() >= 10
+        && matches!(bytes[0], b'd' | b'-' | b'l' | b'c' | b'b' | b'p' | b's')
+        && bytes[1..10].iter().all(|b| matches!(b, b'r' | b'w' | b'x' | b'-' | b's' | b'S' | b't' | b'T'))
+    {
+        return None;
+    }
+    let path_raw = if is_matches {
+        // For `Matches` (`path:line:text`), skip a leading Windows drive colon (`C:`).
+        let search_from = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' { 2 } else { 0 };
+        match t[search_from..].find(':') {
+            Some(rel) => &t[..search_from + rel],
+            None => t,
+        }
+    } else {
+        t
+    };
+    let normalized = path_raw.replace('\\', "/");
+    let trimmed = normalized.trim_start_matches("./");
+    // Strip Windows drive root `C:/` so `C:\dev\app\main.rs` groups under `dev/` (or `C:/dev/`).
+    let (prefix, rest) = if trimmed.len() >= 3 && trimmed.as_bytes()[0].is_ascii_alphabetic() && trimmed[1..].starts_with(":/") {
+        (&trimmed[..3], &trimmed[3..])
+    } else {
+        ("", trimmed)
+    };
+    let dir = match rest.split_once('/') {
+        Some((head, _)) if !head.is_empty() => format!("{prefix}{head}/"),
+        _ => "(root)".to_owned(),
+    };
+    Some(dir)
+}
+
+fn summarize_path_groups(text: &str, is_matches: bool, is_split: bool) -> Option<String> {
+    let mut dirs: BTreeMap<String, usize> = BTreeMap::new();
+    let mut total = 0usize;
+    for line in text.lines() {
+        let Some(dir) = extract_group_dir(line, is_matches) else { continue };
+        *dirs.entry(dir).or_insert(0) += 1;
+        total += 1;
+    }
+    if total < 10 || dirs.is_empty() {
+        return None;
+    }
+    let mut ranked: Vec<(String, usize)> = dirs.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let top: Vec<String> = ranked.into_iter().take(8).map(|(d, c)| format!("{d} ({c})")).collect();
+    let label = if is_split { "path groups head preview" } else { "path groups" };
+    Some(format!("[{label} ({total} entries): {}]", top.join(", ")))
 }
 
 /// The inline view of `captured` within `budget`.
@@ -347,5 +533,42 @@ fn skip_string(chars: &mut std::iter::Peekable<std::str::Chars>) {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summarize_diff_counts_all_files_and_strips_ansi_and_labels_split_preview() {
+        let mut diff = String::new();
+        for i in 0..15 {
+            diff.push_str(&format!("\x1b[1mdiff --git a/src/f{i}.rs b/src/f{i}.rs\x1b[0m\n@@ -1,1 +1,2 @@\n+let x = {i};\n"));
+        }
+        let cleaned = strip_ansi_lines(&diff);
+        let whole = summarize_diff_structure(&cleaned, false).unwrap();
+        assert!(whole.starts_with("[diff summary: 15 file(s) (src/f0.rs"), "{whole}");
+        assert!(whole.contains("+3 more)"), "{whole}");
+        assert!(!whole.contains("\x1b["), "{whole}");
+
+        let split = summarize_diff_structure(&cleaned, true).unwrap();
+        assert!(split.starts_with("[diff head preview: 15 file(s)"), "{split}");
+    }
+
+    #[test]
+    fn summarize_path_groups_handles_windows_paths_and_skips_ls_long_listings() {
+        let mut win_matches = String::new();
+        for i in 0..12 {
+            win_matches.push_str(&format!("C:\\dev\\app\\src\\f{i}.rs:10:pub fn run()\n"));
+        }
+        let summary = summarize_path_groups(&win_matches, true, false).unwrap();
+        assert!(summary.contains("C:/dev/ (12)"), "{summary}");
+
+        let mut ls_long = String::from("total 48\n");
+        for i in 0..12 {
+            ls_long.push_str(&format!("-rw-r--r--  1 user staff  123 Dec 11 12:34 file_{i}.rs\n"));
+        }
+        assert!(summarize_path_groups(&ls_long, false, false).is_none());
     }
 }

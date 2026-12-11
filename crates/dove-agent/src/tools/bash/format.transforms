@@ -1,0 +1,62 @@
+# Downstream pipeline fold transforms for Dove's fold-structured shell classifier.
+# Format: <feature_token> <transform_label> <signed_weight>
+# Transforms: keep, select, number, cutstart, context, source, destroy
+
+bias                          destroy     1.0
+
+# Keep: preserves incoming format (slicing/paging/sorting)
+cmd=head                      keep        7.0
+cmd=tail                      keep        7.0
+cmd=cat                       keep        6.0
+cmd=tee                       keep        6.0
+cmd=sort                      keep        5.5
+cmd=uniq                      keep        5.5
+cmd=tac                       keep        5.5
+cmd=rev                       keep        3.0
+cmd=tr                        keep        2.5
+cmd=less                      keep        6.0
+cmd=more                      keep        6.0
+cmd=sed                       keep        4.0
+cmdflag=cat:-n                keep       -6.0
+cmdflag=cat:-n                number      8.0
+
+# Select: narrows lines while keeping code/line semantics (File -> Rows)
+cmd=grep                      select      7.5
+cmd=rg                        select      7.5
+cmd=egrep                     select      7.5
+cmd=fgrep                     select      7.5
+cmdflag=rg:-n                 number      9.0
+cmdflag=grep:-n               number      9.0
+cmdflag=rg:-C                 context     9.5
+cmdflag=grep:-C               context     9.5
+cmdflag=rg:-A                 context     9.5
+cmdflag=grep:-A               context     9.5
+cmdflag=rg:-B                 context     9.5
+cmdflag=grep:-B               context     9.5
+cmdflag=rg:-c                 select     -8.0
+cmdflag=rg:-c                 destroy     7.0
+cmdflag=grep:-c               select     -8.0
+cmdflag=grep:-c               destroy     7.0
+
+# Number: adds line numbers
+cmd=nl                        number      9.0
+
+# CutStart: strips leading columns
+cmd=cut                       cutstart    7.5
+cmd=awk                       cutstart    4.5
+
+# Source: downstream tool establishes its own output format (e.g. | jq .)
+cmd=jq                        source      9.5
+cmd=bat                       source      8.0
+cmd=delta                     source      8.5
+
+# Destroy: reduces structured input to counts or plain scalars
+cmd=wc                        destroy     9.0
+cmd=xargs                     destroy     7.0
+cmd=md5                       destroy     8.0
+cmd=shasum                    destroy     8.0
+cmd=sha256sum                 destroy     8.0
+cmd=base64                    destroy     8.0
+cmd=python                    destroy     5.0
+cmd=python3                   destroy     5.0
+cmd=node                      destroy     5.0
