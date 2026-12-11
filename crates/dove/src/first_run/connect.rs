@@ -35,6 +35,7 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Filter {
     Popular,
+    Subscriptions,
     Local,
     All,
 }
@@ -63,8 +64,13 @@ const POPULAR: [(&str, &str, &str); 8] = [
 
 /// A key provider whose plan signs in instead: its id, the login's id, the
 /// plan's name (the old first run's Flock sign-in).
-const PLANS: [(&str, &str, &str); 2] =
-    [("anthropic-api", "anthropic", "Claude Pro or Max"), ("openai", "openai-codex", "ChatGPT Plus or Pro")];
+const PLANS: [(&str, &str, &str); 5] = [
+    ("anthropic-api", "anthropic", "Claude Pro or Max"),
+    ("openai", "openai-codex", "ChatGPT Plus or Pro"),
+    ("google", "google-gemini-cli", "a Google account (Gemini CLI)"),
+    ("xai", "xai-oauth", "SuperGrok or X Premium+"),
+    ("zai", "zai-coding-plan", "a Z.AI Coding Plan"),
+];
 
 /// The step's state, kept in [`FirstRun`].
 pub(super) struct Connect {
@@ -395,7 +401,12 @@ impl FirstRun {
         let env = (!self.connect.env_dismissed).then(|| providers::env_found(cx).into_iter().next()).flatten();
         let search_focused = self.search.read(cx).focus_handle(cx).is_focused(window);
         let offline = self.connect.online == Some(false);
-        let filters = [(Filter::Popular, "Popular"), (Filter::Local, "On this computer"), (Filter::All, "All")];
+        let filters = [
+            (Filter::Popular, "Popular"),
+            (Filter::Subscriptions, "Subscriptions"),
+            (Filter::Local, "On this computer"),
+            (Filter::All, "All"),
+        ];
         let segmented = filters.iter().fold(
             div().flex().flex_none().items_center().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)),
             |row, (filter, label)| {
@@ -421,14 +432,8 @@ impl FirstRun {
                 )
             },
         );
-        let searching = !query.is_empty() || self.connect.filter == Filter::All;
-        let found: Vec<&Provider> = list
-            .iter()
-            .filter(|info| {
-                let haystack = format!("{} {}", info.entry.name, info.id()).to_lowercase();
-                query.split_whitespace().all(|word| haystack.contains(word))
-            })
-            .collect();
+        let searching = !query.is_empty() || matches!(self.connect.filter, Filter::All | Filter::Subscriptions);
+        let found: Vec<&Provider> = list.iter().filter(|info| matches_connect_filter(info, self.connect.filter, &query)).collect();
         let search = ui::field_frame(search_focused, false, &t)
             .flex_1()
             .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted))
@@ -563,8 +568,14 @@ impl FirstRun {
                 _ => None,
             };
         }
+        if info.is_some_and(Provider::is_subscription_only) {
+            return Some(("Sign in", t.text_secondary));
+        }
         if info.is_some_and(|info| info.env_var.is_some()) {
             return Some(("Key found", t.blue));
+        }
+        if PLANS.iter().any(|(key, ..)| *key == id) || info.is_some_and(Provider::has_subscription) {
+            return Some(("Plan or API key", t.text_secondary));
         }
         Some(("Add key", t.text_secondary))
     }
@@ -641,6 +652,8 @@ impl FirstRun {
             let offers = POPULAR.iter().find(|(known, ..)| **known == *id).map(|(_, _, offers)| offers.to_string()).unwrap_or_else(|| {
                 match info.models {
                     _ if info.local => "On this computer · free".to_string(),
+                    _ if info.is_subscription_only() => "Sign in with your account".to_string(),
+                    _ if info.has_subscription() => "Plan sign-in or API key".to_string(),
                     0 => "Models through an API key".to_string(),
                     1 => "1 model".to_string(),
                     n => format!("{n} models"),
@@ -683,7 +696,7 @@ impl FirstRun {
                         .child(div().text_size(px(12.)).text_color(t.text_secondary).child("Connected"))
                         .into_any_element()
                 } else {
-                    ui::outline_btn(("connect-add", ix), if info.local { "Set up" } else { "Add key" }, None, t)
+                    ui::outline_btn(("connect-add", ix), list_action_label(info), None, t)
                         .on_click(cx.listener(move |this, _, window, cx| this.select(select.clone(), window, cx)))
                         .into_any_element()
                 })
@@ -943,21 +956,39 @@ impl FirstRun {
         }
         if info.is_none_or(|info| info.key_help().is_none()) {
             let open = id.clone();
+            let (blurb, cta) = if info.is_some_and(Provider::has_subscription) {
+                (format!("{name} connects by signing in with your account in the browser."), "Sign in…")
+            } else {
+                (format!("{name} uses a guided setup to connect your account."), "Set up…")
+            };
             return panel
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .line_height(px(18.))
-                        .text_color(t.text_secondary)
-                        .child(format!("{name} connects by signing in with your account in the browser.")),
-                )
+                .child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text_secondary).child(blurb))
                 .child(
                     div().flex().child(
-                        ui::blue_btn("connect-sign-in", "Sign in…", None, &t)
+                        ui::blue_btn("connect-sign-in", cta, None, &t)
                             .on_click(move |_, window, cx| dialog::open(Dialog::connect(open.clone()), window, cx)),
                     ),
                 )
                 .into_any_element();
+        }
+        if info.is_some_and(Provider::has_subscription) {
+            let open = id.clone();
+            panel = panel.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        ui::blue_btn("connect-sign-in", "Sign in…", None, &t)
+                            .on_click(move |_, window, cx| dialog::open(Dialog::connect(open.clone()), window, cx)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(t.text_muted)
+                            .child(format!("Sign in with your {name} plan, or paste an API key below.")),
+                    ),
+            );
         }
         let focused = self.key.read(cx).focus_handle(cx).is_focused(window);
         let check = self.connect.check.clone();
@@ -1116,6 +1147,35 @@ impl FirstRun {
     }
 }
 
+/// Whether `info` passes First Run's Connect filter and search query.
+fn matches_connect_filter(info: &Provider, filter: Filter, query: &str) -> bool {
+    if query.is_empty() && filter == Filter::Subscriptions && !info.has_subscription() {
+        return false;
+    }
+    let extra = if info.has_subscription() {
+        "subscription plan oauth sign in"
+    } else if info.signs_in() {
+        "sign in"
+    } else {
+        ""
+    };
+    let haystack = format!("{} {} {extra}", info.entry.name, info.id()).to_lowercase();
+    query.split_whitespace().all(|word| haystack.contains(word))
+}
+
+/// Action button label for a row in the Connect list.
+fn list_action_label(info: &Provider) -> &'static str {
+    if info.local {
+        "Set up"
+    } else if info.has_subscription() {
+        "Sign in"
+    } else if info.key_help().is_none() {
+        "Set up"
+    } else {
+        "Add key"
+    }
+}
+
 /// A provider's name on its tile: "Anthropic API" reads "Anthropic".
 fn tile_name(name: &str, id: &str) -> String {
     POPULAR
@@ -1203,5 +1263,41 @@ mod tests {
         assert!(providers::should_refresh_after_key_save(true, true));
         assert!(!providers::should_refresh_after_key_save(true, false));
         assert!(!providers::should_refresh_after_key_save(false, true));
+    }
+
+    #[test]
+    fn list_action_labels_and_subscriptions_filter_match_catalog() {
+        let specs = dove_llm::catalog::spec::providers();
+        let make = |id: &str| {
+            let entry = crate::ai::sheet::providers::roster::Entry::from_spec(specs.get(id).expect(id));
+            Provider {
+                local: crate::ai::is_local_provider(&entry.id),
+                entry,
+                models: 0,
+                base_url: String::new(),
+                key_hint: None,
+                login: false,
+                env_var: None,
+            }
+        };
+        assert_eq!(list_action_label(&make("openai-codex")), "Sign in");
+        assert_eq!(list_action_label(&make("anthropic")), "Sign in");
+        assert_eq!(list_action_label(&make("mistral")), "Sign in");
+        assert_eq!(list_action_label(&make("anthropic-api")), "Add key");
+        assert_eq!(list_action_label(&make("openrouter")), "Add key");
+        assert_eq!(list_action_label(&make("snowflake")), "Set up");
+        assert_eq!(list_action_label(&make("cloudflare-workers-ai")), "Set up");
+        assert_eq!(list_action_label(&make("cloudflare-ai-gateway")), "Set up");
+        assert_eq!(list_action_label(&make("kilo")), "Set up");
+        assert_eq!(list_action_label(&make("xiaomi")), "Set up");
+        assert_eq!(list_action_label(&make("ollama")), "Set up");
+
+        for id in ["openai-codex", "anthropic", "github-copilot", "cursor", "mistral"] {
+            assert!(matches_connect_filter(&make(id), Filter::Subscriptions, ""), "{id} should appear in Subscriptions");
+        }
+        for id in ["openrouter", "cloudflare-workers-ai", "cloudflare-ai-gateway", "kilo", "snowflake", "xiaomi", "ollama", "anthropic-api"]
+        {
+            assert!(!matches_connect_filter(&make(id), Filter::Subscriptions, ""), "{id} should not appear in Subscriptions");
+        }
     }
 }

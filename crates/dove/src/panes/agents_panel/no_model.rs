@@ -1,9 +1,7 @@
 //! The agents panel with no model connected ("Code tab · empty, loading
-//! and error states" › "Agents panel · no model connected"): first run,
-//! pick where AI runs. Both Add API key buttons open that provider's key
-//! field in Settings (Claude runs on your own key; dove never signs in to
-//! an Anthropic plan); Use runs tasks on the model server found on this
-//! machine.
+//! and error states" › "Agents panel · no model connected"): pick where AI
+//! runs — sign in with a Claude or ChatGPT subscription, browse API-key and
+//! other providers, or run on a local model server found on this machine.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, h_flex, v_flex};
@@ -81,17 +79,27 @@ pub(super) fn render(local: Option<LocalModel>, t: &Tokens) -> AnyElement {
         .px(px(14.))
         .child(provider(
             Icon::default().path(crate::chrome::provider_logo::logo("anthropic/", Some("anthropic")).unwrap_or_default()).size(px(12.)),
-            "Anthropic",
-            div().text_size(px(11.5)).text_color(t.text_muted).child("Claude · bring your own key"),
-            Btn::new("no-model-anthropic-key", "Add API key").primary().on_click(connect("anthropic")),
+            "Claude (Pro/Max)",
+            div().text_size(px(11.5)).text_color(t.text_muted).child("Sign in with your plan"),
+            Btn::new("no-model-anthropic-signin", "Sign in").primary().on_click(connect("anthropic")),
             false,
             t,
         ))
         .child(provider(
-            Icon::new(IconName::Globe).size(px(15.)),
-            "OpenAI",
-            div().text_size(px(11.5)).text_color(t.text_muted).child("GPT models"),
-            Btn::new("no-model-key", "Add API key").outline().on_click(connect("openai")),
+            Icon::default().path(crate::chrome::provider_logo::logo("openai/", Some("openai")).unwrap_or_default()).size(px(12.)),
+            "ChatGPT (Plus/Pro)",
+            div().text_size(px(11.5)).text_color(t.text_muted).child("Sign in with your plan"),
+            Btn::new("no-model-codex-signin", "Sign in").outline().on_click(connect("openai-codex")),
+            false,
+            t,
+        ))
+        .child(provider(
+            Icon::new(IconName::Key).size(px(14.)),
+            "API key or other provider",
+            div().text_size(px(11.5)).text_color(t.text_muted).child("Anthropic, OpenAI, Gemini, Copilot…"),
+            Btn::new("no-model-catalog", "Browse").outline().on_click(|_, window, cx| {
+                crate::ai::dialog::open(crate::ai::dialog::Dialog::catalog(), window, cx);
+            }),
             false,
             t,
         ))

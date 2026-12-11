@@ -96,6 +96,14 @@ pub fn is_gateway(provider: &str) -> bool {
     )
 }
 
+/// Major cloud platforms billed through enterprise/pay-per-use cloud accounts.
+pub fn is_big_cloud(provider: &str) -> bool {
+    matches!(
+        provider,
+        "amazon-bedrock" | "bedrock-mantle" | "google-vertex" | "azure" | "snowflake" | "coreweave" | "cloudflare-workers-ai" | "nvidia"
+    )
+}
+
 /// Whether a row names the model's provider after it: not when the model
 /// comes from its own maker (Opus from Anthropic).
 pub fn shows_provider(choice: &ModelChoice) -> bool {

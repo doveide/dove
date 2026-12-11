@@ -714,7 +714,7 @@ impl Render for FirstRun {
                 let content = self.render_connect(window, cx);
                 self.render_page(
                     "Connect a model",
-                    "Agents need at least one. Use your own API key, or run models on this computer for free. You pay the provider directly; Dove adds nothing.",
+                    "Agents need at least one. Sign in with a subscription, use your own API key, or run models on this computer for free. You pay the provider directly; Dove adds nothing.",
                     580.,
                     content,
                     cx,

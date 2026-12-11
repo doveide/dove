@@ -196,27 +196,34 @@ pub(super) fn window_modal(name: &'static str, top: Pixels, width: Pixels, view:
 enum Category {
     All,
     Popular,
+    Subscriptions,
     Cloud,
     Gateways,
     Local,
     BigClouds,
 }
 
-const CATEGORIES: [(Category, &str); 6] = [
+const CATEGORIES: [(Category, &str); 7] = [
     (Category::All, "All"),
     (Category::Popular, "Popular"),
+    (Category::Subscriptions, "Subscriptions"),
     (Category::Cloud, "Cloud APIs"),
     (Category::Gateways, "Gateways"),
     (Category::Local, "On this computer"),
     (Category::BigClouds, "Big clouds"),
 ];
 
-/// Popular, in the order the catalog lists them: API keys first, then the
-/// subscriptions.
+/// Popular, in the order the catalog lists them: top subscriptions and APIs
+/// both above the fold, then gateways and local servers.
 const POPULAR: &[&str] = &[
+    "anthropic",
+    "openai-codex",
     "anthropic-api",
     "openai",
     "google",
+    "google-gemini-cli",
+    "github-copilot",
+    "cursor",
     "openrouter",
     "groq",
     "mistral",
@@ -224,12 +231,41 @@ const POPULAR: &[&str] = &[
     "xai",
     "ollama",
     "lm-studio",
-    "anthropic",
-    "openai-codex",
 ];
 
-const BIG_CLOUDS: &[&str] =
-    &["amazon-bedrock", "bedrock-mantle", "google-vertex", "azure", "snowflake", "coreweave", "cloudflare-workers-ai", "nvidia"];
+/// Paired API-key and subscription providers so Connect can switch directly
+/// between them without going back to the catalog.
+/// `(provider_id, target_id, question, action_label)`.
+const PAIRED_PROVIDERS: [(&str, &str, &str, &str); 11] = [
+    ("anthropic-api", "anthropic", "Have Claude Pro or Max?", "Sign in with your plan instead"),
+    ("anthropic", "anthropic-api", "Using an Anthropic Console API key?", "Paste an API key instead"),
+    ("openai", "openai-codex", "Have ChatGPT Plus or Pro?", "Sign in with your plan instead"),
+    ("openai-codex", "openai", "Using an OpenAI API key?", "Paste an API key instead"),
+    ("openai-codex-device", "openai", "Using an OpenAI API key?", "Paste an API key instead"),
+    ("google", "google-gemini-cli", "Have a Google account?", "Sign in with Gemini CLI instead"),
+    ("google-gemini-cli", "google", "Using a Gemini API key?", "Paste an API key instead"),
+    ("xai", "xai-oauth", "Have SuperGrok or X Premium+?", "Sign in with your plan instead"),
+    ("xai-oauth", "xai", "Using an xAI API key?", "Paste an API key instead"),
+    ("zai", "zai-coding-plan", "Have a Z.AI Coding Plan?", "Sign in with your account instead"),
+    ("zai-coding-plan", "zai", "Using a Z.AI API key?", "Paste an API key instead"),
+];
+
+fn paired_provider(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    PAIRED_PROVIDERS.iter().find(|(source, ..)| *source == id).map(|&(_, target, question, action)| (target, question, action))
+}
+
+/// Billing label shown beside a provider's description in Connect and Models.
+fn price_label(info: &Provider) -> Option<&'static str> {
+    if info.local {
+        Some("free")
+    } else if info.is_subscription_only() {
+        Some("included in plan")
+    } else if info.has_subscription() {
+        Some("plan or pay per use")
+    } else {
+        dove_llm::catalog::spec::providers().get(info.id()).map(|_| "pay per use")
+    }
+}
 
 /// How many models "Show the 20 most used instead" shows of a gateway.
 const MOST_USED: usize = 20;
@@ -237,8 +273,9 @@ const MOST_USED: usize = 20;
 /// What a provider offers, in a few words.
 fn description(provider: &Provider) -> String {
     let known = match &**provider.id() {
-        "anthropic" | "anthropic-api" => Some("Claude models"),
-        "openai" => Some("GPT and o-series models"),
+        "anthropic" => Some("Claude models with your Pro or Max plan"),
+        "anthropic-api" => Some("Claude models · API key"),
+        "openai" => Some("GPT and o-series models · API key"),
         "openai-codex" | "openai-codex-device" => Some("GPT models with your ChatGPT plan"),
         "google" => Some("Gemini models, with a free tier"),
         "google-gemini-cli" => Some("Gemini models with your Google account"),
@@ -246,8 +283,14 @@ fn description(provider: &Provider) -> String {
         "groq" => Some("Very fast open models"),
         "mistral" => Some("Mistral and Codestral"),
         "deepseek" => Some("DeepSeek V3 and R1"),
-        "xai" | "xai-oauth" => Some("Grok models"),
+        "xai" => Some("Grok models · API key"),
+        "xai-oauth" => Some("Grok models with SuperGrok or X Premium+"),
         "github-copilot" => Some("Models with your Copilot plan"),
+        "cursor" => Some("Claude, GPT and more with your Cursor plan"),
+        "perplexity" => Some("Models with your Perplexity plan"),
+        "kimi-code" => Some("Kimi models with your Kimi Code plan"),
+        "zai-coding-plan" => Some("GLM models with your Z.AI coding plan"),
+        "muse-code" => Some("Models with your Muse Code plan"),
         "cerebras" | "sambanova" => Some("Very fast open models"),
         "together" | "fireworks" | "deepinfra" | "novita" => Some("Open models, pay per use"),
         "amazon-bedrock" => Some("Claude, Llama and more on AWS"),
@@ -258,6 +301,7 @@ fn description(provider: &Provider) -> String {
     match known {
         Some(text) => text.to_string(),
         None if provider.local => "Run open models on this computer".to_string(),
+        None if provider.is_subscription_only() => "Sign in with your account".to_string(),
         None if provider.models == 1 => "1 model".to_string(),
         None if provider.models > 0 => format!("{} models", provider.models),
         None => "Models through an API key".to_string(),
@@ -270,23 +314,34 @@ fn category_of(provider: &Provider) -> Category {
         Category::Local
     } else if ui::is_gateway(id) {
         Category::Gateways
-    } else if BIG_CLOUDS.contains(&id) {
+    } else if ui::is_big_cloud(id) {
         Category::BigClouds
+    } else if provider.is_subscription_only() {
+        Category::Subscriptions
     } else {
         Category::Cloud
     }
 }
 
 fn in_category(provider: &Provider, category: Category) -> bool {
+    let id = &**provider.id();
     match category {
         Category::All => true,
-        Category::Popular => POPULAR.contains(&&**provider.id()),
+        Category::Popular => POPULAR.contains(&id),
+        Category::Subscriptions => provider.has_subscription(),
         category => category_of(provider) == category,
     }
 }
 
 fn matches_query(provider: &Provider, query: &str) -> bool {
-    let haystack = format!("{} {} {}", provider.entry.name, provider.id(), description(provider)).to_lowercase();
+    let extra = if provider.has_subscription() {
+        "subscription plan oauth sign in login"
+    } else if provider.signs_in() {
+        "sign in login"
+    } else {
+        ""
+    };
+    let haystack = format!("{} {} {} {extra}", provider.entry.name, provider.id(), description(provider)).to_lowercase();
     query.split_whitespace().all(|word| haystack.contains(&word.to_lowercase()))
 }
 
@@ -1038,11 +1093,18 @@ impl ProviderDialog {
                             .gap(px(2.))
                             .child(
                                 div()
-                                    .text_size(px(13.))
-                                    .line_height(px(16.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.text)
-                                    .child(provider.entry.name.clone()),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .line_height(px(16.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.text)
+                                            .child(provider.entry.name.clone()),
+                                    )
+                                    .when(provider.has_subscription(), |this| this.child(providers::name_tag("subscription", t))),
                             )
                             .child(
                                 div()
@@ -1185,8 +1247,7 @@ impl ProviderDialog {
     fn provider_head(info: &Provider, t: &Tokens) -> Div {
         // A server you added yourself (models.yml, not the catalog) has no
         // price dove knows: its line only counts its models.
-        let price = if info.local { Some("free") } else { dove_llm::catalog::spec::providers().get(info.id()).map(|_| "pay per use") };
-        let line = match price {
+        let line = match price_label(info) {
             Some(price) => format!("{} · {price}", description(info)),
             None => description(info),
         };
@@ -1269,9 +1330,11 @@ impl ProviderDialog {
                                 .text_size(px(11.5))
                                 .line_height(px(15.))
                                 .text_color(t.text_muted)
-                                .child(match info.entry.methods.get(index) {
-                                    Some(Method::Device) => "Enter a code on its page; your plan pays.",
-                                    _ => "Opens its page in your browser; your plan pays.",
+                                .child(match (info.entry.methods.get(index), info.has_subscription()) {
+                                    (Some(Method::Device), true) => "Enter a code on its page; your plan pays.",
+                                    (Some(Method::Device), false) => "Enter a code on its page to connect your account.",
+                                    (_, true) => "Opens its page in your browser; your plan pays.",
+                                    (_, false) => "Follow the prompts to connect your account.",
                                 })
                                 .into_any_element(),
                         ),
@@ -1390,6 +1453,47 @@ impl ProviderDialog {
             Some(_) => self.login.is_none(),
             None => false,
         } && !self.busy;
+        let warning = info.entry.warning.clone().map(|text| {
+            div()
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .w_full()
+                .px(px(12.))
+                .py(px(9.))
+                .rounded(px(8.))
+                .bg(with_alpha(t.yellow, 0x18))
+                .border_1()
+                .border_color(with_alpha(t.yellow, 0x4d))
+                .child(Icon::new(IconName::TriangleAlert).size(px(14.)).text_color(t.yellow).mt(px(1.)).flex_none())
+                .child(div().flex_1().min_w_0().text_size(px(12.)).line_height(px(17.)).text_color(t.text).child(text))
+        });
+        let paired = (!self.busy && self.login.is_none())
+            .then(|| paired_provider(info.id()).filter(|(target, ..)| providers::provider(target, cx).is_some()))
+            .flatten()
+            .map(|(target, question, action)| {
+                let target: Arc<str> = target.into();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_muted).child(question))
+                    .child(
+                        div()
+                            .id("connect-switch-paired")
+                            .text_size(px(12.))
+                            .line_height(px(15.))
+                            .text_color(t.blue)
+                            .cursor_pointer()
+                            .hover(|this| this.underline())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if !this.busy && this.login.is_none() {
+                                    this.enter(Dialog::Connect(target.clone()), window, cx);
+                                }
+                            }))
+                            .child(action),
+                    )
+            });
         let _ = window;
         div().flex().flex_col().w_full().child(self.head(format!("Connect {}", info.entry.name).into(), self.from_catalog, t, cx)).child(
             div()
@@ -1401,7 +1505,9 @@ impl ProviderDialog {
                 .px(px(22.))
                 .pb(px(16.))
                 .child(Self::provider_head(&info, t))
+                .children(warning)
                 .children(options)
+                .children(paired)
                 .when(info.key_help().is_some(), |this| {
                     this.child(
                         div()
@@ -2037,5 +2143,81 @@ mod tests {
         };
         assert_eq!(maker_of(&choice("openrouter/google/gemini-3-flash")).as_deref(), Some("google"));
         assert_eq!(maker_of(&choice("groq/llama-3.3-70b")), None);
+    }
+
+    #[test]
+    fn subscriptions_are_categorized_priced_and_paired() {
+        let specs = dove_llm::catalog::spec::providers();
+        let make = |id: &str| {
+            let entry = crate::ai::sheet::providers::roster::Entry::from_spec(specs.get(id).expect(id));
+            Provider {
+                local: crate::ai::is_local_provider(&entry.id),
+                entry,
+                models: 0,
+                base_url: String::new(),
+                key_hint: None,
+                login: false,
+                env_var: None,
+            }
+        };
+        let codex = make("openai-codex");
+        let claude = make("anthropic");
+        let claude_api = make("anthropic-api");
+        let openai = make("openai");
+        let mistral = make("mistral");
+        let ollama = make("ollama");
+        let snowflake = make("snowflake");
+        let cf_workers = make("cloudflare-workers-ai");
+        let cf_gateway = make("cloudflare-ai-gateway");
+        let kilo = make("kilo");
+        let xiaomi = make("xiaomi");
+        let openrouter = make("openrouter");
+
+        assert_eq!(category_of(&codex), Category::Subscriptions);
+        assert_eq!(category_of(&claude), Category::Subscriptions);
+        assert_eq!(category_of(&claude_api), Category::Cloud);
+        assert_eq!(category_of(&snowflake), Category::BigClouds);
+        assert_eq!(category_of(&cf_workers), Category::BigClouds);
+        assert_eq!(category_of(&cf_gateway), Category::Gateways);
+        assert_eq!(category_of(&kilo), Category::Gateways);
+        assert_eq!(category_of(&xiaomi), Category::Cloud);
+        assert!(in_category(&codex, Category::Subscriptions));
+        assert!(in_category(&claude, Category::Subscriptions));
+        assert!(in_category(&mistral, Category::Subscriptions));
+        assert!(in_category(&mistral, Category::Cloud));
+        assert!(!in_category(&openai, Category::Subscriptions));
+        assert!(!in_category(&ollama, Category::Subscriptions));
+        assert!(!in_category(&snowflake, Category::Subscriptions));
+        assert!(!in_category(&cf_workers, Category::Subscriptions));
+        assert!(!in_category(&cf_gateway, Category::Subscriptions));
+        assert!(!in_category(&kilo, Category::Subscriptions));
+        assert!(!in_category(&xiaomi, Category::Subscriptions));
+        assert!(!in_category(&openrouter, Category::Subscriptions));
+
+        assert_eq!(price_label(&codex), Some("included in plan"));
+        assert_eq!(price_label(&claude), Some("included in plan"));
+        assert_eq!(price_label(&mistral), Some("plan or pay per use"));
+        assert_eq!(price_label(&claude_api), Some("pay per use"));
+        assert_eq!(price_label(&snowflake), Some("pay per use"));
+        assert_eq!(price_label(&cf_workers), Some("pay per use"));
+        assert_eq!(price_label(&cf_gateway), Some("pay per use"));
+        assert_eq!(price_label(&kilo), Some("pay per use"));
+        assert_eq!(price_label(&xiaomi), Some("pay per use"));
+        assert_eq!(price_label(&ollama), Some("free"));
+
+        assert_eq!(paired_provider("openai").map(|(target, ..)| target), Some("openai-codex"));
+        assert_eq!(paired_provider("openai-codex").map(|(target, ..)| target), Some("openai"));
+        assert_eq!(paired_provider("anthropic-api").map(|(target, ..)| target), Some("anthropic"));
+        assert_eq!(paired_provider("anthropic").map(|(target, ..)| target), Some("anthropic-api"));
+        assert_eq!(paired_provider("google").map(|(target, ..)| target), Some("google-gemini-cli"));
+
+        assert!(matches_query(&codex, "subscription"));
+        assert!(matches_query(&claude, "plan"));
+        assert!(matches_query(&mistral, "subscription"));
+        assert!(!matches_query(&snowflake, "subscription"));
+        assert!(!matches_query(&xiaomi, "subscription"));
+        assert!(!matches_query(&kilo, "subscription"));
+        assert!(POPULAR.iter().take(4).any(|id| *id == "anthropic"));
+        assert!(POPULAR.iter().take(4).any(|id| *id == "openai-codex"));
     }
 }
