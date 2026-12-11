@@ -83,7 +83,21 @@ fn agent_nodes_become_definitions_with_their_grants_children_and_limits() {
     assert_eq!(cpp.def.system_prompt, "Keep the engine's coding style. Build before you report.");
     assert_eq!(
         cpp.def.tools.as_deref().unwrap(),
-        ["read", "search", "files", "plan", "show_image", "lsp", "bash", "service", "build", "write", "edit"]
+        [
+            "read",
+            "search",
+            "files",
+            "plan",
+            "show_image",
+            "lsp",
+            "memory_recall",
+            "memory_read",
+            "bash",
+            "service",
+            "build",
+            "write",
+            "edit"
+        ]
     );
     assert_eq!(cpp.host_tools, ["debug"]);
     assert!(!cpp.read_only_lsp && cpp.def.isolated && cpp.merge == Some(MergeMode::Patch));
@@ -96,7 +110,10 @@ fn agent_nodes_become_definitions_with_their_grants_children_and_limits() {
 
     let summarizer = compiled.agent("n6").unwrap();
     assert!(summarizer.read_only_lsp && summarizer.def.mcp);
-    assert_eq!(summarizer.def.tools.as_deref().unwrap(), ["read", "search", "files", "plan", "show_image", "lsp"]);
+    assert_eq!(
+        summarizer.def.tools.as_deref().unwrap(),
+        ["read", "search", "files", "plan", "show_image", "lsp", "memory_recall", "memory_read"]
+    );
     assert!(summarizer.mcp.allows("ida", "decompile") && !summarizer.mcp.allows("ida", "patch_bytes"));
     assert!(summarizer.def.output.is_some(), "its structured result");
     assert_eq!(summarizer.def.thinking, Some(dove_llm::Effort::Low));

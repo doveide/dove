@@ -287,6 +287,13 @@ impl Log {
             Log::Memory { .. } => None,
         }
     }
+
+    fn store(&self) -> Option<&Arc<SessionStore>> {
+        match self {
+            Log::Store { store, .. } => Some(store),
+            Log::Memory { .. } => None,
+        }
+    }
 }
 
 /// What a tool thread can reach.
@@ -2723,8 +2730,15 @@ impl Agent {
                 // agent handed an assignment gets what it needs in that.
                 let first = self.child.is_none() && self.log.context().is_ok_and(|context| context.messages.is_empty());
                 let digest = (first && self.shared.live_settings().file_list).then(|| crate::prompt::digest::digest(&self.cwd));
+                let memory = first
+                    .then(|| {
+                        let store = self.log.store()?;
+                        let trusted = crate::permissions::trust::trusted(Some(&self.shared.agent_dir), &self.cwd);
+                        crate::memory::build_ledger(store, &self.cwd, dove_os::paths::config_dir().as_deref(), trusted)
+                    })
+                    .flatten();
                 self.open_turn();
-                self.add_user_input_with(input, digest);
+                self.add_user_input_with(input, digest, memory);
             }
             // The turn dove's closing cut off goes on: its start is saved,
             // and what the model reads of it ([`Self::go_on`]).
@@ -2865,6 +2879,7 @@ impl Agent {
                     closed_with_reply = false;
                 }
                 if self.abort.is_aborted() || after.stop || stalled {
+                    self.schedule_memory_consolidation();
                     return TurnEnd::Aborted;
                 }
             } else if !calls.is_empty() {
@@ -2929,7 +2944,21 @@ impl Agent {
                 self.add_user(reminder);
                 continue;
             }
+            self.schedule_memory_consolidation();
             return TurnEnd::Done;
+        }
+    }
+
+    fn schedule_memory_consolidation(&self) {
+        if self.child.is_none()
+            && let (Some(store), Some(id)) = (self.log.store(), self.log.session())
+        {
+            crate::memory::sleep::schedule_consolidation(
+                store.clone(),
+                self.cwd.clone(),
+                id.clone(),
+                crate::memory::sleep::DEFAULT_DAILY_CAP_USD,
+            );
         }
     }
 
@@ -3069,10 +3098,19 @@ impl Agent {
                     _ => return self.fail(error),
                 },
             };
-            let messages = match self.log.context() {
+            let mut messages = match self.log.context() {
                 Ok(context) => context.messages,
                 Err(error) => return self.fail(format!("Can't rebuild the session: {error:#}")),
             };
+            let prune_report = crate::memory::prune::prune_request_messages(&mut messages, model.context_window);
+            if prune_report.pruned_outputs > 0 {
+                log::debug!(
+                    "memory tier-1 pruned {} superseded read(s), saved {} chars ({}% ctx)",
+                    prune_report.pruned_outputs,
+                    prune_report.saved_chars,
+                    prune_report.utilization_pct
+                );
+            }
             let context = Context { system: self.system.clone(), messages, tools: self.tools.iter().map(|tool| tool.spec()).collect() };
             // Another agent was told to come back later: this one would be too.
             if let Some(wait) = self.shared.held_for(&model, &auth) {
@@ -5314,7 +5352,7 @@ impl Agent {
 
     /// Save a user message (its attachments read in) and show it.
     fn add_user_input(&mut self, input: UserInput) {
-        self.add_user_input_with(input, None);
+        self.add_user_input_with(input, None, None);
     }
 
     /// The messages the user sent mid-step, delivered now.
@@ -5325,10 +5363,14 @@ impl Agent {
     }
 
     /// [`Self::add_user_input`], the message opening with `digest` (the
-    /// project's, [`crate::prompt::digest`]): the model reads it, the chat
+    /// project's, [`crate::prompt::digest`]) and `memory` (the code-anchored
+    /// decision ledger, [`crate::memory`]): the model reads them, the chat
     /// and the session's history show the user's text alone.
-    fn add_user_input_with(&mut self, input: UserInput, digest: Option<String>) {
+    fn add_user_input_with(&mut self, input: UserInput, digest: Option<String>, memory: Option<String>) {
         let mut content = user_content(&input.text, &input.attachments);
+        if let Some(memory) = memory {
+            content.insert(0, Content::Text { text: memory, text_signature: None });
+        }
         if let Some(digest) = digest {
             content.insert(0, Content::Text { text: digest, text_signature: None });
         }
@@ -6076,7 +6118,7 @@ pub(crate) fn split_user_content(content: &[Content]) -> (String, Vec<Attachment
         let marked = |prefix: &str| text.strip_prefix(prefix).and_then(|rest| rest.strip_suffix(']'));
         if let Some(path) = marked(ATTACHED_IMAGE).or_else(|| marked(ATTACHED_FILE)) {
             attachments.push(Attachment::from_path(path));
-        } else if marked(ATTACHMENT_FAILED).is_none() && !crate::prompt::digest::is_digest(text) {
+        } else if marked(ATTACHMENT_FAILED).is_none() && !crate::prompt::digest::is_digest(text) && !crate::memory::is_memory(text) {
             texts.push(text.as_str());
         }
     }

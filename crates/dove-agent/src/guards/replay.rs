@@ -156,7 +156,9 @@ pub fn turns_of(entries: &[Entry]) -> Vec<Turn> {
                 let own: Vec<Content> = user
                     .content
                     .iter()
-                    .filter(|block| !matches!(block, Content::Text { text, .. } if crate::prompt::digest::is_digest(text)))
+                    .filter(|block| {
+                        !matches!(block, Content::Text { text, .. } if crate::prompt::digest::is_digest(text) || crate::memory::is_memory(text))
+                    })
                     .cloned()
                     .collect();
                 turns.push(Turn { user: text_of(&own), steps: Vec::new() });

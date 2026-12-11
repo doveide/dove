@@ -266,6 +266,8 @@ impl Shared {
                     let mode = self.live.read().unwrap_or_else(PoisonError::into_inner).edit_mode;
                     *tool = Arc::new(crate::tools::edit::EditTool::with_mode(mode));
                 }
+                "memory_recall" => *tool = Arc::new(crate::tools::memory::MemoryRecallTool::new(Some(self.sessions.clone()))),
+                "memory_read" => *tool = Arc::new(crate::tools::memory::MemoryReadTool::new(Some(self.sessions.clone()))),
                 _ => {}
             }
         }

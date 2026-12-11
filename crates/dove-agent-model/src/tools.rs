@@ -41,6 +41,11 @@ pub fn tool_kind(name: &str, args: &Value) -> ToolKind {
         // A device write (`xd://` tool dispatch, `proc://` control) runs something.
         "write" if str_arg(args, "path").is_some_and(is_internal_url) => ToolKind::Execute,
         "read" => ToolKind::Read,
+        "memory_recall" => ToolKind::Search,
+        "memory_read" => match str_arg(args, "action") {
+            Some("save" | "obsolete") => ToolKind::Edit,
+            _ => ToolKind::Read,
+        },
         "write" | "edit" | "ast_edit" | "notebook" => ToolKind::Edit,
         // dove's `lsp`: a rename or an applied code action writes files.
         "lsp"
