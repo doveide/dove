@@ -371,9 +371,11 @@ impl Call {
         if summarized || view.needs_artifact() {
             captured.save();
         }
+        let mut unchanged_check = false;
         if let (Some(rerun), End::Exited(_)) = (&rerun, &ran.end) {
             let same = cx.checks.after(rerun, &view.body);
             if let Some(step) = rerun.unchanged_since {
+                unchanged_check = same;
                 let note = format!("Unchanged since the run at step {step}: same files, same result expected.");
                 view = if same {
                     View { body: format!("{note} Same output as then."), ..View::default() }
@@ -437,6 +439,10 @@ impl Call {
         }
 
         let mut footers = footers(&view, &id, captured.artifact.is_some());
+        let check_failed = failed || check_footers.iter().any(|footer| footer.contains("exited with code "));
+        if exited && let Some(delta) = checks::causal_delta(&self.line, printed(&captured), check_failed, unchanged_check) {
+            footers.insert(0, delta);
+        }
         footers.splice(0..0, check_footers);
         let text = compose(&ran, kept.as_deref(), self.timeout, &view.body, &notices, &footers);
         let mut output = ToolOutput {

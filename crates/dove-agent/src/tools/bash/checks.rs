@@ -95,6 +95,74 @@ static FAILED_WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bfailed\b")
 /// A count of failed tests in a run's output.
 static FAILED_COUNT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b([1-9]\d*)\s+(failed|failing)\b").expect("failed-count pattern"));
 
+/// A count of passed tests in a run's output.
+static PASSED_COUNT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(\d+)\s+(passed|passing)\b").expect("passed-count pattern"));
+
+/// Structured causal delta footer for a check run (tests/build pass/fail counts
+/// and whether the tree was unchanged since the previous identical check).
+pub(crate) fn causal_delta(command: &str, output: &str, failed: bool, unchanged: bool) -> Option<String> {
+    if !is_check(command) {
+        return None;
+    }
+    let output_failed = reports_failure(output);
+    let any_failed = failed || output_failed;
+    // For piped/compound commands (e.g. `cargo test | tail -n 1`) whose outer
+    // exit code is 0, don't claim `passed` unless we actually observed test counts
+    // or failure signals.
+    if !is_whole_check(command) && !any_failed {
+        let mut passed_total: usize = 0;
+        let mut failed_total: usize = 0;
+        let mut saw_counts = false;
+        collect_summary_counts(output, &mut passed_total, &mut failed_total, &mut saw_counts);
+        if !saw_counts {
+            return None;
+        }
+        let status = if failed_total > 0 { "failed" } else { "passed" };
+        return Some(format!("[delta: tests_delta={status} ({passed_total} passed, {failed_total} failed), unchanged={unchanged}]"));
+    }
+    if unchanged {
+        let status = if any_failed { "failed" } else { "passed" };
+        return Some(format!("[delta: check_delta={status}, unchanged=true]"));
+    }
+    let mut passed_total: usize = 0;
+    let mut failed_total: usize = 0;
+    let mut saw_counts = false;
+    collect_summary_counts(output, &mut passed_total, &mut failed_total, &mut saw_counts);
+    let status = if any_failed || failed_total > 0 { "failed" } else { "passed" };
+    if saw_counts {
+        Some(format!("[delta: tests_delta={status} ({passed_total} passed, {failed_total} failed), unchanged={unchanged}]"))
+    } else {
+        Some(format!("[delta: check_delta={status}, unchanged={unchanged}]"))
+    }
+}
+
+fn collect_summary_counts(output: &str, passed_total: &mut usize, failed_total: &mut usize, saw_counts: &mut bool) {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if !SUMMARY.is_match(trimmed) {
+            continue;
+        }
+        // Jest/Vitest print both `Test Suites:` / `Test Files:` and `Tests:`;
+        // skip suite/file rollup lines so individual test counts aren't doubled.
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("test suites:") || lower.starts_with("test files:") {
+            continue;
+        }
+        for cap in PASSED_COUNT.captures_iter(trimmed) {
+            if let Ok(n) = cap[1].parse::<usize>() {
+                *passed_total = passed_total.saturating_add(n);
+                *saw_counts = true;
+            }
+        }
+        for cap in FAILED_COUNT.captures_iter(trimmed) {
+            if let Ok(n) = cap[1].parse::<usize>() {
+                *failed_total = failed_total.saturating_add(n);
+                *saw_counts = true;
+            }
+        }
+    }
+}
+
 /// Timings and artifact ids: what differs between two runs of the same
 /// checks on the same files.
 static VOLATILE: LazyLock<Regex> = LazyLock::new(|| {
@@ -691,5 +759,26 @@ mod tests {
         std::fs::write(dir.path().join("a.txt"), "two!").unwrap();
         assert_eq!(runs.before(dir.path(), "pytest").unchanged_since, None);
         assert_eq!(runs.before(dir.path(), "cargo test").unchanged_since, None, "another command has no run yet");
+    }
+
+    #[test]
+    fn causal_delta_summarizes_test_counts_and_unchanged_state() {
+        assert_eq!(
+            causal_delta("cargo test", "test result: ok. 28 passed; 0 failed; 0 ignored", false, false).as_deref(),
+            Some("[delta: tests_delta=passed (28 passed, 0 failed), unchanged=false]")
+        );
+        assert_eq!(
+            causal_delta("pytest -q", "2 failed, 10 passed in 0.4s", true, true).as_deref(),
+            Some("[delta: check_delta=failed, unchanged=true]")
+        );
+        assert_eq!(
+            causal_delta("pytest -q", "2 failed, 10 passed in 0.4s", true, false).as_deref(),
+            Some("[delta: tests_delta=failed (10 passed, 2 failed), unchanged=false]")
+        );
+        assert_eq!(
+            causal_delta("cargo check", "Finished dev profile", false, false).as_deref(),
+            Some("[delta: check_delta=passed, unchanged=false]")
+        );
+        assert_eq!(causal_delta("ls -la", "Cargo.toml", false, false), None);
     }
 }

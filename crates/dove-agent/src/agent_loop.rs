@@ -348,7 +348,7 @@ enum Block {
 }
 
 enum Streamed {
-    Done(AssistantMessage),
+    Done(AssistantMessage, Vec<Json>, Vec<Json>),
     Aborted(AssistantMessage),
     /// A guard cut it before its calls could run: what streamed so far,
     /// and the items it showed.
@@ -2913,6 +2913,14 @@ impl Agent {
                 self.persist(EntryBody::CustomMessage { custom_type: PLAN_REMINDER.into(), content: reminder });
                 continue;
             }
+            // Pre-finish deterministic check gate: catch post-edit conclusions
+            // where code changed and no passing build/test check ran since.
+            if self.child.is_none()
+                && let Some(reminder) = self.settled.unchecked_edit_reminder(&self.cwd)
+            {
+                self.persist(EntryBody::CustomMessage { custom_type: UNCHECKED_REMINDER.into(), content: reminder });
+                continue;
+            }
             if let Some(child) = &mut self.child
                 && child.reminders < MAX_YIELD_REMINDERS
             {
@@ -3102,7 +3110,7 @@ impl Agent {
                 }
                 None => self.stream(&model, context, auth.clone()),
             };
-            let mut message = match streamed {
+            let (mut message, repaired, salvaged) = match streamed {
                 // So is one dove's closing cut off: the turn stays open.
                 Streamed::Aborted(mut message) if look.is_some() || self.cut_off() => {
                     self.estimate_unreported(&model, prompt, &mut message);
@@ -3114,9 +3122,9 @@ impl Agent {
                     self.finish_aborted(&model, message);
                     return Step::Aborted;
                 }
-                Streamed::Done(mut message) => {
+                Streamed::Done(mut message, repaired, salvaged) => {
                     self.estimate_unreported(&model, prompt, &mut message);
-                    message
+                    (message, repaired, salvaged)
                 }
                 // A guard cut it: dropped (its cost counted), the correction
                 // added, requested again.
@@ -3150,10 +3158,6 @@ impl Agent {
                 self.reconcile(&BTreeMap::new(), &message);
             }
             if message.stop_reason != StopReason::Error {
-                // Arguments that came as broken JSON, repaired where that fits
-                // (not a reply cut short: its calls don't run).
-                let runs = matches!(message.stop_reason, StopReason::ToolUse | StopReason::Stop);
-                let repaired = if runs { self.repair_calls(&mut message) } else { Vec::new() };
                 // Guards decide before anything of it runs or is kept.
                 match self.guard_response(&model, &mut message, false, Vec::new()) {
                     Guarded::Go => {}
@@ -3174,6 +3178,9 @@ impl Agent {
                 self.persist(EntryBody::Message { message: Message::Assistant(message.clone()) });
                 for data in repaired {
                     self.persist(EntryBody::Custom { custom_type: ARGS_REPAIRED_ENTRY.into(), data });
+                }
+                for data in salvaged {
+                    self.persist(EntryBody::Custom { custom_type: ARGS_SALVAGED_ENTRY.into(), data });
                 }
                 self.guard_spent(&message);
                 return Step::Message(message);
@@ -3505,8 +3512,17 @@ impl Agent {
             }
             match message {
                 Inbox::Stream(id, StreamEvent::Done(mut message)) if id == request => {
-                    // DeepSeek tool-call markup the stream couldn't heal is not
-                    // kept: replayed, it teaches the model to write calls as text.
+                    // Repair broken tool JSON and salvage unambiguous leaked
+                    // tool-call markup BEFORE `remove_dsml_leak`, `unique_ids`,
+                    // and `reconcile` so DSML salvage is reachable, salvaged
+                    // ids stay session-unique, and the live UI reflects the
+                    // cleaned text + salvaged tool items.
+                    let runs = matches!(message.stop_reason, StopReason::ToolUse | StopReason::Stop);
+                    let model_key = format!("{}/{}", model.provider, model.id);
+                    let (repaired, salvaged) = if runs { self.repair_calls(&mut message, &model_key) } else { (Vec::new(), Vec::new()) };
+                    // DeepSeek tool-call markup the stream couldn't heal or
+                    // salvage is not kept: replayed, it teaches the model to
+                    // write calls as text.
                     let target = dove_llm::is_dsml_leak_target(model);
                     let tool = if target { crate::guards::behaviour::dsml_tool(&text_of(&message.content)) } else { None };
                     let leaked = target && dove_llm::remove_dsml_leak(&mut message);
@@ -3526,7 +3542,11 @@ impl Agent {
                     if shown {
                         self.reconcile(&blocks, &message);
                     }
-                    return if message.stop_reason == StopReason::Aborted { Streamed::Aborted(message) } else { Streamed::Done(message) };
+                    return if message.stop_reason == StopReason::Aborted {
+                        Streamed::Aborted(message)
+                    } else {
+                        Streamed::Done(message, repaired, salvaged)
+                    };
                 }
                 Inbox::Stream(id, event) if id == request => match event {
                     StreamEvent::TextDelta { index, delta } => {
@@ -3709,6 +3729,16 @@ impl Agent {
                     self.tool_items.insert(id.clone(), call);
                 }
                 _ => {}
+            }
+        }
+        // Clear any streamed text block that was removed from the final message
+        // (for instance when leaked tool-call markup was salvaged into a tool call).
+        for (&index, block) in blocks {
+            if let Block::Text { item, text: shown } = block
+                && !shown.is_empty()
+                && !matches!(message.content.get(index), Some(Content::Text { .. }))
+            {
+                (self.emit)(Event::ItemUpdated(Item::Assistant { id: item.clone(), text: String::new() }));
             }
         }
     }
@@ -4205,12 +4235,16 @@ impl Agent {
     }
 
     /// Calls whose arguments came as text (JSON that didn't parse) that a
-    /// repair makes fit their tool's schema run repaired, and are kept so:
-    /// what each repair fixed, for the session's record.
-    fn repair_calls(&self, message: &mut AssistantMessage) -> Vec<Json> {
+    /// repair makes fit their tool's schema run repaired, and are kept so;
+    /// unambiguous leaked `<tool_call>` / `<invoke>` markup in prose is
+    /// salvaged in-flight when no structured tool call was emitted.
+    fn repair_calls(&self, message: &mut AssistantMessage, model: &str) -> (Vec<Json>, Vec<Json>) {
         let mut records = Vec::new();
+        let mut salvaged = Vec::new();
+        let mut has_calls = false;
         for block in &mut message.content {
             let Content::ToolCall { id, name, arguments: args, .. } = block else { continue };
+            has_calls = true;
             let Json::String(raw) = &*args else { continue };
             let Some(repaired) = arguments::repair(raw) else { continue };
             if !self.fits_call(name, &repaired.value) {
@@ -4220,7 +4254,38 @@ impl Agent {
             records.push(arguments::record(id, name, &repaired.fixes));
             *args = repaired.value;
         }
-        records
+        if !has_calls {
+            let callable = self.callable_names();
+            let mut salvaged_blocks: Vec<Content> = Vec::new();
+            let mut salvaged_count = 0usize;
+            let mut used_ids: HashSet<String> = self.call_ids.clone();
+            for block in &mut message.content {
+                let Content::Text { text, .. } = block else { continue };
+                let Some((cleaned, calls)) = arguments::salvage_markup(text, &callable) else { continue };
+                if !calls.iter().all(|call| self.fits_call(&call.name, &call.arguments)) {
+                    continue;
+                }
+                *text = cleaned;
+                for call in calls {
+                    let id = loop {
+                        salvaged_count += 1;
+                        let candidate = format!("salvaged-{salvaged_count}");
+                        if used_ids.insert(candidate.clone()) {
+                            break candidate;
+                        }
+                    };
+                    log::debug!("salvaged leaked tool call `{}` ({id}) for {model}: {}", call.name, call.fix);
+                    salvaged.push(arguments::salvage_record(&id, &call.name, model, &[call.fix]));
+                    salvaged_blocks.push(Content::ToolCall { id, name: call.name, arguments: call.arguments, thought_signature: None });
+                }
+            }
+            if !salvaged_blocks.is_empty() {
+                message.content.retain(|block| !matches!(block, Content::Text { text, .. } if text.is_empty()));
+                message.content.extend(salvaged_blocks);
+                message.stop_reason = StopReason::ToolUse;
+            }
+        }
+        (records, salvaged)
     }
 
     /// Whether `args` fit the schema of the tool `name` (and of the tool
@@ -6040,9 +6105,11 @@ const TOOL_CARD_ENTRY: &str = "dove_tool_card";
 /// `custom_type` of the debug record of a call whose broken JSON arguments
 /// were repaired before it ran: `{ call, tool, fixes }`.
 const ARGS_REPAIRED_ENTRY: &str = "dove_args_repaired";
+const ARGS_SALVAGED_ENTRY: &str = "dove_args_salvaged";
 /// `custom_type` of the message that reminds the agent of open plan items
 /// when it ends its turn: the model reads it, the chat doesn't show it.
 const PLAN_REMINDER: &str = "dove_plan_reminder";
+const UNCHECKED_REMINDER: &str = "dove_unchecked_edits_reminder";
 
 /// `custom_type` of a chat note kept with the transcript, which a reopened
 /// chat shows again (Default team's review notes): `{ level, text }`. The
