@@ -18,7 +18,7 @@ fn provider_logo(provider: &str) -> Option<&'static str> {
     Some(match provider {
         "anthropic" | "anthropic-api" => "icons/providers/anthropic.svg",
         "openai" | "openai-codex" | "openai-codex-device" => "icons/providers/openai.svg",
-        "google" | "google-gemini-cli" | "google-antigravity" | "google-vertex" => "icons/providers/google.svg",
+        "google" | "google-gemini-cli" | "google-antigravity" | "google-vertex" | "acp" => "icons/providers/google.svg",
         "openrouter" => "icons/providers/openrouter.svg",
         "ollama" | "ollama-cloud" => "icons/providers/ollama.svg",
         _ => return None,

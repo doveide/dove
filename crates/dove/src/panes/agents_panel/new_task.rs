@@ -188,8 +188,9 @@ impl NewTask {
     }
 
     fn sync(&mut self, cx: &mut Context<Self>) {
-        let model = self.model.clone().or_else(|| tasks::default_model(cx));
-        let model = model.map(|model| {
+        let selected_model = self.model.clone().or_else(|| tasks::default_model(cx));
+        let external_cli = selected_model.as_deref().and_then(dove_agents::acp::parse_model_selector).is_some();
+        let model = selected_model.map(|model| {
             let name = tasks::model_choices(cx).into_iter().find(|choice| choice.id == model).map_or_else(
                 || SharedString::from(model.rsplit('/').next().unwrap_or(&model).to_string()),
                 |choice| SharedString::from(super::model_menu::short_name(&choice.name).to_string()),
@@ -198,7 +199,7 @@ impl NewTask {
             (name, logo)
         });
         let flow = self.flow_chip.then(|| super::flow_pick::flow_name(self.flow.as_ref(), &self.project_dir(cx), cx));
-        let look = TaskLook { permission: self.permission, model, model_fixed: false, reply: None, flow };
+        let look = TaskLook { permission: self.permission, model, model_fixed: false, reply: None, flow, external_cli };
         self.composer.update(cx, |composer, cx| composer.set_task_look(look, cx));
     }
 
