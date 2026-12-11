@@ -24,5 +24,8 @@ russh = { version = "0.65", default-features = false, features = ["ring", "rsa",
 russh-sftp = "3"
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "process", "io-util", "time", "sync", "macros"] }
 
+[dev-dependencies]
+proptest.workspace = true
+
 [lints]
 workspace = true

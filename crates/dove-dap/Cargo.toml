@@ -25,6 +25,7 @@ tar = "0.4"
 sysinfo = { version = "0.31", default-features = false, features = ["system"] }
 
 [dev-dependencies]
+proptest.workspace = true
 tempfile = "3"
 
 [lints]

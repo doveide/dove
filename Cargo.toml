@@ -138,6 +138,7 @@ dirs = "6"
 log = "0.4"
 nucleo-matcher = "0.3"
 ignore = "0.4"
+proptest = "1"
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip: floats read back exactly as written, so a payload crosses
 # Live Share unchanged (#408); without it the parser can be one bit off.
