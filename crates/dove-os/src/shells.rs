@@ -101,6 +101,16 @@ pub fn adopt_login_env() {
     imp::adopt_login_env();
 }
 
+/// If [`adopt_login_env`] loaded a stale cached login environment on Unix,
+/// refresh the cache asynchronously on a background thread. Call only once the
+/// process has committed to running (after `--help`, `--version`, and
+/// single-instance handoff checks) so short-lived CLI invocations never orphan
+/// a login shell.
+pub fn refresh_login_env_if_stale() {
+    #[cfg(unix)]
+    login::refresh_if_stale();
+}
+
 /// Whether a Linux dove was started from the desktop rather than from a
 /// terminal: no terminal on its standard input, and no `TERM` (every
 /// terminal sets it, and `dove .` hands it on).

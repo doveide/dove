@@ -90,6 +90,21 @@ impl OpenSet {
         Self { roots: vec![root], active: 0 }
     }
 
+    /// Insert an inactive project at `ix` without changing the active project.
+    /// Returns `(index, inserted)` — `inserted` is `false` when `root` was
+    /// already present so callers keep parallel `Vec<OpenProject>` aligned.
+    pub fn insert_inactive(&mut self, ix: usize, root: PathBuf) -> (usize, bool) {
+        if let Some(existing) = self.roots.iter().position(|r| same_path(r, &root)) {
+            return (existing, false);
+        }
+        let pos = ix.min(self.roots.len());
+        self.roots.insert(pos, root);
+        if self.roots.len() > 1 && pos <= self.active {
+            self.active += 1;
+        }
+        (pos, true)
+    }
+
     /// No project open.
     pub fn empty() -> Self {
         Self { roots: Vec::new(), active: 0 }
@@ -1328,5 +1343,20 @@ mod tests {
         assert!(!takes_deps(false, Some(1), 2), "a window behind it, where a clone just opened");
         assert!(takes_deps(false, None, 2), "dove is behind another app");
         assert!(takes_deps(false, Some(2), 2), "in front, before its activation is heard");
+    }
+
+    #[test]
+    fn insert_inactive_preserves_active_project_and_pill_order() {
+        let mut set = OpenSet::new(PathBuf::from("/p/active"));
+        assert_eq!(set.insert_inactive(0, PathBuf::from("/p/first")), (0, true));
+        assert_eq!(set.active(), 1);
+        assert_eq!(set.active_root(), Some(Path::new("/p/active")));
+        assert_eq!(set.insert_inactive(2, PathBuf::from("/p/last")), (2, true));
+        assert_eq!(set.active(), 1);
+        assert_eq!(set.roots(), &[PathBuf::from("/p/first"), PathBuf::from("/p/active"), PathBuf::from("/p/last")]);
+        // Duplicate insert returns the existing index with `inserted = false` and leaves order/active untouched.
+        assert_eq!(set.insert_inactive(0, PathBuf::from("/p/last")), (2, false));
+        assert_eq!(set.active(), 1);
+        assert_eq!(set.len(), 3);
     }
 }

@@ -165,6 +165,9 @@ pub struct TaskView {
     redraw_due: Cell<Option<Instant>>,
     focus_handle: FocusHandle,
     session_subscriptions: Vec<Subscription>,
+    /// Subscriptions for the currently inspected subagent worker chat, replaced
+    /// on every `open_agent` switch so prior workers don't leak observers (#498).
+    worker_subscriptions: Vec<Subscription>,
     /// The editor in front, watched for its selection.
     observed_file: Option<(EntityId, Subscription)>,
     _subscriptions: Vec<Subscription>,
@@ -239,6 +242,7 @@ impl TaskView {
             redraw_due: Cell::new(None),
             focus_handle: cx.focus_handle(),
             session_subscriptions: Vec::new(),
+            worker_subscriptions: Vec::new(),
             observed_file: None,
             _subscriptions: subscriptions,
         };
@@ -293,6 +297,7 @@ impl TaskView {
 
     fn attach(&mut self, session: Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) {
         self.session = session.clone();
+        self.worker_subscriptions.clear();
         self.session_subscriptions = vec![
             cx.subscribe_in(&session, window, Self::on_session_event),
             cx.observe(&session, |this, session, cx| {
@@ -341,12 +346,12 @@ impl TaskView {
             self.session.update(cx, |session, cx| session.watch_worker(&name, cx))
         });
         self.agent = agent;
+        // Replace (never accumulate) the watched worker's subscriptions, and
+        // handle streamed tokens incrementally via `sync_reply` rather than
+        // rebuilding the entire chat on every chunk (#498).
+        self.worker_subscriptions.clear();
         if let Some(worker) = self.agent_session.clone() {
-            self.session_subscriptions.push(cx.observe(&worker, |this, _, cx| {
-                this.rebuild(cx);
-                this.sync_composer(cx);
-                cx.notify();
-            }));
+            self.worker_subscriptions.push(cx.subscribe_in(&worker, window, Self::on_worker_event));
         }
         self.replies.clear();
         self.forget_logs();
@@ -383,6 +388,28 @@ impl TaskView {
             .as_deref()
             .and_then(|agent| tasks::find_agent(self.session.read(cx).subagents(), agent))
             .map_or_else(|| "agent".to_owned(), |agent| agent.name.clone())
+    }
+
+    fn on_worker_event(&mut self, _: &Entity<AgentSession>, event: &AgentSessionEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            AgentSessionEvent::TextAppended(ix) => {
+                if self.agent.is_some() && self.sync_reply(*ix, cx) {
+                    if let Some(row) = self.rows.iter().position(|row| *row == Row::Reply { item: *ix }) {
+                        self.list.remeasure_items(row..row + 1);
+                    }
+                    cx.notify();
+                    return;
+                }
+                self.rebuild(cx);
+            }
+            AgentSessionEvent::ItemsRemoved(range) => {
+                self.forget_from(range.start);
+                self.rebuild(cx);
+            }
+            _ => self.rebuild(cx),
+        }
+        self.sync_composer(cx);
+        cx.notify();
     }
 
     fn on_session_event(&mut self, _: &Entity<AgentSession>, event: &AgentSessionEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -532,7 +559,7 @@ impl TaskView {
     /// Bring reply `item`'s segments up to its text; false when it is not a
     /// reply the rows already show.
     fn sync_reply(&mut self, item: usize, cx: &mut Context<Self>) -> bool {
-        let Some(Item::Assistant { text, .. }) = self.session.read(cx).items().get(item).cloned() else { return false };
+        let Some(Item::Assistant { text, .. }) = self.shown().read(cx).items().get(item).cloned() else { return false };
         if !self.replies.contains_key(&item) {
             return false;
         }

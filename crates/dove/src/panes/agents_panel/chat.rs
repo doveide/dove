@@ -532,10 +532,19 @@ pub(super) fn format_tokens(tokens: u64) -> String {
 }
 
 /// A reply split into markdown and fenced code blocks, ready to draw.
+///
+/// Streaming replies advance monotonically: completed prefix spans are locked
+/// in `segments[..stable_segments]` (`&text[..stable_bytes]`) and never
+/// re-parsed or re-highlighted, while open fenced code blocks incrementally
+/// highlight only newly appended lines until the fence closes (#498).
 #[derive(Default)]
 pub(super) struct Reply {
     /// The text the segments were made from.
     applied: String,
+    /// Byte offset into `applied` where all preceding spans are closed and immutable.
+    stable_bytes: usize,
+    /// Number of leading entries in `segments` that correspond to `applied[..stable_bytes]`.
+    stable_segments: usize,
     pub segments: Vec<Segment>,
 }
 
@@ -567,8 +576,10 @@ enum Span<'a> {
     Code { info: &'a str, code: &'a str, open: bool },
 }
 
-fn spans(text: &str) -> Vec<Span<'_>> {
-    let mut spans = Vec::new();
+/// Split `text` into markdown and fenced-code spans, returning each span paired
+/// with the byte offset in `text` immediately after that span ends.
+fn spans_with_offsets(text: &str) -> Vec<(Span<'_>, usize)> {
+    let mut out = Vec::new();
     let mut text_start = 0;
     let mut offset = 0;
     let mut open: Option<(usize, &str, usize, usize)> = None; // fence len, info, start of fence line, start of body
@@ -579,28 +590,76 @@ fn spans(text: &str) -> Vec<Span<'_>> {
                 let fence = trimmed.chars().take_while(|c| *c == '`').count();
                 if fence >= 3 {
                     if text_start < offset {
-                        spans.push(Span::Text(&text[text_start..offset]));
+                        let body = &text[text_start..offset];
+                        if !body.trim().is_empty() {
+                            out.push((Span::Text(body), offset));
+                        }
                     }
                     open = Some((fence, trimmed[fence..].trim(), offset, offset + line.len()));
                 }
             }
             Some((fence, info, _, body)) => {
                 if trimmed.len() >= fence && trimmed.chars().all(|c| c == '`') {
-                    spans.push(Span::Code { info, code: text[body..offset].trim_end_matches('\n'), open: false });
+                    let end = offset + line.len();
+                    out.push((Span::Code { info, code: text[body..offset].trim_end_matches('\n'), open: false }, end));
                     open = None;
-                    text_start = offset + line.len();
+                    text_start = end;
                 }
             }
         }
         offset += line.len();
     }
     match open {
-        Some((_, info, _, body)) => spans.push(Span::Code { info, code: text[body.min(text.len())..].trim_end_matches('\n'), open: true }),
-        None if text_start < text.len() => spans.push(Span::Text(&text[text_start..])),
+        Some((_, info, _, body)) => {
+            out.push((Span::Code { info, code: text[body.min(text.len())..].trim_end_matches('\n'), open: true }, text.len()));
+        }
+        None if text_start < text.len() => {
+            let body = &text[text_start..];
+            if !body.trim().is_empty() {
+                out.push((Span::Text(body), text.len()));
+            }
+        }
         None => {}
     }
-    spans.retain(|span| !matches!(span, Span::Text(text) if text.trim().is_empty()));
-    spans
+    out
+}
+
+#[cfg(test)]
+fn spans(text: &str) -> Vec<Span<'_>> {
+    spans_with_offsets(text).into_iter().map(|(span, _)| span).collect()
+}
+
+/// Highlight an open streaming code block without corrupting multi-line syntax.
+///
+/// For intra-line character deltas on large open blocks (> 32 lines), reuse the
+/// previous full-context highlights and update only the active trailing line's
+/// text. On every newline (or for smaller blocks and closed blocks), run a full
+/// tree-sitter pass so multi-line constructs (`/* ... */`, `r#"..."#`, `fn`
+/// bodies, Python indentation, JSX) stay exact.
+fn highlight_open_incremental(
+    prev: Option<&CodeBlock>,
+    code: &str,
+    language: &str,
+    theme: &gpui_kit::component::highlighter::HighlightTheme,
+) -> Vec<CodeLine> {
+    if let Some(old) = prev
+        && old.open
+        && old.highlighted.len() > 32
+        && code.starts_with(old.code.as_ref())
+        && !code[old.code.len()..].contains('\n')
+    {
+        let mut highlighted = old.highlighted.clone();
+        let last_line = match code.rfind('\n') {
+            Some(nl) => &code[nl + 1..],
+            None => code,
+        };
+        if let Some(last) = highlighted.last_mut() {
+            last.0 = SharedString::from(last_line.to_owned());
+            last.1.clear();
+            return highlighted;
+        }
+    }
+    highlight_lines(code, language, theme)
 }
 
 /// A fence's info string read for its header: ```` ```rust gutter.rs:36-41 ````
@@ -643,17 +702,34 @@ impl Reply {
         self.applied == text
     }
 
-    /// Bring the segments in line with `text`: markdown that only grew is
-    /// pushed to its view; code blocks are highlighted again when they
-    /// change.
+    /// Bring the segments in line with `text` in O(delta) time for monotonic
+    /// streaming appends: completed prefix spans stay frozen in
+    /// `segments[..stable_segments]`, open text pushes only its delta, and open
+    /// fenced code blocks incrementally highlight only newly appended lines
+    /// until the fence closes (#498).
     pub fn sync(&mut self, text: &str, fade: &TextViewMotion, cx: &mut App) {
         if self.applied == text {
             return;
         }
+        let monotonic = text.starts_with(self.applied.as_str())
+            && self.stable_bytes <= self.applied.len()
+            && self.stable_segments <= self.segments.len()
+            && text.is_char_boundary(self.stable_bytes);
+        if !monotonic {
+            self.stable_bytes = 0;
+            self.stable_segments = 0;
+        }
         let theme = gpui_kit::component::ActiveTheme::theme(cx).highlight_theme.clone();
-        let spans = spans(text);
-        self.segments.truncate(spans.len());
-        for (ix, span) in spans.iter().enumerate() {
+        let base_bytes = self.stable_bytes;
+        let base_segments = self.stable_segments;
+        let tail_spans = spans_with_offsets(&text[base_bytes..]);
+        self.segments.truncate(base_segments + tail_spans.len());
+        let last_tail_ix = tail_spans.len().saturating_sub(1);
+        let mut new_stable_segments = base_segments;
+        let mut new_stable_bytes = base_bytes;
+
+        for (tail_ix, (span, rel_end)) in tail_spans.iter().enumerate() {
+            let ix = base_segments + tail_ix;
             match (span, self.segments.get_mut(ix)) {
                 (Span::Text(body), Some(Segment::Text { state, applied })) => {
                     if applied.as_str() != *body {
@@ -661,10 +737,13 @@ impl Reply {
                             Some(delta) => {
                                 let delta = delta.to_string();
                                 state.update(cx, |state, cx| state.push_str(&delta, cx));
+                                applied.push_str(&delta);
                             }
-                            None => state.update(cx, |state, cx| state.set_text(body, cx)),
+                            None => {
+                                state.update(cx, |state, cx| state.set_text(body, cx));
+                                *applied = body.to_string();
+                            }
                         }
-                        *applied = body.to_string();
                     }
                 }
                 (Span::Code { info, code, open }, Some(Segment::Code(block)))
@@ -680,15 +759,24 @@ impl Reply {
                         Span::Code { info, code, open } => {
                             let (language, name, lines) = block_label(info, *open);
                             let mermaid = language == "mermaid";
-                            let scroll = match self.segments.get(ix) {
-                                Some(Segment::Code(old)) => old.scroll.clone(),
-                                _ => ScrollHandle::new(),
+                            let prev = match self.segments.get(ix) {
+                                Some(Segment::Code(old)) => Some(old.as_ref()),
+                                _ => None,
+                            };
+                            let scroll = prev.map_or_else(ScrollHandle::new, |old| old.scroll.clone());
+                            // While the fence is still open, reuse already-
+                            // highlighted complete lines; once closed, run one
+                            // full pass so multi-line syntax is exact.
+                            let highlighted = if *open {
+                                highlight_open_incremental(prev, code, &language, &theme)
+                            } else {
+                                highlight_lines(code, &language, &theme)
                             };
                             Segment::Code(Rc::new(CodeBlock {
                                 name: name.map(SharedString::from),
                                 lines: lines.map(SharedString::from),
                                 code: SharedString::from(code.to_string()),
-                                highlighted: highlight_lines(code, &language, &theme),
+                                highlighted,
                                 open: *open,
                                 diagram: (mermaid && !*open).then(|| Diagram::parse(code)).flatten(),
                                 scroll,
@@ -702,8 +790,25 @@ impl Reply {
                     }
                 }
             }
+            // A span is permanently closed if another span follows it, or if it
+            // is a closed fenced code block whose closing fence line has already
+            // terminated with `\n` (so a partial ```` ``` ```` at EOF cannot be
+            // prematurely frozen before we know whether more characters follow).
+            let abs_end = base_bytes + *rel_end;
+            let closed = tail_ix < last_tail_ix || (matches!(span, Span::Code { open: false, .. }) && text[..abs_end].ends_with('\n'));
+            if closed && ix == new_stable_segments {
+                new_stable_segments = ix + 1;
+                new_stable_bytes = abs_end;
+            }
         }
-        self.applied = text.to_string();
+        self.stable_segments = new_stable_segments;
+        self.stable_bytes = new_stable_bytes;
+        if monotonic {
+            self.applied.push_str(&text[self.applied.len()..]);
+        } else {
+            self.applied.clear();
+            self.applied.push_str(text);
+        }
     }
 }
 
@@ -2678,5 +2783,71 @@ mod tests {
         });
         let users: Vec<&Row> = rows.iter().filter(|row| matches!(row, Row::User { .. })).collect();
         assert_eq!(users, [&Row::User { item: 0, user: 0 }, &Row::User { item: 5, user: 3 }]);
+    }
+
+    #[test]
+    fn monotone_stable_head_advances_across_20kb_streaming_reply() {
+        let mut full = String::with_capacity(24_000);
+        for i in 0..8 {
+            full.push_str(&format!("Paragraph {i}: summary of subsystem.\n\n```rust src/mod_{i}.rs:1-40\n"));
+            for line in 0..45 {
+                full.push_str(&format!("pub fn step_{i}_{line}(x: u64) -> u64 {{ x.wrapping_add({line}) }}\n"));
+            }
+            full.push_str("```\n\n");
+        }
+        assert!(full.len() > 20_000);
+
+        // Simulate streaming in ~128-byte increments using the stable-head boundary logic.
+        let mut stable_bytes = 0usize;
+        let mut total_closed = 0usize;
+        let mut bytes_rescanned = 0usize;
+        let mut pos = 0usize;
+        while pos < full.len() {
+            pos = (pos + 128).min(full.len());
+            while pos < full.len() && !full.is_char_boundary(pos) {
+                pos += 1;
+            }
+            let prefix = &full[..pos];
+            let base = stable_bytes;
+            let tail = &prefix[base..];
+            bytes_rescanned += tail.len();
+            let tail_spans = super::spans_with_offsets(tail);
+            let last_ix = tail_spans.len().saturating_sub(1);
+            for (ix, (span, rel_end)) in tail_spans.iter().enumerate() {
+                let abs_end = base + *rel_end;
+                let closed = ix < last_ix || (matches!(span, Span::Code { open: false, .. }) && prefix[..abs_end].ends_with('\n'));
+                if closed {
+                    stable_bytes = abs_end;
+                    total_closed += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        assert_eq!(total_closed, 16, "8 text spans + 8 closed code blocks");
+        assert!(stable_bytes > 20_000);
+        // Full O(N^2) rescanning would scan ~pos^2/(2*128) ≈ 1.8M bytes;
+        // stable-head rescanning stays bounded to O(block_size * chunks).
+        let naive_bytes = (full.len() * (full.len() / 128)) / 2;
+        assert!(bytes_rescanned < naive_bytes / 4, "rescanned {bytes_rescanned} vs naive {naive_bytes}");
+    }
+
+    #[gpui_kit::test]
+    fn reply_sync_does_not_freeze_incomplete_closing_fence(cx: &mut gpui_kit::TestAppContext) {
+        let mut reply = super::Reply::default();
+        let fade = super::TextViewMotion::default();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            // Stream an open code block followed by a trailing ``` without newline.
+            reply.sync("```rust\nlet x = 1;\n```", &fade, cx);
+            assert_eq!(reply.stable_bytes, 0, "closing fence without trailing newline must not freeze");
+            assert_eq!(reply.stable_segments, 0);
+
+            // Once the newline arrives, the closed block freezes cleanly.
+            reply.sync("```rust\nlet x = 1;\n```\nDone.", &fade, cx);
+            assert!(reply.stable_segments >= 1);
+            assert!(reply.stable_bytes > 0);
+            assert_eq!(reply.segments.len(), 2);
+        });
     }
 }

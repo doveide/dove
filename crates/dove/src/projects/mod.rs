@@ -269,7 +269,8 @@ pub fn open_roots(cx: &App) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     for (_, shell) in &shells.0 {
         let Some(shell) = shell.upgrade() else { continue };
-        for root in shell.read(cx).set.roots() {
+        let shell = shell.read(cx);
+        for root in shell.set.roots().iter().chain(shell.pending_hydration.iter().map(|(_, r)| r)) {
             if !roots.iter().any(|known| dove_os::paths::same_path(known, root)) {
                 roots.push(root.clone());
             }
@@ -584,6 +585,9 @@ pub struct ProjectShell {
     weak: WeakEntity<Self>,
     set: OpenSet,
     projects: Vec<OpenProject>,
+    /// Inactive saved projects awaiting post-first-paint hydration so `save()`,
+    /// `open_roots()`, and `open_elsewhere()` never drop them mid-hydration.
+    pending_hydration: Vec<(usize, PathBuf)>,
     /// The empty window's workspace, while no project is open (`projects`
     /// is empty).
     blank: Option<OpenProject>,
@@ -624,24 +628,29 @@ impl ProjectShell {
         let weak = cx.weak_entity();
         let mut stored = Settings::load().projects;
         model::canonicalize(&mut stored, project_root);
-        // The shown project first, so the panes it restores find their
-        // `PaneDeps`; the others are built behind it.
+        // Build only the active project synchronously so the first window frame
+        // paints immediately; inactive saved projects hydrate right after first
+        // paint (#498).
         let shown_ix = set.active();
-        let mut built: Vec<Option<OpenProject>> = (0..set.len()).map(|_| None).collect();
-        if let Some(root) = set.active_root() {
-            built[shown_ix] = Some(Self::build(root.to_path_buf(), window, cx));
-        }
-        for (ix, root) in set.roots().iter().enumerate() {
-            if ix != shown_ix {
-                built[ix] = Some(Self::build(root.clone(), window, cx));
+        let mut deferred_roots: Vec<(usize, PathBuf)> = Vec::with_capacity(set.len().saturating_sub(1));
+        let (initial_set, projects) = if let Some(active_root) = set.active_root().map(Path::to_path_buf) {
+            for (ix, root) in set.roots().iter().enumerate() {
+                if ix != shown_ix {
+                    deferred_roots.push((ix, root.clone()));
+                }
             }
-        }
-        let projects: Vec<OpenProject> = built.into_iter().flatten().collect();
+            let active_project = Self::build(active_root.clone(), window, cx);
+            (OpenSet::new(active_root), vec![active_project])
+        } else {
+            (set.clone(), Vec::new())
+        };
+        let all_roots_for_unopened: Vec<PathBuf> = set.roots().to_vec();
         // What waits on you in the projects not opened yet, counted as dove
         // starts.
-        unopened::init(set.roots(), cx);
+        unopened::init(&all_roots_for_unopened, cx);
         // No project open: the empty window.
-        let blank = set.is_empty().then(|| Self::build_blank(window, cx));
+        let blank = initial_set.is_empty().then(|| Self::build_blank(window, cx));
+        let set = initial_set;
 
         let dashboard = cx.new(|cx| dashboard::Dashboard::new(weak.clone(), window, cx));
         let start = cx.new(|cx| StartScreen::new(window, cx));
@@ -711,6 +720,7 @@ impl ProjectShell {
             weak,
             set,
             projects,
+            pending_hydration: deferred_roots.clone(),
             blank,
             persist,
             recent: stored.recent,
@@ -750,7 +760,50 @@ impl ProjectShell {
                 this.open(root, window, cx);
             }
         }
-        this.save(cx);
+        if deferred_roots.is_empty() {
+            this.save(cx);
+        } else {
+            // Hydrate inactive saved projects one frame at a time after the
+            // active workspace paints, preserving exact pill order (#498).
+            cx.spawn_in(window, async move |shell, cx| {
+                for (orig_ix, root) in deferred_roots {
+                    cx.background_executor().timer(Duration::from_millis(16)).await;
+                    let ok = shell.update_in(cx, |this, window, cx| {
+                        this.pending_hydration.retain(|(_, pending)| !dove_os::paths::same_path(pending, &root));
+                        if this.set.position(&root).is_some() || this.open_elsewhere(&root, window, cx).is_some() {
+                            return;
+                        }
+                        let open = Self::build(root.clone(), window, cx);
+                        let (pos, inserted) = this.set.insert_inactive(orig_ix, root);
+                        if !inserted {
+                            return;
+                        }
+                        let was_empty = this.projects.is_empty();
+                        if pos <= this.projects.len() {
+                            this.projects.insert(pos, open);
+                        } else {
+                            this.projects.push(open);
+                        }
+                        if was_empty {
+                            this.blank = None;
+                            this.shown_workspace().clone().update(cx, |workspace, cx| workspace.activate(window, cx));
+                            this.set_title(window, cx);
+                        }
+                        this.install_deps_in_front(window, cx);
+                        this.refresh(cx);
+                        cx.notify();
+                    });
+                    if ok.is_err() {
+                        return;
+                    }
+                }
+                let _ = shell.update(cx, |this, cx| {
+                    this.save(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         // The window's ×, Alt+F4, the taskbar: agents at work ask first.
         let shell = this.weak.clone();
         window.on_window_should_close(cx, move |window, cx| {
@@ -858,25 +911,29 @@ impl ProjectShell {
         if cx.has_global::<Isolated>() {
             return;
         }
+        let mut effective = self.set.clone();
+        for (ix, root) in &self.pending_hydration {
+            let _ = effective.insert_inactive(*ix, root.clone());
+        }
         let mut stored = Settings::load();
         if self.persist {
-            self.set.store(&mut stored.projects);
-            if let Some(root) = self.set.active_root() {
+            effective.store(&mut stored.projects);
+            if let Some(root) = effective.active_root() {
                 stored.last_folder = Some(root.to_path_buf());
             }
         }
         let me = self.weak.entity_id();
         let windows = cx.default_global::<WindowSets>();
         match windows.0.iter_mut().find(|(id, ..)| *id == me) {
-            Some(kept) => *kept = (me, self.persist, self.set.window()),
-            None => windows.0.push((me, self.persist, self.set.window())),
+            Some(kept) => *kept = (me, self.persist, effective.window()),
+            None => windows.0.push((me, self.persist, effective.window())),
         }
         stored.projects.windows = windows_to_keep(&windows.0);
         stored.projects.pinned = self.pinned.clone();
         // Its open projects are open until now: left open at a quit, the
         // next launch's picker reads "closed" from then.
         let mut recent = self.recent.clone();
-        model::mark_open(&mut recent, self.set.roots(), status::now_secs());
+        model::mark_open(&mut recent, effective.roots(), status::now_secs());
         stored.projects.recent = merge_recent(&stored.projects.recent, &recent);
         stored.projects.view = self.view;
         if let Err(err) = stored.save() {
@@ -1080,6 +1137,7 @@ impl ProjectShell {
             cx.notify();
             return;
         }
+        self.pending_hydration.retain(|(_, pending)| !dove_os::paths::same_path(pending, &root));
         self.shown_workspace().clone().update(cx, |workspace, cx| workspace.close_overlays(window, cx));
         let open = Self::build(root.clone(), window, cx);
         self.projects.push(open);
@@ -1447,14 +1505,16 @@ impl ProjectShell {
         window.on_next_frame(move |window, cx| window.dispatch_action(action, cx));
     }
 
-    /// The window where `root` is open, when it isn't this one.
+    /// The window where `root` is open (or awaiting hydration), when it isn't this one.
     fn open_elsewhere(&self, root: &Path, window: &Window, cx: &App) -> Option<AnyWindowHandle> {
         let here = window.window_handle();
-        cx.try_global::<Shells>()?
-            .0
-            .iter()
-            .filter(|(handle, _)| *handle != here)
-            .find_map(|(handle, shell)| shell.upgrade()?.read(cx).set.position(root).map(|_| *handle))
+        cx.try_global::<Shells>()?.0.iter().filter(|(handle, _)| *handle != here).find_map(|(handle, shell)| {
+            let shell = shell.upgrade()?;
+            let shell = shell.read(cx);
+            let present = shell.set.position(root).is_some()
+                || shell.pending_hydration.iter().any(|(_, pending)| dove_os::paths::same_path(pending, root));
+            present.then_some(*handle)
+        })
     }
 
     /// The projects open in dove's other windows, in window order.

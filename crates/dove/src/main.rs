@@ -69,10 +69,32 @@ mod win_icon;
 mod workspace;
 
 use std::path::PathBuf;
+use std::time::Instant;
 
 use gpui_kit::*;
 
 use crate::settings::Settings;
+
+/// Lightweight milestone timer gated on `DOVE_STARTUP_TIMINGS=1` (#498).
+#[derive(Clone, Copy)]
+struct StartupTimer {
+    start: Instant,
+    enabled: bool,
+}
+
+impl StartupTimer {
+    fn new() -> Self {
+        let enabled = std::env::var_os("DOVE_STARTUP_TIMINGS").is_some_and(|v| !v.is_empty() && v != "0");
+        Self { start: Instant::now(), enabled }
+    }
+
+    fn mark(&self, milestone: &str) {
+        if self.enabled {
+            let ms = self.start.elapsed().as_secs_f64() * 1000.0;
+            eprintln!("[dove:startup] +{ms:7.2}ms {milestone}");
+        }
+    }
+}
 
 /// dove's version (`dove --version`).
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -122,9 +144,7 @@ fn main() {
     // and agents don't get them. Before the login shell runs, and before
     // any thread starts.
     dove_os::process::leave_appimage_env();
-    // Opened from Finder or the Dock: the login shell's PATH and the rest,
-    // before any thread starts.
-    dove_os::shells::adopt_login_env();
+    let startup = StartupTimer::new();
     let mut args = projects::instance::parse_args(std::env::args_os().skip(1));
     if args.help {
         usage();
@@ -134,6 +154,10 @@ fn main() {
         println!("dove {VERSION}");
         std::process::exit(0);
     }
+    // Opened from Finder or the Dock: the login shell's PATH and the rest,
+    // before any thread starts (stale caches refresh only once the GUI starts).
+    dove_os::shells::adopt_login_env();
+    startup.mark("adopt_login_env");
     args.folder = args.folder.take().map(folder_argument);
     let automation = std::env::var_os("DOVE_AUTOMATION").is_some_and(|value| value == "1");
     if automation {
@@ -149,6 +173,7 @@ fn main() {
     // default), a launch without the rights relaunches through UAC and exits.
     elevate::ensure(&args, &fallback, automation);
     let mut settings = Settings::load();
+    startup.mark("settings_load");
     // One dove per user: a launch while dove runs hands its folder over and
     // exits. Otherwise the projects open last time (or the last folder of
     // settings from before projects), with the argument's folder shown; the
@@ -193,6 +218,9 @@ fn main() {
     // A settings.json dove can't read, said in the first window too.
     let settings_error = crate::settings::user_file_error();
 
+    // Now that `--help`, `--version`, single-instance handoff, and CLI detach
+    // are past, refresh any stale login-env cache in the background.
+    dove_os::shells::refresh_login_env_if_stale();
     let app =
         gpui_kit::application().with_assets(assets::DoveAssets).with_http_client(std::sync::Arc::new(http_client::DoveHttpClient::new()));
     // macOS: a click on the Dock icon while no window is open opens one
@@ -213,6 +241,7 @@ fn main() {
         }
     });
     app.run(move |cx| {
+        startup.mark("app_run");
         gpui_kit::init(cx);
         // Every window's confirmation card: before the first window.
         chrome::confirm::init(cx);
@@ -221,6 +250,7 @@ fn main() {
         // Every window's image viewer (the chat's pictures, opened big).
         chrome::image_viewer::init(cx);
         assets::load_fonts(cx);
+        startup.mark("fonts_loaded");
         lean::init(settings::store::get("appearance.lean_look", None), cx);
         motion::apply_pace(cx);
         motion::apply_motion(cx);
@@ -291,17 +321,22 @@ fn main() {
 
         // The window and taskbar icon follow dove's theme; the window
         // shows the open projects (crate::projects).
+        startup.mark("before_window_open");
         let opened = projects::open_window(
             set,
             main_instance,
             window_size(cx),
             cx,
-            |window, cx| {
+            move |window, cx| {
+                startup.mark("window_created");
                 // Without a graphics card, the lean look: before the first frame.
                 lean::detect(window, cx);
                 // `DOVE_AUTOMATION=1`: serve the automation pipe for this
                 // window.
                 automation::start(window, cx);
+                window.on_next_frame(move |_, _| {
+                    startup.mark("first_frame");
+                });
             },
             |window, _, cx| {
                 // The desktop dock shows while this window is minimized.
