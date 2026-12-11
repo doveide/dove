@@ -46,6 +46,14 @@ cd dove
 cargo run -p dove -- path/to/a/project
 ```
 
+To build a release copy and install (or update) it locally on macOS, Linux, or Windows:
+
+```sh
+make install          # macOS / Linux; on any OS (including Windows): cargo xtask install
+make update           # git pull --ff-only && install (or: cargo xtask update)
+make uninstall        # remove the local install, keeping user data (or: cargo xtask uninstall)
+```
+
 whisper.cpp is built for any CPU of your architecture, not tuned to yours, so a build you hand to
 someone else runs on their machine too (`GGML_NATIVE = "OFF"` in `.cargo/config.toml`;
 `GGML_NATIVE=ON` in the environment tunes it to your CPU). Packaging is in

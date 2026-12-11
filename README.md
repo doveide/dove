@@ -188,7 +188,22 @@ Requires the current stable Rust toolchain:
 ```sh
 git clone https://github.com/doveide/dove
 cd dove
+make install          # macOS / Linux (or: cargo xtask install on any OS, including Windows)
 ```
+
+To pull the latest commits and reinstall in one step later:
+
+```sh
+make update           # or: cargo xtask update
+```
+
+`cargo xtask install` (which `make install` calls) builds a release binary and installs it natively for your OS:
+
+- **macOS:** wraps `dove.app` in `/Applications` (or `~/Applications`), signs it with a persistent local self-signed certificate so permissions survive rebuilds, and links `dove` onto your `PATH`.
+- **Linux:** atomically installs `dove`, `dove.desktop`, icons, and metainfo under `~/.local` (or `--prefix`).
+- **Windows:** installs `dove.exe` (and `dove.pdb`) under `%LOCALAPPDATA%\Programs\dove`, adds it to user `PATH`, and creates a Start Menu shortcut.
+
+Pass `--native` (`make install NATIVE=1`) to tune `whisper.cpp` for your CPU, `--with-cli` (`WITH_CLI=1`) to also install `dove-ctl` and `flock`, or run `make uninstall` (`cargo xtask uninstall`) to remove it while keeping your settings and sessions.
 
 <details>
 <summary><strong>macOS</strong> — Xcode Command Line Tools + CMake</summary>

@@ -25,6 +25,7 @@ members = [
     "crates/dove-os",
     "crates/dove-types",
     "crates/dove-scheduler",
+    "crates/xtask",
 ]
 default-members = ["crates/dove"]
 # The vendored crates are patches of dependencies, not workspace members. The

@@ -1,3 +1,6 @@
+[alias]
+xtask = "run --package xtask --"
+
 # rustc overflows its default stack compiling the dove crate's tests
 # (deep GPUI element types); 256 MiB is plenty.
 [env]
