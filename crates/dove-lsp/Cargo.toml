@@ -29,6 +29,7 @@ tar = "0.4"
 roxmltree.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 tempfile = "3"
 
 [lints]

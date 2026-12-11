@@ -137,3 +137,61 @@ fn a_file_changed_twice_in_one_call_combines_its_changes() {
     assert!(!out.is_error, "{}", text(&h, &out));
     assert_eq!(h.read_file("a.txt"), "1\ntwo\n3\n");
 }
+
+struct FailWriteGuard(std::path::PathBuf);
+
+impl FailWriteGuard {
+    fn new(path: std::path::PathBuf) -> Self {
+        fail_writes_to(&path, true);
+        Self(path)
+    }
+}
+
+impl Drop for FailWriteGuard {
+    fn drop(&mut self) {
+        fail_writes_to(&self.0, false);
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig { cases: 32, failure_persistence: None, ..proptest::prelude::ProptestConfig::default() })]
+
+    /// Phase-2 commit rollback invariant: if committing a multi-file edit fails
+    /// mid-commit after earlier writes and moves already landed on disk, every
+    /// modified or moved file is restored byte-identically and the move
+    /// destination is removed.
+    #[test]
+    fn phase2_commit_failure_restores_all_files_byte_identically(
+        a_body in "[a-zA-Z0-9_ ]{3,40}\n",
+        b_body in "[a-zA-Z0-9_ ]{3,40}\n",
+        c_body in "[a-zA-Z0-9_ ]{3,40}\n",
+    ) {
+        let h = Harness::new();
+        let a_initial = format!("header_a\n{a_body}footer_a\n");
+        let b_initial = format!("header_b\n{b_body}footer_b\n");
+        let c_initial = format!("header_c\n{c_body}footer_c\n");
+        h.write_file("a.txt", &a_initial);
+        h.write_file("b.txt", &b_initial);
+        h.write_file("c.txt", &c_initial);
+
+        let _guard = FailWriteGuard::new(h.path("b.txt"));
+        let out = edit(
+            &h,
+            json!({
+                "files": [
+                    { "path": "a.txt", "old": "header_a", "new": "CHANGED_A" },
+                    { "path": "c.txt", "op": "move", "to": "moved/c.txt" },
+                    { "path": "b.txt", "old": "header_b", "new": "CHANGED_B" }
+                ]
+            }),
+        );
+        drop(_guard);
+
+        proptest::prop_assert!(out.is_error);
+        proptest::prop_assert_eq!(out.details.error_kind, Some("write_failed"));
+        proptest::prop_assert_eq!(h.read_file("a.txt"), a_initial);
+        proptest::prop_assert_eq!(h.read_file("b.txt"), b_initial);
+        proptest::prop_assert_eq!(h.read_file("c.txt"), c_initial);
+        proptest::prop_assert!(!h.exists("moved/c.txt"));
+    }
+}

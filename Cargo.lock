@@ -2326,6 +2326,7 @@ dependencies = [
  "markup5ever_rcdom",
  "png 0.18.1",
  "process-wrap",
+ "proptest",
  "regex",
  "regex-automata",
  "regex-syntax",
@@ -2411,6 +2412,7 @@ dependencies = [
  "dove-os",
  "flate2",
  "log",
+ "proptest",
  "serde",
  "serde_json",
  "smol",
@@ -2426,6 +2428,7 @@ name = "dove-diff"
 version = "0.1.3"
 dependencies = [
  "imara-diff",
+ "proptest",
 ]
 
 [[package]]
@@ -2508,6 +2511,7 @@ dependencies = [
  "flate2",
  "log",
  "lsp-types",
+ "proptest",
  "roxmltree 0.21.1",
  "serde",
  "serde_json",
@@ -2572,6 +2576,7 @@ dependencies = [
  "dove-os",
  "log",
  "portable-pty",
+ "proptest",
  "rand 0.9.5",
  "russh",
  "russh-sftp",

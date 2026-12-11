@@ -783,4 +783,85 @@ mod tests {
         let err = untar_with_limits(&raw_big[..], dir.path(), &cancel, 10, 1024).unwrap_err().to_string();
         assert!(err.contains("decompressed") || err.contains("extracted"), "{err}");
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig { cases: 128, failure_persistence: None, ..proptest::prelude::ProptestConfig::default() })]
+
+        #[test]
+        fn safe_join_never_escapes_root_for_arbitrary_segments(
+            parts in proptest::collection::vec(
+                proptest::prop_oneof![
+                    proptest::strategy::Just("..".to_owned()),
+                    proptest::strategy::Just(".".to_owned()),
+                    proptest::strategy::Just(String::new()),
+                    proptest::strategy::Just("C:".to_owned()),
+                    proptest::strategy::Just("file:stream".to_owned()),
+                    "[a-zA-Z0-9._-]{1,10}",
+                ],
+                0..8,
+            ),
+            leading in proptest::prop_oneof![
+                proptest::strategy::Just(""),
+                proptest::strategy::Just("/"),
+                proptest::strategy::Just("\\"),
+            ],
+            sep in proptest::prop_oneof![
+                proptest::strategy::Just("/"),
+                proptest::strategy::Just("\\"),
+            ],
+        ) {
+            let root = Path::new("dove_safe_root");
+            let candidate = format!("{leading}{}", parts.join(sep));
+            if let Some(joined) = safe_join(root, &candidate) {
+                proptest::prop_assert!(!candidate.starts_with(['/', '\\']));
+                proptest::prop_assert!(joined.starts_with(root));
+                proptest::prop_assert_ne!(&joined, root);
+                let rel = joined.strip_prefix(root).unwrap();
+                for comp in rel.components() {
+                    match comp {
+                        std::path::Component::Normal(seg) => {
+                            let s = seg.to_string_lossy();
+                            proptest::prop_assert!(!s.contains(':'));
+                            proptest::prop_assert_ne!(s.as_ref(), "..");
+                        }
+                        other => proptest::prop_assert!(false, "unexpected component {other:?} in {joined:?}"),
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn safe_join_rejects_traversal_absolute_and_colon_paths(
+            prefix in "[a-z0-9_-]{0,8}",
+            suffix in "[a-z0-9_-]{1,8}",
+            sep in proptest::prop_oneof![
+                proptest::strategy::Just("/"),
+                proptest::strategy::Just("\\"),
+            ],
+        ) {
+            let root = Path::new("dove_safe_root");
+            let traversal = if prefix.is_empty() {
+                format!("..{sep}{suffix}")
+            } else {
+                format!("{prefix}{sep}..{sep}{suffix}")
+            };
+            proptest::prop_assert_eq!(safe_join(root, &traversal), None);
+            proptest::prop_assert_eq!(safe_join(root, &format!("{sep}{suffix}")), None);
+            proptest::prop_assert_eq!(safe_join(root, &format!("C:{sep}{suffix}")), None);
+            proptest::prop_assert_eq!(safe_join(root, &format!("{suffix}:ads")), None);
+        }
+
+        #[test]
+        fn safe_join_accepts_safe_relative_paths(
+            segs in proptest::collection::vec("[a-zA-Z0-9_-]{1,10}", 1..6),
+            sep in proptest::prop_oneof![
+                proptest::strategy::Just("/"),
+                proptest::strategy::Just("\\"),
+            ],
+        ) {
+            let root = Path::new("dove_safe_root");
+            let expected = segs.iter().fold(root.to_path_buf(), |acc, seg| acc.join(seg));
+            proptest::prop_assert_eq!(safe_join(root, &segs.join(sep)), Some(expected));
+        }
+    }
 }
