@@ -957,9 +957,10 @@ fn write_key_file(agent_dir: &Path, key: &[u8; 32]) -> anyhow::Result<[u8; 32]> 
 }
 
 fn open_database(agent_dir: &Path) -> anyhow::Result<Connection> {
-    std::fs::create_dir_all(agent_dir).with_context(|| format!("creating {}", agent_dir.display()))?;
+    dove_os::paths::ensure_private_dir(agent_dir).with_context(|| format!("creating {}", agent_dir.display()))?;
     let path = agent_dir.join("auth.db");
     let db = Connection::open(&path).with_context(|| format!("opening {}", path.display()))?;
+    let _ = dove_os::paths::set_owner_only(&path);
     db.busy_timeout(Duration::from_secs(5))?;
     Ok(db)
 }

@@ -10,8 +10,12 @@
 
 use std::{
     ffi::OsString,
-    io::{BufRead as _, BufReader, Write as _},
+    io::{BufRead as _, BufReader, Read as _, Write as _},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -214,6 +218,11 @@ fn holder_first<W: PartialEq>(mut windows: Vec<W>, holder: Option<W>) -> Vec<W> 
     windows
 }
 
+/// Maximum bytes read for a single instance hand-off line.
+const MAX_IPC_LINE: u64 = 1024 * 1024;
+/// Maximum concurrent instance hand-off handler threads.
+const MAX_IPC_CLIENTS: usize = 16;
+
 /// Read one request per connection, each on a thread of its own.
 fn listen(requests: &smol::channel::Sender<(Request, Stream)>) {
     let endpoint = endpoint();
@@ -226,11 +235,31 @@ fn listen(requests: &smol::channel::Sender<(Request, Stream)>) {
             return;
         }
     };
+    let active = Arc::new(AtomicUsize::new(0));
     loop {
         match listener.accept() {
             Ok(stream) => {
+                if active.load(Ordering::Relaxed) >= MAX_IPC_CLIENTS {
+                    log::warn!("dove instance endpoint: too many concurrent clients");
+                    drop(stream);
+                    continue;
+                }
+                let count = active.clone();
+                count.fetch_add(1, Ordering::Relaxed);
                 let requests = requests.clone();
-                let _ = std::thread::Builder::new().name("dove-instance-client".into()).spawn(move || read_request(stream, &requests));
+                let spawned = std::thread::Builder::new().name("dove-instance-client".into()).spawn(move || {
+                    struct Guard(Arc<AtomicUsize>);
+                    impl Drop for Guard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::Relaxed);
+                        }
+                    }
+                    let _guard = Guard(count);
+                    read_request(stream, &requests);
+                });
+                if spawned.is_err() {
+                    active.fetch_sub(1, Ordering::Relaxed);
+                }
             }
             Err(err) => {
                 log::warn!("dove instance endpoint {}: {err}", endpoint.path().display());
@@ -242,7 +271,10 @@ fn listen(requests: &smol::channel::Sender<(Request, Stream)>) {
 
 fn read_request(stream: Stream, requests: &smol::channel::Sender<(Request, Stream)>) {
     let mut line = String::new();
-    if BufReader::new(&stream).read_line(&mut line).is_err() {
+    let Ok(read) = BufReader::new(&stream).take(MAX_IPC_LINE + 1).read_line(&mut line) else {
+        return;
+    };
+    if read == 0 || read as u64 > MAX_IPC_LINE {
         return;
     }
     if let Some(request) = Request::decode(&line) {

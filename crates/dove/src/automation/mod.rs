@@ -31,9 +31,10 @@ use std::{
 };
 #[cfg(automation)]
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     sync::mpsc,
+    sync::{Arc, atomic::AtomicUsize},
     thread,
     time::Duration,
 };
@@ -258,6 +259,13 @@ fn endpoint(pid: u32) -> Endpoint {
     Endpoint::for_name(&format!("dove-automation-{pid}"))
 }
 
+/// Maximum bytes read for a single automation JSON request line.
+#[cfg(automation)]
+const MAX_IPC_LINE: u64 = 1024 * 1024;
+/// Maximum concurrent automation client threads.
+#[cfg(automation)]
+const MAX_IPC_CLIENTS: usize = 16;
+
 /// Accept clients on `endpoint` until the process ends, each on a thread.
 #[cfg(automation)]
 fn listen(endpoint: &Endpoint, jobs: &smol::channel::Sender<Job>, captures: &Captures) {
@@ -265,11 +273,31 @@ fn listen(endpoint: &Endpoint, jobs: &smol::channel::Sender<Job>, captures: &Cap
         Ok(listener) => listener,
         Err(error) => return eprintln!("dove: automation endpoint {}: {error}", endpoint.path().display()),
     };
+    let active = Arc::new(AtomicUsize::new(0));
     loop {
         match listener.accept() {
             Ok(client) => {
+                if active.load(Ordering::Relaxed) >= MAX_IPC_CLIENTS {
+                    eprintln!("dove: automation endpoint: too many concurrent clients");
+                    drop(client);
+                    continue;
+                }
+                let count = active.clone();
+                count.fetch_add(1, Ordering::Relaxed);
                 let (jobs, captures) = (jobs.clone(), captures.clone());
-                let _ = thread::Builder::new().name("dove-automation-client".into()).spawn(move || serve(&client, &jobs, &captures));
+                let spawned = thread::Builder::new().name("dove-automation-client".into()).spawn(move || {
+                    struct Guard(Arc<AtomicUsize>);
+                    impl Drop for Guard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::Relaxed);
+                        }
+                    }
+                    let _guard = Guard(count);
+                    serve(&client, &jobs, &captures);
+                });
+                if spawned.is_err() {
+                    active.fetch_sub(1, Ordering::Relaxed);
+                }
             }
             Err(error) => {
                 eprintln!("dove: automation endpoint {}: {error}", endpoint.path().display());
@@ -286,8 +314,18 @@ fn serve(file: &Stream, jobs: &smol::channel::Sender<Job>, captures: &Captures) 
         let mut writer = file;
         writer.write_all(line.as_bytes()).and_then(|()| writer.write_all(b"\n")).is_ok()
     };
-    for line in BufReader::new(file).lines() {
-        let Ok(line) = line else { return };
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let Ok(read) = (&mut reader).take(MAX_IPC_LINE + 1).read_line(&mut line) else { return };
+        if read == 0 {
+            return;
+        }
+        if read as u64 > MAX_IPC_LINE {
+            let _ = write(protocol::response(None, Err("request line exceeds 1 MiB limit".to_owned())));
+            return;
+        }
         if line.trim().is_empty() {
             continue;
         }

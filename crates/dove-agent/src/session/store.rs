@@ -213,9 +213,10 @@ pub struct SessionStore {
 impl SessionStore {
     /// Open (creating and migrating) `agent_dir/dove.db`.
     pub fn open(agent_dir: &Path) -> anyhow::Result<Self> {
-        std::fs::create_dir_all(agent_dir).with_context(|| format!("creating {}", agent_dir.display()))?;
+        dove_os::paths::ensure_private_dir(agent_dir).with_context(|| format!("creating {}", agent_dir.display()))?;
         let path = agent_dir.join("dove.db");
         let db = Connection::open(&path).with_context(|| format!("opening {}", path.display()))?;
+        let _ = dove_os::paths::set_owner_only(&path);
         Self::init(db).with_context(|| format!("initialising {}", path.display()))
     }
 

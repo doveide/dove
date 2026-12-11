@@ -36,6 +36,14 @@ const ERROR_PIPE_BUSY: i32 = 231;
 /// What a server may do with a client's identity: learn it, never act as
 /// it (`SecurityIdentification << 16`).
 const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+const SDDL_REVISION_1: u32 = 1;
+
+#[repr(C)]
+struct SecurityAttributes {
+    length: u32,
+    security_descriptor: *mut c_void,
+    inherit_handle: i32,
+}
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -51,11 +59,18 @@ unsafe extern "system" {
     ) -> *mut c_void;
     fn ConnectNamedPipe(pipe: *mut c_void, overlapped: *mut c_void) -> i32;
     fn GetNamedPipeServerProcessId(pipe: *mut c_void, server_process_id: *mut u32) -> i32;
+    fn GetNamedPipeClientProcessId(pipe: *mut c_void, client_process_id: *mut u32) -> i32;
 }
 
 #[link(name = "advapi32")]
 unsafe extern "system" {
     fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        string_security_descriptor: *const u16,
+        string_sd_revision: u32,
+        security_descriptor: *mut *mut c_void,
+        security_descriptor_size: *mut u32,
+    ) -> i32;
 }
 
 pub fn dir() -> PathBuf {
@@ -106,30 +121,60 @@ impl Listener {
     }
 
     pub fn accept(&mut self) -> io::Result<File> {
-        let instance = match self.pending.take() {
-            Some(instance) => instance,
-            None => create(&self.name, false)?,
-        };
-        connect_instance(&instance)?;
-        // The next instance is up before this client is served.
-        self.pending = match create(&self.name, false) {
-            Ok(next) => Some(next),
-            Err(error) => {
-                log::warn!("pipe {}: {error}", String::from_utf16_lossy(&self.name[..self.name.len() - 1]));
-                None
+        loop {
+            let instance = match self.pending.take() {
+                Some(instance) => instance,
+                None => create(&self.name, false)?,
+            };
+            connect_instance(&instance)?;
+            // The next instance is up before this client is served.
+            self.pending = match create(&self.name, false) {
+                Ok(next) => Some(next),
+                Err(error) => {
+                    log::warn!("pipe {}: {error}", String::from_utf16_lossy(&self.name[..self.name.len() - 1]));
+                    None
+                }
+            };
+            if super::same_user(client_user(&instance), current_user()) {
+                return Ok(instance);
             }
-        };
-        Ok(instance)
+            log::warn!("pipe {}: rejected client running as another user", String::from_utf16_lossy(&self.name[..self.name.len() - 1]));
+        }
     }
 }
 
-/// Create an instance of the pipe `name` (NUL-terminated). `first`: fail
-/// when another process already owns the name.
+/// Create an instance of the pipe `name` (NUL-terminated) with a protected
+/// owner-only DACL so other local users cannot connect. `first`: fail when
+/// another process already owns the name.
 fn create(name: &[u16], first: bool) -> io::Result<File> {
     let open_mode = PIPE_ACCESS_DUPLEX | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
-    // SAFETY: `name` is a NUL-terminated UTF-16 string that outlives the call.
+    let sddl = match current_user() {
+        Some(sid) => format!("D:P(A;;GA;;;{sid})"),
+        None => "D:P(A;;GA;;;OW)".to_owned(),
+    };
+    let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut sd: *mut c_void = ptr::null_mut();
+    // SAFETY: `sddl_wide` is NUL-terminated; `sd` is allocated by Windows and freed below.
+    let ok =
+        unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl_wide.as_ptr(), SDDL_REVISION_1, &raw mut sd, ptr::null_mut()) };
+    if ok == 0 || sd.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let sa = SecurityAttributes { length: size_of::<SecurityAttributes>() as u32, security_descriptor: sd, inherit_handle: 0 };
+    // SAFETY: `name` is NUL-terminated and `sa` / `sd` outlive the call; `sd` is freed immediately after.
     let handle = unsafe {
-        CreateNamedPipeW(name.as_ptr(), open_mode, PIPE_MODE, PIPE_UNLIMITED_INSTANCES, BUFFER_SIZE, BUFFER_SIZE, 0, ptr::null())
+        let handle = CreateNamedPipeW(
+            name.as_ptr(),
+            open_mode,
+            PIPE_MODE,
+            PIPE_UNLIMITED_INSTANCES,
+            BUFFER_SIZE,
+            BUFFER_SIZE,
+            0,
+            (&raw const sa).cast(),
+        );
+        LocalFree(sd.cast());
+        handle
     };
     if handle.is_null() || handle as isize == -1 {
         return Err(io::Error::last_os_error());
@@ -174,6 +219,26 @@ fn server_user(pipe: &File) -> Option<String> {
         if GetNamedPipeServerProcessId(pipe.as_raw_handle(), &raw mut pid) == 0 {
             return None;
         }
+        pid_user(pid)
+    }
+}
+
+/// The SID of the user the client connected to `pipe` runs as.
+fn client_user(pipe: &File) -> Option<String> {
+    use std::os::windows::io::AsRawHandle;
+    let mut pid = 0u32;
+    // SAFETY: a valid connected pipe handle and a `u32` that outlive the call.
+    unsafe {
+        if GetNamedPipeClientProcessId(pipe.as_raw_handle(), &raw mut pid) == 0 {
+            return None;
+        }
+        pid_user(pid)
+    }
+}
+
+fn pid_user(pid: u32) -> Option<String> {
+    // SAFETY: process handle is opened and closed within this function.
+    unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if process.is_null() {
             return None;

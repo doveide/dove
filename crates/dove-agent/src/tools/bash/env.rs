@@ -95,6 +95,43 @@ pub const API_KEYS: &[&str] = &[
     "HF_TOKEN",
 ];
 
+/// Additional host/cloud/VCS/control environment variables stripped from
+/// agent-spawned child processes unless explicitly re-added by the user in
+/// Settings › Terminal › Extra environment.
+const EXTRA_SCRUBBED_ENV: &[&str] =
+    &["AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "NPM_TOKEN", "CARGO_REGISTRY_TOKEN", "DOVE_AUTOMATION"];
+
+/// Every credential/sensitive environment variable stripped from agent-spawned
+/// processes: [`API_KEYS`], every provider credential var declared in the
+/// bundled catalog (`dove_llm::catalog::spec`), and [`EXTRA_SCRUBBED_ENV`].
+pub(crate) fn scrubbed_env_vars() -> Vec<&'static str> {
+    let mut seen = std::collections::HashSet::new();
+    let mut vars = Vec::new();
+    for &key in API_KEYS {
+        if seen.insert(key) {
+            vars.push(key);
+        }
+    }
+    for key in dove_llm::catalog::spec::providers().credential_env_vars() {
+        if seen.insert(key) {
+            vars.push(key);
+        }
+    }
+    for &key in EXTRA_SCRUBBED_ENV {
+        if seen.insert(key) {
+            vars.push(key);
+        }
+    }
+    vars
+}
+
+/// Remove every scrubbed credential variable from a `std::process::Command`.
+pub(crate) fn scrub_std_command(command: &mut Command) {
+    for key in scrubbed_env_vars() {
+        command.env_remove(key);
+    }
+}
+
 /// What the tool descriptions say about [`API_KEYS`], so the model can
 /// explain a command failing for a missing key.
 pub fn keys_removed() -> String {
@@ -120,9 +157,7 @@ pub(crate) fn session_command(shell: &Shell, line: &str, scratch: Option<&Scratc
         _ => shell.command(line),
     };
     command.envs(non_interactive_env());
-    for key in API_KEYS {
-        command.env_remove(key);
-    }
+    scrub_std_command(&mut command);
     command.envs(USER_ENV.read().unwrap_or_else(std::sync::PoisonError::into_inner).iter().map(|(k, v)| (k, v)));
     if let Some(scratch) = scratch.filter(|_| !shell.is_git_bash()) {
         command.envs(scratch.env());

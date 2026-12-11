@@ -253,7 +253,9 @@ impl ApprovalPolicy {
         let never = match line {
             _ if once.is_some() => None,
             Some(line) => added.denied_command(line),
-            None => internet_url(tool, args).and_then(|url| added.site(url)).filter(|found| found.rule.effect == rules::Effect::Deny),
+            None => internet_urls(tool, args)
+                .into_iter()
+                .find_map(|url| added.site(url).filter(|found| found.rule.effect == rules::Effect::Deny)),
         };
         if let Some(found) = never {
             return Decision::Deny(rules::refusal(&found.pattern));
@@ -297,7 +299,24 @@ impl ApprovalPolicy {
         if verdict.category == Some(permissions::Category::Internet) && verdict.policy != Policy::Allow {
             let site = match line {
                 Some(line) => added.allows_reading(line),
-                None => internet_url(tool, args).and_then(|url| added.site(url)).filter(|found| found.rule.effect == rules::Effect::Allow),
+                None => {
+                    let urls = internet_urls(tool, args);
+                    if urls.is_empty() {
+                        None
+                    } else {
+                        let mut first = None;
+                        let mut all_allowed = true;
+                        for url in urls {
+                            if let Some(found) = added.site(url).filter(|found| found.rule.effect == rules::Effect::Allow) {
+                                first.get_or_insert(found);
+                            } else {
+                                all_allowed = false;
+                                break;
+                            }
+                        }
+                        if all_allowed { first } else { None }
+                    }
+                }
             };
             if let Some(site) = site {
                 verdict.policy = Policy::Allow;
@@ -371,9 +390,13 @@ pub(crate) const INTERNET_GRANT: &str = "\u{1}internet";
 /// Why a change to what agents may do asks, whatever is allowed.
 pub const RULES_REASON: &str = "This changes what agents may do without asking.";
 
-/// The address a `web` or `browser` call reaches.
-fn internet_url<'a>(tool: &str, args: &'a Value) -> Option<&'a str> {
-    matches!(tool, "web" | "browser").then(|| args.get("url").and_then(Value::as_str)).flatten()
+/// Every address a `web` or `browser` call reaches (including `browser` `steps`).
+fn internet_urls<'a>(tool: &str, args: &'a Value) -> Vec<&'a str> {
+    match tool {
+        "web" => args.get("url").and_then(Value::as_str).map(str::trim).filter(|u| !u.is_empty()).into_iter().collect(),
+        "browser" => permissions::browser_urls(args),
+        _ => Vec::new(),
+    }
 }
 
 /// The dialog for one call: allow it once, allow the tool for the rest of

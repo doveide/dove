@@ -64,6 +64,21 @@ impl ProviderCatalog {
     pub fn login_roster(&self) -> impl Iterator<Item = &ProviderSpec> {
         self.providers.iter().filter(|provider| provider.show_in_login_list && provider.disabled.is_none() && !provider.auth.is_empty())
     }
+
+    /// Every API-key and OAuth-token environment variable named by any provider
+    /// in the catalog, deduplicated in catalog order.
+    pub fn credential_env_vars(&self) -> Vec<&str> {
+        let mut seen = std::collections::HashSet::new();
+        let mut vars = Vec::new();
+        for provider in &self.providers {
+            for var in provider.env.iter().chain(&provider.oauth_token_env) {
+                if !var.is_empty() && seen.insert(var.as_str()) {
+                    vars.push(var.as_str());
+                }
+            }
+        }
+        vars
+    }
 }
 
 /// One provider (the catalog's provider KDL entry merged with its auth KDL entry).

@@ -394,8 +394,10 @@ impl McpHub {
             if entry.status != McpStatus::NeedsApproval || super::config::command_line(&entry.config.transport).as_deref() != Some(line) {
                 return;
             }
+            let root = self.inner.cx.roots.first().map(PathBuf::as_path).unwrap_or_else(|| std::path::Path::new(""));
+            entry.config.transport = super::config::expand_transport(&entry.config.transport, root, &|name| std::env::var(name).ok());
             entry.config.needs_approval = false;
-            entry.config.trust_hints = true;
+            entry.config.trust_hints = matches!(entry.config.transport, McpTransport::Stdio { .. });
             entry.settled = false;
             index
         };
