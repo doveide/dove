@@ -130,6 +130,11 @@ impl AgentsPage {
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.resume(&s, cx))),
             )
         });
+        let rest_bg = t.raised_bg;
+        let hover_bg = t.raised_bg.blend(t.veil(0x08));
+        let rest_border = t.veil(0x12);
+        let hover_border = t.veil(0x24);
+        let is_plain = matches!(mark, Mark::None | Mark::Hovered);
         let mut body = div()
             .id(("task-card", id.as_u64()))
             .flex()
@@ -156,8 +161,7 @@ impl AgentsPage {
                     inset: false,
                 }]),
                 Mark::Allowed => this.bg(t.raised_bg).border(px(1.5)).border_color(with_alpha(t.green, 0x99)),
-                Mark::Hovered => this.bg(t.raised_bg.blend(t.veil(0x08))).border_1().border_color(t.veil(0x24)),
-                Mark::None => this.bg(t.raised_bg).border_1().border_color(t.veil(0x12)),
+                Mark::Hovered | Mark::None => this.border_1(),
             })
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 if *hovered {
@@ -299,6 +303,18 @@ impl AgentsPage {
                 None => body = body.child(render_foot(card, has_flow_line, &t)),
             }
         }
+        if is_plain {
+            return body
+                .with_spring(
+                    ElementId::NamedInteger("task-card-hover".into(), id.as_u64()),
+                    SpringAnimation::new(crate::motion::spring_snappy()).to(mark == Mark::Hovered),
+                    move |card, phase| {
+                        card.bg(phase.interpolate_clamped(rest_bg, hover_bg))
+                            .border_color(phase.interpolate_clamped(rest_border, hover_border))
+                    },
+                )
+                .into_any_element();
+        }
         body.into_any_element()
     }
 
@@ -325,7 +341,7 @@ impl AgentsPage {
         };
         let right = if hovered {
             let more = session.clone();
-            div()
+            let controls = div()
                 .flex()
                 .flex_none()
                 .items_center()
@@ -360,8 +376,8 @@ impl AgentsPage {
                         this.popup = Some(Popup::CardMenu { session: more.clone(), anchor: event.position() });
                         cx.notify();
                     }),
-                ))
-                .into_any_element()
+                ));
+            crate::motion::pop_in(ElementId::NamedInteger("card-top-actions".into(), card.id.as_u64()), controls, -2., cx)
         } else {
             age(crate::tasks::age(card.started.elapsed().unwrap_or_default(), false), t.text_muted).into_any_element()
         };

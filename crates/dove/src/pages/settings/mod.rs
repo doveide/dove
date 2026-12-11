@@ -994,11 +994,12 @@ impl Render for SettingsView {
                                 let goto = self.goto.clone();
                                 move |_, _, _| goto.set(None)
                             })
-                            .when_some(rules_page, |this, page| this.child(page))
+                            .when_some(rules_page, |this, page| this.child(crate::motion::enter_fade("settings-rules-in", page, cx)))
                             .when(!showing_rules, |this| {
                                 this.child({
                                     let content_top = self.content_top.clone();
-                                    div()
+                                    let page_key = if self.query.is_empty() { self.page as u64 + 1 } else { 0 };
+                                    let content = div()
                                         .relative()
                                         .flex()
                                         .flex_col()
@@ -1014,7 +1015,8 @@ impl Render for SettingsView {
                                                 .left_0()
                                                 .size_0(),
                                         )
-                                        .children(body)
+                                        .children(body);
+                                    crate::motion::pop_in(ElementId::NamedInteger("settings-page-in".into(), page_key), content, 4., cx)
                                 })
                             }),
                     )

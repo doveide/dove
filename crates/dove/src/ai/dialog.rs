@@ -140,7 +140,31 @@ pub fn overlay(window: &Window, cx: &App) -> Option<AnyElement> {
 /// down and `width` wide.
 pub(super) fn window_modal(name: &'static str, top: Pixels, width: Pixels, view: AnyView, close: fn(&mut App), cx: &App) -> AnyElement {
     let t = tokens(cx);
-    div()
+    let view_id = view.entity_id().as_u64();
+    let card = div()
+        .id(SharedString::from(format!("{name}-dialog")))
+        .mt(top)
+        .w(width)
+        .h_auto()
+        .rounded(px(14.))
+        .bg(t.raised_bg)
+        .border_1()
+        .border_color(t.veil(0x1f))
+        .shadow(vec![t.drop_shadow(20., 50., 0xc0)])
+        .overflow_hidden()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        // Esc in a field of the dialog (the provider dialog handles
+        // its own first: back to the catalog).
+        .on_key_down(move |event: &KeyDownEvent, _, cx| {
+            if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                cx.stop_propagation();
+                close(cx);
+            }
+        })
+        .child(view);
+    let fade = crate::motion::duration(std::time::Duration::from_millis(160), cx);
+    let backdrop = div()
         .id(SharedString::from(format!("{name}-backdrop")))
         .absolute()
         .top(crate::shell::top_bar::HEIGHT)
@@ -153,31 +177,18 @@ pub(super) fn window_modal(name: &'static str, top: Pixels, width: Pixels, view:
         .items_start()
         .occlude()
         .on_mouse_down(MouseButton::Left, move |_, _, cx| close(cx))
-        .child(
-            div()
-                .id(SharedString::from(format!("{name}-dialog")))
-                .mt(top)
-                .w(width)
-                .h_auto()
-                .rounded(px(14.))
-                .bg(t.raised_bg)
-                .border_1()
-                .border_color(t.veil(0x1f))
-                .shadow(vec![t.drop_shadow(20., 50., 0xc0)])
-                .overflow_hidden()
-                .occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                // Esc in a field of the dialog (the provider dialog handles
-                // its own first: back to the catalog).
-                .on_key_down(move |event: &KeyDownEvent, _, cx| {
-                    if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
-                        cx.stop_propagation();
-                        close(cx);
-                    }
-                })
-                .child(view),
-        )
-        .into_any_element()
+        .child(crate::motion::pop_in(SharedString::from(format!("{name}-dialog-in-{view_id}")), card, 14., cx));
+    if fade.is_zero() {
+        backdrop.into_any_element()
+    } else {
+        backdrop
+            .with_animation(
+                SharedString::from(format!("{name}-backdrop-in-{view_id}")),
+                Animation::new(fade).with_easing(ease_out_quint()),
+                |el, t| el.opacity(t),
+            )
+            .into_any_element()
+    }
 }
 
 /// The catalog's categories.

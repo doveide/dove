@@ -283,7 +283,7 @@ impl Render for SymbolPicker {
             .position(point(self.anchor.left() - px(87.), self.anchor.top() - px(8.)))
             .anchor(Anchor::BottomLeft)
             .snap_to_window_with_margin(px(8.))
-            .child(card)
+            .child(crate::motion::pop_in(ElementId::NamedInteger("symbol-picker-in".into(), cx.entity_id().as_u64()), card, 6., cx))
     }
 }
 

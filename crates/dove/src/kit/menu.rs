@@ -685,6 +685,86 @@ impl Render for Menu {
         let open_submenu_bounds = self.submenu.as_ref().map(|(_, menu, _)| menu.read(cx).bounds.clone());
         let nested = self.nested;
         let icon_column = self.items.iter().any(|item| matches!(&item.kind, Kind::Row(row) if row.icon.is_some() || row.logo.is_some()));
+        let card = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .p(px(PAD))
+            .bg(t.raised_bg)
+            .border_1()
+            .border_color(t.veil(0x1f))
+            .rounded(px(10.))
+            .shadow(vec![Tokens::drop_shadow(&t, 14., 36., 0xb0)])
+            .children(view.iter().enumerate().map(|(at, (origin, item))| {
+                // At its top inside the padding box.
+                let place = div().absolute().left(px(PAD)).right(px(PAD)).top(px(tops[at] - BORDER));
+                place.child(match &item.kind {
+                    Kind::Row(row) => self.render_row(origin.unwrap_or(at), row, icon_column, &t, cx),
+                    Kind::Filter { typed, found, of } => h_flex_row()
+                        .h(px(ROW))
+                        .px(px(9.))
+                        .gap(px(8.))
+                        .rounded(px(6.))
+                        .bg(t.veil(0x0a))
+                        .child(Icon::new(IconName::Search).flex_none().size(px(13.)).text_color(t.text_secondary))
+                        .child(div().flex_none().text_size(px(12.5)).text_color(t.text).whitespace_nowrap().child(typed.clone()))
+                        .child(div().flex_none().w(px(1.5)).h(px(15.)).bg(t.blue))
+                        .child(div().flex_1())
+                        .child(div().flex_none().text_size(px(11.)).text_color(t.text_muted).child(format!("{found} of {of}")))
+                        .into_any_element(),
+                    Kind::Separator => div()
+                        .flex_none()
+                        .h(px(SEPARATOR))
+                        .px(px(6.))
+                        .flex()
+                        .items_center()
+                        .child(div().w_full().h(px(1.)).bg(t.veil(0x14)))
+                        .into_any_element(),
+                    Kind::Section(label) => div()
+                        .flex_none()
+                        .h(px(SECTION))
+                        .pt(px(7.))
+                        .pb(px(3.))
+                        .px(px(9.))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_muted)
+                        .whitespace_nowrap()
+                        .child(SharedString::from(label.to_uppercase()))
+                        .into_any_element(),
+                    Kind::Header { icon, label, detail } => h_flex_row()
+                        .h(px(HEADER))
+                        .pt(px(6.))
+                        .pb(px(5.))
+                        .px(px(9.))
+                        .gap(px(7.))
+                        .when_some(*icon, |this, (icon, size, role)| {
+                            let color = role.map_or(t.text_secondary, |role| role.color(&t));
+                            this.child(Icon::new(icon).flex_none().size(px(size)).text_color(color))
+                        })
+                        .child(
+                            div().flex_none().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().child(label.clone()),
+                        )
+                        .when_some(detail.clone(), |this, detail| {
+                            this.child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(detail))
+                        })
+                        .into_any_element(),
+                })
+            }));
+        let card_anim = {
+            let enter = crate::motion::duration(std::time::Duration::from_millis(140), cx);
+            let id = ElementId::NamedInteger(if nested { "submenu-in" } else { "menu-in" }.into(), cx.entity_id().as_u64());
+            if enter.is_zero() {
+                card.into_any_element()
+            } else {
+                card.with_animation(id, Animation::new(enter).with_easing(ease_out_quint()), move |card, t| {
+                    let offset = px(-5. * (1. - t));
+                    if nested { card.opacity(t).left(offset) } else { card.opacity(t).top(offset) }
+                })
+                .into_any_element()
+            }
+        };
         div()
             .id("menu")
             .role(accesskit::Role::Menu)
@@ -711,80 +791,7 @@ impl Render for Menu {
             // The card is a sibling of the submenu, not its parent: a parent's
             // border is painted over its children, and 12875's submenus
             // cover the menu's edge.
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .p(px(PAD))
-                    .bg(t.raised_bg)
-                    .border_1()
-                    .border_color(t.veil(0x1f))
-                    .rounded(px(10.))
-                    .shadow(vec![Tokens::drop_shadow(&t, 14., 36., 0xb0)])
-                    .children(view.iter().enumerate().map(|(at, (origin, item))| {
-                        // At its top inside the padding box.
-                        let place = div().absolute().left(px(PAD)).right(px(PAD)).top(px(tops[at] - BORDER));
-                        place.child(match &item.kind {
-                            Kind::Row(row) => self.render_row(origin.unwrap_or(at), row, icon_column, &t, cx),
-                            Kind::Filter { typed, found, of } => h_flex_row()
-                                .h(px(ROW))
-                                .px(px(9.))
-                                .gap(px(8.))
-                                .rounded(px(6.))
-                                .bg(t.veil(0x0a))
-                                .child(Icon::new(IconName::Search).flex_none().size(px(13.)).text_color(t.text_secondary))
-                                .child(div().flex_none().text_size(px(12.5)).text_color(t.text).whitespace_nowrap().child(typed.clone()))
-                                .child(div().flex_none().w(px(1.5)).h(px(15.)).bg(t.blue))
-                                .child(div().flex_1())
-                                .child(div().flex_none().text_size(px(11.)).text_color(t.text_muted).child(format!("{found} of {of}")))
-                                .into_any_element(),
-                            Kind::Separator => div()
-                                .flex_none()
-                                .h(px(SEPARATOR))
-                                .px(px(6.))
-                                .flex()
-                                .items_center()
-                                .child(div().w_full().h(px(1.)).bg(t.veil(0x14)))
-                                .into_any_element(),
-                            Kind::Section(label) => div()
-                                .flex_none()
-                                .h(px(SECTION))
-                                .pt(px(7.))
-                                .pb(px(3.))
-                                .px(px(9.))
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.text_muted)
-                                .whitespace_nowrap()
-                                .child(SharedString::from(label.to_uppercase()))
-                                .into_any_element(),
-                            Kind::Header { icon, label, detail } => h_flex_row()
-                                .h(px(HEADER))
-                                .pt(px(6.))
-                                .pb(px(5.))
-                                .px(px(9.))
-                                .gap(px(7.))
-                                .when_some(*icon, |this, (icon, size, role)| {
-                                    let color = role.map_or(t.text_secondary, |role| role.color(&t));
-                                    this.child(Icon::new(icon).flex_none().size(px(size)).text_color(color))
-                                })
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .whitespace_nowrap()
-                                        .child(label.clone()),
-                                )
-                                .when_some(detail.clone(), |this, detail| {
-                                    this.child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(detail))
-                                })
-                                .into_any_element(),
-                        })
-                    })),
-            )
+            .child(card_anim)
             .children(submenu)
     }
 }

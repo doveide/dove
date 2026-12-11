@@ -154,6 +154,7 @@ impl TaskView {
         };
         let label = format!("{}{}", model.title, model.rest);
         let hover = t.veil(0x0d);
+        let log_chev_id = SharedString::from(format!("chat-log-chev-{}-{}", super::from_id(from), range.start));
         let head = h_flex()
             .id(SharedString::from(format!("chat-log-{}-{}", super::from_id(from), range.start)))
             .control(accesskit::Role::Button, label, t)
@@ -164,7 +165,7 @@ impl TaskView {
             .rounded(px(4.))
             .cursor_pointer()
             .hover(move |this| this.bg(hover))
-            .child(div().flex_none().w(px(14.)).flex().justify_center().child(chevron(open, t)))
+            .child(div().flex_none().w(px(14.)).flex().justify_center().child(crate::motion::chevron(log_chev_id, open, 12., t.text_muted)))
             .children(role.map(|role| role_icon(role, 13., t)))
             .when(live && !waiting && paused_since.is_none(), |this| this.child(crate::kit::spinner(13., t.blue)))
             .when(paused_since.is_some() && !waiting, |this| this.child(Icon::new(IconName::Pause).size(px(13.)).text_color(t.text_muted)))
@@ -181,7 +182,8 @@ impl TaskView {
         let mut log = v_flex().w_full().child(head);
         if !open {
             if !model.chips.is_empty() {
-                log = log.gap(px(4.)).child(self.render_chips(key, model.chips, t, cx));
+                let chips_id = SharedString::from(format!("chat-log-chips-{}-{}", super::from_id(from), range.start));
+                log = log.gap(px(4.)).child(crate::motion::enter_fade(chips_id, self.render_chips(key, model.chips, t, cx), cx));
             }
             return log.children(stop_card.map(|card| div().w_full().pt(px(8.)).child(card))).into_any_element();
         }
@@ -199,7 +201,9 @@ impl TaskView {
                     if open_group {
                         let inner: Vec<AnyElement> =
                             members.iter().map(|ix| self.render_log_step(&model.steps[*ix], from, true, &model.bodies, t, cx)).collect();
-                        rows.push(v_flex().w_full().pl(px(21.)).children(inner).into_any_element());
+                        let group_body_id =
+                            SharedString::from(format!("chat-group-body-{}-{}-{group_key}", super::from_id(from), range.start));
+                        rows.push(crate::motion::pop_in(group_body_id, v_flex().w_full().pl(px(21.)).children(inner), -4., cx));
                     }
                 }
                 // What runs now shows on its own, after the kinds.
@@ -214,12 +218,12 @@ impl TaskView {
             }
         }
         if !rows.is_empty() {
-            log = log.child(
-                div()
-                    .w_full()
-                    .pl(px(7.))
-                    .child(v_flex().w_full().border_l_1().border_color(t.veil(0x14)).pt(px(1.)).pb(px(1.)).pl(px(11.)).children(rows)),
-            );
+            let rail = div()
+                .w_full()
+                .pl(px(7.))
+                .child(v_flex().w_full().border_l_1().border_color(t.veil(0x14)).pt(px(1.)).pb(px(1.)).pl(px(11.)).children(rows));
+            let rail_id = SharedString::from(format!("chat-log-rail-{}-{}", super::from_id(from), range.start));
+            log = log.child(crate::motion::pop_in(rail_id, rail, -4., cx));
         }
         if live {
             log = log.children(self.after_log(from, range.clone(), t, cx));
@@ -255,7 +259,7 @@ impl TaskView {
     ) -> AnyElement {
         let at = At { from, item: step.item };
         let open = step.opens && self.open_steps.contains(&(from, step.item));
-        let chevron = (chevrons && step.opens).then(|| chevron(open, t).text_color(t.text_faint));
+        let chevron = (chevrons && step.opens).then(|| crate::motion::chevron(at.id("chev"), open, 12., t.text_faint));
         let object = if open { step.opened.as_ref().unwrap_or(&step.object) } else { &step.object };
         let line = step_line(step, object, chevrons, chevron, t);
         let line = if step.opens {
@@ -275,11 +279,12 @@ impl TaskView {
         let indent = (if chevrons { 21. } else { 0. }) + icon_size(step.icon) + 9.;
         let body = bodies.get(&step.item).filter(|_| open || step.shows_body).and_then(|item| {
             let body = Body { at, indent, view: self, t };
-            match item {
-                Item::Thinking { text, .. } => Some(thought::body(text, step, &body, self.thought_texts.get(&(from, step.item)))),
+            let inner = match item {
+                Item::Thinking { text, .. } => Some(thought::body(text, step, &body, self.thought_texts.get(&(from, step.item)), cx)),
                 Item::Tool(call) => kind(step.kind).body(call, step, &body, cx),
                 _ => None,
-            }
+            }?;
+            Some(if open { crate::motion::pop_in(at.id("body"), inner, -3., cx) } else { inner })
         });
         v_flex().w_full().gap(px(5.)).py(px(4.)).child(line).children(body).into_any_element()
     }
@@ -311,8 +316,9 @@ impl TaskView {
         };
         let hover = t.veil(0x0d);
         let id = SharedString::from(format!("chat-group-{}-{}-{group}", super::from_id(key.0), key.1));
+        let chev_id = SharedString::from(format!("chat-group-chev-{}-{}-{group}", super::from_id(key.0), key.1));
         let toggled = (key.0, key.1, group);
-        let row = step_line(&step, &step.object, true, Some(chevron(open, t).text_color(t.text_faint)), t)
+        let row = step_line(&step, &step.object, true, Some(crate::motion::chevron(chev_id, open, 12., t.text_faint)), t)
             .id(id)
             .control(accesskit::Role::Button, step_label(&step), t)
             .aria_expanded(open)
@@ -507,15 +513,9 @@ fn step_label(step: &Step) -> String {
     [step.verb.to_string(), object].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
-/// A fold's chevron: down when open.
-fn chevron(open: bool, t: &Tokens) -> Icon {
-    let icon = if open { Icon::new(IconName::ChevronDown).size(px(14.)) } else { Icon::new(IconName::ChevronRight).size(px(12.)) };
-    icon.text_color(t.text_muted)
-}
-
 /// A step's line: its chevron (a box for one when the log shows them), icon,
 /// verb, `object`, detail and counts, its badge and its end.
-fn step_line(step: &Step, object: &Object, chevrons: bool, chevron: Option<Icon>, t: &Tokens) -> Div {
+fn step_line(step: &Step, object: &Object, chevrons: bool, chevron: Option<AnyElement>, t: &Tokens) -> Div {
     let running = step.end == End::Running;
     let object = object_view(object, t);
     h_flex()

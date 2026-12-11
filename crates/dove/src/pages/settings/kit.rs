@@ -231,20 +231,20 @@ pub fn plain_row(label_text: impl Into<SharedString>, desc: Option<SharedString>
     )
 }
 
-/// The 32×18 switch.
+/// The 32×18 switch: glides its knob and blends its track with a snappy spring.
 pub fn toggle(id: impl Into<ElementId>, on: bool, t: &Tokens, on_toggle: impl Fn(bool, &mut Window, &mut App) + 'static) -> Stateful<Div> {
+    let id: ElementId = id.into();
+    let spring_id = SharedString::from(format!("toggle-spring-{id:?}"));
+    let track_off = t.veil(0x29);
+    // The vivid blue in both themes, as the light frames draw it.
+    let track_on = crate::theme::vivid(t.blue);
     div()
         .id(id)
-        .flex()
+        .relative()
         .flex_none()
-        .items_center()
-        .when(on, |this| this.justify_end())
         .w(px(32.))
         .h(px(18.))
-        .p(px(2.))
         .rounded(px(9.))
-        // The vivid blue in both themes, as the light frames draw it.
-        .bg(if on { crate::theme::vivid(t.blue) } else { t.veil(0x29) })
         .cursor_pointer()
         // A Tab stop, ringed while the keys are on it; Space flips it.
         .tab_index(0)
@@ -255,7 +255,16 @@ pub fn toggle(id: impl Into<ElementId>, on: bool, t: &Tokens, on_toggle: impl Fn
             move |style| style.shadow(ring)
         })
         .on_click(move |_, window, cx| on_toggle(!on, window, cx))
-        .child(div().size(px(14.)).rounded_full().bg(gpui_kit::white()))
+        .child(div().absolute().inset_0().rounded(px(9.)).with_spring(
+            spring_id,
+            SpringAnimation::new(crate::motion::spring_snappy()).to(on),
+            move |track, phase| {
+                let p = phase.0.clamp(0., 1.);
+                track
+                    .bg(phase.interpolate_clamped(track_off, track_on))
+                    .child(div().absolute().top(px(2.)).left(px(2. + 14. * p)).size(px(14.)).rounded_full().bg(gpui_kit::white()))
+            },
+        ))
 }
 
 /// An outline button ("Change for dove", "Cancel", "Edit .editorconfig").
@@ -589,7 +598,14 @@ pub fn select(
                 ),
         )
     });
-    div().relative().flex_none().child(face).when_some(list.or(confirm), |this, popup| this.child(drop_down(popup))).into_any_element()
+    div()
+        .relative()
+        .flex_none()
+        .child(face)
+        .when_some(list.or(confirm), |this, popup| {
+            this.child(drop_down(crate::motion::pop_in(SharedString::from(format!("settings-popup-{key}")), popup, -5., cx)))
+        })
+        .into_any_element()
 }
 
 /// Pick row `ix` of a select's open list: a risky choice asks its confirm

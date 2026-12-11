@@ -63,13 +63,24 @@ pub(super) fn group(steps: &[&Step]) -> GroupLine {
 }
 
 /// Opened: the whole thought, selectable once its text is made
-/// (`TaskView::toggle_step`); thinking still: its last words with a caret.
-pub(super) fn body(text: &str, step: &Step, body: &Body, state: Option<&Entity<TextViewState>>) -> AnyElement {
+/// (`TaskView::toggle_step`); thinking still: its last words with a gently
+/// breathing indicator.
+pub(super) fn body(text: &str, step: &Step, body: &Body, state: Option<&Entity<TextViewState>>, cx: &App) -> AnyElement {
     let t = body.t;
     let column = v_flex().w_full().pl(px(body.indent)).gap(px(5.)).text_size(px(12.)).line_height(px(17.));
     if step.end == End::Running {
-        let live = format!("{}▍", last_words(text, 600));
-        return column.text_color(t.text_muted).child(SharedString::from(live)).into_any_element();
+        let words = last_words(text, 600).to_string();
+        let pulse = crate::motion::duration(Duration::from_millis(1400), cx);
+        let live = column.text_color(t.text_muted).child(SharedString::from(format!("{words}▍")));
+        if pulse.is_zero() {
+            return live.into_any_element();
+        }
+        return live
+            .with_animation(body.at.id("thinking-live"), Animation::new(pulse).repeat(), |el, delta| {
+                let wave = 0.5 + 0.5 * (delta * std::f32::consts::TAU).cos();
+                el.opacity(0.76 + 0.24 * wave)
+            })
+            .into_any_element();
     }
     let column = column.text_color(t.text_secondary);
     match state {

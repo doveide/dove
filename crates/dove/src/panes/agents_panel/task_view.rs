@@ -713,11 +713,6 @@ impl TaskView {
         if now == self.hovered || self.reply_menu.is_some() {
             return;
         }
-        for row in [self.hovered, now].into_iter().flatten() {
-            if row < self.rows.len() {
-                self.list.remeasure_items(row..row + 1);
-            }
-        }
         self.hovered = now;
         cx.notify();
     }
@@ -852,7 +847,7 @@ impl TaskView {
         // in at the top).
         let mut shown = (-self.list.scroll_px_offset_for_scrollbar().y).min(self.list.max_offset_for_scrollbar().y);
         if self.list.is_scrolled_to_end().unwrap_or(false) {
-            shown = (shown - self.bar_height.get() - px(12.)).max(px(0.));
+            shown = (shown - self.bar_height.get() - px(6.)).max(px(0.));
         }
         self.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
         self.list.scroll_by(shown);
@@ -934,7 +929,7 @@ impl TaskView {
                     cx.notify();
                 }))
         };
-        v_flex()
+        let card = v_flex()
             .w_full()
             .gap(px(8.))
             .py(px(11.))
@@ -997,8 +992,8 @@ impl TaskView {
                         cx.notify();
                     })))
                     .child(rewind_button(t).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.do_rewind(window, cx)))),
-            )
-            .into_any_element()
+            );
+        crate::motion::pop_in(ElementId::NamedInteger("chat-rewind-card".into(), draft.item as u64), card, 6., cx)
     }
 
     /// Rewind as asked: the files back (unless kept), the message back in
@@ -1902,7 +1897,8 @@ impl Render for TaskView {
         // card went out of view or came back (a card scrolled far away is
         // not painted at all, so nothing else would).
         let has_plan = self.agent.is_none() && self.rows.contains(&Row::Plan);
-        let pinned = (has_plan && self.plan_away.get()).then(|| self.render_pinned_plan(&t, cx));
+        let pinned = (has_plan && self.plan_away.get())
+            .then(|| crate::motion::pop_in("chat-pinned-plan-in", self.render_pinned_plan(&t, cx), -8., cx));
         self.plan_bounds.set(None);
         let watch = {
             let (slot, away, reveal, list, view) =
@@ -1954,32 +1950,37 @@ impl Render for TaskView {
         // Not while a rewind waits on you: its card is what to look at.
         let latest = (self.scrolled_up() && self.rewind.is_none()).then(|| {
             let list = self.list.clone();
-            div().absolute().bottom(px(8.)).left_0().right_0().flex().justify_center().child(
-                h_flex()
-                    .id("chat-latest")
-                    .control(accesskit::Role::Button, "Jump to the latest", &t)
-                    .gap(px(5.))
-                    .py(px(4.))
-                    .px(px(10.))
-                    .rounded(px(13.))
-                    .bg(t.tooltip_bg)
-                    .border_1()
-                    .border_color(t.veil(0x1a))
-                    .shadow(vec![Tokens::drop_shadow(&t, 4., 12., 0x60)])
-                    .cursor_pointer()
-                    .child(Icon::new(IconName::ArrowDown).size(px(13.)).text_color(t.text))
-                    .child(div().text_size(px(12.)).text_color(t.text).child("Latest"))
-                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        list.scroll_to(ListOffset { item_ix: usize::MAX / 2, offset_in_item: px(0.) });
-                        cx.notify();
-                    })),
-            )
+            let pill = h_flex()
+                .id("chat-latest")
+                .control(accesskit::Role::Button, "Jump to the latest", &t)
+                .gap(px(5.))
+                .py(px(4.))
+                .px(px(10.))
+                .rounded(px(13.))
+                .bg(t.tooltip_bg)
+                .border_1()
+                .border_color(t.veil(0x1a))
+                .shadow(vec![Tokens::drop_shadow(&t, 4., 12., 0x60)])
+                .cursor_pointer()
+                .child(Icon::new(IconName::ArrowDown).size(px(13.)).text_color(t.text))
+                .child(div().text_size(px(12.)).text_color(t.text).child("Latest"))
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    list.scroll_to(ListOffset { item_ix: usize::MAX / 2, offset_in_item: px(0.) });
+                    cx.notify();
+                }));
+            div().absolute().bottom(px(8.)).left_0().right_0().flex().justify_center().child(crate::motion::pop_in(
+                "chat-latest-in",
+                pill,
+                8.,
+                cx,
+            ))
         });
         let card = self.context_card.then(|| {
             let session = self.session.read(cx);
             let anchor = self.composer.read(cx).ring_anchor();
             ContextCard::new(session.usage().clone(), session.items(), anchor).render(
                 &t,
+                cx,
                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
                     this.context_card = false;
                     cx.notify();

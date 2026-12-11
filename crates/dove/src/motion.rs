@@ -4,8 +4,10 @@
 //! Everything here honours `cx.reduce_motion()`: durations collapse to zero
 //! and FLIP offsets are dropped, so elements jump straight to their end state.
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Duration};
+use std::{cell::RefCell, collections::HashMap, f32::consts::FRAC_PI_2, rc::Rc, time::Duration};
 
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
@@ -162,6 +164,83 @@ pub fn spring_pop() -> SpringConfig {
     SpringConfig::new(420., 29.5, 1.)
 }
 
+/// Crisp, critically-damped spring for micro-interactions (hover pills,
+/// toggle switches, chevrons, sliding segmented pills): settles in ~150 ms
+/// with no overshoot.
+pub fn spring_snappy() -> SpringConfig {
+    // ω₀ = √520 ≈ 22.8 rad/s, ζ ≈ 1.0.
+    SpringConfig::new(520., 45.6, 1.)
+}
+
+/// Default entrance fade duration for newly mounted elements and expanded
+/// sections.
+const ENTER_FADE: Duration = Duration::from_millis(150);
+/// Default entrance duration for floating popovers, menus, cards and toasts.
+const POP_IN: Duration = Duration::from_millis(170);
+/// Default entrance duration for side-sliding submenus and banners.
+const SLIDE_IN: Duration = Duration::from_millis(190);
+
+/// Fade `element` in over 150 ms (scaled by pace; instant under reduced
+/// motion). Wrap newly revealed panels, views or accordion bodies with a
+/// stable `id` so the fade plays once when mounted.
+pub fn enter_fade(id: impl Into<ElementId>, element: impl IntoElement, cx: &App) -> AnyElement {
+    let length = duration(ENTER_FADE, cx);
+    if length.is_zero() {
+        return element.into_any_element();
+    }
+    div()
+        .w_full()
+        .child(element)
+        .with_animation(id.into(), Animation::new(length).with_easing(ease_out_quint()), |el, t| el.opacity(t))
+        .into_any_element()
+}
+
+/// Fade `element` in while gliding vertically by `offset_y` pixels into its
+/// resting place (`offset_y > 0` rises up; `offset_y < 0` drops gently down).
+/// Instant under reduced motion.
+pub fn pop_in(id: impl Into<ElementId>, element: impl IntoElement, offset_y: f32, cx: &App) -> AnyElement {
+    let length = duration(POP_IN, cx);
+    if length.is_zero() {
+        return element.into_any_element();
+    }
+    div()
+        .relative()
+        .child(element)
+        .with_animation(id.into(), Animation::new(length).with_easing(ease_out_quint()), move |el, t| {
+            el.opacity(t).top(px(offset_y * (1. - t)))
+        })
+        .into_any_element()
+}
+
+/// Fade `element` in while gliding horizontally by `offset_x` pixels into its
+/// resting place (`offset_x > 0` enters from the right; `offset_x < 0` from
+/// the left). Instant under reduced motion.
+pub fn slide_in_x(id: impl Into<ElementId>, element: impl IntoElement, offset_x: f32, cx: &App) -> AnyElement {
+    let length = duration(SLIDE_IN, cx);
+    if length.is_zero() {
+        return element.into_any_element();
+    }
+    div()
+        .relative()
+        .child(element)
+        .with_animation(id.into(), Animation::new(length).with_easing(ease_out_quint()), move |el, t| {
+            el.opacity(t).left(px(offset_x * (1. - t)))
+        })
+        .into_any_element()
+}
+
+/// A fold's chevron that rotates smoothly between right (`open == false`)
+/// and down (`open == true`) with [`spring_snappy`].
+pub fn chevron(id: impl Into<ElementId>, open: bool, size: f32, color: Hsla) -> AnyElement {
+    Icon::new(IconName::ChevronRight)
+        .size(px(size))
+        .text_color(color)
+        .with_spring(id.into(), SpringAnimation::new(spring_snappy()).to(open), |icon, phase| {
+            icon.rotate(radians(FRAC_PI_2 * phase.0.clamp(0., 1.)))
+        })
+        .into_any_element()
+}
+
 /// Below this movement (in pixels) a relayout is not animated.
 const FLIP_THRESHOLD: f32 = 0.5;
 
@@ -305,5 +384,39 @@ impl Flip {
                 body.left(offset.x).top(offset.y)
             }))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{FAST_CAP, Pace, duration, set_pace, spring_move, spring_snappy};
+
+    #[test]
+    fn spring_snappy_is_critically_damped_and_faster_than_move() {
+        let snappy = spring_snappy();
+        let moving = spring_move();
+        assert!(snappy.stiffness > moving.stiffness);
+        // ζ = c / (2 * sqrt(k * m)) should be ~1.0 (critically damped, no overshoot).
+        let zeta = snappy.damping / (2. * (snappy.stiffness * snappy.mass).sqrt());
+        assert!((zeta - 1.0).abs() < 0.05, "expected critically damped spring, got zeta={zeta}");
+    }
+
+    #[test]
+    fn duration_scales_with_pace_and_collapses_under_reduce_motion() {
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            let base = Duration::from_millis(160);
+            cx.set_reduce_motion(false);
+            set_pace(Pace::Balanced, cx);
+            assert_eq!(duration(base, cx), base);
+            set_pace(Pace::Calm, cx);
+            assert!(duration(base, cx) > base);
+            set_pace(Pace::Fast, cx);
+            assert_eq!(duration(base, cx), FAST_CAP);
+            cx.set_reduce_motion(true);
+            assert_eq!(duration(base, cx), Duration::ZERO);
+        });
     }
 }

@@ -565,6 +565,8 @@ pub struct Palette {
     past_task: Task<()>,
     /// Refreshes what was found while the project is still being read.
     reading_task: Option<Task<()>>,
+    /// Incremented each time the palette opens so its entrance plays once.
+    open_generation: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -630,6 +632,7 @@ impl Palette {
             lists: None,
             past_task: Task::ready(()),
             reading_task: None,
+            open_generation: 0,
             _subscriptions: subscriptions,
         }
     }
@@ -673,6 +676,7 @@ impl Palette {
         });
         if !self.open {
             self.open = true;
+            self.open_generation = self.open_generation.wrapping_add(1);
             self.restore_focus = window.focused(cx);
         }
         self.query_changed(cx);
@@ -2239,13 +2243,12 @@ impl Render for Palette {
             };
             // Over everything and kept in the window: it hangs below the
             // palette, and its rows take clicks wherever they are drawn.
-            div()
-                .absolute()
-                .top(px(6. + 57. + 2.))
-                .left(px(left))
-                .child(deferred(anchored().child(self.chip_menu(chip, window, cx))).with_priority(1))
+            div().absolute().top(px(6. + 57. + 2.)).left(px(left)).child(
+                deferred(anchored().child(crate::motion::pop_in("palette-chip-menu-in", self.chip_menu(chip, window, cx), -5., cx)))
+                    .with_priority(1),
+            )
         });
-        div()
+        let card = div()
             .id("dove-ctrl-k")
             .relative()
             .flex()
@@ -2292,8 +2295,8 @@ impl Render for Palette {
                     .children(empty),
             )
             .child(self.render_footer(kind, &query, agents_panel::shown_task(cx).is_some(), &t))
-            .children(chip_menu)
-            .into_any_element()
+            .children(chip_menu);
+        crate::motion::pop_in(ElementId::NamedInteger("palette-in".into(), self.open_generation), card, -8., cx)
     }
 }
 
