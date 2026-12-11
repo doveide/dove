@@ -69,10 +69,138 @@ fn log_panic(info: &PanicHookInfo<'_>, marks_crash: bool) {
     let _ = append(&dir(), file, &text, fatal);
 }
 
+/// Redact common API keys, bearer tokens, and local usernames before writing a
+/// crash report to disk.
+fn redact_secrets(raw: &str) -> String {
+    let mut out = raw.to_owned();
+    // Redact known token prefixes on a non-identifier boundary so ordinary
+    // words like `task-manager-worker` or `disk-cache-storage.rs` are untouched.
+    for prefix in ["sk-ant-", "sk-proj-", "sk-", "github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "xoxb-", "xoxp-", "AKIA", "AIza", "gsk_"] {
+        let mut search = 0;
+        while let Some(rel) = out[search..].find(prefix) {
+            let start = search + rel;
+            let boundary_ok = start == 0 || {
+                let prev = out.as_bytes()[start - 1];
+                !prev.is_ascii_alphanumeric() && prev != b'_'
+            };
+            let after = start + prefix.len();
+            if !boundary_ok {
+                search = after;
+                continue;
+            }
+            let len = out[after..].bytes().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')).count();
+            if len >= 12 {
+                out.replace_range(start..after + len, "[REDACTED]");
+                search = start + "[REDACTED]".len();
+            } else {
+                search = after;
+            }
+        }
+    }
+    // Redact JWTs (`eyJ<header>.<payload>.<sig>`).
+    {
+        let mut search = 0;
+        while let Some(rel) = out[search..].find("eyJ") {
+            let start = search + rel;
+            let boundary_ok = start == 0 || {
+                let prev = out.as_bytes()[start - 1];
+                !prev.is_ascii_alphanumeric() && prev != b'_'
+            };
+            let after = start + 3;
+            if !boundary_ok {
+                search = after;
+                continue;
+            }
+            let len = out[start..].bytes().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')).count();
+            let candidate = &out[start..start + len];
+            if len >= 24 && candidate.bytes().filter(|&b| b == b'.').count() == 2 {
+                out.replace_range(start..start + len, "[REDACTED]");
+                search = start + "[REDACTED]".len();
+            } else {
+                search = after;
+            }
+        }
+    }
+    // Redact `Bearer <token>` values (case-insensitive on a word boundary).
+    {
+        let mut search = 0;
+        while search + 7 <= out.len() {
+            let bytes = out.as_bytes();
+            let Some(rel) = bytes[search..].windows(7).position(|w| w.eq_ignore_ascii_case(b"bearer ")) else {
+                break;
+            };
+            let start = search + rel;
+            let boundary_ok = start == 0 || {
+                let prev = out.as_bytes()[start - 1];
+                !prev.is_ascii_alphanumeric() && prev != b'_'
+            };
+            let val_start = start + 7;
+            if !boundary_ok {
+                search = val_start;
+                continue;
+            }
+            let len = out[val_start..]
+                .bytes()
+                .take_while(|b| !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b',' | b'}' | b')'))
+                .count();
+            if len >= 8 {
+                out.replace_range(val_start..val_start + len, "[REDACTED]");
+                search = val_start + "[REDACTED]".len();
+            } else {
+                search = val_start;
+            }
+        }
+    }
+    // Redact local home directory usernames on POSIX (`/Users/`, `/home/`) and
+    // Windows (`[A-Za-z]:\Users\`, `[A-Za-z]:/Users/`, case-insensitive).
+    for prefix in ["/Users/", "/home/"] {
+        let mut search = 0;
+        while let Some(rel) = out[search..].find(prefix) {
+            let start = search + rel + prefix.len();
+            let len = out[start..].bytes().take_while(|b| !matches!(b, b'/' | b'\\' | b' ' | b'\n' | b'\r' | b':' | b'"' | b'\'')).count();
+            if len > 0 && &out[start..start + len] != "<user>" {
+                out.replace_range(start..start + len, "<user>");
+                search = start + "<user>".len();
+            } else {
+                search = start + len;
+            }
+        }
+    }
+    {
+        let mut search = 0;
+        while search + 9 <= out.len() {
+            let bytes = out.as_bytes();
+            let found = (search..=bytes.len() - 9).find(|&i| {
+                bytes[i].is_ascii_alphabetic()
+                    && bytes[i + 1] == b':'
+                    && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
+                    && bytes[i + 3..i + 8].eq_ignore_ascii_case(b"users")
+                    && (bytes[i + 8] == b'\\' || bytes[i + 8] == b'/')
+            });
+            let Some(pos) = found else {
+                break;
+            };
+            let start = pos + 9;
+            let len = out[start..].bytes().take_while(|b| !matches!(b, b'/' | b'\\' | b' ' | b'\n' | b'\r' | b':' | b'"' | b'\'')).count();
+            if len > 0 && &out[start..start + len] != "<user>" {
+                out.replace_range(start..start + len, "<user>");
+                search = start + "<user>".len();
+            } else {
+                search = start + len;
+            }
+        }
+    }
+    out
+}
+
 /// One panic's entry in the log.
 fn report(time: &str, message: &str, location: Option<&Location<'_>>, thread: &str, fatal: bool, backtrace: &Backtrace) -> String {
     let location = location.map_or_else(|| "unknown".to_string(), |at| format!("{}:{}:{}", at.file(), at.line(), at.column()));
     let outcome = if fatal { "dove closes" } else { "dove keeps running" };
+    let thread = redact_secrets(thread);
+    let message = redact_secrets(message);
+    let backtrace = redact_secrets(&backtrace.to_string());
+    let location = redact_secrets(&location);
     format!(
         "dove {VERSION} panicked at {time} ({outcome})\n\
          thread: {thread}\n\
@@ -306,5 +434,26 @@ mod tests {
         let (title, body) = issue(&log);
         assert_eq!(title, "Crash: index out of bounds");
         assert!(!body.contains("cannot unwind"), "{body}");
+    }
+
+    #[test]
+    fn redact_secrets_preserves_identifiers_and_scrubs_tokens_and_paths() {
+        // Ordinary hyphenated identifiers/paths containing `sk-` must stay intact.
+        assert_eq!(
+            redact_secrets("thread task-manager-worker panicked in disk-cache-storage.rs"),
+            "thread task-manager-worker panicked in disk-cache-storage.rs"
+        );
+        // Real API keys and tokens are redacted.
+        assert_eq!(redact_secrets("key=sk-ant-api03-1234567890abcdef"), "key=[REDACTED]");
+        assert_eq!(redact_secrets("Authorization: bearer secret_token_12345"), "Authorization: bearer [REDACTED]");
+        assert_eq!(redact_secrets("jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.sig_123456"), "jwt=[REDACTED]");
+        assert_eq!(redact_secrets("gh=github_pat_11ABCDEF1234567890"), "gh=[REDACTED]");
+        // Home directory paths on POSIX and arbitrary Windows drive letters.
+        assert_eq!(redact_secrets("/Users/alice/src/app.rs"), "/Users/<user>/src/app.rs");
+        assert_eq!(redact_secrets(r"d:\Users\bob\dove\main.rs"), r"d:\Users\<user>\dove\main.rs");
+        assert_eq!(redact_secrets("E:/users/carol/app.rs"), "E:/users/<user>/app.rs");
+        // Thread names are redacted in reports.
+        let text = report("t", "boom", None, "worker /Users/alice/repo", false, &Backtrace::disabled());
+        assert!(text.contains("thread: worker /Users/<user>/repo\n"), "{text}");
     }
 }

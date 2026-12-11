@@ -13,6 +13,8 @@ use crate::frame::{self, Bytes, CONTROL_CAP, Frame};
 use crate::net::{Backlog, Net, PING_EVERY, Pings, RECONNECT_WINDOW, Wire};
 use crate::{Api, PeerId, PeerInfo, Peers, ShareEvent};
 
+/// Maximum un-admitted peers held waiting for host approval at once.
+const MAX_PENDING_PEERS: usize = 16;
 /// How long a join request waits for the host's answer.
 const ADMISSION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// How long a new connection gets to say hello.
@@ -130,8 +132,20 @@ impl Host {
     fn net(&mut self, net: Net) {
         match net {
             Net::Hello { conn, send, recv, info } => {
-                self.next_wire += 1;
                 let id = info.id.clone();
+                if !self.guests.contains_key(&id)
+                    && !self.admitted.contains(&id)
+                    && !self.pending.contains_key(&id)
+                    && self.pending.len() >= MAX_PENDING_PEERS
+                {
+                    drop(recv);
+                    tokio::spawn(async move {
+                        turn_away(send, "Too many pending join requests.").await;
+                        conn.close(0u32.into(), b"denied");
+                    });
+                    return;
+                }
+                self.next_wire += 1;
                 let mut wire = Wire::new(self.next_wire, id.clone(), conn, send, recv, &self.net);
                 if let Some(guest) = self.guests.get_mut(&id) {
                     // Back after a drop (or a connection we hadn't seen fail yet).

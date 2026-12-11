@@ -22,6 +22,8 @@ pub(crate) const PING_EVERY: Duration = Duration::from_secs(5);
 pub(crate) const RECONNECT_WINDOW: Duration = Duration::from_secs(60);
 /// How long a goodbye gets to reach the other side before the connection closes.
 const GOODBYE_TIME: Duration = Duration::from_secs(2);
+/// Maximum time a single inbound bulk stream may spend sending its frame.
+const BULK_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bytes of small frames kept for a peer while its connection is down.
 const BACKLOG_CAP: usize = 8 << 20;
 /// Bytes of control frames waiting to go out on a connection.
@@ -131,6 +133,9 @@ enum Out {
     Close,
 }
 
+/// Maximum concurrent inbound bulk streams per peer.
+const MAX_CONCURRENT_BULK: usize = 4;
+
 impl Wire {
     pub(crate) fn new(
         id: u64,
@@ -201,19 +206,28 @@ impl Wire {
         true
     }
 
-    /// Takes the peer's bulk streams from now on.
+    /// Takes the peer's bulk streams from now on, bounded by a concurrency cap.
     pub(crate) fn accept_bulk(&mut self, peer: PeerId, net: &mpsc::UnboundedSender<Net>) {
         let (conn, wire, net) = (self.conn.clone(), self.id, net.clone());
+        let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BULK));
         self.tasks.push(tokio::spawn(async move {
-            while let Ok(mut stream) = conn.accept_uni().await {
+            loop {
+                let Ok(permit) = slots.clone().acquire_owned().await else {
+                    break;
+                };
+                let Ok(mut stream) = conn.accept_uni().await else {
+                    break;
+                };
                 let (peer, net) = (peer.clone(), net.clone());
                 tokio::spawn(async move {
-                    match frame::read(&mut stream, BULK_CAP).await {
-                        Ok(Some(frame)) => {
+                    let _permit = permit;
+                    match tokio::time::timeout(BULK_READ_TIMEOUT, frame::read(&mut stream, BULK_CAP)).await {
+                        Ok(Ok(Some(frame))) => {
                             let _ = net.send(Net::Bulk { peer, wire, frame });
                         }
-                        Ok(None) => {}
-                        Err(err) => log::debug!("Live Share: a bulk payload from {peer} broke off: {err:#}"),
+                        Ok(Ok(None)) => {}
+                        Ok(Err(err)) => log::debug!("Live Share: a bulk payload from {peer} broke off: {err:#}"),
+                        Err(_) => log::debug!("Live Share: a bulk payload from {peer} timed out"),
                     }
                 });
             }

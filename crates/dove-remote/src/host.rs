@@ -242,7 +242,7 @@ pub fn sh_quote(text: &str) -> String {
 /// the system OpenSSH with a forced TTY, so keys, agents and the user's
 /// config just work, starting a login shell in `dir`.
 pub fn ssh_terminal_command(alias: &str, dir: Option<&str>) -> (String, Vec<String>) {
-    let mut args = vec!["-tt".to_string(), alias.to_string()];
+    let mut args = vec!["-tt".to_string(), "--".to_string(), alias.to_string()];
     if let Some(dir) = dir.filter(|dir| !dir.is_empty()) {
         let cd = match dir.strip_prefix("~/") {
             Some(rest) => format!("~/{}", sh_quote(rest)),
@@ -325,13 +325,15 @@ mod tests {
                 "ssh".to_string(),
                 vec![
                     "-tt".to_string(),
+                    "--".to_string(),
                     "build-box".to_string(),
                     "cd '/home/can/my code' 2>/dev/null; exec \"${SHELL:-/bin/sh}\" -l".to_string()
                 ]
             )
         );
-        assert_eq!(ssh_terminal_command("b", Some("~/kestrel")).1[2], "cd ~/kestrel 2>/dev/null; exec \"${SHELL:-/bin/sh}\" -l");
-        assert_eq!(ssh_terminal_command("b", None).1, ["-tt", "b"]);
+        assert_eq!(ssh_terminal_command("b", Some("~/kestrel")).1[3], "cd ~/kestrel 2>/dev/null; exec \"${SHELL:-/bin/sh}\" -l");
+        assert_eq!(ssh_terminal_command("b", None).1, ["-tt", "--", "b"]);
+        assert_eq!(ssh_terminal_command("-oProxyCommand=evil", None).1, ["-tt", "--", "-oProxyCommand=evil"]);
         assert_eq!(wsl_terminal_command("Ubuntu", Some("/root")).1, ["-d", "Ubuntu", "--cd", "/root"]);
         assert_eq!(sh_quote("it's"), r"'it'\''s'");
     }

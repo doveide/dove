@@ -10,18 +10,26 @@ const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 /// 30 bytes (`Content-Length: 123`).
 const MAX_HEADER_LINE: u64 = 8 * 1024;
 
+/// Maximum headers in a single DAP frame header block.
+const MAX_HEADERS: usize = 64;
+/// Maximum consecutive blank lines tolerated between DAP messages.
+const MAX_BLANK_LINES: usize = 64;
+
 /// Read one message body. `None` at a clean end of stream (before any
 /// header of a next message).
 pub fn read_message(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
     let mut length: Option<usize> = None;
+    let mut headers: usize = 0;
+    let mut blank_lines: usize = 0;
     let mut line = String::new();
     loop {
         line.clear();
         let read = reader.by_ref().take(MAX_HEADER_LINE).read_line(&mut line)?;
         if read == 0 {
-            return match length {
-                None => Ok(None),
-                Some(_) => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "stream ended in a header")),
+            return if length.is_none() && headers == 0 {
+                Ok(None)
+            } else {
+                Err(io::Error::new(io::ErrorKind::UnexpectedEof, "stream ended in a header"))
             };
         }
         if read as u64 == MAX_HEADER_LINE && !line.ends_with('\n') {
@@ -29,11 +37,22 @@ pub fn read_message(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
         }
         let header = line.trim_end_matches(['\r', '\n']);
         if header.is_empty() {
-            match length {
-                Some(_) => break,
-                // Blank lines between messages.
-                None => continue,
+            if length.is_some() {
+                break;
             }
+            if headers > 0 {
+                return Err(invalid("header block missing Content-Length".into()));
+            }
+            // Blank lines between messages.
+            blank_lines += 1;
+            if blank_lines > MAX_BLANK_LINES {
+                return Err(invalid(format!("more than {MAX_BLANK_LINES} blank lines before a message")));
+            }
+            continue;
+        }
+        headers += 1;
+        if headers > MAX_HEADERS {
+            return Err(invalid(format!("more than {MAX_HEADERS} headers in one message")));
         }
         let Some((name, value)) = header.split_once(':') else {
             return Err(invalid(format!("bad header line {header:?}")));
@@ -169,5 +188,23 @@ mod tests {
         let mut reader = Cursor::new(&stream[..]);
         assert_eq!(read_message(&mut reader).unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert_eq!(reader.position(), MAX_HEADER_LINE, "read past the cap");
+    }
+
+    #[test]
+    fn excessive_headers_and_blank_lines_are_refused() {
+        let mut many_headers = String::new();
+        for i in 0..=MAX_HEADERS {
+            many_headers.push_str(&format!("X-Pad-{i}: v\r\n"));
+        }
+        many_headers.push_str("Content-Length: 2\r\n\r\n{}");
+        let mut reader = Cursor::new(many_headers.into_bytes());
+        assert_eq!(read_message(&mut reader).unwrap_err().kind(), io::ErrorKind::InvalidData);
+
+        let blanks = "\r\n".repeat(MAX_BLANK_LINES + 1);
+        let mut reader = Cursor::new(blanks.into_bytes());
+        assert_eq!(read_message(&mut reader).unwrap_err().kind(), io::ErrorKind::InvalidData);
+
+        let mut reader = Cursor::new(&b"Content-Type: application/vscode-jsonrpc\r\n\r\n"[..]);
+        assert_eq!(read_message(&mut reader).unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 }

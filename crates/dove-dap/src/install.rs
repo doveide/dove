@@ -240,7 +240,7 @@ fn install_release(adapters: &Path, id: AdapterId, on_progress: &mut dyn FnMut(P
         on_progress(Progress { message: format!("Unpacking {}", asset.name), fraction: None });
         let file = File::open(&archive).with_context(|| format!("opening {}", archive.display()))?;
         if asset.name.ends_with(".tar.gz") || asset.name.ends_with(".tgz") {
-            untar(flate2::read::GzDecoder::new(file), staging, cancel)
+            untar(BoundedReader::new(flate2::read::GzDecoder::new(file), MAX_ARCHIVE_BYTES), staging, cancel)
         } else {
             unzip(file, staging, cancel)
         }
@@ -288,6 +288,11 @@ fn download(asset: &Asset, dest: &Path, on_progress: &mut dyn FnMut(Progress), c
         .new_agent();
     let mut response = agent.get(&asset.url).header("User-Agent", "dove").call().with_context(|| format!("requesting {}", asset.url))?;
     let total = response.body().content_length().or(asset.size).filter(|&total| total > 0);
+    if let Some(declared) = total
+        && declared > MAX_ARCHIVE_BYTES
+    {
+        bail!("{} is {} bytes (limit is {MAX_ARCHIVE_BYTES} bytes)", asset.name, declared);
+    }
     let mut reader = response.body_mut().as_reader();
     let mut file = File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
     let mut buffer = vec![0u8; 64 * 1024];
@@ -301,8 +306,11 @@ fn download(asset: &Asset, dest: &Path, on_progress: &mut dyn FnMut(Progress), c
         if read == 0 {
             break;
         }
+        done = done.saturating_add(read as u64);
+        if done > MAX_ARCHIVE_BYTES {
+            bail!("download of {} exceeds maximum size ({MAX_ARCHIVE_BYTES} bytes)", asset.name);
+        }
         file.write_all(&buffer[..read])?;
-        done += read as u64;
         if reported.is_none_or(|at| at.elapsed() >= PROGRESS_INTERVAL) {
             reported = Some(Instant::now());
             on_progress(download_progress(&asset.name, done, total));
@@ -397,15 +405,61 @@ fn safe_join(root: &Path, name: &str) -> Option<PathBuf> {
     any.then_some(path)
 }
 
+/// Maximum entries extracted from a single adapter archive (zip/tar bomb cap).
+const MAX_ARCHIVE_ENTRIES: usize = 10_000;
+/// Maximum total uncompressed bytes extracted from a single adapter archive (512 MiB).
+const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// A `Read` wrapper that stops decompression once more than `limit` bytes have
+/// been produced, preventing gzip/tar bombs from exhausting CPU or memory even
+/// through skipped entries or oversized PAX headers.
+struct BoundedReader<R> {
+    inner: R,
+    remaining: u64,
+    limit: u64,
+}
+
+impl<R> BoundedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self { inner, remaining: limit, limit }
+    }
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            let mut probe = [0u8; 1];
+            if self.inner.read(&mut probe)? == 0 {
+                return Ok(0);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("archive exceeds maximum decompressed size ({} bytes)", self.limit),
+            ));
+        }
+        let cap = (buf.len() as u64).min(self.remaining) as usize;
+        let read = self.inner.read(&mut buf[..cap])?;
+        self.remaining -= read as u64;
+        Ok(read)
+    }
+}
+
 /// Extract a zip (or `.vsix`) into `dest`, refusing any member that would
-/// land outside it. Links are skipped.
+/// land outside it or exceed archive-bomb entry/byte caps. Links are skipped.
 fn unzip(file: File, dest: &Path, cancel: &AtomicBool) -> Result<()> {
     let mut zip = zip::ZipArchive::new(file).context("reading zip archive")?;
+    if zip.len() > MAX_ARCHIVE_ENTRIES {
+        bail!("archive has {} entries (limit is {MAX_ARCHIVE_ENTRIES})", zip.len());
+    }
+    let mut total_bytes: u64 = 0;
     for i in 0..zip.len() {
         if cancel.load(Ordering::SeqCst) {
             bail!("cancelled");
         }
-        let mut member = zip.by_index(i)?;
+        let member = zip.by_index(i)?;
         let name = member.name().to_owned();
         let out = safe_join(dest, &name).ok_or_else(|| anyhow!("unsafe path in archive: {name:?}"))?;
         if member.is_symlink() {
@@ -420,8 +474,13 @@ fn unzip(file: File, dest: &Path, cancel: &AtomicBool) -> Result<()> {
             fs::create_dir_all(parent)?;
         }
         let mode = member.unix_mode();
+        let remaining = MAX_ARCHIVE_BYTES.saturating_sub(total_bytes);
         let mut file = File::create(&out).with_context(|| format!("creating {}", out.display()))?;
-        io::copy(&mut member, &mut file)?;
+        let written = io::copy(&mut member.take(remaining.saturating_add(1)), &mut file)?;
+        total_bytes = total_bytes.saturating_add(written);
+        if total_bytes > MAX_ARCHIVE_BYTES {
+            bail!("archive exceeds maximum extracted size ({MAX_ARCHIVE_BYTES} bytes)");
+        }
         drop(file);
         dove_os::paths::make_executable(&out, mode)?;
     }
@@ -429,12 +488,24 @@ fn unzip(file: File, dest: &Path, cancel: &AtomicBool) -> Result<()> {
 }
 
 /// Extract a tar stream into `dest`, refusing any entry that would land
-/// outside it. Links and special files are skipped.
+/// outside it or exceed archive-bomb entry/byte caps. Links and special files are skipped.
 fn untar(reader: impl Read, dest: &Path, cancel: &AtomicBool) -> Result<()> {
-    let mut tar = tar::Archive::new(reader);
+    untar_with_limits(reader, dest, cancel, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_BYTES)
+}
+
+fn untar_with_limits(reader: impl Read, dest: &Path, cancel: &AtomicBool, max_entries: usize, max_bytes: u64) -> Result<()> {
+    // Bound total decompressed bytes on the stream itself so skipped entries
+    // and oversized headers cannot decompress unboundedly.
+    let mut tar = tar::Archive::new(BoundedReader::new(reader, max_bytes));
+    let mut entries_seen: usize = 0;
+    let mut total_bytes: u64 = 0;
     for entry in tar.entries().context("reading tar archive")? {
         if cancel.load(Ordering::SeqCst) {
             bail!("cancelled");
+        }
+        entries_seen += 1;
+        if entries_seen > max_entries {
+            bail!("archive exceeds maximum entry count ({max_entries})");
         }
         let mut entry = entry?;
         let kind = entry.header().entry_type();
@@ -446,7 +517,16 @@ fn untar(reader: impl Read, dest: &Path, cancel: &AtomicBool) -> Result<()> {
             if let Some(parent) = out.parent() {
                 fs::create_dir_all(parent)?;
             }
-            entry.unpack(&out).with_context(|| format!("extracting {name}"))?;
+            let remaining = max_bytes.saturating_sub(total_bytes);
+            let mode = entry.header().mode().ok();
+            let mut file = File::create(&out).with_context(|| format!("creating {}", out.display()))?;
+            let written = io::copy(&mut (&mut entry).take(remaining.saturating_add(1)), &mut file)?;
+            total_bytes = total_bytes.saturating_add(written);
+            if total_bytes > max_bytes {
+                bail!("archive exceeds maximum extracted size ({max_bytes} bytes)");
+            }
+            drop(file);
+            dove_os::paths::make_executable(&out, mode)?;
         } else {
             log::debug!("skipping {kind:?} entry {name:?} in archive");
         }
@@ -667,5 +747,40 @@ mod tests {
         assert_eq!(err.to_string(), "cancelled");
         assert_eq!(lines.first().map(|line| line.trim()), Some("started"));
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn untar_enforces_entry_and_decompressed_byte_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+
+        // Exceeding the entry count fails cleanly.
+        let mut raw_entries = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut raw_entries);
+            for i in 0..3 {
+                let data = b"ok";
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_cksum();
+                builder.append_data(&mut header, format!("f{i}.txt"), &data[..]).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        assert!(untar_with_limits(&raw_entries[..], dir.path(), &cancel, 2, 1024 * 1024).is_err());
+
+        // Exceeding the total decompressed stream cap fails even before extracting large bodies.
+        let mut raw_big = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut raw_big);
+            let payload = vec![b'x'; 4096];
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_cksum();
+            builder.append_data(&mut header, "big.bin", &payload[..]).unwrap();
+            builder.finish().unwrap();
+        }
+        let err = untar_with_limits(&raw_big[..], dir.path(), &cancel, 10, 1024).unwrap_err().to_string();
+        assert!(err.contains("decompressed") || err.contains("extracted"), "{err}");
     }
 }

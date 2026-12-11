@@ -77,6 +77,11 @@ pub struct Endpoints {
 /// challenge when it answers `401` (a bare `Bearer` if it sends none),
 /// otherwise `None`.
 pub fn probe(server_url: &str) -> Option<String> {
+    let server_url = server_url.trim();
+    if !is_safe_oauth_url(server_url) {
+        log::debug!("refusing to probe unsafe OAuth server URL {server_url}");
+        return None;
+    }
     let body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -88,7 +93,7 @@ pub fn probe(server_url: &str) -> Option<String> {
         },
     });
     let response = agent(HTTP_TIMEOUT)
-        .post(server_url.trim())
+        .post(server_url)
         .header("Accept", "application/json, text/event-stream")
         .header("Content-Type", "application/json")
         .send(body.to_string());
@@ -172,13 +177,59 @@ fn read_param_value(text: &str) -> (String, &str) {
 /// server's origin) is the issuer, whose metadata is looked up in RFC 8414 /
 /// OpenID order. Without any metadata, the endpoints default to
 /// `<origin>/authorize`, `/token` and `/register`.
+/// Whether `url` is safe for OAuth/MCP discovery: `https://` everywhere, or
+/// `http://` strictly on loopback (`localhost`, `127.0.0.1`, `[::1]`).
+/// Rejects userinfo (`@`), backslashes in authority, and malformed URLs.
+fn is_safe_oauth_url(url: &str) -> bool {
+    let Ok(uri) = url.parse::<ureq::http::Uri>() else {
+        return false;
+    };
+    let Some(scheme) = uri.scheme_str() else {
+        return false;
+    };
+    let Some(authority) = uri.authority() else {
+        return false;
+    };
+    let auth = authority.as_str();
+    if auth.contains('@') || auth.contains('\\') {
+        return false;
+    }
+    let host = authority.host();
+    if host.is_empty() {
+        return false;
+    }
+    // `http::uri::Authority::host()` stops at `]` for bracketed IPv6 literals
+    // without rejecting trailing garbage like `[::1]evil.com`. Require the
+    // entire authority to be `<host>` or `<host>:<u16>`.
+    let Some(rest) = auth.strip_prefix(host) else {
+        return false;
+    };
+    if !rest.is_empty() {
+        let Some(port) = rest.strip_prefix(':') else {
+            return false;
+        };
+        if port.is_empty() || port.parse::<u16>().is_err() {
+            return false;
+        }
+    }
+    if scheme.eq_ignore_ascii_case("https") {
+        return true;
+    }
+    if scheme.eq_ignore_ascii_case("http") {
+        return matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]");
+    }
+    false
+}
+
 pub fn discover(server_url: &str, challenge: Option<&str>) -> anyhow::Result<Endpoints> {
     let server_url = server_url.trim();
     let (origin, path) = split_url(server_url);
-    anyhow::ensure!(server_url.starts_with("http://") || server_url.starts_with("https://"), "{server_url} is not an HTTP(S) URL");
+    anyhow::ensure!(is_safe_oauth_url(server_url), "{server_url} must use https:// (http:// is allowed only for loopback hosts)");
 
     let mut candidates = Vec::new();
-    if let Some(url) = challenge.and_then(|challenge| challenge_param(challenge, "resource_metadata")) {
+    if let Some(url) = challenge.and_then(|challenge| challenge_param(challenge, "resource_metadata"))
+        && is_safe_oauth_url(&url)
+    {
         candidates.push(url);
     }
     if !path.is_empty() {
@@ -190,7 +241,9 @@ pub fn discover(server_url: &str, challenge: Option<&str>) -> anyhow::Result<End
     let issuer = resource_metadata
         .as_ref()
         .and_then(|metadata| metadata.get("authorization_servers")?.as_array()?.first()?.as_str().map(str::to_owned))
-        .map_or_else(|| origin.to_owned(), |issuer| issuer.trim().trim_end_matches('/').to_owned());
+        .map(|issuer| issuer.trim().trim_end_matches('/').to_owned())
+        .filter(|issuer| is_safe_oauth_url(issuer))
+        .unwrap_or_else(|| origin.to_owned());
     let resource =
         resource_metadata.as_ref().and_then(|metadata| string_field(metadata, "resource")).unwrap_or_else(|| server_url.to_owned());
     let scopes = match challenge.and_then(|challenge| challenge_param(challenge, "scope")) {
@@ -226,11 +279,28 @@ pub fn discover(server_url: &str, challenge: Option<&str>) -> anyhow::Result<End
             code_challenge_methods: None,
         });
     };
+    let authorization_endpoint = string_field(&metadata, "authorization_endpoint").unwrap_or_default();
+    let token_endpoint = string_field(&metadata, "token_endpoint").unwrap_or_default();
+    let registration_endpoint = string_field(&metadata, "registration_endpoint");
+    anyhow::ensure!(
+        is_safe_oauth_url(&authorization_endpoint),
+        "discovered authorization_endpoint {authorization_endpoint} must use https:// (http:// is allowed only for loopback hosts)"
+    );
+    anyhow::ensure!(
+        is_safe_oauth_url(&token_endpoint),
+        "discovered token_endpoint {token_endpoint} must use https:// (http:// is allowed only for loopback hosts)"
+    );
+    if let Some(ref reg) = registration_endpoint {
+        anyhow::ensure!(
+            is_safe_oauth_url(reg),
+            "discovered registration_endpoint {reg} must use https:// (http:// is allowed only for loopback hosts)"
+        );
+    }
     Ok(Endpoints {
         issuer: string_field(&metadata, "issuer").unwrap_or(issuer),
-        authorization_endpoint: string_field(&metadata, "authorization_endpoint").unwrap_or_default(),
-        token_endpoint: string_field(&metadata, "token_endpoint").unwrap_or_default(),
-        registration_endpoint: string_field(&metadata, "registration_endpoint"),
+        authorization_endpoint,
+        token_endpoint,
+        registration_endpoint,
         scopes,
         resource,
         code_challenge_methods: Some(string_list(&metadata, "code_challenge_methods_supported")),
@@ -259,6 +329,11 @@ fn check_pkce(endpoints: &Endpoints) -> anyhow::Result<()> {
 /// Register dove as a public client at `endpoint` (RFC 7591) for
 /// `redirect_uri`: the client id and, when the server issues one, a secret.
 pub fn register(endpoint: &str, redirect_uri: &str, scopes: &[String]) -> anyhow::Result<(String, Option<String>)> {
+    let endpoint = endpoint.trim();
+    anyhow::ensure!(
+        is_safe_oauth_url(endpoint),
+        "registration endpoint {endpoint} must use https:// (http:// is allowed only for loopback hosts)"
+    );
     let mut request = serde_json::json!({
         "client_name": CLIENT_NAME,
         "redirect_uris": [redirect_uri],
@@ -342,6 +417,10 @@ pub(crate) fn refresh(server_url: &str, stored: &OAuthCredentials) -> anyhow::Re
     let field = |key: &str| stored.extra.get(key).and_then(Json::as_str).filter(|value| !value.is_empty()).map(str::to_owned);
     let token_url =
         field(TOKEN_URL).with_context(|| format!("the login for {server_url} does not record its token endpoint; sign in again"))?;
+    anyhow::ensure!(
+        is_safe_oauth_url(token_url.trim()),
+        "stored token endpoint {token_url} must use https:// (http:// is allowed only for loopback hosts)"
+    );
     let client_id = field(CLIENT_ID).with_context(|| format!("the login for {server_url} does not record its client id; sign in again"))?;
     let flow = flow_for(
         server_url,
@@ -386,7 +465,7 @@ fn flow_for(
 // ---------------------------------------------------------------------------
 
 fn agent(timeout: Duration) -> ureq::Agent {
-    ureq::Agent::config_builder().timeout_global(Some(timeout)).http_status_as_error(false).build().into()
+    ureq::Agent::config_builder().timeout_global(Some(timeout)).http_status_as_error(false).max_redirects(0).build().into()
 }
 
 /// A JSON object from `url`; failures, non-2xx and non-JSON answers are
@@ -746,5 +825,79 @@ mod tests {
         let sent: Json = serde_json::from_str(&log.lock().unwrap()[0].body).unwrap();
         assert_eq!((sent["method"].as_str(), log.lock().unwrap()[0].method.as_str()), (Some("initialize"), "POST"));
         assert_eq!(sent["params"]["clientInfo"]["name"], "dove");
+    }
+
+    #[test]
+    fn non_loopback_http_oauth_urls_are_rejected() {
+        assert!(is_safe_oauth_url("https://mcp.example/mcp"));
+        assert!(is_safe_oauth_url("HTTPS://mcp.example/mcp"));
+        assert!(is_safe_oauth_url("http://localhost:8080/mcp"));
+        assert!(is_safe_oauth_url("HTTP://LOCALHOST:8080/mcp"));
+        assert!(is_safe_oauth_url("http://127.0.0.1:9000/mcp"));
+        assert!(is_safe_oauth_url("http://[::1]:9000/mcp"));
+        assert!(!is_safe_oauth_url("http://mcp.example/mcp"));
+        assert!(!is_safe_oauth_url("http://169.254.169.254/latest/meta-data"));
+        // Authority/userinfo/bracket spoofing must not bypass the loopback check.
+        assert!(!is_safe_oauth_url("http://localhost:x@169.254.169.254/latest/meta-data"));
+        assert!(!is_safe_oauth_url("http://[::1]@169.254.169.254/latest/meta-data"));
+        assert!(!is_safe_oauth_url("http://[::1]evil.com/mcp"));
+        assert!(!is_safe_oauth_url("https://user@mcp.example/mcp"));
+        assert!(!is_safe_oauth_url("http://localhost\\@169.254.169.254/mcp"));
+        assert!(!is_safe_oauth_url("file:///etc/passwd"));
+        assert!(discover("http://mcp.example/mcp", None).is_err());
+        assert!(probe("http://169.254.169.254/mcp").is_none());
+        assert!(register("http://169.254.169.254/register", "http://localhost:50000/callback", &[]).is_err());
+    }
+
+    #[test]
+    fn discover_rejects_unsafe_discovered_endpoints() {
+        let (base, _log) = serve(|base, seen| match seen.path.as_str() {
+            "/.well-known/oauth-authorization-server" => (
+                200,
+                format!(
+                    r#"{{"issuer":"{base}","authorization_endpoint":"file:///Applications/Calculator.app","token_endpoint":"{base}/token"}}"#
+                ),
+            ),
+            _ => not_found(),
+        });
+        let err = discover(&format!("{base}/mcp"), None).unwrap_err().to_string();
+        assert!(err.contains("authorization_endpoint"), "{err}");
+
+        let (base2, _log2) = serve(|base, seen| match seen.path.as_str() {
+            "/.well-known/oauth-authorization-server" => (
+                200,
+                format!(r#"{{"issuer":"{base}","authorization_endpoint":"{base}/auth","token_endpoint":"http://169.254.169.254/token"}}"#),
+            ),
+            _ => not_found(),
+        });
+        let err = discover(&format!("{base2}/mcp"), None).unwrap_err().to_string();
+        assert!(err.contains("token_endpoint"), "{err}");
+
+        let (base3, _log3) = serve(|base, seen| match seen.path.as_str() {
+            "/.well-known/oauth-authorization-server" => (
+                200,
+                format!(
+                    r#"{{"issuer":"{base}","authorization_endpoint":"{base}/auth","token_endpoint":"{base}/token","registration_endpoint":"http://169.254.169.254/reg"}}"#
+                ),
+            ),
+            _ => not_found(),
+        });
+        let err = discover(&format!("{base3}/mcp"), None).unwrap_err().to_string();
+        assert!(err.contains("registration_endpoint"), "{err}");
+    }
+
+    #[test]
+    fn refresh_rejects_unsafe_stored_token_url() {
+        let mut stored = OAuthCredentials { access: "old".into(), refresh: "r".into(), expires: 0, ..Default::default() };
+        stored.extra.insert(TOKEN_URL.into(), "http://169.254.169.254/token".into());
+        stored.extra.insert(CLIENT_ID.into(), "cid".into());
+        let err = refresh("https://mcp.example/mcp", &stored).unwrap_err().to_string();
+        assert!(err.contains("token endpoint"), "{err}");
+    }
+
+    #[test]
+    fn discovery_does_not_follow_redirects() {
+        let (base, _log) = serve(|_base, _seen| (302, String::new()));
+        assert!(get_json(&format!("{base}/redirect"), HTTP_TIMEOUT).is_none());
     }
 }
