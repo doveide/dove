@@ -182,7 +182,7 @@ fn main() {
     // current directory when there is nothing else. `--new-instance` (and
     // the automation harness) opens only its folder and saves nothing over
     // the main instance's projects.
-    let (set, main_instance) = match projects::instance::decide(&args, automation) {
+    let (set, main_instance, just_updated) = match projects::instance::decide(&args, automation) {
         projects::instance::Launch::Shared { folder } => {
             let request = match &folder {
                 Some(folder) => projects::instance::Request::Open(folder.clone()),
@@ -195,16 +195,19 @@ fn main() {
             if !automation && cli::detach(&args, &fallback) {
                 return;
             }
+            let just_updated = shell::updates::detect_update(&mut settings);
             let set = projects::launch_set(&mut settings, folder, fallback.clone());
             if let Err(err) = settings.save() {
                 log::warn!("could not save settings: {err:#}");
             }
-            (set, true)
+            (set, true, just_updated)
         }
         projects::instance::Launch::Isolated { folder } => {
             if !automation && cli::detach(&args, &fallback) {
                 return;
             }
+            let mut probe = settings.clone();
+            let just_updated = shell::updates::detect_update(&mut probe);
             // The very first launch with no folder given opens none: the
             // first launch picks one.
             let set = match folder {
@@ -212,7 +215,7 @@ fn main() {
                 None if !settings.first_run_done => projects::model::OpenSet::empty(),
                 None => projects::model::OpenSet::new(fallback.clone()),
             };
-            (set, false)
+            (set, false, just_updated)
         }
     };
     // The crash that ended dove last time, said once in the first window.
@@ -282,6 +285,7 @@ fn main() {
         panes::file::init(cx);
         lsp::suggest::init(cx);
         pages::settings::init(cx);
+        shell::updates::set_just_updated(just_updated, cx);
         // The bell's notifications (and Windows'), the tray, and what
         // agents spend.
         notify::init(cx);

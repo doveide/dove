@@ -899,10 +899,11 @@ impl ShellPopups {
             Target::Sub(sub) => self.set_sub(Some(sub), 0, window, cx),
             Target::PickModel => self.pick_model(window, cx),
             // The row says what the check found; the popover stays. Once a
-            // newer release is found, the row opens the releases page.
+            // newer release is found, the row opens the in-app release notes.
             Target::CheckUpdates => {
                 if matches!(updates::state(cx), updates::UpdateState::Newer { .. }) {
-                    cx.open_url(updates::RELEASES);
+                    self.close(window, cx);
+                    updates::open_available_update(window, cx);
                 } else {
                     updates::check_now(cx);
                 }

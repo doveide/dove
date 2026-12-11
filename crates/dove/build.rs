@@ -6,6 +6,16 @@ fn rev_parse(args: &[&str]) -> Option<String> {
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// `git log -1 --format=<fmt>` in this crate, single-line trimmed; `None` without git.
+fn git_log(fmt: &str) -> Option<String> {
+    let output = Command::new("git").args(["log", "-1", &format!("--format={fmt}")]).output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).lines().next().unwrap_or_default().trim().to_string())
+        .filter(|text| !text.is_empty())
+}
+
 /// Every package dove is built from (its normal and build dependencies,
 /// for this target, other than the workspace's own crates), with its
 /// version and license, from `cargo metadata`, for Settings › About Dove ›
@@ -116,6 +126,10 @@ fn main() {
     }
     let commit = rev_parse(&["--short", "HEAD"]).unwrap_or_else(|| "unknown commit".into());
     println!("cargo:rustc-env=DOVE_COMMIT={commit}");
+    let commit_subject = git_log("%s").unwrap_or_default();
+    println!("cargo:rustc-env=DOVE_COMMIT_SUBJECT={commit_subject}");
+    let commit_date = git_log("%cs").unwrap_or_default();
+    println!("cargo:rustc-env=DOVE_COMMIT_DATE={commit_date}");
     // When the bundled prices last changed, for Settings › Spending's
     // "Updated with Dove · Feb 28": the date kept beside them. Not git's: a
     // release is built from a clone with one commit, whose date is the build's.

@@ -643,6 +643,8 @@ impl Workspace {
                     this.fit_docks(window, cx);
                 }
             }),
+            // Re-render top-bar update badge, corner banner, and What's new modal immediately.
+            cx.observe_global::<crate::shell::updates::Updates>(|_, cx| cx.notify()),
         ];
 
         let mut this = Self {
@@ -1060,6 +1062,11 @@ impl Workspace {
     /// Esc in a tool view's pane goes back to Code, when the pane had no
     /// use for it (it reaches here only then) and nothing floats over it.
     fn escape_view(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() && crate::shell::updates::dialog_open(window, cx) {
+            cx.stop_propagation();
+            crate::shell::updates::close_dialog(cx);
+            return;
+        }
         if event.keystroke.key != "escape"
             || event.keystroke.modifiers.modified()
             || self.views.current() == ViewKind::Code
@@ -1084,6 +1091,7 @@ impl Workspace {
             || crate::live_share::overlay(cx).is_some()
             || crate::ai::overlay(window, cx).is_some()
             || crate::pages::flows::dialog_open(window, cx)
+            || crate::shell::updates::dialog_open(window, cx)
     }
 
     // Layout persistence. Only the code view's layout is saved; tool views
@@ -3352,6 +3360,16 @@ impl Render for Workspace {
             .font_family(t.ui_font.clone())
             // The designs use the font's own line height (~1.21 for Inter), not GPUI's 1.618.
             .line_height(relative(1.21))
+            // Close the What's new dialog before focused panes consume Escape.
+            .capture_key_down(|event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape"
+                    && !event.keystroke.modifiers.modified()
+                    && crate::shell::updates::dialog_open(window, cx)
+                {
+                    cx.stop_propagation();
+                    crate::shell::updates::close_dialog(cx);
+                }
+            })
             // Bubbles here only when the focused pane had no use for it.
             .on_key_down(cx.listener(Self::escape_view))
             .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
@@ -3628,6 +3646,11 @@ impl Render for Workspace {
                     })
                     .child(self.palette.clone()),
             )
+            // One-time "Updated" corner banner, below shell popups and hidden while a
+            // shell popup or notification banner is open.
+            .children(
+                self.shell_popups.read(cx).open_popup().is_none().then(|| crate::shell::updates::banner_overlay(window, cx)).flatten(),
+            )
             .child(self.shell_popups.clone())
             // A notification while Dove is in front (crate::notify::banner).
             .children(crate::notify::banner::overlay(window, cx))
@@ -3646,6 +3669,8 @@ impl Render for Workspace {
             // whichever pane or page opened them: drawn here only, so each
             // shows once a frame.
             .children(crate::ai::overlay(window, cx))
+            // What's new / Update available modal.
+            .children(crate::shell::updates::dialog_overlay(window, cx))
             // The model picker, whichever control opened it.
             .children(crate::ai::picker::overlay(window, cx))
     }
@@ -3684,7 +3709,9 @@ impl Workspace {
                 "agents_manager": self.agents_manager.read(cx).is_visible(),
                 "flow_editor": self.flow_editor.read(cx).is_visible(),
                 "shell_popup": self.shell_popups.read(cx).open_popup().map(|popup| format!("{popup:?}")),
+                "whats_new": crate::shell::updates::any_dialog_open(cx),
             },
+            "updates": crate::shell::updates::automation_state(cx),
             // The Flock flow editor: its graph, selection, problems, and
             // its ports' window positions (for scripted drags).
             "flowEditor": self.flow_editor.read(cx).automation_state(cx),

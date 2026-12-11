@@ -411,6 +411,30 @@ fn bell_button(popups: WeakEntity<ShellPopups>, open: bool, slot: Slot, t: &Toke
         })
 }
 
+/// Compact top-bar pill shown when a newer Dove release is available.
+fn update_pill(version: String, t: &Tokens) -> impl IntoElement {
+    let label = format!("Update {version}");
+    div()
+        .id("top-bar-update")
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(5.))
+        .h(px(24.))
+        .px(px(9.))
+        .rounded(px(12.))
+        .bg(with_alpha(t.blue, 0x1f))
+        .border_1()
+        .border_color(with_alpha(t.blue, 0x4d))
+        .cursor_pointer()
+        .control(accesskit::Role::Button, format!("Dove {version} is available"), t)
+        .hover(|this| this.bg(with_alpha(t.blue, 0x2e)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, window, cx| super::updates::open_available_update(window, cx))
+        .child(Icon::new(IconName::CircleArrowUp).size(px(13.)).text_color(t.blue))
+        .child(div().text_size(px(11.5)).line_height(px(14.)).font_weight(FontWeight::MEDIUM).text_color(t.blue).child(label))
+}
+
 /// The settings gear: it opens the quick settings popover. Hovered, it
 /// says so with the full page's shortcut, and turns a little (not under
 /// reduced motion or the lean look).
@@ -433,6 +457,8 @@ fn settings_button(
         window.request_animation_frame();
     }
     let keys = crate::palette::keys_for(&OpenSettings, cx);
+    let attention = super::updates::has_attention(cx);
+    let update_note = super::updates::gear_note(cx);
     // The tooltip takes the button's own hover listener; the turn listens
     // on a wrapper of the same size.
     let button = div()
@@ -456,6 +482,7 @@ fn settings_button(
         .when(!open, |this| {
             this.managed_tooltip_at(Placement::Bottom, move |window, cx| {
                 let keys = keys.clone();
+                let update_note = update_note.clone();
                 Tooltip::element(move |_, cx| {
                     let t = tokens(cx);
                     // The design pads this two-line tip 6/10, two pixels
@@ -468,6 +495,7 @@ fn settings_button(
                         .px(px(2.))
                         .line_height(px(15.))
                         .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child("Quick settings"))
+                        .when_some(update_note.clone(), |this, note| this.child(div().text_size(px(11.5)).text_color(t.blue).child(note)))
                         .child(
                             div()
                                 .flex()
@@ -485,7 +513,8 @@ fn settings_button(
             })
         })
         .child(probe(slot))
-        .child(Icon::new(IconName::Settings).size(px(19.)).text_color(t.text_secondary).rotate(radians(angle.to_radians())));
+        .child(Icon::new(IconName::Settings).size(px(19.)).text_color(t.text_secondary).rotate(radians(angle.to_radians())))
+        .when(attention, |this| this.child(div().absolute().top(px(5.)).right(px(5.)).size(px(7.)).rounded_full().bg(t.blue)));
     div().id("top-bar-settings-turn").flex_none().child(button).on_hover(move |hovered, _, cx| {
         let hovered = *hovered;
         spin.update(cx, |spin, cx| {
@@ -578,6 +607,9 @@ impl RenderOnce for TopBar {
                 ))
                 .child(div().flex_1().min_w(px(0.)))
                 .when_some(branch.filter(|_| !fit.compact_bar), |this, branch| this.child(branch_chip(branch, anchors.branch.clone(), &t)))
+                .when_some(super::updates::newer_version(cx).filter(|_| !fit.compact_bar), |this, version| {
+                    this.child(update_pill(version, &t))
+                })
                 .child(bell_button(popups.clone(), open == Some(Popup::Notifications), anchors.bell.clone(), &t, cx))
                 .child(settings_button(popups, open == Some(Popup::Settings), settings_page, anchors.settings.clone(), &t, window, cx))
                 .when(captions.is_none(), |this| this.pr(px(14.))),

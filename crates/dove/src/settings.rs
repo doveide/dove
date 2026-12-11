@@ -223,6 +223,10 @@ pub struct Settings {
     /// The shell new terminals run; `None`: the system's default.
     #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub terminal_shell: Option<TerminalShell>,
+    /// The Dove build (`version+commit`) last launched, so the next start
+    /// knows when Dove was updated or rebuilt.
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub last_seen_build: Option<String>,
     /// The Settings page's values by their dotted ids (`editor.tab_size`):
     /// read and written through [`store`], kept here so saving these typed
     /// settings keeps them.
@@ -260,6 +264,7 @@ impl Default for Settings {
             live_share: LiveShareSettings::default(),
             code_layout: CodeLayout::default(),
             terminal_shell: None,
+            last_seen_build: None,
             values: serde_json::Map::new(),
         }
     }
