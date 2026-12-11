@@ -75,7 +75,7 @@ impl<'a> ContextCard<'a> {
         Self { usage, items, anchor }
     }
 
-    pub fn render(self, t: &Tokens, dismiss: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static) -> AnyElement {
+    pub fn render(self, t: &Tokens, cx: &App, dismiss: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static) -> AnyElement {
         let used = self.usage.context_used.unwrap_or(0.);
         let window_size = self.usage.context_window;
         let total = self.usage.context_tokens.or_else(|| Some((window_size? as f32 * used) as u64));
@@ -145,7 +145,7 @@ impl<'a> ContextCard<'a> {
                 .position(point(self.anchor.right() + px(6.), self.anchor.top() - px(8.)))
                 .anchor(Anchor::BottomRight)
                 .snap_to_window_with_margin(px(8.))
-                .child(card),
+                .child(crate::motion::pop_in("context-card-in", card, 6., cx)),
         )
         .with_priority(2)
         .into_any_element()

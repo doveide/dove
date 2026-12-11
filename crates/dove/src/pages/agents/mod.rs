@@ -1501,8 +1501,21 @@ impl Render for AgentsPage {
             .bg(t.hairline)
             .gap(px(1.))
             .child(board)
-            .when_some(self.open.as_ref(), |this, open| this.child(self.render_task_column(open, cx)))
-            .children(self.render_popup(&cards, cx))
+            .when_some(self.open.as_ref(), |this, open| {
+                let open_id = open.session.entity_id().as_u64();
+                let column = self.render_task_column(open, cx);
+                let enter = crate::motion::duration(std::time::Duration::from_millis(180), cx);
+                if enter.is_zero() {
+                    this.child(column)
+                } else {
+                    this.child(div().relative().flex_none().h_full().child(column).with_animation(
+                        ElementId::NamedInteger("agents-task-col-in".into(), open_id),
+                        Animation::new(enter).with_easing(ease_out_quint()),
+                        |el, t| el.opacity(t).left(px(16. * (1. - t))),
+                    ))
+                }
+            })
+            .children(self.render_popup(&cards, cx).map(|popup| crate::motion::pop_in("agents-board-popup-in", popup, -5., cx)))
             .into_any_element()
     }
 }

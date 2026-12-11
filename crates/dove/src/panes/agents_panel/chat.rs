@@ -868,13 +868,14 @@ impl TaskView {
         let files = self.user_files(item, t, cx);
         let images = self.user_images(item, t, cx);
         let width = if self.agent.is_some() { 240. } else { 250. };
+        let bubble_rest = with_alpha(t.blue, 0x29);
+        let bubble_hover = with_alpha(t.blue, 0x38);
         let bubble = v_flex()
             .w(px(width))
             .gap(px(4.))
             .py(px(8.))
             .px(px(11.))
             .rounded(px(if failed { 11. } else { 10. }))
-            .bg(with_alpha(t.blue, if hovered { 0x38 } else { 0x29 }))
             .when(confirming, |this| this.border_1().border_color(with_alpha(t.yellow, 0x99)))
             .when(failed, |this| this.border(px(1.5)).border_color(with_alpha(t.red, 0x99)))
             .when_some(quoted, |this, quoted| {
@@ -894,16 +895,20 @@ impl TaskView {
                 this.child(h_flex().flex_wrap().gap(px(4.)).pt(px(2.)).children(quotes.iter().map(|quote| sent_chip(quote, t))))
             })
             .children(files)
-            .children(images);
-        let mut column = v_flex().w_full().items_end().gap(px(12.)).child(bubble);
+            .children(images)
+            .with_spring(
+                ElementId::NamedInteger("chat-user-bg".into(), item as u64),
+                SpringAnimation::new(crate::motion::spring_snappy()).to(hovered),
+                move |el, phase| el.bg(phase.interpolate_clamped(bubble_rest, bubble_hover)),
+            );
+        let show_actions = hovered && self.rewind.is_none() && self.editing.is_none();
+        let mut column = v_flex().w_full().items_end().gap(px(6.)).child(bubble);
         if failed {
             column = column.child(self.render_unsent(item, t, cx));
-        } else if hovered && self.rewind.is_none() && self.editing.is_none() {
-            let sent = self.shown().read(cx).times().get(item).copied();
-            column = column.child(self.user_actions(item, user, &copied_text(&text), sent, t, cx));
-        }
-        if confirming {
+        } else if confirming {
             column = column.child(self.render_rewind_confirm(t, window, cx));
+        } else {
+            column = column.child(self.user_actions(item, user, &copied_text(&text), show_actions, t, cx));
         }
         self.hover_wrapper(ix, column, cx)
     }
@@ -988,20 +993,14 @@ impl TaskView {
     }
 
     /// The bar under your hovered message: "10:44  Copy  Edit  Rewind".
-    fn user_actions(
-        &self,
-        item: usize,
-        user: usize,
-        text: &str,
-        sent: Option<SystemTime>,
-        t: &Tokens,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// Always reserves its compact slot so hovering never jolts the chat
+    /// below, and glides smoothly in and out via spring.
+    fn user_actions(&self, item: usize, user: usize, text: &str, active: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let copy = text.to_string();
-        let time = sent.map(|sent| SharedString::from(local(sent).format("%H:%M").to_string()));
+        let time = self.shown().read(cx).times().get(item).copied().map(|sent| SharedString::from(local(sent).format("%H:%M").to_string()));
         // Its height: opening the rewind card takes the bar away (ask_rewind).
         let bar_height = self.bar_height.clone();
-        h_flex()
+        let pill = h_flex()
             .relative()
             .flex_none()
             .gap(px(1.))
@@ -1011,25 +1010,35 @@ impl TaskView {
             .border_1()
             .border_color(t.veil(0x1a))
             .when_some(time, |this, time| this.child(div().pl(px(3.)).pr(px(4.)).text_size(px(11.)).text_color(t.text_faint).child(time)))
-            .child(action("chat-copy", IconName::Copy, "Copy", false, t).on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+            .child(action(("chat-copy", item), IconName::Copy, "Copy", false, active, t).when(active, |this| {
+                this.on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                })
             }))
             // An agent's own chat: these would rewind the task, by the
             // agent's messages.
             .when(self.agent.is_none(), |this| {
-                this.child(action("chat-edit", IconName::Pencil, "Edit", false, t).on_click(cx.listener(
-                    move |this, _: &ClickEvent, window, cx| {
+                this.child(action(("chat-edit", item), IconName::Pencil, "Edit", false, active, t).when(active, |this| {
+                    this.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.start_editing(item, window, cx);
-                    },
-                )))
-                .child(action("chat-rewind", IconName::Undo2, "Rewind", true, t).on_click(cx.listener(
-                    move |this, _: &ClickEvent, window, cx| {
+                    }))
+                }))
+                .child(action(("chat-rewind", item), IconName::Undo2, "Rewind", true, active, t).when(active, |this| {
+                    this.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.ask_rewind(item, user, window, cx);
-                    },
-                )))
+                    }))
+                }))
             })
-            .child(canvas(move |bounds, _, _| bar_height.set(bounds.size.height), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
-            .into_any_element()
+            .child(canvas(move |bounds, _, _| bar_height.set(bounds.size.height), |_, _, _, _| {}).absolute().top_0().left_0().size_full());
+        pill.with_spring(
+            ElementId::NamedInteger("chat-user-bar".into(), item as u64),
+            SpringAnimation::new(crate::motion::spring_snappy()).to(active),
+            |bar, phase| {
+                let p = phase.0.clamp(0., 1.);
+                bar.opacity(p).top(px(-4. * (1. - p)))
+            },
+        )
+        .into_any_element()
     }
 
     /// "⚠ Not sent · no connection  Retry  Edit" under a message that never
@@ -1077,40 +1086,37 @@ impl TaskView {
             .ml(px(-4.))
             .mr(px(-14.))
             .child(gpui_kit::component::input::Textarea::new(&input).appearance(false).xsmall().text_size(px(12.5)).line_height(px(18.)));
-        h_flex()
-            .w_full()
-            .justify_end()
-            .child(
-                v_flex()
-                    .w(px(290.))
-                    .gap(px(8.))
-                    .py(px(9.))
-                    .px(px(11.))
-                    .rounded(px(10.))
-                    .bg(with_alpha(t.blue, 0x1f))
-                    .border_1()
-                    .border_color(t.blue)
-                    // Esc puts the edit away, as Cancel does.
-                    .on_action(cx.listener(|this, _: &gpui_kit::component::input::Escape, window, cx| this.stop_editing(window, cx)))
-                    .child(field)
-                    .child(div().text_size(px(11.)).text_color(t.text_muted).child("Replaces everything below"))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap(px(8.))
-                            .child(div().flex_1())
-                            .child(
-                                Btn::new("chat-edit-cancel", "Cancel")
-                                    .on_click(cx.listener(|this, _, window, cx| this.stop_editing(window, cx))),
-                            )
-                            .child(
-                                Btn::new("chat-edit-save", "Save and resend")
-                                    .primary()
-                                    .on_click(cx.listener(|this, _, window, cx| this.save_edit(window, cx))),
-                            ),
-                    ),
-            )
-            .into_any_element()
+        let card = h_flex().w_full().justify_end().child(
+            v_flex()
+                .w(px(290.))
+                .gap(px(8.))
+                .py(px(9.))
+                .px(px(11.))
+                .rounded(px(10.))
+                .bg(with_alpha(t.blue, 0x1f))
+                .border_1()
+                .border_color(t.blue)
+                // Esc puts the edit away, as Cancel does.
+                .on_action(cx.listener(|this, _: &gpui_kit::component::input::Escape, window, cx| this.stop_editing(window, cx)))
+                .child(field)
+                .child(div().text_size(px(11.)).text_color(t.text_muted).child("Replaces everything below"))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap(px(8.))
+                        .child(div().flex_1())
+                        .child(
+                            Btn::new("chat-edit-cancel", "Cancel")
+                                .on_click(cx.listener(|this, _, window, cx| this.stop_editing(window, cx))),
+                        )
+                        .child(
+                            Btn::new("chat-edit-save", "Save and resend")
+                                .primary()
+                                .on_click(cx.listener(|this, _, window, cx| this.save_edit(window, cx))),
+                        ),
+                ),
+        );
+        crate::motion::pop_in("chat-edit-card-in", card, 4., cx)
     }
 
     /// A reply: its markdown and code blocks; on hover Copy, Reply, Rewind
@@ -1145,20 +1151,31 @@ impl TaskView {
         } else {
             column
         };
-        let mut wrapper = v_flex().w_full().gap(px(12.)).child(column);
-        if let Some(good) = good.filter(|_| !hovered) {
-            wrapper = wrapper.child(
-                h_flex()
-                    .gap(px(5.))
-                    .text_size(px(11.5))
-                    .text_color(t.text_muted)
-                    .child(Icon::new(if good { IconName::Check } else { IconName::Flag }).size(px(12.)))
-                    .child(if good { "Good answer" } else { "Reported" }),
-            );
-        }
-        if hovered {
-            wrapper = wrapper.child(self.reply_actions(item, t, cx));
-        }
+        let footer = div()
+            .relative()
+            .w_full()
+            .min_h(px(28.))
+            .flex()
+            .items_center()
+            .when_some(good, |this, good| {
+                this.child(
+                    h_flex()
+                        .absolute()
+                        .left_0()
+                        .gap(px(5.))
+                        .text_size(px(11.5))
+                        .text_color(t.text_muted)
+                        .child(Icon::new(if good { IconName::Check } else { IconName::Flag }).size(px(12.)))
+                        .child(if good { "Good answer" } else { "Reported" })
+                        .with_spring(
+                            ElementId::NamedInteger("chat-reply-feedback".into(), item as u64),
+                            SpringAnimation::new(crate::motion::spring_snappy()).to(!hovered),
+                            |el, phase| el.opacity(phase.0.clamp(0., 1.)),
+                        ),
+                )
+            })
+            .child(self.reply_actions(item, hovered, t, cx));
+        let wrapper = v_flex().w_full().gap(px(6.)).child(column).when(!streaming, |this| this.child(footer));
         self.hover_wrapper(ix, wrapper, cx)
     }
 
@@ -1223,12 +1240,13 @@ impl TaskView {
     }
 
     /// "Copy  Reply  Rewind  Retry  ⋯".
-    fn reply_actions(&self, item: usize, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    fn reply_actions(&self, item: usize, active: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let text = self.shown_items(cx).get(item).and_then(item_text).unwrap_or_default().to_string();
         let copy = text.clone();
         let quote = text.clone();
         let more_bounds = self.more_bounds.clone();
-        h_flex()
+        let pill = h_flex()
+            .relative()
             .flex_wrap()
             .max_w_full()
             .gap(px(1.))
@@ -1237,34 +1255,41 @@ impl TaskView {
             .bg(t.raised_bg)
             .border_1()
             .border_color(t.veil(0x1a))
-            .child(action("reply-copy", IconName::Copy, "Copy", false, t).on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+            .child(action(("reply-copy", item), IconName::Copy, "Copy", false, active, t).when(active, |this| {
+                this.on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                })
             }))
-            .child(action("reply-reply", IconName::Reply, "Reply", false, t).on_click(cx.listener(
-                move |this, _: &ClickEvent, window, cx| {
+            .child(action(("reply-reply", item), IconName::Reply, "Reply", false, active, t).when(active, |this| {
+                this.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.reply_to(&quote, window, cx);
-                },
-            )))
+                }))
+            }))
             // An agent's own chat: these would rewind the task, by the
             // agent's replies.
             .when(self.agent.is_none(), |this| {
-                this.child(
-                    action("reply-rewind", IconName::Undo2, "Rewind", false, t)
-                        .aria_label("Rewind to here")
-                        .managed_tooltip(|window, cx| Tooltip::new("Rewind to here").build(window, cx))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.rewind_after(item, window, cx);
-                        })),
-                )
-                .child(action("reply-retry", IconName::RotateCcw, "Retry", false, t).on_click(cx.listener(
-                    move |this, _: &ClickEvent, window, cx| {
-                        this.retry(item, window, cx);
+                this.child(action(("reply-rewind", item), IconName::Undo2, "Rewind", false, active, t).aria_label("Rewind to here").when(
+                    active,
+                    |this| {
+                        this.managed_tooltip(|window, cx| Tooltip::new("Rewind to here").build(window, cx)).on_click(cx.listener(
+                            move |this, _: &ClickEvent, window, cx| {
+                                this.rewind_after(item, window, cx);
+                            },
+                        ))
                     },
-                )))
+                ))
+                .child(action(("reply-retry", item), IconName::RotateCcw, "Retry", false, active, t).when(
+                    active,
+                    |this| {
+                        this.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.retry(item, window, cx);
+                        }))
+                    },
+                ))
             })
             .child(
                 div()
-                    .id("reply-more")
+                    .id(("reply-more", item))
                     .control(accesskit::Role::Button, "More", t)
                     .aria_expanded(self.reply_menu == Some(item))
                     .relative()
@@ -1272,14 +1297,28 @@ impl TaskView {
                     .py(px(3.))
                     .px(px(6.))
                     .rounded(px(6.))
-                    .cursor_pointer()
                     .when(self.reply_menu == Some(item), |this| this.bg(t.veil(0x17)))
-                    .hover(|this| this.bg(t.veil(0x17)))
+                    .when(active, |this| {
+                        this.cursor_pointer()
+                            .hover(|this| this.bg(t.veil(0x17)))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_reply_menu(item, window, cx)))
+                    })
                     .child(Icon::new(IconName::Ellipsis).size(px(15.)).text_color(t.text_secondary))
-                    .child(canvas(move |bounds, _, _| more_bounds.set(bounds), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_reply_menu(item, window, cx))),
-            )
-            .into_any_element()
+                    .when(active, |this| {
+                        this.child(
+                            canvas(move |bounds, _, _| more_bounds.set(bounds), |_, _, _, _| {}).absolute().top_0().left_0().size_full(),
+                        )
+                    }),
+            );
+        pill.with_spring(
+            ElementId::NamedInteger("chat-reply-bar".into(), item as u64),
+            SpringAnimation::new(crate::motion::spring_snappy()).to(active),
+            |bar, phase| {
+                let p = phase.0.clamp(0., 1.);
+                bar.opacity(p).top(px(-4. * (1. - p)))
+            },
+        )
+        .into_any_element()
     }
 
     /// A row that shows its actions while the pointer is over it.
@@ -1569,7 +1608,7 @@ impl TaskView {
 
 /// A message action: an icon and its label, 20px tall; `strong` is the
 /// filled one (Rewind on your message).
-fn action(id: &'static str, icon: IconName, label: &'static str, strong: bool, t: &Tokens) -> Stateful<Div> {
+fn action(id: impl Into<ElementId>, icon: IconName, label: &'static str, strong: bool, active: bool, t: &Tokens) -> Stateful<Div> {
     let hover = t.veil(0x17);
     h_flex()
         .id(id)
@@ -1580,9 +1619,8 @@ fn action(id: &'static str, icon: IconName, label: &'static str, strong: bool, t
         .pr(px(7.))
         .pl(px(6.))
         .rounded(px(6.))
-        .cursor_pointer()
         .when(strong, |this| this.bg(t.veil(0x17)))
-        .hover(move |this| this.bg(hover))
+        .when(active, |this| this.cursor_pointer().hover(move |this| this.bg(hover)))
         .child(Icon::new(icon).size(px(if icon == IconName::Undo2 { 11. } else { 13. })).text_color(if strong {
             t.text
         } else {

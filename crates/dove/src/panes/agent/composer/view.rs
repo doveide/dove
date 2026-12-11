@@ -39,7 +39,7 @@ impl Render for Composer {
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(Self::key_up))
             .on_modifiers_changed(cx.listener(Self::modifiers_changed));
-        let mentions = self.render_mentions(&t, cx);
+        let mentions = self.render_mentions(&t, cx).map(|menu| crate::motion::pop_in("composer-mentions-in", menu, 6., cx));
         match self.steer_box {
             Some(look) => {
                 let card = self.render_steer(look, &t, cx);

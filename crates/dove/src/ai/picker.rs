@@ -1149,6 +1149,16 @@ pub fn overlay(window: &Window, cx: &App) -> Option<AnyElement> {
         .flatten()
         .unwrap_or(open.anchor);
     let (position, corner) = placement(anchor, open.side, open.shift, window.viewport_size().height);
+    let offset_y = match corner {
+        Anchor::BottomLeft | Anchor::BottomRight => 6.,
+        _ => -6.,
+    };
+    let picker = crate::motion::pop_in(
+        ElementId::NamedInteger("model-picker-in".into(), open.picker.entity_id().as_u64()),
+        open.picker.clone(),
+        offset_y,
+        cx,
+    );
     Some(
         deferred(
             anchored().position(position).anchor(corner).snap_to_window_with_margin(px(8.)).child(
@@ -1160,7 +1170,7 @@ pub fn overlay(window: &Window, cx: &App) -> Option<AnyElement> {
                             close(false, cx);
                         }
                     })
-                    .child(open.picker.clone())
+                    .child(picker)
                     .child(bounds_probe(open.drawn.clone())),
             ),
         )

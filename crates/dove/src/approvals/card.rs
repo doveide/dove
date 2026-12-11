@@ -459,19 +459,17 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, at: At, cx: &mu
     };
     let (allow, deny, always) =
         (by_key(crate::tasks::Answer::Allow), by_key(crate::tasks::Answer::Deny), by_key(crate::tasks::Answer::AlwaysAllow));
-    Some(
-        v_flex()
-            .id(SharedString::from(format!("request-{id}")))
-            .key_context(crate::actions::REQUEST_CONTEXT)
-            .on_action(move |_: &crate::actions::AllowRequest, _, cx| allow(cx))
-            .on_action(move |_: &crate::actions::DenyRequest, _, cx| deny(cx))
-            .on_action(move |_: &crate::actions::AlwaysAllowRequest, _, cx| always(cx))
-            .w_full()
-            .gap(px(8.))
-            .children(who)
-            .child(body)
-            .into_any_element(),
-    )
+    let card = v_flex()
+        .id(SharedString::from(format!("request-{id}")))
+        .key_context(crate::actions::REQUEST_CONTEXT)
+        .on_action(move |_: &crate::actions::AllowRequest, _, cx| allow(cx))
+        .on_action(move |_: &crate::actions::DenyRequest, _, cx| deny(cx))
+        .on_action(move |_: &crate::actions::AlwaysAllowRequest, _, cx| always(cx))
+        .w_full()
+        .gap(px(8.))
+        .children(who)
+        .child(body);
+    Some(crate::motion::pop_in(SharedString::from(format!("request-in-{id}")), card, 5., cx))
 }
 
 /// How a card's answers show: Always allow's menu open, the keys that

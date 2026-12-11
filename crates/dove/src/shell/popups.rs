@@ -281,6 +281,9 @@ pub struct ShellPopups {
     this: WeakEntity<Self>,
     workspace: WeakEntity<Workspace>,
     open: Option<Popup>,
+    /// Incremented each time a popup opens or switches so its entrance
+    /// animation plays once per open.
+    open_generation: u64,
     anchors: Rc<Anchors>,
     /// The layer the popups are placed in, for window → layer coordinates.
     layer: Slot,
@@ -333,6 +336,7 @@ impl ShellPopups {
             this: cx.weak_entity(),
             workspace,
             open: None,
+            open_generation: 0,
             anchors: Rc::default(),
             layer: Rc::default(),
             focus: cx.focus_handle(),
@@ -389,6 +393,9 @@ impl ShellPopups {
         }
         if let Some(workspace) = self.workspace.upgrade() {
             workspace.update(cx, |workspace, cx| workspace.close_palette(window, cx));
+        }
+        if self.open != Some(popup) {
+            self.open_generation = self.open_generation.wrapping_add(1);
         }
         self.open = Some(popup);
         self.sub = None;
@@ -2129,7 +2136,12 @@ impl Render for ShellPopups {
                 let _ = this.update(cx, |this, cx| this.close(window, cx));
             })
             .child(body);
-        layer.child(placed.child(content)).into_any_element()
+        let offset_y = match popup {
+            Popup::ProjectPicker | Popup::Branches | Popup::Settings | Popup::Notifications => -6.,
+            _ => 6.,
+        };
+        let animated = crate::motion::pop_in(ElementId::NamedInteger("shell-popup-in".into(), self.open_generation), content, offset_y, cx);
+        layer.child(placed.child(animated)).into_any_element()
     }
 }
 

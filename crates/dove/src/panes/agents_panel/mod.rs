@@ -835,6 +835,27 @@ impl Render for AgentsPanel {
                     .into_any_element()
             }
         };
+        let body_key = self.task.as_ref().map_or(0u64, |view| view.entity_id().as_u64());
+        let body = {
+            let enter = crate::motion::duration(std::time::Duration::from_millis(150), cx);
+            if enter.is_zero() {
+                body
+            } else {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(body)
+                    .with_animation(
+                        ElementId::NamedInteger("agents-panel-body".into(), body_key),
+                        Animation::new(enter).with_easing(ease_out_quint()),
+                        |el, t| el.opacity(t),
+                    )
+                    .into_any_element()
+            }
+        };
         // A flow's question from another task, over whatever task is open
         // (sheet 150820 "Answering from the Code tab").
         let open = self.task.as_ref().map(|view| view.read(cx).session().clone());
