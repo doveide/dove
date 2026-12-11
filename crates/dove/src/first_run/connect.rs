@@ -295,8 +295,11 @@ impl FirstRun {
         self.connect.busy = true;
         let this = cx.entity().downgrade();
         let saved = id.clone();
-        providers::run(
-            move || auth.set_api_key(&credential, &key),
+        providers::save_api_key(
+            auth,
+            credential,
+            key,
+            !offline,
             move |result, cx| {
                 providers::connect(&saved, cx);
                 let _ = this.update(cx, |this, cx| {
@@ -344,6 +347,8 @@ impl FirstRun {
                     this.connect.selected = Some(id.clone());
                     this.connect.error = Some(format!("The key saved while offline didn't work: {error}").into());
                     this.remove_key(id.clone(), cx);
+                } else {
+                    providers::refresh_catalog(cx);
                 }
                 providers::changed(cx);
                 cx.notify();
@@ -1191,5 +1196,12 @@ mod tests {
         assert_eq!(shown_key("sk-proj-abc"), "sk-••••-abc");
         assert_eq!(shown_key("abcd-efgh"), "•••••efgh");
         assert_eq!(shown_key("short"), "•••••");
+    }
+
+    #[test]
+    fn first_run_key_save_refreshes_catalog_only_when_online() {
+        assert!(providers::should_refresh_after_key_save(true, true));
+        assert!(!providers::should_refresh_after_key_save(true, false));
+        assert!(!providers::should_refresh_after_key_save(false, true));
     }
 }

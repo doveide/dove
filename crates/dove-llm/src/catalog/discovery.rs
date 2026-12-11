@@ -30,6 +30,8 @@ const OLLAMA_MAX_TOKENS: u32 = 8_192;
 /// Loopback servers answer at once or aren't running; remote ones get longer.
 const LOOPBACK_TIMEOUT: Duration = Duration::from_millis(750);
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Cap pagination walks so a misbehaving server cannot loop forever.
+const MAX_DISCOVERY_PAGES: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -51,7 +53,98 @@ pub enum Kind {
 pub type CustomDiscovery = fn(&str, Option<&str>) -> anyhow::Result<Vec<Model>>;
 
 /// Discovery `custom` providers, by id (implemented beside their wires).
-const CUSTOM: &[(&str, CustomDiscovery)] = &[("cursor", crate::providers::cursor::models::discover)];
+const CUSTOM: &[(&str, CustomDiscovery)] =
+    &[("cursor", crate::providers::cursor::models::discover), (super::codex::PROVIDER, super::codex::discover)];
+
+/// Built-in discovery rules for the bundled snapshot providers (`openai-codex`,
+/// `openai`, `anthropic`, `anthropic-api`, `google`), which don't carry a
+/// `discovery` block in `providers.json` but can still list newly released
+/// models from their live endpoints.
+fn builtin_discovery(provider: &str) -> Option<(Kind, Option<&'static str>)> {
+    Some(match provider {
+        "openai-codex" => (Kind::Custom, None),
+        "openai" => (Kind::ModelsList, Some("https://api.openai.com/v1/models")),
+        "anthropic" | "anthropic-api" => (Kind::AnthropicModels, Some("https://api.anthropic.com/v1/models?limit=1000")),
+        "google" => (Kind::GoogleModels, Some("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000")),
+        _ => return None,
+    })
+}
+
+/// Whether an OpenAI model id carries a dated snapshot suffix (`-YYYY-MM-DD`,
+/// or a 4-digit MMDD suffix such as `-0613`, `-1106`, `-0125`, `-0301`, `-0314`).
+fn is_dated_snapshot(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    if bytes.len() >= 11 {
+        for i in 0..=bytes.len() - 11 {
+            let seg = &bytes[i..i + 11];
+            let end_ok = i + 11 == bytes.len() || bytes[i + 11] == b'-';
+            if end_ok
+                && seg[0] == b'-'
+                && seg[1..5].iter().all(u8::is_ascii_digit)
+                && seg[5] == b'-'
+                && seg[6..8].iter().all(u8::is_ascii_digit)
+                && seg[8] == b'-'
+                && seg[9..11].iter().all(u8::is_ascii_digit)
+            {
+                return true;
+            }
+        }
+    }
+    if let Some((_, tail)) = lower.rsplit_once('-')
+        && tail.len() == 4
+        && tail.bytes().all(|b| b.is_ascii_digit())
+    {
+        let month: u32 = tail[0..2].parse().unwrap_or(0);
+        let day: u32 = tail[2..4].parse().unwrap_or(0);
+        if (1..=12).contains(&month) && (1..=31).contains(&day) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether an OpenAI `/v1/models` id is a current text/coding chat model
+/// rather than an embedding, audio, image, video, moderation, legacy
+/// (`gpt-3.5`, `gpt-4`, `gpt-4o`), or dated snapshot model.
+fn is_openai_chat_id(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    let excluded = [
+        "embedding",
+        "whisper",
+        "tts",
+        "dall-e",
+        "moderation",
+        "transcribe",
+        "realtime",
+        "audio",
+        "image",
+        "sora",
+        "search",
+        "babbage",
+        "davinci",
+        "curie",
+        "ada",
+        "instruct",
+    ];
+    if excluded.iter().any(|word| lower.contains(word)) {
+        return false;
+    }
+    if is_dated_snapshot(&lower) {
+        return false;
+    }
+    if lower.starts_with("gpt-3.5")
+        || lower == "gpt-4"
+        || lower.starts_with("gpt-4-")
+        || lower == "gpt-4o"
+        || lower.starts_with("gpt-4o-")
+        || lower.starts_with("chatgpt-4o")
+    {
+        return false;
+    }
+    lower.starts_with("gpt-")
+        || lower.starts_with("chatgpt-")
+        || (lower.starts_with('o') && lower.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
+}
 
 /// One server to probe.
 #[derive(Clone, Debug)]
@@ -160,7 +253,22 @@ pub fn servers(config: &ModelsConfig, env: &dyn Fn(&str) -> Option<String>) -> V
 pub fn catalog_servers(config: &ModelsConfig, env: &dyn Fn(&str) -> Option<String>, creds: &dyn CredentialSource) -> Vec<Server> {
     let mut servers = Vec::new();
     for spec in &spec::providers().providers {
-        let Some(discovery) = &spec.discovery else { continue };
+        let builtin = builtin_discovery(&spec.id);
+        let (kind, default_url) = match (&spec.discovery, builtin) {
+            (Some(discovery), _) => {
+                let kind = match discovery.kind.as_str() {
+                    "models" => Kind::ModelsList,
+                    "anthropic-models" => Kind::AnthropicModels,
+                    "google-models" => Kind::GoogleModels,
+                    "llama.cpp" => Kind::LlamaCpp,
+                    "custom" if CUSTOM.iter().any(|(id, _)| *id == spec.id) => Kind::Custom,
+                    _ => continue,
+                };
+                (kind, discovery.url.clone())
+            }
+            (None, Some((kind, url))) => (kind, url.map(str::to_owned)),
+            (None, None) => continue,
+        };
         // A provider models.yml lists or probes itself is the file's.
         let configured = config.providers.get(&spec.id);
         if spec.id == OLLAMA
@@ -169,14 +277,6 @@ pub fn catalog_servers(config: &ModelsConfig, env: &dyn Fn(&str) -> Option<Strin
         {
             continue;
         }
-        let kind = match discovery.kind.as_str() {
-            "models" => Kind::ModelsList,
-            "anthropic-models" => Kind::AnthropicModels,
-            "google-models" => Kind::GoogleModels,
-            "llama.cpp" => Kind::LlamaCpp,
-            "custom" if CUSTOM.iter().any(|(id, _)| *id == spec.id) => Kind::Custom,
-            _ => continue,
-        };
         let Some(api) = spec.wire() else { continue };
         if !creds.has_credential(&spec.id) {
             continue;
@@ -198,7 +298,7 @@ pub fn catalog_servers(config: &ModelsConfig, env: &dyn Fn(&str) -> Option<Strin
             .or_else(|| configured.and_then(|provider| provider.base_url.clone()))
             .or_else(|| spec.resolved_base_url(env));
         let Some(base) = base.map(|base| base.trim_end_matches('/').to_owned()) else { continue };
-        let models_url = if Some(base.as_str()) == catalog_base { discovery.url.clone() } else { None };
+        let models_url = if Some(base.as_str()) == catalog_base { default_url } else { None };
         let token = Some(auth.token.clone()).filter(|token| !token.is_empty());
         let mut headers: Vec<(String, String)> =
             spec.headers.iter().map(|(name, value)| (name.clone(), value.clone())).chain(auth.headers.clone()).collect();
@@ -211,6 +311,9 @@ pub fn catalog_servers(config: &ModelsConfig, env: &dyn Fn(&str) -> Option<Strin
         }
         if kind == Kind::AnthropicModels {
             headers.push(("anthropic-version".into(), "2023-06-01".into()));
+            if auth.kind == AuthKind::OAuth {
+                headers.push(("anthropic-beta".into(), "oauth-2025-04-20".into()));
+            }
         }
         let mut server = match kind {
             Kind::LlamaCpp => Server::new(&spec.id, kind, &base, api, token, None),
@@ -237,10 +340,8 @@ pub fn discover(server: &Server, env: &dyn Fn(&str) -> Option<String>) -> anyhow
         return list(server.api_key.as_deref().unwrap_or_default(), base);
     }
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(server.timeout)).build().into();
-    let url = server.models_url.clone().unwrap_or_else(|| format!("{}/models", server.api_root));
-    let list = get_json(&agent, server, &url)?;
-    let field = if server.kind == Kind::GoogleModels { "models" } else { "data" };
-    let entries = list.get(field).and_then(Json::as_array).with_context(|| format!("no `{field}` array in the model list"))?;
+    let url = models_list_url(server);
+    let entries = fetch_entries(&agent, server, &url)?;
     let native = match server.kind {
         Kind::LmStudio => get_json(&agent, server, &format!("{}/api/v0/models", server.native_root())).ok(),
         _ => None,
@@ -250,8 +351,11 @@ pub fn discover(server: &Server, env: &dyn Fn(&str) -> Option<String>) -> anyhow
     let base_url: Arc<str> = server.api_root.as_str().into();
     let compat = default_compat(&server.provider, server.api, &base_url);
     let mut models = spec::provider(&server.provider).map(spec::ProviderSpec::chat_models).unwrap_or_default();
+    if models.is_empty() {
+        models = super::bundled::models().into_iter().filter(|model| model.provider.as_ref() == server.provider).collect();
+    }
     let bundled: HashSet<Arc<str>> = models.iter().map(|model| model.id.clone()).collect();
-    for entry in entries {
+    for entry in &entries {
         let id = match server.kind {
             // `models/gemini-3-pro`, chat models only.
             Kind::GoogleModels => {
@@ -268,6 +372,9 @@ pub fn discover(server: &Server, env: &dyn Fn(&str) -> Option<String>) -> anyhow
         };
         let Some(id) = id.filter(|id| !id.is_empty()) else { continue };
         if bundled.contains(id) {
+            continue;
+        }
+        if server.provider == "openai" && !is_openai_chat_id(id) {
             continue;
         }
         let mut found = Found::from_list_entry(entry);
@@ -307,10 +414,18 @@ pub fn discover(server: &Server, env: &dyn Fn(&str) -> Option<String>) -> anyhow
             context_window,
             max_tokens: found.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS).min(context_window),
             images: found.images,
-            thinking: found.reasoning.then(|| ThinkingSpec {
-                mode: ThinkingMode::Effort,
-                efforts: vec![Effort::Low, Effort::Medium, Effort::High],
-                budgets: None,
+            thinking: found.reasoning.then(|| {
+                let mode = match server.kind {
+                    Kind::GoogleModels => {
+                        if id.to_ascii_lowercase().starts_with("gemini-2.") {
+                            ThinkingMode::Budget
+                        } else {
+                            ThinkingMode::GoogleLevel
+                        }
+                    }
+                    _ => ThinkingMode::Effort,
+                };
+                ThinkingSpec { mode, efforts: vec![Effort::Low, Effort::Medium, Effort::High], budgets: None }
             }),
             pricing: found.pricing.unwrap_or_default(),
             compat: compat.clone(),
@@ -319,6 +434,59 @@ pub fn discover(server: &Server, env: &dyn Fn(&str) -> Option<String>) -> anyhow
     }
     models.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(models)
+}
+
+fn models_list_url(server: &Server) -> String {
+    server.models_url.clone().unwrap_or_else(|| match server.kind {
+        Kind::AnthropicModels if !server.api_root.ends_with("/v1") => format!("{}/v1/models?limit=1000", server.api_root),
+        Kind::AnthropicModels => format!("{}/models?limit=1000", server.api_root),
+        Kind::GoogleModels => format!("{}/models?pageSize=1000", server.api_root),
+        _ => format!("{}/models", server.api_root),
+    })
+}
+
+fn append_query_param(base: &str, key: &str, value: &str) -> String {
+    let sep = if base.contains('?') { '&' } else { '?' };
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    format!("{base}{sep}{key}={encoded}")
+}
+
+/// Fetch one or more pages from a model list endpoint, following Anthropic
+/// (`has_more`/`last_id`) and Google (`nextPageToken`) pagination tokens.
+fn fetch_entries(agent: &ureq::Agent, server: &Server, base_url: &str) -> anyhow::Result<Vec<Json>> {
+    let field = if server.kind == Kind::GoogleModels { "models" } else { "data" };
+    let mut entries = Vec::new();
+    let mut seen_tokens = HashSet::new();
+    let mut url = base_url.to_owned();
+    for _ in 0..MAX_DISCOVERY_PAGES {
+        let list = get_json(agent, server, &url)?;
+        let page = list.get(field).and_then(Json::as_array).with_context(|| format!("no `{field}` array in the model list"))?;
+        entries.extend(page.iter().cloned());
+        let next = match server.kind {
+            Kind::GoogleModels => {
+                list.get("nextPageToken").and_then(Json::as_str).filter(|token| !token.is_empty()).map(|token| ("pageToken", token))
+            }
+            Kind::AnthropicModels => (list.get("has_more").and_then(Json::as_bool) == Some(true))
+                .then(|| list.get("last_id").and_then(Json::as_str).filter(|token| !token.is_empty()))
+                .flatten()
+                .map(|token| ("after_id", token)),
+            _ => None,
+        };
+        let Some((param, token)) = next else { break };
+        if !seen_tokens.insert(token.to_owned()) {
+            break;
+        }
+        url = append_query_param(base_url, param, token);
+    }
+    Ok(entries)
 }
 
 fn get_json(agent: &ureq::Agent, server: &Server, url: &str) -> anyhow::Result<Json> {
@@ -669,5 +837,162 @@ pub(super) mod tests {
         for unpriced in ["per-token", "euros", "bare"] {
             assert_eq!(price(unpriced), Pricing::default(), "{unpriced}");
         }
+    }
+
+    #[test]
+    fn bundled_major_providers_and_codex_have_live_discovery_servers() {
+        let config = ModelsConfig::default();
+        let servers = catalog_servers(&config, &no_env, &Keys(&["openai-codex", "openai", "anthropic-api", "google"]));
+        let ids: Vec<&str> = servers.iter().map(|s| s.provider.as_str()).collect();
+        assert_eq!(ids, ["openai-codex", "anthropic-api", "openai", "google"]);
+        assert_eq!(servers[0].kind, Kind::Custom);
+        assert_eq!(servers[1].kind, Kind::AnthropicModels);
+        assert_eq!(servers[1].models_url.as_deref(), Some("https://api.anthropic.com/v1/models?limit=1000"));
+        assert_eq!(servers[2].kind, Kind::ModelsList);
+        assert_eq!(servers[3].kind, Kind::GoogleModels);
+        assert_eq!(servers[3].models_url.as_deref(), Some("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000"));
+
+        // OpenAI discovery merges newly released chat models with bundled metadata and skips non-chat,
+        // legacy (`gpt-3.5`, `gpt-4`, `gpt-4o`), and dated snapshot IDs.
+        let base = serve(vec![(
+            "GET /v1/models",
+            r#"{"data":[
+                {"id":"gpt-6.3-astra"},
+                {"id":"gpt-6.4-preview"},
+                {"id":"o4-mini"},
+                {"id":"gpt-3.5-turbo"},
+                {"id":"gpt-3.5-turbo-0125"},
+                {"id":"gpt-4"},
+                {"id":"gpt-4-0613"},
+                {"id":"gpt-4-turbo-2024-04-09"},
+                {"id":"gpt-4o"},
+                {"id":"gpt-4o-mini"},
+                {"id":"gpt-4o-2024-08-06"},
+                {"id":"chatgpt-4o-latest"},
+                {"id":"gpt-5.4-2026-03-01"},
+                {"id":"o3-2025-04-16"},
+                {"id":"whisper-1"},
+                {"id":"text-embedding-3-large"}
+            ]}"#
+            .to_owned(),
+        )]);
+        let openai_server = Server { models_url: Some(format!("{base}/v1/models")), ..servers[2].clone() };
+        let discovered = discover(&openai_server, &no_env).unwrap();
+        assert!(discovered.iter().any(|m| m.id.as_ref() == "gpt-6.3-astra" && m.pricing.input == 8.0));
+        assert!(discovered.iter().any(|m| m.id.as_ref() == "gpt-6.4-preview"));
+        assert!(discovered.iter().any(|m| m.id.as_ref() == "o4-mini"));
+        for filtered in [
+            "gpt-3.5-turbo",
+            "gpt-3.5-turbo-0125",
+            "gpt-4",
+            "gpt-4-0613",
+            "gpt-4-turbo-2024-04-09",
+            "gpt-4o",
+            "gpt-4o-mini",
+            "gpt-4o-2024-08-06",
+            "chatgpt-4o-latest",
+            "gpt-5.4-2026-03-01",
+            "o3-2025-04-16",
+            "whisper-1",
+            "text-embedding-3-large",
+        ] {
+            assert!(!discovered.iter().any(|m| m.id.as_ref() == filtered), "{filtered} should be filtered");
+        }
+    }
+
+    #[test]
+    fn openai_chat_filter_drops_legacy_and_dated_snapshots() {
+        for admitted in ["gpt-6.4-preview", "gpt-5.4-codex", "gpt-4.1", "gpt-4.1-mini", "o3", "o3-pro", "o4-mini", "chatgpt-5-latest"] {
+            assert!(is_openai_chat_id(admitted), "{admitted} should be admitted");
+        }
+        for rejected in [
+            "gpt-3.5-turbo",
+            "gpt-3.5-turbo-16k",
+            "gpt-3.5-turbo-0125",
+            "gpt-3.5-turbo-1106",
+            "gpt-4",
+            "gpt-4-0613",
+            "gpt-4-turbo",
+            "gpt-4-turbo-2024-04-09",
+            "gpt-4o",
+            "gpt-4o-mini",
+            "gpt-4o-2024-08-06",
+            "chatgpt-4o-latest",
+            "gpt-4.1-2025-04-14",
+            "gpt-5.4-2026-03-01",
+            "gpt-5.4-2026-03-01-preview",
+            "o3-2025-04-16",
+            "whisper-1",
+            "text-embedding-3-large",
+            "gpt-4o-realtime-preview",
+            "gpt-4o-audio-preview",
+        ] {
+            assert!(!is_openai_chat_id(rejected), "{rejected} should be rejected");
+        }
+    }
+
+    #[test]
+    fn anthropic_and_google_discovery_use_paginated_urls_and_follow_tokens() {
+        let anthropic_base = serve(vec![
+            (
+                "GET /v1/models?limit=1000",
+                r#"{"data":[{"id":"claude-next-alpha","display_name":"Claude Next Alpha"}],"has_more":true,"last_id":"claude-next-alpha"}"#
+                    .into(),
+            ),
+            (
+                "GET /v1/models?limit=1000&after_id=claude-next-alpha",
+                r#"{"data":[{"id":"claude-next-beta","display_name":"Claude Next Beta"}],"has_more":false,"last_id":"claude-next-beta"}"#
+                    .into(),
+            ),
+        ]);
+        let anthropic_server = Server {
+            provider: "anthropic-api".into(),
+            kind: Kind::AnthropicModels,
+            api_root: anthropic_base,
+            api: Api::AnthropicMessages,
+            api_key: Some("k".into()),
+            timeout: Duration::from_secs(5),
+            models_url: None,
+            headers: Vec::new(),
+        };
+        let anthropic_models = discover(&anthropic_server, &no_env).unwrap();
+        assert!(anthropic_models.iter().any(|m| m.id.as_ref() == "claude-next-alpha"));
+        assert!(anthropic_models.iter().any(|m| m.id.as_ref() == "claude-next-beta"));
+
+        let google_base = serve(vec![
+            (
+                "GET /v1beta/models?pageSize=1000",
+                r#"{"models":[{"name":"models/gemini-2.5-custom","displayName":"Gemini 2.5 Custom","supportedGenerationMethods":["generateContent"],"inputTokenLimit":1048576,"outputTokenLimit":65536,"thinking":true}],"nextPageToken":"page 2"}"#
+                    .into(),
+            ),
+            (
+                "GET /v1beta/models?pageSize=1000&pageToken=page%202",
+                r#"{"models":[
+                    {"name":"models/gemini-4-future","displayName":"Gemini 4 Future","supportedGenerationMethods":["generateContent"],"inputTokenLimit":2000000,"outputTokenLimit":65536,"thinking":true},
+                    {"name":"models/gemini-4-plain","displayName":"Gemini 4 Plain","supportedGenerationMethods":["generateContent"],"inputTokenLimit":1000000,"outputTokenLimit":32768,"thinking":false},
+                    {"name":"models/text-embedding-005","supportedGenerationMethods":["embedContent"]}
+                ]}"#
+                .into(),
+            ),
+        ]);
+        let google_server = Server {
+            provider: "google".into(),
+            kind: Kind::GoogleModels,
+            api_root: format!("{google_base}/v1beta"),
+            api: Api::GoogleGenerativeAi,
+            api_key: Some("k".into()),
+            timeout: Duration::from_secs(5),
+            models_url: None,
+            headers: Vec::new(),
+        };
+        let google_models = discover(&google_server, &no_env).unwrap();
+        let g25 = google_models.iter().find(|m| m.id.as_ref() == "gemini-2.5-custom").unwrap();
+        assert_eq!(g25.thinking.as_ref().map(|spec| spec.mode), Some(ThinkingMode::Budget));
+        let g4 = google_models.iter().find(|m| m.id.as_ref() == "gemini-4-future").unwrap();
+        assert_eq!(g4.thinking.as_ref().map(|spec| spec.mode), Some(ThinkingMode::GoogleLevel));
+        assert_eq!((g4.context_window, g4.max_tokens), (2_000_000, 65_536));
+        let g4_plain = google_models.iter().find(|m| m.id.as_ref() == "gemini-4-plain").unwrap();
+        assert!(g4_plain.thinking.is_none());
+        assert!(!google_models.iter().any(|m| m.id.as_ref() == "text-embedding-005"));
     }
 }

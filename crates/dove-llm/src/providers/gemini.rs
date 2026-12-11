@@ -851,4 +851,37 @@ mod tests {
         assert_eq!(answer.sources[0].title, "rust-lang.org");
         assert_eq!((answer.usage.input, answer.usage.output), (1000, 25));
     }
+
+    #[test]
+    fn discovered_gemini_4_with_google_level_uses_thinking_level_and_thought_sentinel() {
+        let model = gemini("", "gemini-4-future", ThinkingMode::GoogleLevel);
+        let assistant = Message::Assistant(AssistantMessage {
+            content: vec![Content::ToolCall {
+                id: "c1".into(),
+                name: "read".into(),
+                arguments: json!({ "path": "a.rs" }),
+                thought_signature: None,
+            }],
+            api: Api::GoogleGenerativeAi,
+            provider: "google".into(),
+            model: "gemini-4-future".into(),
+            usage: Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            error_message: None,
+            response_id: None,
+            timestamp: 1,
+        });
+        let result = Message::ToolResult(ToolResultMessage {
+            tool_call_id: "c1".into(),
+            tool_name: "read".into(),
+            content: vec![Content::Text { text: "ok".into(), text_signature: None }],
+            is_error: false,
+            timestamp: 2,
+        });
+        let ctx = Context { system: vec![], messages: vec![user("go"), assistant, result], tools: vec![] };
+        let opts = StreamOptions { effort: Some(Effort::Medium), max_tokens: Some(2000), ..StreamOptions::default() };
+        let body = build_body(&model, &ctx, &opts);
+        assert_eq!(body["generationConfig"]["thinkingConfig"], json!({ "includeThoughts": true, "thinkingLevel": "MEDIUM" }));
+        assert_eq!(body["contents"][1]["parts"][0]["thoughtSignature"], SKIP_THOUGHT_SIGNATURE);
+    }
 }
