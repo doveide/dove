@@ -28,6 +28,7 @@
 mod bring;
 mod connect;
 pub mod keymap;
+mod languages;
 mod migrate;
 mod roles;
 pub mod theme_choice;
@@ -166,6 +167,8 @@ pub struct FirstRun {
     roles_picked: bool,
     focus: FocusHandle,
     counting: Option<Task<()>>,
+    languages: Option<Entity<languages::Languages>>,
+    show_languages: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -209,6 +212,8 @@ impl FirstRun {
             roles_picked: false,
             focus: cx.focus_handle(),
             counting: None,
+            languages: None,
+            show_languages: false,
             _subscriptions: subscriptions,
         }
     }
@@ -335,6 +340,16 @@ impl FirstRun {
                 ),
             )
         })
+    }
+
+    fn finish(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.languages.as_ref().is_some_and(|languages| languages.read(cx).running(cx)) {
+            self.show_languages = true;
+            self.focus.focus(window, cx);
+            cx.notify();
+        } else {
+            cx.emit(FirstRunEvent::Finish { open });
+        }
     }
 
     fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -465,6 +480,15 @@ impl FirstRun {
                     .child(link("welcome-discord", ui::DISCORD_MARK, "Discord", about::DISCORD, &t))
                     .child(div().text_size(px(12.)).text_color(t.text_faint).child(concat!("Apache-2.0 license · ", env!("CARGO_PKG_VERSION"))))
                     .child(div().flex_1())
+                    .when(cfg!(target_os = "macos"), |footer| {
+                        footer.child(ui::outline_btn("welcome-languages", "Install languages", None, &t).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.languages.get_or_insert_with(|| cx.new(languages::Languages::new));
+                                this.show_languages = true;
+                                cx.notify();
+                            }),
+                        ))
+                    })
                     .child(
                         div()
                             .id("welcome-later")
@@ -473,7 +497,7 @@ impl FirstRun {
                             .gap(px(16.))
                             .cursor_pointer()
                             .hover(|this| this.opacity(0.8))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(FirstRunEvent::Finish { open: false })))
+                            .on_click(cx.listener(|this, _, window, cx| this.finish(false, window, cx)))
                             .child(div().text_size(px(12.)).text_color(t.text_muted).child("Set this up later"))
                             .child(Icon::new(IconName::ArrowRight).size(px(13.)).text_color(t.text_muted)),
                     ),
@@ -548,7 +572,7 @@ impl FirstRun {
                 (
                     status,
                     ui::blue_btn("roles-open", label, Some(IconName::ArrowRight), &t)
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(FirstRunEvent::Finish { open: true })))
+                        .on_click(cx.listener(|this, _, window, cx| this.finish(true, window, cx)))
                         .into_any_element(),
                 )
             }
@@ -709,6 +733,21 @@ impl Render for FirstRun {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let content = match self.step {
+            _ if self.show_languages => div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(div().flex_1().min_h_0().children(self.languages.iter().cloned()))
+                .child(div().flex_none().px(px(24.)).pb(px(18.)).child(
+                    ui::outline_btn("welcome-languages-back", "Return to setup", Some(IconName::ChevronLeft), &t).on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.show_languages = false;
+                            this.focus.focus(window, cx);
+                            cx.notify();
+                        },
+                    )),
+                ))
+                .into_any_element(),
             Step::Project => self.render_welcome(cx),
             Step::Connect => {
                 let content = self.render_connect(window, cx);
