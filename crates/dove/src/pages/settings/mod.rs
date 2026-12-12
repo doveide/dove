@@ -80,9 +80,17 @@ pub const PAGES: &[&PageDef] = &[
 
 /// The navigation's width.
 const NAV_WIDTH: f32 = 260.;
-/// The content column: its width, and its padding (top, bottom, left).
-const CONTENT_WIDTH: f32 = 760.;
+/// The single-column content's inner maximum width (704 px, matching the
+/// original 760 px column minus its 56 px left padding).
+const SINGLE_COLUMN_MAX: f32 = 704.;
+/// The content column's vertical padding (top, bottom) and wide horizontal
+/// padding; horizontal padding narrows smoothly on smaller panes.
 const CONTENT_PAD: (f32, f32, f32) = (28., 40., 56.);
+const MIN_CONTENT_PAD_X: f32 = 20.;
+/// The gap between the two columns of Notifications and Spending, and the
+/// minimum width the left column needs before the right column stacks below it.
+const TWO_COLUMN_GAP: f32 = 28.;
+const TWO_COLUMN_MIN_LEFT: f32 = 500.;
 /// How long a jump to a setting (Board › Flows, "Raise the budget") keeps
 /// its section at the top while the page above it still fills in.
 const GOTO_HOLD: Duration = Duration::from_millis(1500);
@@ -429,6 +437,9 @@ impl SettingsView {
             .child(
                 div()
                     .flex()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .items_center()
                     .gap(px(2.))
                     .p(px(2.))
@@ -559,6 +570,8 @@ impl SettingsView {
             .aria_toggled(gpui_kit::accesskit::Toggled::from(on))
             .flex()
             .flex_1()
+            .min_w_0()
+            .overflow_hidden()
             .justify_center()
             .items_center()
             .px(px(8.))
@@ -581,6 +594,8 @@ impl SettingsView {
             }))
             .child(
                 div()
+                    .min_w_0()
+                    .truncate()
                     .text_size(px(12.))
                     .line_height(px(15.))
                     .when(on, |this| this.font_weight(FontWeight::MEDIUM).text_color(t.text))
@@ -673,7 +688,7 @@ impl SettingsView {
             .collect()
     }
 
-    fn render_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_page(&mut self, layout: ContentLayout, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = tokens(cx);
         let page = self.page.def();
         let mut out = Vec::new();
@@ -693,32 +708,31 @@ impl SettingsView {
         // Notifications and Spending: what the page is about on the left
         // (its blocks with no section), its settings in a column on the
         // right (with the right column's own blocks, ids ending ".side").
-        if let Some((left_width, right_top)) = two_columns(page.id) {
+        // When the viewport is too narrow for both columns, stack the right
+        // column below the left one so nothing clips off the right edge.
+        if two_columns(page.id).is_some() {
             let (left, right): (Vec<&'static Setting>, Vec<&'static Setting>) =
                 settings.into_iter().partition(|setting| setting.section.is_empty() && !setting.id.ends_with(".side"));
             let left = self.render_sections(left, window, cx);
             let right = self.render_sections(right, window, cx);
-            out.push(
-                div()
-                    .flex()
-                    .gap(px(28.))
-                    .child(div().flex().flex_none().flex_col().gap(px(18.)).w(px(left_width)).child(header).children(left))
-                    .child(div().flex().flex_none().flex_col().gap(px(18.)).w(px(TWO_COLUMN_RIGHT)).pt(px(right_top)).children(right))
-                    .into_any_element(),
-            );
+            if let Some((left_max, right_top)) = layout.side_by_side {
+                out.push(
+                    div()
+                        .flex()
+                        .w_full()
+                        .gap(px(TWO_COLUMN_GAP))
+                        .child(div().flex().flex_1().min_w_0().max_w(px(left_max)).flex_col().gap(px(18.)).child(header).children(left))
+                        .child(div().flex().flex_none().flex_col().gap(px(18.)).w(px(TWO_COLUMN_RIGHT)).pt(px(right_top)).children(right))
+                        .into_any_element(),
+                );
+                return out;
+            }
+            out.push(div().flex().flex_col().w_full().gap(px(18.)).child(header).children(left).children(right).into_any_element());
             return out;
         }
         out.push(header.into_any_element());
         out.extend(self.render_sections(settings, window, cx));
         out
-    }
-
-    /// The content column's width (with its left padding).
-    fn content_width(&self) -> f32 {
-        match two_columns(self.page) {
-            Some((left, _)) if self.query.is_empty() => CONTENT_PAD.2 + left + 28. + TWO_COLUMN_RIGHT,
-            _ => CONTENT_WIDTH,
-        }
     }
 
     fn render_results(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -774,7 +788,7 @@ impl SettingsView {
         out
     }
 
-    fn render_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_banner(&self, pad_x: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = tokens(cx);
         let waiting: Vec<&'static Setting> =
             store::awaiting_restart(self.root(cx).as_deref()).into_iter().filter(|setting| !self.later.contains(&setting.id)).collect();
@@ -796,33 +810,43 @@ impl SettingsView {
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(10.))
-                        .h(px(44.))
-                        .pl(px(CONTENT_PAD.2))
-                        .pr(px(20.))
+                        .min_h(px(44.))
+                        .py(px(8.))
+                        .pl(px(pad_x))
+                        .pr(px(pad_x.min(20.)))
                         .bg(with_alpha(t.blue, 0x1a))
                         .border_b_1()
                         .border_color(with_alpha(t.blue, 0x59))
                         .child(Icon::new(IconName::RefreshCw).size(px(15.)).text_color(t.blue))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w(px(180.))
                                 .text_size(px(12.5))
                                 .line_height(px(15.))
                                 .text_color(t.text)
                                 .child(format!("Restart Dove to {what}. Your tasks and open files come back.")),
                         )
-                        .child(div().flex_1())
                         .child(
-                            kit::outline_button("restart-later", "Later", &t, move |_, cx| {
-                                let _ = view.update(cx, |view, cx| {
-                                    view.later.extend(ids.iter().copied());
-                                    cx.notify();
-                                });
-                            })
-                            .px(px(10.)),
-                        )
-                        .child(kit::primary_button("restart-now", "Restart now", &t, |_, cx| restart::restart(cx))),
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    kit::outline_button("restart-later", "Later", &t, move |_, cx| {
+                                        let _ = view.update(cx, |view, cx| {
+                                            view.later.extend(ids.iter().copied());
+                                            cx.notify();
+                                        });
+                                    })
+                                    .px(px(10.)),
+                                )
+                                .child(kit::primary_button("restart-now", "Restart now", &t, |_, cx| restart::restart(cx))),
+                        ),
                 )
                 .into_any_element(),
         )
@@ -831,7 +855,7 @@ impl SettingsView {
     /// A settings file dove can't read (the user's, the project's): why,
     /// and Open to fix it. Until then dove keeps the settings it had and
     /// saves no change to that file.
-    fn render_unreadable(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_unreadable(&self, pad_x: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (file, name, why) = match crate::settings::user_file_error() {
             Some(why) => (store::user_file(), "settings.json", why),
             None => {
@@ -846,11 +870,12 @@ impl SettingsView {
             div()
                 .flex()
                 .flex_none()
+                .flex_wrap()
                 .items_center()
                 .gap(px(10.))
                 .py(px(9.))
-                .pl(px(CONTENT_PAD.2))
-                .pr(px(20.))
+                .pl(px(pad_x))
+                .pr(px(pad_x.min(20.)))
                 .bg(with_alpha(t.warning, 0x1a))
                 .border_b_1()
                 .border_color(with_alpha(t.warning, 0x59))
@@ -948,21 +973,62 @@ impl Panel for SettingsView {
     }
 }
 
+/// Responsive geometry for the Settings content area at the current window width.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ContentLayout {
+    /// Symmetric horizontal padding on both sides of the content column.
+    pub pad_x: f32,
+    /// Maximum outer width of the content container (including `pad_x` on both sides).
+    pub max_width: f32,
+    /// `Some((left_max, right_top))` when a two-column page fits side-by-side;
+    /// `None` when it should stack into a single fluid column.
+    pub side_by_side: Option<(f32, f32)>,
+}
+
+/// Available width for the Settings content pane (after the left nav, if shown).
+fn content_pane_width(viewport_width: f32) -> f32 {
+    let narrow = crate::narrow::Fit::for_width(px(viewport_width)).compact_bar;
+    if narrow { viewport_width.max(0.) } else { (viewport_width - NAV_WIDTH - 1.).max(0.) }
+}
+
+/// Responsive horizontal padding shared by Settings pages and Permission rules.
+pub(crate) fn content_pad_x(viewport_width: f32) -> f32 {
+    let pane = content_pane_width(viewport_width);
+    let t = (pane - 640.) / (1180. - 640.);
+    (MIN_CONTENT_PAD_X + t * (CONTENT_PAD.2 - MIN_CONTENT_PAD_X)).clamp(MIN_CONTENT_PAD_X, CONTENT_PAD.2).round()
+}
+
+/// Compute padding, max width, and whether a two-column page fits side-by-side.
+pub(crate) fn content_layout(viewport_width: f32, page: Page, searching: bool) -> ContentLayout {
+    let pane = content_pane_width(viewport_width);
+    let pad_x = content_pad_x(viewport_width);
+    let inner = (pane - pad_x * 2.).max(0.);
+    let min_two_col = TWO_COLUMN_MIN_LEFT + TWO_COLUMN_GAP + TWO_COLUMN_RIGHT;
+    let side_by_side = (!searching).then(|| two_columns(page)).flatten().filter(|_| inner >= min_two_col);
+    let max_inner = match side_by_side {
+        Some((left_max, _)) => left_max + TWO_COLUMN_GAP + TWO_COLUMN_RIGHT,
+        None => SINGLE_COLUMN_MAX,
+    };
+    ContentLayout { pad_x, max_width: max_inner + pad_x * 2., side_by_side }
+}
+
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         // A narrow window: the list of pages becomes a picker at the top.
         let narrow = crate::narrow::Fit::of(window).compact_bar;
+        let viewport_width = f32::from(window.viewport_size().width);
+        let layout = content_layout(viewport_width, self.page, !self.query.is_empty());
         let nav = (!narrow).then(|| self.render_nav(window, cx));
         let picker = narrow.then(|| self.render_picker_bar(window, cx));
-        let body = if self.query.is_empty() { self.render_page(window, cx) } else { self.render_results(window, cx) };
+        let body = if self.query.is_empty() { self.render_page(layout, window, cx) } else { self.render_results(window, cx) };
         // Agents › Permission rules, in place of the Agents page.
         let rules_page =
             (self.query.is_empty() && self.page == Page::Agents && rules::is_open(cx)).then(|| rules::render(self.root(cx), window, cx));
         let showing_rules = rules_page.is_some();
-        let banner = self.render_banner(cx);
+        let banner = self.render_banner(layout.pad_x, cx);
         let import = self.import.clone();
-        let unreadable = self.render_unreadable(cx);
+        let unreadable = self.render_unreadable(layout.pad_x, cx);
         div()
             .id("settings-page")
             .track_focus(&self.focus_handle)
@@ -1007,10 +1073,11 @@ impl Render for SettingsView {
                                         .flex()
                                         .flex_col()
                                         .gap(px(22.))
-                                        .w(px(self.content_width()))
+                                        .w_full()
+                                        .max_w(px(layout.max_width))
                                         .pt(px(CONTENT_PAD.0))
                                         .pb(px(CONTENT_PAD.1))
-                                        .pl(px(CONTENT_PAD.2))
+                                        .px(px(layout.pad_x))
                                         .child(
                                             canvas(move |bounds, _, _| content_top.set(bounds.origin.y), |_, _, _, _| {})
                                                 .absolute()
@@ -1026,5 +1093,167 @@ impl Render for SettingsView {
                     .children(banner),
             )
             .when_some(import, |this, import| this.child(import))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::prelude::rust_2024::test;
+
+    use super::*;
+
+    #[test]
+    fn spending_and_notifications_fit_side_by_side_on_wide_and_laptop_windows() {
+        for page in [Page::Spending, Page::Notifications] {
+            let wide = content_layout(1512., page, false);
+            assert!(wide.side_by_side.is_some(), "1512px should fit two columns");
+            assert_eq!(wide.pad_x, 56.);
+
+            let laptop = content_layout(1280., page, false);
+            assert!(laptop.side_by_side.is_some(), "1280px laptop should fit two columns without clipping");
+            let pane = content_pane_width(1280.);
+            let inner = pane - laptop.pad_x * 2.;
+            assert!(inner >= TWO_COLUMN_MIN_LEFT + TWO_COLUMN_GAP + TWO_COLUMN_RIGHT);
+        }
+    }
+
+    #[test]
+    fn two_column_pages_stack_before_right_column_can_clip() {
+        for page in [Page::Spending, Page::Notifications] {
+            // Just above the narrow-bar breakpoint: sidebar is still shown, so
+            // the content pane is ~900px — too tight for two columns side-by-side.
+            let tight = content_layout(1160., page, false);
+            assert!(tight.side_by_side.is_none(), "1160px with sidebar should stack into one column");
+            assert_eq!(tight.max_width, SINGLE_COLUMN_MAX + tight.pad_x * 2.);
+
+            // Narrow window with top picker bar and 800px width: also stacks cleanly.
+            let narrow = content_layout(800., page, false);
+            assert!(narrow.side_by_side.is_none(), "800px narrow window should stack");
+            assert!(narrow.pad_x >= MIN_CONTENT_PAD_X && narrow.pad_x < CONTENT_PAD.2);
+        }
+    }
+
+    #[test]
+    fn search_and_single_column_pages_stay_single_column_with_symmetric_padding() {
+        let general = content_layout(1440., Page::General, false);
+        assert!(general.side_by_side.is_none());
+        assert_eq!(general.pad_x, 56.);
+        assert_eq!(general.max_width, SINGLE_COLUMN_MAX + 112.);
+
+        let searching = content_layout(1512., Page::Spending, true);
+        assert!(searching.side_by_side.is_none(), "search results always render in one column");
+
+        let tiny = content_layout(420., Page::General, false);
+        assert_eq!(tiny.pad_x, MIN_CONTENT_PAD_X);
+    }
+
+    /// Renders the Settings page's scroll shell + responsive two-column /
+    /// stacked layout inside a real GPUI window and records each column's
+    /// laid-out bounds after `window.draw`.
+    #[test]
+    fn rendered_settings_layout_fits_within_viewport_across_widths() {
+        struct Probe {
+            page: Page,
+            content: Rc<Cell<Bounds<Pixels>>>,
+            left: Rc<Cell<Bounds<Pixels>>>,
+            right: Rc<Cell<Bounds<Pixels>>>,
+        }
+
+        impl Render for Probe {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let narrow = crate::narrow::Fit::of(window).compact_bar;
+                let viewport_width = f32::from(window.viewport_size().width);
+                let layout = content_layout(viewport_width, self.page, false);
+                let content_cell = self.content.clone();
+                let left_cell = self.left.clone();
+                let right_cell = self.right.clone();
+                let record =
+                    |cell: Rc<Cell<Bounds<Pixels>>>| canvas(move |bounds, _, _| cell.set(bounds), |_, _, _, _| {}).absolute().inset_0();
+                let left_box = div().relative().h(px(120.)).w_full().child(record(left_cell));
+                let right_box = div().relative().h(px(120.)).w_full().child(record(right_cell));
+                let body = if let Some((left_max, right_top)) = layout.side_by_side {
+                    div()
+                        .flex()
+                        .w_full()
+                        .gap(px(TWO_COLUMN_GAP))
+                        .child(div().flex().flex_1().min_w_0().max_w(px(left_max)).flex_col().child(left_box))
+                        .child(div().flex().flex_none().flex_col().w(px(TWO_COLUMN_RIGHT)).pt(px(right_top)).child(right_box))
+                } else {
+                    div().flex().flex_col().w_full().gap(px(18.)).child(left_box).child(right_box)
+                };
+                let content = div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .max_w(px(layout.max_width))
+                    .pt(px(CONTENT_PAD.0))
+                    .pb(px(CONTENT_PAD.1))
+                    .px(px(layout.pad_x))
+                    .child(record(content_cell))
+                    .child(body);
+                div().size_full().flex().gap(px(1.)).when(!narrow, |this| this.child(div().flex_none().w(px(NAV_WIDTH)).h_full())).child(
+                    div().flex_1().min_w_0().h_full().flex().flex_col().child(
+                        div().id("probe-scroll").w_full().flex_1().min_h_0().overflow_y_scroll().child(crate::motion::pop_in(
+                            "probe-pop",
+                            content,
+                            4.,
+                            cx,
+                        )),
+                    ),
+                )
+            }
+        }
+
+        for (width, expect_side_by_side) in [(1512., true), (1280., true), (1160., false), (820., false), (520., false)] {
+            let cx = gpui_test::TestAppContext::single();
+            let content = Rc::new(Cell::new(Bounds::default()));
+            let left = Rc::new(Cell::new(Bounds::default()));
+            let right = Rc::new(Cell::new(Bounds::default()));
+            let (c, l, r) = (content.clone(), left.clone(), right.clone());
+            let window = cx.update(|cx| {
+                gpui_kit::init(cx);
+                cx.set_reduce_motion(false);
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(width), px(800.))))),
+                        ..Default::default()
+                    },
+                    |_, cx| cx.new(|_| Probe { page: Page::Spending, content: c, left: l, right: r }),
+                )
+                .expect("test window opens")
+            });
+            cx.update(|cx| {
+                AnyWindowHandle::from(window)
+                    .update(cx, |_, window, cx| {
+                        window.draw(cx).clear(cx);
+                    })
+                    .expect("window draws");
+            });
+
+            let layout = content_layout(width, Page::Spending, false);
+            let cb = content.get();
+            let lb = left.get();
+            let rb = right.get();
+            let content_right = f32::from(cb.origin.x + cb.size.width);
+            let right_edge = f32::from(rb.origin.x + rb.size.width);
+            assert!(content_right <= width + 0.5, "width={width}: content container overflows viewport ({content_right} > {width})");
+            assert!(
+                right_edge <= width - layout.pad_x + 0.5,
+                "width={width}: right column overflows padded viewport ({right_edge} > {})",
+                width - layout.pad_x
+            );
+            if expect_side_by_side {
+                assert!(
+                    f32::from(rb.origin.x) >= f32::from(lb.origin.x + lb.size.width) + TWO_COLUMN_GAP - 0.5,
+                    "width={width}: expected side-by-side columns, got left={lb:?} right={rb:?}"
+                );
+            } else {
+                assert!(
+                    f32::from(rb.origin.y) >= f32::from(lb.origin.y + lb.size.height) - 0.5,
+                    "width={width}: expected stacked columns, got left={lb:?} right={rb:?}"
+                );
+            }
+        }
     }
 }

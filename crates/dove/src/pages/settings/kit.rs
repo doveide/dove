@@ -133,6 +133,7 @@ pub fn page_header(title: impl Into<SharedString>, after: Option<AnyElement>, su
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(10.))
                 .w_full()
@@ -1085,8 +1086,8 @@ pub fn chips(
         .justify_end()
         .items_center()
         .gap(px(6.))
-        .w(px(300.))
-        .flex_none()
+        .max_w(px(300.))
+        .min_w_0()
         // Add follows the chips, wrapping with them, at the right.
         .children(chip_rows)
         .child(add)
@@ -1129,6 +1130,7 @@ pub fn text_field(key: impl Into<ElementId>, row: &RowCx, placeholder: &'static 
     div()
         .flex_none()
         .w(px(220.))
+        .max_w_full()
         .h(px(26.))
         .flex()
         .items_center()
@@ -1303,6 +1305,7 @@ pub fn setting_row(row: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement
     });
     let label_line = div()
         .flex()
+        .flex_wrap()
         .items_center()
         .gap(px(6.))
         .when(row.changed, |this| this.child(changed_dot(&t)))
@@ -1372,12 +1375,13 @@ fn row_shell(text: Div, control: Option<AnyElement>) -> Stateful<Div> {
     div()
         .id("row")
         .flex()
+        .flex_wrap()
         .items_center()
         .gap(px(ROW_GAP))
         .w_full()
         .px(px(ROW_PAD_X))
         .py(px(ROW_PAD_Y))
-        .child(text.flex_1().min_w_0().flex().flex_col().gap(px(3.)))
+        .child(text.flex_1().min_w(px(140.)).flex().flex_col().gap(px(3.)))
         .children(control)
 }
 

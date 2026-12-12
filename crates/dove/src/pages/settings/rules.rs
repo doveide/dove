@@ -565,11 +565,13 @@ impl Render for RulesView {
         let filter = self.filter;
         let tools = h_flex()
             .w_full()
+            .flex_wrap()
             .gap(px(10.))
             .child(
                 h_flex()
-                    .flex_none()
-                    .w(px(260.))
+                    .flex_1()
+                    .min_w(px(160.))
+                    .max_w(px(260.))
                     .h(px(32.))
                     .gap(px(7.))
                     .px(px(10.))
@@ -578,7 +580,7 @@ impl Render for RulesView {
                     .border_1()
                     .border_color(t.veil(0x1a))
                     .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_faint))
-                    .child(div().flex_1().text_size(px(12.5)).child(Input::new(&self.search).appearance(false))),
+                    .child(div().flex_1().min_w_0().text_size(px(12.5)).child(Input::new(&self.search).appearance(false))),
             )
             .child(h_flex().flex_none().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)).children(FILTERS.iter().map(
                 |(option, label)| {
@@ -671,8 +673,15 @@ impl Render for RulesView {
         if shown.is_empty() {
             body.push(div().px(px(4.)).text_size(px(12.5)).text_color(t.text_muted).child("No rule matches.").into_any_element());
         }
-        let _ = window;
-        v_flex().w(px(780.)).gap(px(14.)).pt(px(20.)).pb(px(40.)).pl(px(56.)).child(v_flex().w(px(724.)).gap(px(14.)).children(body))
+        let pad_x = super::content_pad_x(f32::from(window.viewport_size().width));
+        v_flex()
+            .w_full()
+            .max_w(px(724. + pad_x * 2.))
+            .gap(px(14.))
+            .pt(px(20.))
+            .pb(px(40.))
+            .px(px(pad_x))
+            .child(v_flex().w_full().gap(px(14.)).children(body))
     }
 }
 

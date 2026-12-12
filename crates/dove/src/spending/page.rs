@@ -129,6 +129,8 @@ fn stat_card(label: impl Into<SharedString>, amount: f64, below: impl IntoElemen
         .flex()
         .flex_col()
         .flex_1()
+        .min_w(px(140.))
+        .overflow_hidden()
         .gap(px(4.))
         .py(px(12.))
         .px(px(14.))
@@ -165,7 +167,8 @@ pub fn summary(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
     let small = |text: String| div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(text);
     div()
         .flex()
-        .items_center()
+        .flex_wrap()
+        .items_stretch()
         .gap(px(12.))
         .w_full()
         .child(stat_card(
@@ -242,7 +245,15 @@ pub fn chart(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
         } else {
             t.veil(0x38)
         };
-        div().flex().flex_1().h_full().items_end().justify_center().child(div().w(px(14.)).h(px(height)).rounded(px(3.)).bg(colour))
+        div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .px(px(1.5))
+            .items_end()
+            .justify_center()
+            .child(div().w_full().max_w(px(14.)).h(px(height)).rounded(px(3.)).bg(colour))
     });
     let label = |date: NaiveDate| date.format("%b %-d").to_string();
     let first = bars.first().map(|(date, _)| label(*date)).unwrap_or_default();
@@ -261,7 +272,7 @@ pub fn chart(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
                     .h(px(1.))
                     .overflow_hidden()
                     .gap(px(3.))
-                    .children((0..104).map(|_| div().flex_none().w(px(3.)).h_full().bg(with_alpha(t.yellow, 0xb3)))),
+                    .children((0..140).map(|_| div().flex_none().w(px(3.)).h_full().bg(with_alpha(t.yellow, 0xb3)))),
             )
             .child(
                 div().absolute().right(px(28.)).bottom(px(4.)).text_size(px(10.5)).line_height(px(13.)).text_color(t.yellow).child(words),
@@ -283,6 +294,7 @@ pub fn chart(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(8.))
                 .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(if weeks {
@@ -378,6 +390,7 @@ pub fn breakdown(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(8.))
                 .px(px(4.))
@@ -436,12 +449,13 @@ fn line_row(line: &Line, ix: usize, by: By, highest: f64, hue: Hsla, names: &[(S
         .child(
             div()
                 .flex()
-                .flex_none()
+                .flex_1()
+                .min_w(px(100.))
+                .max_w(px(220.))
                 .items_center()
                 .gap(px(6.))
-                .w(px(200.))
                 .overflow_hidden()
-                .child(div().truncate().text_size(px(12.5)).text_color(t.text).child(name))
+                .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).child(name))
                 .when_some(provider_name, |this, provider| {
                     this.child(div().flex_none().text_size(px(11.)).text_color(t.text_muted).child(provider))
                 })
@@ -450,27 +464,27 @@ fn line_row(line: &Line, ix: usize, by: By, highest: f64, hue: Hsla, names: &[(S
         )
         .map(|this| match by {
             By::Models => {
-                this.child(div().flex_none().w(px(90.)).text_size(px(11.5)).text_color(t.text_muted).child(tokens_text(line.tokens)))
+                this.child(div().flex_none().w(px(84.)).text_size(px(11.5)).text_color(t.text_muted).child(tokens_text(line.tokens)))
             }
             _ => this
-                .child(div().flex_none().w(px(70.)).text_size(px(11.5)).text_color(t.text_muted).child(count))
-                .child(div().flex_none().w(px(80.)).text_size(px(11.5)).text_color(t.text_muted).children(each)),
+                .child(div().flex_none().w(px(62.)).text_size(px(11.5)).text_color(t.text_muted).child(count))
+                .child(div().flex_none().w(px(74.)).text_size(px(11.5)).text_color(t.text_muted).children(each)),
         })
         .child(
             div()
-                .flex_none()
-                .w(px(if by == By::Models { 160. } else { 72. }))
+                .flex_1()
+                .min_w(px(36.))
+                .max_w(px(if by == By::Models { 160. } else { 72. }))
                 .h(px(6.))
                 .rounded(px(3.))
                 .bg(t.veil(0x12))
                 .child(div().h_full().w(relative(share)).rounded(px(3.)).bg(fill)),
         )
-        .child(div().flex_1())
-        .child(if line.free {
+        .child(div().flex().flex_none().min_w(px(52.)).justify_end().child(if line.free {
             div().text_size(px(12.5)).text_color(t.green).child("free")
         } else {
             div().text_size(px(12.5)).text_color(t.text).child(super::usd(line.cost))
-        })
+        }))
         .into_any_element()
 }
 
@@ -740,7 +754,7 @@ fn price_card(provider: &str, model: &str, price: Option<Price>, window: &mut Wi
     let error = window.use_keyed_state(SharedString::from(format!("price-error-{key}")), cx, |_, _| None::<SharedString>);
     let shown_error = error.read(cx).clone();
     let labelled = |label: &'static str, state: &Entity<InputState>| {
-        div().flex().flex_col().flex_1().gap(px(4.)).child(div().text_size(px(11.)).text_color(t.text_muted).child(label)).child(
+        div().flex().flex_col().flex_1().min_w_0().gap(px(4.)).child(div().text_size(px(11.)).text_color(t.text_muted).child(label)).child(
             div()
                 .flex()
                 .items_center()
@@ -768,13 +782,14 @@ fn price_card(provider: &str, model: &str, price: Option<Price>, window: &mut Wi
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(6.))
                 .child(Icon::new(IconName::Braces).size(px(12.)).text_color(t.text_secondary))
-                .child(div().text_size(px(12.)).text_color(t.text).child(format!("{provider} / {model}")))
+                .child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.text).child(format!("{provider} / {model}")))
                 .when(price.is_none(), |this| this.child(kit_tag("price unknown", t)))
                 .child(div().flex_1())
-                .child(div().text_size(px(11.)).text_color(t.text_muted).child(match price {
+                .child(div().flex_none().text_size(px(11.)).text_color(t.text_muted).child(match price {
                     None => "counted as $0".to_string(),
                     Some(price) if price.free => "free".to_string(),
                     Some(price) => format!("${:.2} / ${:.2} per 1M", price.input, price.output),
@@ -786,6 +801,7 @@ fn price_card(provider: &str, model: &str, price: Option<Price>, window: &mut Wi
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(8.))
                 .child(
