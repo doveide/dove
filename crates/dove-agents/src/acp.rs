@@ -136,11 +136,38 @@ fn agy_candidate_paths() -> Vec<PathBuf> {
     {
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             let local = PathBuf::from(local);
+            // Where Google's `install.ps1` puts it.
+            paths.push(local.join("agy").join("bin").join("agy.exe"));
             paths.push(local.join("Programs").join("Antigravity").join("agy.exe"));
             paths.push(local.join("Programs").join("Gemini").join("agy.exe"));
         }
     }
     paths
+}
+
+/// A path from the agent: `agy` on Windows reports locations as
+/// `/C:/Users/...`; drop the slash before the drive letter.
+fn agent_path(path: &str) -> PathBuf {
+    let bytes = path.as_bytes();
+    let drive_with_slash =
+        bytes.len() >= 4 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' && matches!(bytes[3], b'/' | b'\\');
+    PathBuf::from(if drive_with_slash { &path[1..] } else { path })
+}
+
+/// ACP's `auth_required` error code.
+const AUTH_REQUIRED: i64 = -32000;
+
+/// `message`, plus how to sign in when the error says the agent isn't signed
+/// in: ACP agents sign in through their own CLI, not through Dove.
+fn with_sign_in_hint(agent: &AcpAgent, code: Option<i64>, message: &str) -> String {
+    let lower = message.to_ascii_lowercase();
+    let auth = code == Some(AUTH_REQUIRED)
+        || ["auth", "sign in", "signed in", "log in", "logged in", "login"].iter().any(|needle| lower.contains(needle));
+    if !auth {
+        return message.to_owned();
+    }
+    let program = agent.program.file_stem().map_or_else(|| agent.name.to_string(), |stem| stem.to_string_lossy().into_owned());
+    format!("{message}. Run `{program}` in a terminal once to sign in, then start a new task.")
 }
 
 /// Child process plus its OS process tree (Job Object on Windows, process group
@@ -698,7 +725,12 @@ impl Runner {
         let Some(id) = msg.get("id").and_then(Value::as_u64) else { return };
         let Some(kind) = self.pending_requests.remove(&id) else { return };
         if let Some(error) = msg.get("error") {
-            let message = error.get("message").and_then(Value::as_str).unwrap_or("ACP error").to_owned();
+            let code = error.get("code").and_then(Value::as_i64);
+            let message = error.get("message").and_then(Value::as_str).unwrap_or("ACP error");
+            let message = match kind {
+                RequestKind::SetModel => message.to_owned(),
+                _ => with_sign_in_hint(&self.agent, code, message),
+            };
             match kind {
                 RequestKind::Initialize | RequestKind::NewSession => {
                     self.fail_and_exit(format!("{} error: {message}", self.agent.name));
@@ -858,8 +890,7 @@ impl Runner {
             call.input = Some(input.clone());
         }
         if let Some(locations) = update.get("locations").and_then(Value::as_array) {
-            let parsed: Vec<PathBuf> =
-                locations.iter().filter_map(|loc| loc.get("path").and_then(Value::as_str).map(PathBuf::from)).collect();
+            let parsed: Vec<PathBuf> = locations.iter().filter_map(|loc| loc.get("path").and_then(Value::as_str).map(agent_path)).collect();
             if !parsed.is_empty() {
                 call.locations = parsed;
             }
@@ -873,7 +904,7 @@ impl Runner {
                             (item.get("path").and_then(Value::as_str), item.get("newText").and_then(Value::as_str))
                         {
                             call.diff = Some(Diff {
-                                path: PathBuf::from(path),
+                                path: agent_path(path),
                                 old_text: item.get("oldText").and_then(Value::as_str).map(str::to_owned),
                                 new_text: new_text.to_owned(),
                             });
@@ -1462,6 +1493,37 @@ mod tests {
     }
 
     #[test]
+    fn agent_paths_drop_the_slash_before_a_windows_drive() {
+        assert_eq!(agent_path("/C:/Users/me/proj/a.txt"), PathBuf::from("C:/Users/me/proj/a.txt"));
+        assert_eq!(agent_path("/d:\\work\\a.txt"), PathBuf::from("d:\\work\\a.txt"));
+        assert_eq!(agent_path("C:\\Users\\me\\a.txt"), PathBuf::from("C:\\Users\\me\\a.txt"));
+        assert_eq!(agent_path("/home/me/a.txt"), PathBuf::from("/home/me/a.txt"));
+        assert_eq!(agent_path("/C:"), PathBuf::from("/C:"));
+    }
+
+    #[test]
+    fn sign_in_errors_say_how_to_sign_in() {
+        let agent = AcpAgent {
+            id: ANTIGRAVITY_ID.into(),
+            name: "Antigravity CLI".into(),
+            description: "".into(),
+            program: PathBuf::from("agy.exe"),
+            args: Vec::new(),
+        };
+        let hinted = with_sign_in_hint(&agent, Some(AUTH_REQUIRED), "Authentication required");
+        assert_eq!(hinted, "Authentication required. Run `agy` in a terminal once to sign in, then start a new task.");
+        assert!(with_sign_in_hint(&agent, Some(-32603), "not signed in").contains("Run `agy`"));
+        assert_eq!(with_sign_in_hint(&agent, Some(-32603), "quota exceeded"), "quota exceeded");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_candidates_start_with_the_official_install_folder() {
+        let first = agy_candidate_paths().into_iter().next().expect("LOCALAPPDATA is set on Windows");
+        assert!(first.ends_with("agy\\bin\\agy.exe"), "{}", first.display());
+    }
+
+    #[test]
     fn bounded_line_reader_handles_non_utf8_and_oversized_lines() {
         let mut input = Vec::new();
         input.extend_from_slice(b"first\r\n");
@@ -1558,7 +1620,7 @@ mod tests {
         assert!(matches!(statuses.last(), Some(Status::Failed(msg)) if msg.contains("not signed in")), "statuses: {statuses:?}");
         assert!(!statuses.iter().any(|s| matches!(s, Status::Exited)), "EOF must not emit Status::Exited after failure: {statuses:?}");
         assert_eq!(exits.len(), 1, "expected a single Exited event: {exits:?}");
-        assert!(exits[0].as_deref().is_some_and(|e| e.contains("not signed in")), "exits: {exits:?}");
+        assert!(exits[0].as_deref().is_some_and(|e| e.contains("not signed in") && e.contains("to sign in")), "exits: {exits:?}");
     }
 
     #[test]

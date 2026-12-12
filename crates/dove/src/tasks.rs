@@ -1514,7 +1514,14 @@ fn start_with(
             );
             return None;
         }
-        let Some(acp_agent) = store.read(cx).acp_agent(acp_id).cloned() else {
+        // The store's list is from startup; the picker discovers afresh, so a
+        // CLI installed since then is offered and must start too.
+        let acp_agent = store
+            .read(cx)
+            .acp_agent(acp_id)
+            .cloned()
+            .or_else(|| dove_agents::acp::discover().into_iter().find(|agent| agent.id.as_ref() == acp_id));
+        let Some(acp_agent) = acp_agent else {
             let text = if store.read(cx).loading() {
                 "The agents are still loading; try again in a moment"
             } else {
